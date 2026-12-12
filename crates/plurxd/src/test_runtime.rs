@@ -18,6 +18,10 @@ pub(crate) struct RealRuntime {
     runtime: Arc<NodeResourceRuntime>,
     // The global playback budgets this fixture registered; the registry
     // holds them weakly, so the fixture keeps them for its whole life.
+    #[allow(
+        dead_code,
+        reason = "The shared fixture retains playback budgets for media-core's standalone finite-serving tests."
+    )]
     playback_budgets: Mutex<Vec<Arc<PlaybackCacheBudget>>>,
     // Field order is drop order: custody goes before the lock that owns it,
     // and the lock before the directory that holds both.
@@ -68,6 +72,10 @@ impl RealRuntime {
     /// operator quota from it (`playback_cache::reserve_finite`); register the
     /// serve or manager as its owner, as `AppState` does. It lives as long as
     /// this fixture.
+    #[allow(
+        dead_code,
+        reason = "Standalone media-core fixtures register their own budget; daemon fixtures use AppState's budget."
+    )]
     pub(crate) fn playback_budget(
         &self,
         store: Arc<dyn plurx_core::store::Store>,

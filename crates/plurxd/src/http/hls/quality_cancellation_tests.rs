@@ -147,11 +147,10 @@ async fn cached_wait_watcher_fixture(watcher_revocation: Option<&str>) {
     let incarnation = uuid::Uuid::new_v4().to_string();
     serve.mark_prepared_incarnation(id, &incarnation).await;
     let output = facts
-        .response_owner
-        .retained_output_facts()
+        .retained_output_facts_for_test()
         .expect("real sealed complete artifact");
     let owner = serve
-        .cached_prepared_reader_owner(id, &incarnation, &output)
+        .cached_prepared_reader_owner_for_test(id, &incarnation, &output)
         .await
         .expect("exact retained speculative reader");
     let mut recipe: RemoteStartRequest =
@@ -713,11 +712,10 @@ async fn released_incumbent_retires_only_the_successor_staged_to_replace_it() {
     let incarnation = uuid::Uuid::new_v4().to_string();
     serve.mark_prepared_incarnation(id, &incarnation).await;
     let output = facts
-        .response_owner
-        .retained_output_facts()
+        .retained_output_facts_for_test()
         .expect("real sealed complete artifact");
     let owner = serve
-        .cached_prepared_reader_owner(id, &incarnation, &output)
+        .cached_prepared_reader_owner_for_test(id, &incarnation, &output)
         .await
         .expect("exact retained speculative reader");
     let mut recipe: RemoteStartRequest =

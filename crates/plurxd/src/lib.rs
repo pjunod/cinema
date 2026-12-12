@@ -7,9 +7,9 @@
 #![cfg_attr(plurx_dv_segment_probe, allow(dead_code))]
 
 mod admission;
-mod api_error;
-mod availability;
 use plurx_core::process::bounded as bounded_process;
+pub(crate) use plurxd_media_core::api_error;
+pub(crate) use plurxd_media_core::availability;
 #[cfg(test)]
 #[path = "../../plurx-core/tests/support/queue_fixture.rs"]
 mod queue_fixture;
@@ -24,150 +24,198 @@ mod sharing_fixture_clock;
 #[cfg(test)]
 mod test_runtime;
 
-mod ai_subtitles;
-mod analysis_progress;
+pub(crate) use plurxd_media_core::ai_subtitles;
+pub(crate) use plurxd_media_core::analysis_progress;
 mod artifact_integrity;
 mod background_jobs;
-mod background_work;
+pub(crate) use plurxd_media_core::background_work;
 mod backup;
-mod cachekeep;
+#[cfg(not(test))]
+pub(crate) use plurxd_media_core::cachekeep;
+#[cfg(test)]
+pub(crate) mod cachekeep {
+    pub(crate) use plurxd_media_core::cachekeep::*;
+
+    #[path = "scrub_tests.rs"]
+    mod tests;
+}
 mod channel_subjects;
-mod chapter_markers;
 pub(crate) use plurxd_base::clock;
+pub(crate) use plurxd_media_core::chapter_markers;
 mod clock_offset;
 pub(crate) use plurxd_cluster::cluster;
 #[cfg(test)]
 #[path = "cluster/census.rs"]
 mod cluster_census;
 mod cluster_feature_facts;
-pub(crate) use plurxd_cluster::cluster_features;
-mod copy_analysis;
-mod copy_index_v3;
-mod copy_normalization;
-mod copyrange;
-mod copyseg;
-mod decode_facts;
 pub(crate) use plurxd_base::delivery;
+pub(crate) use plurxd_cluster::cluster_features;
 pub(crate) use plurxd_media::decoder_health;
+pub(crate) use plurxd_media_core::copy_analysis;
+pub(crate) use plurxd_media_core::copy_index_v3;
+pub(crate) use plurxd_media_core::copyseg;
+pub(crate) use plurxd_media_core::decode_facts;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod desktop_control;
-mod diagnostics;
+#[cfg(not(test))]
+pub(crate) use plurxd_media_core::diagnostics;
+#[cfg(test)]
+pub(crate) mod diagnostics {
+    pub(crate) use plurxd_media_core::diagnostics::*;
+
+    mod snapshot_lifecycle_tests;
+}
+pub(crate) use plurxd_media_core::dirs;
 pub(crate) use plurxd_telemetry::diagnostics_delivery;
-#[path = "state/dirs.rs"]
-mod dirs;
 mod discovery;
-mod dv_disk;
-mod dv_refit_serving;
-#[cfg(unix)]
-mod dv_segment;
-mod dv_tools;
-pub(crate) use plurxd_base::dvpipe;
-pub(crate) use plurxd_telemetry::session_correlation;
-mod ffmpeg;
-mod ffmpeg_support;
-mod fontenv;
-mod fragindex;
 pub(crate) use plurxd_admission::fragment_admission;
-mod fragment_index_cluster;
-mod fs_space;
-mod hdr10plus_copy_serving;
-mod hdr10plus_generation;
-mod hdr10plus_rolling;
-mod hevc_census;
+pub(crate) use plurxd_media_core::dv_disk;
+pub(crate) use plurxd_media_core::dv_refit_serving;
+#[cfg(all(unix, plurx_dv_segment_probe))]
+pub(crate) use plurxd_media_core::dv_segment;
+pub(crate) use plurxd_media_core::dv_tools;
+pub(crate) use plurxd_media_core::ffmpeg;
+pub(crate) use plurxd_media_core::ffmpeg_support;
+pub(crate) use plurxd_media_core::fragindex;
+pub(crate) use plurxd_media_core::fragment_index_cluster;
+pub(crate) use plurxd_media_core::hdr10plus_copy_serving;
+pub(crate) use plurxd_media_core::hdr10plus_generation;
+pub(crate) use plurxd_media_core::hevc_census;
 mod http;
 mod https;
 pub(crate) use plurxd_base::job_lease;
 #[path = "state/job_manager.rs"]
 mod job_manager;
 mod library_search;
-mod live_tv;
 pub(crate) use plurxd_base::live_tv_delivery;
-mod logbuf;
-mod macos_video;
 pub(crate) use plurxd_base::manifest_cache;
-mod m7_copy;
-pub(crate) use plurxd_telemetry::media_io;
-mod media_pool;
-mod media_sessions;
-mod meter;
 pub(crate) use plurxd_base::mkv_sparse;
-mod offline;
 pub(crate) use plurxd_base::online_subtitles;
-mod panics;
-mod pgs_overlay;
-mod pipeprobe;
-mod playback_cache;
-pub(crate) use plurxd_playback::playback_control;
-#[path = "state/playback_viewer_demand.rs"]
-mod playback_viewer_demand;
-pub(crate) use plurxd_telemetry::playstart;
-mod process_control;
-pub(crate) use plurxd_base::prodexec;
-mod prodrun;
-pub(crate) use plurxd_base::prodsched;
 pub(crate) use plurxd_base::produce;
-mod producer_spawn;
 pub(crate) use plurxd_base::progress;
-mod progressive;
 pub(crate) use plurxd_base::reader_formats;
 pub(crate) use plurxd_base::redact;
-mod renditiondir;
+pub(crate) use plurxd_media_core::live_tv;
+pub(crate) use plurxd_media_core::logbuf;
+pub(crate) use plurxd_media_core::macos_video;
+#[cfg(not(test))]
+pub(crate) use plurxd_media_core::media_pool;
+#[cfg(test)]
+pub(crate) mod media_pool {
+    pub(crate) use plurxd_media_core::media_pool::*;
+
+    #[path = "daemon_tests.rs"]
+    mod tests;
+}
+#[cfg(not(test))]
+pub(crate) use plurxd_media_core::media_sessions;
+#[cfg(test)]
+pub(crate) mod media_sessions {
+    pub(crate) use plurxd_media_core::media_sessions::*;
+
+    #[cfg(test)]
+    mod tests {
+        const ROUTE_GUARD_RELOCATED: bool = true;
+        include!("../../../tests/support/media_session_route_read_guard.rs");
+        include!("http/hls/media_session_refusal_tests.rs");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        include!("http/hls/media_session_restart_tests.rs");
+    }
+}
+#[cfg(test)]
+pub(crate) use plurxd_media_core::meter;
+pub(crate) use plurxd_media_core::offline;
+pub(crate) use plurxd_media_core::panics;
+pub(crate) use plurxd_media_core::pgs_overlay;
+pub(crate) use plurxd_media_core::pipeprobe;
+mod playback_cache;
+#[cfg(test)]
+pub(crate) use plurxd_media_core::playback_viewer_demand;
+pub(crate) use plurxd_media_core::process_control;
+pub(crate) use plurxd_media_core::producer_spawn;
+pub(crate) use plurxd_media_core::progressive;
+pub(crate) use plurxd_media_core::renditiondir;
+pub(crate) use plurxd_playback::playback_control;
+pub(crate) use plurxd_telemetry::playstart;
 mod resource_runtime;
-pub(crate) use plurxd_base::rolling_output;
-mod rolling_provenance;
 pub(crate) use plurxd_base::schedule;
-pub(crate) use plurxd_base::scratch_ledger;
-mod scratch_put;
 pub(crate) use plurxd_base::seam_hooks;
 pub(crate) use plurxd_cluster::serving_fence;
 pub(crate) use plurxd_cluster::settings_changes;
-mod shared_cache;
+pub(crate) use plurxd_media_core::scratch_put;
+pub(crate) use plurxd_media_core::shared_cache;
 mod sharing;
 mod sharing_client;
-mod sharing_connection_custody;
+#[cfg(not(test))]
+pub(crate) use plurxd_media_core::sharing_connection_custody;
+#[cfg(test)]
+pub(crate) mod sharing_connection_custody {
+    pub(crate) use plurxd_media_core::sharing_connection_custody::*;
+
+    mod tests {
+        include!("sharing_connection_custody/daemon_tests.rs");
+    }
+}
 pub(crate) use sharing_connection_custody::SharingConnectionCancellation;
 mod sharing_diagnosis;
 mod sharing_host;
 mod sharing_network;
 #[cfg(test)]
 mod sharing_protocol_fixture;
-pub(crate) use plurxd_admission::source_budget;
-mod source_custody;
-mod source_fence;
-mod source_generation;
-mod source_input;
-mod source_probe;
+pub(crate) use plurxd_media_core::source_custody;
+pub(crate) use plurxd_media_core::source_input;
+pub(crate) use plurxd_media_core::source_probe;
 mod state;
 pub(crate) use plurxd_base::store_result;
-mod storeprobe;
+pub(crate) use plurxd_media_core::storeprobe;
 mod subtitle_downloads;
-mod subtitle_models;
 pub(crate) use plurxd_media::subtitle_names;
-mod subtitle_ranges;
-mod subtitle_ride_along;
-mod subtitle_source;
-mod subtitle_text_translation;
-mod subtitle_transcription;
-mod subtitle_translation;
+#[cfg(not(test))]
+pub(crate) use plurxd_media_core::subtitle_models;
+#[cfg(test)]
+#[path = "subtitle_models/daemon_mount.rs"]
+pub(crate) mod subtitle_models;
+pub(crate) use plurxd_media_core::subtitle_ranges;
+pub(crate) use plurxd_media_core::subtitle_ride_along;
+pub(crate) use plurxd_media_core::subtitle_source;
+pub(crate) use plurxd_media_core::subtitle_text_translation;
+pub(crate) use plurxd_media_core::subtitle_transcription;
+#[cfg(not(test))]
+pub(crate) use plurxd_media_core::subtitle_translation;
+#[cfg(test)]
+#[path = "subtitle_translation/daemon_mount.rs"]
+pub(crate) mod subtitle_translation;
 mod subtitle_translation_app;
-mod subtitles;
-#[path = "state/system_info.rs"]
-mod system_info;
-mod telemetry;
-pub(crate) use plurxd_base::titlestore;
 pub(crate) use plurxd_base::trakt;
-mod transcode;
-mod transcoder_optimization;
+#[cfg(not(test))]
+pub(crate) use plurxd_media_core::subtitles;
+#[cfg(test)]
+#[path = "subtitles/daemon_mount.rs"]
+pub(crate) mod subtitles;
+pub(crate) use plurxd_media_core::system_info;
+#[cfg(not(test))]
+pub(crate) use plurxd_media_core::telemetry;
+#[cfg(test)]
+pub(crate) mod telemetry {
+    pub(crate) use plurxd_media_core::telemetry::*;
+
+    mod tests;
+}
+#[cfg(not(test))]
+pub(crate) use plurxd_media_core::transcode;
+#[cfg(test)]
+#[path = "transcode_app.rs"]
+pub(crate) mod transcode;
+pub(crate) use plurxd_media_core::transcoder_optimization;
 pub(crate) use plurxd_version::version;
 // The M7 source hash is stamped by build.rs; its unit tests run here.
 #[cfg(test)]
 #[path = "../build_support/m7_source.rs"]
 mod m7_source;
-mod vodencode;
-mod vodgen;
-mod vodserve;
 pub(crate) use plurxd_admission::waitpool;
 pub(crate) use plurxd_cluster::wal_cli;
+pub(crate) use plurxd_media_core::vodencode;
+pub(crate) use plurxd_media_core::vodserve;
 mod watched;
 #[cfg(windows)]
 mod windows_service;
@@ -204,102 +252,25 @@ use tracing_subscriber::EnvFilter;
 use crate::job_lease::acquire_cluster_job;
 use crate::state::{AppState, SystemInfo};
 
-/// Test fixtures that exercise capability-style path walks must start below a
-/// canonical root. Darwin exposes its per-user temporary directory through
-/// `/var`, a system symlink to `/private/var`, which the production no-follow
-/// walker intentionally refuses.
 #[cfg(test)]
-pub(crate) fn test_tempdir() -> std::io::Result<tempfile::TempDir> {
-    let root = std::fs::canonicalize(std::env::temp_dir())?;
-    tempfile::tempdir_in(root)
-}
-
-/// A loopback singleton config whose Raft and API ports the test owns for as
-/// long as the config, or any clone of it, lives.
-///
-/// Reading a port from a bound listener and dropping it lets any other socket
-/// on the host, another test's in this process included, take that port
-/// before the voter binds it again; the voter then fails with "Address
-/// already in use". Here nothing is dropped: the sockets live in
-/// `config.cluster.listeners`, which lends them to every voter start.
+#[path = "../../../tests/support/plurxd_test_tempdir.rs"]
+mod s4_test_tempdir;
 #[cfg(test)]
-pub(crate) fn owned_cluster_config(data_dir: &std::path::Path) -> plurx_core::config::Config {
-    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("owned Raft port");
-    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("owned API port");
-    let mut config = plurx_core::config::Config::default();
-    config.storage.data_dir = data_dir.into();
-    config.cluster.raft_bind = raft.local_addr().expect("owned Raft address");
-    config.cluster.api_bind = api.local_addr().expect("owned API address");
-    config.cluster.listeners = plurx_core::config::ClusterListeners::owned(raft, api);
-    config.cluster.advertise_host = "localhost".into();
-    config
-}
+pub(crate) use s4_test_tempdir::{test_tempdir, test_tracing_default};
 
-/// An [`owned_cluster_config`] for an in-process daemon test, and the HTTP
-/// socket its `server.bind` names.
-///
-/// The HTTP socket is returned, not dropped, for the test to serve on,
-/// through [`StartupObservationHttp::from_std_listener`] or by converting it
-/// for `axum::serve`. The join and artwork origins name the HTTP socket.
 #[cfg(test)]
-pub(crate) fn owned_loopback_config(
-    data_dir: &std::path::Path,
-) -> (plurx_core::config::Config, std::net::TcpListener) {
-    let http = std::net::TcpListener::bind("127.0.0.1:0").expect("owned HTTP port");
-    let mut config = owned_cluster_config(data_dir);
-    config.server.bind = http.local_addr().expect("owned HTTP address");
-    config.cluster.join_url = format!("http://{}", config.server.bind);
-    config.cluster.artwork_url = config.cluster.join_url.clone();
-    (config, http)
-}
+#[path = "../../../tests/support/plurxd_owned_loopback.rs"]
+mod owned_loopback;
+#[cfg(test)]
+pub(crate) use owned_loopback::{owned_cluster_config, owned_loopback_config};
 
-/// Create an executable test fixture (a script standing in for FFmpeg, a
-/// tool, a probe) that this process can execute at once.
-///
-/// Writing it here with `std::fs::write` and then executing it races every
-/// other test thread: a child forked anywhere in this process while the write
-/// descriptor is open inherits it, and until that child reaches `exec` (which
-/// closes it, being close-on-exec) the kernel refuses to execute the file with
-/// `ETXTBSY` ("Text file busy"). On a loaded runner that window is long enough
-/// to hit. So this process never opens the file for writing at all: a `/bin/sh`
-/// child writes it and sets its mode, and the only writable descriptor lives
-/// and dies in that child's process tree before this returns.
+#[cfg(test)]
+#[path = "../../plurxd-media-core/src/test_files.rs"]
+mod test_files;
+#[cfg(test)]
+pub(crate) use test_files::test_temp_path;
 #[cfg(all(test, unix))]
-pub(crate) fn write_test_executable(
-    path: impl AsRef<std::path::Path>,
-    contents: impl AsRef<[u8]>,
-    mode: u32,
-) {
-    use std::io::Write;
-
-    let path = path.as_ref();
-    let mut writer = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg("cat > \"$1\" && chmod \"$2\" \"$1\"")
-        .arg("write_test_executable")
-        .arg(path)
-        .arg(format!("{mode:o}"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|error| panic!("spawn a writer for {}: {error}", path.display()));
-    writer
-        .stdin
-        .take()
-        .expect("writer stdin")
-        .write_all(contents.as_ref())
-        .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
-    let output = writer
-        .wait_with_output()
-        .unwrap_or_else(|error| panic!("wait for the writer of {}: {error}", path.display()));
-    assert!(
-        output.status.success(),
-        "writing {} failed: {}",
-        path.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
+pub(crate) use test_files::write_test_executable;
 
 #[cfg(all(test, unix))]
 mod test_executable_tests {
@@ -438,45 +409,6 @@ mod test_executable_tests {
             assert_eq!(std::fs::read(&path).expect("contents"), b"#!/bin/sh\n");
         }
     }
-}
-
-/// A scoped tracing subscriber for one test, with a global default behind it.
-///
-/// `tracing::subscriber::set_default` alone is not enough in a parallel test
-/// binary. tracing caches an `Interest` per callsite, computed the first
-/// time the callsite is hit; when exactly one dispatcher is registered,
-/// tracing-core computes it from the *current thread's* default rather than
-/// the registered one, and on a thread with no scoped subscriber that is
-/// `NoSubscriber`, whose answer is "never". So a test that sets a scoped
-/// subscriber and then walks into a callsite another thread reached first
-/// finds that callsite cached as never-interesting, and its event is dropped
-/// before the subscriber sees it — on a loaded machine, often enough to fail
-/// the copy-argv test one run in three.
-///
-/// Installing a permissive global default once per process closes that:
-/// with a real dispatcher as the fallback on every thread, no callsite is
-/// ever cached as "never". A bare `Registry` accepts every callsite and
-/// keeps nothing but span data. A scoped subscriber set afterwards still
-/// wins on its own thread, exactly as before.
-#[cfg(test)]
-pub(crate) fn test_tracing_default<S>(subscriber: S) -> tracing::subscriber::DefaultGuard
-where
-    S: tracing::Subscriber + Send + Sync + 'static,
-{
-    static GLOBAL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    GLOBAL.get_or_init(|| {
-        // Already set by an earlier `try_init` in this process is fine: any
-        // real dispatcher as the fallback is what matters.
-        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
-    });
-    tracing::subscriber::set_default(subscriber)
-}
-
-#[cfg(test)]
-pub(crate) fn test_temp_path(name: impl AsRef<std::path::Path>) -> std::path::PathBuf {
-    std::fs::canonicalize(std::env::temp_dir())
-        .expect("canonical system temporary directory")
-        .join(name)
 }
 
 #[derive(Parser)]
@@ -2038,19 +1970,6 @@ fn media_session_takeover_placement(state: &AppState) -> Box<media_sessions::Tak
     })
 }
 
-fn source_access_root_paths(
-    config: &Config,
-    dirs: &crate::state::Dirs,
-    validated_tool_directories: &[PathBuf],
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let media_programs = [
-        ffmpeg::ffmpeg_bin(),
-        ffmpeg::ffprobe_bin(),
-        ffmpeg::bound_ffprobe_bin(),
-    ];
-    source_custody::access_root_paths(config, dirs, &media_programs, validated_tool_directories)
-}
-
 async fn configure_source_access_roots(
     config: &Config,
     dirs: &crate::state::Dirs,
@@ -2066,7 +1985,7 @@ async fn configure_source_access_roots(
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let validated = Vec::new();
-    let (owned, tools) = source_access_root_paths(config, dirs, &validated);
+    let (owned, tools) = source_custody::daemon_access_root_paths(config, dirs, &validated);
     source_custody::configure_access_roots(&owned, &tools)
 }
 
@@ -3333,29 +3252,7 @@ fn start_bonjour(
 /// canonicalized and fenced before scratch cleanup. In particular, never
 /// derive siblings from the resolved target of a legacy transcode-cache
 /// symlink: that silently moves paths that were not configured to move.
-fn configured_dirs(storage: &StorageConfig) -> crate::state::Dirs {
-    let (artwork, cache_root) = if storage.cache_dir.as_os_str().is_empty() {
-        (
-            storage.data_dir.join("artwork"),
-            storage.data_dir.join("cache"),
-        )
-    } else {
-        (storage.cache_dir.join("artwork"), storage.cache_dir.clone())
-    };
-    let transcode = if storage.transcode_dir.as_os_str().is_empty() {
-        storage.data_dir.join("transcode")
-    } else {
-        storage.transcode_dir.clone()
-    };
-    crate::state::Dirs {
-        artwork,
-        transcode,
-        cache: cache_root.join("transcode"),
-        subs: cache_root.join("subs"),
-        runtime_cache: cache_root.join("runtime"),
-        renditions: cache_root.join("renditions"),
-    }
-}
+use crate::dirs::configured_dirs;
 
 /// Warn when `storage.cache_dir` leaves the previous cache stranded.
 ///

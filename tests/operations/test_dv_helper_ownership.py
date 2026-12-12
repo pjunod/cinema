@@ -21,7 +21,7 @@ from validation.runner import load_catalog
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = ROOT / "Dockerfile"
 MEDIA_DOCKERFILE = ROOT / "Dockerfile.media-runtime"
-DAEMON = ROOT / "crates/plurxd/src/dv_tools.rs"
+DAEMON = ROOT / "crates/plurxd-media-core/src/dv_tools.rs"
 PACKAGING = runpy.run_path(str(ROOT / "tools/dv_processing/bundle-manifest.py"))
 loader = SourceFileLoader("media_runtime_for_dv_helpers", str(ROOT / "scripts/media-runtime"))
 spec = importlib.util.spec_from_loader(loader.name, loader)

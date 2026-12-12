@@ -3168,43 +3168,7 @@ mod adaptive_outage_http_regressions {
 }
 
 fn placement_test_snapshot(node_id: &str) -> crate::media_pool::MediaNodeSnapshot {
-    use crate::media_io::MediaIoObservation;
-    use crate::media_pool::{EncoderOfferCapability, MediaNodeSnapshot};
-    MediaNodeSnapshot {
-        remote_processed_upgrades: false,
-        retained_output_receipts: false,
-        prepared_output_capture: false,
-        node_id: node_id.to_owned(),
-        observed_at_unix_ms: unix_ms() as i64,
-        build: "new-build".to_owned(),
-        protocol_version: crate::media_pool::PROTOCOL_VERSION,
-        encoders: vec![EncoderOfferCapability {
-            family: "software".to_owned(),
-            max_target_height: 1080,
-            decoders: vec!["h264".to_owned()],
-        }],
-        tone_map: Vec::new(),
-        hardware_slots_used: 0,
-        hardware_slots_max: 0,
-        software_threads_used: 0,
-        software_threads_max: 4,
-        scratch_bytes_free: 1_000,
-        scratch_pressure: crate::media_pool::PressureBand::Idle,
-        source_io_pressure: crate::media_pool::PressureBand::Idle,
-        egress_pressure: crate::media_pool::PressureBand::Idle,
-        io_pressure: None,
-        live_waiting: false,
-        background_active: false,
-        io: MediaIoObservation::default(),
-        live_tv_processing: false,
-        live_tv_resource_processing: false,
-        adaptive_worker_quote: None,
-        adaptive_source_scope: false,
-        adaptive_fel_prepare: false,
-        adaptive_fel_stage: false,
-        adaptive_fel_stage_retry: false,
-        admission: None,
-    }
+    crate::media_pool::MediaNodeSnapshot::software_placement_for_test(node_id, unix_ms() as i64)
 }
 
 /// A two-build fleet mid-upgrade: the panel shows, per node, build, media

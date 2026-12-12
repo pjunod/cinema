@@ -379,12 +379,12 @@ pub async fn options(
         .await;
         if let Ok(clock) = clock {
             any_supported = true;
-            source_origin_ms = Some(clock.origin_samples.div_euclid(16));
+            source_origin_ms = Some(clock.origin_samples().div_euclid(16));
         }
         if let Err(reason) = clock {
             capability_reason = reason;
         }
-        audio.push(json!({"index":track.index,"audio_ordinal":track.index,"source_index":clock.as_ref().ok().and_then(|clock|clock.source_index),"source_start_ms":clock.as_ref().ok().map(|clock|clock.audio_start_samples.div_euclid(16)),"duration_ms":clock.as_ref().ok().map(|clock|clock.duration_ms),"capability":{"supported":clock.is_ok(),"reason":clock.err()},"language":track.language,"normalized_language":normalized_language(track.language.as_deref()),"title":track.title,"default":track.default}));
+        audio.push(json!({"index":track.index,"audio_ordinal":track.index,"source_index":clock.as_ref().ok().and_then(|clock|clock.source_index()),"source_start_ms":clock.as_ref().ok().map(|clock|clock.audio_start_samples().div_euclid(16)),"duration_ms":clock.as_ref().ok().map(|clock|clock.duration_ms),"capability":{"supported":clock.is_ok(),"reason":clock.err()},"language":track.language,"normalized_language":normalized_language(track.language.as_deref()),"title":track.title,"default":track.default}));
     }
     response(
         json!({"version":1,"file_id":file.id.to_string(),"source_size":file.size.to_string(),"source_mtime":file.mtime.to_string(),

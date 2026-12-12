@@ -1,4 +1,5 @@
 use super::*;
+use crate::http::hls::PreparedSourcePlaybackResponse;
 use serde_json::json;
 
 /// The Source actor emits this worker result only for a validated pending
@@ -172,7 +173,7 @@ async fn sharing_source_http_direct_claim_observes_members_after_slow_preparatio
     assert_eq!(direct.session_id, decoded.direct().session_id);
     assert!(direct.length > 0);
     drop(guard);
-    tokio::time::timeout(Duration::from_secs(15), owned.actor.retire())
+    tokio::time::timeout(Duration::from_secs(15), owned.actor.retire_for_test())
         .await
         .expect("actual Direct factory joins")
         .expect("actual source custody settles");
@@ -308,11 +309,10 @@ async fn actual_source_initialization_interleave(assertion_case: InitializationA
             ),
             "actual accounting assertion failed before factory invocation"
         );
-        assert!(fixture
+        assert!(!fixture
             .state
             .transcode
-            .lookup_source_worker(&assignment)
-            .is_none());
+            .has_source_worker_for_test(&assignment));
         assert!(entry
             .published
             .lock()
@@ -1574,12 +1574,14 @@ async fn sharing_source_auto_profile7_copy_head_is_judged_by_the_source_not_the_
         dolby_vision_config: true,
     };
     prepared
-        .validate_copy_head_facts(&head)
+        .validate_copy_head_facts_for_test(&head)
         .expect("a head matching the scan passes whatever rung Auto resolved");
     let mut smaller = head.clone();
     smaller.height = 1080;
     assert!(
-        prepared.validate_copy_head_facts(&smaller).is_err(),
+        prepared
+            .validate_copy_head_facts_for_test(&smaller)
+            .is_err(),
         "a head that differs from the scan still refuses"
     );
     fixture.shutdown().await;
@@ -1700,7 +1702,7 @@ fn publication_refusals_answer_by_their_persistence() {
 /// already reads as the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_live_refusals_retry_while_they_pass_and_end_only_when_the_copy_does() {
-    use crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS;
+    use crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS_FOR_TEST;
     use std::time::{Duration, Instant};
     let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
     fixture.keep_fixture_membership_stable().await;
@@ -1744,7 +1746,7 @@ async fn sharing_source_live_refusals_retry_while_they_pass_and_end_only_when_th
             .as_ref()
             .expect("control")
             .lease_timeout_ms,
-        GROWING_LEASE_TIMEOUT_MS
+        GROWING_LEASE_TIMEOUT_MS_FOR_TEST
     );
     let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
     let request = recipe["session"]["request_id"]
@@ -1858,7 +1860,7 @@ async fn sharing_source_live_refusals_retry_while_they_pass_and_end_only_when_th
     // every receiver's own parse refuses and ends its session over.
     owned
         .actor
-        .growing_backing()
+        .growing_fixture()
         .expect("growing copy")
         .retire();
     let answer = status().await;
@@ -2191,12 +2193,11 @@ async fn sharing_source_a_real_copy_charges_what_it_holds() {
     let owned = live_source_owner(&fixture).await;
     let production = owned
         .actor
-        .growing_backing()
+        .growing_fixture()
         .expect("growing copy")
-        .production
-        .clone();
+        .production();
     tokio::time::timeout(Duration::from_secs(30), async {
-        while !production.files.lock().await.complete() {
+        while !production.complete().await {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -2206,13 +2207,13 @@ async fn sharing_source_a_real_copy_charges_what_it_holds() {
     // though the production that served it lives on for its viewers.
     let pool = fixture.state.transcode.admissions().copy_memory();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while production.memory_for_test().0.is_some() || pool.usage().0 != 0 {
+        while production.memory_charge().0.is_some() || pool.usage().0 != 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("the finished copy releases its charge");
-    let (_, peak) = production.memory_for_test();
+    let (_, peak) = production.memory_charge();
     assert!(peak > 0, "the copy was charged while it ran");
     session.stop().await;
     fixture.shutdown().await;
@@ -2275,13 +2276,12 @@ async fn sharing_source_a_real_copy_mirrors_its_progress_and_applies_a_reanchor(
     let owned = live_source_owner(&fixture).await;
     let production = owned
         .actor
-        .growing_backing()
+        .growing_fixture()
         .expect("growing copy")
-        .production
-        .clone();
+        .production();
     let (mirror, real) = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let (mirror, real) = production.stall_mirrors_for_test().await;
+            let (mirror, real) = production.stall_mirrors().await;
             if real.1 {
                 return (mirror, real);
             }
@@ -2297,13 +2297,12 @@ async fn sharing_source_a_real_copy_mirrors_its_progress_and_applies_a_reanchor(
     );
     assert!(real.0 > 1, "the copy committed its init and segments");
     assert!(mirror.2 > 0, "the child's delivered media was counted");
-    let end = production.produced_end_for_test().expect("an origin");
-    production.reanchor_at_head();
+    let end = production.produced_end().expect("an origin");
     production
-        .refresh_read_bank()
+        .reanchor_at_head()
         .await
         .expect("the bank refreshes");
-    assert_eq!(production.bank_anchor_for_test().await, end);
+    assert_eq!(production.bank_anchor().await, end);
     assert!(!production.reanchor_pending());
     session.stop().await;
     fixture.shutdown().await;
@@ -2722,7 +2721,7 @@ async fn sharing_receiver_consumes_the_range_copy_start_the_source_published() {
     let source_control = response.control.clone().expect("Source control bootstrap");
     assert_eq!(
         source_control.lease_timeout_ms,
-        crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS
+        crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS_FOR_TEST
     );
     // One control exchange, relayed as B relays its viewer's, on a fresh
     // pinned connection: the Source accepts it and reports the same lease.
@@ -2783,15 +2782,15 @@ async fn sharing_receiver_consumes_the_range_copy_start_the_source_published() {
             .expect("Source request"),
     )
     .expect("Source request id");
-    let backing = fixture
+    let growing = fixture
         .state
         .source_http_starts
-        .growing_backing(request_id)
+        .growing_fixture(request_id)
         .expect("the range Start is served from a growing copy");
     let lease = Duration::from_millis(u64::from(
-        crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS,
+        crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS_FOR_TEST,
     ));
-    let renewed_since = |before: std::time::Instant| !backing.activity_expired_at(before + lease);
+    let renewed_since = |before: std::time::Instant| !growing.activity_expired_at(before + lease);
     let before = std::time::Instant::now();
     let accepted = connect()
         .await
@@ -2806,7 +2805,7 @@ async fn sharing_receiver_consumes_the_range_copy_start_the_source_published() {
         "an accepted exchange renews the copy"
     );
     let kept = accepted.lease.expires_at_unix_ms - accepted.server_time_unix_ms;
-    let advertised = i64::from(crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS);
+    let advertised = i64::from(crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS_FOR_TEST);
     assert!(
         kept > i64::from(crate::playback_control::ROLLING_LEASE_TIMEOUT_MS) && kept <= advertised,
         "the copy reports the lease it advertised, not the rolling one: {kept} ms"
@@ -2905,11 +2904,11 @@ async fn sharing_receiver_consumes_the_range_copy_start_the_source_published() {
         "refusals do not renew the copy"
     );
     assert!(
-        !backing.activity_expired_at(last_served + Duration::from_secs(61)),
+        !growing.activity_expired_at(last_served + Duration::from_secs(61)),
         "the copy outlives 60 s after it last served"
     );
     assert!(
-        backing.activity_expired_at(last_served + lease),
+        growing.activity_expired_at(last_served + lease),
         "it retires one lease after it last served"
     );
     assert_eq!(confirmed.session_id, response.session_id);
@@ -3089,28 +3088,13 @@ async fn sharing_source_bound_invocation_projects_the_complete_start_response() 
     let session = Uuid::new_v4().to_string();
     let incarnation_id = Uuid::new_v4();
     let incarnation = incarnation_id.to_string();
-    let info = crate::transcode::StartInfo {
-        hdr10plus_carried: false,
-        hdr10plus_generated: false,
-        vod_copy_layout: None,
-        rolling_hls_layout: None,
-        processed_dv_profile: None,
-        processed_fel: None,
-        degraded_processing: None,
-        audio_delivery: prepared.request().audio_delivery.clone(),
-        retained_output: None,
-        session_id: session.clone(),
-        playlist_url: format!("/api/v1/hls/{session}/index.m3u8"),
-        duration_ms: Some(2_000),
-        start_seconds: 0.0,
-        media_origin_seconds: 0.0,
-        target_height: 180,
-        kind: prepared.request().kind,
-        encoder: "vod",
-        grade: plurx_core::transcode::OutputGrade::Sdr,
-        vod: true,
-        control_lease_timeout_ms: crate::playback_control::VOD_LEASE_TIMEOUT_MS,
-    };
+    let info = crate::transcode::StartInfo::source_vod_response_for_test(
+        &session,
+        2_000,
+        180,
+        prepared.request().kind,
+        prepared.request().audio_delivery.clone(),
+    );
     assert!(
         prepared
             .start_response(&fixture.state, &info, &incarnation, 7)
@@ -3181,7 +3165,7 @@ async fn sharing_source_bound_invocation_projects_the_complete_start_response() 
     assert_eq!(response.media_origin_ms, Some(0));
     assert!(response.vod);
     assert_eq!(response.prior_kbps, None);
-    assert_eq!(response.plan_notes, prepared.plan_notes());
+    assert_eq!(response.plan_notes, prepared.plan_notes_for_test());
     let control = response.control.as_ref().expect("private control");
     assert_eq!(control.generation, incarnation);
     assert_eq!(control.control_epoch, 7);
@@ -3839,7 +3823,7 @@ async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
     if native {
         actual_vtt_writer_end(&fixture, &entry, &owned, &recipe, &request).await;
     }
-    tokio::time::timeout(Duration::from_secs(15), owned.actor.retire())
+    tokio::time::timeout(Duration::from_secs(15), owned.actor.retire_for_test())
         .await
         .expect("actual bodies/writers settle")
         .expect("retirement");
@@ -4008,7 +3992,7 @@ async fn actual_vtt_writer_end(
                         Ok(Ok(response)) => response,
                         Ok(Err(error)) => panic!(
                             "actual VTT request failed before DATA: {error}; task={}; actor_settlement={:?}; connection_closed={}",
-                            fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed(),
+                            fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed_for_test(),
                         ),
                         Err(error) => panic!(
                             "actual VTT request task failed before DATA: {error}; task={}; actor_settlement={:?}",
@@ -4029,7 +4013,7 @@ async fn actual_vtt_writer_end(
                         };
                         panic!(
                             "actual VTT refused before DATA: {status}; body={body}; task={}; actor_settlement={:?}; connection_closed={}",
-                            fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed(),
+                            fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed_for_test(),
                         );
                     }
                     // Retain the actual successful incoming body just as the
@@ -4044,11 +4028,11 @@ async fn actual_vtt_writer_end(
         marker.is_ok(),
         "actual VTT DATA at blocked accepted writer timed out; response_status={:?}; send_completed={send_completed}; send_finished={}; task={}; actor_settlement={:?}; connection_closed={}; writer_dropped={}",
         received.as_ref().map(|response| response.status()), send.is_finished(),
-        fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed(), probe.dropped.load(Ordering::SeqCst),
+        fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed_for_test(), probe.dropped.load(Ordering::SeqCst),
     );
     assert!(probe.queued_start.load(Ordering::SeqCst));
     assert!(!probe.dropped.load(Ordering::SeqCst));
-    assert!(!connection.closed().is_closed());
+    assert!(!connection.closed().is_closed_for_test());
     assert_eq!(owned.actor.settlement_status(), None);
     recipe.as_object_mut().expect("recipe").remove("resource");
     let end_url = format!("http://{address}{path}/end");
@@ -4070,7 +4054,7 @@ async fn actual_vtt_writer_end(
     tokio::time::timeout(Duration::from_secs(8), connection.drain_token().cancelled())
         .await
         .expect("End requests graceful writer drain");
-    assert!(!connection.closed().is_closed());
+    assert!(!connection.closed().is_closed_for_test());
     assert_ne!(owned.actor.settlement_status(), Some(Ok(())));
     probe.gate.store(false, Ordering::SeqCst);
     probe.writer_waker.wake();
@@ -4091,7 +4075,7 @@ async fn actual_vtt_writer_end(
         .expect("retained actual End owner")
         .is_some());
     assert!(
-        connection.closed().is_closed(),
+        connection.closed().is_closed_for_test(),
         "actual VTT accepted writer joined before End receipt"
     );
     assert!(probe.dropped.load(Ordering::SeqCst));
@@ -4391,7 +4375,7 @@ async fn actual_source_read_join() {
     assert_eq!(response.headers()["cinemashare-resource"], "init.mp4");
     assert_eq!(response.headers()["cinemashare-request-id"], request_id);
     assert_eq!(response.headers()["content-type"], "video/mp4");
-    assert!(!connection.closed().is_closed());
+    assert!(!connection.closed().is_closed_for_test());
     assert!(!read_gate.complete.load(Ordering::SeqCst));
     assert!(!read_gate.file_closed.load(Ordering::SeqCst));
     let entry = fixture
@@ -4599,7 +4583,7 @@ async fn actual_source_media_revocation() {
     assert_eq!(response.headers()["cinemashare-resource"], "init.mp4");
     assert_eq!(response.headers()["cinemashare-request-id"], request_id);
     assert_eq!(response.headers()["content-type"], "video/mp4");
-    assert!(!connection.closed().is_closed());
+    assert!(!connection.closed().is_closed_for_test());
     assert!(!read_gate.complete.load(Ordering::SeqCst));
     assert!(!read_gate.file_closed.load(Ordering::SeqCst));
     let entry = fixture
@@ -4632,7 +4616,7 @@ async fn actual_source_media_revocation() {
     let actor = owned.actor.clone();
     let _ = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio::spawn(async move { actor.retire().await }),
+        tokio::spawn(async move { actor.retire_for_test().await }),
     )
     .await;
     driver.abort();
@@ -5552,7 +5536,7 @@ async fn actual_queued_source_start() {
             "actual Source envelope remains in blocked H1/H2 writer buffer"
         );
         assert!(!probe.dropped.load(Ordering::SeqCst));
-        assert!(!connection.closed().is_closed());
+        assert!(!connection.closed().is_closed_for_test());
         let entry = fixture
             .state
             .source_http_starts
@@ -5568,11 +5552,11 @@ async fn actual_queued_source_start() {
             .expect("actual published owner");
         let actor = owned.actor.clone();
         assert_eq!(actor.settlement_status(), None);
-        let retire = tokio::spawn(async move { actor.retire().await });
+        let retire = tokio::spawn(async move { actor.retire_for_test().await });
         tokio::time::timeout(Duration::from_secs(8), connection.drain_token().cancelled())
             .await
             .expect("retirement requests graceful writer drain");
-        assert!(!connection.closed().is_closed());
+        assert!(!connection.closed().is_closed_for_test());
         assert_ne!(owned.actor.settlement_status(), Some(Ok(())));
         probe.gate.store(false, Ordering::SeqCst);
         probe.writer_waker.wake();
@@ -5854,7 +5838,7 @@ async fn actual_source_http_start() {
     .await
     .expect("actual guarded HTTP response");
     let retiring = owned.actor.clone();
-    let retirement = tokio::spawn(async move { retiring.retire().await });
+    let retirement = tokio::spawn(async move { retiring.retire_for_test().await });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         !retirement.is_finished(),

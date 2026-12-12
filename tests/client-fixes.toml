@@ -2631,9 +2631,9 @@ test_anchor = "test_native_sign_out_is_bounded_to_the_captured_session"
 # merely because the newer per-session observation is absent.
 id = "live-tv.expired-session-source-observation"
 commits = ["54d10407"]
-source = "crates/plurxd/src/live_tv.rs"
+source = "crates/plurxd-media-core/src/live_tv.rs"
 source_anchor = "channel.source_format = None;"
-test = "crates/plurxd/src/live_tv/tests.rs"
+test = "crates/plurxd-media-core/src/live_tv/tests.rs"
 test_anchor = "live_tv_session_never_revives_an_expired_lineup_observation"
 
 [[fixes]]
@@ -3978,7 +3978,7 @@ test_anchor = "playbackUsesReturnedMasterPlaylistAndRejectsOtherOrigins"
 [[fixes]]
 id = "server.live-tv-caption-master-resume"
 commits = ["676b6239"]
-source = "crates/plurxd/src/live_tv.rs"
+source = "crates/plurxd-media-core/src/live_tv.rs"
 source_anchor = "\"/api/v1/live-tv/sessions/{}/master.m3u8\","
 test = "tests/web/live-tv.test.js"
 test_anchor = "assert.equal(video.src, `/api/live-tv/sessions/${session.session_id}/master.m3u8`"
@@ -8819,7 +8819,7 @@ id = "claude.plurxd-dual-layer-as-copied"
 commits = ["29b0893726abe3929e0f60af388a01b953a9c46e"]
 source = "crates/plurxd-media/src/hls_codecs.rs"
 source_anchor = "|| options.dual_layer_as_copied);"
-test = "crates/plurxd/src/transcode/tests/chunk_04.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs"
 test_anchor = "fn a_copy_hands_dual_layer_over_intact_only_when_the_plan_says_the_client_named_it()"
 
 [[fixes]]
@@ -8835,9 +8835,9 @@ test_anchor = "fn a_client_that_names_profile_7_is_handed_the_dual_layer_as_copi
 id = "claude.plurxd-dual-layer-fingerprint"
 commits = []
 supplements = "claude.plurxd-dual-layer-as-copied"
-source = "crates/plurxd/src/transcode/session_request.rs"
+source = "crates/plurxd-media-core/src/transcode/session_request.rs"
 source_anchor = 'format!("{base}+dl")'
-test = "crates/plurxd/src/transcode/tests/chunk_02.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs"
 test_anchor = "fn a_converting_copy_fingerprints_apart_from_the_copy_it_replaces()"
 
 # The no-window check asks whether the title has video, since mpv deselects the video track it cannot show.

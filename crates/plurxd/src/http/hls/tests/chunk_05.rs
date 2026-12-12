@@ -1013,7 +1013,7 @@ fn the_shared_media_read_is_128_kib_and_the_delivery_proof_stays_4_kib() {
 
     let source = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/media_sessions.rs"
+        "/../plurxd-media-core/src/media_sessions.rs"
     ));
     let definition = source
         .split_once("pub(crate) const MEDIA_BODY_ACK_GRANULARITY: usize =")
@@ -2380,7 +2380,7 @@ fn native_fel_retry_honors_negotiated_muxed_choice_on_the_worker() {
                 "this is a fresh layout choice"
             );
             assert_eq!(
-                wire.request.native_fel_split_requested(),
+                wire.request.native_fel_split_requested_for_test(),
                 expected_split,
                 "at {start} with opt-out {opt_out}"
             );
@@ -3587,7 +3587,7 @@ async fn passive_vod_public_get_resurrects_same_route_and_stop_fences_late_get()
     request.passive_vod = true;
     let scope = serde_json::json!(["user_id", user.id]).to_string();
     let vod = state.transcode.vod_for_test();
-    vod.try_create(
+    vod.try_create_for_test(
         &request,
         &file,
         &crate::vodserve::VodSettings {
@@ -3691,7 +3691,7 @@ async fn passive_vod_public_get_resurrects_same_route_and_stop_fences_late_get()
     assert_eq!(route.owner_epoch, 1);
     state.transcode.begin_session_release(&id).await;
     assert!(
-        !vod.passive_presence(&id, &scope, &request.playback_id, &incarnation)
+        !vod.passive_presence_for_test(&id, &scope, &request.playback_id, &incarnation)
             .await
     );
     assert!(segment_local_before(
@@ -4239,11 +4239,11 @@ fn reconstructed_p81_claims_fel_only_from_processing_truth_and_its_fallback_says
         );
         rt.block_on(async {
             let _held = manager
-                .acquire_reconstruction_slot(DvDestination::Profile81)
+                .acquire_reconstruction_slot_for_test(DvDestination::Profile81)
                 .await
                 .expect("first");
             manager
-                .acquire_reconstruction_slot(DvDestination::Profile81)
+                .acquire_reconstruction_slot_for_test(DvDestination::Profile81)
                 .await
                 .expect_err("second live reconstruction")
         })

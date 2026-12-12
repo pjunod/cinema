@@ -2268,7 +2268,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
     // reads through the transcode manager's own Store handle.
     assert!(!item_detail.contains("state.transcode.lang_prefs()"));
     assert!(!item_detail.contains("state.transcode.dv_convert_enabled()"));
-    let construct: String = include_str!("../vod/serve/construct.rs")
+    let construct: String = include_str!("../../../plurxd-media-core/src/vod/serve/construct.rs")
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
@@ -18060,10 +18060,7 @@ async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
                 &session,
                 id,
                 audio,
-                crate::transcode::MediaOrigin {
-                    seconds: origin,
-                    exact,
-                },
+                (origin, exact),
                 session_pin,
                 directory.path().join(name),
             )
@@ -22370,7 +22367,10 @@ async fn hls_create_refuses_hdr_downgrades_and_preserves_an_existing_sdr_plan() 
 /// copy path does not.
 #[tokio::test]
 async fn an_hdr_burn_of_a_track_stored_as_empty_is_the_copy_it_asked_for() {
-    use crate::subtitle_source::testing::{settled, stamp_of, write_manifest};
+    use plurxd_media::subtitle_source_storage::{
+        file_dir, source_stamp, store_root, write_manifest_atomic, Manifest, TrackEntry, TrackKind,
+        Verdict, MANIFEST_VERSION,
+    };
 
     crate::transcode::require_ffmpeg();
     let (app, state) = test_state();
@@ -22407,12 +22407,26 @@ async fn an_hdr_burn_of_a_track_stored_as_empty_is_the_copy_it_asked_for() {
         .await
         .expect("read")
         .expect("file");
-    write_manifest(
-        &crate::subtitle_source::store_root(&state.runtime_cache_dir),
-        file,
-        stamp_of(&row.path),
-        vec![settled(2, crate::subtitle_source::Verdict::Empty)],
-    );
+    let dir = file_dir(&store_root(&state.runtime_cache_dir), file);
+    std::fs::create_dir_all(&dir).expect("store directory");
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        file_id: file,
+        source: source_stamp(&std::fs::metadata(&row.path).expect("source")),
+        ordinals: vec![2],
+        tracks: vec![TrackEntry {
+            ordinal: 2,
+            kind: TrackKind::Pgs,
+            representations: Vec::new(),
+            verdict: Verdict::Empty,
+            attempts: 1,
+            file: None,
+            sha256: None,
+        }],
+    };
+    write_manifest_atomic(&dir, &manifest)
+        .await
+        .expect("write manifest");
     let (status, body) = call(&app, request()).await;
     assert_ne!(
         body["code"], "hdr_subtitle_burn_refused",

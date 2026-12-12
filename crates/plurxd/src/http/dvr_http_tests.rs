@@ -54,20 +54,15 @@ async fn recording(
             guide_number: channel.into(),
             name: "Fixture channel".into(),
         },
-        &LiveTvProgramme {
-            start,
-            end: start + 1_800,
-            title: "Evening programme".into(),
-            episode_title: Some("Episode".into()),
-            episode: None,
-            synopsis: None,
-            image_url: None,
-            original_air_date: None,
-            series_id: Some("series-7".into()),
-            programme_id: None,
-            is_new: Some(true),
-            filters: Vec::new(),
-        },
+        &LiveTvProgramme::for_test(start, start + 1_800, "Evening programme".into())
+            .with_guide_details_for_test(
+                Some("Episode".into()),
+                None,
+                None,
+                Some("series-7".into()),
+                None,
+                Some(true),
+            ),
         DvrOrigin::Manual,
         None,
         Some(user.id),
@@ -724,45 +719,33 @@ async fn guide_airing_creation_is_idempotent_and_reminders_work_with_recording_s
         state.store.put_setting(key, value).await.expect("settings");
     }
     let start = now_seconds() + 3_600;
-    let programme = LiveTvProgramme {
-        start,
-        end: start + 1_800,
-        title: "Guide facts".into(),
-        episode_title: Some("Pilot".into()),
-        episode: Some("S01E01".into()),
-        synopsis: Some("The saved synopsis".into()),
-        image_url: None,
-        original_air_date: None,
-        series_id: Some("series-from-guide".into()),
-        programme_id: Some("programme-from-guide".into()),
-        is_new: Some(true),
-        filters: Vec::new(),
-    };
+    let programme = LiveTvProgramme::for_test(start, start + 1_800, "Guide facts".into())
+        .with_guide_details_for_test(
+            Some("Pilot".into()),
+            Some("S01E01".into()),
+            Some("The saved synopsis".into()),
+            Some("series-from-guide".into()),
+            Some("programme-from-guide".into()),
+            Some(true),
+        );
     state
         .live_tv
         .remember_relayed_guide(
             0,
-            crate::live_tv::LiveTvGuide {
-                source: "hdhomerun".into(),
-                freshness: crate::live_tv::GuideFreshness::Fresh,
-                age_seconds: 0,
-                fetched_at: Some(now_seconds()),
-                window: GuideWindow {
+            crate::live_tv::LiveTvGuide::fresh_for_test(
+                "hdhomerun",
+                now_seconds(),
+                GuideWindow {
                     start: start - 3_600,
                     end: start + 7_200,
                 },
-                refresh_error: None,
-                next_refresh_at: Some(now_seconds() + 600),
-                matched_channels: 1,
-                lineup_channels: 1,
-                channels: vec![crate::live_tv::guide::LiveTvGuideChannel {
-                    id: "guide-channel".into(),
-                    guide_number: "7.1".into(),
-                    affiliate: None,
-                    image_url: None,
-                    programmes: vec![programme],
-                }],
-            },
+                now_seconds() + 600,
+                vec![crate::live_tv::guide::LiveTvGuideChannel::for_test(
+                    "guide-channel",
+                    "7.1",
+                    vec![programme],
+                )],
+            ),
         )
         .await;
     let input = || request(json!({"channel_id":"guide-channel","airing_start":start}));

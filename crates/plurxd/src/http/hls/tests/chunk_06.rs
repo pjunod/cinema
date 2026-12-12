@@ -2467,7 +2467,8 @@ fn split_master_renders_verified_variants_with_one_common_subtitle_group() {
     };
     let bare = presentation.master_text().expect("bare master");
     let master = String::from_utf8(
-        split_master_with_subtitles(presentation.clone(), &file, Some(1), None).expect("caption family"),
+        split_master_with_subtitles(presentation.clone(), &file, Some(1), None)
+            .expect("caption family"),
     )
     .expect("UTF-8");
     assert_eq!(master.matches("TYPE=AUDIO").count(), 1);
@@ -2492,12 +2493,20 @@ fn split_master_renders_verified_variants_with_one_common_subtitle_group() {
         track.title = Some("English".into());
     }
     let admitted = String::from_utf8(
-        source_split_master(presentation.clone(), &siblings, Some(1), &[1_u16].into_iter().collect())
-            .expect("single admitted caption"),
+        source_split_master(
+            presentation.clone(),
+            &siblings,
+            Some(1),
+            &[1_u16].into_iter().collect(),
+        )
+        .expect("single admitted caption"),
     )
     .expect("UTF-8");
     assert_eq!(admitted.matches("TYPE=SUBTITLES").count(), 1);
-    assert!(admitted.contains("NAME=\"English · English (2)\""), "{admitted}");
+    assert!(
+        admitted.contains("NAME=\"English · English (2)\""),
+        "{admitted}"
+    );
     assert!(admitted.contains("URI=\"subs/1/index.m3u8\""), "{admitted}");
     assert!(!admitted.contains("subs/0/"), "{admitted}");
 
@@ -2913,7 +2922,7 @@ fn quality_schedule_refusal_table_names_messages_the_owner_still_produces() {
     // would silently turn a final refusal into a retried 503.
     let owner = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/vod/serve/quality.rs"
+        "/../plurxd-media-core/src/vod/serve/quality.rs"
     ));
     for message in QUALITY_SCHEDULE_REFUSALS {
         assert!(owner.contains(&format!("\"{message}")), "{message}");
@@ -5235,25 +5244,13 @@ async fn auto_receipt_bootstrap_requires_own_eof_and_cannot_admit_upgrade() {
         .expect("recipe")
         .request;
     request.kind = crate::transcode::SessionKind::Transcode { height: 720 };
-    request.candidate_context = Some(Box::new(crate::transcode::CandidateExecutionContext {
-        required_fel_qualification: None,
-        catalog_query: None,
-        display_target: None,
-        display_target_note: None,
-        dv_row_facts: None,
-        ordinary_request: None,
-        planning_snapshot: None,
-        retained_output: None,
-        canonical_caps: None,
-        selected_candidate: candidate.clone(),
-        planning_binding: None,
-        owner_node_id: Some(fixture.state.node_id.clone()),
-        candidate_id: candidate.id,
-        recipe_digest: digest,
-        normalized_geometry: true,
-        grade: candidate.grade,
-        profile: None,
-    }));
+    request.candidate_context = Some(Box::new(
+        crate::transcode::CandidateExecutionContext::for_candidate_test(
+            &candidate,
+            digest,
+            fixture.state.node_id.clone(),
+        ),
+    ));
     assert!(
         observation
             .proposed_proof(
@@ -5673,25 +5670,13 @@ async fn a05_unknown_original_prepared_branch_requires_authenticated_incumbent_a
     let mut request = serde_json::from_str::<RemoteStartRequest>(&route.recipe_json)
         .expect("recipe")
         .request;
-    request.candidate_context = Some(Box::new(crate::transcode::CandidateExecutionContext {
-        required_fel_qualification: None,
-        catalog_query: None,
-        display_target: None,
-        display_target_note: None,
-        dv_row_facts: None,
-        ordinary_request: None,
-        planning_snapshot: None,
-        retained_output: None,
-        canonical_caps: None,
-        selected_candidate: candidate.clone(),
-        planning_binding: None,
-        owner_node_id: Some(fixture.state.node_id.clone()),
-        candidate_id: candidate.id,
-        recipe_digest: digest,
-        normalized_geometry: true,
-        grade: candidate.grade,
-        profile: None,
-    }));
+    request.candidate_context = Some(Box::new(
+        crate::transcode::CandidateExecutionContext::for_candidate_test(
+            &candidate,
+            digest,
+            fixture.state.node_id.clone(),
+        ),
+    ));
     assert!(
         observation
             .proposed_proof(
@@ -6345,7 +6330,7 @@ fn planning_binding_versions_capacity_without_mutating_recipe_or_raw_settings() 
         "plurx:planning-source-reorder:v1",
         &snapshot.file,
         &snapshot.probe_json,
-        crate::transcode::TranscodeManager::vod_reorder_from_snapshot(&snapshot),
+        crate::transcode::TranscodeManager::vod_reorder_from_snapshot_for_test(&snapshot),
     ))
     .expect("old tuple");
     assert_ne!(
@@ -7221,17 +7206,50 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
 
     let mut source = dolby_vision_p7_file();
     source.audio_streams = vec![
-        AudioStream { index: 0, codec: "aac".into(), channels: Some(2), ..Default::default() },
-        AudioStream { index: 3, codec: "truehd".into(), channels: Some(8), ..Default::default() },
-        AudioStream { index: 5, codec: "dts".into(), channels: Some(6), ..Default::default() },
-        AudioStream { index: 7, codec: "mlp".into(), channels: Some(6), ..Default::default() },
+        AudioStream {
+            index: 0,
+            codec: "aac".into(),
+            channels: Some(2),
+            ..Default::default()
+        },
+        AudioStream {
+            index: 3,
+            codec: "truehd".into(),
+            channels: Some(8),
+            ..Default::default()
+        },
+        AudioStream {
+            index: 5,
+            codec: "dts".into(),
+            channels: Some(6),
+            ..Default::default()
+        },
+        AudioStream {
+            index: 7,
+            codec: "mlp".into(),
+            channels: Some(6),
+            ..Default::default()
+        },
     ];
-    let caps = caps_v2(r#"{"v":2,"audio":["aac","truehd","dts","mlp"],
-        "hls_audio_sample_entries":["mlpa","mp4a.A9"]}"#);
-    let profile = plurx_core::playback::DeviceProfile::from_caps_v2(&caps);
-    let digest = |index, contract, delivery: Option<&AudioDelivery>| copy_candidate_recipe_digest(
-        &source, Some(index), 0, None, contract, None, None, None, (3840, 2160), delivery,
+    let caps = caps_v2(
+        r#"{"v":2,"audio":["aac","truehd","dts","mlp"],
+        "hls_audio_sample_entries":["mlpa","mp4a.A9"]}"#,
     );
+    let profile = plurx_core::playback::DeviceProfile::from_caps_v2(&caps);
+    let digest = |index, contract, delivery: Option<&AudioDelivery>| {
+        copy_candidate_recipe_digest(
+            &source,
+            Some(index),
+            0,
+            None,
+            contract,
+            None,
+            None,
+            None,
+            (3840, 2160),
+            delivery,
+        )
+    };
     for (index, split, expected_aac, expected) in [
         (3, false, false, Some("truehd")),
         (5, false, false, Some("dts")),
@@ -7241,62 +7259,110 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
         (5, true, false, None),
     ] {
         let body = CreateSession {
-            copy: Some(true), audio: Some(index), split_audio: Some(split), ..bare_create()
+            copy: Some(true),
+            audio: Some(index),
+            split_audio: Some(split),
+            ..bare_create()
         };
         let scope = body.reviewed_copy_scope(None);
         let catalog = body.selection_catalog_request(&source, &caps, scope);
         let mut request = body.into_request(source.id, 2160);
         request.audio_claim = catalog.audio_claim.as_ref().map(|claim| {
-            serde_json::from_value::<AudioClaim>(serde_json::to_value(claim).expect("serialize audio claim"))
-                .expect("deserialize audio claim")
+            serde_json::from_value::<AudioClaim>(
+                serde_json::to_value(claim).expect("serialize audio claim"),
+            )
+            .expect("deserialize audio claim")
         });
         reconcile_request_audio(Some(&source), &mut request);
         reconcile_claimless_copy_audio(Some(&source), Some(&profile), &mut request);
-        let SessionKind::Copy { aac, .. } = request.kind else { panic!("expected Copy") };
+        let SessionKind::Copy { aac, .. } = request.kind else {
+            panic!("expected Copy")
+        };
         let contract = catalog.copy_contract.expect("muxed copy contract");
         assert_eq!(contract.0, aac, "catalog for track {index}, split={split}");
         assert_eq!(aac, expected_aac, "AAC for track {index}, split={split}");
         assert_eq!(
-            request.audio_delivery.as_ref().and_then(AudioDelivery::muxed_fmp4_copy_codec),
+            request
+                .audio_delivery
+                .as_ref()
+                .and_then(AudioDelivery::muxed_fmp4_copy_codec),
             expected,
             "muxed copy claim for track {index}, split={split}",
         );
         let args = plurx_core::transcode::hls_copy_args_with_audio_delivery(
-            &source, 0.0, request.audio_index, aac, plurx_core::transcode::Pacing::unpaced(),
-            plurx_core::transcode::CopyVideoOptions::new(false, false), 0, "init.mp4", "output",
+            &source,
+            0.0,
+            request.audio_index,
+            aac,
+            plurx_core::transcode::Pacing::unpaced(),
+            plurx_core::transcode::CopyVideoOptions::new(false, false),
+            0,
+            "init.mp4",
+            "output",
             request.audio_delivery.as_ref(),
         );
-        assert!(args.windows(2).any(|pair| pair == ["-map", &format!("0:a:{index}?")]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-map", &format!("0:a:{index}?")]));
         assert_eq!(
             args.windows(2).any(|pair| pair == ["-c:a", "copy"]),
             !expected_aac,
         );
         assert_eq!(
-            args.windows(2).any(|pair| pair == ["-hls_segment_options", "strict=experimental"]),
+            args.windows(2)
+                .any(|pair| pair == ["-hls_segment_options", "strict=experimental"]),
             expected == Some("truehd"),
         );
         assert_eq!(
-            digest(index, contract, None) == digest(index, contract, request.audio_delivery.as_ref()),
+            digest(index, contract, None)
+                == digest(index, contract, request.audio_delivery.as_ref()),
             expected.is_none(),
         );
         if let Some(codec) = expected {
             let claim = request.audio_claim.as_ref().expect("incumbent claim");
             let mut retained_caps = caps.clone();
             super::preparation::retain_prepared_audio_caps(
-                &mut retained_caps, &request, claim, Some(index), 0,
+                &mut retained_caps,
+                &request,
+                claim,
+                Some(index),
+                0,
             );
             let replacement_claim = muxed_catalog_audio_claim(
-                &source, &retained_caps, Some(index), 0, false, Some((false, false)), false,
-            ).expect("accepted caps").expect("same-track muxed successor");
+                &source,
+                &retained_caps,
+                Some(index),
+                0,
+                false,
+                Some((false, false)),
+                false,
+            )
+            .expect("accepted caps")
+            .expect("same-track muxed successor");
             assert_eq!(&replacement_claim, claim);
             assert!(retained_caps.audio.iter().any(|name| name == codec));
             let mut native_fel_caps = caps.clone();
             native_fel_caps.hls_hevc_sample_entries = Some(vec!["hev1".into()]);
-            assert!(muxed_catalog_audio_claim(
-                &source, &native_fel_caps, Some(index), 0, false, Some((true, true)), true,
-            ).expect("conversion caps").is_none(), "possible native FEL keeps its audio policy");
+            assert!(
+                muxed_catalog_audio_claim(
+                    &source,
+                    &native_fel_caps,
+                    Some(index),
+                    0,
+                    false,
+                    Some((true, true)),
+                    true,
+                )
+                .expect("conversion caps")
+                .is_none(),
+                "possible native FEL keeps its audio policy"
+            );
             super::preparation::retain_prepared_audio_caps(
-                &mut retained_caps, &request, claim, Some(0), 0,
+                &mut retained_caps,
+                &request,
+                claim,
+                Some(0),
+                0,
             );
             assert!(!retained_caps.audio.iter().any(|name| name == codec));
         }
@@ -7304,8 +7370,13 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
             use plurx_core::playback::audio::{resolve_audio, AudioRoute};
             let mut persisted = request.clone();
             let encoded = resolve_audio(
-                source.audio_streams.iter().find(|stream| stream.index == index),
-                &profile, AudioRoute::RollingHls, 0,
+                source
+                    .audio_streams
+                    .iter()
+                    .find(|stream| stream.index == index),
+                &profile,
+                AudioRoute::RollingHls,
+                0,
             );
             assert!(encoded.transcodes());
             persisted.seal_rolling_delivery(
@@ -7313,9 +7384,9 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
                 SessionKind::Transcode { height: 720 },
                 Some(encoded.clone()),
             );
-            let recovered: crate::transcode::SessionRequest = serde_json::from_value(
-                serde_json::to_value(persisted).expect("recipe JSON"),
-            ).expect("reopen recipe");
+            let recovered: crate::transcode::SessionRequest =
+                serde_json::from_value(serde_json::to_value(persisted).expect("recipe JSON"))
+                    .expect("reopen recipe");
             assert!(recovered.audio_claim.is_none());
             assert_eq!(recovered.audio_delivery, Some(encoded));
         }
@@ -7323,7 +7394,10 @@ fn muxed_hls_copy_catalog_and_create_freeze_the_same_selected_audio() {
             request.kind = SessionKind::Transcode { height: 720 };
             request.audio_delivery = None;
             reconcile_request_audio(Some(&source), &mut request);
-            assert!(request.audio_claim.is_none(), "marker-only claims leave no encoded wrapper");
+            assert!(
+                request.audio_claim.is_none(),
+                "marker-only claims leave no encoded wrapper"
+            );
         }
     }
 }
@@ -7338,11 +7412,13 @@ fn dolby_vision_conversion_preserves_qualified_audio_on_muxed_hls() {
         sample_rate: Some(48_000),
         ..Default::default()
     }];
-    let qualified = caps_v2(r#"{"v":2,"audio":["aac"],
+    let qualified = caps_v2(
+        r#"{"v":2,"audio":["aac"],
         "transports":["hls","hls-split-av-v1"],"hls_hevc_sample_entries":["hvc1"],
         "hls_audio_sample_entries":["mlpa"],"hls_audio_sinks":[{
             "codec":"truehd","max_channels":8,"passthrough":true,"sample_rates_hz":[48000]
-        }]}"#);
+        }]}"#,
+    );
     let mut unqualified = qualified.clone();
     unqualified.hls_audio_sinks[0].max_channels = 6;
     let mut native_fel = qualified.clone();
@@ -7360,20 +7436,79 @@ fn dolby_vision_conversion_preserves_qualified_audio_on_muxed_hls() {
         (unqualified, None, None, None, 0, false, false),
         // The worker starts native FEL only on an effective native transport.
         (native_fel.clone(), None, None, None, 0, false, true),
-        (native_fel.clone(), Some("Native"), None, None, 0, false, true),
+        (
+            native_fel.clone(),
+            Some("Native"),
+            None,
+            None,
+            0,
+            false,
+            true,
+        ),
         (native_fel.clone(), Some("mpv"), None, None, 0, false, true),
-        (native_fel.clone(), Some("native"), None, None, 0, true, false),
-        (native_fel.clone(), Some("native"), None, Some(true), 0, true, false),
+        (
+            native_fel.clone(),
+            Some("native"),
+            None,
+            None,
+            0,
+            true,
+            false,
+        ),
+        (
+            native_fel.clone(),
+            Some("native"),
+            None,
+            Some(true),
+            0,
+            true,
+            false,
+        ),
         // A split-capable client's explicit muxed retry.
-        (native_fel.clone(), Some("native"), None, Some(false), 0, false, true),
+        (
+            native_fel.clone(),
+            Some("native"),
+            None,
+            Some(false),
+            0,
+            false,
+            true,
+        ),
         // A manual quality start is never native FEL.
-        (native_fel, Some("native"), Some(false), None, 0, false, true),
-        (tokenless.clone(), Some("native"), None, None, 0, true, false),
-        (tokenless.clone(), Some("native"), None, Some(false), 0, true, false),
+        (
+            native_fel,
+            Some("native"),
+            Some(false),
+            None,
+            0,
+            false,
+            true,
+        ),
+        (
+            tokenless.clone(),
+            Some("native"),
+            None,
+            None,
+            0,
+            true,
+            false,
+        ),
+        (
+            tokenless.clone(),
+            Some("native"),
+            None,
+            Some(false),
+            0,
+            true,
+            false,
+        ),
         (tokenless, Some("native"), Some(false), None, 0, false, true),
     ] {
-        let case = format!("{transport:?} auto={quality_auto:?} split={split_audio:?} \
-            offset={offset_ms} split_token={}", caps.plays_split_av());
+        let case = format!(
+            "{transport:?} auto={quality_auto:?} split={split_audio:?} \
+            offset={offset_ms} split_token={}",
+            caps.plays_split_av()
+        );
         let review = PlanReview {
             preserve_dolby_vision: true,
             convert_dolby_vision: true,
@@ -7396,18 +7531,34 @@ fn dolby_vision_conversion_preserves_qualified_audio_on_muxed_hls() {
             // The decision preview asks for the automatic default start and
             // reads an omitted transport as possibly native (stream.rs).
             let decision_claim = muxed_catalog_audio_claim(
-                &source, &caps, Some(0), offset_ms, caps.plays_split_av(), scope,
+                &source,
+                &caps,
+                Some(0),
+                offset_ms,
+                caps.plays_split_av(),
+                scope,
                 crate::transcode::native_fel_eligible(
-                    &caps, Some(transport.unwrap_or("native")), true, caps.plays_split_av(),
+                    &caps,
+                    Some(transport.unwrap_or("native")),
+                    true,
+                    caps.plays_split_av(),
                 ),
-            ).expect("valid audio caps");
+            )
+            .expect("valid audio caps");
             if transport.is_some() || !caps.accepts_in_band_hevc_hls() {
                 assert_eq!(decision_claim, catalog.audio_claim, "{case}");
             }
             // The preview never promises a copy that create does not plan.
             assert!(
-                decision_claim.as_ref().and_then(|claim| claim.muxed_copy.as_ref()).is_none()
-                    || catalog.audio_claim.as_ref().and_then(|claim| claim.muxed_copy.as_ref()).is_some(),
+                decision_claim
+                    .as_ref()
+                    .and_then(|claim| claim.muxed_copy.as_ref())
+                    .is_none()
+                    || catalog
+                        .audio_claim
+                        .as_ref()
+                        .and_then(|claim| claim.muxed_copy.as_ref())
+                        .is_some(),
                 "{case}",
             );
         }
@@ -7421,7 +7572,11 @@ fn dolby_vision_conversion_preserves_qualified_audio_on_muxed_hls() {
             Some(&plurx_core::playback::DeviceProfile::from_caps_v2(&caps)),
             &mut request,
         );
-        assert_eq!(request.kind.copy_contract(), catalog.copy_contract, "{case}");
+        assert_eq!(
+            request.kind.copy_contract(),
+            catalog.copy_contract,
+            "{case}"
+        );
         assert_eq!(request.split_audio, split_requested && !copies, "{case}");
         // The worker's own admission, on the reconciled request, agrees with
         // the carrier planning chose.
@@ -7436,9 +7591,10 @@ fn dolby_vision_conversion_preserves_qualified_audio_on_muxed_hls() {
             "{case}",
         );
         assert_eq!(
-            request.audio_delivery.as_ref().and_then(
-                plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec,
-            ),
+            request
+                .audio_delivery
+                .as_ref()
+                .and_then(plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec,),
             copies.then_some("truehd"),
             "{case}",
         );
@@ -7449,9 +7605,11 @@ fn dolby_vision_conversion_preserves_qualified_audio_on_muxed_hls() {
 fn muxed_hls_fingerprint_uses_client_evidence_before_track_resolution() {
     use plurx_core::playback_principal::PlaybackPrincipal;
     let principal = PlaybackPrincipal::LocalUser { user_id: 1 };
-    let caps = caps_v2(r#"{"v":2,"audio":["aac","truehd","dts"],
+    let caps = caps_v2(
+        r#"{"v":2,"audio":["aac","truehd","dts"],
         "audio_sinks":[{"codec":"aac","max_channels":2,"sample_rates_hz":[48000]}],
-        "hls_audio_sample_entries":["mlpa","mp4a.A9"]}"#);
+        "hls_audio_sample_entries":["mlpa","mp4a.A9"]}"#,
+    );
     let make_body = |caps| CreateSession {
         copy: Some(true),
         preserve_dolby_vision: Some(true),
@@ -7459,17 +7617,23 @@ fn muxed_hls_fingerprint_uses_client_evidence_before_track_resolution() {
         transport: Some("native".into()),
         ..bare_create()
     };
-    let before = make_body(caps.clone()).muxed_audio_intent().expect("client authority");
+    let before = make_body(caps.clone())
+        .muxed_audio_intent()
+        .expect("client authority");
     let mut equivalent = caps.clone();
     equivalent.hls_audio_sample_entries.reverse();
     equivalent.audio.reverse();
-    assert_eq!(make_body(equivalent).muxed_audio_intent(), Some(before.clone()));
+    assert_eq!(
+        make_body(equivalent).muxed_audio_intent(),
+        Some(before.clone())
+    );
 
     let mut request = make_body(caps.clone()).into_request(7, 2160);
     request.audio_claim = plurx_core::playback::audio::AudioClaim::from_caps(&caps)
         .expect("valid ordinary audio capabilities");
     request.audio_index = Some(0);
-    let fingerprint = request.durable_intent_fingerprint_with_muxed_audio(&principal, None, &before);
+    let fingerprint =
+        request.durable_intent_fingerprint_with_muxed_audio(&principal, None, &before);
     request.audio_index = Some(4);
     assert_eq!(
         request.durable_intent_fingerprint_with_muxed_audio(&principal, None, &before),
@@ -7483,24 +7647,39 @@ fn muxed_hls_fingerprint_uses_client_evidence_before_track_resolution() {
     );
     let mut carrier_caps = caps.clone();
     carrier_caps.hls_hevc_sample_entries = Some(vec!["hvc1".into()]);
-    assert_eq!(make_body(carrier_caps.clone()).muxed_audio_intent(), Some(before));
+    assert_eq!(
+        make_body(carrier_caps.clone()).muxed_audio_intent(),
+        Some(before)
+    );
     carrier_caps.hls_hevc_sample_entries = Some(vec!["hvc1".into(), "hev1".into()]);
-    let native_fel = make_body(carrier_caps.clone()).muxed_audio_intent().expect("native FEL authority");
+    let native_fel = make_body(carrier_caps.clone())
+        .muxed_audio_intent()
+        .expect("native FEL authority");
     assert_ne!(
         request.durable_intent_fingerprint_with_muxed_audio(&principal, None, &native_fel),
         fingerprint,
         "an in-band HEVC claim can change which soundtrack carrier is used",
     );
     carrier_caps.hls_hevc_sample_entries = Some(vec!["hev1".into(), "hvc1".into()]);
-    assert_eq!(make_body(carrier_caps).muxed_audio_intent(), Some(native_fel));
+    assert_eq!(
+        make_body(carrier_caps).muxed_audio_intent(),
+        Some(native_fel)
+    );
     let mut changed = caps;
     changed.audio.retain(|codec| codec != "truehd");
-    let changed = make_body(changed).muxed_audio_intent().expect("changed authority");
+    let changed = make_body(changed)
+        .muxed_audio_intent()
+        .expect("changed authority");
     assert_ne!(
         request.durable_intent_fingerprint_with_muxed_audio(&principal, None, &changed),
         fingerprint,
     );
-    assert!(CreateSession { copy: Some(true), ..bare_create() }.muxed_audio_intent().is_none());
+    assert!(CreateSession {
+        copy: Some(true),
+        ..bare_create()
+    }
+    .muxed_audio_intent()
+    .is_none());
 }
 
 /// Compare actual emitted IDs across decision discovery (no retained Copy
@@ -7699,23 +7878,23 @@ async fn ordinary_decision_and_create_catalogs_share_selected_audio_identity() {
             )
             .await;
         let advertised = decision
-            .candidates
+            .candidates_for_test()
             .iter()
             .find(|row| row.route == CandidateRoute::Remux)
             .unwrap_or_else(|| {
                 panic!(
                     "{label}: decision Copy absent: {:?}",
-                    decision.selected_unavailable
+                    decision.selected_unavailable_for_test()
                 )
             });
         let created = creation
-            .candidates
+            .candidates_for_test()
             .iter()
             .find(|row| row.route == CandidateRoute::Remux)
             .unwrap_or_else(|| {
                 panic!(
                     "{label}: create Copy absent: {:?}",
-                    creation.selected_unavailable
+                    creation.selected_unavailable_for_test()
                 )
             });
         assert!(
@@ -7742,7 +7921,10 @@ async fn ordinary_decision_and_create_catalogs_share_selected_audio_identity() {
             let stale = first_selection.expect("alternate candidate");
             assert_ne!(stale, created.id);
             assert!(
-                creation.candidates.iter().all(|row| row.id != stale),
+                creation
+                    .candidates_for_test()
+                    .iter()
+                    .all(|row| row.id != stale),
                 "a different selected audio ID must not alias the current catalog"
             );
         }
@@ -8706,7 +8888,7 @@ mod delivered_plan_note_tests {
             &ordinary_candidate,
         )));
         let mut context = TranscodeManager::candidate_context(&candidate);
-        context.display_target = target;
+        context.set_display_target_for_test(target);
         context.display_target_note = Some(note.clone());
         context.ordinary_request = Some(Box::new(ordinary.clone()));
         let mut processed = ordinary.clone();
@@ -8747,7 +8929,7 @@ mod delivered_plan_note_tests {
             .candidate_context
             .as_ref()
             .expect("qualified context");
-        let frozen = context.display_target;
+        let frozen = context.display_target_for_test();
         // Dispatch restores the exact ordinary request retained by qualification.
         let delivered = context
             .ordinary_request
@@ -8760,7 +8942,8 @@ mod delivered_plan_note_tests {
             vec![target_note]
         );
         assert_eq!(
-            context.display_target, frozen,
+            context.display_target_for_test(),
+            frozen,
             "reporting cannot change the target"
         );
     }
@@ -8772,7 +8955,7 @@ mod delivered_plan_note_tests {
             .candidate_context
             .as_mut()
             .expect("qualified context");
-        context.display_target = None;
+        context.set_display_target_for_test(None);
         let explanation = "display peak unavailable; the master grade is sent".to_owned();
         context.display_target_note = Some(explanation.clone());
         let notes = vec!["ordinary negotiated plan".to_owned()];
@@ -8899,8 +9082,8 @@ async fn auto_transcode_selects_an_executable_route_before_normalization() {
 async fn qualified_auto_copy_rebinds_the_incumbent_with_muxed_hls() {
     use super::preparation;
     use crate::playback_control::{
-        ClientSelection, CodecPolicy, DynamicRangePolicy, QualitySelection,
-        SubtitleMode, SubtitleSelection,
+        ClientSelection, CodecPolicy, DynamicRangePolicy, QualitySelection, SubtitleMode,
+        SubtitleSelection,
     };
     use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
     use plurx_core::playback::candidate::CandidateRoute;
@@ -9027,7 +9210,8 @@ async fn qualified_auto_copy_rebinds_the_incumbent_with_muxed_hls() {
     let predecessor: RemoteStartRequest =
         serde_json::from_str(&route.recipe_json).expect("parse durable route");
     assert!(predecessor.request.candidate_context.is_none());
-    let delivered = crate::media_sessions::effective_selection_from_recipe(&predecessor, 2160, None);
+    let delivered =
+        crate::media_sessions::effective_selection_from_recipe(&predecessor, 2160, None);
     let mut selection = ClientSelection {
         quality: QualitySelection::Auto {
             height: None,
@@ -9106,17 +9290,23 @@ fn a_library_channel_binds_its_sealed_recipe_before_activation() {
     let bind = |stage: &str| {
         format!("record_channel_session_recipe(&state,user.id,&request_claim_id,&incarnation_id,&recipe_json,RecipeStage::{stage}).await?;")
     };
-    let early = body.find(&bind("Purpose")).expect("the purpose is recorded before placement");
+    let early = body
+        .find(&bind("Purpose"))
+        .expect("the purpose is recorded before placement");
     let placement = body
         .find("letplacement_deadline=crate::media_pool::create_stage_deadline(START_DEADLINE);")
         .expect("placement");
-    assert!(early < placement, "the purpose is durable before any producer attaches");
+    assert!(
+        early < placement,
+        "the purpose is durable before any producer attaches"
+    );
     let sealed = body
         .rfind("recipe_json=selected.selected_recipe_json.clone();")
         .expect("the last recipe rewrite");
-    let rebind = body[sealed..].find(&bind("Sealed")).map(|at| sealed + at).expect(
-        "the sealed recipe is bound to the claim after its last rewrite",
-    );
+    let rebind = body[sealed..]
+        .find(&bind("Sealed"))
+        .map(|at| sealed + at)
+        .expect("the sealed recipe is bound to the claim after its last rewrite");
     let activation = body
         .find("letactivation=MediaSessionActivation{")
         .expect("the activation");

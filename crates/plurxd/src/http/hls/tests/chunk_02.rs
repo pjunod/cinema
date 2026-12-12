@@ -1,3 +1,5 @@
+use plurxd_media::subtitle_window_owners as subtitle_windows;
+
 #[test]
 fn public_playback_ids_and_segment_ranges_are_bounded() {
     assert!(valid_playback_id("player-a"));
@@ -399,11 +401,15 @@ async fn stored_whole_track_skips_window_warm() {
         crate::subtitle_source::representation_file_name(0, RepresentationFormat::Webvtt, &sha256)
             .expect("name");
     std::fs::write(local.join(&name), bytes).expect("stored VTT");
-    crate::subtitle_source::testing::write_manifest(
-        &root,
-        file.id,
-        crate::subtitle_source::testing::stamp_of(&file.path),
-        vec![TrackEntry {
+    use plurxd_media::subtitle_source_storage::{
+        source_stamp, write_manifest_atomic, Manifest, MANIFEST_VERSION,
+    };
+    let manifest = Manifest {
+        version: MANIFEST_VERSION,
+        file_id: file.id,
+        source: source_stamp(&std::fs::metadata(&file.path).expect("source")),
+        ordinals: vec![0],
+        tracks: vec![TrackEntry {
             ordinal: 0,
             kind: TrackKind::Text,
             representations: vec![RepresentationEntry {
@@ -420,7 +426,10 @@ async fn stored_whole_track_skips_window_warm() {
             file: None,
             sha256: None,
         }],
-    );
+    };
+    write_manifest_atomic(&local, &manifest)
+        .await
+        .expect("write manifest");
 
     let response = subtitle_vtt_local_before(
         &fixture.state,
@@ -956,7 +965,7 @@ mod seek_coalescing {
             .expect("the storm settled somewhere");
         let final_anchor =
             crate::subtitles::window_anchor_seconds(settled.anchor_ms / 1_000, window_seconds);
-        let owned = crate::subtitles::owned_window_for_test(session_id)
+        let owned = subtitle_windows::owned_window_for_test(session_id)
             .expect("the settled destination is still being extracted");
         assert_eq!(
             owned.0, final_anchor,
@@ -975,7 +984,7 @@ mod seek_coalescing {
             "and never had two extractors running at once during it"
         );
         assert_eq!(
-            crate::subtitles::peak_window_flights_for_test(session_id),
+            subtitle_windows::peak_window_flights_for_test(session_id),
             1,
             "nor two flights, which is the wider span the settlement wait \
                      exists to keep from overlapping — a displaced flight is still \
@@ -1082,7 +1091,7 @@ mod seek_coalescing {
         // Release the whole-track producer last: publishing it prunes the
         // matching windows, which would erase the evidence above.
         source.whole_release.add_permits(4);
-        crate::subtitles::release_session_window(session_id).await;
+        subtitle_windows::release_session_window(session_id).await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while !matches!(
                 crate::subtitles::read_cached_vtt(&fixture.state.subs_dir, &file, 0).await,
@@ -1321,7 +1330,7 @@ mod seek_coalescing {
         );
         assert_eq!(count(), 1, "none of those started anything");
         assert_eq!(
-            crate::subtitles::owned_window_for_test(session_id)
+            subtitle_windows::owned_window_for_test(session_id)
                 .expect("the flight is kept")
                 .0,
             600
@@ -1331,28 +1340,28 @@ mod seek_coalescing {
         running().await;
         assert_eq!(count(), 2);
         assert_eq!(
-            crate::subtitles::owned_window_for_test(session_id)
+            subtitle_windows::owned_window_for_test(session_id)
                 .expect("the successor owns the slot")
                 .0,
             900
         );
         assert_eq!(
-            crate::subtitles::peak_window_flights_for_test(session_id),
+            subtitle_windows::peak_window_flights_for_test(session_id),
             1,
             "the predecessor settled before the successor started"
         );
 
         // Session end fences the id: a request already on its way cannot
         // leave an extraction behind a playback that is gone.
-        crate::subtitles::release_session_window(session_id).await;
-        assert!(crate::subtitles::owned_window_for_test(session_id).is_none());
+        subtitle_windows::release_session_window(session_id).await;
+        assert!(subtitle_windows::owned_window_for_test(session_id).is_none());
         assert!(
             !warm(Some(9), 1_200).await,
             "a released session starts nothing, however new its authority"
         );
         assert_eq!(count(), 2);
 
-        crate::subtitles::clear_release_fence_for_test(session_id);
+        subtitle_windows::clear_release_fence_for_test(session_id);
         assert!(
             warm(Some(9), 1_200).await,
             "and gets its bridge back once the fence lapses"
@@ -1361,7 +1370,7 @@ mod seek_coalescing {
         assert_eq!(count(), 3);
 
         hold.add_permits(8);
-        crate::subtitles::release_session_window(session_id).await;
+        subtitle_windows::release_session_window(session_id).await;
     }
 
     /// Abandoning a window stops the flight and leaves the session able to
@@ -1426,20 +1435,20 @@ mod seek_coalescing {
 
         assert!(warm(Some(5), 600).await, "a first claim starts a flight");
         running().await;
-        let flight = crate::subtitles::session_window_flight(session_id)
+        let flight = subtitle_windows::session_window_flight(session_id)
             .expect("the flight is named while it is live");
 
         // A stale identity names nothing: the live flight is untouched.
-        crate::subtitles::abandon_session_window(session_id, flight.wrapping_add(1)).await;
+        subtitle_windows::abandon_session_window(session_id, flight.wrapping_add(1)).await;
         assert_eq!(
-            crate::subtitles::session_window_flight(session_id),
+            subtitle_windows::session_window_flight(session_id),
             Some(flight),
             "an identity that is not this flight's stops nothing"
         );
 
-        crate::subtitles::abandon_session_window(session_id, flight).await;
+        subtitle_windows::abandon_session_window(session_id, flight).await;
         assert!(
-            crate::subtitles::owned_window_for_test(session_id).is_none(),
+            subtitle_windows::owned_window_for_test(session_id).is_none(),
             "the named flight is stopped and settled"
         );
 
@@ -1452,19 +1461,19 @@ mod seek_coalescing {
         );
         running().await;
         assert_eq!(
-            crate::subtitles::owned_window_for_test(session_id)
+            subtitle_windows::owned_window_for_test(session_id)
                 .expect("the replacement owns the slot")
                 .0,
             900
         );
         assert_eq!(
-            crate::subtitles::peak_window_flights_for_test(session_id),
+            subtitle_windows::peak_window_flights_for_test(session_id),
             1,
             "and the abandoned flight settled before the replacement started"
         );
 
         hold.add_permits(8);
-        crate::subtitles::release_session_window(session_id).await;
+        subtitle_windows::release_session_window(session_id).await;
     }
 
     /// A first play with no authority is displaced by the first request
@@ -1505,18 +1514,18 @@ mod seek_coalescing {
         assert!(warm(None, 300).await);
         assert!(warm(Some(1), 600).await, "an authority outranks none");
         assert_eq!(
-            crate::subtitles::owned_window_for_test(session_id)
+            subtitle_windows::owned_window_for_test(session_id)
                 .expect("the successor owns the slot")
                 .0,
             600
         );
         assert_eq!(
-            crate::subtitles::peak_window_flights_for_test(session_id),
+            subtitle_windows::peak_window_flights_for_test(session_id),
             1
         );
 
         hold.add_permits(4);
-        crate::subtitles::release_session_window(session_id).await;
+        subtitle_windows::release_session_window(session_id).await;
     }
 
     /// Terminal retirement releases the owner through the production path,
@@ -1531,7 +1540,7 @@ mod seek_coalescing {
         let response = subtitle_segment(&fixture.state, session_id, 3, source.as_ref()).await;
         assert_eq!(response.status(), StatusCode::OK);
         producer_started(source.as_ref()).await;
-        assert!(crate::subtitles::owned_window_for_test(session_id).is_some());
+        assert!(subtitle_windows::owned_window_for_test(session_id).is_some());
 
         assert!(
             fixture
@@ -1542,7 +1551,7 @@ mod seek_coalescing {
             "the fixture session retires"
         );
         assert!(
-            crate::subtitles::owned_window_for_test(session_id).is_none(),
+            subtitle_windows::owned_window_for_test(session_id).is_none(),
             "terminal retirement released the window owner"
         );
         assert_eq!(
@@ -1620,13 +1629,13 @@ mod seek_coalescing {
         assert_eq!(response.status(), StatusCode::OK);
         producer_started(source.as_ref()).await;
         assert_eq!(source.window_runs(), 1);
-        let owned = crate::subtitles::owned_window_for_test(session_id)
+        let owned = subtitle_windows::owned_window_for_test(session_id)
             .expect("the first play owns its flight");
         assert_eq!(owned.2, None, "with no ordering fact behind it");
 
         source.release.add_permits(2);
         source.whole_release.add_permits(2);
-        crate::subtitles::release_session_window(session_id).await;
+        subtitle_windows::release_session_window(session_id).await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while !matches!(
                 crate::subtitles::read_cached_vtt(&fixture.state.subs_dir, &file, 0).await,
@@ -1676,7 +1685,7 @@ mod seek_coalescing {
                 subtitle_segment(&fixture.state, session_id, segment, source.as_ref()).await;
             assert_eq!(response.status(), StatusCode::OK);
             producer_started(source.as_ref()).await;
-            let owned = crate::subtitles::owned_window_for_test(session_id)
+            let owned = subtitle_windows::owned_window_for_test(session_id)
                 .expect("the current destination is owned");
             assert_eq!(owned.0, segment * SEGMENT_SECONDS);
             assert_eq!(source.live_window_producers(), 1);
@@ -1703,7 +1712,7 @@ mod seek_coalescing {
             "a different anchor without newer authority starts nothing"
         );
         assert_eq!(
-            crate::subtitles::owned_window_for_test(session_id)
+            subtitle_windows::owned_window_for_test(session_id)
                 .expect("the live flight is kept")
                 .0,
             9 * SEGMENT_SECONDS
@@ -1711,8 +1720,8 @@ mod seek_coalescing {
 
         // Session end releases the owner, and does it by waiting for the
         // real producer rather than by dropping a handle.
-        crate::subtitles::release_session_window(session_id).await;
-        assert!(crate::subtitles::owned_window_for_test(session_id).is_none());
+        subtitle_windows::release_session_window(session_id).await;
+        assert!(subtitle_windows::owned_window_for_test(session_id).is_none());
         assert_eq!(
             source.live_window_producers(),
             0,
@@ -1792,7 +1801,7 @@ mod seek_coalescing {
             0,
             "no window is started for a destination the client already left"
         );
-        assert!(crate::subtitles::owned_window_for_test(session_id).is_none());
+        assert!(subtitle_windows::owned_window_for_test(session_id).is_none());
 
         source.whole_release.add_permits(2);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1879,7 +1888,7 @@ mod seek_coalescing {
             1,
             "waiting for a live flight starts no second extraction"
         );
-        crate::subtitles::release_session_window(wait_session).await;
+        subtitle_windows::release_session_window(wait_session).await;
     }
 
     /// The other half of the bound: a live flight that does *not* publish is
@@ -1925,7 +1934,7 @@ mod seek_coalescing {
         // The fixture producer is parked on a zero-permit semaphore, so
         // without this its flight and warmup entry outlive the test in the
         // process-global registries.
-        crate::subtitles::release_session_window(timeout_session).await;
+        subtitle_windows::release_session_window(timeout_session).await;
     }
 
     /// A terminal caption failure must not become a media transport failure.
@@ -1967,7 +1976,7 @@ mod seek_coalescing {
             crate::subtitles::SidecarState::Failed,
             "transport success must not erase the failure observed by control"
         );
-        crate::subtitles::release_session_window(memo_session).await;
+        subtitle_windows::release_session_window(memo_session).await;
         crate::subtitles::forget_whole_track_failure_for_test(&fixture.state.subs_dir, &file, 0)
             .await;
     }

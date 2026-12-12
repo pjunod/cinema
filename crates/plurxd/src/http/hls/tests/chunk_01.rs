@@ -866,7 +866,7 @@ fn sample_effective_selection() -> crate::playback_control::EffectiveSelection {
 const NOW_MS: i64 = 1_756_400_000_000;
 use crate::transcode::HlsDeliveryFixture;
 use crate::transcode::session_description::session_delivered_dolby_vision_profile;
-use crate::transcode::subtitle_names::*;
+use crate::subtitle_names::*;
 use plurx_core::domain::SubtitleStream;
 use http_body_util::BodyExt;
 use std::time::Duration;
@@ -3114,7 +3114,12 @@ async fn passive_vod_owner_loop_retains_dormant_route_and_http_terminal_fences_e
     );
     assert_eq!(route.owner_epoch, 1);
     assert!(
-        vod.passive_presence(&id, "user", "passive-owner-player", "passive-owner-request")
+        vod.passive_presence_for_test(
+            &id,
+            "user",
+            "passive-owner-player",
+            "passive-owner-request",
+        )
             .await
     );
     assert_eq!(vod.active_sessions().await, 0);
@@ -3136,7 +3141,12 @@ async fn passive_vod_owner_loop_retains_dormant_route_and_http_terminal_fences_e
     .await
     .expect("expired grant settles through real owner loop");
     assert!(
-        !vod.passive_presence(&id, "user", "passive-owner-player", "passive-owner-request")
+        !vod.passive_presence_for_test(
+            &id,
+            "user",
+            "passive-owner-player",
+            "passive-owner-request",
+        )
             .await
     );
     assert!(matches!(

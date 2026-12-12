@@ -203,7 +203,7 @@ pub(crate) fn advisory_deadline() -> tokio::time::Instant {
 }
 
 pub(crate) use crate::media_sessions::source_link_identity::{
-    with_decision_source_link, SourceIdentityMiss, SourceLinkIdentity,
+    with_decision_source_link, SourceLinkIdentity,
 };
 
 /// One candidate's binding. Fences the source each call, so a caller that
@@ -1439,16 +1439,15 @@ mod tests {
             dispatch_supported: true,
             candidate,
         };
-        let proof = MeasuredCandidateOutput {
+        let proof = MeasuredCandidateOutput::complete_for_test(
             candidate_id,
             recipe_digest,
-            route: local.candidate.route,
-            artifact_id: "retained-artifact".into(),
-            output_identity: "measured-output".into(),
-            qualification: "complete_full_mux_rfc8216_v1",
-            average_bps: 1000,
-            peak_bps: 1800,
-        };
+            local.candidate.route,
+            "retained-artifact".into(),
+            "measured-output".into(),
+            1000,
+            1800,
+        );
         let previous =
             project_measured_outputs("local", [proof.clone()], std::slice::from_ref(&local), None);
         let carried = project_measured_outputs(
@@ -1519,16 +1518,15 @@ mod tests {
         let output = |codec: &str, canonical_audio| CatalogMeasuredOutput {
             audio_identity: audio(codec).byte_identity(),
             canonical_audio,
-            output: MeasuredCandidateOutput {
+            output: MeasuredCandidateOutput::complete_for_test(
                 candidate_id,
                 recipe_digest,
-                route: CandidateRoute::Remux,
-                artifact_id: codec.into(),
-                output_identity: codec.into(),
-                qualification: "complete_full_mux_rfc8216_v1",
-                average_bps: 1000,
-                peak_bps: 1800,
-            },
+                CandidateRoute::Remux,
+                codec.into(),
+                codec.into(),
+                1000,
+                1800,
+            ),
         };
         let mut catalog = QualityCatalogResult {
             candidates: vec![WorkerQualityCandidate {
@@ -1575,7 +1573,8 @@ mod tests {
             serde_json::to_value(legacy).expect("encoded legacy response")
         );
         assert_eq!(
-            project(&catalog, &request, None).expect("canonical audio receipt")[0].artifact_id,
+            project(&catalog, &request, None).expect("canonical audio receipt")[0]
+                .artifact_id_for_test(),
             "aac"
         );
         let late_delivery = audio("eac3");
@@ -1591,7 +1590,7 @@ mod tests {
             .push(output("eac3", false));
         assert_eq!(
             project(&catalog, &request, Some(&late_delivery)).expect("new discovery receipt")[0]
-                .artifact_id,
+                .artifact_id_for_test(),
             "eac3"
         );
         request.kind = crate::transcode::SessionKind::Transcode { height: 720 };
@@ -3012,16 +3011,15 @@ mod tests {
             complete_cache: false,
             sustainable: true,
         };
-        let output = crate::vodserve::retained::MeasuredCandidateOutput {
-            candidate_id: original.id,
-            recipe_digest: digest,
-            route: original.route,
-            artifact_id: uuid::Uuid::new_v4().to_string(),
-            output_identity: "a".repeat(64),
-            qualification: "complete_full_mux_rfc8216_v1",
-            average_bps: 12_000_000,
-            peak_bps: 20_000_000,
-        };
+        let output = crate::vodserve::retained::MeasuredCandidateOutput::complete_for_test(
+            original.id,
+            digest,
+            original.route,
+            uuid::Uuid::new_v4().to_string(),
+            "a".repeat(64),
+            12_000_000,
+            20_000_000,
+        );
         assert!(
             unknown_stageable_original(&original, &[]),
             "source average is not whole-output peak"
@@ -3089,16 +3087,15 @@ mod tests {
             !measured_margin(&candidate, 30_000_000, &[]),
             "planned/cache fields do not prove wire cost"
         );
-        let mut output = crate::vodserve::retained::MeasuredCandidateOutput {
-            candidate_id: candidate.id,
-            recipe_digest: digest,
-            route: candidate.route,
-            artifact_id: "00000000-0000-0000-0000-000000000001".to_owned(),
-            output_identity: "a".repeat(64),
-            qualification: "complete_full_mux_rfc8216_v1",
-            average_bps: 12_000_000,
-            peak_bps: 14_000_000,
-        };
+        let mut output = crate::vodserve::retained::MeasuredCandidateOutput::complete_for_test(
+            candidate.id,
+            digest,
+            candidate.route,
+            "00000000-0000-0000-0000-000000000001".to_owned(),
+            "a".repeat(64),
+            12_000_000,
+            14_000_000,
+        );
         assert!(measured_margin(&candidate, 30_000_000, &[output.clone()]));
         output.peak_bps = 20_000_000;
         assert!(!measured_margin(&candidate, 30_000_000, &[output.clone()]));

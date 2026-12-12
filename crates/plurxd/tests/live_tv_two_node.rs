@@ -689,7 +689,7 @@ impl Cluster {
     }
 }
 
-const LISTED_SEGMENTS: usize = 24; // MAX_LISTED_SEGMENTS in crates/plurxd/src/live_tv.rs
+const LISTED_SEGMENTS: usize = 24; // MAX_LISTED_SEGMENTS in crates/plurxd-media-core/src/live_tv.rs
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ingress_relays_a_capability_it_does_not_own_and_never_takes_the_tuner_over() {

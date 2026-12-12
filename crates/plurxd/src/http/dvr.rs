@@ -2147,20 +2147,7 @@ mod visibility_tests {
                 guide_number: "7.1".into(),
                 name: "WABC".into(),
             },
-            &LiveTvProgramme {
-                start: 1_789_000_800,
-                end: 1_789_002_600,
-                title: "Kitchen Table".into(),
-                episode_title: None,
-                episode: None,
-                synopsis: None,
-                image_url: None,
-                original_air_date: None,
-                series_id: None,
-                programme_id: None,
-                is_new: None,
-                filters: Vec::new(),
-            },
+            &LiveTvProgramme::for_test(1_789_000_800, 1_789_002_600, "Kitchen Table".into()),
             DvrOrigin::Manual,
             None,
             Some(1),
@@ -2174,24 +2161,26 @@ mod visibility_tests {
     }
 
     fn observation(last_write_age_ms: Option<u64>) -> crate::live_tv::dvr::DvrCaptureObservation {
-        crate::live_tv::dvr::DvrCaptureObservation {
-            recording_id: "recording".into(),
-            channel_id: "7.1".into(),
-            airing_start: 1_789_000_800,
-            owner_node_id: "node-a".into(),
-            config_generation: 4,
-            serving_generation: 2,
-            attempt: 1,
-            phase: "writing".into(),
-            observation_age_ms: 0,
-            last_write_age_ms,
-            first_write_at_ms: Some(1_789_000_000_000),
-            attempt_bytes_written: 4_096,
-            prior_attempt_bytes: Some(0),
-            write_bps: Some(2_048),
-            reason_code: None,
-            capture_service: None,
-        }
+        crate::live_tv::dvr::DvrCaptureObservation::for_test(
+            crate::live_tv::dvr::DvrCaptureObservationFixture {
+                recording_id: "recording".into(),
+                channel_id: "7.1".into(),
+                airing_start: 1_789_000_800,
+                owner_node_id: "node-a".into(),
+                config_generation: 4,
+                serving_generation: 2,
+                attempt: 1,
+                phase: "writing".into(),
+                observation_age_ms: 0,
+                last_write_age_ms,
+                first_write_at_ms: Some(1_789_000_000_000),
+                attempt_bytes_written: 4_096,
+                prior_attempt_bytes: Some(0),
+                write_bps: Some(2_048),
+                reason_code: None,
+                capture_service: None,
+            },
+        )
     }
 
     #[test]

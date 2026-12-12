@@ -116,6 +116,7 @@ pub use session_guard::*;
 // split: begin hls-create
 #[path = "hls/create.rs"]
 mod create;
+pub(crate) use create::PreparedSourcePlaybackResponse;
 pub use create::*;
 // split: end hls-create
 
@@ -200,7 +201,8 @@ pub(crate) use crate::subtitle_names;
 // split: end hls-subtitle-names
 
 // split: begin hls-playlist-text
-use crate::transcode::playlist_text::*;
+use crate::transcode::playlist_text::native_split_presentation;
+use plurxd_media::playlist_text::*;
 // split: end hls-playlist-text
 
 // split: begin hls-segment

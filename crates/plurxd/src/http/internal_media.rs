@@ -56,6 +56,7 @@ impl From<&AppState> for MediaPoolDeps {
             availability: Arc::clone(&state.availability),
             media_pool: Arc::clone(&state.media_pool),
             node_id: state.node_id.clone(),
+            build_label: crate::version::BUILD,
             app: &MediaPoolHttpHooks,
         }
     }
@@ -858,6 +859,7 @@ mod tests {
         assert_eq!(local.owner_id, runtime.owner().owner_id);
         let (headers, Json(advertised)) = advertised_snapshot(&state).await;
         assert_eq!(headers, private_no_store_headers());
+        assert_eq!(advertised.build, crate::version::BUILD);
         assert_eq!(advertised.adaptive_worker_quote, Some(local));
         // The same handler still refuses an unauthenticated caller.
         assert_eq!(

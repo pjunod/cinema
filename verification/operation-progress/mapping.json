@@ -343,11 +343,11 @@
       },
       {
         "table": "41 fragment admission try-only",
-        "source": "crates/plurxd/src/transcode/manager/construct.rs",
-        "anchor": "pub(crate) async fn admit_fragment(&self) -> Option<FragmentAdmission> {",
+        "source": "crates/plurxd-media-core/src/transcode/manager/construct.rs",
+        "anchor": "pub async fn admit_fragment(&self) -> Option<FragmentAdmission> {",
         "scope": "item",
         "item": "impl TranscodeManager > fn admit_fragment",
-        "item_sha256": "27448f16adc74b915213d294431f4746a32bb4c866a2ad858106eb51755051f0"
+        "item_sha256": "ef43f549903d2454201c2449284cf212a13c7a1bf6ef0179c0c0babab0f75425"
       },
       {
         "table": "42 daemon schedule loop no token",
@@ -991,7 +991,7 @@
       },
       {
         "table": "same-file dependency of admit_fragment: construct.rs fn admit_source_work",
-        "source": "crates/plurxd/src/transcode/manager/construct.rs",
+        "source": "crates/plurxd-media-core/src/transcode/manager/construct.rs",
         "anchor": "async fn admit_source_work(&self, threads: usize) -> Option<FragmentAdmission> {",
         "scope": "item",
         "item": "impl TranscodeManager > fn admit_source_work",

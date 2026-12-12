@@ -34,7 +34,7 @@ FFMPEG_VERSION = '8.1.3-Jellyfin'
 TEST_INPUTS = {
     'crates/plurxd/src/http/applied_route_inventory.rs',
     'crates/plurxd/src/http/stream/tests.rs',
-    'crates/plurxd/src/transcode/tests/chunk_05.rs',
+    'crates/plurxd-media-core/src/transcode/tests/chunk_05.rs',
 }
 # Reviewed clock/quality inputs still require exact hashes and affected-body witnesses.
 RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
@@ -49,47 +49,47 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
  'crates/plurx-core/src/store/fragment_index_cluster.rs',
  'crates/plurx-core/src/store/telemetry.rs',
  'crates/plurx-core/tests/store_contract.rs',
- 'crates/plurxd/src/copy_analysis/quarantine_tests.rs',
- 'crates/plurxd/src/copy_index_v3/tests.rs',
- 'crates/plurxd/src/fragindex.rs',
- 'crates/plurxd/src/fragindex/refit_acceptance_tests.rs',
- 'crates/plurxd/src/fragment_index_cluster.rs',
- 'crates/plurxd/src/source_fence.rs',
+ 'crates/plurxd-media-core/src/copy_analysis/quarantine_tests.rs',
+ 'crates/plurxd-media-core/src/copy_index_v3/tests.rs',
+ 'crates/plurxd-media-core/src/fragindex.rs',
+ 'crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs',
+ 'crates/plurxd-media-core/src/fragment_index_cluster.rs',
+ 'crates/plurxd-media-core/src/source_fence.rs',
  'crates/plurxd/src/http/browse.rs',
  'crates/plurxd-base/src/prodsched.rs',
- 'crates/plurxd/src/renditiondir.rs',
- 'crates/plurxd/src/subtitle_source.rs',
+ 'crates/plurxd-media-core/src/renditiondir.rs',
+ 'crates/plurxd-media-core/src/subtitle_source.rs',
  'crates/plurxd-base/src/titlestore.rs',
- 'crates/plurxd/src/vod/generation.rs',
- 'crates/plurxd/src/vod/serve/construct.rs',
- 'crates/plurxd/src/vod/session.rs',
- 'crates/plurxd/src/vod/tests/chunk_01.rs',
- 'crates/plurxd/src/vod/tests/chunk_03.rs',
- 'crates/plurxd/src/vodgen.rs',
+ 'crates/plurxd-media-core/src/vod/generation.rs',
+ 'crates/plurxd-media-core/src/vod/serve/construct.rs',
+ 'crates/plurxd-media-core/src/vod/session.rs',
+ 'crates/plurxd-media-core/src/vod/tests/chunk_01.rs',
+ 'crates/plurxd-media-core/src/vod/tests/chunk_03.rs',
+ 'crates/plurxd-media-core/src/vodgen.rs',
  'crates/plurx-core/src/store/background_jobs.rs',
  'crates/plurx-core/src/store/dv_title_jobs.rs',
  'crates/plurx-core/tests/store_contract/dv_title_jobs.rs',
- 'crates/plurxd/src/copyseg.rs',
- 'crates/plurxd/src/dv_runtime.rs',
- 'crates/plurxd/src/dv_segment.rs',
+ 'crates/plurxd-media-core/src/copyseg.rs',
+ 'crates/plurxd-media-core/src/dv_runtime.rs',
+ 'crates/plurxd-media-core/src/dv_segment.rs',
  'crates/plurxd/src/http/hls/preparation.rs',
  'crates/plurxd/src/http/hls/processed_upgrade.rs',
- 'crates/plurxd/src/source_probe/fel_qualification.rs',
- 'crates/plurxd/src/source_probe/title_work.rs',
- 'crates/plurxd/src/source_probe/title_work_tests.rs',
- 'crates/plurxd/src/transcode.rs',
- 'crates/plurxd/src/transcode/manager/construct.rs',
- 'crates/plurxd/src/transcode/manager/create.rs',
- 'crates/plurxd/src/transcode/manager/native_fel.rs',
- 'crates/plurxd/src/transcode/manager/processed_reuse_tests.rs',
- 'crates/plurxd/src/transcode/manager/publication.rs',
- 'crates/plurxd/src/transcode/manager/retained_recovery_tests.rs',
- 'crates/plurxd/src/transcode/manager/start.rs',
- 'crates/plurxd/src/transcode/pretranscode/source.rs',
- 'crates/plurxd/src/transcode/producer/prepublication_executor.rs',
- 'crates/plurxd/src/transcode/rolling/retention.rs',
- 'crates/plurxd/src/transcode/rolling/session.rs',
- 'crates/plurxd/src/transcode/tests/chunk_03.rs',
+ 'crates/plurxd-media-core/src/source_probe/fel_qualification.rs',
+ 'crates/plurxd-media-core/src/source_probe/title_work.rs',
+ 'crates/plurxd-media-core/src/source_probe/title_work_tests.rs',
+ 'crates/plurxd-media-core/src/transcode.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/construct.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/create.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/native_fel.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/publication.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/retained_recovery_tests.rs',
+ 'crates/plurxd-media-core/src/transcode/manager/start.rs',
+ 'crates/plurxd-media-core/src/transcode/pretranscode/source.rs',
+ 'crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs',
+ 'crates/plurxd-media-core/src/transcode/rolling/retention.rs',
+ 'crates/plurxd-media-core/src/transcode/rolling/session.rs',
+ 'crates/plurxd-media-core/src/transcode/tests/chunk_03.rs',
  'crates/plurxd/src/web/player/decode-tiers.js',
  'crates/plurxd/src/web/reader.js',
  'docs/performance/README.md',
@@ -177,9 +177,12 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # source root to the existing census and media I/O guard inputs.
 # Telemetry adds a receipt publisher and source roots for the same two guards.
 # rust_units.py updates only the playback cache path in a disk floor comment.
+# The S4 split adds the plurxd-media-core receipt to both workflows.
+# The upload uses its own crate key and path. Existing build and test steps,
+# historical binary IDs, source pairs and original run bindings stay fixed.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
- '.github/workflows/rust-units.yml': 'f229a0ec9ff477e9cde6602ca425422e94600f8dcbed3ab51d63fb3cfc03f438',
+ '.github/workflows/rust-units.yml': 'a521f839cb6db8875ca9cdf21d883e620e10790a383519b80ff602ecd8783609',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/rust_units.py': 'eac2e46f330f8d75205650a75e2c9b7a9ea09303e0630821c6683f121dcd8695'}
@@ -195,7 +198,9 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # select, shard, verdict and merge-base recipes and every lane receipt are unchanged.
 # The plurxd-cluster crate (split C1) adds its source to the census and media_io_guard reads.
 # Declare the applied-view SQL walks and uncapped output directory.
-RELOCATED_RUST_INPUTS_SHA256 = '7f214e4de3997c0b4fe1693e2857c3dceb05e7fefe5ddb1a907d6cfcd5f62b6d'
+# S4 moves the seam census and serial VOD tests to plurxd-media-core and
+# extends SQL, media I/O and process guard reads to their new source roots.
+RELOCATED_RUST_INPUTS_SHA256 = '31b437dac20717175f2231eb2401e5e7e354b83fd95d55dba6806db14c4f38db'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
@@ -335,10 +340,10 @@ COMPILE_ONLY_NONE_PATHS = {
     'crates/plurx-core/src/segplan/copy_cursor.rs',
     'crates/plurx-core/src/segplan/ranges.rs',
     'crates/plurxd-base/src/prodsched.rs',
-    'crates/plurxd/src/renditiondir.rs',
+    'crates/plurxd-media-core/src/renditiondir.rs',
     'crates/plurxd-base/src/titlestore.rs',
-    'crates/plurxd/src/vod/tests/chunk_01.rs',
-    'crates/plurxd/src/vod/serve/construct.rs',
+    'crates/plurxd-media-core/src/vod/tests/chunk_01.rs',
+    'crates/plurxd-media-core/src/vod/serve/construct.rs',
 }
 
 
@@ -353,7 +358,7 @@ def compile_only_none(path, witness, before, after):
               'Compile-only witness changes more than one literal None initializer')
 
 
-IGNORED_COMPILE_PATH = 'crates/plurxd/src/fragindex/refit_acceptance_tests.rs'
+IGNORED_COMPILE_PATH = 'crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs'
 IGNORED_COMPILE_ID = 'plurxd::bin/plurxd fragindex::refit_acceptance_tests::real_fitted_index_and_seek_publish_stored_curves'
 # Actual metadata-only list of authenticated original archive12386, pinned
 # nextest0.9.151/image/Rust1.97.1 on qualified Linux5.15, zero test bodies.
@@ -414,19 +419,19 @@ REVIEWED_TEST_ADDITIONS = {'crates/plurx-core/tests/store_contract/dv_title_jobs
                                                              '5bcf53c4f3bd8a98b21c6940a102b7c80e8ace99524c07f8d47780ea3bc79bcc',
                                                              ['plurx-core::store_contract '
                                                               'dv_title_jobs::fel_head_rebuild_reopens_exact_settled_title_without_remeasurement']),
- 'crates/plurxd/src/transcode/manager/processed_reuse_tests.rs': ('a06ff694f6045a785ab7cd1d69c2ab24d8573cfd7f99d00b1957244ffe03448a',
+ 'crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs': ('a06ff694f6045a785ab7cd1d69c2ab24d8573cfd7f99d00b1957244ffe03448a',
                                                                   '3aad281fcdf6ce36710e84d886b1ec0670c8ba38e3c72d902177737b2453c409',
                                                                   ['plurxd::bin/plurxd '
                                                                    'transcode::manager_create::processed_reuse_tests::native_fel_window_requires_reaped_success_and_keeps_verified_evidence',
                                                                    'plurxd::bin/plurxd '
                                                                    'transcode::manager_create::processed_reuse_tests::prepared_fel_batch_is_bound_to_first_snapshot_and_attempt']),
- 'crates/plurxd/src/transcode/manager/retained_recovery_tests.rs': ('ce2e4b93fb318ecb6d8365e84ffbed47b41305c9a98f544fa81aac71fafbd42e',
+ 'crates/plurxd-media-core/src/transcode/manager/retained_recovery_tests.rs': ('ce2e4b93fb318ecb6d8365e84ffbed47b41305c9a98f544fa81aac71fafbd42e',
                                                                     'c6e06af4c6cc17ef167feda2ad17b9a4106eb618de8eb309935405cb4983610a',
                                                                     ['plurxd::bin/plurxd '
                                                                      'transcode::manager_create::retained_recovery_tests::ready_native_fel_admission_is_limited_to_the_original_auto_copy',
                                                                      'plurxd::bin/plurxd '
                                                                      'transcode::manager_create::retained_recovery_tests::clustered_initial_vod_start_primes_a_cold_native_fel_head']),
- 'crates/plurxd/src/transcode/tests/chunk_03.rs': ('6327189e8151f4a38d4ae10174d641a0f8fb834a0f89dc332a9b712850f0783a',
+ 'crates/plurxd-media-core/src/transcode/tests/chunk_03.rs': ('6327189e8151f4a38d4ae10174d641a0f8fb834a0f89dc332a9b712850f0783a',
                                                    'ba4ed0fee02bed2ea5f7534d311648074ef2b9ef11c553b1e18595960c6b4fa7',
                                                    ['plurxd::bin/plurxd '
                                                     'transcode::tests::pending_fel_head_only_defers_the_first_playable_snapshot'])}
@@ -434,23 +439,23 @@ REVIEWED_TEST_ADDITIONS = {'crates/plurx-core/tests/store_contract/dv_title_jobs
 
 # Independent source-domain review: no original selected body reaches these
 # new native-FEL branches. Exact bytes close the scope; new cases remain due.
-REVIEWED_NATIVE_FEL_EMPTY = {'crates/plurxd/src/copyseg.rs': ('a0b804b7bdc425920e9eb1dbd7513436a66c4b9782c7bc56004d9e72149efd32',
+REVIEWED_NATIVE_FEL_EMPTY = {'crates/plurxd-media-core/src/copyseg.rs': ('a0b804b7bdc425920e9eb1dbd7513436a66c4b9782c7bc56004d9e72149efd32',
                                   '63c528924ef200b9d8a713f5c3b87181cc960c6c8d6dfa988a6ead7dac91ef16'),
- 'crates/plurxd/src/dv_runtime.rs': ('fe044d8501cc2b914efc38e4fd5258ed6388540c9faba0a1cb77f796900320cc',
+ 'crates/plurxd-media-core/src/dv_runtime.rs': ('fe044d8501cc2b914efc38e4fd5258ed6388540c9faba0a1cb77f796900320cc',
                                      'efcb84a9e6c24e6272f89675d652b5c547119d0478d50c72a5332e67db8a31b0'),
  'crates/plurxd/src/http/hls/preparation.rs': ('bd13aa74afef1b5bafdd0e8f59b9deb7eb19477d7dc8f486295c89af26da30ac',
                                                'b9c1a1ca020674a99bf57ce87f789a7dfea6126d5a274a49fd923bbb582dc0f2'),
  'crates/plurxd/src/http/hls/processed_upgrade.rs': ('f38da86d8fa5e3016dccf8328925f769062c5f6f83761cb7715f81d4eee57507',
                                                      'e70eb713b507365a5084d3490ec6e2b6c41517b84c4c4f9428600a80eb08f553'),
- 'crates/plurxd/src/transcode/manager/publication.rs': ('06129e18d5c55e0a2876a0cb2cd9bfcab8e3ebc4725052fb28f7ae50d51d6509',
+ 'crates/plurxd-media-core/src/transcode/manager/publication.rs': ('06129e18d5c55e0a2876a0cb2cd9bfcab8e3ebc4725052fb28f7ae50d51d6509',
                                                         '2f70ab1e324eedda8ffcfa68a94d2c356d13827a7541084169bafbd5e5deeba0'),
- 'crates/plurxd/src/transcode/manager/start.rs': ('0ca9229fe85db24ce05c0cfede2919b1f0613fa97b668c2eaa85c2be4820afa8',
+ 'crates/plurxd-media-core/src/transcode/manager/start.rs': ('0ca9229fe85db24ce05c0cfede2919b1f0613fa97b668c2eaa85c2be4820afa8',
                                                   '9d5c2895b9fdaf1879afd7d8d4bbbc0275b55a781f4f78bb882717b9751d6c05'),
- 'crates/plurxd/src/transcode/producer/prepublication_executor.rs': ('d9908acc06e2d99dda60c7beb9f1f68ddf268b7551612a52b94148eb820c5c35',
+ 'crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs': ('d9908acc06e2d99dda60c7beb9f1f68ddf268b7551612a52b94148eb820c5c35',
                                                                      '12608d59f6bb8a88c5052e87e292c342f7fbf4ea3f582db7003306357e5a2937'),
- 'crates/plurxd/src/transcode/rolling/retention.rs': ('3319d4ce21002613774a3d0344dabc3908ca5e914a84fe94f798fd1792627ba1',
+ 'crates/plurxd-media-core/src/transcode/rolling/retention.rs': ('3319d4ce21002613774a3d0344dabc3908ca5e914a84fe94f798fd1792627ba1',
                                                       'e07aaae8857271dfd69d44483670c454849b3b49b45b442d8d8883bc48ca206e'),
- 'crates/plurxd/src/transcode/rolling/session.rs': ('3ebaef95422f3499106a2de248a90f85e87d7b75b4764b369ec27d479b82ad00',
+ 'crates/plurxd-media-core/src/transcode/rolling/session.rs': ('3ebaef95422f3499106a2de248a90f85e87d7b75b4764b369ec27d479b82ad00',
                                                     '62b2d2a085afb011a66a03eda00956fbb821370f4669e8af759aa09e56f09580')}
 NATIVE_FEL_CURRENT_ADDITIONS = ['plurx-core::store_contract '
  'dv_title_jobs::fel_head_rebuild_reopens_exact_settled_title_without_remeasurement',
@@ -482,7 +487,7 @@ def compile_only_native_fel(path, witness, before, after, universe):
               'Unreviewed native FEL empty historical source domain')
 
 
-DEFAULT_NONE_TARGET_PATH = 'crates/plurxd/src/source_probe/title_work_tests.rs'
+DEFAULT_NONE_TARGET_PATH = 'crates/plurxd-media-core/src/source_probe/title_work_tests.rs'
 DEFAULT_NONE_TARGET_PAIR = ('31941684250ecddad9e46c29d7f4394723a45c896692870b6d0d5fd985ca18ee',
                             'f4953d7e3de3aa4ab6adcf9d16c36e0f3283500afecec5b36e5e17acd1bf4409')
 
@@ -505,7 +510,7 @@ def compile_only_test_additions(path, witness, before, after, universe):
               'Unreviewed new-only test source or historical body overlap')
 
 
-RETIRED_FEL_PATH = 'crates/plurxd/src/source_probe/fel_qualification.rs'
+RETIRED_FEL_PATH = 'crates/plurxd-media-core/src/source_probe/fel_qualification.rs'
 RETIRED_FEL_ID = 'plurxd::bin/plurxd source_probe::fel_qualification::tests::a_foreign_backend_recipe_request_stays_pending_without_measurement'
 FEL_SUCCESSOR_ID = 'plurxd::bin/plurxd source_probe::fel_qualification::tests::foreign_pending_recipe_does_not_block_current_background_qualification'
 RETIRED_FEL_SOURCE = ('d4446cbf718abf6da23cb7d00df89483124e8a51736f0b789afb5e18dc205f28',

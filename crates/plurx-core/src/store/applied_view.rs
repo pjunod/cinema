@@ -2466,6 +2466,7 @@ mod tests {
             "plurxd-admission",
             "plurxd-catalog-http",
             "plurxd-media",
+            "plurxd-media-core",
             "plurxd-telemetry",
         ]
         .into_iter()

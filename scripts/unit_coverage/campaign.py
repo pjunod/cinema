@@ -45,17 +45,17 @@ AUGMENTED = (
     ('plurxd', 'live_tv_two_node', 'test', 1),
 )
 NATIVE = (
-    ('plurxd', 'vodserve::tests::encoded_vod_vfr_input_is_sampled_on_the_declared_rational_grid', 600),
-    ('plurxd', 'vodserve::tests::encoded_vod_bitmap_burn_restores_cues_that_predate_video_seek_landing', 600),
-    ('plurxd', 'decode_facts::tests::descriptor_bound_idet_overrules_misflag_and_confirms_interlace', 120),
-    ('plurxd', 'transcode::media_origin::probe_media_origin_reads_the_preceding_keyframe', 60),
-    ('plurxd', 'ffmpeg::tests::dovi_probe_output_receives_frame_hashes', 30),
+    ('plurxd-media-core', 'vodserve::tests::encoded_vod_vfr_input_is_sampled_on_the_declared_rational_grid', 600),
+    ('plurxd-media-core', 'vodserve::tests::encoded_vod_bitmap_burn_restores_cues_that_predate_video_seek_landing', 600),
+    ('plurx-core', 'process::fixed_probe::tests::descriptor_bound_idet_overrules_misflag_and_confirms_interlace', 120),
+    ('plurxd-media-core', 'transcode::media_origin::probe_media_origin_reads_the_preceding_keyframe', 60),
+    ('plurxd-media-core', 'ffmpeg::tests::dovi_probe_output_receives_frame_hashes', 30),
     ('plurx-core', 'transcode::encoder::tests::benchmark_real_cpu_emits_a_complete_positive_measurement', 240),
-    ('plurxd', 'transcoder_optimization::comparison::tests::real_media_production_tools_comparison', 900),
-    ('plurxd', 'pipeprobe::census::tests::census_smoke_on_this_host', 300),
-    ('plurxd', 'live_tv::caption_probe::live_caption_audit_on_this_node', 600),
-    ('plurxd', 'vodserve::tests::encoded_vod_two_hour_audio_restart_budget', 300),
-    ('plurxd', 'storeprobe::tests::a_real_file_yields_a_real_throughput_and_seek_number', 120),
+    ('plurxd-media-core', 'transcoder_optimization::comparison::tests::real_media_production_tools_comparison', 900),
+    ('plurxd-media-core', 'pipeprobe::census::tests::census_smoke_on_this_host', 300),
+    ('plurxd-media-core', 'live_tv::caption_probe::live_caption_audit_on_this_node', 600),
+    ('plurxd-media-core', 'vodserve::tests::encoded_vod_two_hour_audio_restart_budget', 300),
+    ('plurxd-media-core', 'storeprobe::tests::a_real_file_yields_a_real_throughput_and_seek_number', 120),
     ('plurxd', 'http::publication::tests::epub_manifest_does_not_expand_large_resource', 180),
 )
 
@@ -674,7 +674,7 @@ class Campaign:
         env['PLURX_TEST_NAMESPACE_BOOTSTRAP'] = self.artifact(receipt, 'plurxd', 'plurxd', 'bin', False)
         failed = False
         for index, (package, name, bound) in enumerate(NATIVE):
-            target, kind = ('plurx_core', 'lib') if package == 'plurx-core' else ('plurxd', 'lib')
+            target, kind = package.replace('-', '_'), 'lib'
             binary = self.artifact(receipt, package, target, kind)
             tag = 'native-' + str(index)
             names = self.names(tag, binary, directories[package], ignored=True,

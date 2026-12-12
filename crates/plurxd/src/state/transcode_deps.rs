@@ -1,5 +1,6 @@
 //! Compose transcode dependencies from the daemon's state.
 
+use crate::http::hls::PreparedSourcePlaybackResponse;
 use std::sync::Arc;
 use std::time::Instant;
 

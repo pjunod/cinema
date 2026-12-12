@@ -1,4 +1,5 @@
 use super::*;
+use crate::http::hls::PreparedSourcePlaybackResponse;
 use http_body_util::BodyExt;
 use plurx_core::{
     domain::{LibraryKind, NewLibrary},
@@ -3459,28 +3460,13 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
     // fixture does not assert physical admission or publication.
     let session = uuid::Uuid::new_v4().to_string();
     let incarnation = uuid::Uuid::new_v4().to_string();
-    let info = crate::transcode::StartInfo {
-        hdr10plus_carried: false,
-        hdr10plus_generated: false,
-        vod_copy_layout: None,
-        rolling_hls_layout: None,
-        processed_dv_profile: None,
-        processed_fel: None,
-        degraded_processing: None,
-        audio_delivery: prepared.request().audio_delivery.clone(),
-        retained_output: None,
-        session_id: session.clone(),
-        playlist_url: format!("/api/v1/hls/{session}/index.m3u8"),
-        duration_ms: Some(60_000),
-        start_seconds: 0.0,
-        media_origin_seconds: 0.0,
-        target_height: 1080,
-        kind: prepared.request().kind,
-        encoder: "vod",
-        grade: plurx_core::transcode::OutputGrade::Sdr,
-        vod: true,
-        control_lease_timeout_ms: crate::playback_control::VOD_LEASE_TIMEOUT_MS,
-    };
+    let info = crate::transcode::StartInfo::source_vod_response_for_test(
+        &session,
+        60_000,
+        1080,
+        prepared.request().kind,
+        prepared.request().audio_delivery.clone(),
+    );
     // The presentation (and with it the media origin) is minted only by the
     // exact bound durable invocation, never by preparation alone. This
     // single-store fixture has no Source session schema or cluster member
@@ -3519,7 +3505,7 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
     );
     assert_eq!(
         peer_payload["decision"],
-        serde_json::to_value(prepared.decision()).expect("complete engine")
+        serde_json::to_value(prepared.decision_for_test()).expect("complete engine")
     );
     let mut wrong = decision_input();
     wrong.reference.server_id = uuid::Uuid::new_v4();
@@ -3555,7 +3541,7 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
     ));
     assert_eq!(prepared.file().path, source);
     assert_eq!(prepared.principal().local_user_id(), None);
-    assert_eq!(prepared.decision().prior_kbps, None);
+    assert_eq!(prepared.decision_for_test().prior_kbps, None);
     assert_eq!(
         prepared.request().request_id.as_deref(),
         Some("shared-request")
@@ -3623,7 +3609,7 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
     )
     .await
     .expect("actual Local decision");
-    assert_eq!(serde_json::to_value(prepared.decision()).expect("valid Source fixture value"),serde_json::to_value(local).expect("valid Source fixture value"),"full actual engine decision parity, including source facts, tracks, delivery, quality candidates and ladder");
+    assert_eq!(serde_json::to_value(prepared.decision_for_test()).expect("valid Source fixture value"),serde_json::to_value(local).expect("valid Source fixture value"),"full actual engine decision parity, including source facts, tracks, delivery, quality candidates and ladder");
     for changed in [
         SourcePlaybackTarget {
             server_id: uuid::Uuid::new_v4(),
@@ -3853,9 +3839,15 @@ async fn shared_auto_preserves_unindexed_hdr10_hevc_before_source_start() {
         super::super::hls::prepare_source_playback(&fixture.state, &headers, target, body)
             .await
             .expect("Source HDR10 copy preparation");
-    assert_eq!(prepared.decision().decision.method, PlaybackMethod::Remux);
     assert_eq!(
-        prepared.decision().decision.delivered_dynamic_range,
+        prepared.decision_for_test().decision.method,
+        PlaybackMethod::Remux
+    );
+    assert_eq!(
+        prepared
+            .decision_for_test()
+            .decision
+            .delivered_dynamic_range,
         "hdr10"
     );
     assert!(matches!(

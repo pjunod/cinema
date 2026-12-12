@@ -58,8 +58,18 @@ fn hdr10_picture_splice_route_admitted(
     android_vod || linux_vod || (capable_web && confirmed_fel)
 }
 
-impl RemoteUpgrade {
-    pub(in crate::http) fn for_owner(
+pub(in crate::http) trait RemoteUpgradeOwner {
+    fn for_owner(
+        self,
+        start: &RemoteStartRequest,
+        plan: &crate::http::hls::start_plan::StartPlan,
+        user: &plurx_core::domain::User,
+        session_id: &str,
+    ) -> Option<UpgradeIntent>;
+}
+
+impl RemoteUpgradeOwner for RemoteUpgrade {
+    fn for_owner(
         self,
         start: &RemoteStartRequest,
         plan: &crate::http::hls::start_plan::StartPlan,

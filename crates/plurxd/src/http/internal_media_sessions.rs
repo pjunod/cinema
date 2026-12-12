@@ -1,5 +1,6 @@
 //! Exact-auth worker endpoints for cluster-owned HLS sessions.
 
+use crate::http::hls::processed_upgrade::RemoteUpgradeOwner;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;

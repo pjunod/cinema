@@ -27,23 +27,26 @@ fn retained_admission_reuses_worker_capacity_and_expires_after_reap() {
             .try_admit_bundle(2, 4, &mixed(2), Priority::Live)
             .expect("first worker"),
     );
-    let parent = binding.bind(first);
-    let worker = parent.clone().try_claim_worker().expect("exclusive worker");
+    let parent = binding.bind_for_test(first);
+    let worker = parent
+        .clone()
+        .try_claim_worker_for_test()
+        .expect("exclusive worker");
     let duplicate = crate::vodencode::EncodePermit::from(
         admissions
             .try_admit_bundle(2, 4, &mixed(2), Priority::Live)
             .expect("racing admission"),
     );
     assert_eq!(admissions.snapshot().hardware_used, 2);
-    let second_parent = binding.bind(duplicate);
+    let second_parent = binding.bind_for_test(duplicate);
     assert_eq!(admissions.snapshot().hardware_used, 1);
     assert_eq!(admissions.software_in_use(), 2);
-    assert!(second_parent.clone().try_claim_worker().is_none());
+    assert!(second_parent.clone().try_claim_worker_for_test().is_none());
     drop(worker);
     let next_worker = binding
-        .current()
+        .current_for_test()
         .expect("parents retain delivery entitlement")
-        .try_claim_worker()
+        .try_claim_worker_for_test()
         .expect("cold restart uses the same credit");
     drop(parent);
     drop(second_parent);
@@ -53,13 +56,13 @@ fn retained_admission_reuses_worker_capacity_and_expires_after_reap() {
         "unreaped worker owns capacity"
     );
     assert!(binding
-        .current()
+        .current_for_test()
         .expect("worker credit is adoptable")
-        .try_claim_worker()
+        .try_claim_worker_for_test()
         .is_none());
     drop(next_worker);
     assert!(
-        binding.current().is_none(),
+        binding.current_for_test().is_none(),
         "a warm cache owns no permanent capacity"
     );
     assert_eq!(admissions.snapshot(), before);
@@ -68,10 +71,10 @@ fn retained_admission_reuses_worker_capacity_and_expires_after_reap() {
             .try_admit_bundle(2, 4, &mixed(2), Priority::Live)
             .expect("later attachment"),
     );
-    let replacement = binding.bind(replacement);
-    assert!(binding.current().is_some());
+    let replacement = binding.bind_for_test(replacement);
+    assert!(binding.current_for_test().is_some());
     drop(replacement);
-    assert!(binding.current().is_none());
+    assert!(binding.current_for_test().is_none());
     assert_eq!(admissions.snapshot(), before);
 }
 
@@ -99,14 +102,17 @@ fn continuous_family_owns_idle_pi_budget_until_the_last_worker_is_reaped() {
         .map(crate::vodencode::EncodePermit::from)
         .collect::<Vec<_>>();
     let audio = permits.pop().expect("shared AAC");
-    let worker = audio.clone().try_claim_worker().expect("AAC worker");
+    let worker = audio
+        .clone()
+        .try_claim_worker_for_test()
+        .expect("AAC worker");
     assert!(
-        audio.clone().try_claim_worker().is_none(),
+        audio.clone().try_claim_worker_for_test().is_none(),
         "one process per role"
     );
     drop(permits);
     assert_eq!(admissions.software_in_use(), 3);
-    assert_eq!(audio.family_id(), Some(owner));
+    assert_eq!(audio.family_id_for_test(), Some(owner));
     assert!(
         admissions
             .try_admit_software(8, 1, Priority::Live)
@@ -140,7 +146,7 @@ fn continuous_family_renews_controlled_video_from_retained_audio_within_its_ceil
     let audio = crate::vodencode::EncodePermit::from(permits.pop().expect("AAC"));
     drop(permits);
     let renewal = [cpu_role(2), cpu_role(3)];
-    let retained = [None, Some(audio.retained_resources())];
+    let retained = [None, Some(audio.retained_resources_for_test())];
     let waiter = admissions.wait_for_slot();
     assert!(
         admissions
@@ -212,7 +218,7 @@ fn speculative_family_starts_and_nonexclusive_renewals_yield_to_live_waiters() {
                 2,
                 12,
                 &roles,
-                &[None, Some(retained.retained_resources())],
+                &[None, Some(retained.retained_resources_for_test())],
                 Priority::Speculative
             )
             .is_none(),
@@ -236,13 +242,13 @@ fn continuous_family_adopts_real_retained_credit_but_refuses_unrelated_usage() {
         .try_admit_software(8, 1, Priority::Live)
         .expect("other viewer");
     let roles = [cpu_role(3), cpu_role(2), cpu_role(3)];
-    let retained = [None, None, Some(audio.retained_resources())];
+    let retained = [None, None, Some(audio.retained_resources_for_test())];
     let before = admissions.snapshot();
     assert!(admissions
         .try_admit_family(2, 3, &roles, &retained, Priority::Live)
         .is_none());
     assert_eq!(
-        audio.family_id(),
+        audio.family_id_for_test(),
         None,
         "refusal does not adopt half a family"
     );
@@ -262,7 +268,7 @@ fn continuous_family_adopts_real_retained_credit_but_refuses_unrelated_usage() {
     let (owner, video) = admissions
         .try_admit_family(2, 3, &roles, &retained, Priority::Live)
         .expect("existing AAC is adopted atomically beside both video roles");
-    assert_eq!(audio.family_id(), Some(owner));
+    assert_eq!(audio.family_id_for_test(), Some(owner));
     assert_eq!(admissions.software_in_use(), 8, "AAC was counted once");
     drop(video);
     drop(audio);
@@ -278,7 +284,7 @@ fn ordinary_presentations_share_aac_with_distinct_video_under_current_global_bou
         .expect("first ordinary video and AAC");
     let audio = crate::vodencode::EncodePermit::from(first.pop().expect("shared AAC"));
     let second_roles = [mixed(2), cpu_role(3)];
-    let retained = [None, Some(audio.retained_resources())];
+    let retained = [None, Some(audio.retained_resources_for_test())];
     let unrelated = admissions
         .try_admit_software(16, 9, Priority::Live)
         .expect("another viewer fits beside the first presentation");
@@ -354,8 +360,8 @@ fn continuous_family_rejects_conflicting_owners_foreign_pools_and_aliased_roles(
             12,
             &roles,
             &[
-                Some(first[0].retained_resources()),
-                Some(second[0].retained_resources())
+                Some(first[0].retained_resources_for_test()),
+                Some(second[0].retained_resources_for_test())
             ],
             Priority::Live
         )
@@ -365,7 +371,7 @@ fn continuous_family_rejects_conflicting_owners_foreign_pools_and_aliased_roles(
             2,
             12,
             &roles,
-            &[Some(first[0].retained_resources()); 2],
+            &[Some(first[0].retained_resources_for_test()); 2],
             Priority::Live
         )
         .is_none());
@@ -375,7 +381,7 @@ fn continuous_family_rejects_conflicting_owners_foreign_pools_and_aliased_roles(
             2,
             12,
             &roles,
-            &[Some(first[0].retained_resources()), None],
+            &[Some(first[0].retained_resources_for_test()), None],
             Priority::Live
         )
         .is_none());
@@ -421,15 +427,18 @@ fn bounded_producer_groups_reserve_all_roles_or_nothing() {
     assert_eq!(admissions.software_in_use(), 4);
     assert_eq!(admissions.snapshot().hardware_used, 2);
     let parent = crate::vodencode::EncodePermit::from(permits.remove(0));
-    let retiring_worker = parent.clone().try_claim_worker().expect("first worker");
-    assert!(parent.clone().try_claim_worker().is_none());
+    let retiring_worker = parent
+        .clone()
+        .try_claim_worker_for_test()
+        .expect("first worker");
+    assert!(parent.clone().try_claim_worker_for_test().is_none());
     assert_eq!(admissions.software_in_use(), 4);
     drop(retiring_worker);
     let retiring_worker = parent
         .clone()
-        .try_claim_worker()
+        .try_claim_worker_for_test()
         .expect("reaped predecessor");
-    assert!(parent.clone().try_claim_worker().is_none());
+    assert!(parent.clone().try_claim_worker_for_test().is_none());
     drop(parent);
     drop(permits);
     assert_eq!(

@@ -2322,11 +2322,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_capacity_refusal_names_the_channels_a_viewer_could_join_instead() {
-        let row = |channel: &str| crate::live_tv::dvr::DvrHolder {
-            channel_id: channel.to_owned(),
-            guide_number: channel.to_owned(),
-            channel_name: "Fixture".to_owned(),
-            sinks: Vec::new(),
+        let row = |channel: &str| {
+            crate::live_tv::dvr::DvrHolder::empty_for_test(channel, channel, "Fixture")
         };
         let body = body_of(capacity_error(
             LiveTvError::Capacity("all 2 tuners plurx Live TV may use are in use".into()),

@@ -10,7 +10,7 @@
 /// The production model-operation helper is also the HTTP setup handler's seam.
 #[cfg(all(test, unix))]
 mod qualification {
-    use super::super::profile;
+    use super::super::profile::{self, test_support as qualification_profile};
     use crate::{
         http::extract::{AdminUser, AuthUser},
         http::subtitle_translation as api,
@@ -118,10 +118,16 @@ mod qualification {
             "purpose":"translation", "profile_id":profile_id,
             "node_ids":[state.node_id],
         });
-        let axum::Json(reply) =
-            crate::subtitle_translation::model_operation(state, &spec.id, action, request)
-                .await
-                .expect("production setup request enqueue");
+        let axum::Json(reply) = crate::subtitle_translation::model_operation(
+            state.store.as_ref(),
+            &state.node_id,
+            &state.subtitle_models,
+            &spec.id,
+            action,
+            request,
+        )
+        .await
+        .expect("production setup request enqueue");
         let job_id = reply["operations"][0]["job_id"]
             .as_str()
             .expect("durable setup job")
@@ -198,13 +204,13 @@ mod qualification {
     async fn pinned_whisper_install_and_verify_qualify_both_speech_tasks() {
         let (session, state) = private_state().await;
         let database = session.join("qualification.sqlite");
-        let engine = artifacts::inspect_engine()
+        let engine = artifacts::inspect_engine_for_test()
             .await
             .expect("verify real packaged engine and companions");
-        let spec = profile::model_spec();
+        let spec = qualification_profile::model_spec();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20 * 60);
         let mut evidence = Vec::new();
-        for selected in profile::legacy_profiles() {
+        for selected in qualification_profile::legacy_profiles() {
             for action in [ModelAction::Install, ModelAction::Verify] {
                 evidence.push(qualify(&state, &selected, action, deadline).await);
             }
@@ -226,7 +232,7 @@ mod qualification {
         state.shutdown.cancel();
         let receipt = json!({"version":1,"scope":"local pinned German fixture through production queued Install/Verify for both speech tasks",
             "model_sha256":spec.sha256,"engine_sha256":engine.binary_sha256,"adapter_contract":engine.adapter_contract,
-            "fixture_sha256":profile::SELF_TEST_SHA256,"operations":evidence});
+            "fixture_sha256":qualification_profile::SELF_TEST_SHA256,"operations":evidence});
         let receipt_path = session.join("speech-qualification.json");
         std::fs::write(
             &receipt_path,
@@ -425,12 +431,12 @@ mod qualification {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "real legacy Small inference; explicit speech qualification root/cache/engine/ffmpeg/ffprobe/TMPDIR required"]
     async fn pinned_progressive_worker_commits_both_tasks_for_selected_audio_two() {
-        progressive_case(35000, false, profile::legacy_profiles()).await;
+        progressive_case(35000, false, qualification_profile::legacy_profiles()).await;
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "real useful 1x Small playback qualification; explicit speech qualification root/cache/engine/ffmpeg/ffprobe/TMPDIR required"]
     async fn pinned_progressive_worker_covers_advancing_playback_for_both_tasks() {
-        progressive_case(95000, true, profile::legacy_profiles()).await;
+        progressive_case(95000, true, qualification_profile::legacy_profiles()).await;
     }
     async fn progressive_case(
         duration_ms: i64,
@@ -443,7 +449,7 @@ mod qualification {
             "real pinned probe required"
         );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20 * 60);
-        let engine = artifacts::inspect_engine()
+        let engine = artifacts::inspect_engine_for_test()
             .await
             .expect("actual packaged engine");
         let mut qualifications = Vec::new();
@@ -459,7 +465,8 @@ mod qualification {
         let expected_cores = usize::try_from((duration_ms + 29999) / 30000).expect("core count");
         let source = session.join("selected-audio-two.mkv");
         let fixture = session.join("german.wav");
-        std::fs::write(&fixture, profile::SELF_TEST_FIXTURE).expect("compiled publisher fixture");
+        std::fs::write(&fixture, qualification_profile::SELF_TEST_FIXTURE)
+            .expect("compiled publisher fixture");
         let mut command = tokio::process::Command::new(required_path("PLURX_FFMPEG"));
         command.args(format!("-v error -nostdin -threads 1 -f lavfi -i color=size=16x16:rate=1:duration={} -f lavfi -i anullsrc=r=16000:cl=mono -f lavfi -i sine=frequency=550:sample_rate=16000 -stream_loop -1 -i",duration_ms/1000).split_whitespace())
             .arg(&fixture).args(format!("-map 0:v -map 1:a -map 2:a -map 3:a -t {} -c:v ffv1 -threads 1 -c:a pcm_s16le -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra -metadata:s:a:2 language=deu",duration_ms/1000).split_whitespace())
@@ -745,9 +752,9 @@ mod qualification {
             }
             assert!(
                 if selected.task.is_translation() {
-                    profile::english_self_test(&cues)
+                    qualification_profile::english_self_test(&cues)
                 } else {
-                    profile::transcription_self_test(&cues)
+                    qualification_profile::transcription_self_test(&cues)
                 },
                 "selected German audio must produce task-specific words"
             );

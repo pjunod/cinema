@@ -508,7 +508,7 @@ async fn trial_policy_refusal_keeps_local_and_remote_reason_without_inventing_ev
         .expect("bounded policy reply");
     let decoded = crate::media_sessions::AdaptiveTrialRefusalV1::decode(&body)
         .expect("strict worker version1 reply");
-    assert_eq!(decoded.reason, TrialRefusal::UnknownMemory);
+    assert_eq!(decoded.reason_for_test(), TrialRefusal::UnknownMemory);
     let AdaptivePrepareFailure::Retry(remote) =
         grant_http_refusal("node-b", reqwest::StatusCode::SERVICE_UNAVAILABLE, &body)
     else {

@@ -1,5 +1,4 @@
 use super::*;
-use crate::chapter_markers::tests::chapter;
 
 /// Activity's Stop on a progressive remux: the owner kills ffmpeg and ends
 /// the response body at once, without waiting for any serving grace.
@@ -2170,25 +2169,29 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         .put_timeline_annotation_set(id, 600_000, &ambiguous)
         .await
         .expect("legacy fallback set without chapter evidence");
-    let chapters =
-        serde_json::to_string(&vec![chapter("Intro", "0.0", "60.0")]).expect("scan chapters");
+    let chapters = [serde_json::json!({
+        "start_time": "0.0", "end_time": "60.0", "tags": {"title": "Intro"},
+    })];
+    let scanned_chapters = serde_json::to_string(&chapters).expect("scan chapters");
     state
         .store
-        .merge_file_probe_chapters(id, &chapters)
+        .merge_file_probe_chapters(id, &scanned_chapters)
         .await
         .expect("scanner evidence fixture");
     assert_eq!(
         serde_json::to_value(stored_markers_for_source(&state, &file).await)
             .expect("stored markers"),
-        serde_json::to_value(markers_from_chapters(
-            &[chapter("Intro", "0.0", "60.0")],
-            file.duration_ms
-        ))
-        .expect("same common marker engine")
+        serde_json::to_value(markers_from_chapters(&chapters, file.duration_ms))
+            .expect("same common marker engine")
     );
     let manual = annotation_set_from_markers(
         annotation_source_identity(&file),
-        &markers_from_chapters(&[chapter("Opening", "0", "90")], file.duration_ms),
+        &markers_from_chapters(
+            &[serde_json::json!({
+                "start_time": "0", "end_time": "90", "tags": {"title": "Opening"},
+            })],
+            file.duration_ms,
+        ),
     );
     state
         .store
@@ -2250,13 +2253,13 @@ async fn chapters_backfill_into_the_stored_probe() {
         .await
         .expect("unprobed file");
 
-    let chapters = serde_json::to_string(&vec![chapter("Intro", "0.0", "60.0")]).expect("json");
+    let chapters = r#"[{"start_time":"0.0","end_time":"60.0","tags":{"title":"Intro"}}]"#;
     store
-        .merge_file_probe_chapters_if_missing(legacy, 1, 1, &chapters)
+        .merge_file_probe_chapters_if_missing(legacy, 1, 1, chapters)
         .await
         .expect("merge");
     store
-        .merge_file_probe_chapters_if_missing(unprobed, 1, 1, &chapters)
+        .merge_file_probe_chapters_if_missing(unprobed, 1, 1, chapters)
         .await
         .expect("merge on a null probe is a no-op, not an error");
 

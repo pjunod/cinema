@@ -14,6 +14,7 @@ members = [
     "crates/plurxd-catalog-http",
     "crates/plurxd-cluster",
     "crates/plurxd-media",
+    "crates/plurxd-media-core",
     "crates/plurxd-playback",
     "crates/plurxd-telemetry",
     "crates/plurxd-version",

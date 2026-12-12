@@ -270,7 +270,7 @@ class OperationsContractCase(unittest.TestCase):
         self.assertEqual(checkout_count, credential_drop_count)
 
     def test_live_tv_ffmpeg_clears_inherited_environment(self):
-        live_tv = read("crates/plurxd/src/live_tv.rs")
+        live_tv = read("crates/plurxd-media-core/src/live_tv.rs")
         command = live_tv.split("fn live_ffmpeg_command(", 1)[1].split(
             "fn live_probe_args", 1
         )[0]

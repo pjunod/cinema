@@ -1028,28 +1028,36 @@ mod tests {
     fn output_job_owned_call_sites_are_the_audited_set() {
         // Source-bound pixel, subtitle-offset and VTT probes use
         // BoundedDiagnosticChild; its spawn remains registered by the launcher.
-        let expected = BTreeMap::from([
-            ("ffmpeg.rs".to_owned(), 3),
-            ("live_tv.rs".to_owned(), 1),
-            ("live_tv/caption_probe.rs".to_owned(), 1),
-            ("subtitle_ride_along.rs".to_owned(), 1),
-            ("transcode/media_origin.rs".to_owned(), 1),
-        ]);
-        let mut actual = BTreeMap::new();
-        let source_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
-            .expect("crates directory")
-            .join("plurxd/src");
-        collect_output_call_sites(&source_root, &mut actual).expect("audit plurxd call sites");
-        assert_eq!(actual, expected, "update the helper's caller audit");
-
-        let media_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("crates directory")
-            .join("plurxd-media/src");
-        let mut media = BTreeMap::new();
-        collect_output_call_sites(&media_root, &mut media).expect("audit media call sites");
-        assert_eq!(media, BTreeMap::from([("pipeprobe.rs".to_owned(), 2)]));
+            .expect("crates directory");
+        // Keep the daemon under audit even with no remaining direct calls.
+        // Separate maps prevent equal file names in two crates from colliding.
+        for (root, expected) in [
+            ("plurxd/src", BTreeMap::new()),
+            (
+                "plurxd-media/src",
+                BTreeMap::from([("pipeprobe.rs".to_owned(), 2)]),
+            ),
+            (
+                "plurxd-media-core/src",
+                BTreeMap::from([
+                    ("ffmpeg.rs".to_owned(), 3),
+                    ("live_tv.rs".to_owned(), 1),
+                    ("live_tv/caption_probe.rs".to_owned(), 1),
+                    ("subtitle_ride_along.rs".to_owned(), 1),
+                    ("transcode/media_origin.rs".to_owned(), 1),
+                ]),
+            ),
+        ] {
+            let mut actual = BTreeMap::new();
+            collect_output_call_sites(&crates.join(root), &mut actual)
+                .expect("audit output_job_owned call sites");
+            assert_eq!(
+                actual, expected,
+                "update the helper's caller audit for {root}"
+            );
+        }
     }
 }
 

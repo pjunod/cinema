@@ -20,8 +20,8 @@ HARNESS = ROOT / "scripts/decoder-diagnostic-qualification"
 CORE_DECODE = ROOT / "crates/plurx-core/src/transcode/decode.rs"
 CORE_TRANSCODE = ROOT / "crates/plurx-core/src/transcode/mod.rs"
 CORE_RECIPE = ROOT / "crates/plurx-core/src/transcode/recipe.rs"
-DAEMON_TRANSCODE = ROOT / "crates/plurxd/src/transcode.rs"
-LIVE_TV = ROOT / "crates/plurxd/src/live_tv.rs"
+DAEMON_TRANSCODE = ROOT / "crates/plurxd-media-core/src/transcode.rs"
+LIVE_TV = ROOT / "crates/plurxd-media-core/src/live_tv.rs"
 DECODER_HEALTH = ROOT / "crates/plurxd-media/src/decoder_health.rs"
 PLAYBACK_CONTROL = ROOT / "crates/plurxd-playback/src/playback_control.rs"
 # The module's unit tests live in their own file; the contract reads both.
@@ -115,7 +115,7 @@ def web_body_script() -> str:
 WEB_SETTINGS_TEST = ROOT / "tests/web/settings-sections.test.js"
 DAEMON_MAIN = ROOT / "crates/plurxd/src/lib.rs"
 HTTP_HLS = ROOT / "crates/plurxd/src/http/hls.rs"
-DAEMON_TRANSCODE_TESTS = ROOT / "crates/plurxd/src/transcode/tests"
+DAEMON_TRANSCODE_TESTS = ROOT / "crates/plurxd-media-core/src/transcode/tests"
 HTTP_HLS_TESTS = ROOT / "crates/plurxd/src/http/hls/tests"
 SESSIONS_SQLITE = ROOT / "crates/plurx-core/src/store/sqlite/sessions.rs"
 SESSIONS_HIQLITE = ROOT / "crates/plurx-core/src/store/hiqlite_sessions.rs"
@@ -563,7 +563,7 @@ class DecoderRecoveryStatusContract(unittest.TestCase):
             sum(len(functions) for functions in consumers.values()),
         )
         for path, functions in consumers.items():
-            source = (ROOT / "crates/plurxd/src/transcode/manager" / path).read_text()
+            source = (ROOT / "crates/plurxd-media-core/src/transcode/manager" / path).read_text()
             self.assertEqual(
                 source.count("crate::decode_facts::legacy_ordinal_facts("), len(functions)
             )
@@ -768,7 +768,7 @@ class DecoderRecoveryStatusContract(unittest.TestCase):
         daemon = module_source(DAEMON_TRANSCODE)
         self.assertEqual(daemon.count("self.verified_cache_hit("), 2)
         for path in ("construct.rs", "candidates.rs"):
-            source = (ROOT / "crates/plurxd/src/transcode/manager" / path).read_text()
+            source = (ROOT / "crates/plurxd-media-core/src/transcode/manager" / path).read_text()
             self.assertEqual(source.count("self.verified_cache_hit("), 1)
         self.assertIn(
             "and so\n  does `verified_cache_hit`, which reads like a reuse decision and is not",
@@ -785,7 +785,7 @@ class DecoderRecoveryStatusContract(unittest.TestCase):
         """
         daemon = module_source(DAEMON_TRANSCODE)
         state = (ROOT / "crates/plurxd/src/state/job_manager.rs").read_text(encoding="utf-8")
-        offline = (ROOT / "crates/plurxd/src/offline.rs").read_text(encoding="utf-8")
+        offline = (ROOT / "crates/plurxd-media-core/src/offline.rs").read_text(encoding="utf-8")
 
         # One rule, both directions, reading the manifest rather than any
         # in-memory value.

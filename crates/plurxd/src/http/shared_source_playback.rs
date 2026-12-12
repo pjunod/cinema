@@ -815,18 +815,18 @@ impl SourceStartRegistry {
             .filter(|entry| !entry.actual_finished())
             .count()
     }
-    /// The growing copy a started request is served from, while it has one.
+    /// Observe the idle lease of the copy serving this request.
     #[cfg(unix)]
-    pub(crate) fn growing_backing(
+    pub(crate) fn growing_fixture(
         &self,
         request_id: Uuid,
-    ) -> Option<std::sync::Arc<crate::transcode::source_actor::SourceGrowingBacking>> {
+    ) -> Option<crate::transcode::source_actor::SourceGrowingFixture> {
         let entries = self.entries.lock().expect("Source HTTP starts");
         let entry = entries
             .iter()
             .find(|entry| entry.identity.request_id == request_id)?;
         let result = entry.result.lock().expect("Source start result");
-        result.as_ref()?.as_ref().ok()?.actor.growing_backing()
+        result.as_ref()?.as_ref().ok()?.actor.growing_fixture()
     }
 }
 impl SourceStartRegistry {

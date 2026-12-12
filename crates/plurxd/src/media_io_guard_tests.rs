@@ -19,7 +19,7 @@
 //! node-local directory it was opened from) to be evident at the call site
 //! or stated beside it, and review checks that claim.
 
-const SOURCE_FENCE: &str = "plurxd/src/source_fence.rs";
+const SOURCE_FENCE: &str = "plurxd-media-core/src/source_fence.rs";
 
 /// (path under `crates/`, why it may call `std_file_identity` directly)
 const SANCTIONED: &[(&str, &str)] = &[
@@ -54,6 +54,7 @@ fn media_identity_reads_go_through_media_io() {
         crates.join("plurxd-admission/src"),
         crates.join("plurxd-catalog-http/src"),
         crates.join("plurxd-media/src"),
+        crates.join("plurxd-media-core/src"),
         crates.join("plurxd-telemetry/src"),
         crates.join("plurx-core/src"),
     ];

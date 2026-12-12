@@ -1431,24 +1431,27 @@ class RepositoryContractTests(unittest.TestCase):
         keys = self.keys
         baseline = {name: (keys.key(name, False), keys.key(name)) for name in keys.units}
         for path, expected in [
-            ("crates/plurxd-playback/src/playback_control.rs", {"plurxd-playback", "plurxd"}),
-            ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd-admission", "plurxd"}),
-            ("crates/plurxd-media/src/decoder_health.rs", {"plurxd-media", "plurxd"}),
-            ("crates/plurxd-media/src/media_tools.rs", {"plurxd-media", "plurxd"}),
+            ("crates/plurxd-playback/src/playback_control.rs", {"plurxd-playback", "plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd-admission", "plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-media/src/decoder_health.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-media/src/media_tools.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
             ("crates/plurxd-catalog-http/src/reading.rs", {"plurxd-catalog-http", "plurxd"}),
             ("crates/plurxd-catalog-http/src/items.rs", {"plurxd-catalog-http", "plurxd"}),
             ("crates/plurxd-catalog-http/src/libraries.rs", {"plurxd-catalog-http", "plurxd"}),
-            ("crates/plurxd-media/src/subtitle_models.rs", {"plurxd-media", "plurxd"}),
-            ("crates/plurxd-media/src/subtitle_ranges.rs", {"plurxd-media", "plurxd"}),
-            ("crates/plurxd-media/src/playlist_text.rs", {"plurxd-media", "plurxd"}),
-            ("crates/plurxd-media/src/hls_codecs.rs", {"plurxd-media", "plurxd"}),
-            ("crates/plurxd-media/src/subtitle_names.rs", {"plurxd-media", "plurxd"}),
-            ("crates/plurxd-media/src/pipeprobe.rs", {"plurxd-media", "plurxd"}),
-            ("crates/plurxd-media/src/pipeprobe/signal.rs", {"plurxd-media", "plurxd"}),
-            ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd"}),
-            ("crates/plurxd-admission/src/background_jobs.rs", {"plurxd-admission", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_models.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_ranges.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-media/src/playlist_text.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-media/src/hls_codecs.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_names.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-media/src/pipeprobe.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-media/src/pipeprobe/signal.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-admission/src/background_jobs.rs", {"plurxd-admission", "plurxd-media-core", "plurxd"}),
             ("crates/plurxd/src/background_jobs/daemon_tests.rs", {"plurxd"}),
             ("crates/plurxd/src/http/mod.rs", {"plurxd"}),
+            ("crates/plurxd-media-core/src/media_sessions.rs", {"plurxd-media-core", "plurxd"}),
+            ("crates/plurxd-media-core/src/dv_runtime.rs", {"plurxd-media-core", "plurxd"}),
+            ("crates/plurxd/src/http/hls/create.rs", {"plurxd"}),
         ]:
             with self.subTest(path=path):
                 entries = keys.tree.entries
@@ -1458,16 +1461,31 @@ class RepositoryContractTests(unittest.TestCase):
                     full = {n for n in keys.units if keys.key(n, False) != baseline[n][0]}
                     due = {n for n in keys.units if keys.key(n) != baseline[n][1]}
                     self.assertEqual(full, expected)
-                    self.assertEqual(due - full, {"plurx-core", "plurxd-base"})
+                    self.assertEqual(due - full, {"plurx-core", "plurxd-base", "plurxd-media-core"} - full)
                 finally:
                     entries[path] = mode, oid
+
+    def test_media_source_guards_follow_cross_crate_edits_at_run_time(self):
+        keys = self.keys
+        self.assertIn("crates/plurxd-media-core/src/dv_runtime.rs", keys.dynamic_inputs("plurx-core"))
+        self.assertIn("transcode::dv_processing::display_target::tests::"
+                      "reconstructed_master_keeps_mastering_and_omits_base_layer_light_levels",
+                      keys.dynamic_tests("plurx-core"))
+        self.assertIn("crates/plurxd/src/http/mod.rs", keys.dynamic_inputs("plurxd-media-core"))
+        due = keys.dynamic_tests("plurxd-media-core")
+        # The daemon hosts the route census. Its dependency closure covers both roots.
+        daemon = keys.inputs("plurxd")
+        self.assertIn("tests/support/media_session_route_read_guard.rs", daemon)
+        self.assertIn("crates/plurxd/src/http/mod.rs", daemon)
+        self.assertIn("crates/plurxd-media-core/src/media_sessions.rs", daemon)
+        self.assertIn("transcode::tests::every_vod_refusal_code_is_classified", due)
 
     def test_decoder_contract_is_compiled_into_media_and_the_daemon(self):
         path = "tests/playback/decoder-health/diagnostic-contracts.toml"
         keys = self.keys
         self.assertIn(path, keys.tree.entries)
         self.assertEqual({name for name in keys.units if path in keys.inputs(name, False)},
-                         {"plurxd-media", "plurxd"})
+                         {"plurxd-media", "plurxd-media-core", "plurxd"})
         self.assertIn(path, keys.dynamic_inputs("plurx-core"))
         self.assertIn("transcode::tests::shipped_ffmpeg_deinterlace_fixture_matrix",
                       keys.dynamic_tests("plurx-core"))
@@ -1504,7 +1522,7 @@ class RepositoryContractTests(unittest.TestCase):
     def test_serial_ignored_tests_are_the_ones_make_unit_runs(self):
         makefile = (ROOT / "Makefile").read_text()
         recipe = makefile.split("vodencode-restart-check: ##", 1)[1].split("\n\n", 1)[0]
-        self.assertEqual(sorted(self.config.serial_ignored["plurxd"]),
+        self.assertEqual(sorted(self.config.serial_ignored["plurxd-media-core"]),
                          sorted(re.findall(r"(vodserve::tests::\w+)", recipe)))
 
     def test_one_pinned_nextest_version(self):

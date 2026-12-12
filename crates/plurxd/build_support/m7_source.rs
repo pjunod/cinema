@@ -64,7 +64,7 @@ pub const LAYOUT: Layout = Layout {
         (
             Home {
                 logical: "crates/plurxd/src/source_probe",
-                physical: "crates/plurxd/src/source_probe",
+                physical: "crates/plurxd-media-core/src/source_probe",
             },
             "m7_",
         ),

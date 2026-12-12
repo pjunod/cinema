@@ -1,0 +1,78 @@
+[package]
+name = "plurxd-media-core"
+description = "Plurx media runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+test-support = ["plurxd-base/test-support", "plurxd-cluster/test-support", "plurxd-playback/test-support", "plurx-core/fixtures", "tokio/test-util"]
+cluster-integration-tests = ["plurxd-playback/cluster-integration-tests"]
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+candle-core = { version = "=0.11.0", default-features = false }
+candle-nn = { version = "=0.11.0", default-features = false }
+candle-transformers = { version = "=0.11.0", default-features = false }
+crc32fast = { workspace = true }
+dolby_vision = { workspace = true }
+flate2 = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+libc = { workspace = true }
+plurx-core = { path = "../plurx-core", features = ["hiqlite-store"] }
+plurx-pgs = { path = "../plurx-pgs" }
+plurxd-admission = { path = "../plurxd-admission" }
+plurxd-base = { path = "../plurxd-base" }
+plurxd-cluster = { path = "../plurxd-cluster" }
+plurxd-media = { path = "../plurxd-media" }
+plurxd-playback = { path = "../plurxd-playback" }
+plurxd-telemetry = { path = "../plurxd-telemetry" }
+quick-xml = { workspace = true }
+rayon = "1.12"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true, features = ["compress"] }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+time = "0.3"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+hiqlite = { workspace = true }
+hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "tokio", "http1", "http2", "service"] }
+plurx-core = { path = "../plurx-core", features = ["fixtures", "scratch-fault-injection"] }
+plurxd-admission = { path = "../plurxd-admission", features = ["test-support"] }
+plurxd-base = { path = "../plurxd-base", features = ["test-support"] }
+plurxd-cluster = { path = "../plurxd-cluster", features = ["test-support"] }
+plurxd-media = { path = "../plurxd-media", features = ["test-support"] }
+plurxd-playback = { path = "../plurxd-playback", features = ["test-support"] }
+plurxd-telemetry = { path = "../plurxd-telemetry", features = ["test-support"] }
+rusqlite = { workspace = true }
+syn = { version = "2", features = ["full", "visit"] }
+tokio = { workspace = true, features = ["test-util"] }
+uuid = { workspace = true }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+
+[build-dependencies]
+sha2.workspace = true
+
+[lints]
+workspace = true

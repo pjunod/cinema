@@ -3,12 +3,10 @@
 pub(crate) use super::test_support::active;
 #[cfg(unix)]
 use super::test_support::active_with_deadline;
-use super::test_support::{fragment_candidate_compatible, unix_ms};
-use super::{claim_with_resolution, fragment_siblings};
+use super::test_support::unix_ms;
+use super::{fragment_siblings, FragmentCompatibility};
 use plurx_core::cluster::coordination::{ClusterJobAuthority, UnclusteredJobAuthority};
-use plurx_core::store::background_jobs::{
-    ClaimJob, EnqueueJob, JobKind, JobPayload, JobRequest, JobState,
-};
+use plurx_core::store::background_jobs::{EnqueueJob, JobKind, JobPayload, JobRequest, JobState};
 use plurx_core::store::{SqliteStore, Store};
 use std::sync::Arc;
 #[cfg(unix)]
@@ -143,13 +141,22 @@ async fn sibling_builds_of_the_same_source_are_found_and_claimed_by_their_own_fe
         .expect("candidates");
     assert_eq!(page.jobs.len(), 6, "every enqueued build is a candidate");
     for candidate in &page.jobs {
-        let payload = candidate.supported_payload().expect("payload");
-        assert!(
-            fragment_candidate_compatible(store.as_ref(), &payload, &worker)
-                .await
-                .expect("compatible"),
-            "{payload:?}"
-        );
+        let JobPayload::FragmentIndexBuild {
+            file_id,
+            pipeline_digest,
+            ..
+        } = candidate.supported_payload().expect("payload")
+        else {
+            panic!("fragment build");
+        };
+        let file = files
+            .iter()
+            .find(|file| file.id == file_id)
+            .expect("file fixture");
+        assert!(worker
+            .supports_pipeline(store.as_ref(), file, &pipeline_digest)
+            .await
+            .expect("compatible"));
     }
     assert!(authority.may_execute_job(JobKind::FragmentIndexBuild).await);
     // Only the converted identity is asked for: the preserved one stays.
@@ -316,6 +323,8 @@ async fn background_jobs_incompatible_pipeline_leaves_work_for_compatible_worker
         .await
         .expect("read")
         .expect("original");
+    let lead = plurx_core::store::background_jobs_fragment_admission::projection(&original, None)
+        .expect("lead job");
     let mut request = original.supported_payload().expect("payload");
     let JobPayload::FragmentIndexBuild {
         file_id,
@@ -342,12 +351,13 @@ async fn background_jobs_incompatible_pipeline_leaves_work_for_compatible_worker
         pipeline_digest,
     )
     .expect("key");
+    let pipelines = [pipeline_digest.clone()];
     let id = uuid::Uuid::new_v4().to_string();
     let now_ms = unix_ms().expect("clock");
     store
         .enqueue_job(EnqueueJob {
             id: id.clone(),
-            payload: request.clone(),
+            payload: request,
             dedupe_key: format!("fragment:{id}"),
             priority: 1,
             not_before_ms: now_ms,
@@ -370,11 +380,20 @@ async fn background_jobs_incompatible_pipeline_leaves_work_for_compatible_worker
         have_dovi: false,
         convert_dolby_vision: false,
     };
-    assert!(
-        !fragment_candidate_compatible(store.as_ref(), &request, &incompatible)
-            .await
-            .expect("preflight")
-    );
+    let authority: Arc<dyn ClusterJobAuthority> = Arc::new(UnclusteredJobAuthority);
+    let rejected = fragment_siblings(
+        Arc::clone(&store),
+        Arc::clone(&authority),
+        "incompatible-peer",
+        &lead,
+        &pipelines,
+        &[],
+        &incompatible,
+        true,
+    )
+    .await
+    .expect("incompatible peer");
+    assert!(rejected.is_empty());
     let unclaimed = store
         .background_job(&id)
         .await
@@ -388,31 +407,29 @@ async fn background_jobs_incompatible_pipeline_leaves_work_for_compatible_worker
         have_dovi: false,
         convert_dolby_vision: false,
     };
-    assert!(
-        fragment_candidate_compatible(store.as_ref(), &request, &compatible)
-            .await
-            .expect("compatible peer")
-    );
-    let now_ms = unix_ms().expect("clock");
-    let result = claim_with_resolution(
-        store.as_ref(),
-        &unclaimed,
-        ClaimJob {
-            job_id: id,
-            expected_revision: 0,
-            node_id: "compatible-peer".into(),
-            boot_id: uuid::Uuid::new_v4().to_string(),
-            claim_id: uuid::Uuid::new_v4().to_string(),
-            kind: JobKind::FragmentIndexBuild,
-            payload_version: 1,
-            now_ms,
-            dispatched_at_ms: now_ms,
-        },
+    let mut claimed = fragment_siblings(
+        Arc::clone(&store),
+        authority,
+        "compatible-peer",
+        &lead,
+        &pipelines,
+        &[],
+        &compatible,
+        true,
     )
     .await
-    .expect("claim");
-    assert!(
-        result.is_some(),
-        "the compatible peer can still execute the original request"
+    .expect("compatible peer");
+    assert_eq!(claimed.len(), 1);
+    let (_, active) = claimed.pop().expect("original request");
+    let active = active.expect("claim under its fence");
+    assert_eq!(
+        active
+            .fence()
+            .snapshot()
+            .await
+            .expect("current token")
+            .job_id,
+        id
     );
+    active.finish().await;
 }

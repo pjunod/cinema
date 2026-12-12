@@ -138,6 +138,19 @@ class NextestShardContinuationTests(unittest.TestCase):
         return {'rust-suites': {'plurxd::bin/plurxd': {'testcases': {
             name: {'ignored': ignored} for name, ignored in names.items()}}}}
 
+    def test_media_core_never_inherits_daemon_credit_for_the_same_test_name(self):
+        config = type('Config', (), {'serial_ignored': {}})()
+        record = {'selected': ['plurxd', 'plurxd-media-core'], 'universe': ['plurxd same'],
+                  'serial_ids': [], 'retained_ids': ['plurxd same']}
+        listing = {'rust-suites': {
+            binary: {'testcases': {'same': {'ignored': False}}} for binary in record['selected']
+        }}
+        _, due, _ = proof.current_census(record, listing, config)
+        self.assertEqual(due, {'plurxd-media-core same'})
+        listing['rust-suites']['plurxd']['testcases'].clear()
+        with self.assertRaisesRegex(r.ReceiptError, 'Historical body disappeared'):
+            proof.current_census(record, listing, config)
+
     def test_current_discovery_never_loses_failed_or_invalidated_bodies(self):
         record = {'selected': ['plurxd'], 'universe': ['plurxd::bin/plurxd green', 'plurxd::bin/plurxd red'],
                   'serial_ids': [], 'retained_ids': ['plurxd::bin/plurxd green']}
@@ -164,7 +177,7 @@ class NextestShardContinuationTests(unittest.TestCase):
                 with self.subTest(field=field, value=value), self.assertRaises(r.ReceiptError):
                     proof.reviewed_changes(bad, 'b' * 40, {'bin body'})
         for path in ('Cargo.toml', 'Cargo.lock', '.github/workflows/rust-units.yml', '.github/workflows/ci.yml',
-                     'validation/rust_units.py', 'crates/plurxd/src/transcode.rs'):
+                     'validation/rust_units.py', 'crates/plurxd-media-core/src/transcode.rs'):
             with self.subTest(path=path), patch.object(proof.retention, 'changed', return_value={path}), \
                     self.assertRaises(r.ReceiptError):
                 proof.reviewed_changes({'prior': 'a' * 40, 'changes': {path: {}}}, 'b' * 40, {'bin body'})
@@ -379,7 +392,7 @@ class NextestShardContinuationTests(unittest.TestCase):
         after=b'fn row() {\n    first_cto: None,\n    Row { x: true, }\n}\n'
         witness={'affected':[],'compile_only':{'kind':'none-row-field-initializer'}}
         proof.compile_only_none(path,witness,before,after)
-        cases=[('crates/plurxd/src/vodgen.rs',witness,after),
+        cases=[('crates/plurxd-media-core/src/vodgen.rs',witness,after),
                (path,{**witness,'affected':['bin body']},after),
                (path,witness,after.replace(b'None',b'Some(7)')),
                (path,witness,after.replace(b'true',b'false')),

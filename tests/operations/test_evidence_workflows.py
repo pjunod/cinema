@@ -484,7 +484,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
 
     def test_pgs_periodic_refresh_and_completion_prune_remain_wired(self) -> None:
         apple = self.read("clients/apple/Sources/PlayerController.swift")
-        server = self.read("crates/plurxd/src/pgs_overlay.rs")
+        server = self.read("crates/plurxd-media-core/src/pgs_overlay.rs")
         self.assertIn("PGSOverlayPolicy.periodicRefreshPosition", apple)
         # The observer hands its position to the overlay step XCTest drives,
         # and that step asks for a tick refresh, never a forced one.

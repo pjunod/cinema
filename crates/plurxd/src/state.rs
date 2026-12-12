@@ -730,8 +730,8 @@ pub struct AppState {
     /// Short-lived, revision-bound EPUB resource capabilities. Publication
     /// markup receives one of these, never the user's reusable API token.
     pub publications: Arc<crate::http::publication::PublicationSessions>,
-    pub remote: Arc<crate::http::remote::Hub>,
-    pub invitations: Arc<crate::http::remote::invitations::Hub>,
+    pub(crate) remote: Arc<crate::http::remote::Hub>,
+    pub(crate) invitations: Arc<crate::http::remote::invitations::Hub>,
     pub trakt: Arc<TraktManager>,
     pub system: Arc<SystemInfo>,
     pub logs: Arc<LogBuffer>,
@@ -802,51 +802,6 @@ pub struct AppState {
     pub(crate) hls_route_hooks:
         Arc<crate::seam_hooks::HookSlot<dyn crate::http::hls::HlsRouteHooks>>,
     pub started_at: Instant,
-}
-
-#[async_trait::async_trait]
-impl crate::live_tv::LiveTvEncoding for TranscodeManager {
-    #[cfg(target_os = "linux")]
-    fn admissions(&self) -> plurxd_admission::admission::Admissions {
-        TranscodeManager::admissions(self)
-    }
-
-    async fn admit_live_tv(
-        &self,
-        source_height: u16,
-        codec: &str,
-        hdr: Option<&str>,
-        target_height: u16,
-        max_wait: Duration,
-    ) -> Result<crate::live_tv::LiveVideoAdmission, String> {
-        let admission = TranscodeManager::admit_live_tv(
-            self,
-            source_height,
-            codec,
-            hdr,
-            target_height,
-            max_wait,
-        )
-        .await?;
-        Ok(crate::live_tv::LiveVideoAdmission::new(
-            admission.encoder,
-            admission.software_threads(),
-            admission,
-        ))
-    }
-
-    fn macos_processing_context(&self) -> Option<plurx_core::transcode::MacosProcessingContext> {
-        self.macos_video_report()
-            .context(self.macos_video_processing_enabled())
-    }
-
-    fn record_codec_qualification(
-        &self,
-        encoder: plurx_core::transcode::Encoder,
-        grade: plurx_core::transcode::OutputGrade,
-    ) {
-        self.record_codec_qualification_session(encoder, grade, None);
-    }
 }
 
 impl crate::source_probe::ProbeJobs for JobManager {
@@ -920,7 +875,7 @@ impl AppState {
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn reconcile_source_direct_for_test(&self) {
         self.source_http_starts.reconcile_direct_applications();
-        self.transcode.reconcile_source_direct_tasks();
+        self.transcode.fixture_drive_source_direct();
     }
 
     pub(crate) fn playstart_deps(&self) -> crate::playstart::PlaystartDeps {
@@ -1305,6 +1260,7 @@ impl AppState {
                 encoder_caps,
                 system.tone_map.selected(),
             )
+            .with_build_label(crate::version::BUILD)
             .with_source_identity(node_id.clone(), sharing.accepted_drivers.boot_id())
             .with_encoder_override(crate::transcoder_optimization::effective_override(&system))
             .with_decoders(system.decoders.clone())

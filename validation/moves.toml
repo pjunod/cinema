@@ -221,6 +221,10 @@ from = "crates/plurxd/src/diagnostics_snapshot_tests.rs"
 to = "crates/plurxd/src/diagnostics/snapshot_lifecycle_tests.rs"
 
 [[moves]]
+from = "crates/plurxd-media-core/src/diagnostics/snapshot_lifecycle_tests.rs"
+to = "crates/plurxd/src/diagnostics/snapshot_lifecycle_tests.rs"
+
+[[moves]]
 from = "crates/plurxd/src/playstart.rs"
 to = "crates/plurxd-telemetry/src/playstart.rs"
 
@@ -303,3 +307,1251 @@ to = "crates/plurxd-media/src/playback_cache.rs"
 [[moves]]
 from = "crates/plurxd/src/bounded_process.rs"
 to = "crates/plurx-core/src/process/bounded.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ai_subtitles/mod.rs"
+to = "crates/plurxd-media-core/src/ai_subtitles/mod.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ai_subtitles/preferences.rs"
+to = "crates/plurxd-media-core/src/ai_subtitles/preferences.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ai_subtitles/selection.rs"
+to = "crates/plurxd-media-core/src/ai_subtitles/selection.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ai_subtitles/settings.rs"
+to = "crates/plurxd-media-core/src/ai_subtitles/settings.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ai_subtitles/timing.rs"
+to = "crates/plurxd-media-core/src/ai_subtitles/timing.rs"
+
+[[moves]]
+from = "crates/plurxd/src/availability.rs"
+to = "crates/plurxd-media-core/src/availability.rs"
+
+[[moves]]
+from = "crates/plurxd/src/background_jobs/analysis_reconcile.rs"
+to = "crates/plurxd-media-core/src/background_jobs/analysis_reconcile.rs"
+
+[[moves]]
+from = "crates/plurxd/src/cachekeep.rs"
+to = "crates/plurxd-media-core/src/cachekeep.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copy_analysis.rs"
+to = "crates/plurxd-media-core/src/copy_analysis.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copy_analysis/gap_fill_tests.rs"
+to = "crates/plurxd-media-core/src/copy_analysis/gap_fill_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copy_analysis/physical.rs"
+to = "crates/plurxd-media-core/src/copy_analysis/physical.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copy_analysis/quarantine_tests.rs"
+to = "crates/plurxd-media-core/src/copy_analysis/quarantine_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copy_analysis/work.rs"
+to = "crates/plurxd-media-core/src/copy_analysis/work.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copy_index_v3.rs"
+to = "crates/plurxd-media-core/src/copy_index_v3.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copy_index_v3/tests.rs"
+to = "crates/plurxd-media-core/src/copy_index_v3/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copy_normalization.rs"
+to = "crates/plurxd-media-core/src/copy_normalization.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange.rs"
+to = "crates/plurxd-media-core/src/copyrange.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/census.rs"
+to = "crates/plurxd-media-core/src/copyrange/census.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/fill.rs"
+to = "crates/plurxd-media-core/src/copyrange/fill.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/meter.rs"
+to = "crates/plurxd-media-core/src/copyrange/meter.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/observed.rs"
+to = "crates/plurxd-media-core/src/copyrange/observed.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/pipes.rs"
+to = "crates/plurxd-media-core/src/copyrange/pipes.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/production.rs"
+to = "crates/plurxd-media-core/src/copyrange/production.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/storage.rs"
+to = "crates/plurxd-media-core/src/copyrange/storage.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyseg.rs"
+to = "crates/plurxd-media-core/src/copyseg.rs"
+
+[[moves]]
+from = "crates/plurxd/src/decode_facts.rs"
+to = "crates/plurxd-media-core/src/decode_facts.rs"
+
+[[moves]]
+from = "crates/plurxd/src/decode_facts/source_reads.rs"
+to = "crates/plurxd-media-core/src/decode_facts/source_reads.rs"
+
+[[moves]]
+from = "crates/plurxd/src/decode_facts/source_session.rs"
+to = "crates/plurxd-media-core/src/decode_facts/source_session.rs"
+
+[[moves]]
+from = "crates/plurxd/src/decode_facts/tests.rs"
+to = "crates/plurxd-media-core/src/decode_facts/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_disk.rs"
+to = "crates/plurxd-media-core/src/dv_disk.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_disk/tests.rs"
+to = "crates/plurxd-media-core/src/dv_disk/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_disk_refit.rs"
+to = "crates/plurxd-media-core/src/dv_disk_refit.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_refit_serving.rs"
+to = "crates/plurxd-media-core/src/dv_refit_serving.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_report_lifetime.rs"
+to = "crates/plurxd-media-core/src/dv_report_lifetime.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_runtime.rs"
+to = "crates/plurxd-media-core/src/dv_runtime.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_runtime/observe_tests.rs"
+to = "crates/plurxd-media-core/src/dv_runtime/observe_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_runtime/window_run.rs"
+to = "crates/plurxd-media-core/src/dv_runtime/window_run.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_segment.rs"
+to = "crates/plurxd-media-core/src/dv_segment.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_segment/stage_clock.rs"
+to = "crates/plurxd-media-core/src/dv_segment/stage_clock.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_segment/window_run.rs"
+to = "crates/plurxd-media-core/src/dv_segment/window_run.rs"
+
+[[moves]]
+from = "crates/plurxd/src/dv_tools.rs"
+to = "crates/plurxd-media-core/src/dv_tools.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ffmpeg.rs"
+to = "crates/plurxd-media-core/src/ffmpeg.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ffmpeg/hevc-main10-probe.mkv"
+to = "crates/plurxd-media-core/src/ffmpeg/hevc-main10-probe.mkv"
+
+[[moves]]
+from = "crates/plurxd/src/ffmpeg/linux_dolby.rs"
+to = "crates/plurxd-media-core/src/ffmpeg/linux_dolby.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ffmpeg/output_pipe.rs"
+to = "crates/plurxd-media-core/src/ffmpeg/output_pipe.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ffmpeg/tests.rs"
+to = "crates/plurxd-media-core/src/ffmpeg/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/ffmpeg_support.rs"
+to = "crates/plurxd-media-core/src/ffmpeg_support.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fontenv.rs"
+to = "crates/plurxd-media-core/src/fontenv.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fontenv_tests.rs"
+to = "crates/plurxd-media-core/src/fontenv_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fragindex.rs"
+to = "crates/plurxd-media-core/src/fragindex.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fragindex/refit_acceptance_tests.rs"
+to = "crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fragindex/ride_along_tests.rs"
+to = "crates/plurxd-media-core/src/fragindex/ride_along_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fragindex/tests.rs"
+to = "crates/plurxd-media-core/src/fragindex/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fragment_index_cluster.rs"
+to = "crates/plurxd-media-core/src/fragment_index_cluster.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fragment_index_cluster/tests/legacy_opener.rs"
+to = "crates/plurxd-media-core/src/fragment_index_cluster/tests/legacy_opener.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fragment_index_cluster/tests/timed_opener.rs"
+to = "crates/plurxd-media-core/src/fragment_index_cluster/tests/timed_opener.rs"
+
+[[moves]]
+from = "crates/plurxd/src/hdr10plus_copy_serving.rs"
+to = "crates/plurxd-media-core/src/hdr10plus_copy_serving.rs"
+
+[[moves]]
+from = "crates/plurxd/src/hdr10plus_generation.rs"
+to = "crates/plurxd-media-core/src/hdr10plus_generation.rs"
+
+[[moves]]
+from = "crates/plurxd/src/hdr10plus_rolling.rs"
+to = "crates/plurxd-media-core/src/hdr10plus_rolling.rs"
+
+[[moves]]
+from = "crates/plurxd/src/hdr10plus_rolling_tests.rs"
+to = "crates/plurxd-media-core/src/hdr10plus_rolling_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/hevc_census.rs"
+to = "crates/plurxd-media-core/src/hevc_census.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv.rs"
+to = "crates/plurxd-media-core/src/live_tv.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv/atsc_audio_tests.rs"
+to = "crates/plurxd-media-core/src/live_tv/atsc_audio_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv/caption_probe.rs"
+to = "crates/plurxd-media-core/src/live_tv/caption_probe.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv/dvr.rs"
+to = "crates/plurxd-media-core/src/live_tv/dvr.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv/dvr/capture_owner.rs"
+to = "crates/plurxd-media-core/src/live_tv/dvr/capture_owner.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv/dvr/capture_owner/tests.rs"
+to = "crates/plurxd-media-core/src/live_tv/dvr/capture_owner/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv/dvr/tests.rs"
+to = "crates/plurxd-media-core/src/live_tv/dvr/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv/guide.rs"
+to = "crates/plurxd-media-core/src/live_tv/guide.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv/resource.rs"
+to = "crates/plurxd-media-core/src/live_tv/resource.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv/tests.rs"
+to = "crates/plurxd-media-core/src/live_tv/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv/videotoolbox_tests.rs"
+to = "crates/plurxd-media-core/src/live_tv/videotoolbox_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/live_tv/webhook.rs"
+to = "crates/plurxd-media-core/src/live_tv/webhook.rs"
+
+[[moves]]
+from = "crates/plurxd/src/logbuf.rs"
+to = "crates/plurxd-media-core/src/logbuf.rs"
+
+[[moves]]
+from = "crates/plurxd/src/macos_video.rs"
+to = "crates/plurxd-media-core/src/macos_video.rs"
+
+[[moves]]
+from = "crates/plurxd/src/macos_video/live.rs"
+to = "crates/plurxd-media-core/src/macos_video/live.rs"
+
+[[moves]]
+from = "crates/plurxd/src/macos_video/p5.rs"
+to = "crates/plurxd-media-core/src/macos_video/p5.rs"
+
+[[moves]]
+from = "crates/plurxd/src/media_pool.rs"
+to = "crates/plurxd-media-core/src/media_pool.rs"
+
+[[moves]]
+from = "crates/plurxd/src/media_sessions.rs"
+to = "crates/plurxd-media-core/src/media_sessions.rs"
+
+[[moves]]
+from = "crates/plurxd/src/media_sessions/adaptive_intent.rs"
+to = "crates/plurxd-media-core/src/media_sessions/adaptive_intent.rs"
+
+[[moves]]
+from = "crates/plurxd/src/media_sessions/cleanup_tests.rs"
+to = "crates/plurxd-media-core/src/media_sessions/cleanup_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/media_sessions/lease_inventory_tests.rs"
+to = "crates/plurxd-media-core/src/media_sessions/lease_inventory_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/media_sessions/route_view_tests.rs"
+to = "crates/plurxd-media-core/src/media_sessions/route_view_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/media_sessions/tests.rs"
+to = "crates/plurxd-media-core/src/media_sessions/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/meter.rs"
+to = "crates/plurxd-media-core/src/meter.rs"
+
+[[moves]]
+from = "crates/plurxd/src/offline.rs"
+to = "crates/plurxd-media-core/src/offline.rs"
+
+[[moves]]
+from = "crates/plurxd/src/panics.rs"
+to = "crates/plurxd-media-core/src/panics.rs"
+
+[[moves]]
+from = "crates/plurxd/src/pgs_overlay.rs"
+to = "crates/plurxd-media-core/src/pgs_overlay.rs"
+
+[[moves]]
+from = "crates/plurxd/src/prodrun.rs"
+to = "crates/plurxd-media-core/src/prodrun.rs"
+
+[[moves]]
+from = "crates/plurxd/src/prodrun/owned.rs"
+to = "crates/plurxd-media-core/src/prodrun/owned.rs"
+
+[[moves]]
+from = "crates/plurxd/src/prodrun/owned/tests.rs"
+to = "crates/plurxd-media-core/src/prodrun/owned/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/prodrun/physical.rs"
+to = "crates/plurxd-media-core/src/prodrun/physical.rs"
+
+[[moves]]
+from = "crates/plurxd/src/prodrun/physical/tests.rs"
+to = "crates/plurxd-media-core/src/prodrun/physical/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/progressive.rs"
+to = "crates/plurxd-media-core/src/progressive.rs"
+
+[[moves]]
+from = "crates/plurxd/src/renditiondir.rs"
+to = "crates/plurxd-media-core/src/renditiondir.rs"
+
+[[moves]]
+from = "crates/plurxd/src/renditiondir/finite_publication.rs"
+to = "crates/plurxd-media-core/src/renditiondir/finite_publication.rs"
+
+[[moves]]
+from = "crates/plurxd/src/renditiondir/native_publication.rs"
+to = "crates/plurxd-media-core/src/renditiondir/native_publication.rs"
+
+[[moves]]
+from = "crates/plurxd/src/renditiondir/native_publication/tests.rs"
+to = "crates/plurxd-media-core/src/renditiondir/native_publication/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/renditiondir/owned_publication.rs"
+to = "crates/plurxd-media-core/src/renditiondir/owned_publication.rs"
+
+[[moves]]
+from = "crates/plurxd/src/renditiondir/owned_writes_tests.rs"
+to = "crates/plurxd-media-core/src/renditiondir/owned_writes_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/rolling_provenance.rs"
+to = "crates/plurxd-media-core/src/rolling_provenance.rs"
+
+[[moves]]
+from = "crates/plurxd/src/scratch_put.rs"
+to = "crates/plurxd-media-core/src/scratch_put.rs"
+
+[[moves]]
+from = "crates/plurxd/src/shared_cache.rs"
+to = "crates/plurxd-media-core/src/shared_cache.rs"
+
+[[moves]]
+from = "crates/plurxd/src/sharing_connection_custody.rs"
+to = "crates/plurxd-media-core/src/sharing_connection_custody.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_custody.rs"
+to = "crates/plurxd-media-core/src/source_custody.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_custody/capacity.rs"
+to = "crates/plurxd-media-core/src/source_custody/capacity.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_custody/diagnostics.rs"
+to = "crates/plurxd-media-core/src/source_custody/diagnostics.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_generation.rs"
+to = "crates/plurxd-media-core/src/source_generation.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_input.rs"
+to = "crates/plurxd-media-core/src/source_input.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_input/tests.rs"
+to = "crates/plurxd-media-core/src/source_input/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe.rs"
+to = "crates/plurxd-media-core/src/source_probe.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/dv_refit.rs"
+to = "crates/plurxd-media-core/src/source_probe/dv_refit.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/dv_title.rs"
+to = "crates/plurxd-media-core/src/source_probe/dv_title.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/fel_qualification.rs"
+to = "crates/plurxd-media-core/src/source_probe/fel_qualification.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/fel_qualification/child_group.rs"
+to = "crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/levels_work.rs"
+to = "crates/plurxd-media-core/src/source_probe/levels_work.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/m7_comparison.rs"
+to = "crates/plurxd-media-core/src/source_probe/m7_comparison.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/m7_title.rs"
+to = "crates/plurxd-media-core/src/source_probe/m7_title.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/m7_title/publication.rs"
+to = "crates/plurxd-media-core/src/source_probe/m7_title/publication.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/refit_work.rs"
+to = "crates/plurxd-media-core/src/source_probe/refit_work.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/refit_work_tests.rs"
+to = "crates/plurxd-media-core/src/source_probe/refit_work_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/title_work.rs"
+to = "crates/plurxd-media-core/src/source_probe/title_work.rs"
+
+[[moves]]
+from = "crates/plurxd/src/source_probe/title_work_tests.rs"
+to = "crates/plurxd-media-core/src/source_probe/title_work_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/storeprobe.rs"
+to = "crates/plurxd-media-core/src/storeprobe.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_models/admitted_work.rs"
+to = "crates/plurxd-media-core/src/subtitle_models/admitted_work.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_models/admitted_work/tests.rs"
+to = "crates/plurxd-media-core/src/subtitle_models/admitted_work/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_models/artifacts.rs"
+to = "crates/plurxd-media-core/src/subtitle_models/artifacts.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_models/catalog-v1.json"
+to = "crates/plurxd-media-core/src/subtitle_models/catalog-v1.json"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_models/catalog.json"
+to = "crates/plurxd-media-core/src/subtitle_models/catalog.json"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_models/config.rs"
+to = "crates/plurxd-media-core/src/subtitle_models/config.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_models/mod.rs"
+to = "crates/plurxd-media-core/src/subtitle_models/mod.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_models/self-test.wav"
+to = "crates/plurxd-media-core/src/subtitle_models/self-test.wav"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_models/self_install.rs"
+to = "crates/plurxd-media-core/src/subtitle_models/self_install.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_ranges.rs"
+to = "crates/plurxd-media-core/src/subtitle_ranges.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_ride_along.rs"
+to = "crates/plurxd-media-core/src/subtitle_ride_along.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_ride_along/tests.rs"
+to = "crates/plurxd-media-core/src/subtitle_ride_along/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_source.rs"
+to = "crates/plurxd-media-core/src/subtitle_source.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_text_translation/api.rs"
+to = "crates/plurxd-media-core/src/subtitle_text_translation/api.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_text_translation/artifacts.rs"
+to = "crates/plurxd-media-core/src/subtitle_text_translation/artifacts.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_text_translation/catalog.json"
+to = "crates/plurxd-media-core/src/subtitle_text_translation/catalog.json"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_text_translation/config.rs"
+to = "crates/plurxd-media-core/src/subtitle_text_translation/config.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_text_translation/engine.rs"
+to = "crates/plurxd-media-core/src/subtitle_text_translation/engine.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_text_translation/manager.rs"
+to = "crates/plurxd-media-core/src/subtitle_text_translation/manager.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_text_translation/mod.rs"
+to = "crates/plurxd-media-core/src/subtitle_text_translation/mod.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_text_translation/text.rs"
+to = "crates/plurxd-media-core/src/subtitle_text_translation/text.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_text_translation/tokenizer.rs"
+to = "crates/plurxd-media-core/src/subtitle_text_translation/tokenizer.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_text_translation/weights-layout.json"
+to = "crates/plurxd-media-core/src/subtitle_text_translation/weights-layout.json"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_text_translation/weights.rs"
+to = "crates/plurxd-media-core/src/subtitle_text_translation/weights.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_transcription.rs"
+to = "crates/plurxd-media-core/src/subtitle_transcription.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_translation/config.rs"
+to = "crates/plurxd-media-core/src/subtitle_translation/config.rs"
+
+[[moves]]
+from = "crates/plurxd-media-core/src/subtitle_translation/installer.rs"
+to = "crates/plurxd/src/subtitle_translation/installer.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_translation/manager.rs"
+to = "crates/plurxd-media-core/src/subtitle_translation/manager.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_translation/mod.rs"
+to = "crates/plurxd-media-core/src/subtitle_translation/mod.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_translation/profile.rs"
+to = "crates/plurxd-media-core/src/subtitle_translation/profile.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_translation/read_attestation.rs"
+to = "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_translation/runtime.rs"
+to = "crates/plurxd-media-core/src/subtitle_translation/runtime.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitle_translation/runtime_tests.rs"
+to = "crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitles.rs"
+to = "crates/plurxd-media-core/src/subtitles.rs"
+
+[[moves]]
+from = "crates/plurxd-media-core/src/subtitles/cluster_consumer_tests.rs"
+to = "crates/plurxd/src/subtitles/cluster_consumer_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/subtitles/tests.rs"
+to = "crates/plurxd-media-core/src/subtitles/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode.rs"
+to = "crates/plurxd-media-core/src/transcode.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/adaptive_attempts.rs"
+to = "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/adaptive_attempts/processed.rs"
+to = "crates/plurxd-media-core/src/transcode/adaptive_attempts/processed.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/adaptive_planning.rs"
+to = "crates/plurxd-media-core/src/transcode/adaptive_planning.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/background_static.rs"
+to = "crates/plurxd-media-core/src/transcode/background_static.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/background_static/tests.rs"
+to = "crates/plurxd-media-core/src/transcode/background_static/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/cluster_adoption.rs"
+to = "crates/plurxd-media-core/src/transcode/cluster_adoption.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/content_encoding.rs"
+to = "crates/plurxd-media-core/src/transcode/content_encoding.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/dovi_proofs.rs"
+to = "crates/plurxd-media-core/src/transcode/dovi_proofs.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/errors.rs"
+to = "crates/plurxd-media-core/src/transcode/errors.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/fel_requalification.rs"
+to = "crates/plurxd-media-core/src/transcode/fel_requalification.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/ladder.rs"
+to = "crates/plurxd-media-core/src/transcode/ladder.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/live_recovery.rs"
+to = "crates/plurxd-media-core/src/transcode/live_recovery.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/local_direct.rs"
+to = "crates/plurxd-media-core/src/transcode/local_direct.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/cache.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/cache.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/candidates.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/candidates.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/construct.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/construct.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/control.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/control.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/create.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/create.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/describe.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/describe.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/finite_worker_policy.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/finite_worker_policy.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/maintenance.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/maintenance.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/native_cra_resume.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/native_fel.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/native_fel.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/plan.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/plan.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/produce.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/produce.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/publication.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/publication.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/retained_recovery_tests.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/retained_recovery_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/rolling_retained.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/rolling_retained.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/start.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/start.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager_hooks.rs"
+to = "crates/plurxd-media-core/src/transcode/manager_hooks.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/media_origin.rs"
+to = "crates/plurxd-media-core/src/transcode/media_origin.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/metrics.rs"
+to = "crates/plurxd-media-core/src/transcode/metrics.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/planner_worker.rs"
+to = "crates/plurxd-media-core/src/transcode/planner_worker.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/planner_worker/recipe.rs"
+to = "crates/plurxd-media-core/src/transcode/planner_worker/recipe.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/planner_worker/recipe_input.rs"
+to = "crates/plurxd-media-core/src/transcode/planner_worker/recipe_input.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/planning.rs"
+to = "crates/plurxd-media-core/src/transcode/planning.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/pretranscode/parts.rs"
+to = "crates/plurxd-media-core/src/transcode/pretranscode/parts.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/pretranscode/source.rs"
+to = "crates/plurxd-media-core/src/transcode/pretranscode/source.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/producer/attempt_child.rs"
+to = "crates/plurxd-media-core/src/transcode/producer/attempt_child.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/producer/attempt_child/settlement_tests.rs"
+to = "crates/plurxd-media-core/src/transcode/producer/attempt_child/settlement_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/producer/prepublication_executor.rs"
+to = "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/producer/progress.rs"
+to = "crates/plurxd-media-core/src/transcode/producer/progress.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/producer/spawn.rs"
+to = "crates/plurxd-media-core/src/transcode/producer/spawn.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/requests.rs"
+to = "crates/plurxd-media-core/src/transcode/requests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/response.rs"
+to = "crates/plurxd-media-core/src/transcode/response.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/rolling/flow.rs"
+to = "crates/plurxd-media-core/src/transcode/rolling/flow.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/rolling/prepublication.rs"
+to = "crates/plurxd-media-core/src/transcode/rolling/prepublication.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/rolling/publication.rs"
+to = "crates/plurxd-media-core/src/transcode/rolling/publication.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/rolling/retention.rs"
+to = "crates/plurxd-media-core/src/transcode/rolling/retention.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/rolling/retirement.rs"
+to = "crates/plurxd-media-core/src/transcode/rolling/retirement.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/rolling/segment_index.rs"
+to = "crates/plurxd-media-core/src/transcode/rolling/segment_index.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/rolling/session.rs"
+to = "crates/plurxd-media-core/src/transcode/rolling/session.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/rolling/terminal_admission.rs"
+to = "crates/plurxd-media-core/src/transcode/rolling/terminal_admission.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/session_log.rs"
+to = "crates/plurxd-media-core/src/transcode/session_log.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/session_request.rs"
+to = "crates/plurxd-media-core/src/transcode/session_request.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_actor.rs"
+to = "crates/plurxd-media-core/src/transcode/source_actor.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_actor/growing.rs"
+to = "crates/plurxd-media-core/src/transcode/source_actor/growing.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_actor/restart_admission_tests.rs"
+to = "crates/plurxd-media-core/src/transcode/source_actor/restart_admission_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_actor/settlement_tests.rs"
+to = "crates/plurxd-media-core/src/transcode/source_actor/settlement_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_control.rs"
+to = "crates/plurxd-media-core/src/transcode/source_control.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_direct.rs"
+to = "crates/plurxd-media-core/src/transcode/source_direct.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_preparation.rs"
+to = "crates/plurxd-media-core/src/transcode/source_preparation.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_preparation/fixed_tests.rs"
+to = "crates/plurxd-media-core/src/transcode/source_preparation/fixed_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_resource.rs"
+to = "crates/plurxd-media-core/src/transcode/source_resource.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_status.rs"
+to = "crates/plurxd-media-core/src/transcode/source_status.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/source_subtitles.rs"
+to = "crates/plurxd-media-core/src/transcode/source_subtitles.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/test_support.rs"
+to = "crates/plurxd-media-core/src/transcode/test_support.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests.rs"
+to = "crates/plurxd-media-core/src/transcode/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/attempt_settlement.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/chunk_01.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/chunk_01.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/chunk_02.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/chunk_03.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/chunk_03.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/chunk_04.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/chunk_05.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/chunk_05.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/chunk_06.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/chunk_07.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/chunk_08.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/chunk_08.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/chunk_09.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/fixtures/placeholder-source.json"
+to = "crates/plurxd-media-core/src/transcode/tests/fixtures/placeholder-source.json"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/fixtures/placeholder-source.mkv"
+to = "crates/plurxd-media-core/src/transcode/tests/fixtures/placeholder-source.mkv"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/rolling_grid_campaign.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/rolling_grid_campaign.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/seam_census.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/seam_census.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/source_actor.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/source_actor.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/source_fixed_native.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/source_fixed_native.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcoder_optimization.rs"
+to = "crates/plurxd-media-core/src/transcoder_optimization.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcoder_optimization/comparison.rs"
+to = "crates/plurxd-media-core/src/transcoder_optimization/comparison.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcoder_optimization/fixtures/1080p-h264-sdr.mkv"
+to = "crates/plurxd-media-core/src/transcoder_optimization/fixtures/1080p-h264-sdr.mkv"
+
+[[moves]]
+from = "crates/plurxd/src/transcoder_optimization/fixtures/4k-hevc-hdr10.mkv"
+to = "crates/plurxd-media-core/src/transcoder_optimization/fixtures/4k-hevc-hdr10.mkv"
+
+[[moves]]
+from = "crates/plurxd/src/transcoder_optimization/fixtures/4k-hevc-sdr.mkv"
+to = "crates/plurxd-media-core/src/transcoder_optimization/fixtures/4k-hevc-sdr.mkv"
+
+[[moves]]
+from = "crates/plurxd/src/transcoder_optimization/fixtures/manifest.json"
+to = "crates/plurxd-media-core/src/transcoder_optimization/fixtures/manifest.json"
+
+[[moves]]
+from = "crates/plurxd/src/vod/adaptive_runway.rs"
+to = "crates/plurxd-media-core/src/vod/adaptive_runway.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/background_artifact.rs"
+to = "crates/plurxd-media-core/src/vod/background_artifact.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/cache_budget.rs"
+to = "crates/plurxd-media-core/src/vod/cache_budget.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/client_state.rs"
+to = "crates/plurxd-media-core/src/vod/client_state.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/copy_preparation.rs"
+to = "crates/plurxd-media-core/src/vod/copy_preparation.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/discovery.rs"
+to = "crates/plurxd-media-core/src/vod/discovery.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/driver.rs"
+to = "crates/plurxd-media-core/src/vod/driver.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/finite_finalizer.rs"
+to = "crates/plurxd-media-core/src/vod/finite_finalizer.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/finite_metadata.rs"
+to = "crates/plurxd-media-core/src/vod/finite_metadata.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/finite_profile.rs"
+to = "crates/plurxd-media-core/src/vod/finite_profile.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/finite_software.rs"
+to = "crates/plurxd-media-core/src/vod/finite_software.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/generation.rs"
+to = "crates/plurxd-media-core/src/vod/generation.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/generation/owner.rs"
+to = "crates/plurxd-media-core/src/vod/generation/owner.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/generation/owner/tests.rs"
+to = "crates/plurxd-media-core/src/vod/generation/owner/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/init.rs"
+to = "crates/plurxd-media-core/src/vod/init.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/marker_prewarm.rs"
+to = "crates/plurxd-media-core/src/vod/marker_prewarm.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/output_measurement.rs"
+to = "crates/plurxd-media-core/src/vod/output_measurement.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/passive_grant.rs"
+to = "crates/plurxd-media-core/src/vod/passive_grant.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/plan.rs"
+to = "crates/plurxd-media-core/src/vod/plan.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/preparation_storage.rs"
+to = "crates/plurxd-media-core/src/vod/preparation_storage.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/processed_terminal.rs"
+to = "crates/plurxd-media-core/src/vod/processed_terminal.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/reader.rs"
+to = "crates/plurxd-media-core/src/vod/reader.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/ready_file.rs"
+to = "crates/plurxd-media-core/src/vod/ready_file.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/resume_preparation.rs"
+to = "crates/plurxd-media-core/src/vod/resume_preparation.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/retained.rs"
+to = "crates/plurxd-media-core/src/vod/retained.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/retained_manifest.rs"
+to = "crates/plurxd-media-core/src/vod/retained_manifest.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/rolling_retained.rs"
+to = "crates/plurxd-media-core/src/vod/rolling_retained.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/serve/construct.rs"
+to = "crates/plurxd-media-core/src/vod/serve/construct.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/serve/control.rs"
+to = "crates/plurxd-media-core/src/vod/serve/control.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/serve/create.rs"
+to = "crates/plurxd-media-core/src/vod/serve/create.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/serve/delivery.rs"
+to = "crates/plurxd-media-core/src/vod/serve/delivery.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/serve/encoded_split.rs"
+to = "crates/plurxd-media-core/src/vod/serve/encoded_split.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/serve/end.rs"
+to = "crates/plurxd-media-core/src/vod/serve/end.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/serve/quality.rs"
+to = "crates/plurxd-media-core/src/vod/serve/quality.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/serve/serve.rs"
+to = "crates/plurxd-media-core/src/vod/serve/serve.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/serve/split.rs"
+to = "crates/plurxd-media-core/src/vod/serve/split.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/session.rs"
+to = "crates/plurxd-media-core/src/vod/session.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/shared.rs"
+to = "crates/plurxd-media-core/src/vod/shared.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/startup_prediction.rs"
+to = "crates/plurxd-media-core/src/vod/startup_prediction.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/stream_format.rs"
+to = "crates/plurxd-media-core/src/vod/stream_format.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/succession.rs"
+to = "crates/plurxd-media-core/src/vod/succession.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests.rs"
+to = "crates/plurxd-media-core/src/vod/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/automatic_static.rs"
+to = "crates/plurxd-media-core/src/vod/tests/automatic_static.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/chunk_01.rs"
+to = "crates/plurxd-media-core/src/vod/tests/chunk_01.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/chunk_02.rs"
+to = "crates/plurxd-media-core/src/vod/tests/chunk_02.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/chunk_03.rs"
+to = "crates/plurxd-media-core/src/vod/tests/chunk_03.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/copy_preparation.rs"
+to = "crates/plurxd-media-core/src/vod/tests/copy_preparation.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/encoded_preparation.rs"
+to = "crates/plurxd-media-core/src/vod/tests/encoded_preparation.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/finite_software.rs"
+to = "crates/plurxd-media-core/src/vod/tests/finite_software.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/finite_software/actor_application.rs"
+to = "crates/plurxd-media-core/src/vod/tests/finite_software/actor_application.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/finite_software_restart.rs"
+to = "crates/plurxd-media-core/src/vod/tests/finite_software_restart.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/preparation_storage.rs"
+to = "crates/plurxd-media-core/src/vod/tests/preparation_storage.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/retained_durable.rs"
+to = "crates/plurxd-media-core/src/vod/tests/retained_durable.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/source_lifetime.rs"
+to = "crates/plurxd-media-core/src/vod/tests/source_lifetime.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/tests/split_copy.rs"
+to = "crates/plurxd-media-core/src/vod/tests/split_copy.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vodencode.rs"
+to = "crates/plurxd-media-core/src/vodencode.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vodencode_manager_tests.rs"
+to = "crates/plurxd-media-core/src/vodencode_manager_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vodencode_tests.rs"
+to = "crates/plurxd-media-core/src/vodencode_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vodgen.rs"
+to = "crates/plurxd-media-core/src/vodgen.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vodserve.rs"
+to = "crates/plurxd-media-core/src/vodserve.rs"

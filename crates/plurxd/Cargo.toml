@@ -33,13 +33,14 @@ doc = false
 # Separate-process daemon tests bind several loopback listeners, launch real
 # voters, and create media with ffmpeg. Keep them out of the ordinary unit lane;
 # validation targets enable them explicitly where those contracts belong.
-cluster-integration-tests = ["plurxd-playback/cluster-integration-tests"]
+cluster-integration-tests = ["plurxd-playback/cluster-integration-tests", "plurxd-media-core/cluster-integration-tests"]
 
 [dependencies]
 plurxd-catalog-http = { path = "../plurxd-catalog-http" }
 plurxd-playback = { path = "../plurxd-playback" }
 plurxd-admission = { path = "../plurxd-admission" }
 plurxd-media = { path = "../plurxd-media" }
+plurxd-media-core = { path = "../plurxd-media-core" }
 plurxd-telemetry = { path = "../plurxd-telemetry" }
 # Leaf modules and the build stamp, split out of this crate (E-C93C62BED1 S1b).
 plurxd-base = { path = "../plurxd-base" }
@@ -138,11 +139,8 @@ windows-sys = { version = "0.61", features = [
 # No WASI filesystem or process implementation is linked into its runtime.
 wasmtime = { version = "=50.0.0", default-features = false, features = ["std", "runtime", "cranelift"] }
 
-# build.rs hashes the M7 sources (build_support/m7_source.rs).
-[build-dependencies]
-sha2 = { workspace = true }
-
 [dev-dependencies]
+plurxd-media-core = { path = "../plurxd-media-core", features = ["test-support"] }
 plurxd-media = { path = "../plurxd-media", features = ["test-support"] }
 plurxd-base = { path = "../plurxd-base", features = ["test-support"] }
 plurxd-playback = { path = "../plurxd-playback", features = ["test-support"] }
