@@ -1,0 +1,89 @@
+# Encoder handoff — what the FEL route moves, and how to compare a device-resident one
+
+This directory holds the offline harness for §5.6 of the Hades comparison proposal: hand composed frames to the encoder on the GPU. The proposal lists it as a high-priority experiment and states that no end-to-end gain is established. Nothing here changes a live encoder recipe or policy. The experiment design is Astra's: the same node, codec, grade, segment and bitrate for both arms, measuring p95 frame time, first-segment latency, sustained speed, peak memory, simultaneous streams and pixel equivalence. Subtitle-burn transfers are measured separately.
+
+Three quantities are kept apart throughout. Do not read one as another.
+
+| Quantity | What it is | Where it comes from |
+|---|---|---|
+| Logical payload | Frame bytes × frame rate. 3840×2160 yuv420p10le at 24 fps is 24,883,200 B per frame, 597,196,800 B/s: the proposal's "about 597 MB/s". Ten of every sixteen bits carry signal, so the packed payload is 15,552,000 B per frame | `handoff_model.py`, computed |
+| Modelled copies | Bytes each stage of a route moves per frame, read from the source below. Each stage is marked `traced` or `assumed` | `handoff_model.py`, a model |
+| Measured traffic | Counters captured on a node during a run, each naming its source | run records, `handoff_metrics.py`. The model never fills a measured value |
+
+## Current route — traced from source
+
+The production streaming window, from `crates/plurxd/src/dv_segment.rs` ("Owned FEL helper -> timestamped NUT -> existing encoder"):
+
+1. **Decode.** VA-API surfaces on the admitted render node are mapped into the renderer without a host copy (`segment_decode_render.c`, around `PLURX_DV_DECODE_DEVICE`).
+2. **Compose and convert on the GPU.** libplacebo composes the FEL into a 16-bit RGBA texture. `yuv420p10.h` converts it to BT.2020 NCL limited-range 10-bit 4:2:0 in three R16 planes: one compute pass, or one fragment pass per plane.
+3. **Download.** `pl_tex_download` copies the three planes into one of two host-mapped buffers when the device offers them, without waiting (`dv_yuv10_init`, `dv_yuv10_export_color`). Otherwise it copies into malloc'd buffers.
+4. **Pipe.** A writer thread waits on that buffer, then writes the frame into the encoder's fd3 as one NUT packet (`segment_decode_render.c`, `writer_main` and `write_frame`). The kernel copies it in, and ffmpeg copies it out.
+5. **Repack.** The encoder's filter is `setparams=...,format=p010le,settb=...,setpts=...` (`crates/plurx-core/src/transcode/vod.rs`, `vod_completed_reconstructed_pipe_args`). It moves the ten significant bits to the top of each sample and interleaves Cb and Cr. That is a CPU read and write of the whole frame.
+6. **Upload.** On VA-API, `hwupload=extra_hw_frames=4` copies into a VA surface. On NVENC, the encoder copies system-memory p010le into its input surface.
+
+Per frame, that is one device-to-host crossing, one host-to-device crossing and four host copies of 24.9 MB at 4K. A device that lacks host-mapped buffers adds one more host copy (`assumed`: libplacebo internals).
+
+The finite qualification route is different and heavier (`fel-finite-rgb48`). It downloads RGBA32F (133 MB at 4K), packs it to rgb48 on the CPU, then passes it through two temporary files and the NUT mux before the encoder converts it. It is not the streaming window.
+
+### Subtitle burn is a separate route
+
+The reconstructed recipe refuses a subtitle burn (`vod_completed_reconstructed_pipe_args` returns "unsupported reconstructed VOD recipe" when `subtitle_burn` is set). Burn never rides on the FEL pipe today. On Linux, a burn composites with ffmpeg's `overlay` in system memory and uploads after the composite (`crates/plurx-core/src/transcode/mod.rs`, the bitmap overlay graph). Its traffic is therefore a download, an overlay read and write, and an upload. It is modelled as `burn-cpu-overlay`. `handoff_metrics` refuses a burn run on a FEL route and refuses to compare burn runs with FEL runs.
+
+## What runs here
+
+| File | Purpose |
+|---|---|
+| `handoff_model.py` | Routes and stages: the two production streaming routes, the finite route, two device-resident candidates and the burn route. Gives the logical payload and modelled copies per frame and per second |
+| `handoff_metrics.py` | Validates run records and computes Astra's metrics. `compare()` refuses arms whose controls differ and claims a gain only under the rule below |
+| `handoff_equivalence.py` | Frame-by-frame pixel equivalence. Either side may be yuv420p10le or p010le. Bit-exact by default, with per-frame SHA-256 and the first difference located. Also a CLI |
+| `handoff_bench.py` | Offline measurement of the two host-side stages (pipe and `format=p010le` repack), each verified against an independent unpacking |
+| `results/host-stage-offline-20261212.json` | Three repeats of the bench at 4K24 |
+
+Tests: `python3 -m unittest tests.operations.test_encoder_handoff` (also part of `make operations-check`). The repack test needs `ffmpeg` and is skipped without it.
+
+### Metric definitions
+
+- **Frame time**: interval between consecutive frame completions within a stream. The first interval is startup and is excluded. The nearest-rank p50, p95 and p99 are pooled over all streams.
+- **First-segment latency**: time from stream start to the first segment being available, per stream. The maximum and median are reported.
+- **Sustained speed**: steady-state frames per second divided by the source rate, per stream. The slowest stream is reported.
+- **Peak memory**: host RSS high-water mark, as a maximum and as a sum over concurrent streams. GPU memory is reported where the node gives it, and as `unmeasured` otherwise. A device-resident handoff moves encoder surfaces into GPU memory, so host memory alone could show a gain that is only a relocation.
+- **Simultaneous streams**: the largest number of streams open at once. `simultaneous_streams_realtime` keeps that count only if every stream held at least 1.0× speed.
+
+### Gain rule
+
+A metric counts as improved only when all of the following hold:
+
+- each arm has at least three runs;
+- pixel equivalence passed;
+- every candidate run beats every baseline run on that metric.
+
+Otherwise `why_not` says what is missing. Each arm uses one route, and both arms use identical controls: node, codec, encoder, grade, segment length, bitrate, raster, rate, source hash and window.
+
+## Offline result: the host stages alone
+
+This was measured with `handoff_bench.py --frames 96`, three repeats, on an 18-core arm64 Mac (unified memory, not a lab node), using synthetic frames.
+
+| Stage at 4K24 | Throughput | × real time | p50 / p95 per frame | Consumer peak RSS |
+|---|---|---|---|---|
+| Pipe into a separate reader | 6.7–7.0 GB/s | 11.2–11.7 | 3.1–3.2 / 3.5–3.9 ms | 49 MB |
+| ffmpeg `format=p010le`, pipe in and out | 1.53–1.58 GB/s | 2.6 | 5.5–5.8 / 6.6–7.3 ms | 415 MB |
+
+Every checked frame came back sample-for-sample identical (frames 0, 1 and the last).
+
+On this machine, the CPU stages cost about 9 ms of a 41.7 ms frame. That is not obviously the limit for one stream. The open questions are the bus crossings and the CPU contention with decode and other streams on a real node. Neither can be measured offline. This result does not establish a gain.
+
+## Feasible device-resident path
+
+Each candidate needs a proof on the node before any prototype work.
+
+1. **VA-API nodes (`device-vaapi-dmabuf`).** The helper already creates a VA-API device and maps decoded surfaces into Vulkan. The reverse direction would allocate VA P010 surfaces and export each as DRM PRIME (Y as R16, CbCr as RG16). libplacebo would import them as renderable or storable textures, and the existing converter would write `code << 6` straight into them. libavcodec's `hevc_vaapi` would then encode them inside the helper, under the same recipe the daemon admits today (Main10, `async_depth 1`, `bf 0`, one level, the radeonsi compression policy). The helper would emit HEVC packets on fd3 instead of raw frames, and the existing ffmpeg would keep the audio and the fMP4 mux with `-c:v copy`. Per frame, only the bitstream leaves the GPU: about 5 MB/s at 40 Mb/s, against 597 MB/s logical.
+2. **NVIDIA nodes (`device-nvenc-cuda`).** Exportable Vulkan memory would be imported into CUDA and passed to NVENC as a CUDA input, with one copy that stays on the device. The same in-process, packets-on-fd3 shape would apply.
+3. **What it changes.** Encoder argv validation in `dv_segment.rs` would split in two: the helper's encoder recipe, and a copy-only muxer. Encoder cancellation and thread admission would move with the encoder into the helper. This is an architecture change to the producer and needs its own reviewed design. It is not a recipe tweak, and it is not proposed until a baseline shows the transfer limits a metric.
+
+## Evidence still needed
+
+1. **Baseline arm runs on a node.** Record `fel-streaming-nvenc` and/or `fel-streaming-vaapi` at 4K24, with at least three repeats and one to N concurrent streams. Capture per-frame completion times and first-segment time. Capture host RSS (VmHWM) and GPU memory. Measure pipe bytes from `/proc/<pid>/io` for the helper and encoder. Measure PCIe rx/tx on discrete GPUs. On integrated GPUs there is no PCIe crossing, and memory-bandwidth counters stand in for it. A small lab-side capture that writes the run-record schema is the missing piece. It needs a fleet claim and is out of this offline slice.
+2. **Separate burn runs** on `burn-cpu-overlay`, under the same controls with a bitmap subtitle on.
+3. **Interop probes per node.** On VA-API nodes, check that a VA P010 surface exports and imports into libplacebo as a writable R16 plane plus a writable RG16 plane. On NVIDIA nodes, check Vulkan-to-CUDA external memory with NVENC CUDA input.
+4. **Encoder determinism.** The same p010le input encoded twice must give the same bitstream on each encoder and driver. Only then can decoded-output equivalence serve as a gate rather than a tolerance.
+5. **Decision.** Build the device-resident prototype only if the baseline shows that the transfer and repack limit p95, sustained speed or simultaneous streams. Then compare the arms with `compare()` and both equivalence checks: encoder input, and decoded output.
