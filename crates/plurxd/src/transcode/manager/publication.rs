@@ -2278,13 +2278,9 @@ impl TranscodeManager {
                             {
                                 return Ok(());
                             }
-                            // Actor completion can follow the last writer
-                            // notification. Recheck while this candidate
-                            // still has a publication and render budget.
-                            tokio::select! {
-                                () = changed => (),
-                                () = tokio::time::sleep(Duration::from_millis(100)), if profile81_tail => (),
-                            }
+                            // Both the staged ENDLIST and the actor's exit
+                            // classification wake this exact candidate.
+                            changed.await;
                         }
                     };
                     let target_lost = wait_for_native_fel_target_loss(

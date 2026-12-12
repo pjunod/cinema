@@ -1152,7 +1152,13 @@ impl Session {
             }
             #[cfg(target_os = "linux")]
             let fel_tail_frontier = if end_list {
-                clock.staged_eof = Some((last_segment, end_ms));
+                let eof = Some((last_segment, end_ms));
+                if clock.staged_eof != eof {
+                    clock.staged_eof = eof;
+                    if let Some(split) = self.native_split.as_ref() {
+                        split.changed.notify_waiters();
+                    }
+                }
                 let tail = clock.served.as_ref().and_then(|served| {
                     let guard = (ROLLING_PUBLICATION_GUARD_MS as f64 * playback_rate).ceil() as i64;
                     let fresh_viewer = lease.as_ref().is_some_and(|lease| {
@@ -1796,6 +1802,24 @@ impl Session {
             .as_ref()
             .filter(|snapshot| snapshot.producer_attempt == producer_attempt)
             .map(|snapshot| Arc::clone(&snapshot.raw))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::transcode) async fn retains_native_fel_eof_frontier(
+        &self,
+        producer_attempt: u64,
+        final_segment: Option<i64>,
+    ) -> bool {
+        let Some(split) = self.native_split.as_ref() else {
+            return false;
+        };
+        let clock = self.publication.lock().await;
+        clock.served.as_ref().is_some_and(|served| {
+            served.producer_attempt == producer_attempt
+                && !served.end_list
+                && final_segment.is_some_and(|last| served.last_segment < last)
+                && (clock.fel_eof_wait_until.is_some() || split.owns_fel_tail(producer_attempt))
+        })
     }
 
     pub(super) async fn needs_native_fel_return(&self, producer_attempt: u64) -> bool {

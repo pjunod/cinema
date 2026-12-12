@@ -984,9 +984,8 @@ async fn classify_successful_transcode_exit(
     #[cfg(target_os = "linux")]
     let evidence = crate::playback_control::RollingProducerCompletionEvidence {
         retain_published_frontier: session
-            .native_split
-            .as_ref()
-            .is_some_and(|split| split.owns_fel_tail(probe.producer_attempt)),
+            .retains_native_fel_eof_frontier(probe.producer_attempt, evidence.final_segment)
+            .await,
         ..evidence
     };
     let end_list = evidence.end_list;
@@ -996,6 +995,10 @@ async fn classify_successful_transcode_exit(
         .control
         .classify_producer_exit_before(evidence, probe.deadline)
         .await;
+    #[cfg(target_os = "linux")]
+    if let Some(split) = session.native_split.as_ref() {
+        split.changed.notify_waiters();
+    }
     if matches!(disposition, Ok(crate::playback_control::RollingProducerCompletionDisposition::CompleteVerifiedDuration
         | crate::playback_control::RollingProducerCompletionDisposition::CompleteUnverifiedDuration))
         && !session.control.is_retired()

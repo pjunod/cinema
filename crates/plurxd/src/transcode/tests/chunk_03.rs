@@ -2345,6 +2345,10 @@
                 "elapsed" => now + ROLLING_PUBLICATION_HARD,
                 "cancelled" => {
                     drop(worker.take());
+                    // The actor may classify the raw EOF before the next
+                    // cycle publishes the ordinary fallback.
+                    assert!(session.retains_native_fel_eof_frontier(attempt, Some(10)).await);
+                    assert!(!session.retains_native_fel_eof_frontier(attempt + 1, Some(10)).await);
                     now + Duration::from_secs(1)
                 }
                 "existing deadline" => {
