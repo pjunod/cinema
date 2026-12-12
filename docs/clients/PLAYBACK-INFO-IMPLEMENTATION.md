@@ -70,7 +70,7 @@ clients draw, and those are the same files C, D and E are repairing.
 
 | Milestone (design §9) | Closed by | Check |
 |---|---|---|
-| 1 · Contract | B, then G | `python3 docs/clients/playback-info-design/check_homes.py tests/playback/playback-info-fields.json` passes; the fixture tests pass; after G, `always` and `unavailable_rendering` appear nowhere in the tree |
+| 1 · Contract | B, then G | `node --test tests/playback/player-input-contract.test.js` passes; after G, `always` and `unavailable_rendering` appear nowhere in the tree |
 | 2 · Client repairs | C, D, E | Per client, a transcode, a direct play, a download and a Live TV session show no constant, placeholder or invented value |
 | 3 · Server | F, then H | A 4K to 1080p transcode shows Sent 1920×1080 on all three clients from the server's value; the master playlist no longer carries the source size |
 | 4 · Layout | I, J, K | The six surfaces match design §3; the navigation path in design §9 item 4 works with pointer, touch, keyboard and both remotes; the pre-merge checklist of [UI-DESIGN-REFERENCE.md](UI-DESIGN-REFERENCE.md) §8 passes |
