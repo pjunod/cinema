@@ -192,6 +192,17 @@ class CatalogCase(unittest.TestCase):
                 with self.subTest(path=path, point=point):
                     self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
 
+    def test_ffmpeg_helpers_and_their_tests_select_playback(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        for module in ("ffmpeg_process", "ffprobe_compare"):
+            for suffix in (".rs", "/tests.rs"):
+                path = f"crates/plurxd-media/src/{module}{suffix}"
+                selection = select_points(catalog, (path,))
+                with self.subTest(path=path):
+                    self.assertIn(
+                        f"path:{path}", selection.reasons.get("playback.pipeline", ())
+                    )
+
     def test_gitignore_changes_select_the_validation_framework(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
         selection = select_points(catalog, (".gitignore",))

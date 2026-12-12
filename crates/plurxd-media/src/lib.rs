@@ -6,6 +6,8 @@ pub mod copy_normalization;
 pub mod copyrange;
 pub mod copyseg;
 pub mod decoder_health;
+pub mod ffmpeg_process;
+pub mod ffprobe_compare;
 pub mod hls_codecs;
 pub mod media_tools;
 pub mod pipeprobe;
