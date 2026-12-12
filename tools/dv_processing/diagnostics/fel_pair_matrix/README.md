@@ -109,7 +109,13 @@ model follows.
 The JSON lines also give, per run, the AUs submitted before the first exact
 pair and the most decoded frames the method held at once. Both are pinned in
 `test_pair_matrix.c`. They count AUs and frames in this model; they are not
-seconds or bytes on a real decoder.
+seconds or bytes on a real decoder. The matrix checks both the presence
+and the text of each refusal reason.
+
+The prototype report counts the peak frames retained in any one window,
+including a window that later refuses. Losing the last EL picture leaves
+nine frames held before drain refuses. Losing the third EL token leaves
+five held before receive refuses. Neither run commits a pair.
 
 ## What it shows
 

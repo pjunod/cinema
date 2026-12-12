@@ -147,8 +147,9 @@ int main(void) {
             r.base_only, e->base_only);
       check(r.refusal == e->refusal, scenario, policy, "refusal class", r.refusal,
             e->refusal);
-      if (r.refusal == e->refusal && (r.reason != NULL) == (e->reason != NULL) &&
-          r.reason && strcmp(r.reason, e->reason)) {
+      check((r.reason != NULL) == (e->reason != NULL), scenario, policy,
+            "refusal reason present", r.reason != NULL, e->reason != NULL);
+      if (r.reason && e->reason && strcmp(r.reason, e->reason)) {
         fprintf(stderr, "%s / %s: refused for \"%s\", expected \"%s\"\n", scenario,
                 policy, r.reason, e->reason);
         failures++;

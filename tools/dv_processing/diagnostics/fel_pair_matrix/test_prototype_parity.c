@@ -111,6 +111,9 @@ static enum pair_result run_window(const struct fpm_scenario *scenario, size_t f
         kept[kept_count] = decoded[j];
         result = pair_receive(&runtime, (enum pair_layer)layer, carried.token,
                               carried.time, false, &kept[kept_count++]);
+        // A refusal discards pairs, but the window still retained frames.
+        if (runtime.peak > out->peak)
+          out->peak = runtime.peak;
         if (result != PAIR_OK)
           return result;
       }
@@ -127,8 +130,6 @@ static enum pair_result run_window(const struct fpm_scenario *scenario, size_t f
     else
       out->wrong++;
   }
-  if (runtime.peak > out->peak)
-    out->peak = runtime.peak;
   return PAIR_OK;
 }
 
@@ -188,9 +189,11 @@ static const struct expected expected[] = {
     {PAIR_TIMING, 0, 5, 0, ONLY_IDENTITY},   // seek_el_returns_old_frames_without_time
     {PAIR_OK, 4, 0, 8, SAME},                // drain_reordered_tail
     {PAIR_INCOMPLETE, 0, 0, 0, BOTH_REFUSE}, // final_au_without_el
-    {PAIR_INCOMPLETE, 0, 0, 0, BOTH_REFUSE}, // el_decoder_loses_last_picture
+    // Drain refuses after five BL and four EL frames were retained.
+    {PAIR_INCOMPLETE, 0, 0, 9, BOTH_REFUSE}, // el_decoder_loses_last_picture
     {PAIR_INCOMPLETE, 0, 0, 0, BOTH_REFUSE}, // au_without_el
-    {PAIR_DECODE, 0, 0, 0, BOTH_REFUSE},     // el_token_lost
+    // Receive refuses the third EL after two complete pairs and a third BL.
+    {PAIR_DECODE, 0, 0, 5, BOTH_REFUSE},     // el_token_lost
 };
 _Static_assert(sizeof(expected) / sizeof(expected[0]) == FPM_SCENARIOS,
                "one expected row per scenario");
