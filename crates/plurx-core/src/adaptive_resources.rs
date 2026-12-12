@@ -651,6 +651,30 @@ impl State {
             Ok((claim, TaskClaim::from_processes(resources.processes)))
         }
     }
+    #[cfg(any(unix, test))]
+    fn rebound_claim_matches(
+        &self,
+        entry: &Entry,
+        demand: WorkloadDemand,
+        claim: MemoryClaim,
+        granted: Option<ContainedProducerBound>,
+        proposed: Option<ContainedProducerBound>,
+    ) -> bool {
+        if granted != proposed {
+            return false;
+        }
+        if proposed.is_none() {
+            return entry.contained.is_none() && claim == entry.memory_claim;
+        }
+        // Serialized native admission retains the launch proposal on the
+        // grant, while the ledger stores only an effective bounded ceiling.
+        self.producer_claims(demand, claim, proposed)
+            .is_ok_and(|(memory, task)| {
+                (memory, task) == (entry.memory_claim, entry.task_claim)
+                    && proposed.filter(|_| contained_claims(memory, task)) == entry.contained
+            })
+    }
+
     fn assess(&self, demand: WorkloadDemand) -> Result<ResourceVector, AdmissionRefusal> {
         let tasks = match demand.resources {
             Metric::Known(resources) => TaskClaim::from_processes(resources.processes),

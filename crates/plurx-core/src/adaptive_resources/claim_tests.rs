@@ -535,6 +535,131 @@ fn reserve_contained(
     )
 }
 
+#[test]
+fn a_closed_contained_producer_readmits_its_successor_with_canonical_claims() {
+    let claim = MemoryClaim::UnknownProducerPeak;
+    let bound = contained(8, 4);
+    let wanted = demand(1, 4, 8);
+    let fresh = ledger(Metric::Known(100), Metric::Known(100));
+    let (fresh_reservation, _) = reserve_contained(&fresh, wanted, bound)
+        .expect("fresh contained admission fits")
+        .pop()
+        .unwrap();
+
+    let ledger = ledger(Metric::Known(100), Metric::Known(100));
+    let (mut predecessor, cleanup) = reserve_contained(&ledger, wanted, bound)
+        .expect("original contained admission fits")
+        .pop()
+        .unwrap();
+    predecessor.mark_spawn_possible().unwrap();
+    drop(predecessor);
+    cleanup.mark_reaping().unwrap();
+    let old_binding = cleanup.binding;
+    let family = ledger.new_family().unwrap();
+    let mut state = ledger.inner.lock().unwrap();
+    let old = &state.entries[&old_binding.reservation];
+    assert_eq!(old.contained, Some(bound));
+    let canonical = (
+        MemoryClaim::KnownBounded {
+            active_producer: true,
+        },
+        TaskClaim::KnownBounded { tasks: 4 },
+    );
+    assert_eq!((old.memory_claim, old.task_claim), canonical);
+    state.cap.cpu_ns_per_second = Metric::Known(3);
+    assert!(matches!(
+        successor::rebind_locked(
+            &ledger,
+            &mut state,
+            old_binding,
+            (Some((family, FamilyRole::Video)), wanted),
+            claim,
+            Some(bound),
+        ),
+        Err(AdmissionRefusal::HardLimit(ResourceDimension::Cpu))
+    ));
+    assert_eq!(state.entries.len(), 1);
+    assert_eq!(state.entries[&old_binding.reservation].binding, old_binding);
+    assert_eq!(state.used, vector(4, 8));
+    state.cap.cpu_ns_per_second = Metric::Known(100);
+    let (successor, _) = successor::rebind_locked(
+        &ledger,
+        &mut state,
+        old_binding,
+        (Some((family, FamilyRole::Video)), wanted),
+        claim,
+        Some(bound),
+    )
+    .expect("the original canonical claim permits fresh contained successor admission");
+    assert_eq!(state.entries.len(), 1);
+    let rebound_id = successor.custody_binding().reservation;
+    let rebound = &state.entries[&rebound_id];
+    assert_eq!(rebound.contained, Some(bound));
+    assert_eq!((rebound.memory_claim, rebound.task_claim), canonical);
+    assert!(state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
+    // Changing the leaf memory can leave the normalized pair equal, but
+    // it cannot reuse the grant for a different enforced native domain.
+    for changed in [None, Some(contained(7, 4)), Some(contained(8, 3))] {
+        assert!(!state.rebound_claim_matches(rebound, wanted, claim, Some(bound), changed));
+    }
+    // Consumption of the paid grant is not a fresh admission.
+    state.cap.cpu_ns_per_second = Metric::Known(3);
+    let rebound = &state.entries[&rebound_id];
+    assert!(state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
+
+    // Losing known capacity at the same epoch changes claim normalization;
+    // the old pair and the single original charge remain untouched.
+    state.cap.memory_bytes = Metric::Unknown(UnknownReason::InsufficientEvidence);
+    let rebound = &state.entries[&rebound_id];
+    assert!(!state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
+    assert_eq!((rebound.memory_claim, rebound.task_claim), canonical);
+    assert_eq!(state.entries.len(), 1);
+    assert_eq!(state.used, vector(4, 8));
+    drop(state);
+    drop((successor, fresh_reservation));
+}
+
+#[test]
+fn a_serialized_native_successor_keeps_the_original_launch_proposal() {
+    let claim = MemoryClaim::UnknownProducerPeak;
+    let bound = contained(8, 4);
+    let wanted = demand(1, 4, 8);
+    let ledger = ledger(
+        Metric::Known(100),
+        Metric::Unknown(UnknownReason::InsufficientEvidence),
+    );
+    let (mut predecessor, cleanup) = reserve_contained(&ledger, wanted, bound)
+        .expect("serialized predecessor")
+        .pop()
+        .unwrap();
+    predecessor.mark_spawn_possible().unwrap();
+    drop(predecessor);
+    cleanup.mark_reaping().unwrap();
+    let family = ledger.new_family().unwrap();
+    let mut state = ledger.inner.lock().unwrap();
+    let (successor, _) = successor::rebind_locked(
+        &ledger,
+        &mut state,
+        cleanup.binding,
+        (Some((family, FamilyRole::Video)), wanted),
+        claim,
+        Some(bound),
+    )
+    .expect("serialized successor");
+    let rebound = &state.entries[&successor.custody_binding().reservation];
+    assert_eq!(rebound.contained, None);
+    assert_eq!(rebound.memory_claim, claim);
+    assert_eq!(rebound.task_claim, TaskClaim::UnknownProducerPeak);
+    assert!(state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
+    for changed in [None, Some(contained(7, 4)), Some(contained(8, 3))] {
+        assert!(!state.rebound_claim_matches(rebound, wanted, claim, Some(bound), changed));
+    }
+    assert_eq!(state.entries.len(), 1);
+    assert_eq!(state.used, vector(4, 8));
+    drop(state);
+    drop(successor);
+}
+
 fn trial_demand(epoch: u64, cpu: u64, memory: u64) -> WorkloadDemand {
     WorkloadDemand {
         trial: true,

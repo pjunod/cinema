@@ -94,10 +94,25 @@ pub(super) fn rebind_locked(
         == (MemoryClaim::KnownBounded {
             active_producer: false,
         });
+    // A native predecessor was admitted from the raw unknown claim. Compare
+    // its normalized pair to its own admitted bound, independent of current
+    // capacity. The new reservation below derives its own pair at admission.
+    let same_producer_claim = old.memory_claim == claim
+        || (claim == MemoryClaim::UnknownProducerPeak
+            && old.memory_claim
+                == (MemoryClaim::KnownBounded {
+                    active_producer: true,
+                })
+            && old.contained.is_some_and(|bound| {
+                old.task_claim
+                    == (TaskClaim::KnownBounded {
+                        tasks: bound.tasks(),
+                    })
+            }));
     if old.binding != predecessor
         || old.durable.is_some()
         || old.state == ReservationState::Reserved
-        || (old.memory_claim != claim && !retained_predecessor)
+        || (!same_producer_claim && !retained_predecessor)
         || state
             .trial
             .as_ref()
