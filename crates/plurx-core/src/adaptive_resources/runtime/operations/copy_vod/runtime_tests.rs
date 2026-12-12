@@ -225,6 +225,19 @@ async fn native_copy_trial(trial: NativeCopyTrial) {
         .prepare_retirement(!publish, deadline())
         .await
         .expect("same original root or preclone setup close");
+    if matches!(trial, NativeCopyTrial::RefuseAfterSetup) {
+        let bundle = preparation.state.lock().await;
+        let role = &bundle.roles[0];
+        let copy = role
+            .copy_vod
+            .as_ref()
+            .expect("original preclone copy owner");
+        let proof = copy
+            .never_root_closure
+            .as_ref()
+            .expect("original no-root proof");
+        assert!(proof.native_setup_closed() && role.armed.contains(&copy.root_member));
+    }
     assert!(
         children().is_empty(),
         "native leaf removed before settlement"

@@ -61,6 +61,20 @@ pub(super) struct CopyLaunch {
     pub(super) progress: Arc<tokio::sync::Notify>,
 }
 
+impl CopyLaunch {
+    /// Check the original graph proof against whether launch setup entered.
+    /// An entered attempt requires the named native Arm and a checked
+    /// preclone setup close before it can be treated as no process root.
+    pub(super) fn accepts_never_root_proof(
+        &self,
+        proof: &FiniteVodNeverRootClosure,
+        root_armed: bool,
+    ) -> bool {
+        proof.native_setup_closed() == self.entered
+            && (!self.entered || (self.native_plan.is_some() && root_armed))
+    }
+}
+
 impl NodeResourceRuntime {
     pub(in crate::adaptive_resources::runtime) fn copy_launch_structural_bytes() -> usize {
         std::mem::size_of::<CopyLaunch>()

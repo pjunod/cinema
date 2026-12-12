@@ -566,13 +566,16 @@ impl NodeResourceRuntime {
             let recovered_retained = false;
             #[cfg(target_os = "linux")]
             let closed_copy_producer = role.copy_vod.as_ref().is_some_and(|copy| {
-                let never_root = copy.never_root_closure.is_some();
+                let never_root = copy.never_root_closure.as_ref();
                 let root_only = copy.root_only_closure.is_some();
                 let joined = copy.process_closure.is_some();
                 // Each branch requires its own original graph witness.
                 // A missing task/terminal alone is never nonentry proof.
-                usize::from(never_root) + usize::from(root_only) + usize::from(joined) == 1
-                    && copy.entered != never_root
+                usize::from(never_root.is_some()) + usize::from(root_only) + usize::from(joined)
+                    == 1
+                    && never_root.map_or(copy.entered, |proof| {
+                        copy.accepts_never_root_proof(proof, role.armed.contains(&copy.root_member))
+                    })
                     && copy.task.is_some() == joined
                     && copy.terminal.is_some() == joined
             });
