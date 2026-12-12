@@ -633,7 +633,7 @@ pub struct PretranscodeFence {
     original_claim: plurx_core::store::background_jobs::JobToken,
 }
 
-pub(crate) struct PretranscodeAdmission {
+pub struct PretranscodeAdmission {
     pub(super) encoder: Encoder,
     pub(super) threads: usize,
     // A queued worker must see the released resources when it gets the gate.

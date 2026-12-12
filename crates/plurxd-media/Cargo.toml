@@ -15,21 +15,34 @@ test-support = []
 
 [dependencies]
 plurx-core = { path = "../plurx-core" }
+async-trait.workspace = true
 hex.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Parse the broker URLs before omitting inherited media descriptors.
+reqwest.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 plurx-core = { path = "../plurx-core", features = ["fixtures"] }
 futures-util.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

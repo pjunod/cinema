@@ -1687,7 +1687,7 @@ mod tests {
         std::fs::write(&subtitle, vec![1u8; 48 * 1024]).expect("subtitle");
         let store: Arc<dyn plurx_core::store::Store> =
             Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(store, vec![root]);
+        let budget = crate::playback_cache::authority_budget_fixture(store, vec![root]);
         budget.configure_for_test(64 * 1024);
         let sink = PutSink::bind(output.clone(), None).expect("background sink");
         let response = put(&sink.base_url(0), "seg00000.m4s", &vec![2u8; 32 * 1024]).await;

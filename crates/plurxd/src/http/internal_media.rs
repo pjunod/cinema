@@ -958,7 +958,7 @@ mod tests {
         let catalog =
             std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("catalog"));
         let budget =
-            crate::playback_cache::PlaybackCacheBudget::new(catalog, vec![base.path().to_owned()]);
+            crate::playback_cache::authority_budget_fixture(catalog, vec![base.path().to_owned()]);
         budget.configure_for_test(u64::MAX);
         let (reader, bytes) =
             source::open_verified_for_peer(&root, 7, 2, RepresentationFormat::Sup)

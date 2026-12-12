@@ -843,7 +843,9 @@ from a node that did not produce them — **no full-source extraction runs**
 | `Consumer`, `source_matches`, `latched`, miss classes, `lookup`, `lookup_snapshot` | `crates/plurxd/src/subtitle_source.rs:147`, `:188`, `:209`, `:405–415`, `:495`, `:840` |
 | ride-along module doc, `plan()`, `args`/`tee_spec`, `publish` | `crates/plurxd/src/subtitle_ride_along.rs:1–33`, `:684`, `:838–863`, `:1363` |
 | `pgs_ordinals_from_probe` call, plan attach | `crates/plurxd/src/fragindex.rs:1504`, `:1690` |
-| `PEER_PATH_PREFIX`, `PEER_DEADLINE`, `hydrate`, `SourceStamp`, `ATTESTATION_REGIME` | `crates/plurxd/src/fragment_index_cluster.rs:21–22`, `:886`, `:810`, `:58` |
+| `PEER_PATH_PREFIX`, `PEER_DEADLINE`, `hydrate` | [fragment_index_cluster.rs](../../crates/plurxd/src/fragment_index_cluster.rs) |
+| `SourceStamp`, `source_stamp` | [subtitle_source_storage.rs](../../crates/plurxd-media/src/subtitle_source_storage.rs) |
+| `ATTESTATION_REGIME` | [source_fence.rs](../../crates/plurxd/src/source_fence.rs) |
 | fragment-index peer handler | `crates/plurxd/src/http/internal_media.rs:83` |
 | `analysis_request_generation`, `request_file_analysis_for_identity`, `update_analysis_ride_along`, `provider:artwork` lease, discovery slots, `resolve_analysis_requests`, `skip_markers` arm | `crates/plurxd/src/state.rs:2538`, `:4132`, `:4330`, `:4943`, `:7291`, `:7572`, `:7799` |
 | `analysis_requests` schema and v42 rebuild | `crates/plurx-core/src/store/fragment_index_cluster.rs:88–115`, `:295–330` |

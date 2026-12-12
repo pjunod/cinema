@@ -2848,6 +2848,10 @@ mod tests {
                 "subtitle_source.rs",
                 include_str!("../../subtitle_source.rs"),
             ),
+            (
+                "plurxd-media/src/subtitle_source_storage.rs",
+                include_str!("../../../../plurxd-media/src/subtitle_source_storage.rs"),
+            ),
             ("vodencode.rs", include_str!("../../vodencode.rs")),
         ];
         let values = key_values();

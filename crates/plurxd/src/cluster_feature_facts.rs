@@ -4,8 +4,7 @@
 //! nothing of `AppState`; this module gathers the facts and hands them over.
 
 use plurxd_cluster::cluster_features::{
-    self, admission_verdict, CounterSampler, LocalClusterFeatures, LocalFeatureInputs,
-    NodeAdmission,
+    self, CounterSampler, LocalClusterFeatures, LocalFeatureInputs, NodeAdmission,
 };
 
 /// The cluster-features background loop, every 15 s. It samples the
@@ -50,23 +49,7 @@ const ADMISSION_REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_
 /// handles, kernel tasks or scratch by design and remote adaptive placement
 /// does not run there, so there is no verdict to judge the node on.
 pub(crate) fn local_admission(state: &crate::state::AppState) -> Option<NodeAdmission> {
-    local_admission_from(state.resource_runtime.as_ref())
-}
-
-/// [`local_admission`] from the resource runtime alone, for callers that
-/// hold the runtime handle rather than AppState.
-pub(crate) fn local_admission_from(
-    runtime: Option<&std::sync::Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
-) -> Option<NodeAdmission> {
-    let runtime = runtime?;
-    admission_verdict(
-        cfg!(target_os = "linux"),
-        runtime
-            .accounting()
-            .as_ref()
-            .map(|snapshot| &snapshot.capacity)
-            .map_err(|_| ()),
-    )
+    crate::media_pool::local_admission_from(state.resource_runtime.as_deref())
 }
 
 /// The operator toggles and applicability this node has for registry

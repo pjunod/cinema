@@ -11,34 +11,11 @@ use plurx_core::tracks::{
     deliverable_as_default, lang_matches, prefers_original_audio, select_tracks_with, LangPrefs,
     TrackSelection,
 };
+use plurxd_catalog_http::artwork::{image_url, poster_sizes};
+pub use plurxd_catalog_http::audiobooks::{chapters_from_probe_json, ChapterDto};
+use plurxd_catalog_http::ids::js_id_text_is_redundant;
 pub use plurxd_catalog_http::reading::RevisionDto;
 use serde::Serialize;
-
-/// Build the API URL for a cached artwork filename.
-///
-/// Artwork filenames historically contain only the item id, so importing a
-/// catalog or refreshing a poster can put different bytes behind the same
-/// path. Native image loaders and browsers are then entitled to keep the old
-/// response for its full cache lifetime. The replicated item revision changes
-/// with every metadata/artwork patch and makes that mutable filename a new
-/// cache identity without exposing node-local filesystem state in the API.
-fn image_url(filename: &Option<String>, revision: i64) -> Option<String> {
-    filename
-        .as_ref()
-        .map(|f| format!("/api/v1/images/{f}?v={revision}"))
-}
-
-fn poster_sizes(filename: &Option<String>) -> Option<[&'static str; 3]> {
-    filename.as_ref().map(|_| ["w300", "w500", "w780"])
-}
-
-const JS_SAFE_INTEGER_MAX: i64 = 9_007_199_254_740_991;
-
-fn js_id_text_is_redundant(value: &str) -> bool {
-    value
-        .parse::<i64>()
-        .is_ok_and(|id| (-JS_SAFE_INTEGER_MAX..=JS_SAFE_INTEGER_MAX).contains(&id))
-}
 
 #[derive(Serialize)]
 pub struct WatchDto {
@@ -725,111 +702,6 @@ impl FileDto {
 
 fn is_zero(value: &i64) -> bool {
     *value == 0
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct ChapterDto {
-    pub index: i64,
-    pub title: String,
-    pub start_ms: i64,
-    pub end_ms: i64,
-}
-
-/// Read the general chapter table out of stored ffprobe JSON. Playback's
-/// marker classifier consumes the same source but intentionally returns only
-/// intro/credits; audiobook detail needs every authored chapter.
-pub fn chapters_from_probe_json(raw: Option<&str>) -> Vec<ChapterDto> {
-    let Some(probe) = raw.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-    else {
-        return Vec::new();
-    };
-    let Some(chapters) = probe.get("chapters").and_then(|value| value.as_array()) else {
-        return Vec::new();
-    };
-    let mut out: Vec<ChapterDto> = chapters
-        .iter()
-        .enumerate()
-        .filter_map(|(position, chapter)| {
-            let seconds = |key: &str| {
-                chapter
-                    .get(key)
-                    .and_then(|value| value.as_str())
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .map(|value| (value * 1000.0).round() as i64)
-            };
-            let start_ms = seconds("start_time")?;
-            let end_ms = seconds("end_time")?;
-            if end_ms <= start_ms {
-                return None;
-            }
-            let index = chapter
-                .get("id")
-                .and_then(|value| value.as_i64())
-                .unwrap_or(position as i64);
-            let title = chapter
-                .get("tags")
-                .and_then(|tags| tags.get("title"))
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("Chapter {}", position + 1));
-            Some(ChapterDto {
-                index,
-                title,
-                start_ms,
-                end_ms,
-            })
-        })
-        .collect();
-    out.sort_by_key(|chapter| chapter.start_ms);
-    out
-}
-
-#[cfg(test)]
-mod audiobook_tests {
-    use super::*;
-
-    #[test]
-    fn artwork_urls_change_with_the_replicated_item_revision() {
-        let filename = Some("287-poster.jpg".to_owned());
-        let before = image_url(&filename, 1_785_733_260);
-        let after = image_url(&filename, 1_785_733_261);
-
-        assert_eq!(
-            before.as_deref(),
-            Some("/api/v1/images/287-poster.jpg?v=1785733260")
-        );
-        assert_eq!(
-            after.as_deref(),
-            Some("/api/v1/images/287-poster.jpg?v=1785733261")
-        );
-        assert_ne!(before, after, "changed artwork must get a fresh cache key");
-        assert_eq!(image_url(&None, 1_785_733_260), None);
-        assert_eq!(poster_sizes(&filename), Some(["w300", "w500", "w780"]));
-        assert_eq!(poster_sizes(&None), None);
-    }
-
-    #[test]
-    fn chapter_table_is_named_sorted_and_converted_to_milliseconds() {
-        let raw = r#"{"chapters":[
-            {"id":8,"start_time":"12.500","end_time":"20.000","tags":{"title":"Second"}},
-            {"id":7,"start_time":"0.000","end_time":"12.500","tags":{}},
-            {"id":9,"start_time":"30.000","end_time":"29.000","tags":{"title":"invalid"}}
-        ]}"#;
-        let chapters = chapters_from_probe_json(Some(raw));
-        assert_eq!(chapters.len(), 2);
-        assert_eq!(chapters[0].title, "Chapter 2");
-        assert_eq!((chapters[0].start_ms, chapters[0].end_ms), (0, 12_500));
-        assert_eq!(chapters[1].title, "Second");
-        assert_eq!(chapters[1].index, 8);
-    }
-
-    #[test]
-    fn malformed_probe_has_no_chapters() {
-        assert!(chapters_from_probe_json(Some("not json")).is_empty());
-        assert!(chapters_from_probe_json(None).is_empty());
-    }
 }
 
 /// A title's recorded Dolby Vision extension-metadata levels. Numbers only:

@@ -141,6 +141,99 @@ class CatalogCase(unittest.TestCase):
                     f"{relative} must run the three-voter Store contract",
                 )
 
+    def test_source_attestation_moves_keep_their_direct_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        readers = ("cluster.media-observation", "playback.pipeline")
+        attestation = (*readers, "cluster.membership", "sharing.authority")
+        for path, required in (
+            ("crates/plurxd-cluster/src/source_attestation.rs", attestation),
+            ("crates/plurxd-admission/src/checkpoint_lease.rs", attestation),
+            ("crates/plurxd-cluster/src/source_attestation/source_digest.rs", readers),
+            ("crates/plurxd-cluster/src/source_budget.rs", readers),
+        ):
+            selection = select_points(catalog, (path,))
+            for point in required:
+                with self.subTest(path=path, point=point):
+                    self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
+    def test_fragment_admission_still_selects_both_cluster_and_playback_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        path = "crates/plurxd-admission/src/fragment_admission.rs"
+        selection = select_points(catalog, (path,))
+        for point in (
+            "cluster.membership",
+            "cluster.media-observation",
+            "playback.pipeline",
+            "playback.translation",
+        ):
+            with self.subTest(point=point):
+                self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
+    def test_catalog_codecs_keep_their_wire_and_page_read_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        wire = ("server.api", "api.contract")
+        for path, required in (
+            ("crates/plurxd-catalog-http/src/artwork.rs", wire),
+            ("crates/plurxd-catalog-http/src/audiobooks.rs", wire),
+            ("crates/plurxd-catalog-http/src/ids.rs", wire),
+            (
+                "crates/plurxd-catalog-http/src/browse.rs",
+                ("cluster.page-reads", "library.catalog"),
+            ),
+        ):
+            selection = select_points(catalog, (path,))
+            for point in required:
+                with self.subTest(path=path, point=point):
+                    self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
+    def test_copy_and_source_moves_keep_their_direct_cluster_and_playback_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        rolling = ("cluster.membership", "cluster.media-observation", "playback.pipeline")
+        for path, required in (
+            ("crates/plurxd-media/src/copyseg.rs", rolling),
+            ("crates/plurxd-media/src/copyseg/presentation.rs", rolling),
+            ("crates/plurxd-media/src/copyseg/picture_clock.rs", rolling),
+            ("crates/plurxd-media/src/copyseg/split.rs", rolling),
+            ("crates/plurxd/src/source_fence.rs", (*rolling, "sharing.authority")),
+            (
+                "crates/plurxd-media/src/subtitle_source_storage.rs",
+                (*rolling, "sharing.authority"),
+            ),
+            (
+                "crates/plurxd/src/copy_analysis/lease.rs",
+                ("cluster.media-observation", "library.channels", "playback.pipeline"),
+            ),
+        ):
+            selection = select_points(catalog, (path,))
+            for point in required:
+                with self.subTest(path=path, point=point):
+                    self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
+    def test_media_process_and_cache_owners_and_daemon_shims_select_playback(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        for crate in ("plurxd", "plurxd-media"):
+            for module in ("process_control", "producer_spawn", "playback_cache"):
+                path = f"crates/{crate}/src/{module}.rs"
+                selection = select_points(catalog, (path,))
+                with self.subTest(path=path):
+                    self.assertIn(
+                        f"path:{path}", selection.reasons.get("playback.pipeline", ())
+                    )
+
+    def test_ffmpeg_helpers_and_their_tests_select_playback(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        for path in (
+            "crates/plurxd-media/src/ffmpeg_process.rs",
+            "crates/plurxd-media/src/ffmpeg_process/tests.rs",
+            "crates/plurxd-media/src/ffprobe_compare.rs",
+            "crates/plurxd-media/src/ffprobe_compare/tests.rs",
+        ):
+            selection = select_points(catalog, (path,))
+            with self.subTest(path=path):
+                self.assertIn(
+                    f"path:{path}", selection.reasons.get("playback.pipeline", ())
+                )
+
     def test_gitignore_changes_select_the_validation_framework(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
         selection = select_points(catalog, (".gitignore",))

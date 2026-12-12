@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::ids::deserialize_i64_number_or_text;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct RevisionDto {
     pub size: i64,
@@ -27,26 +29,6 @@ pub struct PutReadingRequest {
     pub completed: bool,
     #[serde(default)]
     pub recorded_at: Option<i64>,
-}
-
-/// Existing native clients send JSON numbers; the web reader sends the exact
-/// decimal route spelling because JavaScript numbers cannot represent the
-/// full signed 64-bit identifier range.
-pub fn deserialize_i64_number_or_text<'de, D>(deserializer: D) -> Result<i64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum WireI64 {
-        Number(i64),
-        Text(String),
-    }
-
-    match WireI64::deserialize(deserializer)? {
-        WireI64::Number(value) => Ok(value),
-        WireI64::Text(value) => value.parse().map_err(serde::de::Error::custom),
-    }
 }
 
 /// Validation failures are mapped to HTTP responses by the route handler.

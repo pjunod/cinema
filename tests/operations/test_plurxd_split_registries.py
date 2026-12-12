@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
+import json
 import os
 import subprocess
 import sys
@@ -18,6 +22,7 @@ from plurxd_split.registries import covers, moved, run, scan, summarize  # noqa:
 SRC = "crates/" "plurxd/src/"  # split so the real registry scan skips these fixtures
 BASE = "crates/" "plurxd-base/src/"
 B = "plurxd_" "base"
+BASE_PACKAGE = "plurxd-" "base"
 
 
 class RegistriesTest(unittest.TestCase):
@@ -29,7 +34,26 @@ class RegistriesTest(unittest.TestCase):
             "Cargo.toml": '[workspace]\nmembers = [\n    "crates/plurx-core",\n    "crates/plurxd",\n    "crates/plurxd-base",\n]\n',
             BASE + "lib.rs": "pub mod logbuf;\n",
             BASE + "logbuf.rs": "pub fn rotate() {}\n",
+            BASE + "release_metrics.rs": "pub fn render() {}\n",
             "scripts/campaign.py": "binary = artifact('plurxd', 'plurxd', 'bin')\nbuild([\"-p\", \"plurxd\", \"--bin\", \"plurxd\"])\n",
+            "tests/test_metrics.py": textwrap.dedent(
+                f"""\
+                from pathlib import Path
+
+                ROOT = Path(__file__).resolve().parents[1]
+                CRATES: Path = ROOT / "crates"
+                METRICS = ROOT / "crates" / "{BASE_PACKAGE}" / "src" / "release_metrics.rs"
+                OTHER = CRATES.joinpath("{BASE_PACKAGE}", "src", "release_metrics.rs")
+                DYNAMIC = fixture_root() / "crates" / "{BASE_PACKAGE}" / "src" / "ignored.rs"
+                LITERAL = (
+                    ROOT /
+                    "{BASE}logbuf.rs"
+                )
+                if use_fixtures:
+                    CRATES = fixture_root()
+                UNKNOWN = CRATES / "{BASE_PACKAGE}" / "src" / "missing.rs"
+                """
+            ),
             SRC + "main.rs": "mod fixseg;\nmod http;\n",
             SRC + "fixseg.rs": '#[cfg(test)]\nmod tests {\n    #[test]\n    fn keeps_order() {}\n    const T: &str = include_str!("http/fixture.txt");\n}\n',
             SRC + "http/mod.rs": "pub fn route() {}\n",
@@ -53,6 +77,10 @@ class RegistriesTest(unittest.TestCase):
                 """
             ),
             "validation/points.py": 'POINTS = "validation/points.toml"\n',
+            "validation/moves.toml": (
+                f'[[moves]]\nfrom = "{SRC}removed.rs"\nto = "{BASE}logbuf.rs"\n'
+                f"[[moves]]\nfrom = '{SRC}old.rs'\nto = '{BASE}missing.rs'\n"
+            ),
             "validation/merge-errata.toml": f'reason = "fixed in {SRC}removed.rs"\n',
             "docs/NOTES.md": f"See `{SRC}also_removed.rs`.\n",
             "Makefile": "test:\n\tcargo test -p plurxd --bin plurxd\n",
@@ -108,6 +136,35 @@ class RegistriesTest(unittest.TestCase):
         self.assertFalse(any(r[0] == "validation/merge-errata.toml" for r in rows))  # history is not rewritten
 
 
+    def test_move_origins_are_historical_but_destinations_must_stay_live(self):
+        rel = "validation/moves.toml"
+        refs = [r for r in self.refs if r[0] == rel]
+        self.assertEqual(
+            [(r[3], r[4]) for r in refs],
+            [
+                ("move-origin", SRC + "removed.rs"),
+                ("path", BASE + "logbuf.rs"),
+                ("move-origin", SRC + "old.rs"),
+                ("path", BASE + "missing.rs"),
+            ],
+        )
+        pairs = [(SRC + "removed.rs", BASE + "other.rs"), (BASE + "logbuf.rs", SRC + "logbuf.rs")]
+        self.assertEqual([r[4] for r in moved(refs, pairs)], [BASE + "logbuf.rs"])
+        args = argparse.Namespace(repo=str(self.repo), moved=None, out=None, check=True, baseline=None)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run(args), 1)
+        lines = [line for line in out.getvalue().splitlines() if rel in line]
+        self.assertEqual(lines, [f"stale: {rel}:6 (path) {BASE}missing.rs"])
+
+        baseline = self.repo / "baseline.json"
+        baseline.write_text(json.dumps(summarize(self.refs, self.repo, with_readers=False)))
+        args.baseline = str(baseline)
+        table = self.repo / rel
+        table.write_text(table.read_text().replace(BASE + "logbuf.rs", SRC + "old.rs"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run(args), 1)
+        self.assertIn(f"stale: {rel}:3 (path) {SRC}old.rs", out.getvalue())
+
     def test_patterns_every_brace_alternative_must_match(self):
         stale, live = self.stale(), {(r[0], r[4]) for r in self.refs if r[5]}
         self.assertIn(("validation/points.toml", SRC + "{fixseg,gone_alt}.rs"), stale)
@@ -128,11 +185,6 @@ class RegistriesTest(unittest.TestCase):
         self.assertEqual(moved.whole_src, 1)
 
     def test_baseline_keys_each_dead_alternative(self):
-        import argparse
-        import contextlib
-        import io
-        import json
-
         refs, idx = scan(self.repo)
         baseline = self.repo.parent / (self.repo.name + "-baseline.json")
         self.addCleanup(lambda: baseline.unlink(missing_ok=True))
@@ -146,6 +198,33 @@ class RegistriesTest(unittest.TestCase):
             self.assertEqual(run(args), 1, out.getvalue())
         line = next(x for x in out.getvalue().splitlines() if "gone_alt" in x)
         self.assertTrue(line.endswith("[matches nothing: " + SRC + "fixseg.rs]"), out.getvalue())
+
+    def test_computed_paths_follow_the_same_move_and_staleness_checks(self):
+        rel = "tests/test_metrics.py"
+        old, new = BASE + "release_metrics.rs", SRC + "release_metrics.rs"
+        found = sorted((r[1], r[3], r[4], r[5]) for r in self.refs if r[0] == rel)
+        self.assertEqual(found, [
+            (5, "path", old, True),
+            (6, "path", old, True),
+            (10, "path", BASE + "logbuf.rs", True),
+        ])
+        self.assertEqual(
+            [(r[1], r[5]) for r in moved(self.refs, [(old, new)]) if r[0] == rel],
+            [(5, new), (6, new)],
+        )
+        refs, idx = scan(self.repo)
+        baseline = self.repo / "baseline.json"
+        baseline.write_text(json.dumps(summarize(refs, self.repo, with_readers=False, idx=idx)))
+        (self.repo / old).rename(self.repo / new)
+        args = argparse.Namespace(repo=str(self.repo), moved=None, out=None, check=True, baseline=str(baseline))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run(args), 1, out.getvalue())
+        self.assertIn(f"stale: {rel}:5 (path) {old}", out.getvalue())
+        self.assertIn(f"stale: {rel}:6 (path) {old}", out.getvalue())
+        script = self.repo / rel
+        script.write_text(script.read_text().replace(f'"{BASE_PACKAGE}"', '"plurxd"'))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run(args), 0, out.getvalue())
 
     def test_binary_ids_in_split_forms(self):
         found = {r[4] for r in self.refs if r[0] == "scripts/campaign.py" and r[3] == "binary-id"}

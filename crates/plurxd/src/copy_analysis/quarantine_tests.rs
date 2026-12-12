@@ -188,6 +188,12 @@ fn variant(index: &FragmentIndex, engine_sha256: &str) -> (CopyIndexV3Artifact, 
     (artifact, blob)
 }
 
+struct IgnoreLeaseEvents;
+
+impl super::LeaseEventSink for IgnoreLeaseEvents {
+    fn lease_event(&self, _event: super::LeaseEvent) {}
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     db: PathBuf,
@@ -215,7 +221,7 @@ async fn store_fixture() -> Fixture {
         lease_ms: 600_000,
         renew_every: std::time::Duration::from_secs(60),
         retry_ms: 1_000,
-        metrics: Default::default(),
+        metrics: Arc::new(IgnoreLeaseEvents),
         copy_memory: crate::admission::CopyMemoryPool::new(1 << 30),
     };
     Fixture {
@@ -1112,7 +1118,7 @@ impl Fixture {
             lease_ms: self.context.lease_ms,
             renew_every: self.context.renew_every,
             retry_ms: self.context.retry_ms,
-            metrics: Default::default(),
+            metrics: Arc::new(IgnoreLeaseEvents),
             copy_memory: crate::admission::CopyMemoryPool::new(1 << 30),
         })
     }

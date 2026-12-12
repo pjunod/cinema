@@ -159,7 +159,7 @@ async fn split_copy_video_refuses_a_full_cache_without_residue_then_converges() 
     use crate::vodgen::Sink;
     let base = crate::test_tempdir().expect("disk-full fixture");
     let serve = bare_serve(base.path());
-    let budget = crate::playback_cache::PlaybackCacheBudget::new(
+    let budget = crate::playback_cache::authority_budget_fixture(
         Arc::clone(&serve.shared.store),
         vec![base.path().to_path_buf()],
     );

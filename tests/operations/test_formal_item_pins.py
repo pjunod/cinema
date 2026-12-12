@@ -431,7 +431,7 @@ class ReviewedEscapeTests(unittest.TestCase):
         # A `let lease = match …` block pin left the publisher after it unpinned.
         ("durable-jobs", "crates/plurxd/src/state/job_manager.rs", "fn genre_backfill_pass"),
         ("durable-jobs", "crates/plurxd/src/state/job_manager.rs", "fn artwork_retry_pass"),
-        ("worker-refinement", "crates/plurxd/src/background_jobs.rs", "fn start"),
+        ("worker-refinement", "crates/plurxd-admission/src/background_jobs.rs", "fn start"),
         # The claim lives in a same-file function or constant the pinned item reads.
         ("operation-progress", "crates/plurx-core/src/cluster/membership.rs", "fn decide_cluster_job_authority"),
         ("operation-progress", "crates/plurx-core/src/cluster/membership.rs", "fn local_node_is_committed_voter"),
@@ -448,11 +448,11 @@ class ReviewedEscapeTests(unittest.TestCase):
         ("durable-jobs", "crates/plurx-core/src/store/hiqlite_publication.rs", "fn publication_row_id"),
         ("durable-jobs", "crates/plurx-core/src/store/hiqlite_publication.rs", "fn lease_i64"),
         ("operation-progress", "crates/plurx-core/src/store/hiqlite_publication.rs", "fn fence_rejected"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn claim_with_resolution"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn library_candidates"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn settle"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn unix_ms"),
-        ("worker-refinement", "crates/plurxd/src/background_jobs.rs", "fn claim_with_resolution"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn claim_with_resolution"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn library_candidates"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn settle"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn unix_ms"),
+        ("worker-refinement", "crates/plurxd-admission/src/background_jobs.rs", "fn claim_with_resolution"),
         # `may_execute_job` is a provided method of the authority trait.
         ("operation-progress", "crates/plurx-core/src/cluster/coordination.rs", "trait ClusterJobAuthority"),
         ("worker-refinement", "crates/plurx-core/src/cluster/coordination.rs", "trait ClusterJobAuthority"),

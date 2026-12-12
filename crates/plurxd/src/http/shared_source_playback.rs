@@ -4372,7 +4372,7 @@ async fn build_real_source_start_fixture(
     // output reserves its operator quota from it.
     #[cfg(target_os = "linux")]
     if encoded && state.resource_runtime.is_some() {
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(
+        let budget = crate::playback_cache::authority_budget_fixture(
             Arc::clone(&state.store),
             ["cache", "runtime", "subs", "renditions", "workers"]
                 .into_iter()

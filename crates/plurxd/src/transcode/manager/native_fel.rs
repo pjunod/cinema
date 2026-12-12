@@ -631,9 +631,13 @@ impl TranscodeManager {
                     )
                     .await?;
                 selected = Some(decision);
-                let (bytes, proof) = previous
-                    .enhanced_video(&author, windows, prior_sequence)?
-                    .into_parts();
+                let (bytes, proof) = copyseg::NativeFelSegment::package_for_split(
+                    &previous,
+                    &author,
+                    windows,
+                    prior_sequence,
+                )?
+                .into_parts();
                 written = written
                     .checked_add(bytes.len())
                     .filter(|bytes| *bytes <= COPY_LIMIT_BYTES)
@@ -645,7 +649,9 @@ impl TranscodeManager {
                     .map_err(|error| error.to_string())?;
                 objects.push(NativeFelHeadObject { proof, path, len });
                 if prior_end_ms >= i64::from(HEAD_TARGET_SECS) * 1000
-                    && author.video.admits_ordinary_return(&segment.public_video)
+                    && author
+                        .video_format()
+                        .admits_ordinary_return(&segment.public_video)
                 {
                     return_video = Some(sha2::Sha256::digest(&segment.public_video.bytes).into());
                     break;

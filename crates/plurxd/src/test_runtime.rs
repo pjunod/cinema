@@ -73,7 +73,7 @@ impl RealRuntime {
         store: Arc<dyn plurx_core::store::Store>,
         roots: Vec<PathBuf>,
     ) -> Arc<PlaybackCacheBudget> {
-        let budget = PlaybackCacheBudget::new(store, roots);
+        let budget = crate::playback_cache::authority_budget_fixture(store, roots);
         self.playback_budgets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

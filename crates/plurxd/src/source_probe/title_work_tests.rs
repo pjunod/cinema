@@ -1840,17 +1840,18 @@ async fn admitted_title_phase_keeps_its_stage_while_the_probe_loop_refreshes_it(
         revision: 1,
         lease_expires_ms: now_ms() + 30_000,
     };
-    let progress = jobs.start_title_progress(&token, 9);
+    let probe_jobs: Arc<dyn super::super::ProbeJobs> = jobs.clone();
+    let progress = probe_jobs.start_title_progress(&token, 9);
     let observed = super::super::run_source_admitted_probe(
         &manager,
         &admission,
         &CancellationToken::new(),
         &CancellationToken::new(),
-        Some(&progress),
+        Some(progress.as_ref()),
         &fence,
         || async { true },
         async {
-            report_stage(Some(&progress), stage::SCANNING);
+            report_stage(Some(progress.as_ref()), stage::SCANNING);
             let reported = jobs.analysis_progress_snapshot().remove(0).updated_at_ms;
             tokio::time::sleep(Duration::from_millis(900)).await;
             Ok::<_, ()>((reported, jobs.analysis_progress_snapshot().remove(0)))

@@ -7,7 +7,10 @@ tracked files, by the forms they use. The plurxd crates are the workspace
 members whose directory starts with `plurxd` (plurxd, and plurxd-base and the
 others the split creates); `crates/<crate>/src` stands for any of them:
 
-* `path`: `crates/<crate>/src/<file, dir, stem, glob or {a,b} pattern>`;
+* `path`: `crates/<crate>/src/<file, dir, stem, glob or {a,b} pattern>`,
+  including Python pathlib joins of literal components rooted at `__file__`;
+* `move-origin`: historical `from` paths in validation/moves.toml. Their
+  destinations are ordinary paths and must exist;
 * `test-id`: `crates/<crate>/src/<file>.rs::<module path>::<test>` (known-red);
 * `module-id`: in data and tooling files, a token `a::b::c` whose prefix is a
   module of a plurxd crate (or starts with the crate's name, `plurxd_base::`)
@@ -41,10 +44,12 @@ nothing that exists), ignoring those already stale in `--baseline`.
 
 from __future__ import annotations
 
+import ast
 import bisect
 import collections
 import glob as globmod
 import json
+import os
 import re
 import subprocess
 import sys
@@ -288,6 +293,94 @@ class Index:
         return None
 
 
+def _python_paths(text: str, repo: Path, rel: str):
+    """Yield repository-relative pathlib joins without executing Python.
+
+    Recognize module-level paths derived from Path(__file__), with literal
+    components and simple aliases. Unknown values are left to the literal scan.
+    """
+    try:
+        tree = ast.parse(text, filename=rel)
+    except SyntaxError:
+        return
+
+    source = repo / rel
+    bindings = {}
+
+    def path(expr):
+        match expr:
+            case ast.Name(id=name):
+                return bindings.get(name)
+            case ast.Call(func=func, args=[ast.Name(id="__file__")], keywords=[]) if (
+                isinstance(func, ast.Name) and func.id == "Path"
+                or isinstance(func, ast.Attribute) and func.attr == "Path"
+                and isinstance(func.value, ast.Name) and func.value.id == "pathlib"
+            ):
+                return source
+            case ast.Attribute(value=base, attr="parent"):
+                value = path(base)
+                return value.parent if value is not None else None
+            case ast.Subscript(value=ast.Attribute(value=base, attr="parents"), slice=ast.Constant(value=index)) if type(index) is int:
+                value = path(base)
+                if value is not None and 0 <= index < len(value.parents):
+                    return value.parents[index]
+            case ast.Call(func=ast.Attribute(value=base, attr="resolve"), args=[], keywords=[]):
+                return path(base)
+            case ast.BinOp(left=base, op=ast.Div(), right=ast.Constant(value=str(part))):
+                value = path(base)
+                if value is not None and not Path(part).is_absolute():
+                    return value / part
+            case ast.Call(func=ast.Attribute(value=base, attr="joinpath"), args=parts, keywords=[]):
+                value = path(base)
+                if value is not None and all(
+                    isinstance(p, ast.Constant) and isinstance(p.value, str)
+                    and not Path(p.value).is_absolute() for p in parts
+                ):
+                    return value.joinpath(*(p.value for p in parts))
+        return None
+
+    def joins(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, (ast.BinOp, ast.Call)):
+            value = path(node)
+            if value is not None:
+                normalized = Path(os.path.normpath(value))
+                if normalized.is_relative_to(repo):
+                    token = normalized.relative_to(repo).as_posix()
+                    if "::" not in token and _PATH.fullmatch(token):
+                        yield node.lineno, node.end_lineno, token
+                        return  # the components belong to this path
+        for child in ast.iter_child_nodes(node):
+            yield from joins(child)
+
+    def writes(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            yield node.id
+        for child in ast.iter_child_nodes(node):
+            yield from writes(child)
+
+    for stmt in tree.body:
+        # A conditional update makes a previous static binding ambiguous.
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            for name in writes(stmt):
+                bindings.pop(name, None)
+        yield from joins(stmt)
+        match stmt:
+            case ast.Assign(targets=targets, value=expr):
+                pass
+            case ast.AnnAssign(target=target, value=expr) if expr is not None:
+                targets = [target]
+            case _:
+                continue
+        value = path(expr)
+        for target in targets:
+            if isinstance(target, ast.Name):
+                bindings[target.id] = value
+
+
 def scan(repo: Path):
     repo = repo.resolve()
     idx = Index(repo)
@@ -313,6 +406,7 @@ def scan(repo: Path):
                 lines = [m.start() for m in re.finditer("\n", text)]
             return bisect.bisect_left(lines, pos) + 1
 
+        literal_paths = set()
         if "crates/plurxd" in text:
             for mt in _PATH.finditer(text):
                 tok = mt.group().rstrip(".,:;)`'\"")
@@ -321,8 +415,22 @@ def scan(repo: Path):
                     ok = idx.test_id_exists(path, mod)
                     refs.append((rel, lineno(mt.start()), cls, "test-id", tok, ok))
                 else:
+                    line = lineno(mt.start())
+                    literal_paths.add((line, tok))
                     ok = True if _SRC_ONLY.fullmatch(tok) else idx.path_exists(tok)
-                    refs.append((rel, lineno(mt.start()), cls, "path", tok, ok))
+                    kind = "path"
+                    if rel == "validation/moves.toml":
+                        # A move preserves the spelling that corrective commits
+                        # used. Only the destination points into today's tree.
+                        prefix = text[text.rfind("\n", 0, mt.start()) + 1:mt.start()]
+                        if re.fullmatch(r"""\s*from\s*=\s*["']""", prefix):
+                            kind = "move-origin"
+                    refs.append((rel, line, cls, kind, tok, ok))
+        if p.suffix == ".py" and "crates" in text and "plurxd" in text:
+            for line, end, tok in _python_paths(text, repo, rel):
+                if not any((n, tok) in literal_paths for n in range(line, end + 1)):
+                    ok = True if _SRC_ONLY.fullmatch(tok) else idx.path_exists(tok)
+                    refs.append((rel, line, cls, "path", tok, ok))
         if crate_dir:
             for mt in _INCLUDE.finditer(text):
                 target = (p.parent / mt.group(1)).resolve()
@@ -514,6 +622,8 @@ def run(args) -> int:
             b = json.loads(Path(args.baseline).read_text())
             for f, e in b["registry_files"].items():
                 for s in e["stale"]:
+                    if s["kind"] == "move-origin":
+                        continue  # a historical name cannot excuse a broken destination
                     if "dead" in s:
                         base_dead.update((f, s["ref"], d) for d in s["dead"])
                     else:
@@ -523,7 +633,7 @@ def run(args) -> int:
             if e["class"] not in ("registry", "tooling", "rust"):
                 continue
             for s in e["stale"]:
-                if (f, s["ref"]) in base:
+                if s["kind"] == "move-origin" or (f, s["ref"]) in base:
                     continue
                 new_dead = [d for d in s.get("dead", []) if (f, s["ref"], d) not in base_dead]
                 if "dead" in s and not new_dead:

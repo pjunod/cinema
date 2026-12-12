@@ -195,6 +195,108 @@ class CensusTest(unittest.TestCase):
         delta = census_mod.compare(data, after)
         self.assertIn("largest SCC (prod): 2 -> 1 modules", delta)
         self.assertIn("removed: b->a", delta)
+        self.assertIn("census schemas differ", census_mod.compare(dict(data, schema=1), after))
+
+    def test_external_aliases_do_not_close_a_root_cycle(self):
+        with crate(
+            {
+                "lib.rs": """
+                    mod alias_only;
+                    mod mixed;
+                    pub(crate) use dep::{self as compat, Clock};
+                    pub(crate) use ::other_dep as external;
+                    pub(crate) use self::external as forwarded;
+                    fn local() {
+                        alias_only::go();
+                        mixed::go();
+                    }
+                    """,
+                "alias_only.rs": "pub fn go() { crate::compat::read(); crate::forwarded::work(); }",
+                "mixed.rs": "use super::Clock; pub fn go() { Clock::now(); crate::local(); }",
+            }
+        ) as tmp:
+            census = census_mod.Census(Path(tmp) / "crates" / "demo" / "src")
+            data = census.to_json()
+            self.assertEqual(data["scc"]["prod"]["largest"]["members"], ["<root>", "mixed"])
+            self.assertEqual(census.graph(False)["alias_only"], set())
+            self.assertEqual([r["item"] for r in census.item_table("mixed", "<root>")], ["local"])
+            self.assertEqual(
+                {(r["from"], r["alias"], r["crate"]) for r in data["external_root_edges"]},
+                {
+                    ("<root>", "external", "other_dep"),
+                    ("alias_only", "compat", "dep"),
+                    ("alias_only", "forwarded", "other_dep"),
+                    ("mixed", "Clock", "dep"),
+                },
+            )
+
+    def test_local_root_aliases_follow_the_target_module_at_depth(self):
+        with crate(
+            {
+                "lib.rs": """
+                    mod a;
+                    mod b;
+                    pub(crate) use crate::b::inner as local;
+                    pub(crate) use self::local as forwarded;
+                    """,
+                "a.rs": "pub fn go() { crate::forwarded::call(); }",
+                "b.rs": "pub(crate) mod inner { pub fn call() { crate::a::go(); } }",
+            }
+        ) as tmp:
+            census = census_mod.Census(Path(tmp) / "crates" / "demo" / "src", depth=2)
+            self.assertEqual(census.to_json()["scc"]["prod"]["largest"]["members"], ["a", "b::inner"])
+            self.assertEqual(census.graph(False)["a"], {"b::inner"})
+            self.assertEqual([r["item"] for r in census.item_table("a", "b::inner")], ["call"])
+
+    def test_test_only_root_binding_and_root_glob_preserve_test_edges(self):
+        with crate(
+            {
+                "lib.rs": """
+                    mod worker;
+                    #[cfg(not(test))]
+                    pub(crate) use dep::run as hook;
+                    #[cfg(test)]
+                    fn hook() { worker::go(); }
+                    fn run() { worker::go(); }
+                    """,
+                "worker.rs": """
+                    pub fn go() { super::hook(); }
+                    #[cfg(test)]
+                    mod tests {
+                        use super::super::*;
+                        fn check() { crate::hook(); }
+                    }
+                    """,
+            }
+        ) as tmp:
+            census = census_mod.Census(Path(tmp) / "crates" / "demo" / "src")
+            data = census.to_json()
+            self.assertEqual(census.graph(False)["worker"], set())
+            self.assertEqual(data["scc"]["prod_and_test"]["largest"]["members"], ["<root>", "worker"])
+            self.assertEqual(
+                census.item_table("worker", "<root>"),
+                [{"item": "(module)", "prod": 0, "test": 1}, {"item": "hook", "prod": 0, "test": 1}],
+            )
+
+    def test_target_specific_root_definition_keeps_its_production_edge(self):
+        with crate(
+            {
+                "lib.rs": """
+                    mod worker;
+                    #[cfg(unix)]
+                    pub(crate) use dep::hook;
+                    #[cfg(not(unix))]
+                    const fn hook() {}
+                    fn run() { worker::go(); }
+                    """,
+                "worker.rs": "pub fn go() { crate::hook(); }",
+            }
+        ) as tmp:
+            census = census_mod.Census(Path(tmp) / "crates" / "demo" / "src")
+            data = census.to_json()
+            self.assertEqual(data["scc"]["prod"]["largest"]["members"], ["<root>", "worker"])
+            self.assertEqual(data["external_root_edges"], [])
+            self.assertEqual(census.item_table("worker", "<root>"), [{"item": "hook", "prod": 1, "test": 0}])
 
 
 if __name__ == "__main__":

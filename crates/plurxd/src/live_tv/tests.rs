@@ -120,18 +120,25 @@ fn test_manager(root: &Path) -> Arc<LiveTvManager> {
 }
 
 fn test_manager_with_system(root: &Path, system: SystemInfo) -> Arc<LiveTvManager> {
-    test_manager_with(
+    test_manager_and_transcode(root, system).0
+}
+
+fn test_manager_and_transcode(
+    root: &Path,
+    system: SystemInfo,
+) -> (Arc<LiveTvManager>, Arc<crate::transcode::TranscodeManager>) {
+    test_manager_with_transcode(
         root,
         system,
         crate::serving_fence::ServingAuthority::always_ready(),
     )
 }
 
-fn test_manager_with(
+fn test_manager_with_transcode(
     root: &Path,
     system: SystemInfo,
     serving: crate::serving_fence::ServingAuthority,
-) -> Arc<LiveTvManager> {
+) -> (Arc<LiveTvManager>, Arc<crate::transcode::TranscodeManager>) {
     use plurx_core::store::SqliteStore;
     use plurx_core::transcode::{EncoderCaps, Pipeline};
 
@@ -142,15 +149,16 @@ fn test_manager_with(
         EncoderCaps::default(),
         Pipeline::Cpu,
     ));
-    LiveTvManager::new(
+    let manager = LiveTvManager::new(
         store,
         Arc::new(system),
-        transcode,
+        transcode.clone(),
         serving,
         "node-a".into(),
         root.join("live-tv"),
         root.join("live-tv-guide"),
-    )
+    );
+    (manager, transcode)
 }
 
 /// Live TV's authority with its real loop over a fence the test drives.
@@ -313,7 +321,8 @@ async fn a_loss_inside_the_grace_keeps_the_session_and_refuses_requests_retryabl
     let root = crate::test_tempdir().expect("scratch root");
     let fence =
         crate::serving_fence::ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
-    let manager = test_manager_with(root.path(), SystemInfo::default(), fence.authority());
+    let manager =
+        test_manager_with_transcode(root.path(), SystemInfo::default(), fence.authority()).0;
     seed_test_config(&manager).await;
     let session = test_session(root.path().join("live-tv-serving-grace"), 1);
     manager
@@ -3515,7 +3524,7 @@ async fn a_joiner_of_a_warm_opening_starts_when_the_opener_leaves_before_attachi
     // one after it has opened the transport.
     let mut held = Vec::new();
     while let Ok(admission) = manager
-        .transcode
+        .encoding
         .admit_live_tv(480, "mpeg2video", None, out_h, Duration::ZERO)
         .await
     {
@@ -4643,7 +4652,7 @@ fn process_exists(pid: u32) -> bool {
 #[tokio::test]
 async fn a_failed_cleanup_retires_the_session_and_keeps_the_child_until_reaped() {
     let root = crate::test_tempdir().expect("orphan root");
-    let manager = test_manager(root.path());
+    let (manager, transcode) = test_manager_and_transcode(root.path(), SystemInfo::default());
     let session = test_session(manager.scratch_root.join("live-tv-orphan-child"), 1);
     tokio::fs::create_dir_all(&session.directory)
         .await
@@ -4651,13 +4660,13 @@ async fn a_failed_cleanup_retires_the_session_and_keeps_the_child_until_reaped()
     tokio::fs::write(session.directory.join("index.m3u8"), b"#EXTM3U\n")
         .await
         .expect("scratch content");
-    let idle_threads = manager.transcode.test_software_threads_in_use();
+    let idle_threads = transcode.test_software_threads_in_use();
     let admission = manager
-        .transcode
+        .encoding
         .admit_live_tv(1080, "h264", None, 720, Duration::ZERO)
         .await
         .expect("software Live TV admission");
-    let admitted_threads = manager.transcode.test_software_threads_in_use();
+    let admitted_threads = transcode.test_software_threads_in_use();
     assert!(
         admitted_threads > idle_threads,
         "the fixture admission holds threads"
@@ -4698,7 +4707,7 @@ async fn a_failed_cleanup_retires_the_session_and_keeps_the_child_until_reaped()
     assert_eq!(orphan_gauges(&manager), (1, 0));
     assert!(process_exists(pid), "the child is not abandoned");
     assert_eq!(
-        manager.transcode.test_software_threads_in_use(),
+        transcode.test_software_threads_in_use(),
         admitted_threads,
         "the encoder admission stays with the unconfirmed child"
     );
@@ -4731,7 +4740,7 @@ async fn a_failed_cleanup_retires_the_session_and_keeps_the_child_until_reaped()
         "the retry killed and reaped the child"
     );
     assert_eq!(
-        manager.transcode.test_software_threads_in_use(),
+        transcode.test_software_threads_in_use(),
         idle_threads,
         "the admission is released with the reaped child"
     );
@@ -6048,20 +6057,20 @@ fn the_start_is_answered_at_the_second_listed_segment() {
 #[tokio::test]
 async fn live_tv_qualification_counts_the_first_encoded_publication_once() {
     let temp = crate::test_tempdir().expect("qualification root");
-    let manager = test_manager(temp.path());
+    let (manager, transcode) = test_manager_and_transcode(temp.path(), SystemInfo::default());
     let copy_session = test_session(temp.path().join("copy"), 1);
 
     assert_eq!(
-        manager.transcode.codec_qualification_encoder_count(
+        transcode.codec_qualification_encoder_count(
             Encoder::Software,
             plurx_core::transcode::OutputGrade::Sdr,
         ),
         0
     );
-    copy_session.record_codec_qualification_publication(&manager.transcode, None);
-    copy_session.record_codec_qualification_publication(&manager.transcode, None);
+    copy_session.record_codec_qualification_publication(manager.encoding.as_ref(), None);
+    copy_session.record_codec_qualification_publication(manager.encoding.as_ref(), None);
     assert_eq!(
-        manager.transcode.codec_qualification_encoder_count(
+        transcode.codec_qualification_encoder_count(
             Encoder::Software,
             plurx_core::transcode::OutputGrade::Sdr,
         ),
@@ -6071,14 +6080,16 @@ async fn live_tv_qualification_counts_the_first_encoded_publication_once() {
 
     let encoded_session = test_session(temp.path().join("encoded"), 1);
     let admission = manager
-        .transcode
+        .encoding
         .admit_live_tv(1080, "h264", None, 720, Duration::ZERO)
         .await
         .expect("software Live TV admission");
-    encoded_session.record_codec_qualification_publication(&manager.transcode, Some(&admission));
-    encoded_session.record_codec_qualification_publication(&manager.transcode, Some(&admission));
+    encoded_session
+        .record_codec_qualification_publication(manager.encoding.as_ref(), Some(&admission));
+    encoded_session
+        .record_codec_qualification_publication(manager.encoding.as_ref(), Some(&admission));
     assert_eq!(
-        manager.transcode.codec_qualification_encoder_count(
+        transcode.codec_qualification_encoder_count(
             Encoder::Software,
             plurx_core::transcode::OutputGrade::Sdr,
         ),
@@ -8247,7 +8258,7 @@ async fn live_tv_http_writer_preserves_ts_and_fmp4_sliding_windows() {
         let store: Arc<dyn Store> =
             Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
         let budget =
-            crate::playback_cache::PlaybackCacheBudget::new(store, vec![root.path().to_path_buf()]);
+            crate::playback_cache::authority_budget_fixture(store, vec![root.path().to_path_buf()]);
         budget.configure_for_test(64 << 20);
         let sink =
             crate::scratch_put::PutSink::bind_live_tv(root.path().to_path_buf()).expect("receiver");
@@ -8394,7 +8405,7 @@ async fn live_tv_delete_defers_response_pins_and_retries_after_playlist_promotio
     let store: Arc<dyn Store> =
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
     let budget =
-        crate::playback_cache::PlaybackCacheBudget::new(store, vec![root.path().to_path_buf()]);
+        crate::playback_cache::authority_budget_fixture(store, vec![root.path().to_path_buf()]);
     budget.configure_for_test(64 << 10);
     let sink = crate::scratch_put::PutSink::bind_live_tv(root.path().to_path_buf()).expect("sink");
     let base = sink.base_url(0);

@@ -4069,13 +4069,17 @@ dependencies = [
  "futures-util",
  "http-body",
  "plurx-core",
+ "plurxd-base",
  "plurxd-cluster",
  "plurxd-telemetry",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -4111,6 +4115,7 @@ name = "plurxd-cluster"
 version = "0.11.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "bytes",
  "clap",
@@ -4138,18 +4143,23 @@ dependencies = [
 name = "plurxd-media"
 version = "0.11.0"
 dependencies = [
+ "async-trait",
  "futures-util",
  "hex",
+ "libc",
  "plurx-core",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "serde_urlencoded",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml 0.8.23",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

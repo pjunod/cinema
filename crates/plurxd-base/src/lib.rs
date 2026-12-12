@@ -27,6 +27,7 @@ pub mod rolling_output;
 pub mod schedule;
 pub mod scratch_ledger;
 pub mod seam_hooks;
+pub mod source_input;
 pub mod store_result;
 pub mod titlestore;
 pub mod trakt;

@@ -54,6 +54,7 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
  'crates/plurxd/src/fragindex.rs',
  'crates/plurxd/src/fragindex/refit_acceptance_tests.rs',
  'crates/plurxd/src/fragment_index_cluster.rs',
+ 'crates/plurxd/src/source_fence.rs',
  'crates/plurxd/src/http/browse.rs',
  'crates/plurxd-base/src/prodsched.rs',
  'crates/plurxd/src/renditiondir.rs',
@@ -175,12 +176,13 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # Playback extraction adds one matching receipt publisher and the playback
 # source root to the existing census and media I/O guard inputs.
 # Telemetry adds a receipt publisher and source roots for the same two guards.
+# rust_units.py updates only the playback cache path in a disk floor comment.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
  '.github/workflows/rust-units.yml': 'f229a0ec9ff477e9cde6602ca425422e94600f8dcbed3ab51d63fb3cfc03f438',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
- 'validation/rust_units.py': '4532636077d7c14b9bb1e8bdbb8aa86cbb713f018ae18a9e13d6cca6631f02a7'}
+ 'validation/rust_units.py': 'eac2e46f330f8d75205650a75e2c9b7a9ea09303e0630821c6683f121dcd8695'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.

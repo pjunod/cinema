@@ -87,11 +87,12 @@ pub(crate) use dv_title::{publish_title_for_control, publish_title_with_tools_fo
 use crate::analysis_progress::AnalysisProgressSink;
 use plurx_core::store::background_jobs_probe::{ProbeOutput, MAX_PROBE_RESULT_BYTES};
 use plurx_core::{
+    cluster::coordination::ClusterJobAuthority,
     error::{ProbeError, StoreError},
     scan::probe,
     store::background_jobs::{
         CandidateCursor, CandidatePage, CandidateQuery, ClaimJob, JobKind, JobPayload,
-        JobSettlement,
+        JobSettlement, JobToken,
     },
 };
 use std::{path::Path, sync::Arc, time::Duration};
@@ -100,12 +101,33 @@ use tokio_util::sync::CancellationToken;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::background_work::box_background_work;
 
+/// An attempt owns this progress report through settlement. Dropping it removes the row.
+pub(crate) type ProbeProgress = Box<dyn AnalysisProgressSink + Send>;
+
+/// Job services supplied by the daemon to the source-probe scheduler.
+pub(crate) trait ProbeJobs: Send + Sync {
+    fn execution_authority(&self) -> Arc<dyn ClusterJobAuthority>;
+
+    #[cfg(target_os = "linux")]
+    fn title_viewer_wake(&self) -> tokio::sync::futures::Notified<'_>;
+
+    fn start_probe_progress(
+        self: Arc<Self>,
+        token: &JobToken,
+        file_id: i64,
+        total_bytes: u64,
+    ) -> ProbeProgress;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn start_title_progress(self: Arc<Self>, token: &JobToken, file_id: i64) -> ProbeProgress;
+}
+
 /// The services kept alive by the source-probe scheduler and its owned attempts.
 #[derive(Clone)]
 pub(crate) struct ProbeDeps {
     pub(crate) store: Arc<dyn plurx_core::store::Store>,
     pub(crate) node_id: String,
-    pub(crate) jobs: Arc<crate::job_manager::JobManager>,
+    pub(crate) jobs: Arc<dyn ProbeJobs>,
     pub(crate) transcode: Arc<crate::transcode::TranscodeManager>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) runtime_cache_dir: std::path::PathBuf,
@@ -561,7 +583,7 @@ pub(crate) async fn run(state: ProbeDeps, shutdown: CancellationToken) {
             };
             // Viewer admission (and its wake hint) exists only on Linux.
             #[cfg(target_os = "linux")]
-            let viewer_wake = state.jobs.title_viewer_wake.notified();
+            let viewer_wake = state.jobs.title_viewer_wake();
             #[cfg(not(target_os = "linux"))]
             let viewer_wake = std::future::pending::<()>();
             tokio::select! {
@@ -616,12 +638,11 @@ async fn pass(
         return Ok(false); // Keep the incoming cursor on physical contention.
     };
 
-    let jobs = &state.jobs;
     let deps = ProbePassDeps {
         store: &state.store,
         node_id: &state.node_id,
         worker: state.transcode.as_ref(),
-        start_progress: &|token, file_id, bytes| jobs.start_probe_progress(token, file_id, bytes),
+        jobs: &state.jobs,
     };
 
     #[cfg(target_os = "linux")]
@@ -650,24 +671,21 @@ async fn pass(
     run_admitted_probe_pass(&deps, boot, cursor, shutdown, authority, page, admission).await
 }
 
-type StartProbeProgress<'a, G> =
-    dyn Fn(&plurx_core::store::background_jobs::JobToken, i64, u64) -> G + Sync + 'a;
-
 /// Borrow only what the admitted pass needs. Each execution owns its progress
 /// guard through settlement, including cancellation and early returns.
-struct ProbePassDeps<'a, G> {
+struct ProbePassDeps<'a> {
     store: &'a Arc<dyn plurx_core::store::Store>,
     node_id: &'a str,
     worker: &'a dyn crate::fragment_admission::FragmentWorker,
-    start_progress: &'a StartProbeProgress<'a, G>,
+    jobs: &'a Arc<dyn ProbeJobs>,
 }
 
-async fn run_admitted_probe_pass<G: AnalysisProgressSink + Send>(
-    deps: &ProbePassDeps<'_, G>,
+async fn run_admitted_probe_pass(
+    deps: &ProbePassDeps<'_>,
     boot: &str,
     cursor: &mut Option<CandidateCursor>,
     shutdown: &CancellationToken,
-    authority: Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
+    authority: Arc<dyn ClusterJobAuthority>,
     page: CandidatePage,
     admission: Arc<crate::fragment_admission::FragmentAdmission>,
 ) -> Result<bool, StoreError> {
@@ -801,8 +819,8 @@ async fn run_admitted_probe_pass<G: AnalysisProgressSink + Send>(
     Ok(had_work && !interrupted && results.into_iter().all(|published| published))
 }
 
-async fn execute<G: AnalysisProgressSink + Send>(
-    deps: &ProbePassDeps<'_, G>,
+async fn execute(
+    deps: &ProbePassDeps<'_>,
     job: plurx_core::store::background_jobs::BackgroundJob,
     payload: JobPayload,
     file: plurx_core::domain::MediaFile,
@@ -820,13 +838,12 @@ async fn execute<G: AnalysisProgressSink + Send>(
     };
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
-    let progress_guard = job
-        .token
-        .as_ref()
-        .map(|token| (deps.start_progress)(token, file.id, file.size.max(0) as u64));
+    let progress_guard = job.token.as_ref().map(|token| {
+        Arc::clone(deps.jobs).start_probe_progress(token, file.id, file.size.max(0) as u64)
+    });
     let progress = progress_guard
         .as_ref()
-        .map(|guard| guard as &dyn AnalysisProgressSink);
+        .map(|guard| guard.as_ref() as &dyn AnalysisProgressSink);
     let source_version = if shutdown.is_cancelled() {
         None
     } else {

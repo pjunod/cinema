@@ -142,7 +142,7 @@ pub(super) fn event(kind: JobKind, event: Event) {
         );
     }
 }
-pub(crate) fn claim_skipped(kind: JobKind, block: ClaimBlock) {
+pub fn claim_skipped(kind: JobKind, block: ClaimBlock) {
     SKIPPED[kind_slot(kind)][block as usize].fetch_add(1, Ordering::Relaxed);
 }
 pub(super) fn claim_latency(kind: JobKind, elapsed: Duration) {
@@ -155,7 +155,7 @@ pub(super) fn execution(kind: JobKind, elapsed: Duration) {
     EXECUTION[kind_slot(kind)].observe(elapsed);
 }
 
-pub(crate) fn accepted_claims(kinds: &[JobKind]) -> u64 {
+pub fn accepted_claims(kinds: &[JobKind]) -> u64 {
     kinds.iter().fold(0_u64, |total, kind| {
         total.saturating_add(
             COUNTERS[kind_slot(*kind)][Event::ClaimAccepted as usize].load(Ordering::Relaxed),
@@ -163,7 +163,7 @@ pub(crate) fn accepted_claims(kinds: &[JobKind]) -> u64 {
     })
 }
 
-pub(crate) fn prometheus() -> String {
+pub fn prometheus() -> String {
     let mut out = String::from("# HELP plurx_background_worker_events_total Process worker events; acknowledged transitions may undercount lost replies.\n# TYPE plurx_background_worker_events_total counter\n");
     for (kind, counters) in JOB_METRIC_KINDS.iter().zip(COUNTERS.iter()) {
         for (event, counter) in EVENTS.iter().zip(counters.iter()) {

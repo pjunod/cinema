@@ -53,12 +53,12 @@
       "action": "DispatchRejected",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -107,12 +107,12 @@
       "action": "ProbeReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -146,12 +146,12 @@
       "action": "ClaimSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -762,12 +762,12 @@
       "action": "QueueIntent",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -780,12 +780,12 @@
       "action": "QueueGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -798,12 +798,12 @@
       "action": "QueueAuthorityReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -816,12 +816,12 @@
       "action": "QueueDispatch",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -834,12 +834,12 @@
       "action": "QueueApply",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -852,12 +852,12 @@
       "action": "QueueReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -870,12 +870,12 @@
       "action": "QueueStop",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1002,7 +1002,7 @@
       "action": "FinishRetire",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "JobFence::retire",
         "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
@@ -1047,12 +1047,12 @@
       "action": "QueueExpiry",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1199,7 +1199,7 @@
       "action": "lock.acquire.queue_token_mutex",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "JobFence::retire",
         "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
@@ -1222,7 +1222,7 @@
       "action": "lock.release.queue_token_mutex",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "JobFence::retire",
         "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
@@ -1283,12 +1283,12 @@
       "action": "heartbeat.queue.deadline",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "ActiveBackgroundJob::start",
         "anchor": "let heartbeat_future = async move {",
         "scope": "item",
         "item": "impl ActiveBackgroundJob > fn start",
-        "item_sha256": "678801acdfa94626e9f113e00c814b11313b2f97db8073dfa69615e31e38783d"
+        "item_sha256": "90453f9ed1ad09d33e15a6cd62cc5743013e0e4ee3a9701430c5a44d23b7fa0d"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1319,12 +1319,12 @@
       "action": "heartbeat.queue.stop_join",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "JobFence::finish_original_controller",
-        "anchor": "pub(crate) async fn finish_original_controller(&self) -> BackgroundControllerClosed {",
+        "anchor": "pub async fn finish_original_controller(&self) -> BackgroundControllerClosed {",
         "scope": "item",
         "item": "impl JobFence > fn finish_original_controller",
-        "item_sha256": "7d44504246cf549a5b19f4eb1bfe0c479a9e340e18f38f445802c71782223259"
+        "item_sha256": "854e3d29a0ddedd0b0864cb707543211255fc855db1759974cc18002144bf18b"
       },
       "held_across_await": [
         {
@@ -1415,7 +1415,7 @@
       "action": "retire.claim",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "JobFence::retire",
         "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
@@ -1477,31 +1477,31 @@
   ],
   "dependencies": [
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) fn new() -> Self {",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub fn new() -> Self {",
       "used_by": "claim_library, start",
       "scope": "item",
       "item": "impl IdlePoll > fn new",
-      "item_sha256": "4c91c30efdd28724836dfd4f1e5184c794cfb276dfe35f1be8de6e93d5fef18e"
+      "item_sha256": "5928d41fbcd5a0b9f1c18f70866f2c035940597be8a2f27d6ea06c597b430ffe"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "fn unix_ms() -> Result<i64, StoreError> {",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "fn unix_ms() -> Result<i64, StoreError> {\n    let elapsed = std::time::SystemTime::now()",
       "used_by": "claim_library, retire, start",
       "scope": "item",
       "item": "fn unix_ms",
       "item_sha256": "9d95914da8ab7716a95dc9e8f6f53f4584f0efc70596c675b17e89876c3e5a59"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) async fn claim_with_resolution(",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub async fn claim_with_resolution(",
       "used_by": "claim_library",
       "scope": "item",
       "item": "fn claim_with_resolution",
-      "item_sha256": "f66aa179abdfea4dd8974a5db7c1a9df2dd598cd3dade690fff7fcac34a8fc6a"
+      "item_sha256": "86e198159f309e830996921b579c3f017ceb80e42d4728c2d0f63dd6bc3f5667"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn library_candidate_readiness(",
       "used_by": "claim_library",
       "scope": "item",
@@ -1509,7 +1509,7 @@
       "item_sha256": "1ad680d8f565a0f218ad8aee8306f4cbc28e1d13f89326b7b8780defa365f7f8"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn library_candidates(",
       "used_by": "claim_library",
       "scope": "item",
@@ -1517,55 +1517,55 @@
       "item_sha256": "6f201a4f95dfe0ef5f4537a72f4c2e8374dcc3832f2f75e949b2e4230b0c52e7"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn refresh_targeted_wait(",
       "used_by": "claim_library",
       "scope": "item",
       "item": "fn refresh_targeted_wait",
-      "item_sha256": "3fa84787a377340077dd9d42d13b184898c079d719890e81851f2285a6711df0"
+      "item_sha256": "b2fd1c2395400c7b1421da24fa0d99645c284695b7e474d2be878eb269b1dbdc"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) async fn settle_joined_source_custody(",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub async fn settle_joined_source_custody(",
       "used_by": "finish",
       "scope": "item",
       "item": "fn settle_joined_source_custody",
-      "item_sha256": "d72a3f3c9e75c766cafcc33a40afc137b187cb31bbb5df538765b4218fb93843"
+      "item_sha256": "665231a62773610df489701cc7ab6b64d029b3e4ba8110fea0e45659555b6599"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "impl ActiveBackgroundJob {",
       "used_by": "finish, retire, start",
       "scope": "item",
       "item": "impl ActiveBackgroundJob",
-      "item_sha256": "124ed4b71396f7ac20a0622a6e75c6971965e0ec11545270a97ab57e78dd9120"
+      "item_sha256": "bf31fb01923ba1d923fa6e84ef935e343bb631e772b4a2d91fd234cdc308d499"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) fn source_budget(&self) -> Arc<SourceReadBudget> {",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub fn source_budget(&self) -> Arc<SourceReadBudget> {",
       "used_by": "finish, start",
       "scope": "item",
       "item": "impl JobFence > fn source_budget",
-      "item_sha256": "b9aa74c97aeb55ff2796bfe5b3a1e7e2f7c4c84566ea86f03633399eb6284989"
+      "item_sha256": "01c472fa90553bf90dbd3f1243c28878483aac9be02581f779eecd43941f9c24"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) async fn settle(&self, settlement: JobSettlement) -> Result<bool, StoreError> {",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub async fn settle(&self, settlement: JobSettlement) -> Result<bool, StoreError> {",
       "used_by": "finish, start",
       "scope": "item",
       "item": "impl JobFence > fn settle",
-      "item_sha256": "5734b272048ded03d3081099cf677ae24e3062d34dfa1e20719ee62515f0e2a6"
+      "item_sha256": "ff4271b9cb899c10f8f4baf85c6be75d9a2b6fae82b357428045f5f71b84063a"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) fn settlement(",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub fn settlement(",
       "used_by": "retire",
       "scope": "item",
       "item": "impl PreparationError > fn settlement",
-      "item_sha256": "9df39257ef548a5f9c21423ddc98d255cf52d160b32e473cc66b21a6cda9b34b"
+      "item_sha256": "33e7292f5b06d08f72aa105e650866c854cf383297bfc1dee614f6fa0e21f576"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "fn settlement_event(settlement: &JobSettlement) -> Event {",
       "used_by": "retire",
       "scope": "item",
@@ -1573,36 +1573,36 @@
       "item_sha256": "b8bbfda6151770111b72697e383193c8c2d659541b4929c2775645cf9f57a135"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) async fn checkpoint(",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub async fn checkpoint(",
       "used_by": "retire",
       "scope": "item",
       "item": "impl JobFence > fn checkpoint",
-      "item_sha256": "43e22a3be22da41ddd23ede914524ff9812ac3c1e25eab09f7fc4065f6a825d7"
+      "item_sha256": "f9ab327f10d65afdd9102ad1ff1a02a4d592219700ca21eb66e5ad5caa8f872f"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn settle_unstarted_job_source(",
       "used_by": "start",
       "scope": "item",
       "item": "fn settle_unstarted_job_source",
-      "item_sha256": "1617a8d46ae39dcb35d234a274552931e590f31d7654ed70af3d021f785f5066"
+      "item_sha256": "5d41d457f16a26e3ead7665b024b723655731357cfdb4715244038b2078c5339"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) fn copy_output_completed(&self) -> bool {",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub fn copy_output_completed(&self) -> bool {",
       "used_by": "start",
       "scope": "item",
       "item": "impl JobFence > fn copy_output_completed",
-      "item_sha256": "ae4acb49d3bc4841fbe0de7b641ac1ecd193d374ba95d26201679a48f34c3ec8"
+      "item_sha256": "c834d6431a7a7f5069d1a79c475c2662a7a7981bb7beb6a81a1ca31093c6ee46"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn renew(&self) -> Result<bool, StoreError> {",
       "used_by": "start",
       "scope": "item",
       "item": "impl JobFence > fn renew",
-      "item_sha256": "151ca75f8854dae3dee3fd1cb679f2d08661d12d56411d699854237e46691f9c"
+      "item_sha256": "f3996d9bcf0c0e4b3bcc4958bee5e349c4a08ebe0135c3611a070104af46cc26"
     },
     {
       "file": "crates/plurx-core/tests/store_contract/formal_publication.rs",
@@ -1837,15 +1837,15 @@
       "item_sha256": "f179a4e5c5d0532128ddddbcc4cb674f793fafd642fd1809c1811ab284cd101f"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn finish_original_worker(&self) -> BackgroundControllerClosed {",
       "used_by": "finish: separate physical source settlement from logical heartbeat retirement",
       "scope": "item",
       "item": "impl JobFence > fn finish_original_worker",
-      "item_sha256": "9e5f674ff4063e52f3adae2f9526f8e23679aa0f40e48fb5e6ced05ee6d5a0fb"
+      "item_sha256": "1ce13f01122cd241efaa9f1e9b71fe0c16a7dd92023009b018610cc96b0a5e7b"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "fn original_claim_binding(token: &JobToken) -> [u8; 32] {",
       "used_by": "renew, retire, settle: compare original logical claim identity",
       "scope": "item",

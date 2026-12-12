@@ -98,7 +98,7 @@ async fn actual_processed_hdr_windows_verify_audio_cadence_native_shapes_and_see
         .map(|root| {
             let root = PathBuf::from(root);
             assert!(root.is_dir(), "physical inventory root must exist");
-            crate::playback_cache::PlaybackCacheBudget::new(
+            crate::playback_cache::authority_budget_fixture(
                 Arc::clone(&store),
                 vec![root, base.path().to_owned()],
             )

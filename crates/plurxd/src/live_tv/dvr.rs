@@ -1951,7 +1951,7 @@ impl LiveTvManager {
                     // Take the scheduling authority before recover or planning
                     // can encounter a due recording. The actual sink and
                     // transport retain their own lane through original cleanup.
-                    let admission = self.transcode.admissions();
+                    let admission = self.encoding.admissions();
                     let deadline = std::time::Instant::now() + DVR_TICK;
                     capture_reservation = tokio::select! {
                         _ = shutdown.cancelled() => {
@@ -2874,7 +2874,7 @@ impl LiveTvManager {
                 .ok_or_else(|| {
                     LiveTvError::OwnerUnavailable("recording window is invalid".into())
                 })?;
-            self.transcode
+            self.encoding
                 .admissions()
                 .acquire_protected_playback_lane(deadline)
                 .await
@@ -2980,7 +2980,7 @@ impl LiveTvManager {
         // entry.
         #[cfg(target_os = "linux")]
         let transport_protection = self
-            .transcode
+            .encoding
             .admissions()
             .try_acquire_protected_playback_lane()
             .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?;

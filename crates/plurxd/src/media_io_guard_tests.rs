@@ -19,6 +19,8 @@
 //! node-local directory it was opened from) to be evident at the call site
 //! or stated beside it, and review checks that claim.
 
+const SOURCE_FENCE: &str = "plurxd/src/source_fence.rs";
+
 /// (path under `crates/`, why it may call `std_file_identity` directly)
 const SANCTIONED: &[(&str, &str)] = &[
     ("plurx-core/src/fs_secure.rs", "the definition"),
@@ -28,10 +30,10 @@ const SANCTIONED: &[(&str, &str)] = &[
         "the media_io identity helpers",
     ),
     (
-        "plurxd/src/fragment_index_cluster.rs",
-        "windows_object_version runs only inside current_object_version, which \
-         SourceFence::drift calls under a media slot and drift_in_place calls \
-         through media_io::in_place",
+        SOURCE_FENCE,
+        "windows_object_version reads the held Windows descriptor for source \
+         attestation and fence checks, including drift under a media slot \
+         and drift_in_place through media_io::in_place",
     ),
     ("plurxd/src/media_io_guard_tests.rs", "this guard"),
 ];
@@ -77,10 +79,10 @@ fn media_identity_reads_go_through_media_io() {
             reached_fs_secure |= relative == "plurx-core/src/fs_secure.rs";
             // The fence file is pinned to its one call, so a new media call
             // there cannot hide behind the sanctioned one.
-            let pinned_fence = relative == "plurxd/src/fragment_index_cluster.rs"
-                && source.matches("std_file_identity").count() == 1;
+            let pinned_fence =
+                relative == SOURCE_FENCE && source.matches("std_file_identity").count() == 1;
             if !pinned_fence
-                && (relative == "plurxd/src/fragment_index_cluster.rs"
+                && (relative == SOURCE_FENCE
                     || !SANCTIONED
                         .iter()
                         .any(|(sanctioned, _)| *sanctioned == relative))

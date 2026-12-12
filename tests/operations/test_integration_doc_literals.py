@@ -25,7 +25,7 @@ LIBRARY_WORK = ROOT / "crates" / "plurxd" / "src" / "library_work.rs"
 WAIT_WRITERS = [
     ROOT / "crates" / "plurxd" / "src" / "library_work.rs",
     ROOT / "crates" / "plurxd" / "src" / "library_work" / "env.rs",
-    ROOT / "crates" / "plurxd" / "src" / "background_jobs.rs",
+    ROOT / "crates" / "plurxd-admission" / "src" / "background_jobs.rs",
 ]
 
 

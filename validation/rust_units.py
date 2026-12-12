@@ -1295,7 +1295,7 @@ def bound_cpus(limit=SHARD_CPUS):
 
 
 # plurxd's playback cache keeps max(1 GiB, 2% of the filesystem) free and
-# refuses every write below that (crates/plurxd/src/playback_cache.rs
+# refuses every write below that (crates/plurxd-media/src/playback_cache.rs
 # `DiskSpace::floor`; tests/validation/test_rust_units.py holds these two
 # numbers to that source). The tests that play real media build that cache in
 # the temp directory, so on a runner whose disk is under the floor they fail

@@ -710,7 +710,7 @@ async fn finite_restart_attach(
         None,
         Some(Arc::clone(runtime)),
     );
-    let playback_cache = crate::playback_cache::PlaybackCacheBudget::new(
+    let playback_cache = crate::playback_cache::authority_budget_fixture(
         Arc::clone(&store),
         vec![dirs.renditions.clone()],
     );

@@ -25,6 +25,8 @@ impl CopyStartPreference {
 
 use super::*;
 
+pub(crate) use plurxd_media::copyseg::rolling_copy_video_options;
+
 #[cfg(target_os = "linux")]
 pub(super) const BROWSER_HDR10_SPLIT_UNAVAILABLE: &str = "browser_hdr10_split_unavailable";
 
@@ -4773,29 +4775,6 @@ fn prepared_native_fel_requires_the_full_startup_scratch_grant() {
     };
     let prepared = prepared_native_fel_sizing(startup, enough).expect("full prepared grant");
     assert_eq!(prepared.grant_bytes(enough), startup * 3);
-}
-
-/// Rolling copies retain HEVC parameter sets by default, avoiding deletion
-/// without a whole-film stability proof. An incomplete dvh1 muxer claim is the
-/// narrow exception: copyseg proves every sample against the repaired init
-/// before buffering it, then strips only identical definitions. A contradiction
-/// terminates that stream before the unsafe fragment can be published.
-/// Non-HEVC sources and VOD's whole-source admission are unaffected.
-pub(crate) fn rolling_copy_video_options(
-    file: &plurx_core::domain::MediaFile,
-    probe_json: Option<&str>,
-    have_dovi: bool,
-    preserve_dolby_vision: bool,
-    convert_dolby_vision: bool,
-) -> transcode::CopyVideoOptions {
-    let options =
-        transcode::CopyVideoOptions::from_probe(file, probe_json, have_dovi, preserve_dolby_vision)
-            .with_dolby_vision_conversion(convert_dolby_vision);
-    if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
-        options.with_parameter_set_retention(true)
-    } else {
-        options
-    }
 }
 
 /// A 4K HDR10 output is proved on QuickSync only, so a start for one that

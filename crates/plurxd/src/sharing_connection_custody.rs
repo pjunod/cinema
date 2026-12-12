@@ -1,7 +1,6 @@
 //! Node-local custody of actual accepted writers, shared by Source and B.
 //! A restart, missing registry entry, request timeout or requested cancellation
 //! never constructs closure. The accepted driver alone signals its observer.
-use crate::{SharingConnectionCancellation, SharingConnectionClosure};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
@@ -12,6 +11,102 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// Sharing content monitors may close this accepted transport even when Hyper
+/// is blocked writing a body. HTTP/2 cancellation closes all multiplexed streams
+/// on that connection; ordinary handlers never cancel this token.
+#[derive(Clone)]
+pub(crate) struct SharingConnectionCancellation(
+    pub(crate) tokio_util::sync::CancellationToken,
+    std::sync::Arc<SharingConnectionMonitors>,
+    tokio_util::sync::CancellationToken,
+    tokio_util::sync::CancellationToken,
+);
+/// Read-only observer of actual accepted writer closure; it cannot request it.
+#[derive(Clone)]
+pub(crate) struct SharingConnectionClosure(tokio_util::sync::CancellationToken);
+impl SharingConnectionClosure {
+    pub(crate) async fn wait(&self) {
+        self.0.cancelled().await;
+    }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+struct SharingConnectionMonitors(std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>);
+impl Drop for SharingConnectionMonitors {
+    fn drop(&mut self) {
+        for monitor in self.0.get_mut().expect("sharing monitor owner").drain(..) {
+            monitor.abort();
+        }
+    }
+}
+impl SharingConnectionCancellation {
+    pub(crate) fn new() -> Self {
+        Self(
+            tokio_util::sync::CancellationToken::new(),
+            std::sync::Arc::new(SharingConnectionMonitors(std::sync::Mutex::new(Vec::new()))),
+            tokio_util::sync::CancellationToken::new(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+    }
+    /// Stop accepting new streams, while completing existing accepted writers.
+    /// Only actual connection closure supplies the settlement observation.
+    pub(crate) fn drain_token(&self) -> tokio_util::sync::CancellationToken {
+        self.3.clone()
+    }
+    /// Opaque weak ownership identity for deduplicating per-actor monitors.
+    /// Holding it cannot keep the connection or monitor owner alive.
+    pub(crate) fn ownership_key(&self) -> std::sync::Weak<dyn Send + Sync> {
+        let identity: std::sync::Arc<dyn Send + Sync> = self.1.clone();
+        std::sync::Arc::downgrade(&identity)
+    }
+    /// Completes only after the accepted Hyper connection future is dropped.
+    pub(crate) fn closed(&self) -> SharingConnectionClosure {
+        SharingConnectionClosure(self.2.clone())
+    }
+    pub(super) async fn drain_requested(&self) {
+        self.3.cancelled().await;
+    }
+    /// Signal closure during unwinding, after the listener drops the writer.
+    pub(super) fn writer_closure_guard(&self) -> tokio_util::sync::DropGuard {
+        self.2.clone().drop_guard()
+    }
+    /// Signal closure once the listener has dropped the accepted writer.
+    pub(super) fn writer_closed(&self) {
+        self.2.cancel();
+    }
+    /// After the actual writer has closed, let accepted-driver-owned closure
+    /// acknowledgements finish their finite exchange before dropping owners.
+    pub(super) async fn join_monitors(&self) {
+        // Keep pending handles in their owner even if daemon shutdown cancels
+        // this join future. The owner's Drop can then abort remaining work.
+        futures_util::future::poll_fn(|cx| {
+            let mut tasks = self.1 .0.lock().expect("sharing monitor owner");
+            tasks.retain_mut(|task| {
+                std::future::Future::poll(std::pin::Pin::new(task), cx).is_pending()
+            });
+            if tasks.is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+    pub(crate) fn monitor(
+        &self,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ()> {
+        let mut monitors = self.1 .0.lock().expect("sharing monitor owner");
+        monitors.retain(|monitor| !monitor.is_finished());
+        if monitors.len() >= 32 || self.0.is_cancelled() || self.2.is_cancelled() {
+            return Err(());
+        }
+        monitors.push(tokio::spawn(future));
+        Ok(())
+    }
+}
 
 pub(crate) const CLOSE_PATH: &str = "/internal/media-sessions/sharing-ingress-close";
 const ACTIVE_DRIVERS_MAX: usize = 256;
@@ -551,7 +646,7 @@ impl AcceptedDriverRegistry {
         {
             return Err(());
         }
-        let now = crate::media_sessions::unix_ms();
+        let now = plurxd_playback::playback_control::unix_ms();
         let remaining = request.deadline_unix_ms.saturating_sub(now);
         if !(1..=315_000).contains(&remaining) {
             return Err(());

@@ -171,7 +171,7 @@ an unrun performance experiment has passed.
     by source identity, FFprobe build, catalogue digest and selected stream.
     Persisting by inode/size/timestamps alone drops three keys and ignores
     node-local identities and inode reuse across restarts. A session's
-    [SourceFence](../../crates/plurxd/src/fragment_index_cluster.rs):159 proves
+    [SourceFence](../../crates/plurxd/src/source_fence.rs) proves
     continuity since opening; it is not automatically an attestation of the
     earlier scan. Define that persisted attestation before skipping the held
     probe, and do not rate-limit the final source check across immutable

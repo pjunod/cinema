@@ -354,7 +354,7 @@ mod tests {
         let directory = cache_root.join("a".repeat(64));
         std::fs::create_dir_all(&directory).expect("actual rendition namespace");
         let store = Arc::new(SqliteStore::open_in_memory().expect("real cache settings store"));
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(store, vec![cache_root]);
+        let budget = crate::playback_cache::authority_budget_fixture(store, vec![cache_root]);
         budget.configure_for_test(1024 * 1024);
         let baseline = budget
             .used_bytes()

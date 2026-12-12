@@ -804,12 +804,93 @@ pub struct AppState {
     pub started_at: Instant,
 }
 
+#[async_trait::async_trait]
+impl crate::live_tv::LiveTvEncoding for TranscodeManager {
+    #[cfg(target_os = "linux")]
+    fn admissions(&self) -> plurxd_admission::admission::Admissions {
+        TranscodeManager::admissions(self)
+    }
+
+    async fn admit_live_tv(
+        &self,
+        source_height: u16,
+        codec: &str,
+        hdr: Option<&str>,
+        target_height: u16,
+        max_wait: Duration,
+    ) -> Result<crate::live_tv::LiveVideoAdmission, String> {
+        let admission = TranscodeManager::admit_live_tv(
+            self,
+            source_height,
+            codec,
+            hdr,
+            target_height,
+            max_wait,
+        )
+        .await?;
+        Ok(crate::live_tv::LiveVideoAdmission::new(
+            admission.encoder,
+            admission.software_threads(),
+            admission,
+        ))
+    }
+
+    fn macos_processing_context(&self) -> Option<plurx_core::transcode::MacosProcessingContext> {
+        self.macos_video_report()
+            .context(self.macos_video_processing_enabled())
+    }
+
+    fn record_codec_qualification(
+        &self,
+        encoder: plurx_core::transcode::Encoder,
+        grade: plurx_core::transcode::OutputGrade,
+    ) {
+        self.record_codec_qualification_session(encoder, grade, None);
+    }
+}
+
+impl crate::source_probe::ProbeJobs for JobManager {
+    fn execution_authority(
+        &self,
+    ) -> Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority> {
+        JobManager::execution_authority(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn title_viewer_wake(&self) -> tokio::sync::futures::Notified<'_> {
+        self.title_viewer_wake.notified()
+    }
+
+    fn start_probe_progress(
+        self: Arc<Self>,
+        token: &plurx_core::store::background_jobs::JobToken,
+        file_id: i64,
+        total_bytes: u64,
+    ) -> crate::source_probe::ProbeProgress {
+        Box::new(JobManager::start_probe_progress(
+            &self,
+            token,
+            file_id,
+            total_bytes,
+        ))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn start_title_progress(
+        self: Arc<Self>,
+        token: &plurx_core::store::background_jobs::JobToken,
+        file_id: i64,
+    ) -> crate::source_probe::ProbeProgress {
+        Box::new(JobManager::start_title_progress(&self, token, file_id))
+    }
+}
+
 impl AppState {
     pub(crate) fn probe_deps(&self) -> crate::source_probe::ProbeDeps {
         crate::source_probe::ProbeDeps {
             store: Arc::clone(&self.store),
             node_id: self.node_id.clone(),
-            jobs: Arc::clone(&self.jobs),
+            jobs: self.jobs.clone(),
             transcode: Arc::clone(&self.transcode),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             runtime_cache_dir: self.runtime_cache_dir.clone(),
@@ -1140,7 +1221,7 @@ impl AppState {
         } = dirs;
         // Every regenerable playback namespace shares physical capacity and
         // outstanding write grants. Durable state and artwork are excluded.
-        let playback_cache = crate::playback_cache::PlaybackCacheBudget::with_applied_settings(
+        let playback_cache = crate::playback_cache::with_applied_settings(
             applied.clone(),
             vec![
                 cache_dir.clone(),
@@ -1327,7 +1408,7 @@ impl AppState {
         let live_tv = crate::live_tv::LiveTvManager::new(
             Arc::clone(&store),
             Arc::clone(&system),
-            Arc::clone(&transcode),
+            transcode.clone(),
             cluster.authority(),
             node_id.clone(),
             live_tv_scratch,

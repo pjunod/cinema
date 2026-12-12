@@ -1495,7 +1495,7 @@ fn lease_heartbeat(
         known_expiry_ms: clock_ms() + 60_000,
         lease_ms: 60_000,
         renew_every: Duration::from_millis(renew_every_ms),
-        metrics: Arc::clone(metrics),
+        metrics: metrics.clone(),
         stop: stop.clone(),
         lost: lost.clone(),
     }
@@ -3205,7 +3205,7 @@ async fn viewer_demand_kinds_never_claim_transcode_prepare_with_schedule_off() {
         !lanes.kinds().contains(&JobKind::TranscodePrepare),
         "opening the output lanes must not open the speculative one"
     );
-    let claim = include_str!("../background_jobs.rs");
+    let claim = include_str!("../../../plurxd-admission/src/background_jobs.rs");
     let transcode_branch = claim
         .split("let JobPayload::TranscodePrepare {")
         .nth(1)

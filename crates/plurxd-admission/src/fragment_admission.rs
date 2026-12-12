@@ -12,17 +12,17 @@ use std::time::Duration;
 /// Short, because this interval *is* the latency a viewer pays to preempt it:
 /// a quarter-second of polling plus a kill is well inside the five seconds a
 /// live start is willing to queue, and the poll itself costs nothing.
-pub(crate) const PRODUCER_POLL: Duration = Duration::from_millis(250);
+pub const PRODUCER_POLL: Duration = Duration::from_millis(250);
 
 /// Recheck whether an existing admission may keep running as demand changes.
-pub(crate) trait FragmentWorker: Sync {
+pub trait FragmentWorker: Sync {
     fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool;
     fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool;
 }
 
 /// Translation, transcription and model installation use the same live capacity pool.
 #[async_trait::async_trait]
-pub(crate) trait SubtitleCapacity: FragmentWorker {
+pub trait SubtitleCapacity: FragmentWorker {
     async fn admit_fragment(&self) -> Option<FragmentAdmission>;
     async fn admit_speech(&self) -> Option<FragmentAdmission>;
     async fn admit_speech_queued(
@@ -39,7 +39,7 @@ pub(crate) trait SubtitleCapacity: FragmentWorker {
 
 /// Read verification can reacquire a speculative slot, without job or producer authority.
 #[async_trait::async_trait]
-pub(crate) trait ReadCapacity: Send + Sync {
+pub trait ReadCapacity: Send + Sync {
     async fn read_attestation_limits(&self) -> (usize, usize);
     fn admit_read_attestation(
         &self,
@@ -47,7 +47,7 @@ pub(crate) trait ReadCapacity: Send + Sync {
     ) -> Option<crate::admission::TranscodePermit>;
 }
 
-pub(crate) struct FragmentAdmission {
+pub struct FragmentAdmission {
     /// Bounded qualification for an active playback successor, not maintenance.
     playback_qualification: bool,
     /// Maintenance work yields to explicit playback-qualification demand.
@@ -78,7 +78,7 @@ impl plurx_core::process::bounded::OriginalWorkKeeper for FragmentAdmission {
     }
 }
 
-pub(crate) struct FragmentExtension {
+pub struct FragmentExtension {
     hardware: usize,
     threads: usize,
     // Held only for its Drop: the encode permit (crate::vodencode), whose
@@ -88,7 +88,7 @@ pub(crate) struct FragmentExtension {
 
 impl FragmentAdmission {
     /// A heavy-lane admission holding `permit` and `heavy`.
-    pub(crate) fn admitted(
+    pub fn admitted(
         restart_admission: plurxd_cluster::serving_fence::RestartAdmission,
         permit: crate::admission::TranscodePermit,
         heavy: tokio::sync::OwnedSemaphorePermit,
@@ -110,20 +110,20 @@ impl FragmentAdmission {
     }
 
     /// Bounded qualification for an active playback successor.
-    pub(crate) fn playback_qualification(&self) -> bool {
+    pub fn playback_qualification(&self) -> bool {
         self.playback_qualification
     }
 
     /// Maintenance work, which yields to playback-qualification demand.
-    pub(crate) fn is_maintenance(&self) -> bool {
+    pub fn is_maintenance(&self) -> bool {
         self.maintenance
     }
 
-    pub(crate) fn cpu_threads(&self) -> usize {
+    pub fn cpu_threads(&self) -> usize {
         self.threads
     }
 
-    pub(crate) fn register_disposable_background(
+    pub fn register_disposable_background(
         &self,
     ) -> Option<Arc<crate::admission::DisposableBackground>> {
         self._permit.as_ref()?.register_disposable_background()
@@ -135,11 +135,7 @@ impl FragmentAdmission {
     /// heavy lane is busy and dropping it releases nothing. Fragment index,
     /// Dolby Vision title scan and cache work for what it places still queue
     /// on the heavy lane as before.
-    // pub(crate): its one caller, the transcode manager (admit_targeted_probe),
-    // is outside this leaf, which has no narrower ancestor to name.
-    pub(crate) fn probe_only(
-        restart_admission: plurxd_cluster::serving_fence::RestartAdmission,
-    ) -> Self {
+    pub fn probe_only(restart_admission: plurxd_cluster::serving_fence::RestartAdmission) -> Self {
         Self {
             threads: 1,
             coexist: false,
@@ -153,22 +149,22 @@ impl FragmentAdmission {
     }
 
     /// Whether this admission coexists with live sessions (see `coexist`).
-    pub(crate) fn coexists(&self) -> bool {
+    pub fn coexists(&self) -> bool {
         self.coexist
     }
 
-    pub(crate) fn is_probe_only(&self) -> bool {
+    pub fn is_probe_only(&self) -> bool {
         self._heavy.is_none()
     }
 
     /// A batch shares the already-reserved CPU budget and heavy permit.
-    pub(crate) fn probe_parallelism(&self) -> usize {
+    pub fn probe_parallelism(&self) -> usize {
         self.threads.clamp(1, 2)
     }
 
     /// The hardware slots and CPU threads this job holds, its extension
     /// included.
-    pub(crate) fn claimed(&self) -> (usize, usize) {
+    pub fn claimed(&self) -> (usize, usize) {
         let extension = self
             .extension
             .lock()
@@ -178,8 +174,8 @@ impl FragmentAdmission {
         })
     }
 
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn has_extension(&self) -> bool {
+    #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+    pub fn has_extension(&self) -> bool {
         self.extension
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -191,7 +187,7 @@ impl FragmentAdmission {
     /// the admission drops. Returns false, dropping `keeper`, when the job
     /// already holds one.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn set_extension(
+    pub fn set_extension(
         &self,
         hardware: usize,
         threads: usize,
@@ -215,7 +211,7 @@ impl FragmentAdmission {
 
     /// Release the extension's capacity (the job's heavier step is over).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn release_extension(&self) {
+    pub fn release_extension(&self) {
         self.extension
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -225,13 +221,13 @@ impl FragmentAdmission {
 
 /// One original encoded preparation claim retains both gates through its
 /// publication/cleanup, even while the caller waits on a Store outcome.
-pub(crate) struct EncodedPreparationAdmission {
+pub struct EncodedPreparationAdmission {
     _heavy: tokio::sync::OwnedSemaphorePermit,
     _restart_admission: plurxd_cluster::serving_fence::RestartAdmission,
 }
 
 impl EncodedPreparationAdmission {
-    pub(crate) fn new(
+    pub fn new(
         heavy: tokio::sync::OwnedSemaphorePermit,
         restart_admission: plurxd_cluster::serving_fence::RestartAdmission,
     ) -> Self {
@@ -242,13 +238,13 @@ impl EncodedPreparationAdmission {
     }
 }
 
-pub(crate) struct OriginalDisposableSourceRead {
+pub struct OriginalDisposableSourceRead {
     admission: Arc<crate::fragment_admission::FragmentAdmission>,
     pressure: Arc<crate::admission::DisposableBackground>,
 }
 
 impl OriginalDisposableSourceRead {
-    pub(crate) fn register(
+    pub fn register(
         admission: Arc<crate::fragment_admission::FragmentAdmission>,
     ) -> Option<Arc<Self>> {
         let pressure = admission.register_disposable_background()?;
@@ -258,18 +254,18 @@ impl OriginalDisposableSourceRead {
         }))
     }
 
-    pub(crate) fn cancellation(&self) -> tokio_util::sync::CancellationToken {
+    pub fn cancellation(&self) -> tokio_util::sync::CancellationToken {
         self.pressure.cancel.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn cleanup_unknown(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cleanup_unknown(&self) -> bool {
         self.pressure.cleanup_unknown()
     }
 
     /// The caller must join its original source and children before returning.
     /// An abandoned scope retains its exact admissions as unknown.
-    pub(crate) async fn run<T>(self: Arc<Self>, work: impl std::future::Future<Output = T>) -> T {
+    pub async fn run<T>(self: Arc<Self>, work: impl std::future::Future<Output = T>) -> T {
         let keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> = self;
         let close = OriginalSourceReadClose::new(Arc::clone(&keeper));
         let result = plurx_core::process::bounded::with_original_work_keeper(keeper, work).await;
@@ -298,16 +294,16 @@ impl plurx_core::process::bounded::OriginalWorkKeeper for OriginalDisposableSour
 }
 
 /// Preserve the exact original keeper until its caller positively settles.
-pub(crate) struct OriginalSourceReadClose(
+pub struct OriginalSourceReadClose(
     Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
 );
 
 impl OriginalSourceReadClose {
-    pub(crate) fn new(keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>) -> Self {
+    pub fn new(keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>) -> Self {
         Self(Some(keeper))
     }
 
-    pub(crate) fn settled(mut self) {
+    pub fn settled(mut self) {
         self.0 = None;
     }
 }

@@ -1446,6 +1446,8 @@ class RepositoryContractTests(unittest.TestCase):
             ("crates/plurxd-media/src/pipeprobe.rs", {"plurxd-media", "plurxd"}),
             ("crates/plurxd-media/src/pipeprobe/signal.rs", {"plurxd-media", "plurxd"}),
             ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd"}),
+            ("crates/plurxd-admission/src/background_jobs.rs", {"plurxd-admission", "plurxd"}),
+            ("crates/plurxd/src/background_jobs/daemon_tests.rs", {"plurxd"}),
             ("crates/plurxd/src/http/mod.rs", {"plurxd"}),
         ]:
             with self.subTest(path=path):
@@ -1668,7 +1670,7 @@ class TestDiskTests(unittest.TestCase):
              0, 0, 0, 0, 255))
 
     def test_the_floor_is_the_playback_caches_own(self):
-        source = (ROOT / "crates/plurxd/src/playback_cache.rs").read_text()
+        source = (ROOT / "crates/plurxd-media/src/playback_cache.rs").read_text()
         self.assertIn("const GIB: u64 = 1024 * 1024 * 1024;", source)
         self.assertIn("GIB.max(self.total / 50)", source)
         self.assertEqual(ru.CACHE_FLOOR_MIN_BYTES, 1024 ** 3)

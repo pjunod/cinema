@@ -33,6 +33,8 @@ plurx-core = { path = "../plurx-core", features = ["hiqlite-store"] }
 # wal_cli builds the daemon's CLI exit error.
 plurxd-base = { path = "../plurxd-base" }
 anyhow = { workspace = true }
+# The checkpoint lease and source budget ports are async trait objects.
+async-trait = { workspace = true }
 clap = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
@@ -40,7 +42,8 @@ hiqlite-wal = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true }
+# source_digest drives SHA-256 block compression directly for its resumable continuation.
+sha2 = { workspace = true, features = ["compress"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

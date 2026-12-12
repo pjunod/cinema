@@ -91,12 +91,12 @@ struct Envelope {
     payload_sha256: String,
 }
 
-pub(super) const DOMAIN: &[u8] = b"plurx/source-attestation/hevc-full-v1\0";
+pub const DOMAIN: &[u8] = b"plurx/source-attestation/hevc-full-v1\0";
 const MAX_ARTIFACT_BYTES: u64 = 16 * 1024;
 const ORPHAN_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 static PERSISTENCE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub(super) enum CheckpointOwner<'a> {
+pub enum CheckpointOwner<'a> {
     Job(&'a dyn super::CheckpointLease),
     Analysis {
         store: &'a dyn plurx_core::store::Store,
@@ -148,7 +148,7 @@ impl CheckpointOwner<'_> {
     }
 }
 
-pub(super) struct CheckpointStorage<'a> {
+pub struct CheckpointStorage<'a> {
     directory: plurx_core::fs_secure::SecureDirectory,
     owner: CheckpointOwner<'a>,
 }
@@ -200,10 +200,7 @@ fn decode_artifact(bytes: &[u8], key: &super::FullDigestKey) -> Option<Envelope>
 }
 
 impl<'a> CheckpointStorage<'a> {
-    pub(super) async fn open(
-        root: &std::path::Path,
-        owner: CheckpointOwner<'a>,
-    ) -> Result<Self, String> {
+    pub async fn open(root: &std::path::Path, owner: CheckpointOwner<'a>) -> Result<Self, String> {
         let parent = root
             .parent()
             .ok_or("source checkpoint root has no parent")?;
@@ -334,7 +331,7 @@ impl<'a> CheckpointStorage<'a> {
         let name = artifact_name(&checkpoint.key);
         let retained = self.retain_owned(&checkpoint.key.node_id, &name).await?;
         if retained.len() >= super::FULL_DIGEST_CHECKPOINT_LIMIT && !retained.contains(&name) {
-            tracing::warn!(file_id = checkpoint.key.file_id,
+            tracing::warn!(target: "plurxd::fragment_index_cluster::source_digest", file_id = checkpoint.key.file_id,
                 "durable source checkpoint capacity held by live owners; continuing with bounded memory continuation");
             return Ok(());
         }
@@ -369,6 +366,68 @@ impl<'a> CheckpointStorage<'a> {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Stands in for plurxd's background-job fence, whose `CheckpointLease`
+    /// impl forwards to the job store: a reference is recorded only while the
+    /// claim is live, and the artifacts it owns are the ones its recorded
+    /// reference names. plurxd's `fragment_index_cluster` tests drive the real
+    /// fence through this storage.
+    #[derive(Default)]
+    struct JobLease {
+        finished: AtomicBool,
+        checkpoint: std::sync::Mutex<Option<serde_json::Value>>,
+    }
+
+    impl JobLease {
+        fn recorded(&self) -> Option<serde_json::Value> {
+            self.checkpoint
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
+        fn finish(&self) {
+            self.finished.store(true, Ordering::Release);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::CheckpointLease for JobLease {
+        async fn checkpoint(
+            &self,
+            checkpoint: serde_json::Value,
+        ) -> Result<bool, plurx_core::error::StoreError> {
+            if self.finished.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            *self
+                .checkpoint
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(checkpoint);
+            Ok(true)
+        }
+
+        async fn live(&self) -> bool {
+            !self.finished.load(Ordering::Acquire)
+        }
+
+        async fn source_checkpoint_artifacts(
+            &self,
+            node_id: &str,
+        ) -> Result<Vec<String>, plurx_core::error::StoreError> {
+            Ok(self
+                .recorded()
+                .and_then(|checkpoint| {
+                    let reference = &checkpoint["source_attestation"];
+                    (reference["node_id"] == node_id)
+                        .then(|| reference["artifact"].as_str().map(str::to_owned))
+                        .flatten()
+                })
+                .into_iter()
+                .collect())
+        }
+    }
 
     #[test]
     fn serialized_sha256_continuations_match_uninterrupted_hash_at_every_block_boundary() {
@@ -399,9 +458,8 @@ mod tests {
     #[tokio::test]
     async fn durable_continuation_restarts_with_the_same_digest_and_rejects_corrupt_or_stale_state()
     {
-        let (store, job_id, active) = crate::background_jobs::tests::active().await;
-        let fence = active.fence();
-        let directory = tempfile::tempdir().expect("durable checkpoint fixture");
+        let fence = JobLease::default();
+        let directory = crate::test_tempdir().expect("durable checkpoint fixture");
         let root = directory.path().join("source-attestation-checkpoints");
         let bytes: Vec<u8> = (0..4099).map(|n| (n * 23) as u8).collect();
         let key = super::super::FullDigestKey {
@@ -427,13 +485,8 @@ mod tests {
             .await
             .expect("durable save then reference");
         drop(storage);
-        let job = store
-            .background_job(&job_id)
-            .await
-            .expect("durable job")
-            .expect("job exists");
         assert_eq!(
-            job.checkpoint.as_ref().expect("reference")["source_attestation"]["offset"],
+            fence.recorded().expect("reference")["source_attestation"]["offset"],
             65
         );
         let storage = CheckpointStorage::open(&root, CheckpointOwner::Job(&fence))
@@ -491,7 +544,7 @@ mod tests {
             .await
             .expect("corrupt fixture");
         assert!(storage.load(&key).await.expect("safe rebuild").is_none());
-        active.finish().await;
+        fence.finish();
         assert!(!storage
             .owner
             .live()

@@ -3081,7 +3081,7 @@ mod writer_supervision_tests {
         use super::*;
         let base = crate::test_tempdir().expect("replay race");
         let serve = super::super::tests::bare_serve(base.path());
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(
+        let budget = crate::playback_cache::authority_budget_fixture(
             Arc::clone(&serve.shared.store),
             vec![base.path().to_path_buf()],
         );

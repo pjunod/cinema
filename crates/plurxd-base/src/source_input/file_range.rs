@@ -2,7 +2,7 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use std::path::Path;
 
 /// The media type a raw-file response names for `path`.
-pub(crate) fn file_content_type(path: &Path) -> &'static str {
+pub fn file_content_type(path: &Path) -> &'static str {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -44,7 +44,11 @@ pub(crate) fn file_content_type(path: &Path) -> &'static str {
 /// Parse byte ranges without conflating absence with invalid/unsatisfiable
 /// demand. RFC 9110 permits a response with one requested satisfiable range;
 /// validate the complete bounded list before choosing its first usable member.
-pub(crate) fn parse_range(headers: &HeaderMap, len: u64) -> Result<Option<(u64, u64)>, ()> {
+#[allow(
+    clippy::result_unit_err,
+    reason = "Invalid ranges have one existing 416 outcome"
+)]
+pub fn parse_range(headers: &HeaderMap, len: u64) -> Result<Option<(u64, u64)>, ()> {
     let Some(value) = headers.get(header::RANGE) else {
         return Ok(None);
     };
@@ -122,7 +126,7 @@ fn range_decimal(value: &str) -> Result<u64, ()> {
 /// shared Source direct lane derive it from the same inputs with the same
 /// function, so their 200/206/416 and If-Range behaviour cannot drift.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FileRangePlan {
+pub enum FileRangePlan {
     /// The whole representation (also every HEAD and every ignored Range).
     Full,
     /// One satisfiable inclusive byte range.
@@ -134,7 +138,7 @@ pub(crate) enum FileRangePlan {
 /// Plan a raw-file response. HEAD never ranges; an If-Range precondition
 /// cannot authorize a partial response because these routes publish no
 /// strong validator, so the Range is ignored and the whole file is sent.
-pub(crate) fn plan_file_range(headers: &HeaderMap, method: &Method, len: u64) -> FileRangePlan {
+pub fn plan_file_range(headers: &HeaderMap, method: &Method, len: u64) -> FileRangePlan {
     if method != Method::GET {
         return FileRangePlan::Full;
     }
@@ -147,7 +151,7 @@ pub(crate) fn plan_file_range(headers: &HeaderMap, method: &Method, len: u64) ->
 
 /// The exact status and header set a planned raw-file response carries.
 /// Shared by Local direct play and the Source direct lane.
-pub(crate) fn file_range_head(
+pub fn file_range_head(
     plan: FileRangePlan,
     len: u64,
     ctype: &str,

@@ -1,16 +1,16 @@
 //! Browsing: library grids, item detail, home hubs, and search. Every item is
 //! annotated with the requesting user's watch state.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::path::Path as FsPath;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use plurx_core::domain::{Item, ItemKind, ItemPresence, ItemSort, WatchState};
 use plurx_core::mediafacts::MediaFacts;
-use serde::{Deserialize, Serialize};
+use plurxd_catalog_http::audiobooks::natural_path_cmp;
+use plurxd_catalog_http::browse::{clamp_limit, HubsQuery, ListOptions, ListQuery, SearchQuery};
+use serde::Serialize;
 
 use super::dto::{
     chapters_from_probe_json, in_progress_dto, recent_dto, FileDto, ItemDto, LibraryDto, ReadingDto,
@@ -18,9 +18,6 @@ use super::dto::{
 use super::error::ApiError;
 use super::extract::{AuthUser, ReadAfter};
 use crate::state::AppState;
-
-const DEFAULT_LIMIT: i64 = 60;
-const MAX_LIMIT: i64 = 200;
 
 static INDEX_PRESENCES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 const PAIR_BUCKETS: [u64; 8] = [1, 2, 4, 8, 32, 128, 512, u64::MAX];
@@ -299,58 +296,6 @@ pub(crate) async fn vod_index_coverage(
 
 pub(crate) use crate::vodserve::index_refusal::index_refusal_summary;
 
-/// Compare paths the way a listener reads numbered parts: Part 2 precedes
-/// Part 10 even though lexical ordering puts `10` first. Non-numeric runs are
-/// compared case-insensitively, with the original spelling as a stable tie.
-fn natural_path_cmp(left: &FsPath, right: &FsPath) -> Ordering {
-    fn chunks(value: &str) -> Vec<(&str, bool)> {
-        let mut out = Vec::new();
-        let mut start = 0;
-        let mut digit = value.as_bytes().first().is_some_and(u8::is_ascii_digit);
-        for (index, byte) in value.bytes().enumerate().skip(1) {
-            let next = byte.is_ascii_digit();
-            if next != digit {
-                out.push((&value[start..index], digit));
-                start = index;
-                digit = next;
-            }
-        }
-        if start < value.len() {
-            out.push((&value[start..], digit));
-        }
-        out
-    }
-
-    let left_text = left.to_string_lossy();
-    let right_text = right.to_string_lossy();
-    let left_chunks = chunks(&left_text);
-    let right_chunks = chunks(&right_text);
-    for ((left, left_digit), (right, right_digit)) in left_chunks.iter().zip(&right_chunks) {
-        let order = if *left_digit && *right_digit {
-            let left_trimmed = left.trim_start_matches('0');
-            let right_trimmed = right.trim_start_matches('0');
-            left_trimmed
-                .len()
-                .cmp(&right_trimmed.len())
-                .then_with(|| left_trimmed.cmp(right_trimmed))
-                .then_with(|| left.len().cmp(&right.len()))
-        } else {
-            left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase())
-        };
-        if order != Ordering::Equal {
-            return order;
-        }
-    }
-    left_chunks
-        .len()
-        .cmp(&right_chunks.len())
-        .then_with(|| left_text.cmp(&right_text))
-}
-
-fn clamp_limit(limit: Option<i64>) -> i64 {
-    limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT)
-}
-
 /// Fetch this user's watch state for a set of items as a lookup map. Watch
 /// state is read-your-write state: the reader serves it locally only behind
 /// the user's write fence (K-04 M2), and from Authority otherwise.
@@ -398,37 +343,6 @@ fn annotate_with_counts(
         .collect()
 }
 
-#[derive(Deserialize)]
-pub struct ListQuery {
-    pub sort: Option<String>,
-    pub offset: Option<i64>,
-    pub limit: Option<i64>,
-    /// `1` adds the aggregated `media` block to each playable item. Opt-in
-    /// because it costs one more (still page-wide) query and a few hundred
-    /// bytes a row: the clients that want spec columns ask for them, and
-    /// everyone else keeps the response they already parse, byte for byte.
-    pub facts: Option<u8>,
-    /// Narrow the grid to one genre. Absent (the default) is the whole
-    /// library, byte for byte what this endpoint returned before the
-    /// parameter existed. Matched case-insensitively against the item's
-    /// stored genres; an unknown genre is an empty page and a `total` of 0,
-    /// not an error — the client asked a well-formed question and the answer
-    /// is "nothing".
-    pub genre: Option<String>,
-    /// `disk` (default: what plays now), `offloaded`, or `everything`.
-    /// Offloaded titles keep their item and watch history but have no files;
-    /// a show with some seasons offloaded is listed under both `disk` and
-    /// `offloaded`. Search ignores this and always includes them.
-    pub presence: Option<String>,
-    /// Comma-separated tag ids the grid must carry (custom tags). Absent is
-    /// the unchanged grid; only tags visible to the caller ever match.
-    pub tags: Option<String>,
-    /// `any` (default) or `all` of `tags`.
-    pub tag_mode: Option<String>,
-    /// Comma-separated tag ids the grid must not carry.
-    pub not_tags: Option<String>,
-}
-
 #[derive(Serialize)]
 pub struct ItemListResponse {
     pub items: Vec<ItemDto>,
@@ -453,18 +367,14 @@ pub async fn list_items(
         .as_deref()
         .and_then(ItemSort::parse)
         .unwrap_or_default();
-    let offset = q.offset.unwrap_or(0).max(0);
-    let limit = clamp_limit(q.limit);
-
-    // Trimmed and emptied-to-None so `?genre=` and `?genre=%20` mean the same
-    // thing as omitting it, rather than "the genre whose name is one space".
-    let genre = q.genre.as_deref().map(str::trim).filter(|g| !g.is_empty());
-    let presence = match q
-        .presence
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
+    let ListOptions {
+        offset,
+        limit,
+        genre,
+        presence,
+        include_facts,
+    } = q.options();
+    let presence = match presence {
         None => ItemPresence::OnDisk,
         Some(value) => ItemPresence::parse(value).ok_or_else(|| {
             ApiError::BadRequest(
@@ -484,7 +394,7 @@ pub async fn list_items(
         genre,
         q.sort.as_deref(),
         presence,
-        q.facts == Some(1),
+        include_facts,
         offset,
         limit,
         read_after,
@@ -558,7 +468,7 @@ pub async fn list_items(
         })
         .map(|i| i.id)
         .collect();
-    let mut facts = if q.facts == Some(1) {
+    let mut facts = if include_facts {
         state.catalogue.item_media_facts(&file_backed).await?
     } else {
         HashMap::new()
@@ -870,11 +780,6 @@ pub async fn item_detail(
     }))
 }
 
-#[derive(Deserialize)]
-pub struct HubsQuery {
-    pub library_id: Option<i64>,
-}
-
 #[derive(Serialize)]
 pub struct Hubs {
     pub continue_watching: Vec<ItemDto>,
@@ -1094,12 +999,6 @@ pub async fn hubs(
         next_up,
         recently_added,
     }))
-}
-
-#[derive(Deserialize)]
-pub struct SearchQuery {
-    pub q: Option<String>,
-    pub limit: Option<i64>,
 }
 
 #[derive(Serialize)]

@@ -3,6 +3,7 @@
 //! ranges and demuxer inputs share one physical read budget and held object.
 use crate::source_budget::{self, SourceBudget};
 use crate::source_custody::{SourceCustody, SourceObserver, SourceRequest};
+use crate::source_fence::{self, SourceFence};
 use axum::{
     body::Body,
     extract::{ConnectInfo, State},
@@ -14,6 +15,8 @@ use axum::{
 use plurx_core::store::background_jobs_resources::SourceServiceGrant;
 use plurx_core::store::background_jobs_resources::{BackgroundSourceOwner, ForegroundSourcePolicy};
 use plurx_core::store::Store;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use plurxd_base::source_input::SourceInputRangeReader;
 use std::{net::SocketAddr, sync::Arc};
 use tokio_util::sync::CancellationToken;
 const SOURCE_WINDOW_MAX: usize = 4 * 1024 * 1024;
@@ -218,66 +221,8 @@ pub(crate) struct SourceInput {
     close: tokio_util::sync::CancellationToken,
     server: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
-/// Blocking host adapters retain only this revocable transport capability.
-/// The existing operation owns SourceInput and explicitly joins it after all
-/// readers; this value neither owns custody nor starts a cleanup task.
-#[cfg(any(target_os = "macos", test))]
-#[derive(Clone)]
-pub(crate) struct SourceInputRangeReader {
-    url: String,
-    len: u64,
-    runtime: tokio::runtime::Handle,
-    client: reqwest::Client,
-    close: tokio_util::sync::CancellationToken,
-}
-#[cfg(any(target_os = "macos", test))]
-impl SourceInputRangeReader {
-    pub(crate) fn read_at(
-        &self,
-        buffer: &mut [u8],
-        offset: u64,
-        cancelled: &tokio_util::sync::CancellationToken,
-    ) -> std::io::Result<usize> {
-        use std::io::{Error, ErrorKind};
-        if buffer.is_empty() || offset >= self.len {
-            return Ok(0);
-        }
-        let wanted = buffer
-            .len()
-            .min(256 * 1024)
-            .min(usize::try_from(self.len - offset).unwrap_or(usize::MAX));
-        let end = offset + wanted as u64 - 1;
-        let expected = format!("bytes {offset}-{end}/{}", self.len);
-        let bytes=self.runtime.block_on(async {
-            let read=async {
-                let mut response=self.client.get(&self.url)
-                    .header(reqwest::header::RANGE,format!("bytes={offset}-{end}"))
-                    .send().await.map_err(|error|Error::other(plurx_core::process::redact_loopback_capabilities(&error.to_string())))?;
-                if response.status()!=reqwest::StatusCode::PARTIAL_CONTENT
-                    || response.headers().get(reqwest::header::CONTENT_RANGE).and_then(|value|value.to_str().ok())!=Some(expected.as_str())
-                    || response.content_length()!=Some(wanted as u64) {
-                    return Err(Error::new(ErrorKind::InvalidData,"source capability returned an invalid bounded range"));
-                }
-                let mut bytes=Vec::with_capacity(wanted);
-                while let Some(chunk)=response.chunk().await.map_err(|error|Error::other(plurx_core::process::redact_loopback_capabilities(&error.to_string())))? {
-                    if chunk.len()>wanted.saturating_sub(bytes.len()) {return Err(Error::new(ErrorKind::InvalidData,"source capability exceeded range bound"));}
-                    bytes.extend_from_slice(&chunk);
-                }
-                if bytes.len()!=wanted {return Err(Error::new(ErrorKind::UnexpectedEof,"source capability ended before range settled"));}
-                Ok(bytes)
-            };
-            tokio::select! {biased;
-                ()=cancelled.cancelled()=>Err(Error::new(ErrorKind::Interrupted,"source range reader cancelled")),
-                ()=self.close.cancelled()=>Err(Error::new(ErrorKind::Interrupted,"source input closed")),
-                result=read=>result,
-            }
-        })?;
-        buffer[..bytes.len()].copy_from_slice(&bytes);
-        Ok(bytes.len())
-    }
-}
 struct InputState {
-    source: std::sync::Mutex<Option<crate::fragment_index_cluster::SourceFence>>,
+    source: std::sync::Mutex<Option<SourceFence>>,
     custody: std::sync::Mutex<Option<SourceCustody>>,
     observer: Option<SourceObserver>,
     purpose_budget: Option<Arc<dyn SourceInputByteBudget>>,
@@ -359,17 +304,7 @@ pub(crate) struct SourceInputObservation {
 impl SourceInput {
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn range_reader(&self) -> SourceInputRangeReader {
-        SourceInputRangeReader {
-            url: self.url.clone(),
-            len: self.state.len,
-            runtime: tokio::runtime::Handle::current(),
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .build()
-                .expect("private source HTTP client"),
-            close: self.close.clone(),
-        }
+        SourceInputRangeReader::new(self.url.clone(), self.state.len, self.close.clone())
     }
 
     pub(crate) async fn open(
@@ -401,11 +336,8 @@ impl SourceInput {
         expected_version: Option<&str>,
         companion: Option<(Arc<dyn Store>, SourceRequired, CompanionBudgetFactory)>,
     ) -> Result<Self, String> {
-        let source = crate::fragment_index_cluster::open_source_playback_fence(
-            request.file(),
-            expected_version,
-        )
-        .await?;
+        let source =
+            source_fence::open_source_playback_fence(request.file(), expected_version).await?;
         let len = plurx_core::media_io::fstat(&source.handle)
             .map_err(|error| error.to_string())?
             .len();
@@ -488,7 +420,7 @@ impl SourceInput {
         if foreground.is_none() && background.is_none() {
             return Ok(None);
         }
-        let source = crate::fragment_index_cluster::SourceFence::clone_current_held(handle)?;
+        let source = SourceFence::clone_current_held(handle)?;
         if let Some(budget) = background {
             return Self::open_background_held(source, "application/octet-stream", budget)
                 .await
@@ -501,14 +433,14 @@ impl SourceInput {
     }
     pub(crate) async fn open_foreground_held(
         request: SourceRequest,
-        source: crate::fragment_index_cluster::SourceFence,
+        source: SourceFence,
         attempt: impl ToString,
     ) -> Result<Self, String> {
         let mime = crate::source_input::file_range::file_content_type(&request.file().path);
         Self::open_held_with_request(source, mime, request, attempt).await
     }
     async fn open_held_with_request(
-        source: crate::fragment_index_cluster::SourceFence,
+        source: SourceFence,
         mime: &'static str,
         request: SourceRequest,
         attempt: impl ToString,
@@ -552,7 +484,7 @@ impl SourceInput {
         file: &plurx_core::domain::MediaFile,
         budget: Arc<dyn SourceBudget>,
     ) -> Result<Self, String> {
-        let source = crate::fragment_index_cluster::open_source_fence(file, None).await?;
+        let source = source_fence::open_source_fence(file, None).await?;
         Self::open_background_held(
             source,
             crate::source_input::file_range::file_content_type(&file.path),
@@ -566,7 +498,7 @@ impl SourceInput {
         (input, file)
     }
     pub(crate) async fn open_background_held(
-        source: crate::fragment_index_cluster::SourceFence,
+        source: SourceFence,
         mime: &'static str,
         budget: Arc<dyn SourceBudget>,
     ) -> Result<Self, String> {
@@ -952,31 +884,6 @@ impl Drop for SourceInput {
     }
 }
 
-/// Runtime argv rewriting only. The immutable recipe retains its original
-/// path and identity. Only original media inputs are replaced; subtitle and
-/// output capabilities remain separate descriptors.
-pub(crate) fn source_args(
-    args: &[String],
-    source: &std::path::Path,
-    original_descriptors: &[i32],
-    url: Option<&str>,
-) -> Vec<String> {
-    let Some(url) = url else { return args.to_vec() };
-    let original = source.to_string_lossy();
-    let mut result = args.to_vec();
-    for index in 1..result.len() {
-        if result[index - 1] == "-i"
-            && (result[index] == original
-                || original_descriptors.iter().any(|descriptor| {
-                    result[index] == format!("/proc/self/fd/{descriptor}")
-                        || result[index] == format!("/dev/fd/{descriptor}")
-                }))
-        {
-            result[index] = url.to_owned();
-        }
-    }
-    result
-}
 async fn serve_input(
     State(http): State<SourceHttpState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1170,7 +1077,7 @@ async fn read_source(
         }
         if !observer.rolling_policy() && startup_burst_left == 0 {
             if let Some(grant) = &budget.grant {
-                let now = crate::fragment_index_cluster::unix_ms();
+                let now = source_fence::unix_ms();
                 if budget.used >= grant.foreground_bytes && now < grant.expires_at_ms {
                     paced_to_grant_expiry = true;
                     observer.idle().await.map_err(std::io::Error::other)?;
@@ -1182,7 +1089,7 @@ async fn read_source(
                 }
                 if !observer.rolling_policy()
                     && (budget.used >= grant.foreground_bytes
-                        || crate::fragment_index_cluster::unix_ms() >= grant.expires_at_ms)
+                        || source_fence::unix_ms() >= grant.expires_at_ms)
                 {
                     observer.refill().await.map_err(std::io::Error::other)?;
                     budget.grant = Some(
@@ -1406,7 +1313,7 @@ async fn read_source(
     Ok(output)
 }
 
-pub(crate) mod file_range;
+pub(crate) use plurxd_base::source_input::{file_range, source_args};
 
 #[cfg(test)]
 #[path = "source_input/tests.rs"]

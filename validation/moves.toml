@@ -267,3 +267,39 @@ to = "crates/plurxd-media/src/hls_codecs.rs"
 [[moves]]
 from = "crates/plurxd/src/copy_normalization/tests.rs"
 to = "crates/plurxd-media/src/copy_normalization/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/background_job_controller_tests.rs"
+to = "crates/plurxd-admission/src/background_job_controller_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/background_job_faults.rs"
+to = "crates/plurxd-admission/src/background_job_faults.rs"
+
+[[moves]]
+from = "crates/plurxd/src/background_job_metrics.rs"
+to = "crates/plurxd-admission/src/background_job_metrics.rs"
+
+[[moves]]
+from = "crates/plurxd/src/background_jobs/source.rs"
+to = "crates/plurxd-admission/src/background_jobs/source.rs"
+
+[[moves]]
+from = "crates/plurxd/src/process_control.rs"
+to = "crates/plurxd-media/src/process_control.rs"
+
+[[moves]]
+from = "crates/plurxd/src/producer_spawn.rs"
+to = "crates/plurxd-media/src/producer_spawn.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fragment_index_cluster/source_digest.rs"
+to = "crates/plurxd-cluster/src/source_attestation/source_digest.rs"
+
+[[moves]]
+from = "crates/plurxd/src/playback_cache.rs"
+to = "crates/plurxd-media/src/playback_cache.rs"
+
+[[moves]]
+from = "crates/plurxd/src/bounded_process.rs"
+to = "crates/plurx-core/src/process/bounded.rs"

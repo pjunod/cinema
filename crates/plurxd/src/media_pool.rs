@@ -3106,10 +3106,24 @@ fn ready_adaptive_worker_quote(state: &MediaPoolDeps) -> Option<AdaptiveWorkerQu
         })
 }
 
+/// Projects the resource runtime's cached capacity for local node snapshots.
+pub(crate) fn local_admission_from(
+    runtime: Option<&plurx_core::adaptive_resources::runtime::NodeResourceRuntime>,
+) -> Option<plurxd_cluster::cluster_features::NodeAdmission> {
+    let runtime = runtime?;
+    plurxd_cluster::cluster_features::admission_verdict(
+        cfg!(target_os = "linux"),
+        runtime
+            .accounting()
+            .as_ref()
+            .map(|snapshot| &snapshot.capacity)
+            .map_err(|_| ()),
+    )
+}
+
 pub(crate) async fn local_snapshot(state: &MediaPoolDeps) -> MediaNodeSnapshot {
     let runtime = state.transcode.media_node_runtime().await;
-    let admission =
-        crate::cluster_feature_facts::local_admission_from(state.resource_runtime.as_ref());
+    let admission = local_admission_from(state.resource_runtime.as_deref());
     #[cfg(target_os = "linux")]
     let adaptive_worker_quote = if state.cluster.admitting_new_media().await {
         ready_adaptive_worker_quote(state)

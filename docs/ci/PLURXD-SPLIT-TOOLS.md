@@ -83,3 +83,6 @@ Limits of the counts:
   than the path changes.
 - registries: validation/merge-errata.toml is historical, not enforced: its
   entries record past merges, and 13 were already stale before the split.
+  In `validation/moves.toml`, `from` records the path used by a past commit.
+  The registry lists it as `move-origin` and leaves it unchanged. The `to`
+  destination still participates in `--check` and `--moved`.
