@@ -1,7 +1,7 @@
 //! Turning several interrupted encodes into one finished asset.
 //!
 //! A producer is preempted whenever somebody presses play (see
-//! [`crate::admission`]), so a 4K film is normally made in pieces: encode until
+//! `plurxd::admission`), so a 4K film is normally made in pieces: encode until
 //! a viewer wants the hardware, stop, resume later from the last published
 //! segment boundary. What the cache eventually serves has to be a single VOD
 //! playlist that reads as though none of that happened.
@@ -42,7 +42,7 @@ impl Part {
     /// preempted part ends. It is dropped, because the bytes it describes are
     /// incomplete and the boundary this part resumes from must be one the
     /// viewer can actually play through.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_playlist(text: &str) -> Part {
         let mut segments = Vec::new();
         let mut durations_ms = Vec::new();

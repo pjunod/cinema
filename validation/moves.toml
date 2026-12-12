@@ -171,3 +171,19 @@ to = "crates/plurxd/src/http/subtitle_translation_tests.rs"
 [[moves]]
 from = "crates/plurxd/src/subtitle_translation/schedule.rs"
 to = "crates/plurxd/src/subtitle_translation_app/schedule.rs"
+
+[[moves]]
+from = "crates/plurxd/src/mkv_sparse.rs"
+to = "crates/plurxd-base/src/mkv_sparse.rs"
+
+[[moves]]
+from = "crates/plurxd/src/scratch_ledger.rs"
+to = "crates/plurxd-base/src/scratch_ledger.rs"
+
+[[moves]]
+from = "crates/plurxd/src/delivery.rs"
+to = "crates/plurxd-base/src/delivery.rs"
+
+[[moves]]
+from = "crates/plurxd/src/produce.rs"
+to = "crates/plurxd-base/src/produce.rs"

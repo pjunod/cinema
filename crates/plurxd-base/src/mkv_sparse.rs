@@ -92,7 +92,7 @@ const LACING_MASK: u8 = 0x06;
 
 /// Positioned reads. `std::fs::File` is the production source; tests use
 /// byte slices so the container layouts can be built exactly.
-pub(crate) trait ReadAt: Sync {
+pub trait ReadAt: Sync {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
 }
 
@@ -122,7 +122,7 @@ impl ReadAt for [u8] {
 }
 
 #[derive(Debug)]
-pub(crate) enum SparseError {
+pub enum SparseError {
     /// The cue index cannot be shown to name every block of the track.
     NotIndexed(&'static str),
     /// The file disagrees with its own index; the full demux decides.
@@ -326,9 +326,9 @@ struct Reference {
 }
 
 #[derive(Debug)]
-pub(crate) struct SubtitleTrack {
+pub struct SubtitleTrack {
     /// Matroska CodecID, e.g. `S_TEXT/UTF8`.
-    pub(crate) codec: String,
+    pub codec: String,
     number: u64,
     entry: Vec<u8>,
     references: Vec<Reference>,
@@ -338,28 +338,28 @@ pub(crate) struct SubtitleTrack {
 
 impl SubtitleTrack {
     /// Whether the cues provably name every block of this track.
-    pub(crate) fn indexed(&self) -> bool {
+    pub fn indexed(&self) -> bool {
         self.positions_complete && self.frames == Some(self.references.len() as u64)
     }
 
     #[cfg(test)]
-    pub(crate) fn blocks(&self) -> usize {
+    pub fn blocks(&self) -> usize {
         self.references.len()
     }
 }
 
 /// The parts of one Matroska file a subtitle subset is built from.
 #[derive(Debug)]
-pub(crate) struct CueIndex {
+pub struct CueIndex {
     ebml: Vec<u8>,
     info: Vec<u8>,
     segment_data: u64,
     scale: u64,
     /// Subtitle tracks in track-entry order: position is the subtitle ordinal.
-    pub(crate) tracks: Vec<SubtitleTrack>,
+    pub tracks: Vec<SubtitleTrack>,
     /// What reading the metadata cost.
-    pub(crate) reads: usize,
-    pub(crate) bytes_read: usize,
+    pub reads: usize,
+    pub bytes_read: usize,
 }
 
 /// Read the header, seek heads, info, tracks, tags and cues. `Ok(None)` is a
@@ -373,7 +373,7 @@ fn read_index<R: ReadAt + ?Sized>(reader: &R) -> Result<Option<CueIndex>> {
     )
 }
 
-pub(crate) fn read_index_cancellable<R: ReadAt + ?Sized>(
+pub fn read_index_cancellable<R: ReadAt + ?Sized>(
     reader: &R,
     cancellation: &CancellationToken,
     deadline: std::time::Instant,
@@ -644,11 +644,11 @@ fn frame_statistics(tags: &[u8]) -> Result<HashMap<u64, u64>> {
 
 /// A subtitle-only Matroska file and what it cost to build.
 #[derive(Debug)]
-pub(crate) struct Subset {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) blocks: usize,
-    pub(crate) reads: usize,
-    pub(crate) bytes_read: usize,
+pub struct Subset {
+    pub bytes: Vec<u8>,
+    pub blocks: usize,
+    pub reads: usize,
+    pub bytes_read: usize,
 }
 
 /// Copy the blocks of `ordinals` into a subtitle-only Matroska file. `span`
@@ -673,7 +673,7 @@ fn subset<R: ReadAt + ?Sized>(
     )
 }
 
-pub(crate) fn subset_cancellable<R: ReadAt + ?Sized>(
+pub fn subset_cancellable<R: ReadAt + ?Sized>(
     reader: &R,
     index: &CueIndex,
     ordinals: &[usize],
@@ -866,7 +866,7 @@ fn parallel<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Result<U> + Sync) -
 }
 
 /// FFmpeg's name for a Matroska subtitle codec, as the library scan stores it.
-pub(crate) fn same_codec(matroska: &str, probed: &str) -> bool {
+pub fn same_codec(matroska: &str, probed: &str) -> bool {
     match matroska {
         "S_TEXT/UTF8" => matches!(probed, "subrip" | "srt"),
         "S_TEXT/ASCII" => probed == "text",
@@ -879,17 +879,17 @@ pub(crate) fn same_codec(matroska: &str, probed: &str) -> bool {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod fixture {
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture {
     //! Matroska files laid out byte for byte, so each test controls exactly
     //! which index facts are present.
     use super::*;
 
-    pub(crate) fn uint_element(id: u32, value: u64) -> Vec<u8> {
+    pub fn uint_element(id: u32, value: u64) -> Vec<u8> {
         element(id, &value.to_be_bytes())
     }
 
-    pub(crate) struct Block {
+    pub struct Block {
         pub track: u64,
         pub relative: i16,
         pub payload: Vec<u8>,
@@ -897,7 +897,7 @@ pub(crate) mod fixture {
         pub flags: u8,
     }
 
-    pub(crate) struct Fixture {
+    pub struct Fixture {
         pub clusters: Vec<(u64, Vec<Block>)>,
         /// Track number, CodecID.
         pub tracks: Vec<(u64, u64, &'static str)>,
@@ -959,7 +959,7 @@ pub(crate) mod fixture {
     impl Block {
         /// A block of the PCM track: 20 KB, recognisable, and valid audio
         /// so FFprobe can measure the file's start from it.
-        pub(crate) fn media(relative: i16) -> Self {
+        pub fn media(relative: i16) -> Self {
             Self {
                 track: 1,
                 relative,
@@ -968,7 +968,7 @@ pub(crate) mod fixture {
                 flags: 0x80,
             }
         }
-        pub(crate) fn text(track: u64, relative: i16, text: &str, duration: u64) -> Self {
+        pub fn text(track: u64, relative: i16, text: &str, duration: u64) -> Self {
             Self {
                 track,
                 relative,
@@ -994,7 +994,7 @@ pub(crate) mod fixture {
     }
 
     impl Fixture {
-        pub(crate) fn build(&self) -> Vec<u8> {
+        pub fn build(&self) -> Vec<u8> {
             let mut ebml_body = uint_element(0x4286, 1);
             ebml_body.extend(element(DOC_TYPE, b"matroska"));
             let ebml = element(EBML, &ebml_body);

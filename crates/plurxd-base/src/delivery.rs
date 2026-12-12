@@ -3,8 +3,8 @@
 //! Three of the four ways plurx delivers video already keep a record of
 //! themselves, and the activity page simply never asked two of them:
 //! an HLS transcode and an HLS copy-remux are both real sessions in
-//! [`crate::transcode::TranscodeManager`], and a progressive `/stream.mp4`
-//! remux is a [`crate::progressive::Stream`]. Each of those has an exact
+//! `plurxd::transcode::TranscodeManager`, and a progressive `/stream.mp4`
+//! remux is a `plurxd::progressive::Stream`. Each of those has an exact
 //! lifetime — a session reap, a `StreamGuard` drop — and this module does not
 //! try to improve on it. Listing them is a read, not a registry.
 //!
@@ -12,7 +12,7 @@
 //! file, writes bytes and forgets. So [`DirectPlays`] holds exactly the
 //! deliveries that have no machinery of their own — which today is exactly
 //! that one, hence the name — and the seam that fills it
-//! ([`crate::playstart::note_playback_started`]) is told the
+//! (`plurxd::playstart::note_playback_started`) is told the
 //! method of every delivery — including the three it deliberately does not
 //! record — so that the choice is visible at each call site instead of being
 //! implied by which handler you happen to be reading.
@@ -78,7 +78,7 @@ const MAX_PER_USER: usize = 8;
 /// key is shared by every later play of that file, so it gets no tombstone
 /// (see [`DirectPlays::stop`]). Ten minutes outlasts every client retry
 /// ladder that ships.
-pub(crate) const STOP_TOMBSTONE_TTL: Duration = Duration::from_secs(10 * 60);
+pub const STOP_TOMBSTONE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Bound on remembered stops. Each is one admin click, so reaching this means
 /// something is clicking in a loop; the oldest is forgotten first.
 const MAX_STOP_TOMBSTONES: usize = 256;
@@ -90,14 +90,14 @@ pub const POSITION_FRESHNESS: Duration = Duration::from_secs(60);
 
 /// The last position a player reported, and when it arrived.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ReportedPosition {
+pub struct ReportedPosition {
     pub position_ms: i64,
     pub at: Instant,
 }
 
 impl ReportedPosition {
     /// `(position_ms, age_ms)` while the report is fresh, else `None`.
-    pub(crate) fn fresh(self, now: Instant) -> Option<(i64, i64)> {
+    pub fn fresh(self, now: Instant) -> Option<(i64, i64)> {
         let age = now.saturating_duration_since(self.at);
         (age <= POSITION_FRESHNESS).then(|| {
             (
@@ -122,7 +122,7 @@ pub fn client_label(headers: &axum::http::HeaderMap) -> Option<&'static str> {
 }
 
 /// The vocabulary [`client_label`] answers from, for checking a peer's label.
-pub(crate) fn known_client_label(label: &str) -> Option<&'static str> {
+pub fn known_client_label(label: &str) -> Option<&'static str> {
     [
         "Apple TV",
         "iPhone",
@@ -136,9 +136,7 @@ pub(crate) fn known_client_label(label: &str) -> Option<&'static str> {
     .find(|known| *known == label)
 }
 
-pub(crate) fn deserialize_known_client_label<'de, D>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error>
+pub fn deserialize_known_client_label<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -146,7 +144,7 @@ where
     Ok(value.and_then(|label| known_client_label(&label).map(str::to_owned)))
 }
 
-pub(crate) fn client_label_for(agent: &str) -> Option<&'static str> {
+pub fn client_label_for(agent: &str) -> Option<&'static str> {
     let has = |needle: &str| agent.contains(needle);
     if has("AppleTV") || has("Apple TV") || has("tvOS") {
         return Some("Apple TV");
@@ -181,13 +179,13 @@ pub(crate) fn client_label_for(agent: &str) -> Option<&'static str> {
 }
 
 /// Stop-id prefix for direct plays; progressive remuxes use `remux`.
-pub(crate) const DIRECT_STOP_PREFIX: &str = "direct";
+pub const DIRECT_STOP_PREFIX: &str = "direct";
 
 /// The Activity page's stop handle for a delivery with no session: a one-way
 /// digest of the registry identity, never the playback id itself (a Jellyfin
 /// play id behind it is a capability). `prefix` names the registry so one
 /// `kind: "direct"` stop can find the row in either.
-pub(crate) fn one_way_stop_id(prefix: &str, user_id: i64, id: &str) -> String {
+pub fn one_way_stop_id(prefix: &str, user_id: i64, id: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(prefix.as_bytes());
     digest.update([0]);
@@ -199,7 +197,7 @@ pub(crate) fn one_way_stop_id(prefix: &str, user_id: i64, id: &str) -> String {
 
 /// Whether `id` has the exact shape [`one_way_stop_id`] produces for
 /// `prefix`: a peer row or a request body naming anything else is refused.
-pub(crate) fn valid_stop_id(prefix: &str, id: &str) -> bool {
+pub fn valid_stop_id(prefix: &str, id: &str) -> bool {
     id.strip_prefix(prefix)
         .and_then(|rest| rest.strip_prefix('-'))
         .is_some_and(|digest| {
@@ -212,12 +210,12 @@ pub(crate) fn valid_stop_id(prefix: &str, id: &str) -> bool {
 
 /// Stops an administrator made, by stop id, until [`STOP_TOMBSTONE_TTL`].
 #[derive(Debug, Default)]
-pub(crate) struct StopTombstones {
+pub struct StopTombstones {
     entries: Mutex<HashMap<String, Instant>>,
 }
 
 impl StopTombstones {
-    pub(crate) fn remember(&self, stop_id: &str) {
+    pub fn remember(&self, stop_id: &str) {
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
@@ -237,7 +235,7 @@ impl StopTombstones {
 
     /// A poisoned lock admits: a stop that cannot be read back must not
     /// refuse every viewer on the server.
-    pub(crate) fn stopped(&self, stop_id: &str) -> bool {
+    pub fn stopped(&self, stop_id: &str) -> bool {
         let Ok(entries) = self.entries.lock() else {
             return false;
         };
@@ -322,7 +320,7 @@ pub struct Key {
 /// The root of this heap is the worst retained candidate: the oldest start,
 /// then the lexicographically largest id. This makes replacement O(log limit)
 /// and keeps diagnostics from allocating in proportion to a damaged registry.
-pub(crate) fn newest_ids_bounded<'a>(
+pub fn newest_ids_bounded<'a>(
     entries: impl Iterator<Item = (&'a str, i64)>,
     limit: usize,
 ) -> Vec<String> {
@@ -728,7 +726,7 @@ impl DirectPlays {
 
     /// Age every entry by `by`, so a test can watch expiry happen without
     /// sleeping through it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn backdate(&self, by: Duration) {
         let Ok(mut live) = self.live.lock() else {
             return;
