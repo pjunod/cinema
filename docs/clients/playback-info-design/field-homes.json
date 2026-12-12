@@ -1,0 +1,161 @@
+{
+ "note": "Proposed primary home for every field in tests/playback/playback-info-fields.json (87 at c43d4bd). One home per field; 'summary' lists the only other places a field may be repeated.",
+ "homes": {
+  "Overview": [
+   "method",
+   "reason",
+   "player_state"
+  ],
+  "Picture": [
+   "source_video",
+   "source_resolution",
+   "source_bitrate",
+   "container",
+   "stream_frame",
+   "stream_format",
+   "decode_resolution",
+   "dynamic_range",
+   "enhancement",
+   "frame_rate",
+   "dv_metadata",
+   "display_target",
+   "dv_refit",
+   "hdr10plus_metadata",
+   "source_pixel_aspect",
+   "source_display_aspect",
+   "stream_pixel_aspect",
+   "frame_comparison",
+   "aspect_comparison"
+  ],
+  "Audio and subtitles": [
+   "source_audio",
+   "decode_audio",
+   "delivered_audio",
+   "device_audio",
+   "subtitles"
+  ],
+  "Playback health": [
+   "client_loaded",
+   "stalls",
+   "frames",
+   "started_in",
+   "observed_rate",
+   "stream_rate",
+   "status",
+   "server_ready",
+   "ready_state",
+   "encoder",
+   "encode_speed",
+   "held",
+   "hold_reason"
+  ],
+  "Diagnostics / Session": [
+   "build",
+   "transport",
+   "file_id",
+   "session",
+   "control",
+   "position",
+   "source_file",
+   "playback_mode",
+   "switched"
+  ],
+  "Diagnostics / Player": [
+   "waiting_reason",
+   "decoder",
+   "presentation",
+   "presentation_age",
+   "transferred",
+   "requests",
+   "av_offset"
+  ],
+  "Diagnostics / Production": [
+   "producer_state",
+   "production_actual",
+   "production_target",
+   "produced",
+   "pacing",
+   "suspend_count"
+  ],
+  "Diagnostics / Ready window": [
+   "ready_anchor",
+   "ready_end",
+   "later_ready",
+   "fetch_reserve",
+   "ahead_bytes",
+   "published_end",
+   "fetched_end"
+  ],
+  "Diagnostics / Requests and delivery": [
+   "http_wait",
+   "demand_window",
+   "request_idle",
+   "last_request",
+   "playlist",
+   "delivery_rate",
+   "delivered",
+   "delivery_idle",
+   "status_age"
+  ],
+  "Diagnostics / Surface": [
+   "surface_kind",
+   "surface_class",
+   "surface_source",
+   "surface_ids",
+   "surface_history"
+  ],
+  "Diagnostics / Prepared switch": [
+   "switch_frames",
+   "switch_audio",
+   "switch_visible_in"
+  ],
+  "Diagnostics / Data availability": [
+   "source_read"
+  ]
+ },
+ "summary": {
+  "Overview topic rows": [
+   "decode_resolution",
+   "dynamic_range",
+   "source_video",
+   "source_resolution",
+   "stream_frame",
+   "stream_format",
+   "source_audio",
+   "delivered_audio",
+   "decode_audio",
+   "subtitles",
+   "client_loaded",
+   "stalls"
+  ],
+  "Stats strip": [
+   "method",
+   "decode_resolution",
+   "dynamic_range",
+   "client_loaded",
+   "delivered_audio",
+   "observed_rate"
+  ]
+ },
+ "folded": {
+  "presentation": "player_state",
+  "ready_state": "server_ready",
+  "hold_reason": "status",
+  "held": "status"
+ },
+ "additions": {
+  "note": "Proposed new contract fields, not in the fixture today. Live TV draws them as client-only rows outside the contract.",
+  "Live TV": [
+   "live_edge",
+   "reception_strength",
+   "reception_quality",
+   "reception_symbol_quality"
+  ],
+  "summary": {
+   "Overview topic rows": [
+    "live_edge",
+    "reception_quality"
+   ]
+  }
+ }
+}
