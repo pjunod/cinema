@@ -3111,6 +3111,8 @@ pattern = "purge_if_dormant"
 
 [[module_structures]]
 id = "namespaced-task-spawn"
+# The accepted-writer monitor spawn keeps the same owner when its type
+# moves from lib.rs to sharing_connection_custody.rs.
 # One node-owned VOD pressure sweep drains the pending request inbox under
 # its single-flight guard. No individual waiter owns a donor cleanup.
 # Source-budget audit (8ab61a779 -> bbc5c1664): +3 owned spawns. The existing
@@ -3324,7 +3326,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Startup owns the superseded direct-source reconciliation loop.
 # Cluster feature visibility (#2198): one shutdown-cancelled 15 s loop refreshes
 # the admission capacity sample off request paths; it holds no lease.
-"crates/plurxd/src/lib.rs" = 70
+"crates/plurxd/src/lib.rs" = 69
 "crates/plurxd/src/library_search.rs" = 6
 "crates/plurxd/src/library_search/semantic.rs" = 3
 "crates/plurxd/src/library_search/semantic_work.rs" = 1
@@ -3361,6 +3363,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/sharing.rs" = 6
 "crates/plurxd/src/sharing_asset_client.rs" = 1
 "crates/plurxd/src/sharing_client.rs" = 4
+"crates/plurxd/src/sharing_connection_custody.rs" = 1
 "crates/plurxd/src/sharing_host.rs" = 1
 "crates/plurxd/src/sharing_network.rs" = 1
 "crates/plurxd/src/sharing_playback_client.rs" = 3
@@ -5155,6 +5158,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # shutdown-cancelled admission refresh and counter sampling loop.
 "crates/plurxd/src/cluster_feature_facts.rs" = 1
 "crates/plurxd/src/copy_analysis/gap_fill_tests.rs" = 1
+# The same fenced heartbeat interval and expiry follow the shared Analysis lease.
+"crates/plurxd/src/copy_analysis/lease.rs" = 2
 "crates/plurxd/src/copy_analysis/physical.rs" = 3
 # The worker pressure interval cancels and awaits its held-source work before returning.
 "crates/plurxd/src/copy_analysis/truehd_work.rs" = 1
@@ -5364,7 +5369,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/source_probe/title_work_tests.rs" = 13
 "crates/plurxd/src/startup_tests.rs" = 32
 "crates/plurxd/src/state.rs" = 1
-"crates/plurxd/src/state/job_manager.rs" = 18
+"crates/plurxd/src/state/job_manager.rs" = 16
 "crates/plurxd/src/state/tests.rs" = 41
 "crates/plurxd/src/subtitle_downloads.rs" = 5
 "crates/plurxd/src/subtitle_models/admitted_work/tests.rs" = 4
@@ -9367,6 +9372,8 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 
 [[module_structures]]
 id = "free-or-ufcs-process-lifecycle"
+# The closure observer wait declaration moves from lib.rs to
+# sharing_connection_custody.rs. It observes accepted writer closure.
 # Source-budget audit (8ab61a779 -> bbc5c1664): +4 lexical matches: the
 # close/drop calls to owned-group kill, kill's declaration, and libc::kill.
 # Only the unreaped owned leader pins the PGID generation for SIGKILL; no
@@ -9468,7 +9475,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd/src/http/images_worker.rs" = 1
 "crates/plurxd/src/http/remote/owner.rs" = 1
 "crates/plurxd/src/http/shared_source_playback.rs" = 2
-"crates/plurxd/src/lib.rs" = 4
+"crates/plurxd/src/lib.rs" = 3
 "crates/plurxd/src/live_tv/dvr/capture_owner.rs" = 1
 "crates/plurxd/src/live_tv/tests.rs" = 1
 "crates/plurxd/src/macos_video.rs" = 1
@@ -9477,6 +9484,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd/src/prodrun.rs" = 1
 "crates/plurxd/src/prodrun/physical.rs" = 2
 "crates/plurxd/src/producer_spawn.rs" = 1
+"crates/plurxd/src/sharing_connection_custody.rs" = 1
 "crates/plurxd/src/sharing_host.rs" = 1
 "crates/plurxd/src/source_custody.rs" = 2
 "crates/plurxd/src/source_probe/fel_qualification/child_group.rs" = 4

@@ -125,6 +125,7 @@ mod shared_cache;
 mod sharing;
 mod sharing_client;
 mod sharing_connection_custody;
+pub(crate) use sharing_connection_custody::SharingConnectionCancellation;
 mod sharing_diagnosis;
 mod sharing_host;
 mod sharing_network;
@@ -4683,91 +4684,6 @@ fn disable_nagle(stream: &tokio::net::TcpStream, remote: SocketAddr) {
     }
 }
 
-/// Sharing content monitors may close this accepted transport even when Hyper
-/// is blocked writing a body. HTTP/2 cancellation closes all multiplexed streams
-/// on that connection; ordinary handlers never cancel this token.
-#[derive(Clone)]
-pub(crate) struct SharingConnectionCancellation(
-    pub(crate) tokio_util::sync::CancellationToken,
-    std::sync::Arc<SharingConnectionMonitors>,
-    tokio_util::sync::CancellationToken,
-    tokio_util::sync::CancellationToken,
-);
-/// Read-only observer of actual accepted writer closure; it cannot request it.
-#[derive(Clone)]
-pub(crate) struct SharingConnectionClosure(tokio_util::sync::CancellationToken);
-impl SharingConnectionClosure {
-    pub(crate) async fn wait(&self) {
-        self.0.cancelled().await;
-    }
-    pub(crate) fn is_closed(&self) -> bool {
-        self.0.is_cancelled()
-    }
-}
-struct SharingConnectionMonitors(std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>);
-impl Drop for SharingConnectionMonitors {
-    fn drop(&mut self) {
-        for monitor in self.0.get_mut().expect("sharing monitor owner").drain(..) {
-            monitor.abort();
-        }
-    }
-}
-impl SharingConnectionCancellation {
-    fn new() -> Self {
-        Self(
-            tokio_util::sync::CancellationToken::new(),
-            std::sync::Arc::new(SharingConnectionMonitors(std::sync::Mutex::new(Vec::new()))),
-            tokio_util::sync::CancellationToken::new(),
-            tokio_util::sync::CancellationToken::new(),
-        )
-    }
-    /// Stop accepting new streams, while completing existing accepted writers.
-    /// Only actual connection closure supplies the settlement observation.
-    pub(crate) fn drain_token(&self) -> tokio_util::sync::CancellationToken {
-        self.3.clone()
-    }
-    /// Opaque weak ownership identity for deduplicating per-actor monitors.
-    /// Holding it cannot keep the connection or monitor owner alive.
-    pub(crate) fn ownership_key(&self) -> std::sync::Weak<dyn Send + Sync> {
-        let identity: std::sync::Arc<dyn Send + Sync> = self.1.clone();
-        std::sync::Arc::downgrade(&identity)
-    }
-    /// Completes only after the accepted Hyper connection future is dropped.
-    pub(crate) fn closed(&self) -> SharingConnectionClosure {
-        SharingConnectionClosure(self.2.clone())
-    }
-    /// After the actual writer has closed, let accepted-driver-owned closure
-    /// acknowledgements finish their finite exchange before dropping owners.
-    async fn join_monitors(&self) {
-        // Keep pending handles in their owner even if daemon shutdown cancels
-        // this join future. The owner's Drop can then abort remaining work.
-        futures_util::future::poll_fn(|cx| {
-            let mut tasks = self.1 .0.lock().expect("sharing monitor owner");
-            tasks.retain_mut(|task| {
-                std::future::Future::poll(std::pin::Pin::new(task), cx).is_pending()
-            });
-            if tasks.is_empty() {
-                std::task::Poll::Ready(())
-            } else {
-                std::task::Poll::Pending
-            }
-        })
-        .await;
-    }
-    pub(crate) fn monitor(
-        &self,
-        future: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> Result<(), ()> {
-        let mut monitors = self.1 .0.lock().expect("sharing monitor owner");
-        monitors.retain(|monitor| !monitor.is_finished());
-        if monitors.len() >= 32 || self.0.is_cancelled() || self.2.is_cancelled() {
-            return Err(());
-        }
-        monitors.push(tokio::spawn(future));
-        Ok(())
-    }
-}
-
 /// [`serve_http_listener`] for tests, which run one anonymous listener each.
 #[cfg(test)]
 async fn serve_http<A: HttpAcceptor>(
@@ -4852,12 +4768,12 @@ async fn serve_http_listener<A: HttpAcceptor>(
             let _cancel_on_close = connection_cancel.0.clone().drop_guard();
             // Declared before the owned connection so unwinding also drops the
             // actual writer before signalling closure to capacity monitors.
-            let _closed_after_writer = connection_cancel.2.clone().drop_guard();
+            let _closed_after_writer = connection_cancel.writer_closure_guard();
             let mut connection = Box::pin(connection);
             tokio::select! {
                 () = async {
                     tokio::select! {
-                        () = connection_cancel.3.cancelled() => {},
+                        () = connection_cancel.drain_requested() => {},
                         () = shutdown_connection.cancelled() => {},
                     }
                 } => {
@@ -4875,7 +4791,7 @@ async fn serve_http_listener<A: HttpAcceptor>(
                 result=&mut connection=> {if let Err(error)=result {tracing::debug!(%error,%remote,"HTTP connection closed with an error");}},
             }
             drop(connection);
-            connection_cancel.2.cancel();
+            connection_cancel.writer_closed();
             connection_cancel.join_monitors().await;
         });
     }

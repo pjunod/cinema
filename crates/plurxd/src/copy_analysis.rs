@@ -5,6 +5,7 @@
 
 #[cfg(all(test, target_os = "linux"))]
 mod gap_fill_tests;
+mod lease;
 mod physical;
 #[cfg(test)]
 mod quarantine_tests;
@@ -14,6 +15,7 @@ pub(crate) mod truehd_artifact;
 pub(crate) mod truehd_work;
 mod work;
 
+pub(crate) use lease::{LeaseEvent, LeaseEventSink, LeaseHeartbeat};
 pub(crate) use work::{
     install_blob, register_playback_cache, v3_blob_path, v3_root, work_copy_observations,
     CopyAnalysisContext,
@@ -453,7 +455,7 @@ impl CopyAnalysisRegistry {
     fn send(&self, message: CopyAnalysisMessage) -> bool {
         let sent = self.sender.try_send(message).is_ok();
         if sent {
-            crate::job_manager::wake_fragment_analysis();
+            crate::background_work::wake_fragment_analysis();
         }
         sent
     }

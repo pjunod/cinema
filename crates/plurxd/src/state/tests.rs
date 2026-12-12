@@ -1495,7 +1495,7 @@ fn lease_heartbeat(
         known_expiry_ms: clock_ms() + 60_000,
         lease_ms: 60_000,
         renew_every: Duration::from_millis(renew_every_ms),
-        metrics: Arc::clone(metrics),
+        metrics: metrics.clone(),
         stop: stop.clone(),
         lost: lost.clone(),
     }
