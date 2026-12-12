@@ -123,14 +123,18 @@ struct SentStreamKey: Equatable {
     var audioSourceIndex: Int? = nil
 
     /// The description if it belongs to this session, else nil. A late answer
-    /// from a previous session is never drawn (design §2.7).
+    /// from a previous session is never drawn (design §2.7). Its `audio` is
+    /// dropped when it describes a track other than the selected one.
     func accept(_ description: SentStream?) -> SentStream? {
         guard let description, let session = description.session,
               session.kind == kind, session.id == id else { return nil }
         if let rendition, let theirs = description.rendition, theirs != rendition { return nil }
+        // `audio` describes the master's default soundtrack; when the player
+        // selected another track only the audio description is dropped.
+        var accepted = description
         if let audioSourceIndex, let theirs = description.audio?.sourceIndex?.value,
-           theirs != audioSourceIndex { return nil }
-        return description
+           theirs != audioSourceIndex { accepted.audio = nil }
+        return accepted
     }
 }
 

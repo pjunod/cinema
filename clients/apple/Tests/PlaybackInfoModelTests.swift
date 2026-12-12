@@ -157,9 +157,14 @@ final class PlaybackInfoModelTests: XCTestCase {
 
         let rendition = SentStream(session: .init(kind: "hls", id: "s"), rendition: "1080")
         XCTAssertNil(SentStreamKey(kind: "hls", id: "s", rendition: "720").accept(rendition))
-        let audio = SentStream(session: .init(kind: "hls", id: "s"), audio: .init(sourceIndex: V(value: 2, basis: .planned)))
-        XCTAssertNil(SentStreamKey(kind: "hls", id: "s", audioSourceIndex: 1).accept(audio))
-        XCTAssertNotNil(SentStreamKey(kind: "hls", id: "s", audioSourceIndex: 2).accept(audio))
+        // Another soundtrack selected: the video stays, the audio goes.
+        let audio = SentStream(session: .init(kind: "hls", id: "s"),
+                               video: .init(width: V(value: 1920, basis: .planned)),
+                               audio: .init(sourceIndex: V(value: 2, basis: .planned)))
+        let otherTrack = SentStreamKey(kind: "hls", id: "s", audioSourceIndex: 1).accept(audio)
+        XCTAssertNil(otherTrack?.audio)
+        XCTAssertEqual(otherTrack?.video?.width?.value, 1920)
+        XCTAssertNotNil(SentStreamKey(kind: "hls", id: "s", audioSourceIndex: 2).accept(audio)?.audio)
     }
 
     func testAbsentSentValuesAreNeverReplacedByPlayerValues() {
