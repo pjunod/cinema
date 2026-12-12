@@ -37,7 +37,10 @@ fn lines(vtt: &str) -> Result<Lines<'_>, ApiError> {
     let invalid = || ApiError::BadRequest("No usable subtitle timing in this track".into());
     let mut spans = Vec::new();
     let mut starts = Vec::new();
+    // Consecutive blank lines are legal between cues. A third newline
+    // must not turn an optional cue ID into the timestamp line.
     for block in vtt.split("\n\n") {
+        let block = block.trim_start_matches('\n');
         let mut rows = block.lines();
         let Some(first) = rows.next() else { continue };
         if first.starts_with("WEBVTT")
@@ -106,8 +109,14 @@ fn analyze(file: &MediaFile, index: i64, track: &str, audio: i64) -> Result<Valu
         .max_by_key(|(time, _)| *time)
         .map(|(_,t)| t)
         .ok_or_else(|| ApiError::BadRequest("No saved speech transcript for this audio. Generate captions from the audio first.".into()))?;
-    let cues = lines(&caption.vtt)?;
-    let speech = lines(&reference.vtt)?;
+    let normalize = |text: &str| {
+        text.contains('\r')
+            .then(|| text.replace("\r\n", "\n").replace('\r', "\n"))
+    };
+    let provider_vtt = normalize(&caption.vtt);
+    let speech_vtt = normalize(&reference.vtt);
+    let cues = lines(provider_vtt.as_deref().unwrap_or(&caption.vtt))?;
+    let speech = lines(speech_vtt.as_deref().unwrap_or(&reference.vtt))?;
     let source = SpeechSource::OriginalDialogue;
     let end = cues
         .spans
@@ -217,6 +226,13 @@ mod tests {
             "{result}"
         );
         assert!(result["confidence"].as_f64().expect("confidence") > 0.9);
+        let mut crlf = file.clone();
+        for track in &mut crlf.downloaded_subtitles {
+            track.vtt = track.vtt.replace('\n', "\r\n");
+        }
+        let windows = analyze(&crlf, 0, "provider:71", 0).expect("CRLF track");
+        assert_eq!(windows["offset_ms"], result["offset_ms"]);
+        assert_ne!(windows["vtt_sha256"], result["vtt_sha256"]);
         let cues = lines(&file.downloaded_subtitles[0].vtt).expect("fixture VTT");
         let speech = lines(&file.downloaded_subtitles[1].vtt).expect("fixture VTT");
         let pal_to_film = 25.0 * 1_001.0 / 24_000.0;
