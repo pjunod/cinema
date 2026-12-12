@@ -11,7 +11,9 @@ use crate::resource_custody::codec_v2::scratch::indexed_recovery::{
     indexed_output_commitment, IndexedFileDigest,
 };
 use crate::segplan::SegmentPlan;
-use crate::vod_generation::indexed_avc::{run_bounded_indexed_avc, IndexedAvc, IndexedAvcRun};
+use crate::vod_generation::indexed_avc::{
+    is_indexed_avc_promotion, run_bounded_indexed_avc, IndexedAvc, IndexedAvcRun,
+};
 use crate::vod_generation::{
     self, identity::InitIdentity, Failure, Generation, GenerationMemoryLimits, Outcome, Sink,
 };
@@ -290,9 +292,9 @@ pub enum SoftwareVodEvent {
     },
 }
 
-// identity::digest formats two SHA-256 digests as 64-byte hex strings. AVC
-// always establishes with empty/default promotion facts. The original and one
-// Initialized clone coexist; no parameter-set Vec backing may enter this path.
+// identity::digest formats two SHA-256 digests as 64-byte hex strings. The
+// original and one Initialized clone coexist. Indexed AVC can carry the
+// sealed scan bit, with no backing storage for promotion facts.
 const IDENTITY_DIGEST_BYTES: usize = 64;
 const LIVE_IDENTITY_COPIES: usize = 2;
 
@@ -306,13 +308,13 @@ fn initial_event_requested_bytes() -> Option<usize> {
         )
 }
 
-fn initialized_event(identity: &InitIdentity) -> io::Result<SoftwareVodEvent> {
+fn initialized_event(identity: &InitIdentity, encoded: bool) -> io::Result<SoftwareVodEvent> {
     if identity.muxer_init.len() != IDENTITY_DIGEST_BYTES
         || identity.served_init.len() != IDENTITY_DIGEST_BYTES
         || identity.muxer_init.capacity() != IDENTITY_DIGEST_BYTES
         || identity.served_init.capacity() != IDENTITY_DIGEST_BYTES
-        || identity.promotion != PromotionInputs::default()
-        || identity.promotion.requested_heap_bytes() != Some(0)
+        || !is_indexed_avc_promotion(&identity.promotion)
+        || (encoded && identity.promotion.indexed_hdr10_metadata)
     {
         return Err(invalid(
             "finite AVC event identity exceeds its requested partition",
@@ -635,7 +637,7 @@ impl SoftwarePump {
         let deferred_init = if defer_init {
             // The trial is private until it verifies service. Its first
             // segment can sync the same init files before either event.
-            Some(initialized_event(identity)?)
+            Some(initialized_event(identity, encoded)?)
         } else {
             if encoded {
                 sync_files(
@@ -660,7 +662,7 @@ impl SoftwarePump {
                 .validate_sources()
                 .await
                 .map_err(io::Error::other)?;
-            announce_init(&self.events, initialized_event(identity)?).await?;
+            announce_init(&self.events, initialized_event(identity, encoded)?).await?;
             None
         };
         let replay = replay_avc_init(&mut muxer, stdout);

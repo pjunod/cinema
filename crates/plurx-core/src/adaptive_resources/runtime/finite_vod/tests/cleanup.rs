@@ -614,12 +614,13 @@ fn indexed_fixture_pump(
         identity.mtime,
         segplan::argv_fingerprint(&indexed_copy_video_args(file, video)),
     );
-    let index = FragmentIndex::new(
+    let mut index = FragmentIndex::new(
         timescale,
         rows,
         hex::encode(Sha256::digest(&init.bytes)),
         source.clone(),
     );
+    index.promotion.indexed_hdr10_metadata = true;
     let policy = CutPolicy::new(1, 1, 1024 * 1024, 2, timescale);
     let plan = segplan::plan_copy(
         &index,

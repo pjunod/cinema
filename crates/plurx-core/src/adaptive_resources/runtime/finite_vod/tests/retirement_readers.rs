@@ -190,6 +190,9 @@ async fn produce_native_indexed_s(
     let Some(SoftwareVodEvent::Initialized(identity)) = initialized else {
         panic!("expected a verified indexed init");
     };
+    assert!(identity.promotion.indexed_hdr10_metadata);
+    assert_eq!(identity.promotion.requested_heap_bytes(), Some(0));
+    assert_eq!(identity.muxer_init, identity.served_init);
     let materialized = tokio::time::timeout_at(deadline().into(), events.recv())
         .await
         .unwrap();

@@ -65,12 +65,13 @@ impl Fixture {
                 ),
             ]),
         );
-        let index = FragmentIndex::new(
+        let mut index = FragmentIndex::new(
             timescale,
             rows,
             hex::encode(Sha256::digest(&init.bytes)),
             source.clone(),
         );
+        index.promotion.indexed_hdr10_metadata = true;
         let last = index.rows.last().unwrap();
         let video_ms = (last.dts + last.duration) * 1000 / u64::from(timescale);
         let policy = CutPolicy::new(1, 1, 4 * 1024 * 1024, 2, timescale);
@@ -154,6 +155,11 @@ impl Fixture {
         let mut init = read_avc_init(&mut stream, memory).await.unwrap();
         assert_eq!(stream.position(), init.bytes.len() as u64);
         let checked = indexed.with_init(&init).unwrap();
+        assert_eq!(checked.identity().promotion, self.index.promotion);
+        assert_eq!(
+            checked.identity().muxer_init,
+            checked.identity().served_init
+        );
         let served_init = checked.identity().served_init_for(&init).unwrap();
         assert_eq!(served_init.bytes, init.bytes);
         let replay = replay_avc_init(&mut init, stream);
@@ -173,7 +179,7 @@ async fn finite_indexed_avc_matches_ordinary_copy_bytes_and_rejects_bad_row() {
         .tracks
         .iter()
         .any(|track| track.kind == crate::fmp4::TrackKind::Audio));
-    let identity = InitIdentity::establish(&init, PromotionInputs::default()).unwrap();
+    let identity = InitIdentity::establish(&init, fixture.index.promotion.clone()).unwrap();
     let ordinary = Record::default();
     let outcome = vod_generation::run(
         fixture.feed.as_slice(),
@@ -205,17 +211,19 @@ async fn finite_indexed_avc_matches_ordinary_copy_bytes_and_rejects_bad_row() {
     );
     assert!(ordinary.complete.load(Ordering::Relaxed));
 
-    let finite = Record::default();
-    let outcome = fixture.finite(&finite).await;
-    assert!(
-        matches!(outcome, Outcome::Ran { produced_through: Some(last) } if last as usize + 1 == fixture.plan.len()),
-        "{outcome:?}"
-    );
-    assert!(finite.complete.load(Ordering::Relaxed));
-    assert_eq!(
-        finite.segments.into_inner().unwrap(),
-        ordinary.segments.into_inner().unwrap()
-    );
+    let ordinary = ordinary.segments.into_inner().unwrap();
+    for indexed_hdr10_metadata in [true, false] {
+        fixture.index.promotion.indexed_hdr10_metadata = indexed_hdr10_metadata;
+        let finite = Record::default();
+        let outcome = fixture.finite(&finite).await;
+        assert!(
+            matches!(outcome, Outcome::Ran { produced_through: Some(last) } if last as usize + 1 == fixture.plan.len()),
+            "{outcome:?}"
+        );
+        assert!(finite.complete.load(Ordering::Relaxed));
+        assert_eq!(finite.segments.into_inner().unwrap(), ordinary);
+    }
+    fixture.index.promotion.indexed_hdr10_metadata = true;
 
     // Pick a row beyond the initial match window. Earlier segments can be
     // accepted, but the entry owning this row must never reach the sink.
@@ -263,4 +271,11 @@ fn finite_indexed_avc_refuses_mismatched_partitions_and_source_recipe() {
     assert!(
         matches!(fixture.pump_plan(), Err(error) if error.to_string().contains("source recipe"))
     );
+    fixture.source.mtime_ms -= 1;
+    assert!(fixture.pump_plan().is_ok());
+    fixture.index.promotion.strip_dolby_vision = true;
+    assert!(fixture.pump_plan().is_err());
+    fixture.index.promotion.strip_dolby_vision = false;
+    fixture.index.promotion.hdr10_sei.push(vec![1]);
+    assert!(fixture.pump_plan().is_err());
 }

@@ -3,6 +3,16 @@ use super::*;
 use crate::segplan::{SourceIdentity, SEGPLAN_VERSION};
 use std::{io, mem::size_of};
 
+/// A sealed V3 AVC index may mark its title-wide HDR scan as complete
+/// without carrying any HDR facts. Empty SEI leaves the init unchanged.
+pub(crate) fn is_indexed_avc_promotion(promotion: &crate::fmp4::PromotionInputs) -> bool {
+    let permitted = crate::fmp4::PromotionInputs {
+        indexed_hdr10_metadata: promotion.indexed_hdr10_metadata,
+        ..Default::default()
+    };
+    promotion == &permitted && promotion.requested_heap_bytes() == Some(0)
+}
+
 pub(crate) struct IndexedAvc {
     plan: SegmentPlan,
     index: Box<FragmentIndex>,
@@ -36,8 +46,7 @@ impl IndexedAvc {
             || !digest(&video_contract, 64)
             || index.source.argv_fingerprint.capacity() > 16
             || index.init_sha256.capacity() > 64
-            || index.promotion != crate::fmp4::PromotionInputs::default()
-            || index.promotion.requested_heap_bytes() != Some(0)
+            || !is_indexed_avc_promotion(&index.promotion)
             || !index.parameter_sets_constant
             || index.dv_refit_origin.is_some()
             || index.dv_refit_proofs.is_some()
@@ -198,23 +207,24 @@ impl IndexedAvc {
     }
 
     pub(crate) fn with_init(self, init: &Init) -> io::Result<IndexedAvcRun> {
-        if init
-            .video()
-            .is_none_or(|video| video.timescale != self.index.timescale)
-            || !(crate::fmp4::copy_video_init_contract_sha256(init)
-                .is_ok_and(|digest| digest.as_bytes() == self.video_contract)
-                || (init
-                    .tracks
-                    .iter()
-                    .any(|track| track.kind == crate::fmp4::TrackKind::Audio)
-                    && crate::fmp4::copy_video_companion_init_sha256(init)
-                        .is_ok_and(|digest| digest.as_bytes() == self.video_contract)))
+        if init.video().is_none_or(|video| {
+            video.codec != Some(crate::fmp4::VideoCodec::H264)
+                || video.dolby_vision_config
+                || video.timescale != self.index.timescale
+        }) || !(crate::fmp4::copy_video_init_contract_sha256(init)
+            .is_ok_and(|digest| digest.as_bytes() == self.video_contract)
+            || (init
+                .tracks
+                .iter()
+                .any(|track| track.kind == crate::fmp4::TrackKind::Audio)
+                && crate::fmp4::copy_video_companion_init_sha256(init)
+                    .is_ok_and(|digest| digest.as_bytes() == self.video_contract)))
         {
             return Err(invalid(
                 "finite AVC muxer init differs from the indexed video contract",
             ));
         }
-        let identity = InitIdentity::establish(init, crate::fmp4::PromotionInputs::default())
+        let identity = InitIdentity::establish(init, self.index.promotion.clone())
             .map_err(io::Error::other)?;
         Ok(IndexedAvcRun {
             input: self,
