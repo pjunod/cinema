@@ -2747,7 +2747,7 @@ struct PlayerView: View {
     }
 
     /// The same three-layer truth in one sentence, for the playback-info
-    /// panel's "Dynamic range" row — the web player's equivalent row worded the
+    /// panel's "Rendered as" row (the dynamic_range field) — the web player's equivalent row worded the
     /// same way. Nil when there is nothing to report: an SDR source with no
     /// session on it.
     static func dynamicRangeSummary(

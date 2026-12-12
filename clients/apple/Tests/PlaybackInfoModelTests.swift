@@ -70,6 +70,14 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertNotEqual(playing.topics.first { $0.page == .picture }?.line, "Not reported")
     }
 
+    func testThePlayerRowsOnPictureUseTheirShortNames() {
+        let document = PlaybackInfoModel.build(snapshot(.transcode, readings: ["decode_resolution", "dynamic_range"]))
+        let rows = document.groups(.picture).flatMap(\.rows)
+        XCTAssertEqual(rows.first { $0.id == "decode_resolution" }?.label, "Display size")
+        XCTAssertEqual(rows.first { $0.id == "dynamic_range" }?.label, "Rendered as")
+        XCTAssertEqual(ApplePlaybackInfoField.named("decode_resolution")?.label, "Player display size")
+    }
+
     func testAFailureSaysWhy() {
         var snap = snapshot(.directStream, readings: [])
         snap.state = .failed("The server stopped sending the stream.")
