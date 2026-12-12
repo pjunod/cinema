@@ -962,6 +962,7 @@ paths = [
   "crates/plurxd/src/transcode/**",
   "crates/plurxd-telemetry/src/session_correlation.rs",
   "crates/plurxd/src/fragment_index_cluster.rs",
+  "crates/plurxd/src/source_fence.rs",
   "crates/plurxd-media/src/hls_codecs.rs",
   "crates/plurxd-media/src/playlist_text.rs",
   "crates/plurxd-media/src/subtitle_names.rs",
@@ -1108,6 +1109,7 @@ paths = [
   "crates/plurxd/src/transcode/**",
   "crates/plurxd-telemetry/src/session_correlation.rs",
   "crates/plurxd/src/fragment_index_cluster.rs",
+  "crates/plurxd/src/source_fence.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "cluster-auth", "security-boundaries"]
 depends_on = ["cluster.membership", "cluster.auth", "identity.access"]
@@ -2164,6 +2166,7 @@ paths = [
   "crates/plurxd/src/transcode/source_resource.rs",
   "crates/plurxd/src/transcode/source_preparation.rs",
   "crates/plurxd/src/fragment_index_cluster.rs",
+  "crates/plurxd/src/source_fence.rs",
   "crates/plurxd/src/transcode/source_subtitles.rs",
   "crates/plurxd/src/source_generation.rs",
   "crates/plurxd/src/state/transcode_deps.rs",

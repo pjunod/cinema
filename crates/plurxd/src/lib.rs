@@ -132,6 +132,7 @@ mod sharing_network;
 mod sharing_protocol_fixture;
 mod source_budget;
 mod source_custody;
+mod source_fence;
 mod source_generation;
 mod source_input;
 mod source_probe;
