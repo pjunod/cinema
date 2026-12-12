@@ -60,7 +60,7 @@ impl crate::admission::LocalTrialAuthority for LocalDvrTrialAuthority {
         deadline: std::time::Instant,
         serving_generation: Option<u64>,
     ) -> Option<crate::admission::CaptureTrialProof> {
-        let epoch = self.0.transcode.admissions().capture_trial_epoch()?;
+        let epoch = self.0.encoding.admissions().capture_trial_epoch()?;
         if let Some(exclusion) = self.0.store.cluster_dvr_trial_observer() {
             let serving = self
                 .0
@@ -1596,12 +1596,56 @@ struct LiveTvSession {
     consumer: StdMutex<Option<Arc<dvr::ViewerConsumer>>>,
 }
 
+/// The encoder reservation follows the worker through confirmed process cleanup.
+pub(crate) struct LiveVideoAdmission {
+    encoder: Encoder,
+    software_threads: Option<u32>,
+    _permit: Box<dyn Send + Sync>,
+}
+
+impl LiveVideoAdmission {
+    pub(crate) fn new(
+        encoder: Encoder,
+        software_threads: Option<u32>,
+        permit: impl Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            encoder,
+            software_threads,
+            _permit: Box::new(permit),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+pub(crate) trait LiveTvEncoding: Send + Sync {
+    #[cfg(target_os = "linux")]
+    fn admissions(&self) -> plurxd_admission::admission::Admissions;
+
+    async fn admit_live_tv(
+        &self,
+        source_height: u16,
+        codec: &str,
+        hdr: Option<&str>,
+        target_height: u16,
+        max_wait: Duration,
+    ) -> Result<LiveVideoAdmission, String>;
+
+    fn macos_processing_context(&self) -> Option<MacosProcessingContext>;
+
+    fn record_codec_qualification(
+        &self,
+        encoder: Encoder,
+        grade: plurx_core::transcode::OutputGrade,
+    );
+}
+
 struct LiveTvProcess {
     child: tokio::process::Child,
     sink: Option<crate::scratch_put::PutSink>,
     _job: crate::process_control::ChildJob,
     // Copy and audio-only conversion intentionally own no video permit.
-    _admission: Option<crate::transcode::LiveAdmission>,
+    _admission: Option<LiveVideoAdmission>,
     stderr: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -1827,8 +1871,8 @@ impl LiveTvSession {
 
     fn record_codec_qualification_publication(
         &self,
-        transcode: &crate::transcode::TranscodeManager,
-        admission: Option<&crate::transcode::LiveAdmission>,
+        encoding: &dyn LiveTvEncoding,
+        admission: Option<&LiveVideoAdmission>,
     ) {
         if self
             .codec_qualification_counted
@@ -1841,10 +1885,9 @@ impl LiveTvSession {
             // Live TV currently refuses routes that require a tone-map graph,
             // so it contributes an encoder start but cannot truthfully claim
             // one of the movie/VOD pipeline labels.
-            transcode.record_codec_qualification_session(
+            encoding.record_codec_qualification(
                 admission.encoder,
                 plurx_core::transcode::OutputGrade::Sdr,
-                None,
             );
         }
     }
@@ -3801,7 +3844,7 @@ pub(crate) struct LiveTvManager {
     store: Arc<dyn Store>,
     client: Result<reqwest::Client, String>,
     system: Arc<SystemInfo>,
-    transcode: Arc<crate::transcode::TranscodeManager>,
+    encoding: Arc<dyn LiveTvEncoding>,
     serving: LiveTvAuthority,
     node_id: String,
     scratch_root: PathBuf,
@@ -3900,7 +3943,7 @@ impl LiveTvManager {
     pub(crate) fn new(
         store: Arc<dyn Store>,
         system: Arc<SystemInfo>,
-        transcode: Arc<crate::transcode::TranscodeManager>,
+        encoding: Arc<dyn LiveTvEncoding>,
         serving: crate::serving_fence::ServingAuthority,
         node_id: String,
         scratch_root: PathBuf,
@@ -3920,7 +3963,7 @@ impl LiveTvManager {
                 .build()
                 .map_err(|error| error.to_string()),
             system,
-            transcode,
+            encoding,
             serving: LiveTvAuthority::new(serving),
             node_id,
             scratch_root,
@@ -4479,7 +4522,7 @@ impl LiveTvManager {
         pinned_url(address, 5004, &path)?;
         #[cfg(target_os = "linux")]
         let viewer_protection = self
-            .transcode
+            .encoding
             .admissions()
             .acquire_protected_playback_lane((started + STARTUP_TIMEOUT).into_std())
             .await
@@ -4607,7 +4650,7 @@ impl LiveTvManager {
         // lock, and never a second transport for one channel.
         #[cfg(target_os = "linux")]
         let transport_protection = self
-            .transcode
+            .encoding
             .admissions()
             .try_acquire_protected_playback_lane()
             .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?;
@@ -4975,7 +5018,7 @@ impl LiveTvManager {
                 let deadline = tokio::time::Instant::now() + LOCAL_RESOURCE_NO_PROGRESS_TIMEOUT;
                 #[cfg(target_os = "linux")]
                 let lane = Arc::new(
-                    self.transcode
+                    self.encoding
                         .admissions()
                         .acquire_protected_playback_lane(deadline.into_std())
                         .await
@@ -5035,7 +5078,7 @@ impl LiveTvManager {
                 let path = session.directory.join(&name);
                 #[cfg(target_os = "linux")]
                 let lane = Arc::new(
-                    self.transcode
+                    self.encoding
                         .admissions()
                         .try_acquire_protected_playback_lane()
                         .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?,
@@ -7594,7 +7637,7 @@ async fn run_live_session_inner(
                         "the live-TV start was cancelled before admission".into(),
                     ));
                 }
-                admission = owner.transcode.admit_live_tv(
+                admission = owner.encoding.admit_live_tv(
                     source_height,
                     source_codec,
                     source.hdr.as_deref(),
@@ -7638,13 +7681,10 @@ async fn run_live_session_inner(
             admission.as_ref().map(|value| value.encoder),
             admission
                 .as_ref()
-                .and_then(crate::transcode::LiveAdmission::software_threads),
+                .and_then(|admission| admission.software_threads),
         )?;
         transcode_plan.split_av = session.request.allows_split();
-        let macos_context = owner
-            .transcode
-            .macos_video_report()
-            .context(owner.transcode.macos_video_processing_enabled());
+        let macos_context = owner.encoding.macos_processing_context();
         tokio::select! {
             _ = session.cancel.cancelled() => return Err(LiveTvError::StreamFailed("live-TV start cancelled".into())),
             () = transcode_plan.bind_macos_upload(&owner.system, macos_context.as_ref()) => {}
@@ -7962,7 +8002,7 @@ async fn run_live_session_inner(
                             );
                             drop(state);
                             session.record_codec_qualification_publication(
-                                &owner.transcode,
+                                owner.encoding.as_ref(),
                                 admission.as_ref(),
                             );
                             session.changed.notify_waiters();

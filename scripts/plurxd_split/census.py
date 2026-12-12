@@ -17,9 +17,14 @@ an item of B. Every reference is found from the source text, not by compiling:
 (path below the target module) named by any of them, imports included.
 Everything is split into prod and test by `cfg(test)` (rust.py).
 
-Known limits, all of which only ever under-count: a name brought in by a glob,
-a re-export (`pub use`) named through its re-exporting module is attributed to
-that module, and a use site shadowed by a local of the same name still counts.
+Explicit crate-root imports are resolved before constructing module edges.
+An alias of a local item follows its target. An alias of an external item is
+reported separately. A root definition, unresolved name, or root glob keeps
+its edge to the root.
+
+Known limits: names brought in by a glob are not resolved, re-exports below
+the root are attributed to the re-exporting module, and a use site shadowed
+by a local of the same name still counts.
 """
 
 from __future__ import annotations
@@ -32,16 +37,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .rust import ModuleTree
+from .rust import ModuleTree, cfg_is_test_only
 
 MEDIA_CORE = ("transcode", "vodserve", "playback_control", "media_sessions", "http", "state")
-SCHEMA = 1
+SCHEMA = 2
 
 _PATH_START = re.compile(r"(?<![\w:$])(\$crate|crate|super|self)(\s*::\s*)")
 _USE = re.compile(r"(?<![\w$])use\s+")
 _IDENT = re.compile(r"(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
 _SEP = re.compile(r"\s*::\s*")
 _WSRE = re.compile(r"\s*")
+_ROOT_ITEM = re.compile(
+    r"(?<![\w$])(?:fn|struct|enum|trait|type|static(?:\s+mut)?|union|macro_rules!"
+    r"|const(?!\s+(?:fn|unsafe|extern|async)\b))\s+(?:r#)?([A-Za-z_]\w*)"
+)
 
 
 def _parse_tree(m: str, i: int):
@@ -125,11 +134,14 @@ class Census:
         self.edges = collections.defaultdict(lambda: collections.Counter())
         # (from, to) -> item -> Counter(prod_refs, test_refs, prod_imports, ...)
         self.items = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
+        # (from, alias, external crate) -> counters, excluded from module SCCs
+        self.external_root_edges = collections.defaultdict(collections.Counter)
         self.lines = collections.Counter()
         self.test_lines = collections.Counter()
         self.files = collections.Counter()
         self.appstate = collections.defaultdict(collections.Counter)
         self.appstate_files = collections.defaultdict(set)
+        self.root_bindings = self._root_bindings()
         for mf in self.tree.files:
             self._scan(mf)
 
@@ -139,6 +151,67 @@ class Census:
         return "::".join(module[: self.depth])
 
     # ------------------------------------------------------------ scanning
+    def _root_bindings(self):
+        """Collect explicit root names by configuration. None is a local definition."""
+        prod, test = collections.defaultdict(set), collections.defaultdict(set)
+        for mf in self.tree.files:
+            if mf.module:
+                continue
+            syn = mf.syntax
+            masked = syn.masked
+            prod_only = [
+                item for item in syn.items
+                if any(cfg_is_test_only(f"not({cfg})") for cfg in item.cfg)
+            ]
+
+            def add(pos, name, origin):
+                if mf.test or syn.is_test(pos):
+                    test[name].add(origin)
+                else:
+                    prod[name].add(origin)
+                    if not any(item.start <= pos < item.end for item in prod_only):
+                        test[name].add(origin)
+
+            for item in _ROOT_ITEM.finditer(masked):
+                if syn.scope_end(item.start()) == len(masked):
+                    add(item.start(), item.group(1), None)
+            for use in _USE.finditer(masked):
+                if syn.scope_end(use.start()) != len(masked):
+                    continue
+                start = use.end()
+                leading = _SEP.match(masked, start)
+                leaves, _ = _parse_tree(masked, leading.end() if leading else start)
+                for segments, alias in leaves:
+                    if segments and alias not in (None, "_", "*"):
+                        origin = (("::",) if leading else ()) + tuple(segments)
+                        add(use.start(), alias, origin)
+        return {False: prod, True: test}
+
+    def _resolve_root(self, absolute, test):
+        """Return the local path or the crate behind an explicit external alias."""
+        bindings = self.root_bindings[test]
+        path = absolute
+        seen = set()
+        while path and path[0] not in self.top:
+            name = path[0]
+            if name in seen:
+                return absolute, None
+            origins = bindings.get(name, ())
+            if len(origins) != 1 or None in origins:
+                break
+            seen.add(name)
+            (origin,) = origins
+            head = origin[0]
+            if head == "::":
+                return None, origin[1]
+            if head in ("crate", "$crate", "self"):
+                path = origin[1:] + path[1:]
+            elif head in self.top or (head != name and head in bindings):
+                path = origin + path[1:]
+            else:
+                return None, head
+        return path, None
+
     def _absolute(self, mf, pos: int, head: str, segs: list):
         here = mf.module_at(pos)
         if head in ("crate", "$crate"):
@@ -157,13 +230,17 @@ class Census:
     def _record(self, mf, pos: int, absolute, kind: str):
         if absolute is None:
             return
-        target, rest = self.tree.resolve(tuple(absolute))
+        test = mf.test or mf.syntax.is_test(pos) or mf.scope_test(pos)
+        side = "test" if test else "prod"
         src = self.node(mf.module_at(pos))
+        resolved, external = self._resolve_root(tuple(absolute), test)
+        if external is not None:
+            self.external_root_edges[(src, absolute[0], external)][f"{side}_{kind}"] += 1
+            return
+        target, rest = self.tree.resolve(resolved)
         dst = self.node(target)
         if src == dst:
             return
-        test = mf.test or mf.syntax.is_test(pos) or mf.scope_test(pos)
-        side = "test" if test else "prod"
         self.edges[(src, dst)][f"{side}_{kind}"] += 1
         below = target[self.depth :] if len(target) > self.depth else ()
         # the item is the first segment below a module: `Type`, not `Type::Variant`
@@ -335,6 +412,20 @@ class Census:
                 "prod_without_root": scc_block(False, True),
             },
             "edges": self.edge_rows(),
+            "external_root_edges": [
+                {
+                    "from": src,
+                    "alias": alias,
+                    "crate": external,
+                    "prod_refs": counts["prod_paths"] + counts["prod_uses"],
+                    "prod_imports": counts["prod_imports"],
+                    "prod_globs": counts["prod_globs"],
+                    "test_refs": counts["test_paths"] + counts["test_uses"],
+                    "test_imports": counts["test_imports"],
+                    "test_globs": counts["test_globs"],
+                }
+                for (src, alias, external), counts in sorted(self.external_root_edges.items())
+            ],
             "items": {f"{a} -> {b}": self.item_table(a, b) for (a, b) in sorted(self.items)},
             "media_core": core,
             "http_importers": sorted(
@@ -393,6 +484,10 @@ def markdown(data: dict, item_limit: int = 0) -> str:
         f"({t['lines']:,} lines, {t['test_lines']:,} of them test-only), {t['modules']} modules.\n"
     )
     L.append("Generated by `scripts/plurxd-split census`; definitions in `scripts/plurxd_split/census.py`.\n")
+    L.append(
+        "Local module edges follow explicit root aliases to their targets. "
+        "References through external root aliases appear in `external_root_edges` in census.json.\n"
+    )
     for key, label in (
         ("prod", "production edges only"),
         ("prod_and_test", "production + test edges"),
@@ -475,6 +570,8 @@ def compare(old: dict, new: dict) -> str:
     L = [f"# Census delta {old.get('commit') or 'baseline'} -> {new.get('commit') or 'working tree'}\n"]
     if old.get("depth") != new.get("depth"):
         L.append(f"WARNING: depth differs ({old.get('depth')} vs {new.get('depth')}); compare like with like.\n")
+    if old.get("schema") != new.get("schema"):
+        L.append("WARNING: census schemas differ; deltas may include changes in root alias resolution.\n")
     for key in ("prod", "prod_and_test", "prod_without_root"):
         if key not in old["scc"] or key not in new["scc"]:
             continue

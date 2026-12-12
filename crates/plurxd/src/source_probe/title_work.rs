@@ -1143,10 +1143,10 @@ async fn execute(
     let progress_guard = job
         .token
         .as_ref()
-        .map(|token| state.jobs.start_title_progress(token, file.id));
+        .map(|token| Arc::clone(&state.jobs).start_title_progress(token, file.id));
     let progress = progress_guard
         .as_ref()
-        .map(|guard| guard as &dyn AnalysisProgressSink);
+        .map(|guard| guard.as_ref() as &dyn AnalysisProgressSink);
     let reused = reused.or_else(|| {
         job.checkpoint
             .as_ref()

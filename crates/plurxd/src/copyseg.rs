@@ -1,7 +1,7 @@
 //! The GOP-aware copy segmenter: plurx cuts the segments, not ffmpeg.
 //!
 //! ffmpeg writes one continuous fragmented MP4 down a pipe (one fragment per
-//! GOP, `crate::transcode` spawns it with [`plurx_core::transcode::copy_pipe_args`]);
+//! GOP, the producer spawns it with [`plurx_core::transcode::copy_pipe_args`]);
 //! this task reads that stream, and publishes a segment boundary only in front
 //! of a fragment whose first frame is a true random-access point. Everything
 //! it writes — `init.mp4`, `segNNNNN.m4s`, `index.m3u8` — has the same names,
@@ -42,8 +42,10 @@ pub use plurx_core::copy_segmenter::{CopyPublicationSink, Limits, Outcome, Publi
 pub(crate) use plurxd_media::copyseg::native_fel_windows;
 pub(crate) use plurxd_media::copyseg::selected_split_eac3_channels;
 use plurxd_media::copyseg::{
-    project_split_tracks, RollingSplitMedia, SplitAudioFacts, UnprocessedSplitAuthor,
+    init_object_name, project_split_tracks, RollingHlsLayout, RollingSplitMedia, SplitAudioFacts,
+    UnprocessedSplitAuthor,
 };
+use plurxd_telemetry::session_correlation::session_log_id;
 
 /// Everything a session writes, and the playlist it keeps in step.
 ///
@@ -1085,7 +1087,6 @@ async fn rolling_native_split_muxes_the_opening_before_publication_on_refusal() 
 #[cfg(test)]
 #[tokio::test]
 async fn rolling_split_reproduces_issued_children_in_a_new_sequence_epoch() {
-    use crate::transcode::RollingHlsLayout;
     let (mut init, mut opening) = rolling_profile81_opening();
     fmp4::remove_dolby_vision_record(&mut init).expect("plain HDR10 init");
     let root = crate::test_tempdir().expect("rolling split directory");
@@ -1508,8 +1509,8 @@ pub(crate) struct NativeSplitInventory {
     writer_owns_layout: std::sync::atomic::AtomicBool,
     primary_video: std::sync::atomic::AtomicBool,
     retry_muxed: std::sync::OnceLock<RollingMuxedRetry>,
-    expected_layout: Option<crate::transcode::RollingHlsLayout>,
-    sealed_layout: std::sync::OnceLock<crate::transcode::RollingHlsLayout>,
+    expected_layout: Option<RollingHlsLayout>,
+    sealed_layout: std::sync::OnceLock<RollingHlsLayout>,
     writer_cancellation: tokio_util::sync::CancellationToken,
     writer_completion: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     chosen: std::sync::OnceLock<bool>,
@@ -1772,23 +1773,17 @@ impl NativeSplitInventory {
         self
     }
 
-    /// The source audio stream the copy carries.
-    pub(crate) fn with_expected_layout(
-        mut self,
-        layout: Option<crate::transcode::RollingHlsLayout>,
-    ) -> Self {
+    /// The previously issued presentation this writer must reproduce.
+    pub(crate) fn with_expected_layout(mut self, layout: Option<RollingHlsLayout>) -> Self {
         self.expected_layout = layout;
         self
     }
 
-    pub(crate) fn sealed_layout(&self) -> Option<crate::transcode::RollingHlsLayout> {
+    pub(crate) fn sealed_layout(&self) -> Option<RollingHlsLayout> {
         self.sealed_layout.get().cloned()
     }
 
-    pub(crate) fn seal_for_activation(
-        &self,
-    ) -> Result<Option<crate::transcode::RollingHlsLayout>, String> {
-        use crate::transcode::RollingHlsLayout;
+    pub(crate) fn seal_for_activation(&self) -> Result<Option<RollingHlsLayout>, String> {
         if self.retry_muxed.get() == Some(&RollingMuxedRetry::TransportStream) {
             if self.requires_split() {
                 return Err("rolling writer could not reproduce its split Resume".into());
@@ -1871,7 +1866,7 @@ impl NativeSplitInventory {
         }
         self.expected_layout
             .as_ref()
-            .is_some_and(crate::transcode::RollingHlsLayout::split)
+            .is_some_and(RollingHlsLayout::split)
     }
 
     #[cfg(target_os = "linux")]
@@ -3025,7 +3020,7 @@ impl SessionDir {
         if let Some(inventory) = self.split_inventory.as_ref().map(std::sync::Arc::clone) {
             if matches!(
                 inventory.expected_layout,
-                Some(crate::transcode::RollingHlsLayout::FragmentedMuxedV1)
+                Some(RollingHlsLayout::FragmentedMuxedV1)
             ) {
                 inventory.settle("issued_fragmented_mux");
                 return self.write_muxed_init(init).await;
@@ -3043,7 +3038,7 @@ impl SessionDir {
                         .and_then(|author| Ok((author.init_ids()?, author)))
                         .ok()
                         .filter(|(ids, _)| match &inventory.expected_layout {
-                            Some(crate::transcode::RollingHlsLayout::SplitV1 { video, .. }) => {
+                            Some(RollingHlsLayout::SplitV1 { video, .. }) => {
                                 video == &ids.video
                             }
                             _ => true,
@@ -3063,7 +3058,7 @@ impl SessionDir {
             );
             match author {
                 Ok((ids, author)) => {
-                    if let Some(crate::transcode::RollingHlsLayout::SplitV1 {
+                    if let Some(RollingHlsLayout::SplitV1 {
                         video,
                         audio,
                         audio_index,
@@ -3793,6 +3788,12 @@ pub(crate) async fn run_observed<R: AsyncRead + Unpin>(
     .await
 }
 
+/// Ownership generation coordinates for a resumed rolling copy writer.
+pub(crate) struct CopyWriterEpoch {
+    pub(crate) media_sequence: i64,
+    pub(crate) owner_epoch: i64,
+}
+
 #[allow(clippy::too_many_arguments)] // existing writer plus private optional retained owner
 pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     src: R,
@@ -3809,7 +3810,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     split_inventory: Option<std::sync::Arc<NativeSplitInventory>>,
     #[cfg(target_os = "linux")] picture_clock: Option<CopyPicturePipe>,
     hdr10plus: Option<crate::hdr10plus_rolling::RollingHdr10Plus>,
-    epoch: Option<&crate::transcode::SessionTakeoverStart>,
+    epoch: Option<CopyWriterEpoch>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
     match tokio::fs::metadata(&dir).await {
@@ -3835,12 +3836,13 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
             );
         };
         out.first_media_sequence = first_media_sequence;
-        out.init_name = crate::transcode::init_object_name(Some(epoch.owner_epoch));
+        out.init_name = init_object_name(Some(epoch.owner_epoch));
     }
     out.measurement = measurement;
     out.retained = retained;
     out.split_inventory = split_inventory;
-    out.diagnostic_session = Some(crate::transcode::session_log_id(session_id));
+    let diagnostic_session = session_log_id(session_id);
+    out.diagnostic_session = Some(diagnostic_session.clone());
     #[cfg(target_os = "linux")]
     {
         out.picture_clock = picture_clock;
@@ -3849,7 +3851,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     plurx_core::copy_segmenter::run_copy_pipe(
         src,
         &mut out,
-        &crate::transcode::session_log_id(session_id),
+        &diagnostic_session,
         limits,
         source,
         video,
@@ -4840,7 +4842,7 @@ mod tests {
         source.video_codec = Some("hevc".into());
         source.hdr = Some("dolby_vision".into());
         source.dolby_vision.profile = Some(5);
-        let options = crate::transcode::rolling_copy_video_options(
+        let options = plurxd_media::copyseg::rolling_copy_video_options(
             &source,
             Some(r#"{"streams":[{"codec_type":"video","codec_name":"hevc","extradata_size":23}]}"#),
             true,

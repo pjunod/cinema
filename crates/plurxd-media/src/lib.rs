@@ -14,3 +14,5 @@ pub mod playlist_text;
 pub mod subtitle_models;
 pub mod subtitle_names;
 pub mod subtitle_ranges;
+pub mod subtitle_sidecars;
+pub mod subtitle_window_owners;

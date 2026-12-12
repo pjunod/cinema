@@ -64,8 +64,7 @@ async fn input_with_observer(
     let mut file = tempfile::tempfile().expect("source file");
     file.write_all(bytes).expect("source bytes");
     file.sync_all().expect("source sync");
-    let source =
-        crate::fragment_index_cluster::SourceFence::clone_current_held(&file).expect("held source");
+    let source = SourceFence::clone_current_held(&file).expect("held source");
     let allocator = Arc::new(UnlimitedBudget(AtomicU64::new(0)));
     let state = Arc::new(InputState {
         source: std::sync::Mutex::new(Some(source)),
@@ -169,8 +168,7 @@ async fn companion_read_window_tracks_selected_purpose_at_physical_read() {
     let bytes = vec![7; 8 * 1024 * 1024];
     let mut file = tempfile::tempfile().expect("source file");
     file.write_all(&bytes).expect("source bytes");
-    let source =
-        crate::fragment_index_cluster::SourceFence::clone_current_held(&file).expect("held source");
+    let source = SourceFence::clone_current_held(&file).expect("held source");
     let budget = Arc::new(SwitchingPurposeBudget {
         required: std::sync::atomic::AtomicBool::new(false),
         claimed: AtomicU64::new(0),

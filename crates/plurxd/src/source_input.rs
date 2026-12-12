@@ -3,6 +3,7 @@
 //! ranges and demuxer inputs share one physical read budget and held object.
 use crate::source_budget::{self, SourceBudget};
 use crate::source_custody::{SourceCustody, SourceObserver, SourceRequest};
+use crate::source_fence::{self, SourceFence};
 use axum::{
     body::Body,
     extract::{ConnectInfo, State},
@@ -277,7 +278,7 @@ impl SourceInputRangeReader {
     }
 }
 struct InputState {
-    source: std::sync::Mutex<Option<crate::fragment_index_cluster::SourceFence>>,
+    source: std::sync::Mutex<Option<SourceFence>>,
     custody: std::sync::Mutex<Option<SourceCustody>>,
     observer: Option<SourceObserver>,
     purpose_budget: Option<Arc<dyn SourceInputByteBudget>>,
@@ -401,11 +402,8 @@ impl SourceInput {
         expected_version: Option<&str>,
         companion: Option<(Arc<dyn Store>, SourceRequired, CompanionBudgetFactory)>,
     ) -> Result<Self, String> {
-        let source = crate::fragment_index_cluster::open_source_playback_fence(
-            request.file(),
-            expected_version,
-        )
-        .await?;
+        let source =
+            source_fence::open_source_playback_fence(request.file(), expected_version).await?;
         let len = plurx_core::media_io::fstat(&source.handle)
             .map_err(|error| error.to_string())?
             .len();
@@ -488,7 +486,7 @@ impl SourceInput {
         if foreground.is_none() && background.is_none() {
             return Ok(None);
         }
-        let source = crate::fragment_index_cluster::SourceFence::clone_current_held(handle)?;
+        let source = SourceFence::clone_current_held(handle)?;
         if let Some(budget) = background {
             return Self::open_background_held(source, "application/octet-stream", budget)
                 .await
@@ -501,14 +499,14 @@ impl SourceInput {
     }
     pub(crate) async fn open_foreground_held(
         request: SourceRequest,
-        source: crate::fragment_index_cluster::SourceFence,
+        source: SourceFence,
         attempt: impl ToString,
     ) -> Result<Self, String> {
         let mime = crate::source_input::file_range::file_content_type(&request.file().path);
         Self::open_held_with_request(source, mime, request, attempt).await
     }
     async fn open_held_with_request(
-        source: crate::fragment_index_cluster::SourceFence,
+        source: SourceFence,
         mime: &'static str,
         request: SourceRequest,
         attempt: impl ToString,
@@ -552,7 +550,7 @@ impl SourceInput {
         file: &plurx_core::domain::MediaFile,
         budget: Arc<dyn SourceBudget>,
     ) -> Result<Self, String> {
-        let source = crate::fragment_index_cluster::open_source_fence(file, None).await?;
+        let source = source_fence::open_source_fence(file, None).await?;
         Self::open_background_held(
             source,
             crate::source_input::file_range::file_content_type(&file.path),
@@ -566,7 +564,7 @@ impl SourceInput {
         (input, file)
     }
     pub(crate) async fn open_background_held(
-        source: crate::fragment_index_cluster::SourceFence,
+        source: SourceFence,
         mime: &'static str,
         budget: Arc<dyn SourceBudget>,
     ) -> Result<Self, String> {
@@ -1170,7 +1168,7 @@ async fn read_source(
         }
         if !observer.rolling_policy() && startup_burst_left == 0 {
             if let Some(grant) = &budget.grant {
-                let now = crate::fragment_index_cluster::unix_ms();
+                let now = source_fence::unix_ms();
                 if budget.used >= grant.foreground_bytes && now < grant.expires_at_ms {
                     paced_to_grant_expiry = true;
                     observer.idle().await.map_err(std::io::Error::other)?;
@@ -1182,7 +1180,7 @@ async fn read_source(
                 }
                 if !observer.rolling_policy()
                     && (budget.used >= grant.foreground_bytes
-                        || crate::fragment_index_cluster::unix_ms() >= grant.expires_at_ms)
+                        || source_fence::unix_ms() >= grant.expires_at_ms)
                 {
                     observer.refill().await.map_err(std::io::Error::other)?;
                     budget.grant = Some(

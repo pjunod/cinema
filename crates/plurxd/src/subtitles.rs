@@ -18,6 +18,25 @@ use std::time::Duration;
 use plurx_core::domain::MediaFile;
 
 use crate::ffmpeg::ffmpeg_bin;
+#[cfg(test)]
+use plurxd_media::subtitle_sidecars::vtt_name;
+pub(crate) use plurxd_media::subtitle_sidecars::{
+    bounded_window_seconds, normalize_window_cues, parse_source_start_seconds,
+    stored_subtitle_digest, stored_vtt_path, vtt_path, vtt_path_for_identity, vtt_window_path,
+    window_anchor_seconds, WINDOW_SLACK_SECONDS,
+};
+use plurxd_media::subtitle_sidecars::{
+    burn_derivation_args, is_window_name, sidecar_file_id, vtt_filename, vtt_window_name,
+    whole_name_for_window, windowing_is_worthwhile, WholeTrackProgress,
+};
+pub(crate) use plurxd_media::subtitle_window_owners::{
+    abandon_session_window, release_session_window, session_window_flight,
+};
+use plurxd_media::subtitle_window_owners::{claim_window, WindowClaim};
+#[cfg(test)]
+pub(crate) use plurxd_media::subtitle_window_owners::{
+    clear_release_fence_for_test, owned_window_for_test, peak_window_flights_for_test,
+};
 
 /// Entries the subtitle cache may hold before the oldest are trimmed, and how
 /// far a trim takes it. WebVTT files are normally only kilobytes.
@@ -134,70 +153,6 @@ impl Default for ExtractionLimits {
     }
 }
 
-/// The stable path for one source fingerprint and subtitle stream.
-pub fn vtt_path(dir: &Path, file: &MediaFile, index: i64) -> PathBuf {
-    dir.join(vtt_filename(file, index))
-}
-
-fn vtt_filename(file: &MediaFile, index: i64) -> String {
-    if let Some(track) = file.downloaded_subtitle(index) {
-        return stored_vtt_name(
-            file.id,
-            file.size,
-            file.mtime,
-            &stored_subtitle_digest(track),
-        );
-    }
-    vtt_name(file.id, index, file.size, file.mtime)
-}
-
-pub(crate) fn stored_subtitle_digest(track: &plurx_core::domain::DownloadedSubtitle) -> String {
-    use sha2::{Digest, Sha256};
-
-    let mut hash = Sha256::new();
-    hash.update(track.stable_id().as_bytes());
-    hash.update([0]);
-    if let Some((asset, generated_at_ms)) = track.transcription.as_ref().and_then(|origin| {
-        Some((
-            origin.progressive_asset_id.as_deref()?,
-            origin.generated_at_ms,
-        ))
-    }) {
-        hash.update(asset.as_bytes());
-        hash.update(generated_at_ms.to_be_bytes());
-    }
-    hash.update([0]);
-    hash.update(track.vtt.as_bytes());
-    hex::encode(hash.finalize())
-}
-
-pub(crate) fn stored_vtt_path(
-    dir: &Path,
-    file_id: i64,
-    size: i64,
-    mtime: i64,
-    digest: &str,
-) -> Option<PathBuf> {
-    plurx_core::store::subtitle_translation::valid_digest(digest)
-        .then(|| dir.join(stored_vtt_name(file_id, size, mtime, digest)))
-}
-
-fn stored_vtt_name(file_id: i64, size: i64, mtime: i64, digest: &str) -> String {
-    format!("f{file_id}-stored-{size}-{mtime}-{digest}.vtt")
-}
-
-/// Resolve a published sidecar after the source file row has been replaced by
-/// a rescan. Offline packages snapshot this exact identity at request time.
-pub fn vtt_path_for_identity(
-    dir: &Path,
-    file_id: i64,
-    index: i64,
-    size: i64,
-    mtime: i64,
-) -> PathBuf {
-    dir.join(vtt_name(file_id, index, size, mtime))
-}
-
 /// What one [`sweep_orphaned_sidecars`] call did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SidecarSweep {
@@ -206,20 +161,6 @@ pub(crate) struct SidecarSweep {
     /// The last file id this call examined, to resume after; `None` once the
     /// walk has reached the end of the directory.
     pub(crate) next: Option<i64>,
-}
-
-/// The file id a sidecar in the subtitle cache belongs to, from its name:
-/// embedded sidecars carry a stream ordinal, while stored VTTs carry a digest.
-fn sidecar_file_id(name: &str) -> Option<i64> {
-    let (id, rest) = name.strip_prefix('f')?.split_once('-')?;
-    let track = rest.strip_prefix('s')?.bytes().next()?;
-    if id.is_empty()
-        || !id.bytes().all(|byte| byte.is_ascii_digit())
-        || !(track.is_ascii_digit() || rest.starts_with("stored-"))
-    {
-        return None;
-    }
-    id.parse().ok()
 }
 
 /// Remove the subtitle sidecars of files that no longer exist, one bounded
@@ -294,179 +235,6 @@ pub(crate) async fn sweep_orphaned_sidecars(
     })
 }
 
-fn vtt_name(file_id: i64, index: i64, size: i64, mtime: i64) -> String {
-    format!("f{file_id}-s{index}-{size}-{mtime}.vtt")
-}
-
-/// How long one window sidecar covers, in seconds.
-///
-/// The size barely moves the cost — see [`windowing_is_worthwhile`] for what
-/// does — so this is chosen to outlive several segment requests without being
-/// so long that a viewer seeks out of it immediately.
-#[cfg(test)]
-pub const WINDOW_SECONDS_DEFAULT: i64 = plurx_core::store::DEFAULT_SUBTITLE_WINDOW_SECS;
-/// Below this a window dies inside one AVPlayer retry cycle; above it the
-/// extraction stops beating the whole-track warm on a slow source and the
-/// bridge loses its point.
-pub const WINDOW_SECONDS_MIN: i64 = plurx_core::store::MIN_SUBTITLE_WINDOW_SECS;
-pub const WINDOW_SECONDS_MAX: i64 = plurx_core::store::MAX_SUBTITLE_WINDOW_SECS;
-
-pub fn bounded_window_seconds(configured: i64) -> i64 {
-    configured.clamp(WINDOW_SECONDS_MIN, WINDOW_SECONDS_MAX)
-}
-
-/// Extra span extracted past the window's nominal end.
-///
-/// A segment is served from the window its *start* lands in, but a segment
-/// straddles the grid boundary whenever `demand % window` is within a segment
-/// of the end — with 6-second segments and a 200-second window that is about
-/// 3% of them. Without slack the tail of such a segment is outside the
-/// extracted span and its cues are silently missing, and the short window
-/// publishes successfully because it is not empty.
-///
-/// One minute covers any segment duration this server produces with room to
-/// spare, and costs nothing measurable: the extraction reads from the start of
-/// the container either way.
-pub const WINDOW_SLACK_SECONDS: i64 = 60;
-
-/// Rewrite window cue times to absolute source time.
-///
-/// **This is a no-op on every build this server ships against, and that is the
-/// point.** Measured on `-i src -ss A -to B`: ffmpeg 7.0.2 and 6.1.1 both
-/// return absolute cue times, and 4.4.2 returns them rebased to zero. The
-/// Dockerfile installs `jellyfin-ffmpeg7` and fails the build unless it
-/// carries `dovi_rpu`, which needs 7.1+, so a running fleet is always on a
-/// build where the times are already absolute and this function returns its
-/// input untouched.
-///
-/// It exists because that install is deliberately unpinned — the Dockerfile's
-/// own note says "WHICH ffmpeg lands here depends on the day the image was
-/// built" — and a base change would otherwise be silent and selective:
-/// windows at the head of a file work under either base, so a smoke test
-/// passes while every later window serves a cue-less segment logged as a
-/// success. One scan of the cue lines buys immunity from that.
-///
-/// Detection is exact rather than heuristic. A rebased window's cues lie in
-/// `[0, span)`; an absolute window's lie in `[anchor, anchor + span)`. Anchors
-/// are grid multiples, so a non-zero anchor is at least one window long and
-/// the two ranges cannot overlap. At anchor zero the two bases are the same
-/// answer and there is nothing to decide.
-///
-/// `slice_webvtt` and the `media_origin_seconds` shift both work in absolute
-/// source time, so this is what lets a window feed the same reader as the
-/// whole-track sidecar.
-pub fn normalize_window_cues(bytes: &[u8], anchor_seconds: i64) -> Vec<u8> {
-    if anchor_seconds <= 0 {
-        return bytes.to_vec();
-    }
-    let text = String::from_utf8_lossy(bytes)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    let anchor = anchor_seconds as f64;
-    let already_absolute = text
-        .lines()
-        .filter_map(|line| line.split_once(" --> "))
-        .filter_map(|(start, _)| parse_window_timestamp(start))
-        .any(|start| start >= anchor);
-    if already_absolute {
-        return bytes.to_vec();
-    }
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches('\n');
-        let rewritten = trimmed.split_once(" --> ").and_then(|(start, rest)| {
-            // Cue settings ride along after the end timestamp and must survive
-            // untouched; only the two times move.
-            let (end, settings) = match rest.split_once(' ') {
-                Some((end, settings)) => (end, Some(settings)),
-                None => (rest, None),
-            };
-            let start = parse_window_timestamp(start)? + anchor;
-            let end = parse_window_timestamp(end)? + anchor;
-            Some(match settings {
-                Some(settings) => format!(
-                    "{} --> {} {settings}",
-                    format_window_timestamp(start),
-                    format_window_timestamp(end)
-                ),
-                None => format!(
-                    "{} --> {}",
-                    format_window_timestamp(start),
-                    format_window_timestamp(end)
-                ),
-            })
-        });
-        match rewritten {
-            Some(rewritten) => {
-                out.push_str(&rewritten);
-                if line.ends_with('\n') {
-                    out.push('\n');
-                }
-            }
-            None => out.push_str(line),
-        }
-    }
-    out.into_bytes()
-}
-
-fn parse_window_timestamp(raw: &str) -> Option<f64> {
-    let fields: Vec<&str> = raw.trim().split(':').collect();
-    let (hours, minutes, seconds) = match fields.as_slice() {
-        [minutes, seconds] => (
-            0.0,
-            minutes.parse::<f64>().ok()?,
-            seconds.parse::<f64>().ok()?,
-        ),
-        [hours, minutes, seconds] => (
-            hours.parse::<f64>().ok()?,
-            minutes.parse::<f64>().ok()?,
-            seconds.parse::<f64>().ok()?,
-        ),
-        _ => return None,
-    };
-    Some(hours * 3600.0 + minutes * 60.0 + seconds)
-}
-
-fn format_window_timestamp(seconds: f64) -> String {
-    let millis = (seconds.max(0.0) * 1000.0).round() as u64;
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        millis / 3_600_000,
-        millis / 60_000 % 60,
-        millis / 1000 % 60,
-        millis % 1000
-    )
-}
-
-/// Snap a demand position down onto the window grid.
-///
-/// Requests inside one window must share a cache key or every segment starts
-/// its own extraction — the grid is what makes the dedup registry able to see
-/// that two requests want the same bytes.
-pub fn window_anchor_seconds(position_seconds: i64, window_seconds: i64) -> i64 {
-    let window = bounded_window_seconds(window_seconds);
-    (position_seconds.max(0) / window) * window
-}
-
-/// Whether the whole-track extraction is going to answer this playback.
-///
-/// The midpoint rule below exists because a window past the midpoint reads
-/// the same bytes the whole-track warm is reading, and publishes a disposable
-/// result for them. That reasoning holds exactly as long as the whole-track
-/// warm is alive and making progress. When it has failed, or has been running
-/// longer than the window it is being compared against, "the whole track will
-/// answer instead" stops being true — and then declining the window means the
-/// second half of the file has no subtitles at all, for good.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WholeTrackProgress {
-    /// Ready, absent, or warming. The midpoint rule's reason still holds, so
-    /// past-midpoint windows stay declined.
-    Healthy,
-    /// The last attempt failed and its memo still stands. There is nothing
-    /// left for a past-midpoint window to be redundant with.
-    Stalled,
-}
-
 /// How the whole-track sidecar for one track is doing, for the past-midpoint
 /// rule. Observation only, like [`sidecar_state`]: it starts nothing.
 ///
@@ -489,45 +257,6 @@ pub async fn whole_track_progress(dir: &Path, file: &MediaFile, index: i64) -> W
         return WholeTrackProgress::Stalled;
     }
     WholeTrackProgress::Healthy
-}
-
-/// Whether extracting a window is cheaper than extracting the whole track.
-///
-/// Measured, not assumed. A subtitle-only extraction reads the container from
-/// its start to the end of the requested span, so the cost is set by *where*
-/// the window sits and barely at all by how long it is. On a one-hour MKV, a
-/// 200-second window costs 7% of the file at the head, 57% at the midpoint,
-/// and 101% — the whole thing — near the end.
-///
-/// So past the midpoint a window is strictly worse than the whole-track warm:
-/// the same bytes are read and what comes back is disposable rather than
-/// authoritative. Declining is not a fallback here, it is the better answer.
-///
-/// This is also why the bridge is at its best exactly where it is needed: the
-/// defect it exists to fix is that the *first* minutes of a large file play
-/// with no subtitles, and that is the 7% case.
-///
-/// `whole_track` is what makes the midpoint rule conditional rather than
-/// absolute — see [`WholeTrackProgress`].
-pub fn windowing_is_worthwhile(
-    anchor_seconds: i64,
-    duration_seconds: i64,
-    window_seconds: i64,
-    whole_track: WholeTrackProgress,
-) -> bool {
-    let window = bounded_window_seconds(window_seconds);
-    // A file barely longer than one window has no head to bridge: the window
-    // would extract effectively the whole track, concurrently with the
-    // whole-track warm doing the identical scan, and publish the loser under a
-    // disposable key. Require enough runtime that a window is a fraction of it.
-    //
-    // This first clause is unconditional. It is about the window being
-    // pointless in itself, not about the whole track being better.
-    if duration_seconds <= window.saturating_mul(2) {
-        return false;
-    }
-    anchor_seconds.max(0).saturating_mul(2) < duration_seconds
-        || whole_track == WholeTrackProgress::Stalled
 }
 
 /// Whether an extraction for exactly this window span is already running,
@@ -557,38 +286,6 @@ pub async fn window_flight_is_live(
     extracting || warmups().lock().await.contains(&cached)
 }
 
-fn vtt_window_name(
-    file_id: i64,
-    index: i64,
-    size: i64,
-    mtime: i64,
-    anchor_seconds: i64,
-    window_seconds: i64,
-) -> String {
-    // The span is in the name because a window sidecar is only valid for the
-    // span it covers, and the configured length can change under a running
-    // server. Two different spans are two different answers, not one answer to
-    // overwrite.
-    format!("f{file_id}-s{index}-{size}-{mtime}-w{anchor_seconds}-{window_seconds}.vtt")
-}
-
-pub fn vtt_window_path(
-    dir: &Path,
-    file: &MediaFile,
-    index: i64,
-    anchor_seconds: i64,
-    window_seconds: i64,
-) -> PathBuf {
-    dir.join(vtt_window_name(
-        file.id,
-        index,
-        file.size,
-        file.mtime,
-        anchor_seconds,
-        bounded_window_seconds(window_seconds),
-    ))
-}
-
 struct Extraction {
     result: tokio::sync::Mutex<Option<Result<PathBuf, String>>>,
     ready: tokio::sync::Notify,
@@ -612,166 +309,6 @@ fn warmups() -> &'static Warmups {
     WARMUPS.get_or_init(|| tokio::sync::Mutex::new(HashSet::new()))
 }
 
-/// What one playback owns while a subtitle window is being extracted for it.
-///
-/// [`warmups`] above deduplicates *work* by cache key; this registry bounds
-/// *ownership* by playback. A seek storm produces a run of different anchors
-/// for one session, and every one of them is a legitimate distinct key, so the
-/// key-shaped registries cannot answer the question M7 actually asks: how many
-/// ffmpeg children does one viewer have running at once? The answer has to be
-/// one, and it has to be physical rather than hopeful — which is why this slot
-/// carries a way to stop the real extraction and a way to wait for it to be
-/// gone before a replacement starts.
-struct SessionWindow {
-    /// Distinguishes this flight from a successor claiming the same session, so
-    /// a task that finishes after it was displaced cannot remove the slot that
-    /// replaced it.
-    id: u64,
-    /// Full source stamp, subtitle ordinal, anchor and span. A different
-    /// language at the same playhead must never join this extraction.
-    cache_key: PathBuf,
-    /// The control sequence that justified this flight. `None` is a first play:
-    /// the client has not settled anywhere yet, so there is no ordering fact to
-    /// compare a later request against.
-    sequence: Option<u64>,
-    anchor_seconds: i64,
-    window_seconds: i64,
-    /// Dropping or sending this aborts the flight before it publishes.
-    cancel: Option<tokio::sync::oneshot::Sender<()>>,
-    /// Closed once the flight has finished tearing down — the child is dead,
-    /// the temp file is unlinked and the registries are clear. Waiting on it
-    /// before spawning a successor is the whole difference between "one live
-    /// producer" and "one producer we have stopped waiting for".
-    settled: Arc<tokio::sync::Semaphore>,
-}
-
-/// Live window owners, and the sessions whose owner was just released.
-#[derive(Default)]
-struct WindowOwners {
-    live: HashMap<String, SessionWindow>,
-    /// When each recently released session stops being fenced.
-    ///
-    /// Releasing is an instant, but a segment request that read its authority
-    /// just before teardown can still be on its way to claiming a slot. Without
-    /// a fence that request installs an owner nothing will ever release: an
-    /// ffmpeg with no viewer, and a slot that makes the next playback to reuse
-    /// this durable id look superseded by an ordering fact from a session that
-    /// no longer exists.
-    released: HashMap<String, std::time::Instant>,
-    /// Per session: window flights alive right now, and the most that were ever
-    /// alive at once.
-    ///
-    /// A flight is alive from the moment its task starts to the moment its
-    /// guard drops — which is *after* the child is dead, the temp file is gone
-    /// and the registries are clear. That is the span the settlement wait
-    /// exists to keep from overlapping, and it is wider than the span a
-    /// producer-side counter can see, so this is where the "one live flight per
-    /// playback" claim is observable at all. Test-only: the production path
-    /// pays nothing for it.
-    #[cfg(test)]
-    flights: HashMap<String, (usize, usize)>,
-}
-
-/// How long a released session refuses to start new window work.
-///
-/// Long enough to outlast a segment request that was already in flight when
-/// teardown ran, short enough that a genuine resurrection of the same durable
-/// id gets its bridge back within one viewer's patience.
-const WINDOW_RELEASE_FENCE: Duration = Duration::from_secs(30);
-
-/// Fenced sessions remembered at once. A fence is an id and a deadline, so the
-/// cap is about refusing unbounded growth rather than saving bytes.
-const MAX_FENCED_SESSIONS: usize = 256;
-
-/// The owner registry is a *synchronous* mutex on purpose.
-///
-/// Every critical section here is a map lookup and a map write with no I/O in
-/// it, and the one operation that must wait — settlement — deliberately waits
-/// outside the lock. Making it synchronous also makes the destructor below
-/// possible, and a `std::sync::MutexGuard` held across an `await` is a compile
-/// error rather than a deadlock discovered in production.
-type SessionWindows = std::sync::Mutex<WindowOwners>;
-
-fn session_windows() -> &'static SessionWindows {
-    static SESSION_WINDOWS: OnceLock<SessionWindows> = OnceLock::new();
-    SESSION_WINDOWS.get_or_init(|| std::sync::Mutex::new(WindowOwners::default()))
-}
-
-fn window_owners() -> std::sync::MutexGuard<'static, WindowOwners> {
-    session_windows()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn next_window_flight_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-impl WindowOwners {
-    /// Whether this session is inside its post-release fence.
-    fn fenced(&self, session: &str, now: std::time::Instant) -> bool {
-        self.released
-            .get(session)
-            .is_some_and(|expires_at| *expires_at > now)
-    }
-
-    /// Fence a session, evicting expired entries first and then the fence
-    /// closest to expiry — the one whose loss costs the least.
-    fn fence(&mut self, session: &str, now: std::time::Instant) {
-        self.released.retain(|_, expires_at| *expires_at > now);
-        while self.released.len() >= MAX_FENCED_SESSIONS {
-            let Some(soonest) = self
-                .released
-                .iter()
-                .min_by_key(|(_, expires_at)| **expires_at)
-                .map(|(session, _)| session.clone())
-            else {
-                break;
-            };
-            self.released.remove(&soonest);
-        }
-        self.released
-            .insert(session.to_owned(), now + WINDOW_RELEASE_FENCE);
-    }
-}
-
-/// Owns one flight's claim on a session slot for as long as that flight exists.
-///
-/// Every way out has to reach the same two facts: this session no longer holds
-/// this flight, and whoever is waiting for it to settle is released. A tail
-/// statement reaches them on the paths its author thought of; a destructor
-/// reaches them when the task panics, when the runtime drops it at shutdown,
-/// and when a cancelled request abandons a slot it had already claimed. The
-/// cost of missing one of those is a `release_session_window` that waits
-/// forever, holding a session's terminal cleanup behind it.
-struct WindowFlightGuard {
-    session: String,
-    id: u64,
-    settled: Arc<tokio::sync::Semaphore>,
-}
-
-impl Drop for WindowFlightGuard {
-    fn drop(&mut self) {
-        {
-            let mut owners = window_owners();
-            if owners
-                .live
-                .get(&self.session)
-                .is_some_and(|live| live.id == self.id)
-            {
-                owners.live.remove(&self.session);
-            }
-            #[cfg(test)]
-            if let Some(counts) = owners.flights.get_mut(&self.session) {
-                counts.0 = counts.0.saturating_sub(1);
-            }
-        }
-        // Last, so anything woken by it finds the registry already clear.
-        self.settled.close();
-    }
-}
-
 /// The error a joiner sees when the flight it was waiting on was superseded.
 ///
 /// A window is best effort by construction — the caller already has a correct
@@ -779,100 +316,6 @@ impl Drop for WindowFlightGuard {
 /// leaves no negative memo behind: nothing was wrong with the extraction except
 /// where the viewer went.
 const WINDOW_SUPERSEDED: &str = "subtitle window extraction was superseded";
-
-/// Whether a window request carries a newer ordering fact than the flight a
-/// playback already owns.
-///
-/// A request with an authority outranks one started without any, because a
-/// settled destination is a fact and a first play is the absence of one. Equal
-/// sequences never displace: the client has not moved, so two anchors under one
-/// sequence are two views of the same destination and the flight already
-/// running is as good as its replacement.
-fn later_window_authority(requested: Option<u64>, live: Option<u64>) -> bool {
-    match (requested, live) {
-        (Some(requested), Some(live)) => requested > live,
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
-}
-
-/// Wait for a displaced flight to finish tearing down.
-async fn await_window_settlement(settled: &tokio::sync::Semaphore) {
-    // `close()` is the completion signal, so the acquire failing is the case
-    // this function exists to observe.
-    let _ = settled.acquire().await;
-}
-
-/// Release the window owner a playback holds, and fence the session against
-/// acquiring another.
-///
-/// Cancellation-safe in the sense session teardown needs: the fence is set, the
-/// slot removed and the cancel signalled before the first await, so a caller
-/// that is itself dropped mid-release still leaves the flight stopping rather
-/// than orphaned and still owning a session id a later playback may reuse.
-///
-/// The fence is why this is not merely a sweep. A segment request that read its
-/// authority a moment before teardown is still entitled to claim a slot, and
-/// without the fence it would claim one after the only thing that would ever
-/// release it had already run.
-pub async fn release_session_window(session: &str) {
-    let live = {
-        let mut owners = window_owners();
-        owners.fence(session, std::time::Instant::now());
-        owners.live.remove(session)
-    };
-    stop_window_flight(live).await;
-}
-
-/// Which flight this session holds right now, if any.
-///
-/// The caller that wants to stop a *particular* flight has to name it, because
-/// between reading and stopping it the session may legitimately have started
-/// another. Synchronous on purpose: it is meant to be read inside the same
-/// guard that decides the flight is obsolete.
-pub fn session_window_flight(session: &str) -> Option<u64> {
-    window_owners().live.get(session).map(|live| live.id)
-}
-
-/// Stop one named flight without ending the session that owns it.
-///
-/// Reattachment moves a viewer to a different rendition under the same session
-/// id. The flight they leave behind is a real ffmpeg extracting a span for the
-/// recipe they just left, so it is worth stopping — but
-/// [`release_session_window`] is the wrong instrument. Releasing also fences
-/// the id for [`WINDOW_RELEASE_FENCE`], and this id belongs to a viewer who is
-/// still watching: the fence would refuse the first window of the attachment
-/// that replaced it, turning a recipe change into half a minute without
-/// subtitles.
-///
-/// `flight` is the identity read when the flight was judged obsolete. A
-/// successor claiming the same session between that read and this call carries
-/// a different id and is left alone, which is the same guarantee
-/// [`WindowFlightGuard`] relies on for its own removal.
-pub async fn abandon_session_window(session: &str, flight: u64) {
-    let live = {
-        let mut owners = window_owners();
-        match owners.live.get(session) {
-            Some(live) if live.id == flight => owners.live.remove(session),
-            _ => None,
-        }
-    };
-    stop_window_flight(live).await;
-}
-
-/// Cancel and wait out a flight taken out of the registry.
-///
-/// Cancellation-safe in the sense session teardown needs: the slot is already
-/// gone and the cancel is signalled before the first await, so a caller that is
-/// itself dropped mid-stop still leaves the flight stopping rather than
-/// orphaned and still owning a session id a later playback may reuse.
-async fn stop_window_flight(live: Option<SessionWindow>) {
-    let Some(mut live) = live else {
-        return;
-    };
-    drop(live.cancel.take());
-    await_window_settlement(&live.settled).await;
-}
 
 /// How a window extraction ended.
 ///
@@ -2338,42 +1781,6 @@ async fn derive_burn_from_store(
     false
 }
 
-/// The derivation's argv, apart from its input and output. Named so a test can
-/// run exactly this and the `-start_at_zero` variant it must not become.
-fn burn_derivation_args(input: &Path) -> Vec<std::ffi::OsString> {
-    let mut args: Vec<std::ffi::OsString> = [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-y",
-        "-copyts",
-        "-f",
-        "sup",
-        "-i",
-    ]
-    .into_iter()
-    .map(Into::into)
-    .collect();
-    args.push(input.as_os_str().to_owned());
-    args.extend(
-        [
-            "-map",
-            "0:s:0",
-            "-c",
-            "copy",
-            "-avoid_negative_ts",
-            "disabled",
-            "-f",
-            "matroska",
-            "pipe:1",
-        ]
-        .into_iter()
-        .map(Into::into),
-    );
-    args
-}
-
 async fn run_burn_derivation(
     tmp: &Path,
     sup: &std::fs::File,
@@ -2964,19 +2371,7 @@ async fn write_empty_vtt(tmp: &Path) -> Result<(), String> {
         .map_err(|e| format!("writing an empty subtitle track: {e}"))
 }
 
-/// FFmpeg's start time for the original source — what its default timeline
-/// subtracts — measured by the same build that converts the subset. One
-/// probe per source identity: windows ask for it every 200 seconds.
-pub(crate) fn parse_source_start_seconds(text: &str) -> Option<f64> {
-    Some(match text.trim() {
-        "" | "N/A" => 0.0,
-        value => value
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite())?,
-    })
-}
-
+/// Probe once per source identity with the same FFmpeg build that converts subsets.
 async fn source_start_seconds(
     source: &crate::fragment_index_cluster::SourceFence,
     file: &MediaFile,
@@ -3472,10 +2867,7 @@ where
     outcome
 }
 
-/// Extract a playback text window. Indexed Matroska seeks skip preceding
-/// clusters. Copy timestamps without output -ss keeps one absolute timeline
-/// on both old and new FFmpeg; Rust filters preroll without rebasing cues.
-/// Shared window argv; the caller supplies its held input and owns the child.
+/// Attach the already verified source descriptor to a window extractor.
 pub(crate) fn held_window_command(
     source: &std::fs::File,
     input: &Path,
@@ -3484,39 +2876,9 @@ pub(crate) fn held_window_command(
     end: i64,
     indexed: bool,
 ) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(ffmpeg_bin());
+    let mut command =
+        plurxd_media::subtitle_sidecars::window_command(input, index, anchor_seconds, end, indexed);
     crate::ffmpeg::inherit_file_descriptors(&mut command, &[(source, 3)]);
-    command.args(["-hide_banner", "-loglevel", "error"]);
-    if indexed {
-        command.args([
-            "-copyts",
-            "-start_at_zero",
-            "-ss",
-            &anchor_seconds.saturating_sub(60).max(0).to_string(),
-        ]);
-    }
-    command.arg("-i").arg(input);
-    // Output -ss rebases subtitles on FFmpeg 5 but not 8. With copyts and
-    // no output seek both emit the full-extraction timeline, even when the
-    // first cue is sparse or the container starts at a nonzero timestamp.
-    if !indexed {
-        command.args(["-ss", &anchor_seconds.to_string()]);
-    }
-    command
-        .args([
-            "-to",
-            &end.to_string(),
-            "-map",
-            &format!("0:s:{index}"),
-            "-f",
-            "webvtt",
-        ])
-        .arg("pipe:1")
-        .stdin(std::process::Stdio::null())
-        // Same reason as the whole-track extractor: the bound is a kill, not
-        // merely a stopped wait, or a wedged ffmpeg keeps the stalled mount
-        // open after the future is dropped.
-        .kill_on_drop(true);
     command
 }
 
@@ -3631,24 +2993,16 @@ pub(crate) async fn extract_vtt_window(
     Ok(())
 }
 
-/// Conversion argv for a cue-index subset, shared by Local and Source owners.
+/// Attach the held cue-index subset to its WebVTT converter.
 pub(crate) fn held_sparse_window_command(
     source: &std::fs::File,
     input: &Path,
     input_args: &[String],
     index: i64,
 ) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(ffmpeg_bin());
+    let mut command =
+        plurxd_media::subtitle_sidecars::sparse_window_command(input, input_args, index);
     crate::ffmpeg::inherit_file_descriptors(&mut command, &[(source, 3)]);
-    command
-        .args(["-hide_banner", "-loglevel", "error"])
-        .args(input_args)
-        .arg("-i")
-        .arg(input)
-        .args(["-map", &format!("0:s:{index}"), "-f", "webvtt"])
-        .arg("pipe:1")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
     command
 }
 
@@ -3808,74 +3162,12 @@ where
         return true;
     }
 
-    // Ownership is decided before work is deduplicated. "May this playback
-    // start anything" is a question about ordering; "has somebody already
-    // started this exact span" is a question about waste. Answering them in
-    // this order is what stops a storm from leaving a trail of live children.
-    let mut displaced: Option<SessionWindow> = None;
-    let (cancel_rx, guard) = loop {
-        if let Some(mut live) = displaced.take() {
-            drop(live.cancel.take());
-            await_window_settlement(&live.settled).await;
-        }
-        let mut owners = window_owners();
-        if owners.fenced(session, std::time::Instant::now()) {
-            // This playback has ended. A request that read its authority just
-            // before teardown is not entitled to leave an extraction behind it.
-            return false;
-        }
-        match owners.live.get(session) {
-            Some(live)
-                if live.cache_key == cached
-                    && live.anchor_seconds == anchor_seconds
-                    && live.window_seconds == window_seconds =>
-            {
-                // The same destination this playback is already extracting.
-                // Join it; never spawn a second extractor for it.
-                return true;
-            }
-            Some(live) if !later_window_authority(sequence, live.sequence) => {
-                // A different anchor with nothing newer behind it is not
-                // evidence the live flight is wrong, and killing it would turn
-                // an ordinary segment walk into a restart loop.
-                return false;
-            }
-            Some(_) => {
-                // Newer ordering fact, different destination. Take the slot
-                // out of the registry now so nothing else adopts it, then wait
-                // for the real producer to settle outside this lock.
-                displaced = owners.live.remove(session);
-                continue;
-            }
-            None => {}
-        }
-        let id = next_window_flight_id();
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        let settled = Arc::new(tokio::sync::Semaphore::new(0));
-        owners.live.insert(
-            session.to_owned(),
-            SessionWindow {
-                id,
-                cache_key: cached.clone(),
-                sequence,
-                anchor_seconds,
-                window_seconds,
-                cancel: Some(cancel_tx),
-                settled: Arc::clone(&settled),
-            },
-        );
-        // Constructed under the same lock that installed the slot, so from
-        // here on there is no path — return, panic or task drop — that leaves
-        // the slot claimed or a waiter parked.
-        break (
-            cancel_rx,
-            WindowFlightGuard {
-                session: session.to_owned(),
-                id,
-                settled,
-            },
-        );
-    };
+    let (cancel_rx, guard) =
+        match claim_window(session, sequence, &cached, anchor_seconds, window_seconds) {
+            WindowClaim::Declined => return false,
+            WindowClaim::Joined => return true,
+            WindowClaim::Started { cancel, guard } => (cancel, guard),
+        };
 
     // Cross-session dedup underneath the per-playback slot: a different
     // playback already extracting this exact span is work to join rather than
@@ -3889,19 +3181,11 @@ where
     let dir_owned = dir.to_owned();
     let file_owned = file.clone();
     let window = bounded_window_seconds(window_seconds);
-    let counted_session = session.to_owned();
     tokio::spawn(async move {
         // Moved in so the slot outlives exactly this task and no longer.
         let _guard = guard;
         #[cfg(test)]
-        {
-            let mut owners = window_owners();
-            let counts = owners.flights.entry(counted_session).or_insert((0, 0));
-            counts.0 += 1;
-            counts.1 = counts.1.max(counts.0);
-        }
-        #[cfg(not(test))]
-        let _ = counted_session;
+        _guard.mark_started();
         let _ = ensure_window_owned(
             cached.clone(),
             &dir_owned,
@@ -3917,20 +3201,6 @@ where
         warmups().lock().await.remove(&cached);
     });
     true
-}
-
-/// The window flight a playback owns right now: its anchor, its span and the
-/// control sequence that justified it.
-///
-/// The acceptance needs to say *which* target the surviving producer carries,
-/// not merely that one survived, and that fact lives in this registry rather
-/// than in anything the HTTP boundary returns.
-#[cfg(test)]
-pub(crate) fn owned_window_for_test(session: &str) -> Option<(i64, i64, Option<u64>)> {
-    window_owners()
-        .live
-        .get(session)
-        .map(|live| (live.anchor_seconds, live.window_seconds, live.sequence))
 }
 
 /// Memo a whole-track extraction failure, as a real one would.
@@ -3955,25 +3225,6 @@ pub(crate) async fn remember_whole_track_failure_for_test(
 #[cfg(test)]
 pub(crate) async fn forget_whole_track_failure_for_test(dir: &Path, file: &MediaFile, index: i64) {
     forget_failure(&vtt_path(dir, file, index)).await;
-}
-
-/// Lift the post-release fence so a test can reuse a session id it just ended.
-#[cfg(test)]
-pub(crate) fn clear_release_fence_for_test(session: &str) {
-    window_owners().released.remove(session);
-}
-
-/// The most window flights this playback ever had alive at one time.
-///
-/// The whole point of waiting for a displaced flight to settle rather than
-/// dropping its handle is that this can never exceed one.
-#[cfg(test)]
-pub(crate) fn peak_window_flights_for_test(session: &str) -> usize {
-    window_owners()
-        .flights
-        .get(session)
-        .map(|counts| counts.1)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -4357,33 +3608,6 @@ pub(crate) async fn evict_playback_sidecar(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error),
     }
-}
-
-/// Whether a cache entry is a window sidecar rather than a whole-track one.
-///
-/// Keyed on the shape [`vtt_window_name`] writes — `-w{anchor}-{span}.vtt` —
-/// which a whole-track name cannot produce: its own trailing field is the
-/// source mtime, with no `w` prefix and one fewer separator.
-fn is_window_name(name: &str) -> bool {
-    name.strip_suffix(".vtt")
-        .and_then(|stem| stem.rsplit_once('-'))
-        .and_then(|(head, span)| {
-            span.parse::<i64>().ok()?;
-            head.rsplit_once('-')
-        })
-        .and_then(|(_, anchor)| anchor.strip_prefix('w'))
-        .is_some_and(|anchor| anchor.parse::<i64>().is_ok())
-}
-
-fn whole_name_for_window(name: &str) -> Option<String> {
-    if !is_window_name(name) {
-        return None;
-    }
-    let stem = name.strip_suffix(".vtt")?;
-    let (head, _) = stem.rsplit_once('-')?;
-    let (whole, anchor) = head.rsplit_once('-')?;
-    anchor.strip_prefix('w')?.parse::<i64>().ok()?;
-    Some(format!("{whole}.vtt"))
 }
 
 async fn prune_matching_windows(

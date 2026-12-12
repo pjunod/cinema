@@ -2,6 +2,7 @@
 //!
 //! The move-only guard belongs to the actual read job or child reaper. HTTP
 //! and session registries may retain an observer, but cannot return capacity.
+use crate::source_fence::{self, SourceFence};
 use plurx_core::{
     domain::MediaFile,
     store::{
@@ -168,7 +169,7 @@ pub(crate) struct SourceRequest {
 /// quiescence is inferred from a syscall permission or elapsed lease.
 #[cfg(target_os = "linux")]
 pub(crate) struct SourceChildReadBudget {
-    _source: crate::fragment_index_cluster::SourceFence,
+    _source: SourceFence,
     custody: SourceCustody,
     budget: tokio::sync::Mutex<(Option<SourceServiceGrant>, u64)>,
     pause: Option<plurx_core::process::bounded::SourcePauseController>,
@@ -202,7 +203,7 @@ impl SourceChildReadBudget {
             if observer.rolling_policy() {
                 return Ok(());
             }
-            let now = crate::fragment_index_cluster::unix_ms();
+            let now = source_fence::unix_ms();
             if budget
                 .0
                 .as_ref()
@@ -218,7 +219,7 @@ impl SourceChildReadBudget {
                 budget.1 = budget.1.saturating_add(count as u64);
                 return Ok(());
             }
-            let now = crate::fragment_index_cluster::unix_ms();
+            let now = source_fence::unix_ms();
             if now >= grant.expires_at_ms {
                 continue;
             }
@@ -394,7 +395,7 @@ impl SourceRequest {
         held: &std::fs::File,
         attempt: &str,
     ) -> Result<Arc<SourceChildReadBudget>, String> {
-        let source = crate::fragment_index_cluster::SourceFence::clone_current_held(held)?;
+        let source = SourceFence::clone_current_held(held)?;
         let custody = self
             .object_version(source.object_version())
             .register(attempt)
@@ -472,7 +473,7 @@ impl SourceRequest {
     /// Registration and exact activation form the start barrier. Neither
     /// waits for another reader's physical pause/reap, whose old charge remains.
     pub(crate) async fn register(&self, attempt: impl ToString) -> Result<SourceCustody, String> {
-        let now = crate::fragment_index_cluster::unix_ms();
+        let now = source_fence::unix_ms();
         let mut owner = self.owner.clone();
         owner.owner_id = uuid::Uuid::new_v4().to_string();
         owner.producer_attempt = attempt.to_string();
@@ -620,8 +621,7 @@ impl SourceObserver {
             .await
     }
     pub(crate) async fn refill(&self) -> Result<(), String> {
-        let mut projection =
-            ForegroundSourceProjection::startup(crate::fragment_index_cluster::unix_ms());
+        let mut projection = ForegroundSourceProjection::startup(source_fence::unix_ms());
         projection.phase = ForegroundSourcePhase::Refill;
         self.project(projection).await?;
         self.reads
@@ -661,7 +661,7 @@ impl SourceObserver {
         self.reads
             .sharing
             .store(sharing, std::sync::atomic::Ordering::SeqCst);
-        let now = crate::fragment_index_cluster::unix_ms();
+        let now = source_fence::unix_ms();
         let mut projection = ForegroundSourceProjection::startup(now);
         projection.phase = if sharing {
             ForegroundSourcePhase::Sharing
@@ -729,8 +729,7 @@ impl SourceObserver {
         &self,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
         let response = (!self.rolling_policy()).then(|| {
-            let mut projection =
-                ForegroundSourceProjection::startup(crate::fragment_index_cluster::unix_ms());
+            let mut projection = ForegroundSourceProjection::startup(source_fence::unix_ms());
             projection.phase = ForegroundSourcePhase::Refill;
             self.begin_projection(projection)
         });
@@ -765,7 +764,7 @@ impl SourceObserver {
         self.startup_burst_bytes
     }
     pub(crate) async fn transfer_epoch(&self) -> Result<SourceServiceGrant, String> {
-        let now = crate::fragment_index_cluster::unix_ms();
+        let now = source_fence::unix_ms();
         let grant = SourceServiceGrant {
             epoch_id: u64::try_from(now / SERVICE_EPOCH_MS).unwrap_or(0),
             starts_at_ms: (now / SERVICE_EPOCH_MS) * SERVICE_EPOCH_MS,
@@ -799,7 +798,7 @@ impl SourceObserver {
     /// Call only after the read join and all prefetch have settled. Holding
     /// buffered materialized output alone does not spend source occupancy.
     pub(crate) async fn idle(&self) -> Result<(), String> {
-        let now = crate::fragment_index_cluster::unix_ms();
+        let now = source_fence::unix_ms();
         let mut projection = ForegroundSourceProjection::startup(now);
         projection.phase = ForegroundSourcePhase::SourceIdle;
         projection.source_quiescent = true;
@@ -841,14 +840,13 @@ async fn run_owner(
     mut commands: mpsc::UnboundedReceiver<Command>,
     reads: Arc<ReadActivity>,
 ) {
-    let mut projection =
-        ForegroundSourceProjection::startup(crate::fragment_index_cluster::unix_ms());
+    let mut projection = ForegroundSourceProjection::startup(source_fence::unix_ms());
     let mut published_projection = projection.clone();
     let mut version = 0_u64;
     let mut cleanup_pending = false;
     let mut release_pending = false;
     let mut first_read_promoted = false;
-    let mut last_publication_ms = crate::fragment_index_cluster::unix_ms();
+    let mut last_publication_ms = source_fence::unix_ms();
     let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(5));
     heartbeat.tick().await;
     loop {
@@ -857,7 +855,7 @@ async fn run_owner(
                 Some(Command::Settled)=>{release_pending=true;cleanup_pending=true;None},
                 Some(Command::CleanupPending)=>{cleanup_pending=true;None},
                 Some(Command::Project(next,reply)) if !cleanup_pending=>{
-                    let now=crate::fragment_index_cluster::unix_ms();
+                    let now=source_fence::unix_ms();
                     if next.phase==published_projection.phase && next.source_quiescent==published_projection.source_quiescent
                         && next.transfer_grant.as_ref().map(|grant|grant.epoch_id)==published_projection.transfer_grant.as_ref().map(|grant|grant.epoch_id)
                         && now.saturating_sub(last_publication_ms)<SERVICE_EPOCH_MS {
@@ -875,7 +873,7 @@ async fn run_owner(
                 if first_read_promoted||cleanup_pending||reads.rolling.load(std::sync::atomic::Ordering::SeqCst) {continue;}
                 first_read_promoted=true;
                 if projection.phase!=ForegroundSourcePhase::Startup {continue;}
-                let now=crate::fragment_index_cluster::unix_ms();
+                let now=source_fence::unix_ms();
                 projection=ForegroundSourceProjection::startup(now);
                 projection.phase=ForegroundSourcePhase::TransferService;
                 let foreground=reads.foreground_bytes.load(std::sync::atomic::Ordering::SeqCst).max(BACKGROUND_QUANTUM*2);
@@ -887,7 +885,7 @@ async fn run_owner(
             },
             _=heartbeat.tick()=>None,
         };
-        let now = crate::fragment_index_cluster::unix_ms();
+        let now = source_fence::unix_ms();
         if release_pending {
             // The reader joined: delete the playback lease now. A failed
             // delete retries on the next tick; the lease frees at its expiry.
@@ -982,7 +980,7 @@ async fn run_owner(
 /// its waiter, so disconnect cannot return source credit before the read join.
 #[cfg(not(target_os = "linux"))]
 struct DirectReader {
-    source: std::sync::Mutex<crate::fragment_index_cluster::SourceFence>,
+    source: std::sync::Mutex<SourceFence>,
     _custody: SourceCustody,
 }
 /// The existing transfer lease for an already-admitted direct reader.
@@ -1029,7 +1027,7 @@ impl DirectTransfer {
         &mut self,
         max: usize,
     ) -> std::io::Result<(usize, DirectTransferRead)> {
-        let now = crate::fragment_index_cluster::unix_ms();
+        let now = source_fence::unix_ms();
         if self.used >= self.grant.foreground_bytes && now < self.grant.expires_at_ms {
             self.observer.idle().await.map_err(std::io::Error::other)?;
             tokio::time::sleep(std::time::Duration::from_millis(
@@ -1038,7 +1036,7 @@ impl DirectTransfer {
             .await;
         }
         if self.used >= self.grant.foreground_bytes
-            || crate::fragment_index_cluster::unix_ms() >= self.grant.expires_at_ms
+            || source_fence::unix_ms() >= self.grant.expires_at_ms
         {
             self.observer
                 .refill()
@@ -1074,7 +1072,7 @@ impl DirectTransfer {
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) async fn file_body(
-    source: crate::fragment_index_cluster::SourceFence,
+    source: SourceFence,
     start: u64,
     len: u64,
     request: SourceRequest,
@@ -1102,7 +1100,7 @@ pub(crate) async fn file_body(
                 return Ok::<_, std::io::Error>(None);
             }
             if let Some(current) = &grant {
-                let now = crate::fragment_index_cluster::unix_ms();
+                let now = source_fence::unix_ms();
                 if used >= current.foreground_bytes && now < current.expires_at_ms {
                     // No source read remains outstanding: yield the finite
                     // background quantum rather than holding startup forever.
@@ -1113,7 +1111,7 @@ pub(crate) async fn file_body(
                     .await;
                 }
                 if used >= current.foreground_bytes
-                    || crate::fragment_index_cluster::unix_ms() >= current.expires_at_ms
+                    || source_fence::unix_ms() >= current.expires_at_ms
                 {
                     observer.refill().await.map_err(std::io::Error::other)?;
                     grant = Some(

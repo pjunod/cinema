@@ -1,6 +1,11 @@
 //! Split-track projection for an already-authored rolling copy.
 
 use plurx_core::fmp4::{self, Init};
+use plurx_core::transcode::CopyVideoOptions;
+
+mod presentation;
+
+pub use presentation::{init_object_name, is_init_object, RollingHlsLayout};
 
 pub fn selected_split_eac3_channels(
     delivery: &plurx_core::playback::audio::AudioDelivery,
@@ -188,4 +193,26 @@ pub fn native_fel_windows(
         first += count;
     }
     Ok(entries)
+}
+
+/// Rolling copies retain HEVC parameter sets by default, avoiding deletion
+/// without a whole-film stability proof. An incomplete dvh1 muxer claim is the
+/// narrow exception: copyseg proves every sample against the repaired init
+/// before buffering it, then strips only identical definitions. A contradiction
+/// terminates that stream before the unsafe fragment can be published.
+/// Non-HEVC sources and VOD's whole-source admission are unaffected.
+pub fn rolling_copy_video_options(
+    file: &plurx_core::domain::MediaFile,
+    probe_json: Option<&str>,
+    have_dovi: bool,
+    preserve_dolby_vision: bool,
+    convert_dolby_vision: bool,
+) -> CopyVideoOptions {
+    let options = CopyVideoOptions::from_probe(file, probe_json, have_dovi, preserve_dolby_vision)
+        .with_dolby_vision_conversion(convert_dolby_vision);
+    if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
+        options.with_parameter_set_retention(true)
+    } else {
+        options
+    }
 }
