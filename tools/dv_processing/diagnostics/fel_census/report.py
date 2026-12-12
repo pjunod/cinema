@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 
-MISSING_EL_FIX = "239b7cdc33d400d0bbffe9c747e641418e3dabb2"
+MISSING_EL_FIX = "10b01c7fdbfbf86044564dab495600bdb42cc224"
 PAIRING_PREFIX = "dv_el_pairing_refused:"
 MISSING_EL = "missing enhancement-layer picture in coded AU"
 TIMING_MISMATCH = "unmatched or ambiguous BL/EL PTS/duration"

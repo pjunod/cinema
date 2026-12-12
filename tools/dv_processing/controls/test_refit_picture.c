@@ -21,6 +21,9 @@ int main(void) {
     assert(!refit_missing_el(au, n, width));
     n += append(au + n, width, el_pps, sizeof el_pps);
     assert(!refit_missing_el(au, n, width));
+    const uint8_t reserved[] = {20, 1, 0x80};
+    size_t extra = append(au + n, width, reserved, sizeof reserved);
+    assert(!refit_missing_el(au, n + extra, width));
     n += append(au + n, width, bl, sizeof bl);
     assert(refit_missing_el(au, n, width));
     assert(!refit_missing_el(au, n - 1, width));

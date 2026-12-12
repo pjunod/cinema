@@ -78,7 +78,7 @@ pub(crate) const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// generic decode error; every run that completes prints the same lines.
 #[cfg(test)]
 pub(crate) const REFIT_MODE_SOURCES: &str =
-    "f4c76b957af667986abe36932c1817a1621107c5952823622eeaab7ba0af3bee";
+    "0dd7ac770d4b04bb2cf055cac111a9b1168608c91ae62c3ec7811f7d5f9d3ecf";
 
 /// The version of the picture a FEL qualification measures: the
 /// `pq-bilinear` reconstruction `segment_decode_render` exports and the

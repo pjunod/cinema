@@ -25,6 +25,8 @@ static inline bool refit_missing_el(const uint8_t *p, size_t size, unsigned widt
       return false;
     unsigned type = p[0] >> 1;
     if (type < 32) {
+      if ((type > 9 && type < 16) || type > 21)
+        return false;  // Reserved VCL type.
       if (n < 3 || (!bl && !(p[2] & 128)))
         return false;
       bl += (p[2] & 128) != 0;
