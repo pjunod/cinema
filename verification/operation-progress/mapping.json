@@ -11,7 +11,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "b9c19342baaa45cc9c366a1fe8cef58059e1a0a33bd6db25033b3f69762feb9e"
+        "item_sha256": "01acab0a25fe417dea3b89c0109629c4167482597ebf0e132c05d230c0acbdc9"
       },
       {
         "table": "02 claim ambiguity deadline",
@@ -531,7 +531,7 @@
         "anchor": "async fn library_candidate_readiness(",
         "scope": "item",
         "item": "fn library_candidate_readiness",
-        "item_sha256": "817dc56bd7d416aefccf4498b2967a36a771ba569873401ca65a8ebd15ca0515"
+        "item_sha256": "1ad680d8f565a0f218ad8aee8306f4cbc28e1d13f89326b7b8780defa365f7f8"
       },
       {
         "table": "same-file dependency of claim_library: background_jobs.rs fn library_candidates",

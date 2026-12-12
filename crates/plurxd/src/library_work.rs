@@ -1860,7 +1860,7 @@ mod tests {
         crate::background_jobs::advertise_library_successors(
             store.as_ref(),
             jobs.job_authority.as_ref(),
-            &transcode,
+            transcode.as_ref(),
             jobs.coordinator.node_id(),
             &jobs.library_readiness,
         )

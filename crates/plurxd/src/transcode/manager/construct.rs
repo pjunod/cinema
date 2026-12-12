@@ -8,6 +8,56 @@ impl Drop for HeavyTurnWait<'_> {
     }
 }
 
+impl crate::background_jobs::BackgroundAdmission for TranscodeManager {
+    type Permit = PretranscodeAdmission;
+    type Fence = PretranscodeFence;
+
+    async fn admit_pretranscode(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        target_height: i64,
+    ) -> Result<Option<Self::Permit>, String> {
+        self.admit_pretranscode(file, target_height).await
+    }
+
+    fn fence_pretranscode(
+        job: plurx_core::domain::PretranscodeJob,
+        durable: crate::background_jobs::JobFence,
+        admission: Self::Permit,
+        original_claim: plurx_core::store::background_jobs::JobToken,
+    ) -> Self::Fence {
+        PretranscodeFence::new(job, durable, admission, original_claim)
+    }
+
+    fn admit_encoded_preparation(&self) -> Option<EncodedPreparationAdmission> {
+        self.admit_encoded_preparation()
+    }
+
+    async fn admit_fragment(&self) -> Option<FragmentAdmission> {
+        self.admit_fragment().await
+    }
+
+    async fn admit_interactive_library(&self) -> Option<FragmentAdmission> {
+        self.admit_interactive_library().await
+    }
+
+    async fn admit_targeted_probe(&self) -> Option<FragmentAdmission> {
+        self.admit_targeted_probe().await
+    }
+
+    fn background_worker_in_use(&self) -> bool {
+        self.background_worker_in_use()
+    }
+
+    fn background_yield_reason(&self) -> Option<&'static str> {
+        self.background_yield_reason()
+    }
+
+    fn fragment_worker_may_start(&self) -> bool {
+        self.fragment_worker_may_start()
+    }
+}
+
 impl TranscodeManager {
     /// A predecessor's accepted typed control platform. First play has none.
     pub(crate) async fn refit_platform_for_session(
