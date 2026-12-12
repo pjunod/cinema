@@ -1,0 +1,7 @@
+[[fixes]]
+id = "linux-player.rolling-continuity"
+commits = ["cda58d8ea774a6b2fc965e8e850904d09388f61c"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = 'status.get("producer_state") == "complete"'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_failed_producer_near_end_does_not_advance(self):"
