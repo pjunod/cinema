@@ -1,7 +1,15 @@
 //! Real SQLite-backed diagnostic snapshot ownership and retention regressions.
 use super::*;
 use crate::dirs::Dirs;
+use crate::http::{
+    diagnostics::{capabilities, create, eligible, erase, peer, read},
+    extract::AuthUser,
+};
 use crate::state::AppState;
+use axum::{
+    extract::{Path, State},
+    http::Method,
+};
 use plurx_core::{
     domain::MediaSessionActivation, playback_principal::PlaybackPrincipal, store::SqliteStore,
 };

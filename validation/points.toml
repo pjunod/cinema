@@ -955,6 +955,7 @@ paths = [
   "crates/plurxd/src/transcode.rs",
   "crates/plurxd/src/state/transcode_deps.rs",
   "crates/plurxd/src/transcode/**",
+  "crates/plurxd/src/session_correlation.rs",
   "crates/plurxd/src/fragment_index_cluster.rs",
   "crates/plurxd/src/subtitle_names.rs",
   "crates/plurxd/fixtures/macos-processing/**",
@@ -1086,6 +1087,7 @@ paths = [
   "crates/plurxd/src/subtitle_names.rs",
   "crates/plurxd/src/state/transcode_deps.rs",
   "crates/plurxd/src/transcode/**",
+  "crates/plurxd/src/session_correlation.rs",
   "crates/plurxd/src/fragment_index_cluster.rs",
 ]
 checks = ["rust-gate", "rust-gate-ci", "cluster-auth", "security-boundaries"]
@@ -1445,6 +1447,7 @@ paths = [
   "crates/plurxd/src/pipeprobe/**",
   "crates/plurxd/src/state/transcode_deps.rs",
   "crates/plurxd/src/transcode/**",
+  "crates/plurxd/src/session_correlation.rs",
   "crates/plurxd/src/subtitle_names.rs",
   "crates/plurxd/src/source_custody.rs",
   "crates/plurxd/src/source_custody/**",
@@ -2197,7 +2200,7 @@ timeout_seconds = 600
 id = "diagnostics.reports"
 title = "Bounded private incident reports"
 contract = "Diagnostic reports use a closed schema and bounded archives without playback authority or secret fields."
-paths = ["crates/plurx-core/src/diagnostics.rs", "crates/plurx-core/examples/diagnostic-inspect.rs", "crates/plurx-core/tests/fixtures/diagnostics-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-events-v1.json", "tests/web/diagnostics-support-browser.cjs", "crates/plurxd/src/web/core/diagnostics-wire.js", "tests/web/diagnostics-wire.test.js", "tests/web/diagnostics-recorder.test.js", "crates/plurxd/src/web/core/diagnostics-*.js", "crates/plurxd/src/web/pages/diagnostics.js", "scripts/remote-diagnostics-status", "crates/plurxd/src/diagnostics.rs", "crates/plurxd/src/diagnostics_snapshot_tests.rs", "crates/plurxd/src/diagnostics_delivery.rs", "crates/plurxd/src/http/diagnostics_delivery.rs", "crates/plurx-support/**", "clients/apple/Sources/Diagnostic*.swift", "clients/apple/Tests/Diagnostic*.swift", "clients/android/app/src/main/java/tv/plurx/app/diagnostics/Diagnostic*.kt", "clients/android/app/src/test/java/tv/plurx/app/diagnostics/Diagnostic*.kt"]
+paths = ["crates/plurx-core/src/diagnostics.rs", "crates/plurx-core/examples/diagnostic-inspect.rs", "crates/plurx-core/tests/fixtures/diagnostics-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-events-v1.json", "tests/web/diagnostics-support-browser.cjs", "crates/plurxd/src/web/core/diagnostics-wire.js", "tests/web/diagnostics-wire.test.js", "tests/web/diagnostics-recorder.test.js", "crates/plurxd/src/web/core/diagnostics-*.js", "crates/plurxd/src/web/pages/diagnostics.js", "scripts/remote-diagnostics-status", "crates/plurxd/src/diagnostics.rs", "crates/plurxd/src/http/diagnostics.rs", "crates/plurxd/src/session_correlation.rs", "crates/plurxd/src/diagnostics_snapshot_tests.rs", "crates/plurxd/src/diagnostics_delivery.rs", "crates/plurxd/src/http/diagnostics_delivery.rs", "crates/plurx-support/**", "clients/apple/Sources/Diagnostic*.swift", "clients/apple/Tests/Diagnostic*.swift", "clients/android/app/src/main/java/tv/plurx/app/diagnostics/Diagnostic*.kt", "clients/android/app/src/test/java/tv/plurx/app/diagnostics/Diagnostic*.kt"]
 checks = ["diagnostics-contract", "rust-gate"]
 
 [[points]]

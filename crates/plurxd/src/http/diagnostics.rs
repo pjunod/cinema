@@ -1,0 +1,88 @@
+//! HTTP extraction and peer authorization for diagnostic snapshots.
+use crate::{
+    diagnostics::{self, SnapshotDeps, SnapshotTranscode, PEER_PATH},
+    http::extract::AuthUser,
+    state::AppState,
+};
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, Method, StatusCode},
+    response::Response,
+    routing::{get, post},
+    Router,
+};
+
+#[async_trait::async_trait]
+impl SnapshotTranscode for crate::transcode::TranscodeManager {
+    async fn usage(&self) -> ((usize, usize), usize) {
+        (self.hardware_slots().await, self.active_sessions().await)
+    }
+}
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .without_v07_checks()
+        .route("/api/v1/diagnostics/capabilities", get(capabilities))
+        .route("/api/v1/diagnostics/snapshots", post(create))
+        .route(
+            "/api/v1/diagnostics/snapshots/{id}",
+            get(read).delete(erase),
+        )
+        .route(PEER_PATH, post(peer))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+}
+pub(crate) fn eligible(method: &Method, path: &str) -> bool {
+    (method == Method::GET && path == "/api/v1/diagnostics/capabilities")
+        || (path == "/api/v1/diagnostics/snapshots" && method == Method::POST)
+        || (path.starts_with("/api/v1/diagnostics/snapshots/")
+            && (method == Method::GET || method == Method::DELETE))
+        || (path == PEER_PATH && method == Method::POST)
+}
+
+pub(crate) async fn capabilities(State(state): State<AppState>) -> Response {
+    diagnostics::snapshot_capabilities(crate::telemetry::diagnostics(state.store.clone()))
+}
+
+pub(crate) async fn create(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    diagnostics::create_snapshot(
+        user,
+        SnapshotDeps {
+            store: state.store.clone(),
+            cluster: state.cluster.clone(),
+            node_id: state.node_id.clone(),
+            shutdown: state.shutdown.clone(),
+            transcode: state.transcode.clone(),
+        },
+        body,
+    )
+}
+
+pub(crate) async fn read(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
+    diagnostics::read_snapshot(user, crate::telemetry::diagnostics(state.store.clone()), id)
+}
+
+pub(crate) async fn erase(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, StatusCode> {
+    diagnostics::erase_snapshot(user, crate::telemetry::diagnostics(state.store.clone()), id)
+}
+
+pub(crate) async fn peer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    crate::http::internal_media::authorize(&state, &headers, "POST", PEER_PATH, &body).await?;
+    diagnostics::peer_snapshot(state.store.clone(), &state.cluster, headers, body).await
+}
