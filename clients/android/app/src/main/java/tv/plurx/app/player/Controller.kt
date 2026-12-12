@@ -819,14 +819,28 @@ class Controller internal constructor(
     private val progressiveTransport: Boolean
         get() = recipeOwnership.attachedTransport == PlaybackMediaTransport.ProgressiveRemux
 
+    /** The `stream=` id of the latest progressive remux open; a fresh one per open. */
+    private var progressiveStreamIdState: String? by mutableStateOf(null)
+
+    /**
+     * The open progressive remux's own `stream=` id, which keys its
+     * `/stream/{id}/status` and the description of what it sends. Null on any
+     * other transport.
+     */
+    val progressiveStreamId: String?
+        get() = progressiveStreamIdState?.takeIf { progressiveTransport }
+
     var encoder: String? = null
         private set
 
-    var sessionStatus: PlaybackSessionStatus? by mutableStateOf(null)
-        private set
-    private var sessionStatusObservedAtMs: Long? by mutableStateOf(null)
+    /** The status poll's latest answer, and whether the last request failed (design §2.7). */
+    internal val serverStatus = ServerStatusSample(::monotonicNowMs)
+    val sessionStatus: PlaybackSessionStatus?
+        get() = serverStatus.status
+    private val sessionStatusObservedAtMs: Long?
+        get() = serverStatus.observedAtMs
     val sessionStatusAgeMs: Long?
-        get() = sessionStatusObservedAtMs?.let { (monotonicNowMs() - it).coerceAtLeast(0) }
+        get() = serverStatus.ageMs
     val presentationProgressAgeMs: Long?
         get() = openStallTracker.progressAgeMs(monotonicNowMs())
     val currentSessionId: String? get() = sessionId
@@ -3639,8 +3653,7 @@ class Controller internal constructor(
      */
     private fun startStatusPolling(polledSessionId: String) {
         statusPollingJob?.cancel()
-        sessionStatus = null
-        sessionStatusObservedAtMs = null
+        serverStatus.begin(polledSessionId)
         statusPollingJob = scope.launch {
             // Report the first failed sample once. A closed panel uses a
             // bounded ten-second interval; visible readers keep two seconds.
@@ -3661,13 +3674,17 @@ class Controller internal constructor(
                             }
                         }
                     }
-                    sessionStatus = observed
-                    sessionStatusObservedAtMs = monotonicNowMs()
+                    serverStatus.answered(polledSessionId, observed)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (_: Exception) {
                     // Keep the last real sample. A completed session may
                     // disappear before the player finishes its buffered tail.
                     // The picture is untouched either way, so the surface is
-                    // too — but the stats stopping is worth one line.
+                    // too — but the stats stopping is worth one line, and the
+                    // panel draws the sample's age and the failure at once.
+                    if (!isActive || sessionId != polledSessionId) return@launch
+                    serverStatus.failedRequest(polledSessionId)
                     if (!reportedFailure) {
                         reportedFailure = true
                         surfaceOwner.logOnly(
@@ -3686,11 +3703,13 @@ class Controller internal constructor(
     private fun clearStatusPolling() {
         statusPollingJob?.cancel()
         statusPollingJob = null
-        sessionStatus = null
-        sessionStatusObservedAtMs = null
+        serverStatus.begin(null)
     }
 
     private fun remuxUri(ms: Long): String = progressiveRemuxUri(
+        // Each open is a new remux process, so it gets its own id, as the web
+        // player's remuxUrl does; only this parameter is added to the request.
+        streamId = java.util.UUID.randomUUID().toString().also { progressiveStreamIdState = it },
         plannedUrl = if (plan.mode == "direct") {
             Session.url(fileContext.path("stream.mp4"))
         } else {
@@ -6316,8 +6335,7 @@ class Controller internal constructor(
         // status poll started above refills both within a couple of seconds;
         // until it does, no answer is better than the predecessor's.
         encoder = null
-        sessionStatus = null
-        sessionStatusObservedAtMs = null
+        serverStatus.clearSample()
         establishedPlayback = false
         runCatching {
             playbackTelemetry.report(event = "prepared_transport_adopted", level = "info",
@@ -6479,8 +6497,7 @@ class Controller internal constructor(
         encoder = predecessor.encoder
         establishedPlayback = predecessor.establishedPlayback
         predecessor.sessionId?.let(::startStatusPolling) ?: clearStatusPolling()
-        sessionStatus = predecessor.sessionStatus
-        sessionStatusObservedAtMs = predecessor.sessionStatusObservedAtMs
+        serverStatus.restore(predecessor.sessionStatus, predecessor.sessionStatusObservedAtMs)
         // Viewer controls keep their latest values across media rollback.
         // ON_STOP still suppresses output without replacing standing Play intent.
         predecessor.player.volume = failedSuccessor.volume

@@ -90,6 +90,8 @@ data class LiveTvPlayerState(
     val guide: LiveTvGuide? = null,
     val watching: LiveTvChannel? = null,
     val status: LiveTvStatus? = null,
+    /** The session [status] was read for; playback info checks `sent_stream` against it. */
+    val statusSession: String? = null,
 )
 
 /** Dedicated live player: no VOD controller, watch progress, queue or timeline. */
@@ -404,6 +406,7 @@ class LiveTvPlayer private constructor(context: Context) {
                             val current = mutableState.value
                             mutableState.value = current.copy(
                                 status = status,
+                                statusSession = started.session_id,
                                 watching = observed?.takeIf { it.id == current.watching?.id }
                                     ?: current.watching,
                                 channels = if (observed == null) current.channels else current.channels.map {

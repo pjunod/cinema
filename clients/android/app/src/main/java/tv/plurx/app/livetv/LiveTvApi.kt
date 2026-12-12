@@ -317,6 +317,8 @@ data class LiveTvStatus(
     val output_height: Int? = null,
     val signal: LiveTvSignal? = null,
     val delivery: LiveTvDelivery? = null,
+    /** What the session sends (docs/API.md §9.7); read with [tv.plurx.app.data.SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 @Serializable

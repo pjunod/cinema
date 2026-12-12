@@ -8,12 +8,23 @@ import tv.plurx.app.remote.*
 import kotlinx.serialization.json.*
 import java.util.UUID
 
-import tv.plurx.app.player.PlaybackInfoPanel
-import tv.plurx.app.player.PlaybackInfoFact
-import tv.plurx.app.player.PlaybackStatsMode
+import tv.plurx.app.data.SentStream
+import tv.plurx.app.player.InfoPage
+import tv.plurx.app.player.InfoPhase
+import tv.plurx.app.player.LiveReadings
+import tv.plurx.app.player.PlaybackInfo
+import tv.plurx.app.player.PlaybackInfoDetails
+import tv.plurx.app.player.PlaybackInfoHost
+import tv.plurx.app.player.PlaybackInfoNavigator
+import tv.plurx.app.player.PlaybackInfoSheetContent
+import tv.plurx.app.player.PlaybackStatsStrip
+import tv.plurx.app.player.SessionKind
+import tv.plurx.app.player.SourceAudioTrack
+import tv.plurx.app.player.SourcePicture
+import tv.plurx.app.player.audioLabel
+import tv.plurx.app.player.buildPlaybackInfo
 import tv.plurx.app.player.pictureReadings
-import tv.plurx.app.player.playerStateLabel
-import tv.plurx.app.player.playbackInfoExplanation
+import tv.plurx.app.player.videoFramesSummary
 
 import android.Manifest
 import android.app.PictureInPictureParams
@@ -164,6 +175,8 @@ fun LiveTvScreen(
     var overlayVisible by remember { mutableStateOf(true) }
     var temporaryGuide by remember { mutableStateOf(false) }
     var showingInfo by remember { mutableStateOf(false) }
+    // The stats strip is pinned for the channel being watched only.
+    var liveStripPinned by remember { mutableStateOf(false) }
     var showingCaptions by remember { mutableStateOf(false) }
     var showingMore by remember { mutableStateOf(false) }
     var lastInteraction by remember { mutableIntStateOf(0) }
@@ -173,6 +186,10 @@ fun LiveTvScreen(
     val backFocus = remember { FocusRequester() }
     val formFactor = currentFormFactor()
     val television = formFactor == FormFactor.Television
+    val liveInfo = state.watching?.takeIf { showingInfo || liveStripPinned }?.let { channel ->
+        rememberLiveTvPlaybackInfo(channel, state.status, state.statusSession, controller.player, state.paused)
+    }
+    LaunchedEffect(state.watching?.id) { liveStripPinned = false }
     // Full screen and picture-in-picture are full-bleed video: the shell hides
     // its chrome and inset, and the system bars hide, while either holds.
     tv.plurx.app.ui.ImmersiveSurface(active = fullscreen || isInPip)
@@ -841,6 +858,20 @@ fun LiveTvScreen(
                         },
                         onStop = { controller.stop(); fullscreen = false },
                         onLeave = { controller.stop(); onBack() },
+                        info = liveInfo,
+                        stripPinned = liveStripPinned,
+                        onToggleStrip = { liveStripPinned = !liveStripPinned },
+                        onPin = { liveStripPinned = true; showingInfo = false; lastInteraction += 1 },
+                    )
+                }
+                // The pinned strip, for this channel only; on a phone the open sheet replaces it.
+                if (fullscreen && !isInPip && liveStripPinned && liveInfo != null &&
+                    !(showingInfo && !television)
+                ) {
+                    PlaybackStatsStrip(
+                        info = liveInfo,
+                        onExpand = { showingInfo = true; overlayVisible = true; lastInteraction += 1 },
+                        onClose = { liveStripPinned = false },
                     )
                 }
             }
@@ -1110,13 +1141,19 @@ fun LiveTvScreen(
         }
     }
     LaunchedEffect(controller.player) { showingCaptions = false }
-    if (showingInfo && !fullscreen) {
-        ModalBottomSheet(onDismissRequest = { showingInfo = false }) {
-            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Text("Stream info", style = MaterialTheme.typography.titleMedium)
-                state.watching?.let { LiveTvPlaybackInformation(it, state.status, controller.player, { showingInfo = false }, Modifier.fillMaxWidth().heightIn(max = 760.dp)) }
-                TextButton(onClick = { showingInfo = false }) { Text("Close") }
-            }
+    if (showingInfo && !fullscreen && liveInfo != null) {
+        ModalBottomSheet(
+            onDismissRequest = { showingInfo = false },
+            containerColor = tv.plurx.app.ui.theme.VideoChrome.background,
+        ) {
+            LiveTvPlaybackInformation(
+                liveInfo,
+                onClose = { showingInfo = false },
+                stripPinned = false,
+                onToggleStrip = {},
+                onPin = { showingInfo = false; liveStripPinned = true; fullscreen = true },
+                sheetContent = true,
+            )
         }
     }
 }
@@ -2281,14 +2318,17 @@ private fun LiveTvOverlay(
     onClosePanel: () -> Unit,
     onStop: () -> Unit,
     onLeave: () -> Unit,
+    info: PlaybackInfo? = null,
+    stripPinned: Boolean = false,
+    onToggleStrip: () -> Unit = {},
+    onPin: () -> Unit = {},
 ) {
+    // Closing the panel puts focus back on Info, from any depth (design §3.1).
+    val infoFocus = remember { FocusRequester() }
+    var returnToInfo by remember { mutableStateOf(false) }
     if (showingInfo) {
-        BoxWithConstraints(Modifier.fillMaxSize().padding(20.dp)) {
-            channel?.let {
-                LiveTvPlaybackInformation(it, status, player, onClosePanel,
-                    Modifier.align(Alignment.TopEnd).widthIn(max = 900.dp).fillMaxWidth().heightIn(max = maxHeight))
-            }
-        }
+        returnToInfo = true
+        info?.let { LiveTvPlaybackInformation(it, onClosePanel, stripPinned, onToggleStrip, onPin) }
         return
     }
     val remoteTune = LocalRemoteLiveTune.current
@@ -2301,7 +2341,7 @@ private fun LiveTvOverlay(
     })
     val guideFocus = remember { FocusRequester() }
     val type = LiveTvTypography.current()
-    RequestInitialFocus(guideFocus, enabled = !temporaryGuide && !showingInfo && !moreOpen)
+    RequestInitialFocus(if (returnToInfo) infoFocus else guideFocus, enabled = !temporaryGuide && !showingInfo && !moreOpen)
     Column(
         Modifier
             .fillMaxSize()
@@ -2444,7 +2484,7 @@ private fun LiveTvOverlay(
                 TextButton(modifier = Modifier.remoteAction("live-overlay:stop", "Stop") { onStop(); RemoteOutcome.Applied }, onClick = onStop) {
                     Text("Stop", color = Color.White)
                 }
-                TextButton(onClick = onInfo) { Text("Info", color = Color.White) }
+                TextButton(modifier = Modifier.focusRequester(infoFocus), onClick = { returnToInfo = false; onInfo() }) { Text("Info", color = Color.White) }
                 tv.plurx.app.diagnostics.DiagnosticReportButton(category="playback")
                 TextButton(modifier = Modifier.remoteAction("live-overlay:captions", "Captions") { onCaptions(); RemoteOutcome.Applied }, onClick = onCaptions) { Text("Captions", color = Color.White) }
                 listOf("previous" to previousChannel, "next" to nextChannel).forEach { (direction, candidate) ->
@@ -2535,19 +2575,20 @@ private fun LiveTvPlayerSurface(controller: LiveTvPlayer) {
     )
 }
 
+/**
+ * What the delivery plan and the last observed broadcast say about the
+ * source, and what the attached sample adds. Every member is null (or false)
+ * when nothing reports it: the panel draws no placeholder for it.
+ */
 internal data class LiveTvPictureInfo(
-    val sourceFrame: String,
-    val sourceNote: String,
-    val streamFrame: String,
-    val streamNote: String,
-    val streamPixelAspect: String,
-    val sourcePixelAspect: String,
-    val sourceDisplayAspect: String,
-    val frameComparison: String,
-    val aspectComparison: String,
-    val planConflict: String?,
-    val reason: String,
-    val streamFormat: String,
+    val source: SourcePicture? = null,
+    /** True when [source] comes from the last observed broadcast, not the session's probe. */
+    val sourceObserved: Boolean = false,
+    val sourceAudio: SourceAudioTrack? = null,
+    val streamPixelAspect: String? = null,
+    /** True only when the attached stream's shape was checked against the source and differs. */
+    val shapeDiffers: Boolean = false,
+    val reasons: List<String> = emptyList(),
 )
 
 internal data class LiveTvEligibleVideoSample(
@@ -2575,198 +2616,201 @@ internal fun liveTvPictureInfo(
     attachmentCurrent: Boolean = true,
 ): LiveTvPictureInfo {
     fun dimension(value: Int?): Int? = value?.takeIf { it in 1..16_384 }
-    fun frame(width: Int?, height: Int?): String = when {
-        dimension(width) != null && dimension(height) != null -> "$width×$height"
-        dimension(height) != null -> "Height $height"
-        else -> "Unavailable"
-    }
-    val source = plan?.source
+    val probe = plan?.source
     val observation = channel?.measuredSource?.takeIf { it.observed_at + 1_200 > nowSeconds }
-    val sourceWidth = dimension(source?.width ?: if (source == null) observation?.validVideoWidth else null)
-    val sourceHeight = dimension(source?.height ?: if (source == null) observation?.validVideoHeight else null)
-    val sourceNote = if (source != null) "Source probe" else if (observation != null) "Last observed broadcast" else "Unavailable"
+    val sourceWidth = dimension(probe?.width ?: if (probe == null) observation?.validVideoWidth else null)
+    val sourceHeight = dimension(probe?.height ?: if (probe == null) observation?.validVideoHeight else null)
     val eligible = (if (attachmentCurrent) readAttachedSample() else null)?.let {
         eligibleLiveTvVideoSample(it.width, it.height, it.unappliedRotationDegrees, it.pixelWidthHeightRatio)
     }
-    val streamWidth = dimension(eligible?.width ?: plan?.output?.width)
-    val streamHeight = dimension(eligible?.height ?: plan?.output?.height)
-    val streamNote = if (eligible != null) "Measured stream · decoded/cropped frame" else if (plan != null) "Planned output" else "Unavailable"
-    val ratio = source?.sample_aspect_ratio?.takeIf { Regex("^[1-9][0-9]*:[1-9][0-9]*$").matches(it) }
+    val ratio = probe?.sample_aspect_ratio?.takeIf { Regex("^[1-9][0-9]*:[1-9][0-9]*$").matches(it) }
         ?.split(':')?.let { pieces ->
             val n = pieces[0].toLongOrNull()
             val d = pieces[1].toLongOrNull()
             if (n != null && d != null && n > 0 && d > 0) n to d else null
         }
     fun gcd(a: Long, b: Long): Long { var x = a; var y = b; while (y != 0L) { val next = x % y; x = y; y = next }; return x }
-    val sourceSar = ratio?.let { (n, d) -> val g = gcd(n, d); "${n / g}:${d / g}" } ?: "Unavailable"
+    val sourceSar = ratio?.let { (n, d) -> val g = gcd(n, d); "${n / g}:${d / g}" }
     val sourceDar = if (ratio != null && sourceWidth != null && sourceHeight != null) {
         try {
             val n = Math.multiplyExact(sourceWidth.toLong(), ratio.first)
             val d = Math.multiplyExact(sourceHeight.toLong(), ratio.second)
             val g = gcd(n, d)
             "${n / g}:${d / g}"
-        } catch (_: ArithmeticException) { "Unavailable" }
-    } else "Unavailable"
-    val frameComparison = if (source != null && sourceWidth != null && sourceHeight != null && streamWidth != null && streamHeight != null) {
-        val dw = streamWidth - sourceWidth
-        val dh = streamHeight - sourceHeight
-        val planned = eligible == null
-        when {
-            dw == 0 && dh == 0 -> if (planned) "No resize planned" else "Frame dimensions unchanged"
-            dw <= 0 && dh <= 0 -> if (planned) "Resolution reduction planned" else "Stream resolution reduced"
-            dw >= 0 && dh >= 0 -> if (planned) "Larger frame dimensions planned" else "Stream frame dimensions increased"
-            else -> if (planned) "Frame dimensions change planned" else "Stream frame dimensions changed"
-        }
-    } else "Unavailable"
+        } catch (_: ArithmeticException) { null }
+    } else null
     val sampleSar = eligible?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f }
     val streamSar = when {
-        sampleSar == null -> "Not measured"
+        sampleSar == null -> null
         sampleSar == 1f -> "1:1"
         kotlin.math.abs(sampleSar - 40f / 33f) <= 0.0001f -> "≈40:33"
         kotlin.math.abs(sampleSar - 10f / 11f) <= 0.0001f -> "≈10:11"
         else -> String.format(java.util.Locale.US, "≈%.4f:1", sampleSar)
     }
-    // Media3 videoSize is a decoded/cropped frame. Compare aspect only when
+    // Media3 videoSize is a decoded/cropped frame. Compare shapes only when
     // the attached format establishes that no crop changed its frame basis.
     val compatibleBasis = eligible != null && format?.let {
         it.width == eligible.width && it.height == eligible.height
     } == true
-    val aspectComparison = if (compatibleBasis && sampleSar != null && ratio != null &&
-        sourceWidth != null && sourceHeight != null) {
-        val expectedWidth = eligible!!.height.toDouble() * sourceWidth * ratio.first /
-            (sourceHeight.toDouble() * ratio.second)
-        val observedWidth = eligible.width.toDouble() * sampleSar
-        if (expectedWidth.isFinite() && observedWidth.isFinite()) {
-            if (observedWidth >= kotlin.math.floor(expectedWidth) && observedWidth <= kotlin.math.ceil(expectedWidth))
-                "Stream aspect agrees with source"
-            else "Stream aspect differs from source"
-        } else "Not verified"
-    } else "Not verified"
-    val reasons = LinkedHashMap<String, String>()
-    plan?.reasons?.forEach { item ->
-        val explanation = item.explanation?.trim().orEmpty()
-        if (explanation.isNotEmpty()) reasons["${item.code.orEmpty()}\u0000$explanation"] = explanation
-    }
-    val scan = when {
-        plan?.deinterlace == true -> "Progressive planned"
-        plan?.video_action == "copy" && source?.field_order in listOf("tt", "bb", "tb", "bt") -> "Interlaced"
-        else -> null
-    }
-    val cadence = plan?.output?.frame_rate?.takeIf { it.num > 0 && it.den > 0 }
-        ?.let { String.format(java.util.Locale.US, "%.2f frames/s (planned)", it.num.toDouble() / it.den) }
+    val shapeDiffers = compatibleBasis && sampleSar != null && ratio != null &&
+        sourceWidth != null && sourceHeight != null && run {
+            val expectedWidth = eligible.height.toDouble() * sourceWidth * ratio.first /
+                (sourceHeight.toDouble() * ratio.second)
+            val observedWidth = eligible.width.toDouble() * sampleSar
+            expectedWidth.isFinite() && observedWidth.isFinite() &&
+                (observedWidth < kotlin.math.floor(expectedWidth) || observedWidth > kotlin.math.ceil(expectedWidth))
+        }
+    val reasons = LinkedHashSet<String>()
+    plan?.reasons?.forEach { item -> item.explanation?.trim()?.takeIf { it.isNotEmpty() }?.let(reasons::add) }
+    val source = if (sourceWidth != null || sourceHeight != null || probe?.video_codec != null) {
+        SourcePicture(
+            width = sourceWidth?.toLong(),
+            height = sourceHeight?.toLong(),
+            codec = probe?.video_codec,
+            frameRate = probe?.frame_rate?.takeIf { it.num > 0 && it.den > 0 }?.let { it.num.toDouble() / it.den },
+            pixelAspect = sourceSar,
+            displayAspect = sourceDar,
+        )
+    } else null
     return LiveTvPictureInfo(
-        sourceFrame = frame(sourceWidth, sourceHeight), sourceNote = sourceNote,
-        streamFrame = frame(streamWidth, streamHeight), streamNote = streamNote,
-        streamPixelAspect = streamSar, sourcePixelAspect = sourceSar, sourceDisplayAspect = sourceDar,
-        frameComparison = frameComparison,
-        aspectComparison = aspectComparison,
-        planConflict = plan?.let { planned -> eligible?.takeIf {
-            it.width != planned.output.width || it.height != planned.output.height
-        }?.let { "Stream differs from the delivery plan · planned ${planned.output.width}×${planned.output.height}" } },
-        reason = reasons.values.joinToString(" · ").ifEmpty { "The server did not provide a conversion reason." },
-        streamFormat = listOfNotNull(plan?.output?.video_codec?.uppercase(), scan, cadence).joinToString(" · ").ifEmpty { "Not reported" },
+        source = source,
+        sourceObserved = probe == null && source != null,
+        sourceAudio = observation?.validAudioChannels?.let { SourceAudioTrack(channels = it) },
+        streamPixelAspect = streamSar,
+        shapeDiffers = shapeDiffers,
+        reasons = reasons.toList(),
     )
 }
 
 /** What the attached tuner player reported at one sample; null is not reported. */
 internal data class LiveTvPlayerReadings(
+    val phase: InfoPhase = InfoPhase.Starting,
+    val startingElapsedMs: Long? = null,
     val playerSize: String? = null,
     val audioTrack: String? = null,
     val deviceAudio: String? = null,
-    val playerState: String? = null,
     val subtitles: String? = null,
     val bufferedMs: Long? = null,
     val liveEdgeMs: Long? = null,
-    val sampledAt: String,
+    val decoder: String? = null,
+    val frames: String? = null,
 )
 
 /**
- * The Live TV panel's rows. There is no buffering-interruption row: nothing in
- * the live player counts them.
+ * Live TV's readings, as the playback-info model takes them. The sent stream
+ * is the live session's own description, used only when it names the session
+ * the status was read for. Reception the tuner does not report is absent and
+ * listed under Data availability. Nothing in the live player counts buffering
+ * interruptions, so there is no such reading.
  */
-internal fun liveTvPlaybackFacts(
+internal fun liveTvPlaybackDetails(
+    channel: LiveTvChannel,
     picture: LiveTvPictureInfo,
     status: LiveTvStatus?,
+    statusSession: String?,
     player: LiveTvPlayerReadings,
-): List<PlaybackInfoFact> {
-    val plan = status?.delivery
-    fun seconds(value: Long?) = value?.takeIf { it >= 0 }?.let { String.format(java.util.Locale.US, "%.1f s", it / 1_000.0) } ?: "Not reported"
-    val reception = listOfNotNull(
-        status?.signal?.strength_percent?.let { "Strength $it%" },
-        status?.signal?.quality_percent?.let { "Quality $it%" },
-        status?.signal?.symbol_quality_percent?.let { "Symbol $it%" },
-    ).joinToString(" · ").ifEmpty { "Not reported" }
-    val method = plan?.let {
-        when {
-            it.video_action == "copy" && it.audio_action == "copy" -> "Remux"
-            it.video_action == "copy" -> "Audio converted for this player"
-            else -> "Video converted for this player"
-        }
-    } ?: "Not reported"
-    return buildList {
-        add(PlaybackInfoFact("decode_resolution", "Player display size", player.playerSize ?: "Unavailable", if (player.playerSize != null) playbackInfoExplanation("decode_resolution") else "Not reported by this player"))
-        add(PlaybackInfoFact("source_resolution", "Source frame", picture.sourceFrame, picture.sourceNote))
-        add(PlaybackInfoFact("source_pixel_aspect", "Source pixel aspect", picture.sourcePixelAspect))
-        add(PlaybackInfoFact("source_display_aspect", "Source display aspect", picture.sourceDisplayAspect, "Derived from source frame and pixel aspect"))
-        add(PlaybackInfoFact("stream_frame", "Stream frame", picture.streamFrame, picture.streamNote))
-        add(PlaybackInfoFact("stream_pixel_aspect", "Stream pixel aspect", picture.streamPixelAspect))
-        add(PlaybackInfoFact("frame_comparison", "Frame comparison", picture.frameComparison))
-        add(PlaybackInfoFact("aspect_comparison", "Aspect comparison", picture.aspectComparison, "Output aspect and compatible crop basis are not verified."))
-        add(PlaybackInfoFact("stream_format", "Stream format", picture.streamFormat, "Codec, scan and cadence; dimensions are in Stream frame."))
-        add(PlaybackInfoFact("reason", "Reason", picture.reason, group = "Server work"))
-        add(PlaybackInfoFact("decode_audio", "Stream audio track", player.audioTrack ?: "Not reported", playbackInfoExplanation("decode_audio")))
-        add(PlaybackInfoFact("device_audio", "Device audio output", player.deviceAudio ?: "Not reported"))
-        add(PlaybackInfoFact("method", "Method", method, group = "Server work"))
-        add(PlaybackInfoFact("player_state", "Player state", player.playerState ?: "Not reported"))
-        add(PlaybackInfoFact("subtitles", "Subtitles", player.subtitles ?: "Not reported"))
-        add(PlaybackInfoFact("client_loaded", "Buffered on device", seconds(player.bufferedMs), playbackInfoExplanation("client_loaded"), "Buffer & delivery"))
-        add(PlaybackInfoFact("live_edge", "Behind stream live edge", seconds(player.liveEdgeMs), "Behind latest available media; not broadcast delay.", "Live stream & reception"))
-        add(PlaybackInfoFact("reception", "Tuner reception", reception, group = "Live stream & reception"))
-        add(PlaybackInfoFact("status", "Server state", status?.state ?: "Not reported", playbackInfoExplanation("status"), "Server work"))
-        status?.encoder?.let { add(PlaybackInfoFact("encoder", "Encoder", it, group = "Server work")) }
-        status?.owner_node_id?.let { add(PlaybackInfoFact("owner", "Server owner", it, group = "Session & history", diagnosticOnly = true)) }
-        add(PlaybackInfoFact("sample", "Player sampled", player.sampledAt, group = "Session & history"))
-        picture.planConflict?.let { add(PlaybackInfoFact("plan_conflict", "Delivery plan conflict", it, group = "Session & history", diagnosticOnly = true)) }
-        plan?.reasons?.takeIf { it.isNotEmpty() }?.let { reasons ->
-            add(PlaybackInfoFact("delivery_reasons", "Delivery reasons", reasons.joinToString(" · ") { "${it.code ?: "unknown"}: ${it.explanation.orEmpty()}" }, group = "Session & history", diagnosticOnly = true))
-        }
-    }
-}
+    build: String? = null,
+): PlaybackInfoDetails = PlaybackInfoDetails(
+    kind = SessionKind.LiveTv,
+    title = channel.title,
+    phase = player.phase,
+    liveCopiesBothTracks = status?.delivery?.let { it.video_action == "copy" && it.audio_action == "copy" } == true,
+    startingElapsedMs = player.startingElapsedMs,
+    reasons = picture.reasons,
+    clientLoadedSeconds = player.bufferedMs?.takeIf { it >= 0 }?.let { it / 1_000.0 },
+    source = picture.source,
+    sourceAudio = picture.sourceAudio,
+    playerSize = player.playerSize,
+    streamPixelAspect = picture.streamPixelAspect,
+    playerAudio = player.audioTrack,
+    deviceAudio = player.deviceAudio,
+    subtitles = player.subtitles,
+    subtitlesShownBy = player.subtitles?.takeIf { it != "Off" }?.let { "Drawn by this device" },
+    decoder = player.decoder,
+    frames = player.frames,
+    encoder = status?.encoder?.takeUnless { it == "pending" },
+    build = build,
+    transport = "Live HLS · Android Media3",
+    sessionId = statusSession,
+    liveServerState = status?.state,
+    sentStream = statusSession?.let { session -> SentStream.fromJson(status?.sent_stream)?.forSession("live_tv", session) },
+    live = LiveReadings(
+        liveEdgeMs = player.liveEdgeMs?.takeIf { it >= 0 },
+        signalStrength = status?.signal?.strength_percent,
+        signalQuality = status?.signal?.quality_percent,
+        symbolQuality = status?.signal?.symbol_quality_percent,
+        shapeDiffers = picture.shapeDiffers,
+    ),
+)
 
+/** The live panel's model, resampled once a second while it is composed. */
 @Composable
-private fun LiveTvPlaybackInformation(
+private fun rememberLiveTvPlaybackInfo(
     channel: LiveTvChannel,
     status: LiveTvStatus?,
+    statusSession: String?,
     player: androidx.media3.exoplayer.ExoPlayer?,
-    onClose: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var mode by remember { mutableStateOf(PlaybackStatsMode.Standard) }
+    paused: Boolean,
+): PlaybackInfo {
     var sample by remember(player) { mutableLongStateOf(0L) }
     LaunchedEffect(player) {
         while (true) { sample += 1; delay(1_000) }
     }
+    val openedAt = remember(player) { android.os.SystemClock.elapsedRealtime() }
     // The sample only exists while the panel is composed; it never polls or
     // renews a tuner lease. A replaced player creates a fresh observation set.
     val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
-    val facts = remember(player, channel, status, sample) {
-        val plan = status?.delivery
-        val picture = liveTvPictureInfo(plan, { player?.videoSize }, channel,
+    return remember(player, channel, status, statusSession, paused, sample) {
+        val attached = player?.takeIf { it.currentMediaItem != null }
+        val picture = liveTvPictureInfo(status?.delivery, { player?.videoSize }, channel,
             format = player?.videoFormat,
-            attachmentCurrent = player?.currentMediaItem != null)
-        liveTvPlaybackFacts(picture, status, LiveTvPlayerReadings(
-            playerSize = player?.takeIf { it.currentMediaItem != null }?.let { pictureReadings(it.videoSize).playerSize },
-            audioTrack = player?.audioFormat?.let { "${it.sampleMimeType ?: "Codec not reported"} · ${it.channelCount.takeIf { count -> count > 0 }?.let { count -> "$count channels" } ?: "Channels not reported"}" },
+            attachmentCurrent = attached != null)
+        val started = attached != null && (attached.currentPosition > 0 || attached.playbackState == androidx.media3.common.Player.STATE_READY)
+        val phase = when {
+            attached?.playerError != null -> InfoPhase.Failed
+            !started -> InfoPhase.Starting
+            attached.playbackState == androidx.media3.common.Player.STATE_BUFFERING -> InfoPhase.Buffering
+            attached.playbackState == androidx.media3.common.Player.STATE_ENDED -> InfoPhase.Ended
+            paused || !attached.isPlaying -> InfoPhase.Paused
+            else -> InfoPhase.Playing
+        }
+        buildPlaybackInfo(liveTvPlaybackDetails(channel, picture, status, statusSession, LiveTvPlayerReadings(
+            phase = phase,
+            startingElapsedMs = (android.os.SystemClock.elapsedRealtime() - openedAt).takeIf { phase == InfoPhase.Starting },
+            playerSize = attached?.let { pictureReadings(it.videoSize).playerSize },
+            audioTrack = attached?.audioFormat?.let(::audioLabel),
             deviceAudio = tv.plurx.app.data.deviceAudioSummary(tv.plurx.app.data.Caps.audioOutputRoute(appContext)),
-            playerState = player?.let(::playerStateLabel),
-            subtitles = player?.let { p -> liveTvCaptionSummary(p.currentTracks, p.currentCues.cues.isNotEmpty()) },
-            bufferedMs = player?.takeIf { it.currentMediaItem != null }?.let { (it.bufferedPosition - it.currentPosition).coerceAtLeast(0) },
-            liveEdgeMs = player?.takeIf { it.isCurrentMediaItemLive && it.duration != androidx.media3.common.C.TIME_UNSET && it.duration >= 0 }
+            subtitles = attached?.let { p -> liveTvCaptionSummary(p.currentTracks, p.currentCues.cues.isNotEmpty()) },
+            bufferedMs = attached?.let { (it.bufferedPosition - it.currentPosition).coerceAtLeast(0) },
+            liveEdgeMs = attached?.takeIf { it.isCurrentMediaItemLive && it.duration != androidx.media3.common.C.TIME_UNSET && it.duration >= 0 }
                 ?.let { (it.duration - it.currentPosition).coerceAtLeast(0) },
-            sampledAt = java.text.DateFormat.getTimeInstance().format(java.util.Date()),
-        ))
+            decoder = attached?.videoFormat?.let { it.codecs ?: it.sampleMimeType },
+            frames = attached?.let(::videoFramesSummary),
+        ), build = "${tv.plurx.app.BuildConfig.VERSION_NAME} (${tv.plurx.app.BuildConfig.VERSION_CODE})"))
     }
-    PlaybackInfoPanel(title = channel.title, facts = facts, mode = mode, onMode = { mode = it }, onClose = onClose, modifier = modifier, isLive = true)
+}
+
+/**
+ * The Live TV panel: the same panel as the library player, in the container
+ * the surface calls for. [sheetContent] draws only the sheet's content, for
+ * the browse page's Material bottom sheet, which brings its own scrim and drag.
+ */
+@Composable
+private fun LiveTvPlaybackInformation(
+    info: PlaybackInfo,
+    onClose: () -> Unit,
+    stripPinned: Boolean,
+    onToggleStrip: () -> Unit,
+    onPin: () -> Unit,
+    sheetContent: Boolean = false,
+) {
+    // Live TV always opens on Overview (design §3, "Stored setting").
+    val navigator = remember { PlaybackInfoNavigator(InfoPage.Overview) }
+    if (sheetContent) {
+        PlaybackInfoSheetContent(info, navigator, onClose, onPin = onPin)
+    } else {
+        PlaybackInfoHost(info, navigator, onClose, stripPinned = stripPinned, onToggleStrip = onToggleStrip, onPin = onPin)
+    }
 }
 
 @Composable

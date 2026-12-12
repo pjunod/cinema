@@ -5,12 +5,23 @@ import org.junit.Test
 import tv.plurx.app.data.Item
 
 class PlaybackInfoTest {
+    private fun method(kind: SessionKind, liveCopiesBothTracks: Boolean = false) =
+        InfoMethod.of(PlaybackInfoDetails(kind = kind, title = "", phase = InfoPhase.Playing, liveCopiesBothTracks = liveCopiesBothTracks)).label
+
     @Test
-    fun switchedFrameOverridesTheInitialSessionTarget() {
-        assertEquals("Transcode · x264 · 480p", playbackDeliverySummary("transcode", "x264", 480, 720L))
-        assertEquals("Transcode · x264 · Planned 720p", playbackDeliverySummary("transcode", "x264", null, 720L))
-        assertEquals("Transcode · x264", playbackDeliverySummary("transcode", "x264", 0, 0L))
-        assertEquals("Direct play", playbackDeliverySummary("direct", "x264", 480, 720L))
+    fun methodBadgeHasFourWordsAndACachedTranscodeStaysTranscode() {
+        assertEquals("Direct Play", method(SessionKind.DirectPlay))
+        assertEquals("Direct Stream", method(SessionKind.DirectStream))
+        assertEquals("Transcode", method(SessionKind.Transcode))
+        assertEquals("Transcode", method(SessionKind.CachedTranscode))
+        assertEquals("Offline", method(SessionKind.Offline))
+    }
+
+    /** A Live TV plan that copies both tracks only repackages the channel; any encode is a transcode. */
+    @Test
+    fun liveTvMethodFollowsThePlan() {
+        assertEquals("Transcode", method(SessionKind.LiveTv))
+        assertEquals("Direct Stream", method(SessionKind.LiveTv, liveCopiesBothTracks = true))
     }
 
     @Test
@@ -41,29 +52,5 @@ class PlaybackInfoTest {
         assertEquals("2025", playerDateLabel(null, 2025))
         assertEquals("1h 53m", playerRuntimeLabel(6_780_000))
         assertEquals("Jun 10, 2026   ·   1h 53m", playerContextLine("Jun 10, 2026", "1h 53m"))
-    }
-
-    @Test
-    fun videoHealthSummarizesRenderedAndDroppedFrames() {
-        assertEquals(
-            "12,340 rendered · 25 dropped (0.2%) · max streak 3",
-            videoHealthSummary(
-                renderedFrames = 12_340,
-                droppedFrames = 25,
-                maxConsecutiveDroppedFrames = 3,
-            ),
-        )
-    }
-
-    @Test
-    fun videoHealthHandlesAWaitingDecoder() {
-        assertEquals(
-            "0 rendered · 0 dropped (0.0%) · max streak 0",
-            videoHealthSummary(
-                renderedFrames = 0,
-                droppedFrames = 0,
-                maxConsecutiveDroppedFrames = 0,
-            ),
-        )
     }
 }
