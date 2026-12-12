@@ -9,6 +9,8 @@ pub use super::finite_native::FiniteNativePlan;
 #[cfg(target_os = "linux")]
 pub use super::finite_policy::FiniteQualificationWindow;
 pub use super::operations::bootstrap::readers::{FiniteReadChunk, FiniteReader};
+#[cfg(target_os = "linux")]
+pub use command::IndexedAvcPlanInput;
 pub use command::{FiniteEngineSnapshot, SoftwareAvcCommand};
 pub use executable::SoftwareAvcExecutable;
 pub use pump::{

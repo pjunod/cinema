@@ -210,6 +210,34 @@ struct EncodedCommand {
     source_count: usize,
 }
 
+/// Frozen planning inputs for the one-entry, zero-origin indexed AVC path.
+/// The caller obtains the index and init contract from its sealed resolver;
+/// this value does not attest the catalog row or acquire a native source.
+#[cfg(target_os = "linux")]
+pub struct IndexedAvcPlanInput {
+    pub plan: crate::segplan::SegmentPlan,
+    pub index: crate::segplan::FragmentIndex,
+    pub video_init_contract_sha256: [u8; 64],
+    pub cut_policy: crate::fmp4::CutPolicy,
+    pub memory: crate::vod_generation::GenerationMemoryLimits,
+    pub diagnostic_bytes: usize,
+    pub metadata_bytes: usize,
+}
+
+#[cfg(target_os = "linux")]
+fn indexed_source_recipe(
+    source: &MediaFile,
+    source_version: crate::source_identity::SourceIdentity,
+) -> crate::segplan::SourceIdentity {
+    use crate::{segplan, transcode};
+    let video = transcode::CopyVideoOptions::new(false, false);
+    segplan::SourceIdentity::new(
+        source_version.size,
+        source_version.mtime,
+        segplan::argv_fingerprint(&transcode::indexed_copy_video_args(source, video)),
+    )
+}
+
 impl SoftwareAvcCommand {
     #[cfg(target_os = "linux")]
     pub(crate) fn native_engine_objects(&self) -> &[(PathBuf, String)] {
@@ -230,6 +258,53 @@ impl SoftwareAvcCommand {
         }
     }
 
+    /// Project the plain, video-only indexed recipe into a matched command
+    /// and producer. The digest binds the scanner identity, fixed argv, index,
+    /// plan and init contract. Entry still requires the exact held source.
+    #[cfg(target_os = "linux")]
+    pub fn compile_indexed_one_entry(
+        source: MediaFile,
+        source_version: crate::source_identity::SourceIdentity,
+        executable: super::SoftwareAvcExecutable,
+        engine: FiniteEngineSnapshot,
+        runtime_cache: PathBuf,
+        input: IndexedAvcPlanInput,
+    ) -> io::Result<(Self, super::SoftwareAvcPumpPlan, [u8; 32])> {
+        if !source.probed
+            || !source.audio_streams.is_empty()
+            || source.audio_offset_ms != 0
+            || !source.dolby_vision.is_empty()
+            || input.plan.len() != 1
+            || !input.index.promotion.indexed_hdr10_metadata
+        {
+            return Err(invalid("unsupported one-entry indexed AVC recipe"));
+        }
+        let source_recipe = indexed_source_recipe(&source, source_version);
+        let indexed = crate::vod_generation::indexed_avc::IndexedAvc::new(
+            input.plan,
+            input.index,
+            &source_recipe,
+            input.video_init_contract_sha256,
+            input.cut_policy,
+            input.memory,
+        )?;
+        let mut producer = super::SoftwareAvcPumpPlan::new_indexed(
+            indexed,
+            input.diagnostic_bytes,
+            input.metadata_bytes,
+        )?;
+        let command = Self::compile_indexed(
+            source,
+            source_version,
+            executable,
+            engine,
+            runtime_cache,
+            &mut producer,
+        )?;
+        let binding = command.indexed_binding().expect("compiled indexed command");
+        Ok((command, producer, binding))
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn compile_indexed(
         source: MediaFile,
@@ -239,7 +314,7 @@ impl SoftwareAvcCommand {
         runtime_cache: PathBuf,
         producer: &mut super::SoftwareAvcPumpPlan,
     ) -> io::Result<Self> {
-        use crate::{segplan, transcode};
+        use crate::transcode;
         use sha2::{Digest, Sha256};
         if source.video_codec.as_deref() != Some("h264")
             || u64::try_from(source.size).ok() != Some(source_version.size)
@@ -255,11 +330,7 @@ impl SoftwareAvcCommand {
             ));
         }
         let video = transcode::CopyVideoOptions::new(false, false);
-        let index_source = segplan::SourceIdentity::new(
-            source_version.size,
-            source_version.mtime,
-            segplan::argv_fingerprint(&transcode::indexed_copy_video_args(&source, video)),
-        );
+        let index_source = indexed_source_recipe(&source, source_version);
         let mut copy = crate::adaptive_resources::runtime::copy_vod::CopyPipeCommand::compile(
             source,
             video,

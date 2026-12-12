@@ -324,16 +324,17 @@ fn original_request_with_producer(
         ),
         None => {
             assert!(native_root.is_some());
-            let mut producer = indexed_fixture_pump(&file, identity, executable.path());
-            let command = SoftwareAvcCommand::compile_indexed(
+            let input = indexed_fixture_plan(&file, identity, executable.path());
+            let (command, producer, binding) = SoftwareAvcCommand::compile_indexed_one_entry(
                 file.clone(),
                 identity,
                 executable,
                 snapshot,
                 root.to_owned(),
-                &mut producer,
+                input,
             )
             .expect("same source and fixed indexed command");
+            assert_eq!(command.indexed_binding(), Some(binding));
             (command, producer)
         }
     };
@@ -563,7 +564,7 @@ pub(in crate::adaptive_resources::runtime) fn fresh_indexed_verification_profile
         FiniteEngineSnapshot::from_captured(&native_fixture_engine_objects(&path), None).unwrap();
     let executable =
         SoftwareAvcExecutable::new(path.clone(), executable_identity, &executable_digest).unwrap();
-    let mut pump = indexed_fixture_pump(&file, identity, &path);
+    let input = indexed_fixture_plan(&file, identity, &path);
     let source = FiniteSourceRequest {
         path: file.path.clone(),
         media_file_id: file.id.to_string(),
@@ -571,28 +572,28 @@ pub(in crate::adaptive_resources::runtime) fn fresh_indexed_verification_profile
         scanner_size: file.size,
         scanner_mtime: file.mtime,
     };
-    let command = SoftwareAvcCommand::compile_indexed(
+    let (command, pump, _) = SoftwareAvcCommand::compile_indexed_one_entry(
         file,
         identity,
         executable,
         snapshot,
         root.to_owned(),
-        &mut pump,
+        input,
     )
     .unwrap();
     (command, pump, source)
 }
 
-fn indexed_fixture_pump(
+fn indexed_fixture_plan(
     file: &MediaFile,
     identity: crate::source_identity::SourceIdentity,
     executable: &Path,
-) -> SoftwareAvcPumpPlan {
+) -> IndexedAvcPlanInput {
     use crate::fmp4::{
         self, CutPolicy, FiniteSegmenterLimits, FragmentReaderBounds, MergeMemoryLimits,
     };
     use crate::segplan::{self, FragmentIndex, IndexRow, TrackDurations};
-    use crate::vod_generation::{self, indexed_avc::IndexedAvc, GenerationMemoryLimits};
+    use crate::vod_generation::{self, GenerationMemoryLimits};
 
     let video = CopyVideoOptions::new(false, false);
     let index_bytes = crate::testfixtures::run(
@@ -618,7 +619,7 @@ fn indexed_fixture_pump(
         timescale,
         rows,
         hex::encode(Sha256::digest(&init.bytes)),
-        source.clone(),
+        source,
     );
     index.promotion.indexed_hdr10_metadata = true;
     let policy = CutPolicy::new(1, 1, 1024 * 1024, 2, timescale);
@@ -663,8 +664,15 @@ fn indexed_fixture_pump(
         .into_bytes()
         .try_into()
         .unwrap();
-    let indexed = IndexedAvc::new(plan, index, &source, contract, policy, memory).unwrap();
-    SoftwareAvcPumpPlan::new_indexed(indexed, 4096, 1024).unwrap()
+    IndexedAvcPlanInput {
+        plan,
+        index,
+        cut_policy: policy,
+        memory,
+        video_init_contract_sha256: contract,
+        diagnostic_bytes: 4096,
+        metadata_bytes: 1024,
+    }
 }
 
 fn engine_object_version(path: PathBuf) -> (PathBuf, String) {
