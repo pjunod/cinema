@@ -192,7 +192,6 @@ pub(crate) struct LocalWorker<'a> {
     pub(crate) transcode: &'a crate::transcode::TranscodeManager,
     pub(crate) shutdown: &'a tokio_util::sync::CancellationToken,
     pub(crate) authority: Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
-    #[cfg(unix)]
     pub(crate) cache_root: &'a std::path::Path,
 }
 
@@ -201,6 +200,14 @@ impl<'a> LocalWorker<'a> {
         WorkerBoot {
             node_id: self.node_id,
             boot_id: &self.models.boot_id,
+        }
+    }
+
+    pub(crate) fn transcription(&self) -> crate::subtitle_transcription::ManagedWorker<'a> {
+        crate::subtitle_transcription::ManagedWorker {
+            worker: self.transcode,
+            runtime_cache_dir: self.cache_root,
+            node_id: self.node_id,
         }
     }
 

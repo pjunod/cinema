@@ -143,7 +143,7 @@ mod qualification {
         );
         if queued.state == JobState::Queued {
             let cancel = CancellationToken::new();
-            let worker = crate::subtitle_models::worker_pass(state, &cancel);
+            let worker = crate::subtitle_translation_app::worker::model_pass(state, &cancel);
             tokio::pin!(worker);
             tokio::select! {
                 result = &mut worker => result.expect("real serial model worker"),

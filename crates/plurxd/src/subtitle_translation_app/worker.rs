@@ -11,6 +11,20 @@ pub(crate) fn managed(state: &AppState) -> ManagedWorker<'_> {
     }
 }
 
+pub(crate) fn model_worker(state: &AppState) -> crate::subtitle_models::ModelWorker<'_> {
+    crate::subtitle_models::ModelWorker {
+        local: super::local_worker(state),
+        cluster: &state.cluster,
+    }
+}
+
+pub(crate) async fn model_pass(
+    state: &AppState,
+    shutdown: &CancellationToken,
+) -> Result<(), plurx_core::error::StoreError> {
+    crate::subtitle_models::worker_pass(&model_worker(state), shutdown).await
+}
+
 // Build large worker futures outside run's poll frame. In debug builds their
 // construction temporaries would otherwise stay in that frame during polling.
 #[inline(never)]
@@ -57,9 +71,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 }
             };
         if tokio::time::Instant::now() >= slow_due {
-            if let Err(error) =
-                boxed_worker_pass(|| crate::subtitle_models::worker_pass(&state, &shutdown)).await
-            {
+            if let Err(error) = boxed_worker_pass(|| model_pass(&state, &shutdown)).await {
                 tracing::debug!(%error, "managed subtitle worker pass stopped");
             }
             if let Err(error) = state

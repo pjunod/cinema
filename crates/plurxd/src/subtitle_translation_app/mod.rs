@@ -5,9 +5,7 @@ pub(crate) mod worker;
 use crate::{
     api_error::ApiError,
     state::AppState,
-    subtitle_translation::{
-        eligible_local_worker, manager, observe_worker, runtime, LocalWorker, Manager,
-    },
+    subtitle_translation::{eligible_local_worker, manager, observe_worker, LocalWorker, Manager},
 };
 use plurx_core::{
     domain::MediaFile, error::StoreError, store::subtitle_translation::TranslationProfile,
@@ -23,7 +21,6 @@ fn local_worker(state: &AppState) -> LocalWorker<'_> {
         transcode: &state.transcode,
         shutdown: &state.shutdown,
         authority: state.jobs.execution_authority(),
-        #[cfg(unix)]
         cache_root: &state.runtime_cache_dir,
     }
 }
@@ -62,6 +59,7 @@ pub(crate) async fn eligible_worker(
     eligible_local_worker(&local_worker(state), file, selected).await
 }
 
-pub(crate) fn execution(state: &AppState) -> runtime::Execution<'_> {
+#[cfg(test)]
+pub(crate) fn execution(state: &AppState) -> crate::subtitle_translation::runtime::Execution<'_> {
     local_worker(state).execution()
 }
