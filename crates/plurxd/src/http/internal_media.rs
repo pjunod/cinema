@@ -4,6 +4,7 @@
 //! `/api/v1` routes are separate admin views; neither surface starts work.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
@@ -19,11 +20,70 @@ use super::error::ApiError;
 use super::extract::AdminUser;
 use super::peer_transport::exact_auth_from_headers;
 use crate::media_pool::{
-    local_offer, local_snapshot, MediaDirectoryDiagnostics, MediaOfferRequest,
-    PlacementDiagnostics, OFFERS_PATH, SNAPSHOT_PATH,
+    local_offer, local_snapshot, MediaDirectoryDiagnostics, MediaOfferRequest, MediaPoolAppHooks,
+    MediaPoolDeps, PlacementDiagnostics, OFFERS_PATH, SNAPSHOT_PATH,
 };
 use crate::media_sessions::MEDIA_BODY_READ_BUFFER;
 use crate::state::AppState;
+
+/// The http-backed hooks: stateless forwards to the http functions.
+pub(crate) struct MediaPoolHttpHooks;
+
+#[async_trait::async_trait]
+impl MediaPoolAppHooks for MediaPoolHttpHooks {
+    async fn peer_catalog_plan(
+        &self,
+        applied: &plurx_core::store::AppliedView,
+        file_id: i64,
+        expected: &crate::media_pool::PlanningBinding,
+    ) -> Result<crate::transcode::start_plan::StartPlan, crate::media_pool::CatalogCause> {
+        super::hls::start_plan::peer_catalog_plan(applied, file_id, expected).await
+    }
+
+    fn source_read_job_occupancy(&self) -> (usize, usize) {
+        super::shared_source_playback::source_read_job_occupancy()
+    }
+}
+
+impl From<&AppState> for MediaPoolDeps {
+    fn from(state: &AppState) -> Self {
+        Self {
+            store: Arc::clone(&state.store),
+            applied: state.applied.clone(),
+            cluster: state.cluster.clone(),
+            transcode: Arc::clone(&state.transcode),
+            resource_runtime: state.resource_runtime.clone(),
+            availability: Arc::clone(&state.availability),
+            media_pool: Arc::clone(&state.media_pool),
+            node_id: state.node_id.clone(),
+            app: &MediaPoolHttpHooks,
+        }
+    }
+}
+
+impl crate::media_pool::QualityCatalogServices for AppState {
+    fn quality_store(&self) -> &Arc<dyn plurx_core::store::Store> {
+        &self.store
+    }
+    fn quality_transcode(&self) -> &Arc<crate::transcode::TranscodeManager> {
+        &self.transcode
+    }
+    fn quality_node_id(&self) -> &str {
+        &self.node_id
+    }
+    fn quality_maintenance_active(&self) -> bool {
+        self.cluster.maintenance_active()
+    }
+    fn quality_serving(&self) -> crate::serving_fence::ServingAuthority {
+        self.cluster.authority()
+    }
+    fn quality_applied(&self) -> Option<&plurx_core::store::AppliedView> {
+        Some(&self.applied)
+    }
+    fn quality_app(&self) -> &dyn MediaPoolAppHooks {
+        &MediaPoolHttpHooks
+    }
+}
 
 /// Authenticated peers are still fallible. Bound verified descriptor streams
 /// to four concurrent responses so a buggy voter cannot accumulate open files

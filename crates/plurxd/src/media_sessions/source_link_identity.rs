@@ -78,7 +78,7 @@ impl SourceLinkIdentity {
     ///
     /// A check that must observe a source replaced DURING the create — the
     /// post-acceptance comparison, the staged registration — uses
-    /// [`Self::capture`] (via [`crate::http::hls::link_receipts::binding`]) instead, so it fences again.
+    /// [`Self::capture`] via the link receipt binding so it fences again.
     pub(crate) async fn for_request(network: &NetworkIdentity, file: &MediaFile) -> Option<Self> {
         Self::for_request_classified(network, file).await.ok()
     }

@@ -255,9 +255,7 @@ pub(crate) trait QualityCatalogServices: Send + Sync {
     fn quality_applied(&self) -> Option<&plurx_core::store::AppliedView> {
         None
     }
-    fn quality_app(&self) -> &dyn MediaPoolAppHooks {
-        deps::http_hooks()
-    }
+    fn quality_app(&self) -> &dyn MediaPoolAppHooks;
 }
 impl<T: QualityCatalogServices + ?Sized> QualityCatalogServices for Arc<T> {
     fn quality_store(&self) -> &Arc<dyn plurx_core::store::Store> {

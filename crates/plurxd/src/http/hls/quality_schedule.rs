@@ -1,18 +1,12 @@
 //! Independently versioned schedule mutations, never legacy control JSON.
 use super::*;
 use crate::vodserve::QualityScheduleRequest;
-pub(crate) const QUALITY_SCHEDULE_PATH: &str = "/internal/cluster/media/sessions/quality-schedule";
-pub(crate) const QUALITY_SCHEDULE_MAX_BYTES: usize = 160 * 1024;
-pub(crate) const QUALITY_SCHEDULE_MAX_RESPONSE_BYTES: usize =
-    2 * plurx_core::playback::continuous_quality::MAX_QUALITY_LEDGER_BYTES + 8192;
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct QualityScheduleRelayRequest {
-    pub session_id: String,
-    pub expected_owner_node_id: String,
-    pub deadline_unix_ms: i64,
-    pub request: QualityScheduleRequest,
-}
+
+#[cfg(test)]
+pub(crate) use crate::media_sessions::QUALITY_SCHEDULE_MAX_RESPONSE_BYTES;
+pub(crate) use crate::media_sessions::{
+    QualityScheduleRelayRequest, QUALITY_SCHEDULE_MAX_BYTES, QUALITY_SCHEDULE_PATH,
+};
 
 pub(crate) async fn quality_schedule(
     State(state): State<AppState>,

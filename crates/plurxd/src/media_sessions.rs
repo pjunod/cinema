@@ -35,6 +35,7 @@ use crate::cluster::calls::{
     deadline_after, PeerAuthMode, PeerResponse, PeerTransport, PeerTransportError,
 };
 use crate::media_pool::MediaOfferRequest;
+use crate::playback_control::quality_control;
 use crate::settings_changes::{Proved, SettingsChangeSource};
 use crate::transcode::{
     ClusterReplacementGuard, SessionAdoptionToken, SessionKind, SessionRequest,
@@ -2547,6 +2548,19 @@ pub(crate) struct RemoteStartResponse {
     pub activation_generation: Option<u64>,
 }
 
+pub(crate) const QUALITY_SCHEDULE_PATH: &str = "/internal/cluster/media/sessions/quality-schedule";
+pub(crate) const QUALITY_SCHEDULE_MAX_BYTES: usize = 160 * 1024;
+pub(crate) const QUALITY_SCHEDULE_MAX_RESPONSE_BYTES: usize =
+    2 * plurx_core::playback::continuous_quality::MAX_QUALITY_LEDGER_BYTES + 8192;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QualityScheduleRelayRequest {
+    pub session_id: String,
+    pub expected_owner_node_id: String,
+    pub deadline_unix_ms: i64,
+    pub request: crate::vodserve::QualityScheduleRequest,
+}
+
 pub(crate) mod processed_upgrade_wire;
 pub(crate) mod retain_output;
 pub(crate) mod source_link_identity;
@@ -2752,8 +2766,8 @@ impl AdaptiveTrialRefusalV1 {
             Err(_) => true,
         }
     }
-    pub(crate) fn into_api_error(self) -> crate::http::error::ApiError {
-        crate::http::error::ApiError::typed_detail(
+    pub(crate) fn into_api_error(self) -> crate::api_error::ApiError {
+        crate::api_error::ApiError::typed_detail(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             ADAPTIVE_TRIAL_REFUSED,
             self.message,
@@ -2932,7 +2946,7 @@ pub(crate) enum AdaptiveProcessedRefusal {
 
 #[cfg(target_os = "linux")]
 impl AdaptiveProcessedRefusal {
-    pub(crate) fn into_api_error(self) -> crate::http::error::ApiError {
+    pub(crate) fn into_api_error(self) -> crate::api_error::ApiError {
         let (code, message) = match self {
             Self::AdmissionLimit => (
                 ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
@@ -2947,7 +2961,7 @@ impl AdaptiveProcessedRefusal {
                 "the worker could not confirm closure of the original FEL preparation",
             ),
         };
-        crate::http::error::ApiError::typed(
+        crate::api_error::ApiError::typed(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             code,
             message,
@@ -5337,7 +5351,7 @@ impl MediaSessionCoordinator {
         &self,
         owner_node_id: &str,
         request: &RemoteStartRequest,
-        upgrade: Option<&crate::http::hls::processed_upgrade::RemoteUpgrade>,
+        upgrade: Option<&processed_upgrade_wire::RemoteUpgrade>,
         deadline: tokio::time::Instant,
         initial_hardware_cutoff: Option<i64>,
         may_dispatch: impl FnOnce() -> Result<(), RemoteStartFailure>,
@@ -5345,7 +5359,7 @@ impl MediaSessionCoordinator {
         let upgraded_body = upgrade
             .filter(|_| initial_hardware_cutoff.is_none())
             .and_then(|upgrade| {
-                serde_json::to_vec(&crate::http::hls::processed_upgrade::RemoteUpgradeStart {
+                serde_json::to_vec(&processed_upgrade_wire::RemoteUpgradeStart {
                     start: request,
                     upgrade: upgrade.clone(),
                 })
@@ -5736,10 +5750,10 @@ impl MediaSessionCoordinator {
     pub(crate) async fn quality_schedule(
         &self,
         owner_node_id: &str,
-        request: &crate::http::hls::QualityScheduleRelayRequest,
+        request: &QualityScheduleRelayRequest,
     ) -> Result<Response<Body>, PeerTransportError> {
         let body = serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse)?;
-        if body.len() > crate::http::hls::QUALITY_SCHEDULE_MAX_BYTES {
+        if body.len() > QUALITY_SCHEDULE_MAX_BYTES {
             return Err(PeerTransportError::InvalidResponse);
         }
         let remaining = request
@@ -5757,10 +5771,10 @@ impl MediaSessionCoordinator {
                 owner_node_id,
                 &base,
                 reqwest::Method::POST,
-                crate::http::hls::QUALITY_SCHEDULE_PATH,
+                QUALITY_SCHEDULE_PATH,
                 body,
                 deadline,
-                crate::http::hls::QUALITY_SCHEDULE_MAX_RESPONSE_BYTES,
+                QUALITY_SCHEDULE_MAX_RESPONSE_BYTES,
                 PeerAuthMode::ExactRequest,
             )
             .await?;
@@ -5776,7 +5790,7 @@ impl MediaSessionCoordinator {
     pub(crate) async fn retain_output(
         &self,
         owner_node_id: &str,
-        request: &crate::http::hls::RetainOutputRelayRequest,
+        request: &retain_output::RetainOutputRelayRequest,
     ) -> Result<Response<Body>, PeerTransportError> {
         let body = serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse)?;
         let deadline = deadline_after(Duration::from_secs(5));
@@ -5787,7 +5801,7 @@ impl MediaSessionCoordinator {
                 owner_node_id,
                 &base,
                 reqwest::Method::POST,
-                crate::http::hls::RETAIN_OUTPUT_PATH,
+                retain_output::RETAIN_OUTPUT_PATH,
                 body,
                 deadline,
                 1024,
@@ -5800,10 +5814,10 @@ impl MediaSessionCoordinator {
     pub(crate) async fn quality_control(
         &self,
         owner_node_id: &str,
-        request: &crate::http::hls::QualityControlRelayRequest,
+        request: &quality_control::QualityControlRelayRequest,
     ) -> Result<QualityControlRelayOutcome, PeerTransportError> {
         let body = serde_json::to_vec(request).map_err(|_| PeerTransportError::InvalidResponse)?;
-        if body.len() > crate::http::hls::QUALITY_CONTROL_MAX_BYTES {
+        if body.len() > quality_control::QUALITY_CONTROL_MAX_BYTES {
             return Err(PeerTransportError::InvalidResponse);
         }
         let budget =
@@ -5817,10 +5831,10 @@ impl MediaSessionCoordinator {
                 owner_node_id,
                 &base,
                 reqwest::Method::POST,
-                crate::http::hls::QUALITY_CONTROL_PATH,
+                quality_control::QUALITY_CONTROL_PATH,
                 body,
                 deadline,
-                crate::http::hls::QUALITY_CONTROL_MAX_BYTES,
+                quality_control::QUALITY_CONTROL_MAX_BYTES,
                 PeerAuthMode::ExactRequest,
             )
             .await?;
@@ -5937,9 +5951,58 @@ fn remote_abort_legacy_retry_body(
         .map_err(|_| PeerTransportError::InvalidResponse)
 }
 
+/// The request owns the original admission until the first relay shares it.
+/// The pump and response body then retain the same owner independently.
+pub(crate) enum HttpRestartAdmission {
+    Original {
+        _owner: crate::serving_fence::RestartAdmission,
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Shared(std::sync::Arc<crate::serving_fence::RestartAdmission>),
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+tokio::task_local! {
+    static HTTP_RESTART_ADMISSION: std::cell::RefCell<Option<HttpRestartAdmission>>;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn scope_relay_restart_admission<F: Future>(
+    admission: crate::serving_fence::RestartAdmission,
+    response: F,
+) -> tokio::task::futures::TaskLocalFuture<std::cell::RefCell<Option<HttpRestartAdmission>>, F> {
+    HTTP_RESTART_ADMISSION.scope(
+        std::cell::RefCell::new(Some(HttpRestartAdmission::Original { _owner: admission })),
+        response,
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn retain_relay_restart_admission(
+) -> Option<std::sync::Arc<crate::serving_fence::RestartAdmission>> {
+    HTTP_RESTART_ADMISSION
+        .try_with(|admission| {
+            let mut admission = admission.borrow_mut();
+            let owner = match admission.take()? {
+                HttpRestartAdmission::Original { _owner: owner } => std::sync::Arc::new(owner),
+                HttpRestartAdmission::Shared(owner) => owner,
+            };
+            *admission = Some(HttpRestartAdmission::Shared(std::sync::Arc::clone(&owner)));
+            Some(owner)
+        })
+        .ok()
+        .flatten()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn retain_relay_restart_admission(
+) -> Option<std::sync::Arc<crate::serving_fence::RestartAdmission>> {
+    None
+}
+
 /// What an owner answered a relayed quality-control exchange.
 pub(crate) enum QualityControlRelayOutcome {
-    Reply(crate::http::hls::QualityControlResponse),
+    Reply(quality_control::QualityControlResponse),
     /// The owner has no quality-control endpoint (an older build).
     Unsupported,
     /// The owner refused or deferred this exchange; its status, body and
@@ -5958,11 +6021,11 @@ pub(crate) enum QualityControlRelayOutcome {
 fn classify_quality_control_relay(
     response: PeerResponse,
     retry_after: Option<u32>,
-    request: &crate::http::hls::QualityControlRequest,
+    request: &quality_control::QualityControlRequest,
 ) -> Result<QualityControlRelayOutcome, PeerTransportError> {
     let status = response.status.as_u16();
     if response.status.is_success() {
-        return serde_json::from_slice::<crate::http::hls::QualityControlResponse>(&response.body)
+        return serde_json::from_slice::<quality_control::QualityControlResponse>(&response.body)
             .ok()
             .filter(|reply| reply.valid_for(request))
             .map(QualityControlRelayOutcome::Reply)
@@ -6052,7 +6115,7 @@ fn validated_control_relay_response(
             .processing_skip_header
             .as_ref()
             .and_then(|header| {
-                crate::http::hls::processed_upgrade::ProcessingSkip::from_owner_wire(
+                processed_upgrade_wire::ProcessingSkip::from_owner_wire(
                     header.as_bytes(),
                     &request.generation,
                 )
@@ -6062,7 +6125,7 @@ fn validated_control_relay_response(
             .enhancement_status_header
             .as_ref()
             .and_then(|header| {
-                crate::http::hls::processed_upgrade::EnhancementStatus::from_owner_wire(
+                processed_upgrade_wire::EnhancementStatus::from_owner_wire(
                     header.as_bytes(),
                     &request.generation,
                 )
@@ -6088,10 +6151,7 @@ fn validated_control_relay_response(
         builder = builder.header("x-plurx-processing-skip", report);
     }
     if let Some(status) = status_header {
-        builder = builder.header(
-            crate::http::hls::processed_upgrade::ENHANCEMENT_STATUS_HEADER,
-            status,
-        );
+        builder = builder.header(processed_upgrade_wire::ENHANCEMENT_STATUS_HEADER, status);
     }
     builder
         .body(Body::from(body))
@@ -6469,8 +6529,8 @@ fn relay_response_with_limits_observed(
     // `closed()`/a failed send so abandoning the public body cancels the peer.
     let body_deadline = tokio::time::Instant::now() + max_lifetime;
     let pump_terminal = terminal.clone();
-    let lifetime = crate::http::stream::RelayLifetime::new(
-        crate::http::retain_relay_restart_admission(),
+    let lifetime = crate::admission::relay_lifetime::RelayLifetime::new(
+        retain_relay_restart_admission(),
         #[cfg(target_os = "linux")]
         protection,
     );

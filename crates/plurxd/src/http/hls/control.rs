@@ -1380,6 +1380,9 @@ impl crate::media_pool::QualityCatalogServices for PreparationSettlementServices
     fn quality_serving(&self) -> crate::serving_fence::ServingAuthority {
         self.cluster.authority()
     }
+    fn quality_app(&self) -> &dyn crate::media_pool::MediaPoolAppHooks {
+        &crate::http::internal_media::MediaPoolHttpHooks
+    }
 }
 
 impl PreparationSettlementServices {
