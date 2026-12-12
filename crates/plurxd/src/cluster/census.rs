@@ -287,13 +287,10 @@ fn manager_declared_fns(include_scoped: bool) -> Vec<String> {
 }
 
 /// Files that own the raw parts, relative to `src/`.
-const EXEMPT: &[(&str, &str)] = &[
-    ("cluster.rs", "the facade itself"),
-    (
-        "http/peer_transport.rs",
-        "the signed peer transport `call` (A5/B5) will wrap",
-    ),
-];
+const EXEMPT: &[(&str, &str)] = &[(
+    "http/peer_transport.rs",
+    "the signed peer transport `call` (A5/B5) will wrap",
+)];
 
 /// Reach-arounds per production file and class, pinned exactly. How the
 /// numbers moved, slice by slice, is recorded in

@@ -2818,7 +2818,7 @@ mod tests {
                 if sql_texts(&path, &text).into_iter().any(|sql| {
                     // The facade now owns this backup anchor. Its exact SQL
                     // appends a committed cut and cannot change settings rows.
-                    let backup_anchor = crate_name == "plurxd"
+                    let backup_anchor = crate_name == "plurxd-cluster"
                         && path == "cluster.rs"
                         && sql == "UPDATE settings SET updated_at = updated_at WHERE 0";
                     writes_settings(sql) && !backup_anchor

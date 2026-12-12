@@ -276,10 +276,10 @@ Apply the test-reuse rule above when following either guide.
 ## Cluster questions go through `state.cluster`
 
 Feature code asks the cluster through the facade in
-`crates/plurxd/src/cluster.rs` — may this node serve, what is its role, which
+`crates/plurxd-cluster/src/cluster.rs` — may this node serve, what is its role, which
 peers can help — not through `state.membership`, `state.replication`,
 `state.serving`, a cloned `MembershipManager`, raw Raft metrics, `hiqlite::`
-or a new `PeerTransport::new`. `cluster::census` pins each production file's
+or a new `PeerTransport::new`. `cluster_census` pins each production file's
 remaining reach-arounds by class and fails a new one; a change that removes
 one lowers its pin and `CEILING` in the same commit, and
 `tests/operations/test_cluster_facade_ratchet.py` refuses a `CEILING` above

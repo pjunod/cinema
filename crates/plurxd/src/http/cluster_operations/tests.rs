@@ -1152,12 +1152,12 @@ async fn mutation_preflight_refreshes_roster_directory_and_bounded_peer_observat
     assert!(current_collector.contains(".topology()"));
     assert!(current_collector.contains("operations_for_directory"));
     assert!(current_collector.contains(".fresh_targets()"));
-    let capability = include_str!("../../cluster.rs");
+    let capability = include_str!("../../../../plurxd-cluster/src/cluster.rs");
     let fresh_targets = capability
-        .split_once("pub(crate) async fn fresh_targets(")
+        .split_once("pub async fn fresh_targets(")
         .expect("fresh administrative target capability")
         .1
-        .split_once("pub(crate) async fn revocation_capable(")
+        .split_once("pub async fn revocation_capable(")
         .expect("fresh administrative target capability end")
         .0;
     assert!(fresh_targets.contains("self.cluster.access.administrative().targets().await"));

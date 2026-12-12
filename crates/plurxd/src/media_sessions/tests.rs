@@ -5654,3 +5654,44 @@ async fn durable_authority_fences_generation_owner_expiry_and_end() {
         "a rolling session a survivor can still claim keeps its retry"
     );
 }
+
+#[test]
+fn existing_hls_relay_reads_reach_the_committed_owner_during_placement_loss() {
+    use plurx_core::cluster::membership::directory::RosterSnapshot;
+    use plurxd_cluster::cluster::{
+        roster_fixture::{row, NOW},
+        Peers,
+    };
+
+    let snapshot = RosterSnapshot::for_tests(
+        1,
+        &[1, 2, 3],
+        &[1, 2],
+        vec![
+            row(2, "voter", true, true, false),
+            row(3, "learner", false, true, false),
+            row(4, "voter", true, true, true),
+        ],
+    );
+    let read = RelayResource::Segment {
+        segment: "seg00001.m4s".to_owned(),
+    };
+    let peers = Peers::from_snapshot_for_test(&snapshot, read.peer_purpose(), NOW)
+        .expect("relay read peers");
+    assert!(
+        peers.find("node-2").is_some(),
+        "the assigned owner is reachable"
+    );
+    assert!(
+        peers.find("node-3").is_none(),
+        "a stale peer is unreachable"
+    );
+    assert!(
+        peers.find("node-4").is_none(),
+        "an uncommitted node is excluded"
+    );
+
+    let peers = Peers::from_snapshot_for_test(&snapshot, RelayResource::Delete.peer_purpose(), NOW)
+        .expect("relay mutation peers");
+    assert!(peers.find("node-2").is_none());
+}

@@ -607,7 +607,7 @@ pub(crate) async fn close_http(
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::{http::StatusCode, response::IntoResponse};
-    let Some(auth) = crate::http::peer_transport::exact_auth_from_headers(&headers) else {
+    let Some(auth) = plurxd_cluster::cluster::calls::exact_auth_from_headers(&headers) else {
         #[cfg(test)]
         eprintln!("Source close diagnostic stage=headers");
         return StatusCode::UNAUTHORIZED.into_response();
@@ -708,7 +708,7 @@ pub(crate) async fn close_http(
                 eprintln!("Source close diagnostic stage=receipt_encode");
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             };
-            let payload = crate::http::peer_transport::signed_response_payload(200, &body);
+            let payload = plurxd_cluster::cluster::calls::signed_response_payload(200, &body);
             let Ok(signature) = state.cluster.authentication().sign_exact_response(
                 &auth.node_id,
                 &auth.nonce,
@@ -723,7 +723,7 @@ pub(crate) async fn close_http(
                 .status(StatusCode::OK)
                 .header("content-type", "application/json")
                 .header(
-                    crate::http::peer_transport::RESPONSE_SIGNATURE_HEADER,
+                    plurxd_cluster::cluster::calls::RESPONSE_SIGNATURE_HEADER,
                     signature,
                 )
                 .body(axum::body::Body::from(body))

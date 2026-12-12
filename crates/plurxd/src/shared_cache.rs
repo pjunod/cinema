@@ -21,7 +21,7 @@ use plurx_core::store::Store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::http::peer_transport::{PeerAuthMode, PeerTransport};
+use plurxd_cluster::cluster::calls::{PeerAuthMode, PeerTransport};
 
 pub(crate) const CANARY_PATH: &str = "/api/v1/internal/media/shared-cache-canary";
 pub(crate) const MAX_CANARY_REQUEST_BYTES: usize = 1_024;

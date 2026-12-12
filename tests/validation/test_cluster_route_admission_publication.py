@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MEMBERSHIP = ROOT / "crates/plurx-core/src/cluster/membership.rs"
 GATE = ROOT / "crates/plurxd/src/http/mod.rs"
-FACADE = ROOT / "crates/plurxd/src/cluster.rs"
+FACADE = ROOT / "crates/plurxd-cluster/src/cluster.rs"
 ACCESS = ROOT / "crates/plurx-core/src/cluster/membership/access.rs"
 
 # (function, slot field, guard type, committed value in the success path)
@@ -275,8 +275,8 @@ class RequestGatePublicationTest(unittest.TestCase):
         facade = FACADE.read_text(encoding="utf-8")
         access = ACCESS.read_text(encoding="utf-8")
         for source, signature, call in (
-            (facade, "pub(crate) async fn admission_role(", "self.access.local().admission().await"),
-            (facade, "pub(crate) fn maintenance_active(", "self.access.local().maintenance_fence()"),
+            (facade, "pub async fn admission_role(", "self.access.local().admission().await"),
+            (facade, "pub fn maintenance_active(", "self.access.local().maintenance_fence()"),
             (access, "pub fn admission(", "self.manager.local_serving_role()"),
             (access, "pub fn maintenance_fence(", "self.manager.local_maintenance_active()"),
         ):

@@ -791,7 +791,7 @@ mod tests {
 
         // The route keeps the order, and each facade operation keeps the
         // original fence or replicated membership action behind that order.
-        let operations = include_str!("../cluster.rs");
+        let operations = include_str!("../../../plurxd-cluster/src/cluster.rs");
         for (operation, action) in [
             (
                 "prepare_maintenance_fence",

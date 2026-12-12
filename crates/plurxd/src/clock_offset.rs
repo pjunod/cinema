@@ -166,7 +166,7 @@ struct OwnerControl {
 struct ObserverInner {
     clock: ClockOperations,
     roster: RosterProof,
-    transport: crate::http::peer_transport::PeerTransport,
+    transport: plurxd_cluster::cluster::calls::PeerTransport,
     requests: mpsc::Sender<()>,
     completion: watch::Sender<Completion>,
     control: Mutex<OwnerControl>,
@@ -817,7 +817,7 @@ pub(crate) async fn run(state: AppState, shutdown: tokio_util::sync::Cancellatio
 async fn observation_round(
     clock: &ClockOperations,
     roster: &RosterProof,
-    transport: &crate::http::peer_transport::PeerTransport,
+    transport: &plurxd_cluster::cluster::calls::PeerTransport,
     filters: &mut BTreeMap<String, Filter>,
     previous_directory: &mut PeerDirectory,
     generation: &mut u64,
