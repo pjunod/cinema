@@ -2889,7 +2889,7 @@ mod tests {
                 .is_empty()
         );
         let outcome = qualify_with_mode(
-            &state,
+            test_deps(&state),
             &file,
             &document,
             &renderer,
@@ -2978,7 +2978,7 @@ mod tests {
         }
         let allowed = vec![current.identity.clone()];
         let outcome = qualify_with_mode(
-            &state,
+            test_deps(&state),
             &file,
             &document,
             &renderer,
@@ -3291,7 +3291,7 @@ mod tests {
             .await
             .expect("other request"));
         let outcome = qualify_with_mode(
-            &state,
+            test_deps(&state),
             &file,
             &document,
             &renderer,
@@ -3385,7 +3385,7 @@ mod tests {
             .expect("durable request"));
         let cancel = tokio_util::sync::CancellationToken::new();
         let live = qualify_with_mode(
-            &state,
+            test_deps(&state),
             &file,
             &document,
             &renderer,
