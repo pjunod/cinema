@@ -41,6 +41,9 @@ pub(crate) trait TranscodeManagerHooks: std::any::Any + Send + Sync {
     /// Record: the real artifact-qualification publisher ran; it decides the
     /// identity from here on, so a forced one ends.
     fn artifact_qualification_published(&self);
+    /// Record: a public request began rebuilding a VOD session from its
+    /// durable recipe.
+    fn vod_recipe_resurrection_attempted(&self) {}
     /// Override: the outcome of an offline production of `recipe` in place of
     /// producing it. Production: `None`, so the recipe is produced.
     fn scripted_offline_outcome(&self, recipe: &str) -> Option<OfflineProduceOutcome>;
@@ -142,6 +145,9 @@ pub(crate) struct TranscodeManagerTestHooks {
     /// from one that was never written, and the milestone's central change
     /// would revert green.
     pub(super) manifests_published: std::sync::atomic::AtomicUsize,
+    /// How many VOD rebuilds from a durable recipe public requests began. A
+    /// refused rebuild and one never begun answer the same retryable 503.
+    pub(super) vod_recipe_resurrections: std::sync::atomic::AtomicUsize,
     pub(super) decode_source_final_identity_delay: std::sync::Mutex<Option<Duration>>,
     /// The next Dolby Vision pixel proofs, in order, and how many proofs ran.
     /// Empty means the real probes run.
@@ -224,6 +230,11 @@ impl TranscodeManagerHooks for TranscodeManagerTestHooks {
 
     fn manifest_published(&self) {
         self.manifests_published
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn vod_recipe_resurrection_attempted(&self) {
+        self.vod_recipe_resurrections
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 

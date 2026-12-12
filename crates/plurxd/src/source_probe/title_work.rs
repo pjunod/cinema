@@ -36,6 +36,11 @@ pub(super) enum TitleDispatch<'a> {
     /// Dispatched only by the Linux native FEL prewarm.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NativePrewarm(i64),
+    /// One title the stale-FEL pass listed: its measurement for this node's
+    /// FEL identity is requested and claimed in the same turn, under
+    /// maintenance's ordinary admission. Linux only, like the prewarm.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Requalify(i64),
     /// A viewer's Prepare request (`dv_title_prepared_files`): one targeted
     /// title like the prewarm, under maintenance's ordinary admission.
     Prepared(i64),
@@ -108,6 +113,9 @@ impl PreparedCursor {
 pub(super) struct TitleTask {
     pub(super) work: Pin<Box<dyn Future<Output = bool> + Send>>,
     cancel: CancellationToken,
+    /// Why the scheduler stopped this attempt, recorded on the yielded job so
+    /// each kind of interruption can be told apart (and its cost measured).
+    yield_reason: YieldReason,
     pub(super) job_id: String,
     probe_pipeline: String,
     probe_after: Option<CandidateCursor>,
@@ -127,7 +135,18 @@ pub(super) struct TitleTask {
     playback_recipe: Option<String>,
     #[cfg(target_os = "linux")]
     live_after: i64,
+    /// A `Requalify` turn: a yield keeps its reopen for the next turn.
+    #[cfg(target_os = "linux")]
+    requalify: bool,
 }
+/// The reason `should_yield` stopped a title attempt; unset for shutdown and
+/// for a lost claim, which keep the general `title_interrupted` code.
+pub(super) type YieldReason = Arc<std::sync::OnceLock<&'static str>>;
+
+fn interruption_code(reason: &YieldReason) -> &'static str {
+    reason.get().copied().unwrap_or("title_interrupted")
+}
+
 impl TitleTask {
     /// Discovery is bounded by the existing runner tick. Durable demand survives
     /// crashes/queue pressure; the shared request identity suppresses duplicates.
@@ -140,6 +159,8 @@ impl TitleTask {
     ) -> Result<Option<Self>, StoreError> {
         let playback_only = dispatch.viewer();
         let prioritized = matches!(dispatch, TitleDispatch::Prioritized(_));
+        #[cfg(target_os = "linux")]
+        let requalify = matches!(dispatch, TitleDispatch::Requalify(_));
         let authority = state.jobs.execution_authority();
         if !authority.may_execute_job(JobKind::DvTitleScan).await {
             return Ok(None);
@@ -260,7 +281,9 @@ impl TitleTask {
             // Viewer-requested and prewarm work is dispatched only on Linux;
             // other hosts walk maintenance pages.
             #[cfg(not(target_os = "linux"))]
-            TitleDispatch::Playback | TitleDispatch::NativePrewarm(_) => (Vec::new(), None),
+            TitleDispatch::Playback
+            | TitleDispatch::NativePrewarm(_)
+            | TitleDispatch::Requalify(_) => (Vec::new(), None),
             #[cfg(target_os = "linux")]
             TitleDispatch::NativePrewarm(file_id) => {
                 if let Err(error) = state
@@ -276,6 +299,51 @@ impl TitleTask {
                     .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
                     .await?
                     .into_iter()
+                    .collect();
+                (demands, None)
+            }
+            // The request and its claim in one turn: a request left for the
+            // maintenance walk lapses at its waiter deadline behind the
+            // backlog. The measurement only, on the existing aggregate (a
+            // non-prewarm target renders no head and runs no M7).
+            #[cfg(target_os = "linux")]
+            TitleDispatch::Requalify(file_id) => {
+                match state
+                    .transcode
+                    .request_native_fel_measurement(
+                        file_id,
+                        &state.node_id,
+                        &tools,
+                        &scanner,
+                        now_ms(),
+                        false,
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        tracing::info!(target: "plurxd::dv", file_id, "FEL measurement requested for a stale verdict")
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::debug!(target: "plurxd::dv", file_id, %error, "FEL measurement request failed")
+                    }
+                }
+                let open = state
+                    .store
+                    .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
+                    .await?;
+                if open.is_none() {
+                    // Nothing reopened on any node: the request's own
+                    // preconditions rule this title out for now.
+                    state.transcode.fel_requalification_unrequestable(file_id);
+                }
+                // Another node's reopen holds the title's job until it
+                // settles; the stale listing drops the title meanwhile.
+                let demands = open
+                    .into_iter()
+                    .filter(|demand| {
+                        demand.fel_head_target.as_deref() == Some(state.node_id.as_str())
+                    })
                     .collect();
                 (demands, None)
             }
@@ -321,7 +389,7 @@ impl TitleTask {
         // title backlog, so an idle-only pass would never run while it drains.
         #[cfg(target_os = "linux")]
         if dispatch == TitleDispatch::Maintenance && state.transcode.fel_stale_pass_due() {
-            requalify_stale_fel_titles(state, &tools, &scanner).await;
+            stale_fel_pass(state, &tools, &scanner).await;
         }
         if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
             reopen_stale_m7_titles(state, &tools).await;
@@ -551,6 +619,7 @@ impl TitleTask {
             )
             .await?;
             let cancel = CancellationToken::new();
+            let yield_reason = YieldReason::default();
             #[cfg(target_os = "linux")]
             let file_id = file.id;
             #[cfg(target_os = "linux")]
@@ -572,11 +641,13 @@ impl TitleTask {
                     job,
                     active,
                     cancel.clone(),
+                    Arc::clone(&yield_reason),
                 )
             });
             return Ok(Some(Self {
                 work,
                 cancel,
+                yield_reason,
                 job_id: id,
                 probe_pipeline,
                 probe_after: None,
@@ -594,6 +665,8 @@ impl TitleTask {
                 playback_recipe,
                 #[cfg(target_os = "linux")]
                 live_after: 0,
+                #[cfg(target_os = "linux")]
+                requalify,
             }));
         }
         Ok(None)
@@ -627,7 +700,7 @@ impl TitleTask {
                         return Ok(false);
                     }
                 }
-                return Ok(true);
+                return Ok(self.yielding("title_playback_released"));
             }
             let demands = state
                 .store
@@ -647,7 +720,8 @@ impl TitleTask {
                     continue;
                 }
                 if demand.file_id == self.file_id && demand.probe_revision == self.probe_revision {
-                    return Ok(true); // Promote this already-owned maintenance job.
+                    // Promote this already-owned maintenance job.
+                    return Ok(self.yielding("title_yielded_to_own_playback"));
                 }
                 if let Some(candidate) = demand.queued_job_id.as_deref() {
                     if state
@@ -655,18 +729,30 @@ impl TitleTask {
                         .dv_title_can_preempt(candidate, &self.job_id, &state.node_id, now)
                         .await?
                     {
-                        return Ok(true);
+                        return Ok(self.yielding("title_yielded_to_playback_title"));
                     }
                 }
             }
         }
-        probe_preempts(
+        Ok(probe_preempts(
             state,
             Some(&self.job_id),
             &self.probe_pipeline,
             &mut self.probe_after,
         )
-        .await
+        .await?
+            && self.yielding("title_yielded_to_probe"))
+    }
+
+    /// Record why this attempt is about to be stopped; always true.
+    fn yielding(&self, reason: &'static str) -> bool {
+        let _ = self.yield_reason.set(reason);
+        true
+    }
+    /// The stale-FEL title this `Requalify` turn measures, if it is one.
+    #[cfg(target_os = "linux")]
+    pub(super) fn requalified_title(&self) -> Option<i64> {
+        self.requalify.then_some(self.file_id)
     }
     pub(super) async fn stop(mut self) -> bool {
         self.cancel.cancel();
@@ -866,16 +952,31 @@ async fn reopen_stale_m7_titles(state: &AppState, tools: &ToolSet) {
 /// measured under the old identity. Once per stale-FEL interval, whatever
 /// title work waits: retire the pre-v4 verdicts, requests and v1 verdicts no
 /// v4 lookup reads (a store write, no measurement, whatever the FEL setting);
-/// then, only while FEL re-encoding is on, ask for a bounded batch of the
-/// stale titles to be measured on their existing aggregate: no rescan. Each
-/// title is asked at most once per throttle interval on this node; a title
-/// still waiting keeps its queued job and is not listed again.
+/// then list the stale titles for this node's `Requalify` turns, which
+/// request and claim one title's measurement at a time on its existing
+/// aggregate: no rescan. With FEL re-encoding off, or no FEL backend, the
+/// listing is emptied.
 #[cfg(target_os = "linux")]
-async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: &str) {
-    const REQUESTS_PER_PASS: usize = 16;
+async fn stale_fel_pass(state: &AppState, tools: &ToolSet, scanner: &str) {
+    const STALE_LISTING: u32 = 128;
     retire_obsolete_fel(state).await;
+    let titles = stale_fel_listing(state, tools, scanner, STALE_LISTING).await;
+    state.transcode.list_stale_fel_titles(titles);
+}
+
+/// The titles this node's `Requalify` turns should measure: none while FEL
+/// re-encoding or DV conversion is off, with no FEL backend, or when the
+/// pass cannot read its inputs (the request would refuse them all).
+#[cfg(target_os = "linux")]
+async fn stale_fel_listing(
+    state: &AppState,
+    tools: &ToolSet,
+    scanner: &str,
+    limit: u32,
+) -> Vec<i64> {
+    use plurx_core::store::{keys, stored_switch};
     if !state.transcode.fel_qualification_capable() {
-        return;
+        return Vec::new();
     }
     let identity = match state
         .transcode
@@ -885,60 +986,29 @@ async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: 
         Ok(identity) => identity,
         Err(error) => {
             tracing::debug!(%error, "FEL identity unavailable for re-qualification");
-            return;
+            return Vec::new();
         }
     };
-    match state
-        .store
-        .get_setting(plurx_core::store::keys::DV_FEL_REENCODE)
-        .await
-    {
-        Ok(value) if plurx_core::store::stored_switch(value.as_deref(), false) => {}
-        Ok(_) => return,
-        Err(error) => {
-            tracing::warn!(%error, "reading the FEL re-encode setting for re-qualification");
-            return;
+    // The same switches and defaults the measurement request applies.
+    for (key, default) in [(keys::DV_FEL_REENCODE, false), (keys::DV_CONVERT, true)] {
+        match state.store.get_setting(key).await {
+            Ok(value) if stored_switch(value.as_deref(), default) => {}
+            Ok(_) => return Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, key, "reading a DV setting for FEL re-qualification");
+                return Vec::new();
+            }
         }
     }
-    let titles = match state
+    match state
         .store
-        .dv_fel_stale_titles(&identity, scanner, 128)
+        .dv_fel_stale_titles(&identity, scanner, limit)
         .await
     {
         Ok(titles) => titles,
         Err(error) => {
             tracing::warn!(%error, "listing FEL titles to re-qualify");
-            return;
-        }
-    };
-    let mut requested = 0;
-    for file_id in titles {
-        if requested == REQUESTS_PER_PASS {
-            break;
-        }
-        if !state.transcode.fel_requalification_due(file_id) {
-            continue;
-        }
-        match state
-            .transcode
-            .request_native_fel_measurement(
-                file_id,
-                &state.node_id,
-                tools,
-                scanner,
-                now_ms(),
-                false,
-            )
-            .await
-        {
-            Ok(true) => {
-                requested += 1;
-                tracing::info!(target: "plurxd::dv", file_id, %identity, "FEL measurement requested for a stale verdict");
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::debug!(target: "plurxd::dv", file_id, %error, "FEL measurement request failed")
-            }
+            Vec::new()
         }
     }
 }
@@ -1080,6 +1150,7 @@ async fn execute(
     job: plurx_core::store::background_jobs::BackgroundJob,
     active: ActiveBackgroundJob,
     shutdown: CancellationToken,
+    yield_reason: YieldReason,
 ) -> bool {
     // One new Arc allocation shares this SAME moved original admission with
     // its native/pipe cleanup. This lifetime carrier is no finite peak bound.
@@ -1124,10 +1195,12 @@ async fn execute(
     } else {
         TitleAcquisitionMode::Maintenance
     };
+    // A whole-title scan cannot checkpoint (its aggregate lives in the
+    // scanner), so viewer demand parks it rather than costing a re-read.
     let result = acquire_title(
         mode,
         reused,
-        super::run_source_admitted_probe(
+        super::run_source_admitted_parkable(
             &state.transcode,
             &admission,
             &cancel,
@@ -1187,7 +1260,7 @@ async fn execute(
                 JobSettlement::Yield {
                     error_code: Some(
                         if shutdown.is_cancelled() || cancel.is_cancelled() {
-                            "title_interrupted"
+                            interruption_code(&yield_reason)
                         } else {
                             "title_qualification_continuation"
                         }
@@ -1216,7 +1289,7 @@ async fn execute(
         // so this cannot turn it back into queued work. A scheduler preemption
         // has not: its ordinary Yield retains the same durable demand.
         Some(JobSettlement::Yield {
-            error_code: Some("title_interrupted".into()),
+            error_code: Some(interruption_code(&yield_reason).into()),
             not_before_ms: now_ms().saturating_add(5000),
             checkpoint: None,
         })

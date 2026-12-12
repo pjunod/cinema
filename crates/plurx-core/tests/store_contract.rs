@@ -933,6 +933,12 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "pin_background_job",
     "job_overview",
     "list_job_rows",
+    // Activity later runs, request-only failures and drain continuations:
+    // activity_later_runs_request_failures_and_continuations_agree (both
+    // backends) and store::background_jobs_activity_tests (SQLite).
+    "latest_job_run",
+    "analysis_request_failures",
+    "enqueue_continuation",
     "claim_job",
     // The same claim, reporting proposed / settled / skipped on the local
     // verdict: tests/claim_local_verdict.rs drives it on both backends.
@@ -14788,9 +14794,10 @@ async fn drop_post_v39_extension_schema(client: &Client) -> Vec<(String, String)
     triggers
 }
 
-/// The apply-path index extension and the terminal history sweep sit on
-/// `analysis_requests` and the fragment tables the historical downgrade
-/// rebuilds. Remove both whole (the indexes and marker; the cursor, its
+/// The apply-path index extension, the terminal history sweep and the
+/// Activity later-run indexes sit on `analysis_requests`, `background_jobs`
+/// and the fragment tables the historical downgrade rebuilds. Remove them
+/// whole (the indexes and marker; the cursor, its
 /// marker and the replacement trigger, restoring the trigger the v47 step
 /// published) so the reopen finds neither half-present and reinstalls both.
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -14818,6 +14825,14 @@ async fn rewind_apply_path_extensions(client: &Client) {
                 "DROP TRIGGER analysis_requests_bound_terminal_history".to_owned(),
                 hiqlite::params!(),
             ),
+            (
+                "DROP TRIGGER analysis_requests_bound_terminal_generations".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX analysis_requests_terminal_generation".to_owned(),
+                hiqlite::params!(),
+            ),
             (legacy, hiqlite::params!()),
             (
                 "DROP TABLE analysis_history_sweep".to_owned(),
@@ -14825,6 +14840,14 @@ async fn rewind_apply_path_extensions(client: &Client) {
             ),
             (
                 "DROP TABLE analysis_history_sweep_schema".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX background_jobs_later_run".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX analysis_requests_later_run".to_owned(),
                 hiqlite::params!(),
             ),
         ])
@@ -15950,20 +15973,19 @@ fn assert_replicated_apply_indexes(conn: &rusqlite::Connection) {
 }
 
 #[cfg(feature = "hiqlite-contract-tests")]
-const HISTORY_SWEEP_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_history_sweep_schema','analysis_history_sweep','analysis_requests_bound_terminal_history') AND sql IS NOT NULL ORDER BY name";
+const HISTORY_SWEEP_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_history_sweep_schema','analysis_history_sweep','analysis_requests_bound_terminal_history','analysis_requests_bound_terminal_generations','analysis_requests_terminal_generation') AND sql IS NOT NULL ORDER BY name";
 #[cfg(feature = "hiqlite-contract-tests")]
 const DV_REFIT_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'background_dv_refit_*' AND sql IS NOT NULL ORDER BY name";
 
-/// A cluster that runs the published terminal-history trigger and version 1
-/// of the F+ curve extension upgrades both in place on the next start, two
-/// starting nodes at once included: it ends with the shape a fresh cluster
-/// bootstraps, stored curve tables and requests kept, and the sweep working.
+/// A cluster that runs version 1 of the terminal history sweep and of the F+
+/// curve extension upgrades both in place on the next start, two starting
+/// nodes at once included: it ends with the shape a fresh cluster
+/// bootstraps, stored curve tables, requests and the sweep cursor kept, and
+/// the sweep working.
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replicated_history_sweep_and_refit_v2_upgrade_in_place() {
-    use queue_fixture::source_extensions_fixture::{
-        published_terminal_history_trigger, published_trigger,
-    };
+    use queue_fixture::source_extensions_fixture::published_trigger;
     let _case = HIQLITE_CASE.lock().await;
     let cluster = ContractCluster::start().await;
     let client = Client::remote(
@@ -15989,10 +16011,19 @@ async fn replicated_history_sweep_and_refit_v2_upgrade_in_place() {
     drop(store);
     let fresh_sweep = extension_shape(&client, HISTORY_SWEEP_SHAPE_SQL).await;
     let fresh_refit = extension_shape(&client, DV_REFIT_SHAPE_SQL).await;
-    assert_eq!(fresh_sweep.len(), 3, "{fresh_sweep:?}");
+    assert_eq!(fresh_sweep.len(), 5, "{fresh_sweep:?}");
     require_replicated_fixture_marker(&client, "background_dv_refit_schema", 2).await;
 
-    // The published shapes: the v47 trigger alone, and F+ version 1.
+    // The published shapes: sweep version 1, and F+ version 1.
+    const SWEEP_V1: &str = include_str!("../src/store/analysis_history_sweep.sql");
+    let sweep_v1 = |needle: &str| {
+        SWEEP_V1
+            .split("-- next statement")
+            .find(|sql| sql.contains(needle))
+            .unwrap_or_else(|| panic!("published sweep statement {needle}"))
+            .trim()
+            .to_owned()
+    };
     const V1: &str = include_str!("../src/store/dv_refit_jobs.sql");
     let v1_marker = V1
         .split("-- next statement")
@@ -16002,9 +16033,12 @@ async fn replicated_history_sweep_and_refit_v2_upgrade_in_place() {
         .to_owned();
     let mut rewind = vec![
         "DROP TRIGGER analysis_requests_bound_terminal_history".to_owned(),
-        published_terminal_history_trigger(),
-        "DROP TABLE analysis_history_sweep".to_owned(),
+        "DROP TRIGGER analysis_requests_bound_terminal_generations".to_owned(),
+        "DROP INDEX analysis_requests_terminal_generation".to_owned(),
+        sweep_v1("CREATE TRIGGER analysis_requests_bound_terminal_history\n"),
         "DROP TABLE analysis_history_sweep_schema".to_owned(),
+        sweep_v1("CREATE TABLE IF NOT EXISTS analysis_history_sweep_schema"),
+        "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 1)".to_owned(),
     ];
     for trigger in ["background_dv_refit_publish", "background_dv_refit_prune"] {
         rewind.push(format!("DROP TRIGGER {trigger}"));
@@ -16039,9 +16073,10 @@ async fn replicated_history_sweep_and_refit_v2_upgrade_in_place() {
         extension_shape(&client, HISTORY_SWEEP_SHAPE_SQL)
             .await
             .len(),
-        1,
-        "only the published trigger stands"
+        3,
+        "sweep version 1 stands: its trigger, cursor and marker"
     );
+    require_replicated_fixture_marker(&client, "analysis_history_sweep_schema", 1).await;
     require_replicated_fixture_marker(&client, "background_dv_refit_schema", 1).await;
     assert_ne!(
         extension_shape(&client, DV_REFIT_SHAPE_SQL).await,
@@ -16064,13 +16099,21 @@ async fn replicated_history_sweep_and_refit_v2_upgrade_in_place() {
         fresh_refit
     );
     require_replicated_fixture_marker(&client, "background_dv_refit_schema", 2).await;
-    require_replicated_fixture_marker(&client, "analysis_history_sweep_schema", 1).await;
+    require_replicated_fixture_marker(&client, "analysis_history_sweep_schema", 2).await;
 
     // The upgraded trigger sweeps: the older of two ready requests with one
     // identity goes when the newer one, 30 days on, transitions.
+    // Only a transition into a terminal state fires the sweep.
     client
         .execute(
-            "UPDATE analysis_requests SET state = state WHERE request_id = 'sweep-new'",
+            "UPDATE analysis_requests SET state = 'submitted' WHERE request_id = 'sweep-new'",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("back to active");
+    client
+        .execute(
+            "UPDATE analysis_requests SET state = 'ready' WHERE request_id = 'sweep-new'",
             hiqlite::params!(),
         )
         .await
@@ -18232,6 +18275,14 @@ async fn replicated_v10_store_migrates_exactly_to_current_on_daemon_open() {
                 hiqlite::params!(),
             ),
             (
+                "DROP TRIGGER IF EXISTS analysis_requests_bound_terminal_generations",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX IF EXISTS analysis_requests_terminal_generation",
+                hiqlite::params!(),
+            ),
+            (
                 "DROP TRIGGER analysis_requests_supersede_source",
                 hiqlite::params!(),
             ),
@@ -18508,6 +18559,14 @@ async fn replicated_v11_and_v12_migrations_are_atomic_restartable_and_stepwise()
                 hiqlite::params!(),
             ),
             (
+                "DROP TRIGGER IF EXISTS analysis_requests_bound_terminal_generations",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX IF EXISTS analysis_requests_terminal_generation",
+                hiqlite::params!(),
+            ),
+            (
                 "DROP TRIGGER analysis_requests_supersede_source",
                 hiqlite::params!(),
             ),
@@ -18698,6 +18757,14 @@ async fn replicated_v11_and_v12_migrations_are_atomic_restartable_and_stepwise()
             (FRAGMENT_INDEX_JOBS_V12_CANCEL_TRIGGER, hiqlite::params!()),
             (
                 "DROP TRIGGER analysis_requests_bound_terminal_history",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS analysis_requests_bound_terminal_generations",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX IF EXISTS analysis_requests_terminal_generation",
                 hiqlite::params!(),
             ),
             (
@@ -20845,6 +20912,8 @@ fn populated_v14_import_fixture(data_dir: &std::path::Path) -> PathBuf {
              DROP TRIGGER IF EXISTS analysis_requests_lifecycle_counters;
              DROP TRIGGER IF EXISTS cluster_fragment_index_lifecycle_counters;
              DROP TRIGGER IF EXISTS analysis_requests_bound_terminal_history;
+             DROP TRIGGER IF EXISTS analysis_requests_bound_terminal_generations;
+             DROP INDEX IF EXISTS analysis_requests_terminal_generation;
              DROP TRIGGER IF EXISTS analysis_requests_supersede_source;
              DROP TRIGGER IF EXISTS analysis_requests_cancel_source;
              DROP TRIGGER IF EXISTS cluster_fragment_indexes_cancel_source;
@@ -23364,7 +23433,13 @@ fn contract_inventory_matches_every_store_method() {
     // local revision key) and `discard_provisional_translation_sources`
     // (retire a dead boot's unpromoted local proofs), both on the
     // background-job store beside `bind_translation_source`.
-    assert_eq!(declared.len(), 686, "review the Store method count");
+    // 686 -> 689: the Activity gap batch adds `latest_job_run` (a failure's
+    // newest later run), `analysis_request_failures` (request-only failures
+    // a cause retry acts on) and `enqueue_continuation` (a follow-on a drain
+    // never declines). Named in BACKGROUND_JOB_METHODS, covered on both
+    // backends by activity_later_runs_request_failures_and_continuations_agree.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 689, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -30211,12 +30286,19 @@ async fn exact_terminal_analysis_is_not_automatically_reopened_through_dyn_store
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: fail terminal request: {error}")));
-        assert_eq!(
+        finish_unrelated_analysis_at(
+            &store,
+            backend,
+            "terminal-identity-sweep",
+            SWEEP_AGE_MS + 100,
+        )
+        .await;
+        assert!(
             store
-                .prune_analysis_requests(100, 100)
+                .analysis_request(&request.request_id)
                 .await
-                .unwrap_or_else(|error| panic!("{backend}: prune terminal request: {error}")),
-            0,
+                .unwrap_or_else(|error| panic!("{backend}: read terminal request: {error}"))
+                .is_some(),
             "backend {backend}: current exact terminal identity is retained"
         );
         let mut duplicate = request.clone();
@@ -38904,6 +38986,58 @@ async fn watched_outbox_contract_runs_through_dyn_store() {
     .await;
 }
 
+/// Terminal analysis history past this age, measured from a later terminal
+/// transition, is swept (analysis_history_sweep.sql).
+const SWEEP_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+
+/// Finish a request for a file of its own at `at_ms`. Its terminal
+/// transition runs the history sweep over a small table whole, and trims
+/// nothing else: the request shares no file with the caller's history.
+async fn finish_unrelated_analysis_at(
+    store: &Arc<dyn Store>,
+    backend: &str,
+    prefix: &str,
+    at_ms: i64,
+) {
+    let (_, file_id) = seed_file(store, prefix).await;
+    let request = NewAnalysisRequest {
+        request_id: format!("{prefix}-request"),
+        file_id,
+        source_size: 10_000,
+        source_mtime: 1,
+        component: "skip_markers".to_owned(),
+        pipeline_version: "chapter-classifier-v1".to_owned(),
+        video_identity: String::new(),
+        requested_generation: format!("{prefix}-generation"),
+        priority: "normal".to_owned(),
+        trigger: "background".to_owned(),
+        force_rebuild: false,
+        target_node_id: String::new(),
+        not_before_ms: at_ms,
+        created_at_ms: at_ms,
+    };
+    store
+        .enqueue_analysis_request(&request)
+        .await
+        .unwrap_or_else(|error| panic!("{backend}: enqueue sweeping request: {error}"));
+    let claim = store
+        .claim_analysis_request("sweep-node", at_ms, at_ms + 1_000)
+        .await
+        .unwrap_or_else(|error| panic!("{backend}: claim sweeping request: {error}"))
+        .unwrap_or_else(|| panic!("{backend}: sweeping request claim"));
+    assert_eq!(claim.request_id, request.request_id, "{backend}");
+    assert!(store
+        .fail_analysis_request(
+            &claim.request_id,
+            &claim.owner_node_id,
+            claim.fence,
+            "stored_probe_invalid",
+            at_ms + 1,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{backend}: finish sweeping request: {error}")));
+}
+
 async fn seed_file(store: &Arc<dyn Store>, prefix: &str) -> (i64, i64) {
     let user = store
         .create_user(&format!("{prefix}-user"), "hash", false)
@@ -44153,6 +44287,53 @@ async fn subtitle_backfill_never_selects_active_or_unexpired_terminal_request() 
 }
 
 #[tokio::test]
+async fn subtitle_backfill_queued_counts_only_unclaimed_background_requests() {
+    for_each_backend(|store, backend| async move {
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("empty"),
+            0,
+            "{backend}"
+        );
+        for prefix in ["backfill-depth-a", "backfill-depth-b"] {
+            let id = seed_backfill_file(&store, prefix, &["subrip"]).await;
+            store
+                .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(id), "normal", 10)
+                .await
+                .expect("background enqueue")
+                .expect("request");
+        }
+        let viewer = seed_backfill_file(&store, "backfill-depth-viewer", &["ass"]).await;
+        store
+            .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(viewer), "foreground", 10)
+            .await
+            .expect("foreground enqueue")
+            .expect("request");
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("queued"),
+            2,
+            "{backend}: a viewer's request is not backfill"
+        );
+        let claimed = seed_backfill_file(&store, "backfill-depth-claimed", &["subrip"]).await;
+        let request = store
+            .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(claimed), "normal", 10)
+            .await
+            .expect("background enqueue")
+            .expect("request");
+        store
+            .claim_subtitle_fixture(&request.request_id, "node-a", 11, 1000)
+            .await
+            .expect("claim")
+            .expect("running");
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("queued"),
+            2,
+            "{backend}: a claimed request no longer waits"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn subtitle_backfill_pgs_only_coverage_still_selects_uncovered_text_ordinal() {
     for_each_backend(|store, backend| async move {
         let id =
@@ -44754,11 +44935,13 @@ async fn subtitle_source_repair_epoch_and_daily_budget_survive_terminal_history_
                 .await
                 .expect("retire"));
         }
-        let pruned = store
-            .prune_analysis_requests(1_000, 100)
-            .await
-            .expect("prune terminal history");
-        assert!(pruned >= 2, "{backend}: expected old generations pruned");
+        finish_unrelated_analysis_at(
+            &store,
+            backend,
+            "subtitle-repair-sweep",
+            SWEEP_AGE_MS + 1_000,
+        )
+        .await;
         assert!(
             store
                 .analysis_request(&first_id)
@@ -45269,7 +45452,7 @@ async fn sqlite_v69_migration_from_v68_preserves_file_grants_and_live_analysis_r
         v68_table, current_table,
         "fixture must restore v68 CHECK constraints"
     );
-    conn.execute_batch("PRAGMA foreign_keys=OFF; DROP TRIGGER IF EXISTS live_tv_capture_revision_update; DROP TRIGGER IF EXISTS live_tv_capture_revision_delete; DROP TABLE live_tv_resource_records; DROP TABLE live_tv_resource_revision; DROP TRIGGER IF EXISTS subtitle_source_repair_epochs_advance; DROP TRIGGER IF EXISTS subtitle_source_repair_epochs_delete_source; DROP TRIGGER IF EXISTS subtitle_source_repair_epochs_supersede_source; DROP TABLE subtitle_source_repair_epochs; DROP TRIGGER IF EXISTS subtitle_source_publications_delete_source; DROP TRIGGER IF EXISTS subtitle_source_publications_supersede_source; DROP TABLE subtitle_source_publications; DROP TRIGGER IF EXISTS analysis_requests_cancel_source; DROP TRIGGER IF EXISTS analysis_requests_supersede_source; DROP TRIGGER IF EXISTS analysis_requests_bound_terminal_history; DROP TRIGGER IF EXISTS analysis_requests_lifecycle_counters; DROP TABLE analysis_attempts; ALTER TABLE analysis_requests RENAME TO analysis_requests_v69_fixture;")
+    conn.execute_batch("PRAGMA foreign_keys=OFF; DROP TRIGGER IF EXISTS live_tv_capture_revision_update; DROP TRIGGER IF EXISTS live_tv_capture_revision_delete; DROP TABLE live_tv_resource_records; DROP TABLE live_tv_resource_revision; DROP TRIGGER IF EXISTS subtitle_source_repair_epochs_advance; DROP TRIGGER IF EXISTS subtitle_source_repair_epochs_delete_source; DROP TRIGGER IF EXISTS subtitle_source_repair_epochs_supersede_source; DROP TABLE subtitle_source_repair_epochs; DROP TRIGGER IF EXISTS subtitle_source_publications_delete_source; DROP TRIGGER IF EXISTS subtitle_source_publications_supersede_source; DROP TABLE subtitle_source_publications; DROP TRIGGER IF EXISTS analysis_requests_cancel_source; DROP TRIGGER IF EXISTS analysis_requests_supersede_source; DROP TRIGGER IF EXISTS analysis_requests_bound_terminal_history; DROP TRIGGER IF EXISTS analysis_requests_bound_terminal_generations; DROP INDEX IF EXISTS analysis_requests_terminal_generation; DROP TRIGGER IF EXISTS analysis_requests_lifecycle_counters; DROP TABLE analysis_attempts; ALTER TABLE analysis_requests RENAME TO analysis_requests_v69_fixture;")
         .expect("remove v69-only shape");
     conn.execute_batch(&v68_table)
         .expect("restore v68 request table");

@@ -8929,6 +8929,701 @@ async fn activity_job_controls_front_pin_pause_and_overview() {
     assert_eq!((&body["retried"], &body["skipped"]), (&json!(0), &json!(0)));
 }
 
+/// A failed `fragment_index_build` job for `file` under the pipeline its
+/// administrator retry would use now, failed with `worker_failed`.
+async fn failed_fragment_build(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    pipeline_digest: String,
+) -> String {
+    use plurx_core::store::background_jobs::{
+        ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest, JobSettlement,
+        SettleJob,
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_ms = crate::state::clock_ms();
+    state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::FragmentIndexBuild {
+                file_id: file.id,
+                source_generation: format!("source:{}", file.id),
+                source_size: file.size,
+                source_mtime: file.mtime,
+                source_sha256: "d".repeat(64),
+                cache_key: "c".repeat(64),
+                pipeline_digest,
+            },
+            dedupe_key: id.clone(),
+            priority: 1,
+            not_before_ms: now_ms,
+            now_ms,
+            request: JobRequest {
+                scope: "internal:activity-test".into(),
+                request_id: id.clone(),
+                request_digest: "b".repeat(64),
+                consumer_kind: "analysis".into(),
+                consumer_ref: "analysis:test".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("enqueue");
+    let job = state
+        .store
+        .background_job(&id)
+        .await
+        .expect("read")
+        .expect("job");
+    let ClaimOutcome::Claimed { job } = state
+        .store
+        .claim_job(ClaimJob {
+            job_id: id.clone(),
+            expected_revision: job.revision,
+            node_id: state.node_id.clone(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::FragmentIndexBuild,
+            payload_version: 1,
+            now_ms,
+            dispatched_at_ms: now_ms,
+        })
+        .await
+        .expect("claim")
+    else {
+        panic!("claimable");
+    };
+    assert!(state
+        .store
+        .settle_job(SettleJob {
+            token: job.token.expect("running"),
+            now_ms: now_ms + 1,
+            settlement: JobSettlement::Fail {
+                error_code: "worker_failed".into(),
+            },
+        })
+        .await
+        .expect("fail"));
+    id
+}
+
+fn overview_group<'a>(overview: &'a Value, id: &str) -> &'a Value {
+    overview["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .find(|group| group["id"] == id)
+        .expect("group")
+}
+
+fn overview_cause<'a>(overview: &'a Value, group: &str, code: &str) -> Option<&'a Value> {
+    overview["causes"]
+        .as_array()
+        .expect("causes")
+        .iter()
+        .find(|cause| cause["group"] == group && cause["code"] == code)
+}
+
+/// AC-5: "Retry all" on a `fragment_index_build` cause really retries (an
+/// analysis request per failure), the rows and the detail then say a retry is
+/// queued, the cause has nothing left to retry, and a second call acts on
+/// none. The analysis group is paused so the retries stay queued while read,
+/// and its ETA is left out while it is paused.
+#[tokio::test]
+async fn retry_cause_retries_failed_analysis_builds_once() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    let identities = crate::state::fragment_index_video_identity_options(
+        state.store.as_ref(),
+        &file,
+        state.transcode.dv_strippable(),
+        state.transcode.dv_convert_enabled().await,
+    )
+    .await
+    .expect("identities");
+    assert_eq!(identities.len(), 1, "one copy-video identity");
+    let digest = crate::fragment_index_cluster::pipeline_digest(&file, &engine, identities[0].0);
+    let failed = failed_fragment_build(&state, &file, digest).await;
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/pause",
+            Some(&admin),
+            json!({"group": "analysis", "paused": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    let cause = overview_cause(&overview, "analysis", "worker_failed").expect("cause");
+    assert_eq!(
+        (&cause["count"], &cause["retry_count"], &cause["kind"]),
+        (&json!(1), &json!(1), &json!("fragment_index_build"))
+    );
+    let analysis = overview_group(&overview, "analysis");
+    assert_eq!(analysis["state"], "paused");
+    assert_eq!(analysis["drainable"], true);
+    assert_eq!(analysis["eta_ms"], Value::Null, "no ETA while paused");
+    assert_eq!(overview["state_all"], "running");
+
+    let retry_cause = || {
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": "worker_failed"}),
+        )
+    };
+    let (status, body) = call(&app, retry_cause()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["retried"], &body["skipped"], &body["more"]),
+        (&json!(1), &json!(0), &json!(false)),
+        "{body}"
+    );
+    let (status, list) = call(
+        &app,
+        get(
+            "/api/v1/cluster/jobs?state=failed&error_code=worker_failed",
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["jobs"][0]["id"], failed.as_str(), "{list}");
+    assert_eq!(list["jobs"][0]["retry"]["state"], "queued", "{list}");
+    let (status, detail) = call(
+        &app,
+        get(&format!("/api/v1/cluster/jobs/{failed}"), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["job"]["retry"]["state"], "queued", "{detail}");
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    let cause = overview_cause(&overview, "analysis", "worker_failed").expect("cause");
+    assert_eq!(
+        (&cause["count"], &cause["retry_count"], &cause["retryable"]),
+        (&json!(1), &json!(0), &json!(false)),
+        "being retried: {cause}"
+    );
+
+    let (status, body) = call(&app, retry_cause()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["retried"], &body["existing"], &body["skipped"]),
+        (&json!(0), &json!(0), &json!(0)),
+        "a second call acts on none: {body}"
+    );
+    assert_eq!(
+        state
+            .store
+            .analysis_requests(10)
+            .await
+            .expect("requests")
+            .len(),
+        1,
+        "one retry request"
+    );
+}
+
+/// A failed analysis request that never had a job is counted in the
+/// analysis causes and retried by the cause retry; a second call acts on
+/// none.
+#[tokio::test]
+async fn retry_cause_reopens_request_only_analysis_failures() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let now_ms = crate::state::clock_ms();
+    let request = state
+        .store
+        .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "skip_markers".into(),
+            pipeline_version: "test-pipeline".into(),
+            video_identity: String::new(),
+            requested_generation: "test-generation".into(),
+            priority: "normal".into(),
+            trigger: "admin".into(),
+            force_rebuild: false,
+            target_node_id: String::new(),
+            not_before_ms: now_ms,
+            created_at_ms: now_ms,
+        })
+        .await
+        .expect("request");
+    let claimed = state
+        .store
+        .claim_analysis_request(&state.node_id, now_ms + 1, now_ms + 30_000)
+        .await
+        .expect("claim")
+        .expect("claimed");
+    assert_eq!(claimed.request_id, request.request_id);
+    assert!(state
+        .store
+        .fail_analysis_request(
+            &claimed.request_id,
+            &state.node_id,
+            claimed.fence,
+            "source_unavailable",
+            now_ms + 2,
+        )
+        .await
+        .expect("fail"));
+    // Hold the lane so the retry stays queued.
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("pause");
+
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    let cause = overview_cause(&overview, "analysis", "source_unavailable").expect("cause");
+    assert_eq!(
+        (
+            &cause["count"],
+            &cause["retry_count"],
+            &cause["request_only"],
+            &cause["kind"]
+        ),
+        (&json!(1), &json!(1), &json!(1), &json!("skip_markers")),
+        "{cause}"
+    );
+    let retry_cause = || {
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": "source_unavailable"}),
+        )
+    };
+    let (status, body) = call(&app, retry_cause()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["retried"], 1, "{body}");
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    let cause = overview_cause(&overview, "analysis", "source_unavailable").expect("cause");
+    assert_eq!(cause["retry_count"], 0, "{cause}");
+    let (status, body) = call(&app, retry_cause()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["retried"], 0, "a second call acts on none: {body}");
+}
+
+/// A cause retry stopped by its cap hands back a cursor, and the next call
+/// goes on past the failures already acted on, so failures that can never
+/// be retried (their source changed) do not hold back the one behind them.
+/// `more` is true only while a next failure exists.
+#[tokio::test]
+async fn retry_cause_cursor_goes_past_failures_that_cannot_be_retried() {
+    let (_app, state) = test_state();
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    let identities = crate::state::fragment_index_video_identity_options(
+        state.store.as_ref(),
+        &file,
+        state.transcode.dv_strippable(),
+        state.transcode.dv_convert_enabled().await,
+    )
+    .await
+    .expect("identities");
+    let digest = crate::fragment_index_cluster::pipeline_digest(&file, &engine, identities[0].0);
+    // Two failures of another file under a pipeline that no longer exists:
+    // always skipped.
+    let other_path = file.path.with_file_name("Heat-extras.mp4");
+    let other_id = state
+        .store
+        .upsert_file(
+            seeded.movie,
+            &other_path.to_string_lossy(),
+            file.size,
+            file.mtime,
+            &Default::default(),
+        )
+        .await
+        .expect("other file");
+    let other = state
+        .store
+        .get_file(other_id)
+        .await
+        .expect("read other")
+        .expect("other");
+    for _ in 0..2 {
+        failed_fragment_build(&state, &other, "a".repeat(64)).await;
+    }
+    failed_fragment_build(&state, &file, digest).await;
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("hold the retry queued");
+
+    let (mut cursor, mut calls, mut retried, mut skipped) = (Value::Null, 0, 0, 0);
+    loop {
+        calls += 1;
+        assert!(calls <= 3, "each call goes on where the last one stopped");
+        let body: super::background_jobs::RetryCauseBody = serde_json::from_value(
+            json!({"group": "analysis", "code": "worker_failed", "cursor": cursor.clone()}),
+        )
+        .expect("body");
+        let reply = super::background_jobs::retry_cause_up_to(&state, 1, &body, 1)
+            .await
+            .expect("retry cause");
+        assert_eq!(
+            reply["retried"].as_u64().unwrap_or(0) + reply["skipped"].as_u64().unwrap_or(0),
+            1,
+            "one failure per call: {reply}"
+        );
+        retried += reply["retried"].as_u64().unwrap_or(0);
+        skipped += reply["skipped"].as_u64().unwrap_or(0);
+        if reply["more"] == false {
+            assert_eq!(reply["cursor"], Value::Null, "{reply}");
+            break;
+        }
+        assert!(reply["cursor"].is_string(), "{reply}");
+        cursor = reply["cursor"].clone();
+    }
+    assert_eq!((calls, retried, skipped), (3, 1, 2));
+    let body: super::background_jobs::RetryCauseBody = serde_json::from_value(
+        json!({"group": "analysis", "code": "worker_failed", "cursor": "x"}),
+    )
+    .expect("body");
+    assert!(matches!(
+        super::background_jobs::retry_cause_up_to(&state, 1, &body, 1).await,
+        Err(super::error::ApiError::BadRequest(_))
+    ));
+}
+
+/// Pause and drain of one scope are one switch: whichever request lands
+/// last wins, and the two are never both on or (after both requests) both
+/// off.
+#[tokio::test]
+async fn pause_and_drain_of_one_scope_stay_exclusive() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    for _ in 0..8 {
+        let pause = call(
+            &app,
+            post(
+                "/api/v1/cluster/jobs/pause",
+                Some(&admin),
+                json!({"group": "analysis", "paused": true}),
+            ),
+        );
+        let drain = call(
+            &app,
+            post(
+                "/api/v1/cluster/jobs/drain",
+                Some(&admin),
+                json!({"group": "analysis", "draining": true}),
+            ),
+        );
+        let ((paused, _), (drained, _)) = tokio::join!(pause, drain);
+        assert_eq!((paused, drained), (StatusCode::OK, StatusCode::OK));
+        let keys = [
+            plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            plurx_core::store::background_jobs::job_drain_key(Some("analysis")),
+        ];
+        let settings = state
+            .store
+            .get_settings(&[keys[0].as_str(), keys[1].as_str()])
+            .await
+            .expect("settings");
+        let on = keys
+            .iter()
+            .filter(|key| {
+                settings
+                    .get(key.as_str())
+                    .is_some_and(|value| value == "true")
+            })
+            .count();
+        assert_eq!(on, 1, "exactly one of pause and drain: {settings:?}");
+    }
+}
+
+/// Drain: new analysis work is declined with `group_draining` (a request,
+/// a single retry and a cause retry) while work already queued is still
+/// claimed; pausing clears the drain.
+#[tokio::test]
+async fn a_draining_group_declines_new_work_while_its_queue_is_claimed() {
+    use plurx_core::store::background_jobs::{
+        ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest,
+    };
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_ms = crate::state::clock_ms();
+    state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::FragmentIndexBuild {
+                file_id: file.id,
+                source_generation: format!("source:{}", file.id),
+                source_size: file.size,
+                source_mtime: file.mtime,
+                source_sha256: "d".repeat(64),
+                cache_key: "c".repeat(64),
+                pipeline_digest: "a".repeat(64),
+            },
+            dedupe_key: id.clone(),
+            priority: 1,
+            not_before_ms: now_ms,
+            now_ms,
+            request: JobRequest {
+                scope: "internal:activity-test".into(),
+                request_id: id.clone(),
+                request_digest: "b".repeat(64),
+                consumer_kind: "analysis".into(),
+                consumer_ref: "analysis:test".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("queued before the drain");
+
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/drain",
+            Some(&admin),
+            json!({"group": "analysis", "draining": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(overview_group(&overview, "analysis")["state"], "draining");
+
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/files/{}/analysis", seeded.file),
+            Some(&admin),
+            json!({ "force": false, "components": ["fragment_index"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "group_draining", "{body}");
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": "worker_failed"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "group_draining", "{body}");
+
+    let job = state
+        .store
+        .background_job(&id)
+        .await
+        .expect("read")
+        .expect("job");
+    assert!(matches!(
+        state
+            .store
+            .claim_job(ClaimJob {
+                job_id: id.clone(),
+                expected_revision: job.revision,
+                node_id: state.node_id.clone(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::FragmentIndexBuild,
+                payload_version: 1,
+                now_ms: now_ms + 1,
+                dispatched_at_ms: now_ms + 1,
+            })
+            .await
+            .expect("claim"),
+        ClaimOutcome::Claimed { .. }
+    ));
+
+    // Pause is the stronger hold and replaces the drain.
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/pause",
+            Some(&admin),
+            json!({"group": "analysis", "paused": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(overview_group(&overview, "analysis")["state"], "paused");
+    assert_eq!(
+        state
+            .store
+            .get_setting(&plurx_core::store::background_jobs::job_drain_key(Some(
+                "analysis"
+            )))
+            .await
+            .expect("drain key")
+            .as_deref(),
+        Some("false")
+    );
+}
+
+/// The opened analysis row reads the build's bounded index diagnostic from
+/// the admin job detail.
+#[tokio::test]
+async fn job_detail_carries_the_index_diagnostic() {
+    use plurx_core::content_analysis::{IndexDiagnostic, IndexFailureCode};
+    use plurx_core::store::background_jobs::{
+        ClaimJob, ClaimOutcome, EnqueueJob, FragmentJobFailure, JobKind, JobPayload, JobRequest,
+    };
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_ms = crate::state::clock_ms();
+    state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::FragmentIndexBuild {
+                file_id: 1,
+                source_generation: "source:1".into(),
+                source_size: 100,
+                source_mtime: 1,
+                source_sha256: "d".repeat(64),
+                cache_key: "c".repeat(64),
+                pipeline_digest: "a".repeat(64),
+            },
+            dedupe_key: id.clone(),
+            priority: 1,
+            not_before_ms: now_ms,
+            now_ms,
+            request: JobRequest {
+                scope: "internal:activity-test".into(),
+                request_id: id.clone(),
+                request_digest: "b".repeat(64),
+                consumer_kind: "analysis".into(),
+                consumer_ref: "analysis:test".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("enqueue");
+    let detail = format!("/api/v1/cluster/jobs/{id}");
+    let (status, body) = call(&app, get(&detail, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["job"]["index_diagnostic"], Value::Null, "none yet");
+    let job = state
+        .store
+        .background_job(&id)
+        .await
+        .expect("read")
+        .expect("job");
+    let ClaimOutcome::Claimed { job } = state
+        .store
+        .claim_job(ClaimJob {
+            job_id: id.clone(),
+            expected_revision: job.revision,
+            node_id: state.node_id.clone(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::FragmentIndexBuild,
+            payload_version: 1,
+            now_ms,
+            dispatched_at_ms: now_ms,
+        })
+        .await
+        .expect("claim")
+    else {
+        panic!("claimable");
+    };
+    assert!(state
+        .store
+        .fail_fragment_job(FragmentJobFailure {
+            token: job.token.expect("running"),
+            code: IndexFailureCode::IndexBudgetExceeded,
+            transient_allowlisted: false,
+            diagnostic: IndexDiagnostic {
+                selected_stream: Some(0),
+                budget_ms: Some(60_000),
+                stderr_tail: vec!["frame budget exceeded".into()],
+                ..IndexDiagnostic::default()
+            },
+            now_ms: now_ms + 1,
+        })
+        .await
+        .expect("fail"));
+    let (status, body) = call(&app, get(&detail, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let diagnostic = &body["job"]["index_diagnostic"];
+    assert_eq!(diagnostic["code"], "index_budget_exceeded", "{body}");
+    assert_eq!(diagnostic["selected_stream"], 0);
+    assert_eq!(diagnostic["budget_ms"], 60_000);
+    assert_eq!(diagnostic["stderr_tail"], json!(["frame budget exceeded"]));
+}
+
+/// A standalone (SQLite) server has no node to hand its work to: intake
+/// answers a typed 409 rather than a membership error.
+#[tokio::test]
+async fn intake_on_a_standalone_server_needs_a_cluster() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    for node_id in [state.node_id.clone(), "another-node".to_owned()] {
+        let (status, body) = call(
+            &app,
+            post(
+                &format!("/api/v1/cluster/nodes/{node_id}/intake"),
+                Some(&admin),
+                json!({"accepting": false}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "intake_needs_cluster", "{body}");
+    }
+}
+
 #[tokio::test]
 async fn preparation_status_is_viewer_readable_and_does_not_enqueue_work() {
     let (app, state) = test_state();
@@ -17824,6 +18519,408 @@ async fn seeded_read_surface() {
 }
 
 #[tokio::test]
+async fn speaker_atmos_ranges_are_authorized_and_bound_to_source_generation() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+    use sha2::{Digest, Sha256};
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let source = directory.path().join("source.mkv");
+    tokio::fs::write(&source, b"original source")
+        .await
+        .expect("write source");
+    let metadata = tokio::fs::metadata(&source).await.expect("source metadata");
+    let modified = metadata
+        .modified()
+        .expect("source mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("positive mtime")
+        .as_secs() as i64;
+    let id = state
+        .store
+        .upsert_file(
+            seed.movie,
+            &source.to_string_lossy(),
+            metadata.len() as i64,
+            modified,
+            &ProbeResult {
+                audio_streams: vec![
+                    AudioStream {
+                        codec: "truehd".into(),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        codec: "aac".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("source file");
+    let file = state
+        .store
+        .get_file(id)
+        .await
+        .expect("read source")
+        .expect("file");
+    let key = format!(
+        "{:x}",
+        Sha256::digest(
+            crate::fragment_index_cluster::inspect_source(&file)
+                .await
+                .expect("source generation")
+                .as_bytes()
+        )
+    );
+    let asset = state
+        .runtime_cache_dir
+        .join("speaker-atmos-v1")
+        .join(id.to_string())
+        .join("0")
+        .join(format!("{key}.wav"));
+    let discovery = format!("/api/v1/files/{id}/speaker-atmos/0");
+    assert_eq!(
+        status_of(&app, get(&discovery, Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+    tokio::fs::create_dir_all(asset.parent().expect("asset parent"))
+        .await
+        .expect("asset directory");
+    tokio::fs::write(&asset, b"RIFF012345")
+        .await
+        .expect("derived data fixture");
+    assert_eq!(
+        status_of(&app, get(&discovery, None)).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, discovered) = call(&app, get(&discovery, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(discovered["version"], key);
+    let served = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("{discovery}/{key}"))
+                .header("authorization", format!("Bearer {admin}"))
+                .header("range", "bytes=4-6")
+                .body(Body::empty())
+                .expect("range request"),
+        )
+        .await
+        .expect("range response");
+    let (response, body) = served.into_parts();
+    assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers["content-type"], "audio/wav");
+    assert_eq!(response.headers["content-range"], "bytes 4-6/10");
+    assert_eq!(
+        axum::body::to_bytes(body, 10).await.expect("body").as_ref(),
+        b"012"
+    );
+    assert_eq!(
+        status_of(&app, get(&format!("{discovery}/other"), Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status_of(
+            &app,
+            get(&format!("/api/v1/files/{id}/speaker-atmos/1"), Some(&admin)),
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+    tokio::fs::write(&source, b"changed media with another length")
+        .await
+        .expect("replace source bytes");
+    assert_eq!(
+        status_of(&app, get(&format!("{discovery}/{key}"), Some(&admin))).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// The HLS sidecar serves only its own session's pinned source, selected
+/// soundtrack and achieved origin: the WAVE is rebased so the session's first
+/// sample is the body's first sample, and every other binding is a 404.
+#[tokio::test]
+async fn hls_speaker_atmos_is_bound_to_the_session_pin_track_and_origin() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+    use sha2::{Digest, Sha256};
+
+    let (app, state) = test_state();
+    let seed = seed_content(&state).await;
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let source = directory.path().join("source.mkv");
+    tokio::fs::write(&source, b"original source")
+        .await
+        .expect("write source");
+    let metadata = tokio::fs::metadata(&source).await.expect("source metadata");
+    let modified = metadata
+        .modified()
+        .expect("source mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("positive mtime")
+        .as_secs() as i64;
+    let id = state
+        .store
+        .upsert_file(
+            seed.movie,
+            &source.to_string_lossy(),
+            metadata.len() as i64,
+            modified,
+            &ProbeResult {
+                audio_streams: vec![
+                    AudioStream {
+                        index: 0,
+                        codec: "truehd".into(),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        index: 1,
+                        codec: "aac".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("source file");
+    let file = state
+        .store
+        .get_file(id)
+        .await
+        .expect("read source")
+        .expect("file");
+    let pin = crate::fragment_index_cluster::inspect_source(&file)
+        .await
+        .expect("source generation");
+    let key = super::playback_handoffs::speaker_atmos_source_key(&pin);
+    let version_at = |samples: u64| {
+        format!(
+            "{:x}",
+            Sha256::digest(format!("{key}:{samples}").as_bytes())
+        )
+    };
+
+    // A 100-frame float render: RIFF, fmt (16), data.
+    let samples: Vec<u8> = (0..800u32).map(|byte| (byte % 251) as u8).collect();
+    let mut wave = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    wave.extend_from_slice(&16u32.to_le_bytes());
+    for field in [3u16, 2] {
+        wave.extend_from_slice(&field.to_le_bytes());
+    }
+    wave.extend_from_slice(&48_000u32.to_le_bytes());
+    wave.extend_from_slice(&384_000u32.to_le_bytes());
+    for field in [8u16, 32] {
+        wave.extend_from_slice(&field.to_le_bytes());
+    }
+    wave.extend_from_slice(b"data");
+    wave.extend_from_slice(&800u32.to_le_bytes());
+    wave.extend_from_slice(&samples);
+    let asset = state
+        .runtime_cache_dir
+        .join("speaker-atmos-v1")
+        .join(id.to_string())
+        .join("0")
+        .join(format!("{key}.wav"));
+    tokio::fs::create_dir_all(asset.parent().expect("asset parent"))
+        .await
+        .expect("asset directory");
+    tokio::fs::write(&asset, &wave)
+        .await
+        .expect("render fixture");
+
+    // Origin 10 frames in; the unpinned, foreign-pin and other-track
+    // sessions are otherwise identical.
+    let origin = 10.0 / 48_000.0;
+    let sessions = [
+        ("pinned", Some(0), true, Some(pin.as_str())),
+        ("unpinned", Some(0), true, None),
+        ("replaced", Some(0), true, Some("another-source-generation")),
+        ("other-track", Some(1), true, Some(pin.as_str())),
+        // A retained attach records no soundtrack: unknown is not track 0.
+        ("unknown-track", None, true, Some(pin.as_str())),
+        // A copy whose keyframe probe fell back to the requested start.
+        ("guessed-origin", Some(0), false, Some(pin.as_str())),
+    ];
+    let mut ids = std::collections::HashMap::new();
+    for (name, audio, exact, session_pin) in sessions {
+        let session = uuid::Uuid::new_v4().to_string();
+        state
+            .transcode
+            .install_speaker_atmos_test_session(
+                &session,
+                id,
+                audio,
+                crate::transcode::MediaOrigin {
+                    seconds: origin,
+                    exact,
+                },
+                session_pin,
+                directory.path().join(name),
+            )
+            .await;
+        ids.insert(name, session);
+    }
+    let discovery =
+        |name: &str, track: u32| format!("/api/v1/hls/{}/speaker-atmos/{track}", ids[name]);
+    let send = |uri: String, method: &str, range: Option<&str>| {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(range) = range {
+            request = request.header("range", range);
+        }
+        app.clone()
+            .oneshot(request.body(Body::empty()).expect("request"))
+    };
+
+    // The session id is the credential; the version binds source and origin.
+    let (status, discovered) = call(&app, get(&discovery("pinned", 0), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let version = version_at(10);
+    assert_eq!(discovered["version"], version);
+    assert_ne!(version, version_at(0), "the origin is part of the version");
+    for (name, track) in [
+        ("pinned", 1),
+        ("unpinned", 0),
+        ("replaced", 0),
+        ("other-track", 0),
+        ("other-track", 1),
+        ("unknown-track", 0),
+        ("guessed-origin", 0),
+    ] {
+        assert_eq!(
+            status_of(&app, get(&discovery(name, track), None)).await,
+            StatusCode::NOT_FOUND,
+            "{name} track {track}"
+        );
+    }
+    // Owner-only: a session this node does not serve (another node's, or
+    // none) is a plain 404 for discovery, GET and HEAD, never a relay.
+    let foreign = format!("/api/v1/hls/{}/speaker-atmos/0", uuid::Uuid::new_v4());
+    for (uri, method) in [
+        (foreign.clone(), "GET"),
+        (format!("{foreign}/{}", version_at(10)), "GET"),
+        (format!("{foreign}/{}", version_at(10)), "HEAD"),
+    ] {
+        let response = send(uri.clone(), method, None).await.expect("foreign");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    // A malformed version never reaches the session lookup.
+    assert_eq!(
+        status_of(
+            &app,
+            get(
+                &format!("{}/{}", discovery("pinned", 0), "A".repeat(64)),
+                None
+            )
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+
+    // The whole representation: a 44-byte header, then frame 10 onward.
+    let media = format!("{}/{version}", discovery("pinned", 0));
+    let total = 44 + 90 * 8;
+    let (response, body) = send(media.clone(), "GET", None)
+        .await
+        .expect("full")
+        .into_parts();
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.headers["accept-ranges"], "bytes");
+    assert_eq!(response.headers["content-length"], total.to_string());
+    let body = axum::body::to_bytes(body, 4_096).await.expect("full body");
+    assert_eq!(&body[0..4], b"RIFF");
+    assert_eq!(&body[20..22], &3u16.to_le_bytes());
+    assert_eq!(&body[40..44], &(90u32 * 8).to_le_bytes());
+    assert_eq!(&body[44..], &samples[80..]);
+
+    let (response, body) = send(media.clone(), "HEAD", None)
+        .await
+        .expect("head")
+        .into_parts();
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.headers["content-length"], total.to_string());
+    assert!(axum::body::to_bytes(body, 64)
+        .await
+        .expect("head body")
+        .is_empty());
+
+    // A range across the synthesized header and the render.
+    let (response, body) = send(media.clone(), "GET", Some("bytes=40-51"))
+        .await
+        .expect("ranged")
+        .into_parts();
+    assert_eq!(response.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response.headers["content-range"],
+        format!("bytes 40-51/{total}")
+    );
+    let body = axum::body::to_bytes(body, 64).await.expect("ranged body");
+    assert_eq!(&body[0..4], &(90u32 * 8).to_le_bytes());
+    assert_eq!(&body[4..], &samples[80..88]);
+
+    let range = format!("bytes={total}-");
+    let response = send(media.clone(), "GET", Some(&range))
+        .await
+        .expect("unsatisfiable");
+    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // A version minted for another origin is stale.
+    assert_eq!(
+        status_of(
+            &app,
+            get(
+                &format!("{}/{}", discovery("pinned", 0), version_at(0)),
+                None
+            )
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+
+    // A replaced source invalidates the pinned session's render.
+    tokio::fs::write(&source, b"changed media with another length")
+        .await
+        .expect("replace source bytes");
+    assert_eq!(
+        status_of(&app, get(&media, None)).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status_of(&app, get(&discovery("pinned", 0), None)).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// A recipe written before the speaker pin existed still deserializes, and an
+/// unpinned request writes no field, so old and new recipes are byte-identical.
+#[test]
+fn session_request_without_a_speaker_pin_round_trips_old_recipes() {
+    let mut request: crate::transcode::SessionRequest = serde_json::from_value(serde_json::json!({
+        "file_id": 7,
+        "playback_id": "player",
+        "automatic": true,
+        "kind": {"kind": "transcode", "height": 720},
+        "start_seconds": 0.0,
+        "audio_offset_ms": 0,
+        "hdr10": false,
+        "presentation": "vod",
+    }))
+    .expect("an old recipe");
+    assert_eq!(request.speaker_atmos_source, None);
+    let unpinned = serde_json::to_value(&request).expect("unpinned");
+    assert!(unpinned.get("speaker_atmos_source").is_none());
+    request.speaker_atmos_source = Some("dev:ino:gen".into());
+    let pinned = serde_json::to_value(&request).expect("pinned");
+    let back: crate::transcode::SessionRequest =
+        serde_json::from_value(pinned).expect("pinned round trip");
+    assert_eq!(back.speaker_atmos_source.as_deref(), Some("dev:ino:gen"));
+}
+
+#[tokio::test]
 async fn season_detail_children_include_batched_resolution_and_hdr_facts() {
     use plurx_core::domain::{AudioStream, ItemKind, NewItem, ProbeResult};
 
@@ -21516,19 +22613,35 @@ async fn unproven_hevc_copy_uses_live_recovery() {
         "this asserts the shipped default"
     );
 
-    let (status, started) = call(
-        &app,
-        post(
-            &format!("/api/v1/files/{}/hls/sessions", seeded.file),
-            Some(&admin),
-            json!({
-                "playback_id": "unproven-hevc-live-recovery",
-                "request_id": "unproven-hevc-live-recovery-attempt",
-                "copy": true
-            }),
-        ),
-    )
-    .await;
+    // The create answers within its fixed 10 s startup allowance; a loaded
+    // runner can need longer to start the retained engine, and the answer is
+    // then `startup_timeout` with the owner still working. Follow the client
+    // ladder every player runs: re-post the same request, which joins that
+    // owner. Only `startup_timeout` is retried, and the bound is liveness.
+    let ladder_bound = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let (status, started) = loop {
+        let (status, started) = call(
+            &app,
+            post(
+                &format!("/api/v1/files/{}/hls/sessions", seeded.file),
+                Some(&admin),
+                json!({
+                    "playback_id": "unproven-hevc-live-recovery",
+                    "request_id": "unproven-hevc-live-recovery-attempt",
+                    "copy": true
+                }),
+            ),
+        )
+        .await;
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && started["code"] == "startup_timeout"
+            && std::time::Instant::now() < ladder_bound
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            continue;
+        }
+        break (status, started);
+    };
     assert_eq!(
         status,
         StatusCode::OK,
@@ -23185,6 +24298,55 @@ async fn desktop_drain_accounts_internal_proxy_and_post_relay_bodies() {
     drop(read);
     drop(relay);
     assert!(fence.commit_desktop_shutdown(token, 0).await);
+}
+
+/// The forwarded intake change enters maintenance on the node it reaches,
+/// and entry waits for that node's admissions to settle. Counted as one,
+/// the request waited on itself until the preparation expired.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn forwarded_intake_is_not_an_admission_maintenance_waits_on() {
+    use tower::ServiceExt;
+    let state = test_state_without_router();
+    let fence = state.cluster.test_fence().clone();
+    let observed = fence.clone();
+    let app = Router::new()
+        .route(
+            activity_controls::INTAKE_PATH,
+            axum::routing::post(move || {
+                let fence = observed.clone();
+                async move {
+                    fence
+                        .restart_drain_status(0)
+                        .await
+                        .admissions_in_flight
+                        .to_string()
+                }
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            desktop_http_admission_gate,
+        ))
+        .with_state(state);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(activity_controls::INTAKE_PATH)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("forwarded intake");
+    assert_eq!(response.status(), StatusCode::OK);
+    let seen = response
+        .into_body()
+        .collect()
+        .await
+        .expect("intake body")
+        .to_bytes();
+    assert_eq!(&seen[..], b"0", "the intake request counted itself");
 }
 
 #[tokio::test]

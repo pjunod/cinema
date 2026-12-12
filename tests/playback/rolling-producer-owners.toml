@@ -1747,6 +1747,8 @@ pattern = "ServingAuthority"
 # 33 -> 34 with cluster facade7a: HLS response observation takes the same
 # live ServingAuthority directly rather than obtaining it from a raw fence.
 # Arrival and answer sample the original source; no lease, task or timer added.
+# 0 -> 1 in retirement.rs (#2393 terminal producer verdict): the verdict ledger's context holds the existing ServingAuthority
+# and records nothing without an admitted generation. It projects authority; it owns none.
 [module_symbols.occurrences]
 "crates/plurxd/src/cluster.rs" = 2
 "crates/plurxd/src/http/hls/control.rs" = 2
@@ -1764,6 +1766,7 @@ pattern = "ServingAuthority"
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 6
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 3
 "crates/plurxd/src/transcode/manager/construct.rs" = 2
+"crates/plurxd/src/transcode/rolling/retirement.rs" = 1
 "crates/plurxd/src/vod/shared.rs" = 1
 "crates/plurxd/src/vodserve.rs" = 3
 
@@ -2161,6 +2164,7 @@ pattern = "publication_ready_at_ms"
 # PR #1802 owner-mismatch tests build one blocked route and one ready route.
 # The remote upgrade reads this fence before arming its rendering intent.
 # Its regression exercises a blocked route and then marks the fixture ready.
+# chunk_01.rs 15 -> 17 (#2393 terminal producer verdict): the actor-managed fixture route test drives the real Fail chain. Test-only.
 [module_symbols.occurrences]
 "crates/plurxd/src/diagnostics_snapshot_tests.rs" = 2
 "crates/plurxd/src/http/cluster.rs" = 2
@@ -2172,7 +2176,7 @@ pattern = "publication_ready_at_ms"
 "crates/plurxd/src/http/hls/prepared_link.rs" = 2
 "crates/plurxd/src/http/hls/processed_upgrade.rs" = 1
 "crates/plurxd/src/http/hls/tests/cached_owner_delivery.rs" = 2
-"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 15
+"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 17
 "crates/plurxd/src/http/hls/tests/chunk_02.rs" = 3
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 13
 "crates/plurxd/src/http/hls/tests/chunk_05.rs" = 3
@@ -2782,6 +2786,7 @@ id = "m4-predetermined-takeover-worker-id"
 pattern = "provisional_session_id"
 # 3 -> 4 with Activity roles (PR #2203): the session-placement test builds one
 # SessionTakeoverStart to show a takeover names its predecessor. Test-only.
+# chunk_05.rs 0 -> 1 (#2393 terminal producer verdict): a unit test pins the takeover's claimed epoch as the recorded generation. Test-only.
 [module_symbols.occurrences]
 "crates/plurxd/src/media_sessions.rs" = 2
 "crates/plurxd/src/transcode/manager/create.rs" = 1
@@ -2790,6 +2795,7 @@ pattern = "provisional_session_id"
 "crates/plurxd/src/transcode/test_support.rs" = 1
 "crates/plurxd/src/transcode/tests/chunk_02.rs" = 4
 "crates/plurxd/src/transcode/tests/chunk_03.rs" = 2
+"crates/plurxd/src/transcode/tests/chunk_05.rs" = 1
 
 [[module_symbols]]
 id = "m4-vod-final-release-fence"
@@ -2922,8 +2928,11 @@ pattern = "(?:VodPreparationGuard|preparing_sessions|begin_preparing_session|own
 # PR1369: +1 test-only registry read in settle_publication_control. It observes
 # preparing/live sessions while stopping this isolated control's survivors;
 # the ten-second settlement deadline never supplies closure evidence.
+# chunk_01.rs 0 -> 2 (#2393 terminal producer verdict): a test holds a VOD preparation marker across lease ticks to prove the
+# terminal generation is excluded from live. Test-only.
 [module_symbols.occurrences]
 "crates/plurxd/src/http/hls/segment.rs" = 1
+"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 2
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 2
 "crates/plurxd/src/http/jellyfin/tests.rs" = 3
 "crates/plurxd/src/media_sessions.rs" = 2
@@ -3148,6 +3157,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Settings UI batch (#2259): +3 Maintenance Run-now tasks in maintenance_runs.rs.
 # Each moves the job's lease, single-flight guard and running mark into the
 # task, which releases them when the run settles. No process or source owner.
+# chunk_01.rs 7 -> 11 (#2393 terminal producer verdict): the lease loop and request-hammer tasks of the verdict tests, aborted at test end. Test-only.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3237,7 +3247,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/http/hls/segment.rs" = 2
 "crates/plurxd/src/http/hls/tests/authority_recovery.rs" = 10
 "crates/plurxd/src/http/hls/tests/cached_owner_delivery.rs" = 1
-"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 7
+"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 11
 "crates/plurxd/src/http/hls/tests/chunk_02.rs" = 5
 "crates/plurxd/src/http/hls/tests/chunk_03.rs" = 2
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 4
@@ -3416,7 +3426,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/transcode/source_resource.rs" = 4
 "crates/plurxd/src/transcode/source_status.rs" = 1
 "crates/plurxd/src/transcode/source_subtitles.rs" = 2
-"crates/plurxd/src/transcode/test_support.rs" = 2
+"crates/plurxd/src/transcode/test_support.rs" = 3
 "crates/plurxd/src/transcode/tests/attempt_settlement.rs" = 3
 "crates/plurxd/src/transcode/tests/chunk_01.rs" = 8
 "crates/plurxd/src/transcode/tests/chunk_02.rs" = 14
@@ -5073,6 +5083,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # 20 ms poll in shared_source_forwarding::test_monitored_ack until the monitor
 # removes the driver obligation; the test bounds it with its own deadline. It
 # decides nothing and owns no task, timer task or process.
+# chunk_01.rs 8 -> 18 (#2393 terminal producer verdict): deadlines and polling sleeps in the verdict tests. Test-only; no production timer.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5169,7 +5180,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/hls/candidate_recovery.rs" = 5
 "crates/plurxd/src/http/hls/context.rs" = 1
 "crates/plurxd/src/http/hls/control.rs" = 16
-"crates/plurxd/src/http/hls/create.rs" = 44
+"crates/plurxd/src/http/hls/create.rs" = 45
 "crates/plurxd/src/http/hls/create/adaptive_retry.rs" = 5
 "crates/plurxd/src/http/hls/create/adaptive_retry/tests.rs" = 3
 "crates/plurxd/src/http/hls/hooks.rs" = 1
@@ -5195,7 +5206,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/hls/subtitle_playlist.rs" = 14
 "crates/plurxd/src/http/hls/tests/authority_recovery.rs" = 5
 "crates/plurxd/src/http/hls/tests/cached_owner_delivery.rs" = 3
-"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 8
+"crates/plurxd/src/http/hls/tests/chunk_01.rs" = 18
 "crates/plurxd/src/http/hls/tests/chunk_02.rs" = 21
 "crates/plurxd/src/http/hls/tests/chunk_03.rs" = 23
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 16
@@ -5262,7 +5273,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/system.rs" = 1
 "crates/plurxd/src/http/system/tests.rs" = 2
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
-"crates/plurxd/src/http/tests.rs" = 37
+"crates/plurxd/src/http/tests.rs" = 38
 "crates/plurxd/src/http/tests/public_copy_wire.rs" = 6
 "crates/plurxd/src/http/transcode_copies.rs" = 4
 "crates/plurxd/src/https/admin.rs" = 3
@@ -5327,10 +5338,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/source_probe/fel_qualification.rs" = 21
 "crates/plurxd/src/source_probe/fel_qualification/child_group.rs" = 2
 "crates/plurxd/src/source_probe/refit_work_tests.rs" = 6
-"crates/plurxd/src/source_probe/title_work_tests.rs" = 13
+"crates/plurxd/src/source_probe/title_work_tests.rs" = 20
 "crates/plurxd/src/startup_tests.rs" = 32
 "crates/plurxd/src/state.rs" = 19
-"crates/plurxd/src/state/tests.rs" = 40
+"crates/plurxd/src/state/tests.rs" = 41
 "crates/plurxd/src/store_result.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work/tests.rs" = 5
 "crates/plurxd/src/subtitle_models/mod.rs" = 3
@@ -7855,6 +7866,8 @@ id = "process-capable-launch-method"
 # Main PR915: +2 spawn calls for the same registered/reaped VOD fixture children.
 # Shared H2 drain: JoinSet.spawn starts the accepted HTTP task described above,
 # not an operating-system process.
+# Activity gap fixes (#2328): +1 status() in http/tests.rs asserts an Axum
+# response code in the job-detail diagnostic test; it launches no process.
 # Durable queue removes state.rs JoinSet.spawn for the fragment worker. This
 # is the same removed task counted by method-spawn, not an OS child.
 # Native shared refusals: +1 status() in sharing_client.rs reads the rendered
@@ -8015,7 +8028,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/stream/tests.rs" = 8
 "crates/plurxd/src/http/system.rs" = 1
 "crates/plurxd/src/http/system/tests.rs" = 2
-"crates/plurxd/src/http/tests.rs" = 97
+"crates/plurxd/src/http/tests.rs" = 100
 "crates/plurxd/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd/src/http/trakt.rs" = 1

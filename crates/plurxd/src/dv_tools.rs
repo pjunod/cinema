@@ -71,9 +71,11 @@ pub(crate) const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// The diagnostic TopLeft export and M7 sample modes preserve the v2
 /// statistics and pooling.
 /// Their representations are versioned in `refit_topleft.h` and `m7_sample_v1.h`.
+/// Re-pinned without a bump for the EL pairing exit status (4): a run prints
+/// the same statistics, and only the class of an existing refusal changed.
 #[cfg(test)]
 pub(crate) const REFIT_MODE_SOURCES: &str =
-    "f18bb061740d61d0c704eb102e70f63b0f7d84baaeb41de08a6ba88b9b40a449";
+    "252d87b339b4ac80120a5d5faaaa3023c070e9eadfc330429da7f00f2cb2fcc9";
 
 /// The version of the picture a FEL qualification measures: the
 /// `pq-bilinear` reconstruction `segment_decode_render` exports and the
@@ -87,7 +89,7 @@ pub(crate) const REFIT_MODE_SOURCES: &str =
 /// `require_content` check or the RPU parser accepts more.
 /// [`FEL_RECONSTRUCTION_SOURCES`] makes any change to its sources fail a test
 /// until someone decides which.
-pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v1";
+pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v2";
 
 /// The reviewed FEL reconstruction's identity, whichever bundle carries it:
 /// what a reader with no captured tool set (the Picture row) keys a stored
@@ -104,10 +106,11 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// `Dockerfile` (the parser the renderer links) and
 /// `tools/dv_quality/bt2020_pq_rgb48.filter`. A change that renders the same
 /// `pq-bilinear` bytes and refuses the same metadata is re-pinned without a
-/// bump.
+/// bump. Re-pinned without a bump for the EL pairing exit status (4): the
+/// same bytes render and the same windows refuse, only with that status.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "da03bf112ae68ee8d5b4aeffa65d92a07f0c339d6d1d1e144674e3c96f3ba53a";
+    "dbdae736424a3aaf57afce8c82d2c3904c249e4efe37f2bcd90a2958548e72dc";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the

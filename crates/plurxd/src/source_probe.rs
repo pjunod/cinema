@@ -190,6 +190,10 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut prioritized_after = String::new();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut prefer_prioritized = true;
+    // A stale-FEL title turn alternates with the maintenance walk, so an
+    // encoder-class change (every FEL title stale) cannot starve the backlog.
+    #[cfg(target_os = "linux")]
+    let mut prefer_requalify = true;
     // The F+ fit shares the title lane: it starts only when no title scan
     // does, and either one yields to ordinary probes.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -228,7 +232,15 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
             match work.should_yield(&state).await {
                 Ok(true) => {
                     if let Some(work) = title.take() {
+                        #[cfg(target_os = "linux")]
+                        let requalified = work.requalified_title();
                         work.stop().await;
+                        // Its reopen is queued again for this node: the next
+                        // Requalify turn claims it before it lapses.
+                        #[cfg(target_os = "linux")]
+                        if let Some(file_id) = requalified {
+                            state.transcode.fel_requalification_yielded(file_id);
+                        }
                     }
                     // Revisit ordinary priority order after the child is reaped.
                     cursor = None;
@@ -436,6 +448,39 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 }
             }
             prefer_prioritized = title.is_none() && refit.is_none();
+            // A stale-FEL title the stale pass listed: requested and claimed
+            // in one turn, alternating with the maintenance walk so neither
+            // starves the other. A turn that cannot start falls through.
+            #[cfg(target_os = "linux")]
+            if title.is_none() && refit.is_none() {
+                if !prefer_requalify {
+                    prefer_requalify = true;
+                } else if let Some(file_id) = state.transcode.next_fel_requalification() {
+                    match box_background_work(|| {
+                        title_work::TitleTask::start(
+                            &state,
+                            &boot,
+                            &mut title_cursor,
+                            &mut live_title_after,
+                            title_work::TitleDispatch::Requalify(file_id),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(work) => {
+                            state
+                                .transcode
+                                .fel_requalification_turn(file_id, work.is_some());
+                            prefer_requalify = work.is_none();
+                            title = work;
+                        }
+                        Err(error) => {
+                            state.transcode.fel_requalification_turn(file_id, false);
+                            tracing::warn!(%error, file_id, "stale FEL title demand unavailable");
+                        }
+                    }
+                }
+            }
             if title.is_none() && refit.is_none() {
                 match box_background_work(|| {
                     title_work::TitleTask::start(
@@ -979,8 +1024,29 @@ where
     }
 }
 
+/// What an owned source scan does when foreground work needs the CPU or the
+/// heavy lane it holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapacityPolicy {
+    /// Cancel and reap: the work restarts from its own checkpoint, if any.
+    Cancel,
+    /// Stop the children and give the CPU permit back until the node is idle
+    /// again, then continue the same process: for whole-file scans that
+    /// cannot checkpoint, so a viewer never costs them a re-read. The heavy
+    /// lane stays held, so a viewer's qualification that needs it cancels
+    /// instead ([`crate::transcode::TranscodeManager::background_park_refused`]).
+    Park,
+}
+
+/// How long a capacity park may wait for its children to stop (a thread in
+/// an uninterruptible NFS read) before it falls back to cancel-and-reap, so
+/// a viewer never waits longer than before.
+#[cfg(target_os = "linux")]
+const PARK_STOP_GRACE: Duration = Duration::from_secs(5);
+
 /// Source pressure suspends the exact owned scan; CPU/GPU preemption keeps
-/// the ordinary cancel-and-reap policy. The ledger, never the notification,
+/// the ordinary cancel-and-reap policy here, and parks the scan in
+/// [`run_source_admitted_parkable`]. The ledger, never the notification,
 /// authorizes slot release/reacquisition under the existing job fence.
 #[expect(
     clippy::too_many_arguments,
@@ -1001,11 +1067,83 @@ where
     V: Fn() -> VF,
     VF: std::future::Future<Output = bool>,
 {
+    run_source_admitted(
+        transcode,
+        admission,
+        cancel,
+        shutdown,
+        progress,
+        fence,
+        validate_resume,
+        work,
+        CapacityPolicy::Cancel,
+    )
+    .await
+}
+
+/// [`run_source_admitted_probe`], except that foreground CPU demand parks the
+/// scan ([`CapacityPolicy::Park`]) instead of cancelling it. An upgrade, a
+/// qualification waiting for the heavy lane, shutdown, an exhausted pause
+/// budget or a stop that is not verified within [`PARK_STOP_GRACE`] still
+/// cancel.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "owned scan retains both physical and durable controls plus source/tool identity validation"
+)]
+pub(crate) async fn run_source_admitted_parkable<F, T, E, V, VF>(
+    transcode: &crate::transcode::TranscodeManager,
+    admission: &Arc<crate::transcode::FragmentAdmission>,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+    progress: Option<&crate::state::AnalysisProgressGuard>,
+    fence: &crate::background_jobs::JobFence,
+    validate_resume: V,
+    work: F,
+) -> Result<T, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    V: Fn() -> VF,
+    VF: std::future::Future<Output = bool>,
+{
+    run_source_admitted(
+        transcode,
+        admission,
+        cancel,
+        shutdown,
+        progress,
+        fence,
+        validate_resume,
+        work,
+        CapacityPolicy::Park,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "owned scan retains both physical and durable controls plus source/tool identity validation"
+)]
+async fn run_source_admitted<F, T, E, V, VF>(
+    transcode: &crate::transcode::TranscodeManager,
+    admission: &Arc<crate::transcode::FragmentAdmission>,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+    progress: Option<&crate::state::AnalysisProgressGuard>,
+    fence: &crate::background_jobs::JobFence,
+    validate_resume: V,
+    work: F,
+    capacity: CapacityPolicy,
+) -> Result<T, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    V: Fn() -> VF,
+    VF: std::future::Future<Output = bool>,
+{
     let source_budget = fence.source_budget();
     let work = crate::background_jobs::budgeted(Arc::clone(&source_budget), work);
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (fence, validate_resume);
+        let _ = (fence, validate_resume, capacity);
         run_admitted_probe(transcode, admission, cancel, shutdown, progress, work).await
     }
     #[cfg(target_os = "linux")]
@@ -1033,14 +1171,48 @@ where
         let mut pacing_hold = false;
         let mut finite_hold_only = false;
         let mut finite_hold_pressure_revision = None;
+        // A capacity park asked for (`Some`, since when) and not yet undone.
+        let mut capacity_hold: Option<std::time::Instant> = None;
         loop {
+            let busy = !transcode.fragment_worker_idle(admission);
             if shutdown.is_cancelled()
-                || !transcode.fragment_worker_idle(admission)
                 || control.pause_budget_exhausted()
+                || (busy
+                    && (capacity == CapacityPolicy::Cancel || transcode.background_park_refused()))
             {
                 cancel.cancel();
+            } else if busy && capacity_hold.is_none() && !cancel.is_cancelled() {
+                capacity_hold = Some(std::time::Instant::now());
+                control.request_pause();
             }
             let observation = control.observation();
+            if let Some(since) = capacity_hold.filter(|_| !cancel.is_cancelled()) {
+                if observation.phase == SourcePausePhase::Paused {
+                    // Verified stopped. While parked the hold is not active
+                    // execution (credit stops only while this owner
+                    // reacquires, below).
+                    if admission.is_parked() {
+                        control.confirm_capacity_hold(observation.revision);
+                    } else if busy {
+                        // Give the viewer the CPU now, before any Store
+                        // round trip.
+                        if transcode.park_fragment(admission) {
+                            control.confirm_capacity_hold(observation.revision);
+                            tracing::info!(
+                                pause_revision = observation.revision,
+                                "owned source scan parked for foreground capacity"
+                            );
+                        } else {
+                            cancel.cancel();
+                        }
+                    }
+                } else if busy && since.elapsed() >= PARK_STOP_GRACE {
+                    tracing::info!(
+                        "owned source scan did not stop in time for foreground capacity; cancelling"
+                    );
+                    cancel.cancel();
+                }
+            }
             if observation.phase == SourcePausePhase::Paused
                 && !source_paused
                 && !cancel.is_cancelled()
@@ -1104,11 +1276,21 @@ where
                     }
                 }
             }
-            if source_paused && source_budget.pacing_waiters() == 0 && !cancel.is_cancelled() {
+            if source_paused
+                && source_budget.pacing_waiters() == 0
+                && !cancel.is_cancelled()
+                && !(capacity_hold.is_some() && busy)
+            {
                 // Validation and slot reacquisition are store/authority work,
                 // never a finite service hold. The child remains stopped.
                 control.suspend_pause_credit(observation.revision);
-                if !validate_resume().await {
+                control.end_capacity_hold();
+                if !transcode.try_unpark_fragment(admission).await {
+                    // Capacity was taken again before this owner got its CPU
+                    // back: stay parked and stopped. Nothing was touched on
+                    // the Store or the source, so a retry costs nothing.
+                    control.confirm_capacity_hold(observation.revision);
+                } else if !validate_resume().await {
                     cancel.cancel();
                 } else if fence.resume_source().await.unwrap_or(false) {
                     fence.source_budget().invalidate_grant();
@@ -1129,6 +1311,12 @@ where
                             "owned source scan resumed after source-slot reacquisition"
                         );
                         pacing_hold = false;
+                        if capacity_hold.take().is_some() {
+                            tracing::info!(
+                                pause_ms = observation.paused_for.as_millis(),
+                                "owned source scan resumed after foreground capacity returned"
+                            );
+                        }
                     }
                 }
             }
@@ -1136,13 +1324,39 @@ where
                 result = &mut work => {
                     // A completed/no-child stage cannot let the next stage
                     // access source while this same claim's slot is paused.
-                    while source_paused && !cancel.is_cancelled() {
+                    while (source_paused || admission.is_parked()) && !cancel.is_cancelled() {
                         control.suspend_pause_credit(control.observation().revision);
-                        if shutdown.is_cancelled() || !transcode.fragment_worker_idle(admission)
-                            || control.pause_budget_exhausted() || !validate_resume().await { cancel.cancel(); break; }
-                        if fence.resume_source().await.unwrap_or(false) {
+                        control.end_capacity_hold();
+                        let busy = !transcode.fragment_worker_idle(admission);
+                        if shutdown.is_cancelled()
+                            || control.pause_budget_exhausted()
+                            || (busy
+                                && (capacity == CapacityPolicy::Cancel
+                                    || transcode.background_park_refused()))
+                            || (!busy && !validate_resume().await)
+                        {
+                            cancel.cancel();
+                            break;
+                        }
+                        if busy && !admission.is_parked() && !transcode.park_fragment(admission) {
+                            // No child runs between stages, so this stage is
+                            // stopped by construction: lend the viewer its CPU
+                            // rather than hold it while waiting for a slot.
+                            cancel.cancel();
+                            break;
+                        }
+                        // A parked stage that finished keeps its result and
+                        // waits, stopped, for the capacity the next stage
+                        // uses: the CPU first, then the source slot.
+                        if !busy
+                            && transcode.try_unpark_fragment(admission).await
+                            && (!source_paused || fence.resume_source().await.unwrap_or(false))
+                        {
                             control.resume(control.observation().revision);
                             break;
+                        }
+                        if let Some(progress) = progress {
+                            progress.keep_fresh();
                         }
                         tokio::select! {
                             ()=cancel.cancelled()=>{},

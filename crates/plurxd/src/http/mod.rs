@@ -596,6 +596,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/files/{id}/offline-packages"
         | "/api/v1/files/{id}/publication"
         | "/api/v1/files/{id}/direct"
+        | "/api/v1/files/{id}/speaker-atmos/{track}"
+        | "/api/v1/files/{id}/speaker-atmos/{track}/{version}"
         | "/api/v1/files/{id}/download"
         | "/api/v1/files/{id}/content"
         | "/api/v1/files/{id}/grants"
@@ -638,6 +640,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/hls/{session}/subs/{index}/index.m3u8"
         | "/api/v1/hls/{session}/subs/{index}/{segment}"
         | "/api/v1/hls/{session}/status"
+        | "/api/v1/hls/{session}/speaker-atmos/{track}"
+        | "/api/v1/hls/{session}/speaker-atmos/{track}/{version}"
         | "/api/v1/hls/{session}/quality-control"
         | "/api/v1/hls/{session}/quality-schedule"
         | "/api/v1/hls/{session}/retain-output"
@@ -764,6 +768,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/cluster/jobs/{id}/front"
         | "/api/v1/cluster/jobs/{id}/run-on"
         | "/api/v1/cluster/jobs/pause"
+        | "/api/v1/cluster/jobs/drain"
         | "/api/v1/cluster/jobs/retry-cause"
         | "/api/v1/cluster/backups"
         | "/api/v1/cluster/ingress"
@@ -2258,6 +2263,7 @@ pub fn router(state: AppState) -> Router {
         .route("/cluster/jobs/{id}/front", post(background_jobs::front))
         .route("/cluster/jobs/{id}/run-on", post(background_jobs::run_on))
         .route("/cluster/jobs/pause", post(background_jobs::pause))
+        .route("/cluster/jobs/drain", post(background_jobs::drain))
         .route(
             "/cluster/jobs/retry-cause",
             post(background_jobs::retry_cause),
@@ -2429,6 +2435,14 @@ pub fn router(state: AppState) -> Router {
         .route("/offline/media/{token}/{segment}", get(offline::segment))
         // A playback handoff token may read its own file (direct play).
         .route("/files/{id}/direct", get(playback_handoffs::scoped_direct))
+        .route(
+            "/files/{id}/speaker-atmos/{track}",
+            get(playback_handoffs::scoped_speaker_atmos),
+        )
+        .route(
+            "/files/{id}/speaker-atmos/{track}/{version}",
+            get(playback_handoffs::scoped_speaker_atmos_media),
+        )
         .route("/files/{id}/download", get(stream::download))
         .route("/files/{id}/content", get(stream::book_content))
         .route("/grants/{token}/content", get(file_grants::content))
@@ -2512,6 +2526,14 @@ pub fn router(state: AppState) -> Router {
         // Before the `{segment}` catch-all in intent, though the router
         // prefers the static segment regardless of registration order.
         .route("/hls/{session}/status", get(hls::status))
+        .route(
+            "/hls/{session}/speaker-atmos/{track}",
+            get(hls::speaker_atmos),
+        )
+        .route(
+            "/hls/{session}/speaker-atmos/{track}/{version}",
+            get(hls::speaker_atmos_media),
+        )
         .route("/hls/{session}/quality-family", get(hls::continuous_family))
         .route(
             "/hls/{session}/control",
@@ -3545,7 +3567,10 @@ async fn desktop_http_admission_gate(
     // The legacy prepare/maintenance HTTP request cannot count itself as
     // work it must drain. These read-only observations also keep cluster
     // diagnostics and authenticated clock sampling usable while fenced.
+    // The forwarded intake change is that same maintenance request carried
+    // here by another node: counted, it would wait on itself to settle.
     let control_plane = path.starts_with("/api/v1/cluster/")
+        || path == activity_controls::INTAKE_PATH
         || path == cluster_operations::INTERNAL_PATH
         || path == cluster_features::INTERNAL_PATH
         || path == internal_clock::PATH

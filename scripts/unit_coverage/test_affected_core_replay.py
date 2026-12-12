@@ -46,7 +46,9 @@ class ReplayTests(unittest.TestCase):
         result = []
         for name in ('plurx-core', 'plurxd', 'hiqlite', 'unchanged-dependency'):
             manifest = self.source / ('vendor' if name == 'hiqlite' else 'crates') / name / 'Cargo.toml'
-            features = ['base'] + (['sqlite'] if name == 'hiqlite' else [])
+            # As in the real default build: plurx-core `fixtures` (through
+            # plurxd's dev-dependency) already enables hiqlite's test helpers.
+            features = ['base'] + (['sqlite', 'validation-test-helpers'] if name == 'hiqlite' else [])
             if augmented:
                 features += sorted(replay.EXPECTED_ADDITIONS.get(name, set()))
             result.append({'reason': 'compiler-artifact', 'package_id': name,
@@ -70,7 +72,8 @@ class ReplayTests(unittest.TestCase):
             return replay.prepare_selection(self.campaign, self.expanded, self.metadata, {})
 
     def test_exact_feature_delta(self):
-        self.assertEqual({row['package'] for row in self.audit()}, set(replay.EXPECTED_ADDITIONS))
+        self.assertEqual({row['package'] for row in self.audit()},
+                         set(replay.EXPECTED_ADDITIONS) | set(replay.UNCHANGED_FEATURES))
 
     def test_unexpected_dependency_feature_refuses(self):
         self.after[3]['features'].append('unexpected')
@@ -117,6 +120,290 @@ class ReplayTests(unittest.TestCase):
         self.write_messages(self.campaign / 'artifacts.jsonl', self.before)
         self.write_messages(self.expanded / 'artifacts.jsonl', self.after)
         with self.assertRaisesRegex(ValueError, 'target/profile'):
+            self.audit()
+
+    def substituted(self, narrow_units, augmented_units, substitutions):
+        """plurxd as on main: bin-only, so a stand-in test replaces the omitted one."""
+        def stream(units, augmented):
+            records = [r for r in self.artifacts(augmented) if r.get('package_id') != 'plurxd']
+            plurxd = next(r for r in self.artifacts(augmented) if r.get('package_id') == 'plurxd')
+            for name, kind, test, features in units:
+                records.insert(-1, dict(plurxd, target={'name': name, 'kind': [kind]},
+                                        profile={'test': test}, features=features))
+            return records
+        default, augmented = self.campaign / 'subst-default.jsonl', self.campaign / 'subst-augmented.jsonl'
+        self.write_messages(default, stream(narrow_units, False))
+        self.write_messages(augmented, stream(augmented_units, True))
+        return replay.audit_feature_delta(default, augmented, self.metadata, substitutions)
+
+    def test_substitute_test_pairs_with_the_omitted_test_and_nothing_else(self):
+        added = ['base', 'cluster-integration-tests']
+        bin_default, bin_augmented = ('plurxd', 'bin', False, ['base']), ('plurxd', 'bin', False, added)
+        stand_in = ('sharing_daemon_restart', 'test', True, ['base'])
+        omitted = ('live_tv_two_node', 'test', True, added)
+        recorded = [{'package': 'plurxd', 'target': 'sharing_daemon_restart',
+                     'substitute_for': ['live_tv_two_node']}]
+        rows = self.substituted([bin_default, stand_in], [bin_augmented, omitted], recorded)
+        plurxd = next(row for row in rows if row['package'] == 'plurxd')
+        self.assertEqual(plurxd['substitute_pairs'], [{
+            'substitute': 'sharing_daemon_restart', 'omitted': 'live_tv_two_node',
+            'profile': {'test': True}, 'features': [added]}])
+        cases = {
+            'unrecorded default-only unit': ([bin_default, stand_in], [bin_augmented, omitted], [],
+                                             'disappeared'),
+            'pair gains an unreviewed feature': (
+                [bin_default, stand_in], [bin_augmented, omitted[:3] + (added + ['extra'],)], recorded,
+                'substitute pair changed features'),
+            'pair loses the reviewed addition': (
+                [bin_default, stand_in], [bin_augmented, omitted[:3] + (['base'],)], recorded,
+                'substitute pair changed features'),
+            'omitted test absent from augmented': ([bin_default, stand_in], [bin_augmented], recorded,
+                                                   'no single augmented unit'),
+            'omitted test under another profile': (
+                [bin_default, stand_in], [bin_augmented, omitted[:2] + (False, added)], recorded,
+                'no single augmented unit'),
+            'recorded stand-in never built': ([bin_default], [bin_augmented, omitted], recorded,
+                                              'substitute unit missing'),
+            'a second default-only unit': (
+                [bin_default, stand_in, ('uncapped_node', 'test', True, ['base'])],
+                [bin_augmented, omitted], recorded, 'disappeared'),
+            'substitute standing in for nothing': (
+                [bin_default, stand_in], [bin_augmented, omitted],
+                [dict(recorded[0], substitute_for=[])], 'stands in for no omitted test'),
+            'substitution for a package outside the builds': (
+                [bin_default, stand_in], [bin_augmented, omitted],
+                recorded + [{'package': 'absent', 'target': 'x', 'substitute_for': ['y']}],
+                'absent from the builds'),
+        }
+        for label, (narrow_units, augmented_units, substitutions, message) in cases.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.substituted(narrow_units, augmented_units, substitutions)
+
+    def test_narrowed_selection_passes_its_recorded_substitutions_to_the_audit(self):
+        narrow = self.narrowed()
+        recorded = [{'package': 'plurxd', 'target': 'sharing_daemon_restart',
+                     'substitute_for': ['live_tv_two_node']}]
+        (narrow / 'targets.json').write_text(json.dumps({'substitutes': recorded}))
+        with patch.object(replay, 'audit_feature_delta', side_effect=ValueError('stop')) as audit:
+            with self.assertRaisesRegex(ValueError, 'stop'):
+                self.prepare_narrow(narrow)
+        self.assertEqual(audit.call_args.args[3], recorded)
+
+    def narrowed(self):
+        """A qualification layout: the workspace default build carries an extra
+        dependency feature that the narrowed default and augmented builds lose."""
+        narrow = self.campaign / 'narrow'
+        narrow.mkdir()
+        self.narrow_messages = self.artifacts(False)
+        self.write_messages(narrow / 'artifacts.jsonl', self.narrow_messages)
+        (narrow / 'targets.json').write_text(json.dumps({'substitutes': []}))
+        self.before[3]['features'].append('unified-from-another-member')
+        self.write_messages(self.campaign / 'artifacts.jsonl', self.before)
+        return narrow
+
+    def prepare_narrow(self, narrow):
+        with patch.object(replay, 'list_core', side_effect=self.listed):
+            return replay.prepare_selection(self.campaign, self.expanded, self.metadata, {}, narrow=narrow)
+
+    def test_narrowed_selection_is_audited_strictly_and_its_shrinks_recorded(self):
+        # Regression: the workspace default build unifies dependency features
+        # that the plurx-core/plurxd qualification selection drops (14211:
+        # futures-executor `default`), and the old relaxed audit refused that.
+        narrow = self.narrowed()
+        with self.assertRaisesRegex(ValueError, 'unreviewed feature'):
+            self.audit()
+        result = self.prepare_narrow(narrow)
+        self.assertEqual(result['feature_bridge'], [{
+            'package_id': 'unchanged-dependency',
+            'removed_features': ['unified-from-another-member'],
+            'variants': [{'variant': {'profile': None, 'target': None}, 'in_workspace_build': True,
+                          'ambiguous_pairing': False,
+                          'workspace_feature_sets': [['base', 'unified-from-another-member']],
+                          'narrowed_feature_sets': [['base']],
+                          'removed_features': ['unified-from-another-member']}]}])
+        self.assertEqual({row['package'] for row in result['feature_delta']},
+                         set(replay.EXPECTED_ADDITIONS) | set(replay.UNCHANGED_FEATURES))
+        recorded = json.loads((self.expanded / 'core-replay-selection.json').read_text())
+        self.assertEqual(recorded['feature_bridge'], result['feature_bridge'])
+
+    def test_narrowed_audit_refuses_any_change_beyond_the_reviewed_additions(self):
+        narrow = self.narrowed()
+        cases = {
+            # An extra feature on plurx-core in the augmented build.
+            'injected core feature': (self.expanded, 0, 'injected', 'unreviewed feature'),
+            # A third-party feature differing between narrow and augmented.
+            'third-party change': (self.expanded, 3, 'drift', 'unreviewed feature'),
+        }
+        for label, (directory, index, feature, message) in cases.items():
+            with self.subTest(label):
+                records = json.loads(json.dumps(self.after))
+                records[index]['features'].append(feature)
+                self.write_messages(directory / 'artifacts.jsonl', records)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.prepare_narrow(narrow)
+        self.write_messages(self.expanded / 'artifacts.jsonl', self.after)
+
+    def test_feature_bridge_refuses_anything_but_third_party_shrinkage(self):
+        narrow = self.narrowed()
+        def bridge(records):
+            self.write_messages(narrow / 'artifacts.jsonl', records)
+            return replay.audit_feature_bridge(self.campaign / 'artifacts.jsonl',
+                                               narrow / 'artifacts.jsonl', self.metadata)
+        cases = {
+            'workspace member differs': (0, 'base', 'workspace member features differ'),
+            'third-party gain': (3, 'gained', 'gained third-party features'),
+        }
+        for label, (index, feature, message) in cases.items():
+            with self.subTest(label):
+                records = json.loads(json.dumps(self.narrow_messages))
+                if feature in records[index]['features']:
+                    records[index]['features'].remove(feature)
+                else:
+                    records[index]['features'].append(feature)
+                with self.assertRaisesRegex(ValueError, message):
+                    bridge(records)
+        with self.subTest('package outside the workspace build'):
+            records = json.loads(json.dumps(self.narrow_messages))
+            records.insert(-1, dict(records[3], package_id='narrow-only'))
+            with self.assertRaisesRegex(ValueError, 'outside the workspace build'):
+                bridge(records)
+        self.assertEqual(len(bridge(self.narrow_messages)), 1)
+
+    def variant_bridge(self, workspace, narrowed):
+        """Bridge two streams given as {package_id: [(target, test_profile, features)]}."""
+        def records(spec):
+            out = []
+            for package, rows in spec.items():
+                folder = 'crates' if package in ('plurx-core', 'plurxd') else 'deps'
+                for target, test, features in rows:
+                    out.append({'reason': 'compiler-artifact', 'package_id': package,
+                                'manifest_path': str(self.source / folder / package / 'Cargo.toml'),
+                                'target': {'name': target, 'kind': ['lib']}, 'profile': {'test': test},
+                                'features': features})
+            return out + [{'reason': 'build-finished', 'success': True}]
+        whole, narrow = self.campaign / 'variant-workspace.jsonl', self.campaign / 'variant-narrow.jsonl'
+        self.write_messages(whole, records(workspace))
+        self.write_messages(narrow, records(narrowed))
+        return replay.audit_feature_bridge(whole, narrow, self.metadata)
+
+    def test_feature_bridge_compares_each_target_and_profile(self):
+        # Regression (Fable B1 on 528fb4772): package-wide feature sets let a
+        # narrowed variant borrow features another workspace variant had.
+        host_target = {'dep': [('host', False, ['a', 'b']), ('dep', False, ['a'])]}
+        cases = {
+            'third-party target gains the host features': (host_target,
+                {'dep': [('host', False, ['a', 'b']), ('dep', False, ['a', 'b'])]}),
+            'third-party host and target swapped': (
+                {'dep': [('host', False, ['a']), ('dep', False, ['a', 'b'])]},
+                {'dep': [('host', False, ['a', 'b']), ('dep', False, ['a'])]}),
+            'member lib and lib-test swapped': (
+                {'plurxd': [('plurxd', False, ['x']), ('plurxd', True, ['x', 'y'])]},
+                {'plurxd': [('plurxd', False, ['x', 'y']), ('plurxd', True, ['x'])]}),
+            'member variant the workspace build lacks': (
+                {'plurxd': [('plurxd', False, ['x'])]},
+                {'plurxd': [('plurxd', False, ['x']), ('plurxd', True, ['x'])]}),
+        }
+        for label, (workspace, narrowed) in cases.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, 'narrowed default build|workspace member'):
+                    self.variant_bridge(workspace, narrowed)
+        # A genuine per-variant shrink passes and is recorded per variant.
+        shrinks = self.variant_bridge(host_target, {'dep': [('host', False, ['a']), ('dep', False, ['a'])]})
+        self.assertEqual([(row['package_id'], row['removed_features'],
+                           [(v['variant']['target']['name'], v['removed_features']) for v in row['variants']])
+                          for row in shrinks], [('dep', ['b'], [('host', ['b'])])])
+
+    def test_feature_bridge_bounds_an_ambiguous_multi_set_key(self):
+        # Host and target builds of one dependency share a Cargo target/profile
+        # key, and nothing says which set is which (Fable rulings on 9dab383ad
+        # and e964d082e; proof 14462 met it on hashbrown, serde and quote).
+        recorded = lambda shrinks: [(v['ambiguous_pairing'], v['workspace_feature_sets'],
+                                     v['narrowed_feature_sets'], v['removed_features'])
+                                    for row in shrinks for v in row['variants']]
+        with self.subTest('two to one (hashbrown) passes and is recorded'):
+            self.assertEqual(recorded(self.variant_bridge(
+                {'dep': [('dep', False, []), ('dep', False, ['default-hasher'])]},
+                {'dep': [('dep', False, [])]})), [(True, [[], ['default-hasher']], [[]], ['default-hasher'])])
+        with self.subTest('one to two (quote) passes and is recorded'):
+            self.assertEqual(recorded(self.variant_bridge(
+                {'dep': [('dep', False, ['default', 'proc-macro'])]},
+                {'dep': [('dep', False, ['default', 'proc-macro']), ('dep', False, ['proc-macro'])]})),
+                [(True, [['default', 'proc-macro']], [['default', 'proc-macro'], ['proc-macro']], [])])
+        with self.subTest('two to two within a one-to-one pairing passes and is recorded'):
+            self.assertEqual(recorded(self.variant_bridge(
+                {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['c'])]},
+                {'dep': [('dep', False, ['a']), ('dep', False, ['c'])]})), [(True, [['a', 'b'], ['c']], [['a'], ['c']], ['b'])])
+        cases = {
+            'two to two gaining a feature neither workspace set has': (
+                {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['a'])]},
+                {'dep': [('dep', False, ['a', 'z']), ('dep', False, ['a'])]}, 'gained third-party features'),
+            'two to two with no one-to-one pairing': (
+                {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['c'])]},
+                {'dep': [('dep', False, ['a']), ('dep', False, ['b'])]}, 'no one-to-one pairing'),
+            'three workspace sets': (
+                {'dep': [('dep', False, ['a']), ('dep', False, ['b']), ('dep', False, [])]},
+                {'dep': [('dep', False, ['a'])]}, 'more than two feature sets'),
+            'three narrowed sets': (
+                {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['a'])]},
+                {'dep': [('dep', False, ['a']), ('dep', False, ['b']), ('dep', False, [])]},
+                'more than two feature sets'),
+            'one narrowed set beyond both workspace sets': (
+                {'dep': [('dep', False, ['a']), ('dep', False, ['b'])]},
+                {'dep': [('dep', False, ['a', 'b'])]}, 'gained third-party features'),
+        }
+        for label, (workspace, narrowed, message) in cases.items():
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.variant_bridge(workspace, narrowed)
+        # Identical sets under the shared key are no change and pass unrecorded.
+        shared = {'dep': [('dep', False, ['a', 'b']), ('dep', False, ['a'])]}
+        self.assertEqual(self.variant_bridge(shared, shared), [])
+
+    def test_feature_bridge_records_a_third_party_variant_absent_from_the_workspace_build(self):
+        shrinks = self.variant_bridge({'dep': [('dep', False, ['a', 'b'])]},
+                                      {'dep': [('dep', False, ['a', 'b']), ('proc', False, ['a'])]})
+        self.assertEqual([(v['variant']['target']['name'], v['in_workspace_build'])
+                          for v in shrinks[0]['variants']], [('proc', False)])
+        with self.assertRaisesRegex(ValueError, 'gained third-party features'):
+            self.variant_bridge({'dep': [('dep', False, ['a'])]},
+                                {'dep': [('dep', False, ['a']), ('proc', False, ['a', 'c'])]})
+
+    def test_narrowed_audit_refuses_a_third_party_loss_from_narrow_to_augmented(self):
+        narrow = self.narrowed()
+        records = json.loads(json.dumps(self.after))
+        records[3]['features'] = []
+        self.write_messages(self.expanded / 'artifacts.jsonl', records)
+        with self.assertRaisesRegex(ValueError, 'unreviewed feature'):
+            self.prepare_narrow(narrow)
+
+    def test_hiqlite_helpers_in_the_default_build_are_not_an_augmented_change(self):
+        # Regression: the audit expected Hiqlite's `validation-test-helpers`
+        # only in the augmented build and raised "default already contains
+        # augmented features: hiqlite" on every real campaign since d09179a51.
+        # The default stream here has that real shape.
+        self.assertIn('validation-test-helpers', self.before[2]['features'])
+        rows = {row['package']: row for row in self.audit()}
+        self.assertEqual(rows['hiqlite']['added_features'], [])
+        self.assertEqual(rows['hiqlite']['default_feature_sets'], rows['hiqlite']['augmented_feature_sets'])
+        self.assertEqual(rows['plurx-core']['added_features'], sorted(replay.EXPECTED_ADDITIONS['plurx-core']))
+        self.assertEqual(rows['plurxd']['added_features'], sorted(replay.EXPECTED_ADDITIONS['plurxd']))
+
+    def test_hiqlite_feature_change_or_missing_helpers_refuses(self):
+        self.after[2]['features'].append('unreviewed')
+        self.write_messages(self.expanded / 'artifacts.jsonl', self.after)
+        with self.assertRaisesRegex(ValueError, 'feature invariant broken for hiqlite'):
+            self.audit()
+        for records in (self.before, self.after):
+            records[2]['features'] = ['base', 'sqlite']
+        self.write_messages(self.campaign / 'artifacts.jsonl', self.before)
+        self.write_messages(self.expanded / 'artifacts.jsonl', self.after)
+        with self.assertRaisesRegex(ValueError, 'feature invariant broken for hiqlite'):
+            self.audit()
+        del self.before[2], self.after[2]
+        self.write_messages(self.campaign / 'artifacts.jsonl', self.before)
+        self.write_messages(self.expanded / 'artifacts.jsonl', self.after)
+        with self.assertRaisesRegex(ValueError, 'required unchanged package missing'):
             self.audit()
 
     def test_default_already_augmented_refuses(self):

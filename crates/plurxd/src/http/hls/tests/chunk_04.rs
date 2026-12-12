@@ -2510,6 +2510,7 @@ fn staged_candidate_request() -> crate::transcode::SessionRequest {
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,

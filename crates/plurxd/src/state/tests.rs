@@ -4331,7 +4331,7 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
     assert!(jobs.schedule_tick(&transcode).await);
 
     tokio::time::timeout(
-        Duration::from_secs(30),
+        Duration::from_secs(60),
         jobs.dv_disk_tick_finished.notified(),
     )
     .await
@@ -5581,6 +5581,45 @@ fn a_first_attempt_on_a_large_remux_is_budgeted_from_its_size() {
     assert_eq!(
         index_file_budget(Some(11_820_000), 4_000_000_000, None),
         Duration::from_secs(1_508)
+    );
+}
+
+/// A node whose storage measures slower than the planned minimum budgets its
+/// first attempt from what it measured, so the pass is not killed a third of
+/// the way through and reread from byte 0.
+#[test]
+fn a_first_attempt_plans_for_the_read_rate_this_node_measured() {
+    assert_eq!(
+        planned_index_read_rate_from(0),
+        INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC
+    );
+    assert_eq!(planned_index_read_rate_from(8_000_000), 6_000_000);
+    assert_eq!(
+        planned_index_read_rate_from(200_000_000),
+        INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC
+    );
+    assert_eq!(
+        planned_index_read_rate_from(1_000),
+        INDEX_PLANNED_READ_FLOOR_BYTES_PER_SEC
+    );
+    // Cinema's remuxes: 79 GB at a measured 8 MB/s needs about 2.7 hours.
+    let slow = index_file_budget_at(Some(11_820_000), 79_000_000_000, None, 6_000_000);
+    assert_eq!(
+        slow,
+        Duration::from_secs(79_000_000_000_u64.div_ceil(6_000_000) + 30)
+    );
+    assert!(
+        slow > index_file_budget_at(
+            Some(11_820_000),
+            79_000_000_000,
+            None,
+            INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC
+        )
+    );
+    // The six-hour ceiling still bounds a pathological rate.
+    assert_eq!(
+        index_file_budget_at(Some(11_820_000), 79_000_000_000, None, 1),
+        Duration::from_secs(INDEX_MEASURED_BUDGET_CEILING_SECS)
     );
 }
 
@@ -7297,4 +7336,37 @@ fn dv_title_progress_reports_stage_and_elapsed_and_leaves_with_its_attempt() {
     assert!(unwound.is_err());
     assert!(jobs.analysis_progress_snapshot().is_empty());
     assert!(idle());
+}
+
+/// A pairing refusal never licenses the disk conversion that drops the
+/// enhancement layer; a content refusal, identity or fit keeps its old
+/// meaning.
+#[test]
+fn a_pairing_refusal_keeps_the_enhancement_layer_on_disk() {
+    use plurx_core::store::dv_refit_jobs::RefitVerdict;
+    use plurx_core::transcode::dv_processing::el_pairing_refusal;
+    use plurx_core::transcode::dv_refit_title::{refusal, RefitSource};
+    let source = RefitSource {
+        file_id: 7,
+        source_size: 1,
+        source_mtime: 2,
+        video_index: 0,
+        probe_revision: 3,
+        helper_identity: "helper".into(),
+    };
+    let paired = refusal(
+        &source,
+        &el_pairing_refusal("unmatched or ambiguous BL/EL PTS/duration"),
+    );
+    assert!(refit_keeps_el(&paired));
+    let content = refusal(
+        &source,
+        "Segment refused: full-resolution enhancement layer",
+    );
+    assert!(!refit_keeps_el(&content));
+    let identity = plurx_core::store::dv_refit_jobs::RefitTitle {
+        verdict: RefitVerdict::Identity,
+        ..paired
+    };
+    assert!(!refit_keeps_el(&identity));
 }

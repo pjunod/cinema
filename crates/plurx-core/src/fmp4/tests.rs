@@ -2820,6 +2820,43 @@ fn a_strict_rolling_target_cuts_before_the_crossing_fragment() {
     );
 }
 
+/// The selected rolling copy reserves a fixed number of pending-fragment
+/// slots. `frag_keyframe` emits one fragment per GOP, so a remux with ~1 s
+/// open GOPs and no clean point fills those slots before any policy ceiling
+/// (The Wild Robot, file 99: 8 slots, ~1.15 s GOPs, 48 MB / 15 s ceilings).
+/// The full reservation must end the segment like any other ceiling, not
+/// refuse the stream.
+#[test]
+fn a_full_copy_pending_reservation_cuts_instead_of_refusing_the_stream() {
+    let feed = pipe("open-gop");
+    let (init, fragments, _) = read_all(&feed);
+    assert!(fragments.len() > 4, "fixture needs several GOP fragments");
+    let timescale = init.video().expect("video").timescale;
+    // Floors and ceilings the fixture never reaches: only the reservation
+    // can end a segment before the stream does.
+    let policy = CutPolicy::new(600, 600, usize::MAX, 600, timescale);
+    let slots = 2;
+    let mut segmenter =
+        Segmenter::new_copy_bounded(init, policy, Vec::with_capacity(slots), usize::MAX)
+            .expect("bounded copy segmenter");
+    let total = fragments.len();
+    let mut published = Vec::new();
+    for fragment in fragments {
+        if let Some(segment) = segmenter
+            .push(fragment)
+            .expect("a full reservation is a cut, not a refusal")
+        {
+            published.push(segment);
+        }
+    }
+    published.extend(segmenter.finish().expect("final segment"));
+    assert_eq!(published.len(), total.div_ceil(slots));
+    for segment in &published[..published.len() - 1] {
+        assert_ne!(segment.reason, CutReason::EndOfStream);
+    }
+    assert_eq!(segmenter.counts().fragments as usize, total);
+}
+
 #[test]
 fn a_fragment_larger_than_the_strict_rolling_target_is_typed_unsupported() {
     let feed = pipe("open-gop");

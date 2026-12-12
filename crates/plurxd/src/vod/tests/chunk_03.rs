@@ -402,6 +402,7 @@ async fn resolved_vod_owner_cannot_commit_after_tombstone_or_reattachment() {
         Session {
             original_subtitle_catalog: true,
             requested_audio_index: None,
+            speaker_atmos_source: None,
             vod_copy_layout: None,
             encoded_projection: None,
             adopted_reader: None,
@@ -470,6 +471,7 @@ async fn resolved_vod_owner_cannot_commit_after_tombstone_or_reattachment() {
         Session {
             original_subtitle_catalog: true,
             requested_audio_index: None,
+            speaker_atmos_source: None,
             vod_copy_layout: None,
             encoded_projection: None,
             adopted_reader: None,
@@ -5469,6 +5471,7 @@ async fn materialize_watchdog_spans_http_retries_and_fails_typed() {
         Session {
             original_subtitle_catalog: true,
             requested_audio_index: None,
+            speaker_atmos_source: None,
             vod_copy_layout: None,
             encoded_projection: None,
             adopted_reader: None,

@@ -220,3 +220,30 @@ test("a marker or bulk bar coming or going above a table never replaces the tabl
     assert.deepEqual(errors,[]);
   }finally{await browser.close();}
 });
+
+test("a cause's Show filters Work by its code as a chip that refreshes keep, and Drain changes the group's state",async()=>{
+  const browser=await launchChromium();
+  try{
+    const {server,page,errors}=await setup(browser);
+    await tab(page,"work");
+    await page.locator('[data-key="g:analysis"]').click();
+    await waitFor(page,"analysis group",()=>ACTIVITY_UI.work.group==="analysis"&&document.querySelector('[data-key="lane:causes"]'));
+    await page.locator('[data-key="cause:source_unavailable"] button',{hasText:"Show"}).first().click();
+    const chip='[data-key="chip:cause"]';
+    await waitFor(page,"cause chip",sel=>!!document.querySelector(sel)&&ACTIVITY_DATA.workKey&&ACTIVITY_DATA.workKey.includes("error_code=source_unavailable"),chip);
+    assert.ok(server.requests.some(r=>/GET \/cluster\/jobs\?.*error_code=source_unavailable/.test(r)),"the server filters by the code");
+    const rows=async()=>page.evaluate(()=>[...document.querySelectorAll("#activity-root tr[data-row-key]")].map(r=>r.dataset.rowKey));
+    assert.deepEqual(await rows(),["job-copper"]);
+    await refresh(page,server);
+    assert.equal(await page.locator(chip).count(),1,"the chip survives a refresh");
+    assert.deepEqual(await rows(),["job-copper"]);
+    await page.locator(`${chip} button`).click();
+    await waitFor(page,"chip removed",sel=>!document.querySelector(sel)&&!ACTIVITY_UI.work.cause,chip);
+    // Drain: the server's switch is sent, and the next read shows it pressed.
+    await page.locator('[data-key="lane:analysis"] .act-seg button',{hasText:"Drain"}).click();
+    await waitFor(page,"draining",()=>ACTIVITY_DATA.overview.groups.find(g=>g.id==="analysis").state==="draining"
+      &&document.querySelector('[data-key="lane:analysis"] .act-seg button[aria-pressed="true"]')?.textContent==="Drain");
+    assert.deepEqual(server.bodies.filter(b=>b.path==="/cluster/jobs/drain").map(b=>b.body),[{group:"analysis",draining:true}]);
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});

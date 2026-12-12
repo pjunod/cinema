@@ -132,7 +132,11 @@ BUILD_SPECS = {
     # browser journey to the browser recipe; no native recipe changes.
     # The Store query-efficiency change adds the vendored writer page-cache
     # contract to cluster-wal-check; no native recipe changes.
-    'Makefile': '3e154bc31609b897504234ad0b5c6481b10c5e849b1708904fc54ad2a9ac6767',
+    # plurx#1988 renames that helper to scripts/shared-image and rewords the
+    # docker-up comment; no native recipe changes.
+    # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
+    # native recipe changes.
+    'Makefile': '65a940267964bc7652db4141370dc5e97061b72830a509cacc28e240cfc00275',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

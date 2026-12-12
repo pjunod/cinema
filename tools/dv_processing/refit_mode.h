@@ -60,6 +60,10 @@
 //   Profile 7 FEL stream, an enhancement layer the frozen pairing does not
 //   cover, RPU metadata the composer or the parser refuses, an invalid
 //   active area. The same bits refuse the same way every time.
+// - 4 (DV_EXIT_PAIRING, segment_decode_render.c): the base and enhancement
+//   layers' pictures do not pair one to one. Content too: the same bits
+//   refuse the same way every time, and the daemon records it as a typed
+//   pairing refusal rather than retrying it.
 // - 1: anything else — the source could not be read, an allocation, the
 //   decoder, a write. Worth another attempt.
 // Scenes already written before a refusal are complete; the caller decides
@@ -468,8 +472,10 @@ static void refit_frame(const AVFrame *bl, const AVFrame *el, int64_t ordinal) {
 static void refit_pairs(void) {
   while (layers[0].count && (base_only || layers[1].count)) {
     AVFrame *bl = layers[0].queue[0], *el = base_only ? NULL : layers[1].queue[0];
-    need(bl->duration > 0 && (!el || (bl->pts == el->pts && bl->duration == el->duration)),
-         el ? "unmatched or ambiguous BL/EL PTS/duration" : "positive M7 candidate frame duration");
+    need(bl->duration > 0,
+         el ? "positive decoded frame duration" : "positive M7 candidate frame duration");
+    need_pairing(!el || (bl->pts == el->pts && bl->duration == el->duration),
+                 "unmatched or ambiguous BL/EL PTS/duration");
     need(last_pts == AV_NOPTS_VALUE || bl->pts > last_pts,
          "duplicate/out-of-order paired frame");
     last_pts = bl->pts;
@@ -517,7 +523,10 @@ static void refit_pairs(void) {
 
 // receive()'s admission of one decoded frame, without its drain loop.
 static void refit_queue(struct layer *layer, AVFrame *frame) {
-  need(layer->count < PAIR_WINDOW, "pair window capacity");
+  if (base_only)
+    need(layer->count < PAIR_WINDOW, "pair window capacity");
+  else
+    need_pairing(layer->count < PAIR_WINDOW, "pair window capacity");
   if (layer->index == 1 && discover_el && expected_w[1] == 0) {
     need(frame->width >= 32 && frame->height >= 32 && frame->width % 2 == 0 &&
              frame->height % 2 == 0 &&

@@ -1291,6 +1291,63 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
+/// Remove the v159 Activity later-run indexes: two indexes over tables that
+/// stay, with no marker of their own. Indexes hold no data.
+fn rewind_later_run_indexes_to_v158(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("later-run index ordinal");
+    if version != 159 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP INDEX background_jobs_later_run; \
+         DROP INDEX analysis_requests_later_run; \
+         PRAGMA user_version=158;",
+    )
+    .expect("remove later-run indexes");
+}
+
+/// Step v158 (terminal history sweep version 2) back to the published
+/// version-1 trigger and marker. The index and the insert trim hold no data
+/// of their own; requests and the cursor stay.
+fn rewind_history_sweep_v2_to_v157(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("history sweep v2 ordinal");
+    if version != 158 {
+        return;
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM analysis_history_sweep_schema WHERE singleton=1 AND version=2",
+            [],
+            |r| r.get(0),
+        )
+        .expect("history sweep v2 marker");
+    assert_eq!(marker, 1, "exact history sweep v2 marker required");
+    const V1: &str = include_str!("../../src/store/analysis_history_sweep.sql");
+    let published = |needle: &str| {
+        V1.split("-- next statement")
+            .find(|sql| sql.contains(needle))
+            .unwrap_or_else(|| panic!("published history sweep statement {needle}"))
+            .trim()
+            .to_owned()
+    };
+    let plan = [
+        "DROP TRIGGER analysis_requests_bound_terminal_generations;".to_owned(),
+        "DROP TRIGGER analysis_requests_bound_terminal_history;".to_owned(),
+        "DROP INDEX analysis_requests_terminal_generation;".to_owned(),
+        published("CREATE TRIGGER analysis_requests_bound_terminal_history\n"),
+        "DROP TABLE analysis_history_sweep_schema;".to_owned(),
+        published("CREATE TABLE IF NOT EXISTS analysis_history_sweep_schema"),
+        "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 1);".to_owned(),
+        "PRAGMA user_version=157;".to_owned(),
+    ];
+    conn.execute_batch(&plan.join("\n"))
+        .expect("restore history sweep v1 trigger and marker");
+}
+
 /// Step v157 (provisional AI subtitle source proofs) back to v156. Only an
 /// empty or full-digest catalogue can rewind: a local proof has no v156 form.
 fn rewind_empty_provisional_proof_to_v156(conn: &rusqlite::Connection) {
@@ -1715,15 +1772,18 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: provisional subtitle
-    // source proofs (v157) are the newest, then F+ retention by key (v156),
-    // then the terminal history sweep (v155), then the
+    // Rewind appended extensions in reverse order: the Activity later-run
+    // indexes (v159) are the newest, then terminal history sweep version 2
+    // (v158), then provisional subtitle source proofs (v157), then F+
+    // retention by key (v156), then the terminal history sweep (v155), then the
     // apply-path indexes (v154), then per-job required resources (v153), then
     // access tokens (v152), then the title Prepare request (v151), then the
     // AI authority overlay and older ones.
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
+        rewind_later_run_indexes_to_v158(conn);
+        rewind_history_sweep_v2_to_v157(conn);
         rewind_empty_provisional_proof_to_v156(conn);
         rewind_dv_refit_v2_to_v155(conn);
         rewind_history_sweep_to_v154(conn);

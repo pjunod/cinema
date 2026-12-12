@@ -1,3 +1,21 @@
+plurx-player (0.5.13-1) stonking; urgency=medium
+
+  * Use the server's speaker Atmos render for Dolby Vision HLS sessions on
+    ROG laptops when the session owner has one prepared, aligned to the
+    session's exact media origin.
+  * Keep the ordinary soundtrack when no render is available, the source
+    changes or the speaker route changes.
+
+ -- Claude <noreply@anthropic.com>  Thu, 10 Dec 2026 10:10:00 +0000
+
+plurx-player (0.5.12-1) stonking; urgency=medium
+
+  * Use prepared Atmos speaker renders automatically for compatible Direct
+    Play titles on ROG laptops.
+  * Keep the ordinary soundtrack when the render or speaker route changes.
+
+ -- Codex <noreply@openai.com>  Tue, 08 Dec 2026 22:24:52 -0500
+
 plurx-player (0.5.11-1) stonking; urgency=medium
 
   * Recognize ranged PipeWire HDMI carrier rates for muxed TrueHD and DTS-HD MA.

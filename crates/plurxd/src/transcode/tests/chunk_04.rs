@@ -1312,6 +1312,7 @@ fn reopen_request(
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
@@ -2689,6 +2690,12 @@ fn every_vod_refusal_code_is_classified() {
                 }
                 seen.insert(code);
             }
+        }
+    }
+    // Codes passed as named constants, which the literal walk cannot see.
+    for code in [plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE] {
+        if vod_refusal_class(code).is_none() {
+            unclassified.push(format!("constant: {code}"));
         }
     }
     assert!(

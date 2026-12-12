@@ -327,6 +327,55 @@ impl HlsDeliveryFixture {
         .await
     }
 
+    /// An actor-managed transcode generation that owns a durable route the
+    /// way a started one does: it names the route's incarnation at the first
+    /// owner epoch and retires through its manager. Its prepublication executor runs
+    /// only once [`Self::spawn_prepublication_executor`] starts it.
+    pub(crate) async fn publish_actor_managed_route_owner(
+        dir: &std::path::Path,
+        session_id: &str,
+        recovery: SessionRecoveryIdentity,
+    ) -> Self {
+        Self::publish_fixture(
+            dir,
+            dir,
+            session_id,
+            None,
+            false,
+            true,
+            DeliveryFixtureKind::Hooked,
+            Some(recovery),
+        )
+        .await
+    }
+
+    /// Start the real prepublication executor on this fixture's registration.
+    /// It acts once the returned sender is sent on, the manager publication
+    /// a real start signals.
+    pub(crate) fn spawn_prepublication_executor(
+        &mut self,
+        session_id: &str,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let registration = self
+            ._executor_registration
+            .take()
+            .expect("an actor-managed fixture holds its executor registration");
+        let (activation, manager_publication) = tokio::sync::oneshot::channel();
+        spawn_prepublication_executor_owner(
+            &self.session,
+            registration,
+            manager_publication,
+            None,
+            session_id.to_owned(),
+        );
+        activation
+    }
+
+    /// The fixture's actor, for a test that drives its decisions.
+    pub(crate) fn control(&self) -> &crate::playback_control::RollingControlHandle {
+        &self.session.control
+    }
+
     async fn publish_with_takeover_and_state_root(
         session_dir: &std::path::Path,
         state_root: &std::path::Path,
@@ -334,7 +383,31 @@ impl HlsDeliveryFixture {
         takeover: Option<SessionTakeoverStart>,
         copy: bool,
         actor_managed: bool,
+        fixture_kind: DeliveryFixtureKind,
+    ) -> Self {
+        Self::publish_fixture(
+            session_dir,
+            state_root,
+            session_id,
+            takeover,
+            copy,
+            actor_managed,
+            fixture_kind,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_fixture(
+        session_dir: &std::path::Path,
+        state_root: &std::path::Path,
+        session_id: &str,
+        takeover: Option<SessionTakeoverStart>,
+        copy: bool,
+        actor_managed: bool,
         mut fixture_kind: DeliveryFixtureKind,
+        route_owner: Option<SessionRecoveryIdentity>,
     ) -> Self {
         use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
         use plurx_core::store::SqliteStore;
@@ -545,6 +618,10 @@ impl HlsDeliveryFixture {
                     .expect("fixture scratch admission")
                     .bound_to(session_id, 0),
             );
+        }
+        if let Some(recovery) = route_owner {
+            raw_session.recovery = Some(recovery);
+            raw_session.retirement_context = Some(state.transcode.rolling_retirement_context());
         }
         let session = Arc::new(raw_session);
         state
@@ -829,6 +906,42 @@ impl HlsDeliveryFixture {
     }
 }
 
+#[cfg(test)]
+impl TranscodeManager {
+    /// A producer-less muxed rolling session with the speaker-sidecar facts a
+    /// real start records: its file, selected soundtrack, achieved origin and
+    /// (when pinned) the create's source version.
+    pub(crate) async fn install_speaker_atmos_test_session(
+        &self,
+        session_id: &str,
+        file_id: i64,
+        audio_index: Option<i64>,
+        origin: crate::transcode::MediaOrigin,
+        pin: Option<&str>,
+        dir: PathBuf,
+    ) {
+        let mut session = test_session_with_optional_child(
+            dir,
+            crate::playback_control::RollingControlHandle::spawn_for_test("speaker-atmos"),
+            false,
+        );
+        session.file_id = file_id;
+        session.source_audio_index = audio_index;
+        session.media_origin_seconds = origin.seconds;
+        session.media_origin_exact = origin.exact;
+        if let Some(pin) = pin {
+            session
+                .speaker_atmos_source
+                .set(pin.to_owned())
+                .expect("fresh pin");
+        }
+        self.sessions
+            .lock()
+            .await
+            .insert(session_id.to_owned(), Arc::new(session));
+    }
+}
+
 /// A session with no encoder behind it, for exercising the index, the
 /// retention window and the pruner without spawning ffmpeg. The child is a
 /// real (idle) process because `Session` owns one; nothing here signals it.
@@ -870,6 +983,9 @@ fn test_session_with_optional_child(
         #[cfg(target_os = "linux")]
         playback_lane: std::sync::Mutex::new(None),
         audio_delivery: None,
+        source_audio_index: None,
+        speaker_atmos_source: std::sync::OnceLock::new(),
+        media_origin_exact: true,
         dir,
         recovery: None,
         response_incarnation: uuid::Uuid::new_v4(),

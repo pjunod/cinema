@@ -126,6 +126,7 @@ jobs:
       store_shard_timeout: ${{ steps.execution_mode.outputs.store_shard_timeout }}
       measure_coverage: ${{ steps.coverage.outputs.measure }}
       rust_matrix: ${{ steps.execution_mode.outputs.rust_matrix }}
+      rust_partitions: ${{ steps.execution_mode.outputs.rust_partitions }}
       promotion_binding: ${{ steps.promotion.outputs.promotion_binding }}
       promotion_pr: ${{ steps.promotion.outputs.promotion_pr }}
       promotion_base_sha: ${{ steps.promotion.outputs.promotion_base_sha }}
@@ -247,6 +248,7 @@ jobs:
           PROMOTION_BINDING: ${{ steps.promotion.outputs.promotion_binding }}
           PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
           MEASURE_COVERAGE: ${{ steps.coverage.outputs.measure }}
+          WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}
           OFFICIAL_IMAGE: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.promotion_pr == '' && inputs.promotion_head_sha == '' && inputs.promotion_base_sha == '' && steps.scope.outputs.qualification != 'true' }}
         run: |
           set -euo pipefail
@@ -271,9 +273,18 @@ jobs:
             *) echo "store_shard_timeout=40" >> "$GITHUB_OUTPUT" ;;
           esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          if [ "$mode" = official-image ] && [ "$MEASURE_COVERAGE" != true ]; then
+          # The complete workspace suite exceeds the runners' 180-minute cap
+          # as one job (runs 13264, 13333 and 13361), so uninstrumented
+          # official images and PR-bound promotion qualifications use the
+          # bounded official partitions. A continuation, which executes just
+          # its missing outcomes, stays whole.
+          # Promotion partitions keep the stock-Docker label pair in `check`.
+          if [ "$MEASURE_COVERAGE" != true ] && { [ "$mode" = official-image ] ||
+               { [ "$mode" = promotion ] && [ -z "$WORKSPACE_RUST_EVIDENCE" ]; }; }; then
             echo 'rust_matrix={"partition":["core","store","daemon-0","daemon-1","daemon-2"]}' >> "$GITHUB_OUTPUT"
+            echo 'rust_partitions=true' >> "$GITHUB_OUTPUT"
           else
+            echo 'rust_partitions=false' >> "$GITHUB_OUTPUT"
             # An empty include creates one job without a generated name suffix.
             echo 'rust_matrix={"include":[{}]}' >> "$GITHUB_OUTPUT"
           fi
@@ -1953,7 +1964,24 @@ jobs:
           version: "1.62.0"
       - name: Build the exact server under test
         run: cargo build --locked -p plurxd
+      # The server under test opens resource custody in the harness runtime
+      # directory. The container's /tmp follows the host's Docker storage
+      # driver (overlay on most carriers), which custody refuses.
+      - name: Prepare durable storage for the server under test
+        id: vod-storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Custody refuses a non-canonical data directory.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d -- "$workspace/.plurx-vod.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          python3 -c 'import sys; from validation.workspace_rust_partitions import require_custody_filesystem; require_custody_filesystem(sys.argv[1])' "$scratch"
+          printf 'path=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
+          trap - EXIT
       - name: Run VOD browser acceptance
+        env:
+          TMPDIR: ${{ steps.vod-storage.outputs.path }}
         run: |
           mkdir -p target/playback-lab/acceptance
           chrome="$(python3 -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
@@ -1963,6 +1991,11 @@ jobs:
           # See docs/streaming/VOD-STEADY-ACCEPTANCE-HANDOFF.md,
           # docs/streaming/VOD-SEEK-STORM-ACCEPTANCE-HANDOFF.md, and
           # docs/streaming/VOD-STALL-ACCEPTANCE-HANDOFF.md for restoration prompts.
+      - name: Remove temporary VOD server storage
+        if: always() && steps.vod-storage.outputs.path != ''
+        env:
+          VOD_SCRATCH: ${{ steps.vod-storage.outputs.path }}
+        run: rm -rf --one-file-system -- "$VOD_SCRATCH"
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize
@@ -2867,6 +2900,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      # Five green partition legs alone do not prove that every compiled
+      # target ran; require the same exact receipts the main publisher checks.
+      - name: Download exact workspace Rust partition receipts
+        if: needs.scope.outputs.rust_partitions == 'true' && needs.check.result == 'success'
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          pattern: official-rust-*
+          path: target/validation/promotion-rust
+          merge-multiple: true
+      - name: Require all official workspace Rust partitions
+        if: needs.scope.outputs.rust_partitions == 'true' && needs.check.result == 'success'
+        run: python3 -m validation.workspace_rust_partitions --verify target/validation/promotion-rust
       - name: Resolve the current qualification refs
         if: needs.scope.outputs.qualification == 'true' && github.event_name == 'pull_request'
         env:

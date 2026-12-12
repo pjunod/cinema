@@ -222,6 +222,21 @@ class LiveTvScreenWiringTest {
     }
 
     @Test
+    fun aRemotePressBringsHiddenControlsBack() {
+        // Hiding the controls disposes the focused button; the picture must
+        // take focus, or no press reaches the adapter that reveals them.
+        assertTrue(liveTvPictureHoldsFocus(television = true, fullscreen = true, overlayVisible = false, inPictureInPicture = false))
+        assertTrue(!liveTvPictureHoldsFocus(television = true, fullscreen = true, overlayVisible = true, inPictureInPicture = false))
+        assertTrue(!liveTvPictureHoldsFocus(television = true, fullscreen = false, overlayVisible = false, inPictureInPicture = false))
+        assertTrue(!liveTvPictureHoldsFocus(television = true, fullscreen = true, overlayVisible = false, inPictureInPicture = true))
+        assertTrue(!liveTvPictureHoldsFocus(television = false, fullscreen = true, overlayVisible = false, inPictureInPicture = false))
+        assertTrue(screen.contains("RequestInitialFocus(pictureFocus, enabled = pictureHoldsFocus, token = remoteCaptions to (detail != null), reinforce = false)"))
+        assertTrue(screen.contains("picture.focusProperties { canFocus = pictureHoldsFocus }"))
+        // The picture sits inside the column that carries the adapter.
+        assertTrue(screen.indexOf(".liveTvInputAdapter(") < screen.indexOf(".focusRequester(pictureFocus)"))
+    }
+
+    @Test
     fun `the overlay hides itself after the contract's four seconds`() {
         assertTrue(screen.contains("delay(LiveTvInputPolicy.HIDE_AFTER_MS)"))
         assertTrue(screen.contains("overlayVisible = false"))

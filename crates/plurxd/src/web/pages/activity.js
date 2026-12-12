@@ -35,18 +35,25 @@ async function viewActivity(generation=++PAGE_RENDER_GENERATION){
 // (#/analysis) and #/activity/analysis open Work › Analysis.
 function normalizeActivityJobRoute(route){
   const match=/^#\/activity\/jobs\/([a-zA-Z0-9_-]{1,128})$/.exec(route);
-  if(match){ACTIVITY_UI.tab="work";Object.assign(ACTIVITY_UI.work,{group:"all",state:"all",node:"",by:"",q:match[1]});ACTIVITY_UI.open.add("job:"+match[1]);}
-  else if(route==="#/analysis"||route==="#/activity/analysis"){ACTIVITY_UI.tab="work";Object.assign(ACTIVITY_UI.work,{group:"analysis",state:"active",node:"",by:"",q:""});}
+  if(match)activityFocusJob(match[1]);
+  else if(route==="#/analysis"||route==="#/activity/analysis"){ACTIVITY_UI.tab="work";Object.assign(ACTIVITY_UI.work,{group:"analysis",state:"active",node:"",by:"",q:"",cause:null});}
   else return route;
   history.replaceState(history.state,"","#/activity");
   return "#/activity";
 }
+// One job, found and opened in Work: every link to a job row lands here.
+function activityFocusJob(id){
+  ACTIVITY_UI.tab="work";
+  Object.assign(ACTIVITY_UI.work,{group:"all",state:"all",node:"",by:"",q:id,cause:null,limit:50});
+  ACTIVITY_UI.open.add("job:"+id);
+}
+function activityOpenJob(id){activityFocusJob(id);ACTIVITY_DATA.workAt=0;activitySetTab("work");}
 // Sign-out: nothing of one account's view or data may paint for the next.
 function resetActivityWork(){
   ACTIVITY_EPOCH++;
   Object.assign(ACTIVITY_UI,{tab:"now",scope:"",paused:false});
-  ACTIVITY_UI.open.clear();ACTIVITY_UI.selected.clear();ACTIVITY_UI.frozen.clear();
-  Object.assign(ACTIVITY_UI.work,{group:"all",state:"active",node:"",by:"",q:"",limit:50});
+  ACTIVITY_UI.open.clear();ACTIVITY_UI.selected.clear();ACTIVITY_UI.frozen.clear();ACTIVITY_UI.more.clear();ACTIVITY_UI.reassign=false;
+  Object.assign(ACTIVITY_UI.work,{group:"all",state:"active",node:"",by:"",q:"",cause:null,limit:50});
   Object.assign(ACTIVITY_UI.starts,{outcome:"all",slow:false,q:"",route:"",node:""});
   Object.assign(ACTIVITY_DATA,{detail:null,detailAt:0,detailError:null,overview:null,overviewAt:0,overviewError:null,work:null,workAt:0,workError:null,workKey:"",starts:null,startsAt:0,startsError:null,detailBusy:false,overviewBusy:false,workBusy:false,startsBusy:false});
   ACTIVITY_DATA.recEvents.clear();ACTIVITY_DATA.jobDetail.clear();ACTIVITY_DATA.acting.clear();
@@ -60,6 +67,28 @@ function activityClustered(d=ACTIVITY_DATA.detail||{}){return d.clustered??(Arra
 function activityNames(){return (ACTIVITY_DATA.detail&&ACTIVITY_DATA.detail.node_hostnames)||(ACTIVITY_DATA.overview&&ACTIVITY_DATA.overview.node_hostnames)||{};}
 function activityNodeName(id){return id?nodeLabel(activityNames(),id):"";}
 function activityLocalNode(){const d=ACTIVITY_DATA.detail||{};return d.local_node_id||d.retained_output_node||"";}
+// How the page names the machine it is describing: a standalone install is one
+// server, never a node of a cluster it is not in.
+function activityPlace(){return activityClustered()?"this node":"this server";}
+// A sentence written for a cluster, said of a standalone server.
+function activityPlaceWords(text){
+  if(activityClustered())return text;
+  return String(text).replace(/\bThis node\b/g,"This server").replace(/\bthis node\b/g,"this server").replace(/\bIts node\b/g,"The server").replace(/\bits node\b/g,"the server");
+}
+// A group's switch has three states. Before the server sends `state`, its
+// `paused` boolean is the whole answer.
+function activityGroupState(g){return !g?"":g.state||(g.paused?"paused":"running");}
+// All background work has its own switch (state_all); a group's state is only
+// its own switch, so a group runs only when both say running.
+function activityAllState(o){return !o?"":o.state_all||(o.paused_all?"paused":o.draining_all?"draining":"running");}
+// While a group, or all work, drains, the server declines retries (409
+// group_draining), so no Retry is offered.
+function activityDraining(group){
+  const o=ACTIVITY_DATA.overview;if(!o)return false;
+  return activityAllState(o)==="draining"||activityGroupState((o.groups||[]).find(g=>g.id===group))==="draining";
+}
+// Said beside a group's own switch when all background work is not running.
+function activityAllNote(o){const all=activityAllState(o);return all&&all!=="running"?`All background work is ${all}.`:"";}
 
 // ---- polling ----------------------------------------------------------------
 // One timer. Each source has its own busy flag so a slow cluster read never
@@ -73,7 +102,8 @@ async function activityPoll(generation,first){
     if(ACTIVITY_UI.tab==="starts"&&(first||Date.now()-ACTIVITY_DATA.startsAt>10000))jobs.push(activityLoadStarts(generation));
   }
   for(const key of ACTIVITY_UI.open){
-    if(key.startsWith("rec:"))jobs.push(activityLoadRecEvents(key.slice(4),generation));
+    const rec=activityRecKeyId(key);
+    if(rec!=null)jobs.push(activityLoadRecEvents(rec,generation));
     else if(key.startsWith("job:"))jobs.push(activityLoadJob(key.slice(4),generation));
   }
   await Promise.all(jobs);
@@ -86,8 +116,13 @@ async function activityLoadDetail(generation){
     const d=await api("/activity/detail");
     if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation))return;
     s.detail=d;s.detailAt=Date.now();s.detailError=null;ACTIVITY_SNAPSHOT=d;
-    if(d.dvr){dvrSetOverview(d.dvr);ACTIVITY_DVR.rows=d.dvr.active||[];}else ACTIVITY_DVR.rows=[];
-    ACTIVITY_DVR.loaded=true;ACTIVITY_DVR.error=null;
+    // A missing or unreadable DVR overview is unknown, not "nothing recording":
+    // the strip and the Recording lane say so (activityDvrUnknown).
+    ACTIVITY_DVR.error=null;
+    if(!d.dvr){ACTIVITY_DVR.rows=[];ACTIVITY_DVR.error="the server did not report recordings";}
+    else try{dvrSetOverview(d.dvr);ACTIVITY_DVR.rows=d.dvr.active||[];}
+    catch(e){ACTIVITY_DVR.rows=[];ACTIVITY_DVR.error=e.message||String(e);}
+    ACTIVITY_DVR.loaded=true;
     paintActivity(activityPillSummary());
     loadDvrRecent(generation);
   }catch(e){if(e&&e.status===401)return;if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation))s.detailError=e.message||String(e);}
@@ -105,18 +140,33 @@ async function activityLoadOverview(generation){
   catch(e){if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation))s.overviewError=e.message||String(e);}
   finally{if(epoch===ACTIVITY_EPOCH){s.overviewBusy=false;activityRepaint();}}
 }
-async function activityLoadRecEvents(id,generation){
+// A recording's timeline is read for a live capture (rec:<id>) and for one that
+// just finished (recdone:<id>) alike.
+function activityRecKeyId(key){const m=/^rec(?:done)?:(.+)$/.exec(key);return m?m[1]:null;}
+// The newest 50 events, then one older page of 100 for each "Load older
+// events" asked for on this recording during this page load.
+async function activityLoadRecEvents(id,generation,force=false){
   const cached=ACTIVITY_DATA.recEvents.get(id);
-  if(cached&&(cached.busy||Date.now()-cached.at<15000))return;
+  if(cached&&(cached.busy||!force&&Date.now()-cached.at<15000))return;
   ACTIVITY_DATA.recEvents.set(id,{...(cached||{rows:[]}),busy:true,at:cached?cached.at:0});
   // A response that arrives after sign-out belongs to the old session: store nothing.
-  const epoch=ACTIVITY_EPOCH;
+  const epoch=ACTIVITY_EPOCH,path=`/dvr/recordings/${encodeURIComponent(id)}/events`;
   try{
-    const page=await api(`/dvr/recordings/${encodeURIComponent(id)}/events?limit=50`);
-    if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation))return;
-    ACTIVITY_DATA.recEvents.set(id,{rows:page.rows||[],at:Date.now(),busy:false});
-  }catch(e){if(epoch===ACTIVITY_EPOCH)ACTIVITY_DATA.recEvents.set(id,{rows:cached?cached.rows:[],error:e.message,at:Date.now(),busy:false});}
+    let page=await api(`${path}?limit=50`),rows=page.rows||[];
+    for(let i=1;i<(ACTIVITY_UI.more.get(id)||1)&&page.next&&epoch===ACTIVITY_EPOCH;i++){
+      page=await api(`${path}?limit=100&before=${encodeURIComponent(page.next)}`);
+      const seen=new Set(rows.map(e=>e.event_id??e.sequence));
+      rows=rows.concat((page.rows||[]).filter(e=>!seen.has(e.event_id??e.sequence)));
+    }
+    if(epoch!==ACTIVITY_EPOCH)return;
+    if(!activityCurrent(generation)){const c=ACTIVITY_DATA.recEvents.get(id);if(c)c.busy=false;return;}
+    ACTIVITY_DATA.recEvents.set(id,{rows,next:page.next||null,at:Date.now(),busy:false});
+  }catch(e){if(epoch===ACTIVITY_EPOCH)ACTIVITY_DATA.recEvents.set(id,{rows:cached?cached.rows:[],next:cached?cached.next:null,error:e.message,at:Date.now(),busy:false});}
   finally{if(epoch===ACTIVITY_EPOCH)activityRepaint();}
+}
+function activityRecOlder(id){
+  ACTIVITY_UI.more.set(String(id),(ACTIVITY_UI.more.get(String(id))||1)+1);
+  return activityLoadRecEvents(String(id),PAGE_RENDER_GENERATION,true);
 }
 async function activityLoadJob(id,generation){
   const cached=ACTIVITY_DATA.jobDetail.get(id);
@@ -133,7 +183,8 @@ async function activityLoadJob(id,generation){
 
 // A row that opens loads what only its detail shows.
 function activityOnOpen(key){
-  if(key.startsWith("rec:"))activityLoadRecEvents(key.slice(4),PAGE_RENDER_GENERATION);
+  const rec=activityRecKeyId(key);
+  if(rec!=null)activityLoadRecEvents(rec,PAGE_RENDER_GENERATION);
   else if(key.startsWith("job:"))activityLoadJob(key.slice(4),PAGE_RENDER_GENERATION);
 }
 
@@ -201,8 +252,41 @@ function activityJobRetry(id,node=null){
 }
 function activityJobFront(id){return activityAct(`job:${id}`,"Moved to the front",()=>api(`/cluster/jobs/${encodeURIComponent(id)}/front`,{method:"POST",body:{}}));}
 function activityJobRunOn(id,node){return activityAct(`job:${id}`,`Will run on ${activityNodeName(node)}`,()=>api(`/cluster/jobs/${encodeURIComponent(id)}/run-on`,{method:"POST",body:{node_id:node}}));}
-function activityPauseGroup(group,paused){return activityAct(`pause:${group||"all"}`,paused?"Paused: running work finishes, nothing new starts":"Resumed",()=>api("/cluster/jobs/pause",{method:"POST",body:{group:group||null,paused}}));}
-function activityRetryCause(group,code,node=null){return activityAct(`cause:${group}:${code}`,"Retry requested",()=>api("/cluster/jobs/retry-cause",{method:"POST",body:{group,code,...(node?{node_id:node}:{})}}));}
+// Run, Drain or Pause one group (group null: all background work). Moving
+// between Drain and Pause sets the new state before clearing the old, so the
+// group never accepts new work in between.
+const ACTIVITY_STATE_SAID={running:"Running: new work starts again",paused:"Paused: running work finishes, nothing new starts",draining:"Draining: queued work continues, new requests are declined"};
+function activitySetGroupState(group,target){
+  const o=ACTIVITY_DATA.overview,now=group?activityGroupState(o&&o.groups.find(g=>g.id===group)):activityAllState(o);
+  if(!ACTIVITY_STATE_SAID[target]||now===target)return;
+  const body={group:group||null};
+  return activityAct(`state:${group||"all"}`,ACTIVITY_STATE_SAID[target],async()=>{
+    let r=null;
+    if(target==="draining")r=await api("/cluster/jobs/drain",{method:"POST",body:{...body,draining:true}});
+    if(target==="paused")r=await api("/cluster/jobs/pause",{method:"POST",body:{...body,paused:true}});
+    if(now==="paused")r=await api("/cluster/jobs/pause",{method:"POST",body:{...body,paused:false}})||r;
+    if(now==="draining")r=await api("/cluster/jobs/drain",{method:"POST",body:{...body,draining:false}})||r;
+    return r;
+  });
+}
+// "Retry all" acts on every failure of the cause that has no retry yet. One
+// request acts on a bounded number; while the server says `more`, ask again
+// from its cursor, so failures it skipped never hold back the ones behind.
+function activityRetryCause(group,code,node=null){
+  const epoch=ACTIVITY_EPOCH;
+  return activityAct(`cause:${group}:${code}`,"Retry requested",async()=>{
+    let retried=0,existing=0,skipped=0,last=null,calls=0,cursor=null;
+    for(;calls<40&&epoch===ACTIVITY_EPOCH;calls++){
+      last=await api("/cluster/jobs/retry-cause",{method:"POST",body:{group,code,...(node?{node_id:node}:{}),...(cursor?{cursor}:{})}});
+      retried+=Number(last&&last.retried)||0;existing+=Number(last&&last.existing)||0;skipped+=Number(last&&last.skipped)||0;
+      cursor=last&&last.cursor||null;
+      if(!last||!last.more||!cursor){calls++;break;}
+    }
+    // One answer carries the server's own note; several are summed.
+    if(!last||calls<=1)return last;
+    return {note:`Retried ${actPlural(retried,"failed job")}${existing?`; ${existing} already had a retry`:""}${skipped?`; ${skipped} skipped`:""}${last.more?"; more remain":""}.`};
+  });
+}
 function activityNodeIntake(node,accepting){
   if(!accepting&&!confirm(`Stop ${activityNodeName(node)} taking new work? What it is running finishes; new streams and jobs go to other nodes.`))return;
   return activityAct(`intake:${node}`,accepting?"Taking new work again":"No longer taking new work",()=>api(`/cluster/nodes/${encodeURIComponent(node)}/intake`,{method:"POST",body:{accepting}}));
