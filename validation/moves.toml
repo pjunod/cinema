@@ -291,3 +291,7 @@ to = "crates/plurxd-media/src/process_control.rs"
 [[moves]]
 from = "crates/plurxd/src/producer_spawn.rs"
 to = "crates/plurxd-media/src/producer_spawn.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fragment_index_cluster/source_digest.rs"
+to = "crates/plurxd-cluster/src/source_attestation/source_digest.rs"

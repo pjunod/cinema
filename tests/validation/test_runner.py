@@ -141,6 +141,21 @@ class CatalogCase(unittest.TestCase):
                     f"{relative} must run the three-voter Store contract",
                 )
 
+    def test_source_attestation_moves_keep_their_direct_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        readers = ("cluster.media-observation", "playback.pipeline")
+        attestation = (*readers, "cluster.membership", "sharing.authority")
+        for path, required in (
+            ("crates/plurxd-cluster/src/source_attestation.rs", attestation),
+            ("crates/plurxd-admission/src/checkpoint_lease.rs", attestation),
+            ("crates/plurxd-cluster/src/source_attestation/source_digest.rs", readers),
+            ("crates/plurxd-cluster/src/source_budget.rs", readers),
+        ):
+            selection = select_points(catalog, (path,))
+            for point in required:
+                with self.subTest(path=path, point=point):
+                    self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
     def test_fragment_admission_still_selects_both_cluster_and_playback_contracts(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
         path = "crates/plurxd-admission/src/fragment_admission.rs"

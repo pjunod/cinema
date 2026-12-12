@@ -13,6 +13,8 @@ pub mod cluster;
 pub mod cluster_features;
 pub mod serving_fence;
 pub mod settings_changes;
+pub mod source_attestation;
+pub mod source_budget;
 pub mod wal_cli;
 
 // wal_cli builds the daemon's CLI exit error at `crate::cli_exit`, as it did
