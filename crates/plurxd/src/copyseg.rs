@@ -38,6 +38,12 @@ use tokio::io::AsyncRead;
 #[cfg(test)]
 use plurx_core::copy_segmenter::hevc_promotion_failure;
 pub use plurx_core::copy_segmenter::{CopyPublicationSink, Limits, Outcome, PublishError};
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) use plurxd_media::copyseg::native_fel_windows;
+pub(crate) use plurxd_media::copyseg::selected_split_eac3_channels;
+use plurxd_media::copyseg::{
+    project_split_tracks, RollingSplitMedia, SplitAudioFacts, UnprocessedSplitAuthor,
+};
 
 /// Everything a session writes, and the playlist it keeps in step.
 ///
@@ -206,26 +212,6 @@ const ORDINARY_NEED_MARGIN: f64 = 2.0;
 /// The marker an ordinary write returns instead of waiting for scratch while
 /// an undecided split holds some: the split yields first.
 const SPLIT_YIELDS: &str = "an undecided native split holds scratch an ordinary write needs";
-
-pub(crate) fn selected_split_eac3_channels(
-    delivery: &plurx_core::playback::audio::AudioDelivery,
-) -> Option<u16> {
-    match &delivery.action {
-        plurx_core::playback::audio::AudioAction::Encode {
-            codec,
-            channels,
-            sample_rate: 48_000,
-            ..
-        } if codec == "eac3" => Some(u16::from(*channels)),
-        _ => None,
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SplitAudioFacts {
-    codec: &'static str,
-    channels: u16,
-}
 
 /// Project the existing copy mux, keeping the copy child's audio clock
 /// and the rolling segment's extent. Prepared FEL may replace a video object
@@ -491,57 +477,6 @@ impl NativeFelSegment {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn native_fel_windows(
-    first_source_frame: u64,
-    frames: u64,
-    grid: plurx_core::transcode::VodFrameGrid,
-    rolling_window_base: Option<u32>,
-) -> Result<Vec<plurx_core::segplan::PlanEntry>, String> {
-    use plurx_core::segplan::{PlanCut, PlanEntry, PlanEntryKind};
-    let per_window = u64::from(grid.frames_per_segment).min(64);
-    if per_window == 0 || frames < 2 {
-        return Err("rolling segment cannot provide a complete FEL witness".into());
-    }
-    let last = first_source_frame
-        .checked_add(frames)
-        .ok_or("source frame overflow")?;
-    let step = u64::from(grid.denominator);
-    // The rolling owner already proved this segment's first picture.
-    // Begin with a full private window at that cut so the helper can reuse
-    // the same frame cap through the segment. The film-head producer uses
-    // its original grid boundaries when preparing indexed reusable media.
-    let origin = rolling_window_base.map_or(0, |_| first_source_frame);
-    let mut first = first_source_frame;
-    let mut entries = Vec::new();
-    while first < last {
-        let count = (per_window - (first - origin) % per_window).min(last - first);
-        let index = if let Some(base) = rolling_window_base {
-            u32::try_from(entries.len())
-                .ok()
-                .and_then(|offset| base.checked_add(offset))
-        } else {
-            u32::try_from(first / per_window).ok()
-        }
-        .ok_or("private FEL index overflow")?;
-        entries.push(PlanEntry {
-            index,
-            kind: PlanEntryKind::Video,
-            start_ticks: first
-                .checked_mul(step)
-                .ok_or("first FEL source tick overflow")?,
-            duration_ticks: count
-                .checked_mul(step)
-                .ok_or("private FEL duration overflow")?,
-            est_bytes: 0,
-            cut: PlanCut::Clean,
-            fragments: 0,
-        });
-        first += count;
-    }
-    Ok(entries)
-}
-
 impl NativeSplitAuthor {
     #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn new(init: Init) -> Result<Self, fmp4::Fmp4Error> {
@@ -642,32 +577,6 @@ impl NativeSplitAuthor {
     }
 }
 
-struct UnprocessedSplitAuthor {
-    tracks: fmp4::track_projection::CopyTrackProjection,
-    video_format: Option<std::sync::Arc<fmp4::video_splice::SpliceVideoFormat>>,
-    audio_facts: SplitAudioFacts,
-    audio_end: Option<u64>,
-    video_end: Option<u64>,
-    source_frames: u64,
-}
-
-fn project_split_tracks(
-    init: Init,
-    eac3_channels: Option<u16>,
-) -> Result<(fmp4::track_projection::CopyTrackProjection, SplitAudioFacts), fmp4::Fmp4Error> {
-    use fmp4::track_projection::CopyTrackProjection;
-
-    let (tracks, codec, channels) = if let Some(channels) = eac3_channels {
-        let (tracks, facts) = CopyTrackProjection::new_with_eac3(init, channels)?;
-        (tracks, facts.codec, facts.channels)
-    } else {
-        let tracks = CopyTrackProjection::new(init)?;
-        let facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
-        (tracks, facts.codec, facts.channels)
-    };
-    Ok((tracks, SplitAudioFacts { codec, channels }))
-}
-
 enum RollingSplitAuthor {
     NativeFel(NativeSplitAuthor),
     Unprocessed(UnprocessedSplitAuthor),
@@ -691,19 +600,7 @@ impl RollingSplitAuthor {
         eac3_channels: Option<u16>,
         in_band_hdr10: bool,
     ) -> Result<Self, fmp4::Fmp4Error> {
-        let (tracks, audio_facts) = project_split_tracks(init, eac3_channels)?;
-        let video_format = in_band_hdr10
-            .then(|| fmp4::video_splice::SpliceVideoFormat::new_hdr10(tracks.video_init()))
-            .transpose()?
-            .map(std::sync::Arc::new);
-        Ok(Self::Unprocessed(UnprocessedSplitAuthor {
-            tracks,
-            video_format,
-            audio_facts,
-            audio_end: None,
-            video_end: None,
-            source_frames: 0,
-        }))
+        UnprocessedSplitAuthor::new(init, eac3_channels, in_band_hdr10).map(Self::Unprocessed)
     }
 
     fn inits(&self) -> (&Init, &Init, SplitAudioFacts) {
@@ -711,14 +608,7 @@ impl RollingSplitAuthor {
             Self::NativeFel(author) => {
                 (author.video.init(), author.audio_init(), author.audio_facts)
             }
-            Self::Unprocessed(author) => (
-                author
-                    .video_format
-                    .as_ref()
-                    .map_or(author.tracks.video_init(), |format| format.init()),
-                author.tracks.audio_init(),
-                author.audio_facts,
-            ),
+            Self::Unprocessed(author) => author.inits(),
         }
     }
 
@@ -741,7 +631,7 @@ impl RollingSplitAuthor {
     fn video_format(&self) -> Option<&std::sync::Arc<fmp4::video_splice::SpliceVideoFormat>> {
         match self {
             Self::NativeFel(author) => Some(&author.video),
-            Self::Unprocessed(author) => author.video_format.as_ref(),
+            Self::Unprocessed(author) => author.video_format(),
         }
     }
 
@@ -760,61 +650,9 @@ impl RollingSplitAuthor {
                     samples: media.ordinary.tracks[0].sample_count() as u64,
                 })
             }
-            Self::Unprocessed(author) => {
-                let media = author.tracks.segment(bytes, sequence)?;
-                let audio = &media.audio.tracks[0];
-                let video = &media.video.tracks[0];
-                let error = || {
-                    fmp4::Fmp4Error::Malformed(
-                        "rolling split has discontinuous track timestamps".into(),
-                    )
-                };
-                if author
-                    .audio_end
-                    .is_some_and(|end| end != audio.base_decode_time)
-                    || author
-                        .video_end
-                        .is_some_and(|end| end != video.base_decode_time)
-                    || video
-                        .runs
-                        .iter()
-                        .flat_map(|run| &run.samples)
-                        .next()
-                        .is_none_or(|sample| !sample.is_sync())
-                {
-                    return Err(error());
-                }
-                author.audio_end = Some(
-                    audio
-                        .base_decode_time
-                        .checked_add(audio.duration())
-                        .ok_or_else(error)?,
-                );
-                author.video_end = Some(
-                    video
-                        .base_decode_time
-                        .checked_add(video.duration())
-                        .ok_or_else(error)?,
-                );
-                let samples = video.sample_count() as u64;
-                let first_source_frame = author.source_frames;
-                author.source_frames = first_source_frame.checked_add(samples).ok_or_else(error)?;
-                Ok(RollingSplitMedia {
-                    first_source_frame,
-                    samples,
-                    audio: media.audio,
-                    video: media.video,
-                })
-            }
+            Self::Unprocessed(author) => author.segment(bytes, sequence),
         }
     }
-}
-
-struct RollingSplitMedia {
-    video: fmp4::Fragment,
-    audio: fmp4::Fragment,
-    first_source_frame: u64,
-    samples: u64,
 }
 
 /// Split assets are private until the rolling response owner selects the

@@ -263,3 +263,7 @@ to = "crates/plurxd-media/src/subtitle_names.rs"
 [[moves]]
 from = "crates/plurxd/src/transcode/hls_codecs.rs"
 to = "crates/plurxd-media/src/hls_codecs.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copy_normalization/tests.rs"
+to = "crates/plurxd-media/src/copy_normalization/tests.rs"

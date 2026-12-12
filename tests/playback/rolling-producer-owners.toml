@@ -5125,6 +5125,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-base/src/trakt.rs" = 12
 "crates/plurxd-cluster/src/cluster.rs" = 10
 "crates/plurxd-cluster/src/serving_fence.rs" = 12
+# The existing reporting deadline follows the production meter.
+"crates/plurxd-media/src/copyrange/meter.rs" = 1
 "crates/plurxd-media/src/decoder_health.rs" = 3
 "crates/plurxd-media/src/decoder_health/owned_drain_tests.rs" = 2
 "crates/plurxd-playback/src/playback_control.rs" = 11
@@ -5156,7 +5158,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # The worker pressure interval cancels and awaits its held-source work before returning.
 "crates/plurxd/src/copy_analysis/truehd_work.rs" = 1
 "crates/plurxd/src/copyrange/census.rs" = 1
-"crates/plurxd/src/copyrange/meter.rs" = 5
+# Paused-clock test sleeps stay with the daemon log-buffer assertions.
+"crates/plurxd/src/copyrange/meter.rs" = 4
 "crates/plurxd/src/copyrange/observed.rs" = 5
 "crates/plurxd/src/copyrange/production.rs" = 4
 "crates/plurxd/src/copyseg.rs" = 10
@@ -7214,6 +7217,8 @@ pattern = "use\\s+tokio::time"
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
 "crates/plurxd-admission/src/admission.rs" = 1
 "crates/plurxd-base/src/progress.rs" = 1
+# The production import follows the moved meter. The daemon tests keep their import.
+"crates/plurxd-media/src/copyrange/meter.rs" = 1
 "crates/plurxd/src/availability.rs" = 1
 "crates/plurxd/src/background_jobs.rs" = 1
 "crates/plurxd/src/copyrange/meter.rs" = 1

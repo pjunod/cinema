@@ -289,7 +289,8 @@ pub trait CopyPublicationSink {
     fn verify_endlist(&self) -> impl std::future::Future<Output = std::io::Result<bool>> + Send;
 }
 
-fn converted_dolby_vision_record(file: &MediaFile) -> Result<fmp4::DolbyVisionRecord, String> {
+/// Describe the Profile 8.1 output using the source's stored Dolby Vision level.
+pub fn converted_dolby_vision_record(file: &MediaFile) -> Result<fmp4::DolbyVisionRecord, String> {
     let level = file
         .dolby_vision
         .level

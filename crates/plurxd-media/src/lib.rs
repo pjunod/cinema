@@ -2,6 +2,9 @@
 
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+pub mod copy_normalization;
+pub mod copyrange;
+pub mod copyseg;
 pub mod decoder_health;
 pub mod hls_codecs;
 pub mod media_tools;

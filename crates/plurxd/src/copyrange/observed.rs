@@ -1061,7 +1061,7 @@ mod hold_tests {
         fragment: &plurx_core::fmp4::Fragment,
         memory: Arc<crate::admission::CopyMemoryPermit>,
     ) -> ObservedCopyMux {
-        let mut file = crate::copy_normalization::tests::non_dolby_file();
+        let mut file = plurx_core::testfixtures::hevc_media_file("/fixture/authored.mp4".into());
         file.size = AUTHORED.len() as i64;
         let contract = Arc::new(
             crate::copy_normalization::CopyNormalizationContract::from_head(
