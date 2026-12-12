@@ -62,14 +62,18 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
                 false
             }
         };
-        let translating_text =
-            match crate::subtitle_text_translation::manager::worker_pass(&state, &shutdown).await {
-                Ok(active) => active,
-                Err(error) => {
-                    tracing::debug!(%error,"text subtitle worker pass stopped");
-                    false
-                }
-            };
+        let translating_text = match crate::subtitle_text_translation::manager::worker_pass(
+            &super::text_worker(&state),
+            &shutdown,
+        )
+        .await
+        {
+            Ok(active) => active,
+            Err(error) => {
+                tracing::debug!(%error,"text subtitle worker pass stopped");
+                false
+            }
+        };
         if tokio::time::Instant::now() >= slow_due {
             if let Err(error) = boxed_worker_pass(|| model_pass(&state, &shutdown)).await {
                 tracing::debug!(%error, "managed subtitle worker pass stopped");

@@ -87,9 +87,14 @@ impl crate::subtitle_translation::sweep::TextScheduler for AppState {
             let selection::Source::Text(track, language) = candidate else {
                 continue;
             };
-            if crate::subtitle_text_translation::api::schedule(self, file, track.index, language)
-                .await
-                .is_ok()
+            if crate::subtitle_text_translation::api::schedule(
+                &super::text_worker(self),
+                file,
+                track.index,
+                language,
+            )
+            .await
+            .is_ok()
             {
                 return true;
             }

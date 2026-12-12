@@ -64,3 +64,17 @@ pub(crate) async fn eligible_worker(
 pub(crate) fn execution(state: &AppState) -> crate::subtitle_translation::runtime::Execution<'_> {
     local_worker(state).execution()
 }
+
+impl crate::subtitle_text_translation::SubtitleAccess for AppState {
+    fn open_access(&self) -> crate::subtitle_source::StoreAccess {
+        self.subtitle_source_access()
+    }
+}
+
+pub(crate) fn text_worker(state: &AppState) -> crate::subtitle_text_translation::TextWorker<'_> {
+    crate::subtitle_text_translation::TextWorker {
+        local: local_worker(state),
+        subs_dir: &state.subs_dir,
+        source: state,
+    }
+}
