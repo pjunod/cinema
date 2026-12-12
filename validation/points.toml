@@ -1533,6 +1533,7 @@ paths = [
   "crates/plurxd-media/src/decoder_health/**",
   "crates/plurxd-media/src/playback_cache.rs",
   "crates/plurxd/src/decode_facts/**",
+  "crates/plurx-core/src/process/bounded.rs",
   "crates/plurx-core/src/process/fixed_probe.rs",
   "crates/plurx-core/src/process/fixed_probe/**",
   "crates/plurx-core/src/copy_segmenter.rs",

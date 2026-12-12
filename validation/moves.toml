@@ -299,3 +299,7 @@ to = "crates/plurxd-cluster/src/source_attestation/source_digest.rs"
 [[moves]]
 from = "crates/plurxd/src/playback_cache.rs"
 to = "crates/plurxd-media/src/playback_cache.rs"
+
+[[moves]]
+from = "crates/plurxd/src/bounded_process.rs"
+to = "crates/plurx-core/src/process/bounded.rs"
