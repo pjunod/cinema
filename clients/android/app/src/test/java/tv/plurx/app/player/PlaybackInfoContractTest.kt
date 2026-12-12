@@ -1,5 +1,6 @@
 package tv.plurx.app.player
 
+import androidx.media3.common.VideoSize
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -44,6 +45,7 @@ class PlaybackInfoContractTest {
         sourceAudio = "TRUEHD · 7.1 · English",
         playingVideo = "HEVC",
         streamFrame = "1920×1080",
+        streamPixelAspect = "1:1",
         playingAudio = "AAC · Stereo · English",
         dynamicRange = "HDR10",
         enhancementSummary = "FEL · DYN",
@@ -56,7 +58,7 @@ class PlaybackInfoContractTest {
             "Delivered: Copied from the file, unchanged\nFor the display: This display reports HDR10+ support and can use it"),
         subtitles = "English · native",
         decoder = "c2.android.hevc.decoder",
-        stalls = "2 (1 supply · 1 decode)",
+        stalls = "2",
         observedRate = "18 Mb/s",
         streamRate = "12 Mb/s",
         startedIn = "1.2 s",
@@ -110,6 +112,10 @@ class PlaybackInfoContractTest {
         surfaceHistory = "stopped · owner_stopped · raised 1000 ms → open",
     )
 
+    /** Listed for Android, but no library or downloaded source gives this client the fact. */
+    private val rowsWithoutAnAndroidFact =
+        setOf("source_pixel_aspect", "source_display_aspect", "frame_comparison", "aspect_comparison")
+
     @Test
     fun rowsMatchTheSharedAndroidFieldListInEveryMode() {
         PlaybackStatsMode.entries.forEach { mode ->
@@ -122,7 +128,8 @@ class PlaybackInfoContractTest {
                         it.jsonPrimitive.content
                     } && field["available_on"]?.jsonArray?.map {
                         it.jsonPrimitive.content
-                    }?.let { "android" in it } != false
+                    }?.let { "android" in it } != false &&
+                        field.getValue("id").jsonPrimitive.content !in rowsWithoutAnAndroidFact
                 }
                 .map {
                     it.getValue("label").jsonPrimitive.content to
@@ -179,6 +186,69 @@ class PlaybackInfoContractTest {
         assertEquals("Unavailable", rows.single { it.id == "decode_resolution" }.value)
         assertEquals("1920×1080", rows.single { it.id == "stream_frame" }.value)
         assertEquals("3840×2160", rows.single { it.id == "source_resolution" }.value)
+    }
+
+    @Test
+    fun theStreamFrameAndThePlayerSizeAreSeparateReadings() {
+        // Anamorphic: the stream carries 1440 coded columns and the player
+        // presents them 1920 wide.
+        val picture = pictureReadings(VideoSize(1_440, 1_080, 4f / 3f))
+        assertEquals(PictureReadings("1440×1080", "≈1.3333:1", "1920×1080"), picture)
+        val rows = playbackInfoRows(
+            details.copy(streamFrame = picture.streamFrame, decodeResolution = picture.playerSize),
+            emptyList(),
+        )
+        assertEquals("1440×1080", rows.single { it.id == "stream_frame" }.value)
+        val player = rows.single { it.id == "decode_resolution" }
+        assertEquals("1920×1080", player.value)
+        assertEquals(null, player.note)
+        assertEquals(PictureReadings("1920×1080", "1:1", "1920×1080"), pictureReadings(VideoSize(1_920, 1_080)))
+        assertEquals(PictureReadings(), pictureReadings(VideoSize.UNKNOWN))
+    }
+
+    @Test
+    fun shapeRowsHaveNoValueWithoutAFact() {
+        val rows = playbackInfoRows(details.copy(streamPixelAspect = null), emptyList())
+        (rowsWithoutAnAndroidFact + "stream_pixel_aspect").forEach { id ->
+            assertEquals(id, null, rows.single { it.id == id }.value)
+        }
+        assertEquals(
+            "1:1",
+            playbackInfoRows(details, emptyList()).single { it.id == "stream_pixel_aspect" }.value,
+        )
+    }
+
+    @Test
+    fun bufferingInterruptionsReportOnlyTheTotal() {
+        assertEquals("0", interruptionsReading(0))
+        assertEquals("3", interruptionsReading(3))
+    }
+
+    @Test
+    fun detailsKeepsEveryRowTheContractGivesDetails() {
+        val inDetails = fixture.getValue("fields").jsonArray.map { it.jsonObject }
+            .filter { field -> "details" in field.getValue("modes").jsonArray.map { it.jsonPrimitive.content } }
+            .map { it.getValue("id").jsonPrimitive.content }
+            .toSet()
+        val facts = playbackInfoFacts(details, listOf("fixture reason"))
+        facts.forEach { assertEquals(it.id, it.id !in inDetails, it.diagnosticOnly) }
+        listOf("dv_metadata", "display_target", "hdr10plus_metadata").forEach { id ->
+            assertEquals(id, false, facts.single { it.id == id }.diagnosticOnly)
+        }
+    }
+
+    @Test
+    fun encodeSpeedDrawsTheServerActiveEncodeReading() {
+        fun row(status: PlaybackSessionStatus) =
+            playbackInfoRows(details.copy(sessionStatus = status), emptyList()).single { it.id == "encode_speed" }
+        val bare = PlaybackSessionStatus(id = "vod")
+        val active = row(bare.copy(active_encode_milli_realtime = 3_200))
+        assertEquals("3.20×", active.value)
+        assertEquals(null, active.note)
+        assertEquals("3.20×", row(bare.copy(active_encode_milli_realtime = 3_200, recent_speed = 1.0)).value)
+        assertEquals("1.20×", row(bare.copy(recent_speed = 1.2, speed = 1.25)).value)
+        assertEquals("average", row(bare.copy(speed = 1.25)).note)
+        assertEquals(null, row(bare).value)
     }
 
     @Test
