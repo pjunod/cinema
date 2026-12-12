@@ -389,7 +389,7 @@ pub(crate) fn source_clock(
     })
 }
 pub(crate) async fn selected_file_capability(
-    state: &AppState,
+    store: &dyn plurx_core::store::Store,
     file: &MediaFile,
     ordinal: i64,
 ) -> Result<SourceClock, &'static str> {
@@ -403,8 +403,7 @@ pub(crate) async fn selected_file_capability(
     if file.size <= 0 || file.video_codec.is_none() {
         return Err("delivery_unsupported");
     }
-    let raw = state
-        .store
+    let raw = store
         .get_file_probe_json(file.id)
         .await
         .map_err(|_| "source_unverified")?
@@ -455,10 +454,10 @@ pub(crate) async fn eligible_worker(
             "Install and test the translation model in Settings",
         ));
     }
-    source_worker(state, file).await
+    source_worker(&state.node_id, file).await
 }
 
-pub(crate) async fn source_worker(state: &AppState, file: &MediaFile) -> Result<String, ApiError> {
+pub(crate) async fn source_worker(node_id: &str, file: &MediaFile) -> Result<String, ApiError> {
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
         crate::fragment_index_cluster::open_source_playback_fence(file, None),
@@ -478,14 +477,23 @@ pub(crate) async fn source_worker(state: &AppState, file: &MediaFile) -> Result<
             "The worker cannot access this source",
         )
     })?;
-    Ok(state.node_id.clone())
+    Ok(node_id.to_owned())
 }
+
+pub(crate) struct ReadServices<'a> {
+    pub(crate) store: &'a Arc<dyn plurx_core::store::Store>,
+    pub(crate) runtime: &'a Runtime,
+    pub(crate) transcode: &'a Arc<crate::transcode::TranscodeManager>,
+    pub(crate) node_id: &'a str,
+    pub(crate) shutdown: &'a tokio_util::sync::CancellationToken,
+}
+
 pub(crate) async fn authorize_asset_source(
-    state: &AppState,
+    services: &ReadServices<'_>,
     asset_id: &str,
 ) -> Result<(), ApiError> {
     let now = crate::clock::clock_ms();
-    let rows = state
+    let rows = services
         .store
         .read_subtitle_translation(TranslationRead {
             user_id: 0,
@@ -502,7 +510,7 @@ pub(crate) async fn authorize_asset_source(
         .as_str()
         .and_then(|v| v.parse().ok())
         .ok_or(ApiError::NotFound("translation asset"))?;
-    let file = state
+    let file = services
         .store
         .get_file(file_id)
         .await?
@@ -522,7 +530,7 @@ pub(crate) async fn authorize_asset_source(
     }
     // Same authenticated local-catalog scope as /files/{id}/direct. Source
     // references and remote-library credentials never enter this local route.
-    if let Some(source) = state.subtitle_models.translation.cached(&file).await {
+    if let Some(source) = services.runtime.cached(&file).await {
         if asset["content_revision"].as_str() == Some(source.sha256()) {
             return Ok(());
         }
@@ -531,11 +539,10 @@ pub(crate) async fn authorize_asset_source(
         .as_str()
         .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or(ApiError::NotFound("translation asset"))?;
-    state
-        .subtitle_models
-        .translation
+    services
+        .runtime
         .reads
-        .authorize(state, &file, content)
+        .authorize(services, &file, content)
         .await
 }
 

@@ -491,7 +491,7 @@ impl VerifiedSource {
 
     async fn recheck(
         &self,
-        state: &AppState,
+        store: &dyn plurx_core::store::Store,
         file: &MediaFile,
         cancel: &CancellationToken,
     ) -> Result<(), StoreError> {
@@ -499,7 +499,7 @@ impl VerifiedSource {
         if !self.unchanged().await {
             return Err(failure("source_changed"));
         }
-        check_revision(state, file, &self.revision, cancel).await?;
+        check_revision(store, file, &self.revision, cancel).await?;
         let current = tokio::select! {
             () = cancel.cancelled() => return Err(failure("worker_interrupted")),
             opened = tokio::time::timeout(Duration::from_secs(2),
@@ -523,7 +523,7 @@ fn revision_matches(file: &MediaFile, expected: &SourceRevision) -> bool {
 }
 
 async fn check_revision(
-    state: &AppState,
+    store: &dyn plurx_core::store::Store,
     file: &MediaFile,
     expected: &SourceRevision,
     cancel: &CancellationToken,
@@ -533,7 +533,7 @@ async fn check_revision(
     }
     let current = tokio::select! {
         () = cancel.cancelled() => return Err(failure("worker_interrupted")),
-        result = tokio::time::timeout(Duration::from_secs(2), state.store.get_file(expected.file_id)) => {
+        result = tokio::time::timeout(Duration::from_secs(2), store.get_file(expected.file_id)) => {
             result.map_err(|_| failure("worker_source_unavailable"))??
         }
     };
@@ -695,7 +695,7 @@ pub(crate) async fn verify_source(
         use plurx_core::store::background_jobs_transcription::SubtitlePhase;
         expected.validate()?;
         interrupted(&cancel)?;
-        check_revision(state, file, expected, &cancel).await?;
+        check_revision(state.store.as_ref(), file, expected, &cancel).await?;
         phase(fence, SubtitlePhase::CheckingSource, &cancel).await?;
         let resumed = state
             .subtitle_models
@@ -771,7 +771,7 @@ pub(crate) async fn verify_source(
             revision: expected.clone(),
             sha256,
         };
-        match verified.recheck(state, file, &cancel).await {
+        match verified.recheck(state.store.as_ref(), file, &cancel).await {
             Ok(()) => Ok(verified),
             // A hash at the end of the source finalizes again on resume, so
             // an interrupted recheck never discards the completed digest.
@@ -1424,7 +1424,7 @@ pub(crate) async fn detect_spoken_language(
         clock.duration_ms,
         playhead_ms,
     ) {
-        source.recheck(state, file, cancel).await?;
+        source.recheck(state.store.as_ref(), file, cancel).await?;
         phase(fence, SubtitlePhase::Decoding, cancel).await?;
         let decoded = decode_window(
             &source.fence.handle,
@@ -1471,7 +1471,7 @@ pub(crate) async fn detect_spoken_language(
             return Err(failure("artifact_changed"));
         }
         crate::subtitle_transcription::managed_artifacts_unchanged(&engine, &model)?;
-        source.recheck(state, file, cancel).await?;
+        source.recheck(state.store.as_ref(), file, cancel).await?;
         if vad.is_some() && vad_reports_no_speech(&output.stderr) {
             continue;
         }
@@ -1489,7 +1489,7 @@ pub(crate) async fn detect_spoken_language(
             }
         }
     }
-    source.recheck(state, file, cancel).await?;
+    source.recheck(state.store.as_ref(), file, cancel).await?;
     hint.or_else(|| best.map(|(language, _)| language))
         .ok_or_else(|| failure("spoken_language_unknown"))
 }
@@ -1663,7 +1663,7 @@ pub(crate) async fn translate_range(
             return Err(failure("packaged_engine_unqualified"));
         }
         crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
-        source.recheck(state, file, &cancel).await?;
+        source.recheck(state.store.as_ref(), file, &cancel).await?;
         phase(fence, SubtitlePhase::Decoding, &cancel).await?;
         let clock = selected_clock(
             source,
@@ -1673,9 +1673,10 @@ pub(crate) async fn translate_range(
             &cancel,
         )
         .await?;
-        let catalog = super::selected_file_capability(state, file, recipe.audio_index)
-            .await
-            .map_err(failure)?;
+        let catalog =
+            super::selected_file_capability(state.store.as_ref(), file, recipe.audio_index)
+                .await
+                .map_err(failure)?;
         if clock.origin_samples != catalog.origin_samples
             || clock.audio_start_samples != catalog.audio_start_samples
             || clock.duration_ms != recipe.duration_ms
@@ -1712,7 +1713,7 @@ pub(crate) async fn translate_range(
             &cancel,
         )
         .await?;
-        source.recheck(state, file, &cancel).await?;
+        source.recheck(state.store.as_ref(), file, &cancel).await?;
         let vad = if super::profile::uses_vad(&recipe.profile) {
             Some(
                 artifacts::open_model_cancellable(
@@ -1748,7 +1749,7 @@ pub(crate) async fn translate_range(
         if local_file_identity(&decoded.file).ok() != Some(decoded.identity) {
             return Err(failure("output_invalid"));
         }
-        source.recheck(state, file, &cancel).await?;
+        source.recheck(state.store.as_ref(), file, &cancel).await?;
         let token = tokio::select! {
             () = cancel.cancelled() => return Err(failure("worker_interrupted")),
             result = tokio::time::timeout(Duration::from_secs(2), fence.snapshot()) => {

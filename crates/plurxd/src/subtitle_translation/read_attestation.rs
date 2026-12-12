@@ -10,7 +10,6 @@ use super::runtime::SourceHash;
 use crate::{
     api_error::ApiError,
     fragment_index_cluster::{open_source_playback_fence, SourceFence},
-    state::AppState,
 };
 use axum::http::StatusCode;
 use plurx_core::{domain::MediaFile, fs_secure::FileIdentity};
@@ -203,11 +202,11 @@ impl ReadAttestations {
     /// must apply their own authorization before and after using this proof.
     pub(crate) async fn authorize(
         self: &Arc<Self>,
-        state: &AppState,
+        services: &super::ReadServices<'_>,
         file: &MediaFile,
         sha256: &str,
     ) -> Result<(), ApiError> {
-        if state.shutdown.is_cancelled() || self.cancel.is_cancelled() {
+        if services.shutdown.is_cancelled() || self.cancel.is_cancelled() {
             return Err(pending());
         }
         let opened = tokio::time::timeout(
@@ -235,11 +234,11 @@ impl ReadAttestations {
         if let Some(result) = self.lookup(&key).await {
             return result;
         }
-        let limits = state.transcode.read_attestation_limits().await;
+        let limits = services.transcode.read_attestation_limits().await;
         let lane = Arc::clone(&HASH_IO)
             .try_acquire_owned()
             .map_err(|_| pending())?;
-        let permit = state
+        let permit = services
             .transcode
             .admit_read_attestation(limits)
             .ok_or_else(pending)?;
@@ -265,12 +264,12 @@ impl ReadAttestations {
             .find(|entry| entry.key == key)
             .map(|entry| entry.slot)
             .ok_or_else(pending)?;
-        let node_id = state.node_id.clone();
+        let node_id = services.node_id.to_owned();
         let owner = Arc::downgrade(self);
         let cancel = self.cancel.child_token();
-        let shutdown = state.shutdown.clone();
-        let store = Arc::clone(&state.store);
-        let transcode = Arc::clone(&state.transcode);
+        let shutdown = services.shutdown.clone();
+        let store = Arc::clone(services.store);
+        let transcode = Arc::clone(services.transcode);
         // The owned task survives request cancellation. It holds no AppState or
         // strong cache owner; dropping Runtime cancels it without an Arc cycle.
         tokio::spawn(async move {

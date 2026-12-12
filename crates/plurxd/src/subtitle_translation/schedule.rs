@@ -84,7 +84,7 @@ pub(crate) async fn start_finish_only(
         .settings
         .quality;
     let profile = profile::for_quality(task, quality);
-    let clock = selected_file_capability(state, file, audio.index)
+    let clock = selected_file_capability(state.store.as_ref(), file, audio.index)
         .await
         .map_err(|reason| ApiError::BadRequest(reason.into()))?;
     let source = SourceRevision {

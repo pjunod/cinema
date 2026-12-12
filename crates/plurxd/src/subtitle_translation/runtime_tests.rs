@@ -566,7 +566,7 @@ async fn full_source_verification_hashes_every_chunk_and_rechecks_catalogue_and_
     assert_eq!(source.revision(), &f.revision);
     assert!(source.unchanged().await);
     source
-        .recheck(&f.state, &f.file, &CancellationToken::new())
+        .recheck(f.state.store.as_ref(), &f.file, &CancellationToken::new())
         .await
         .expect("unchanged source");
     f.state
@@ -582,7 +582,7 @@ async fn full_source_verification_hashes_every_chunk_and_rechecks_catalogue_and_
         .expect("scanner revision changed");
     reason(
         source
-            .recheck(&f.state, &f.file, &CancellationToken::new())
+            .recheck(f.state.store.as_ref(), &f.file, &CancellationToken::new())
             .await,
         "source_changed",
     );
@@ -595,7 +595,7 @@ async fn full_source_verification_hashes_every_chunk_and_rechecks_catalogue_and_
         .expect("same bytes at a different inode");
     reason(
         source
-            .recheck(&f.state, &f.file, &CancellationToken::new())
+            .recheck(f.state.store.as_ref(), &f.file, &CancellationToken::new())
             .await,
         "source_changed",
     );
@@ -642,7 +642,13 @@ async fn verification_rejects_cancelled_or_mismatched_revisions_without_a_source
     let mut moved = f.file.clone();
     moved.path = f.file.path.with_extension("not-catalogued");
     reason(
-        check_revision(&f.state, &moved, &f.revision, &CancellationToken::new()).await,
+        check_revision(
+            f.state.store.as_ref(),
+            &moved,
+            &f.revision,
+            &CancellationToken::new(),
+        )
+        .await,
         "source_changed",
     );
     assert!(f

@@ -567,7 +567,7 @@ async fn execute(
         JobPayload::SubtitleTranslationRange { recipe, .. } => recipe.audio_index,
         _ => unreachable!(),
     };
-    super::selected_file_capability(state, &file, audio_index)
+    super::selected_file_capability(state.store.as_ref(), &file, audio_index)
         .await
         .map_err(|e| StoreError::Task(e.into()))?;
     let held = match state.subtitle_models.translation.cached(&file).await {

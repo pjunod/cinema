@@ -371,8 +371,12 @@ pub async fn options(
     let mut source_origin_ms = None;
     let mut capability_reason = "direct_audio_selection_unverified";
     for track in &file.audio_streams {
-        let clock =
-            crate::subtitle_translation::selected_file_capability(&state, &file, track.index).await;
+        let clock = crate::subtitle_translation::selected_file_capability(
+            state.store.as_ref(),
+            &file,
+            track.index,
+        )
+        .await;
         if let Ok(clock) = clock {
             any_supported = true;
             source_origin_ms = Some(clock.origin_samples.div_euclid(16));
@@ -842,12 +846,13 @@ pub async fn create(
             crate::clock::clock_ms(),
         ));
     }
-    let duration =
-        crate::subtitle_translation::selected_file_capability(&state, &file, input.audio_index)
-            .await
-            .map_err(|code| {
-                config::failure(StatusCode::CONFLICT, code, crate::clock::clock_ms())
-            })?;
+    let duration = crate::subtitle_translation::selected_file_capability(
+        state.store.as_ref(),
+        &file,
+        input.audio_index,
+    )
+    .await
+    .map_err(|code| config::failure(StatusCode::CONFLICT, code, crate::clock::clock_ms()))?;
     let recipe_key = plurx_core::store::subtitle_translation::recipe_key(
         &SourceRevision {
             file_id: file.id,
@@ -1296,7 +1301,7 @@ pub async fn operation(
     let row = operation_row(&state, user.id, &operation_id).await?;
     let mut answer = operation_projection(&state, &row).await?;
     if let Some(asset) = row["asset_id"].as_str() {
-        crate::subtitle_translation::authorize_asset_source(&state, asset).await?;
+        authorize_asset_source(&state, asset).await?;
         let lease = acquire_lease(&state, user.id, asset).await?;
         let (ranges, next) = failure_page(
             &state,
@@ -1312,6 +1317,20 @@ pub async fn operation(
         answer["failed_ranges_next_cursor"] = json!(next);
     }
     response(answer)
+}
+
+pub(super) async fn authorize_asset_source(
+    state: &AppState,
+    asset_id: &str,
+) -> Result<(), ApiError> {
+    let services = crate::subtitle_translation::ReadServices {
+        store: &state.store,
+        runtime: &state.subtitle_models.translation,
+        transcode: &state.transcode,
+        node_id: &state.node_id,
+        shutdown: &state.shutdown,
+    };
+    crate::subtitle_translation::authorize_asset_source(&services, asset_id).await
 }
 
 #[derive(Debug, Clone)]
@@ -1398,7 +1417,7 @@ async fn asset_row(
     if !valid_digest(asset_id) {
         return Err(invalid());
     }
-    crate::subtitle_translation::authorize_asset_source(state, asset_id).await?;
+    authorize_asset_source(state, asset_id).await?;
     let mut rows = read_rows(
         state,
         user_id,
