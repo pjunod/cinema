@@ -124,6 +124,128 @@ fn native_children(root: &std::path::Path) -> usize {
 #[cfg(target_arch = "x86_64")]
 #[tokio::test]
 #[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_software_vod_consumes_same_paid_successor_grant() {
+    use crate::adaptive_resources::runtime::finite_vod::cleanup_tests::{
+        fixture_preparation, original_native_successor_requests,
+    };
+    use crate::{adaptive_resources::ResourceCapacity, process::observation::Metric};
+
+    let delegated = std::path::PathBuf::from(
+        std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("explicit isolated finite root"),
+    );
+    assert_eq!(native_children(&delegated), 0);
+    let parent =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/finite-vod-fixtures");
+    std::fs::create_dir_all(&parent).unwrap();
+    let root = FixtureRoot(tempfile::tempdir_in(parent.canonicalize().unwrap()).unwrap());
+    let (runtime, mut first, mut next) = original_native_successor_requests(
+        root.path(),
+        &delegated,
+        complete_output_plan(),
+        complete_output_plan(),
+    );
+    assert_eq!(first.rendition_id, next.rendition_id);
+    assert_eq!(first.sources[0].path, next.sources[0].path);
+    assert_eq!(
+        first.sources[0].object_version,
+        next.sources[0].object_version
+    );
+    assert_eq!(
+        first.command.executable().sha256(),
+        next.command.executable().sha256()
+    );
+    let factory = runtime
+        .prepare_native_factory(deadline(), None)
+        .await
+        .unwrap();
+    drop(factory);
+    let standing = runtime.accounting().unwrap();
+    let Metric::Known(requested) = first.demand.resources else {
+        panic!("fixed native request resources");
+    };
+    let paid = standing.used.checked_add(requested).unwrap();
+    let bound = runtime
+        .contained_producer_bound(first.native_plan.as_ref().unwrap())
+        .expect("actual native leaf bound");
+    let epoch = standing.limit_epoch + 1;
+    let capacity = ResourceCapacity {
+        kernel_tasks: Metric::Known(bound.tasks() + standing.used.processes),
+        ..ResourceCapacity::from(Metric::Known(paid))
+    };
+    runtime.ledger.update_capacity(epoch, capacity).unwrap();
+    first.demand.limit_epoch = epoch;
+    next.demand.limit_epoch = epoch;
+
+    let mut owner = runtime.prepare_software_vod(first, deadline()).unwrap();
+    let preparation = fixture_preparation(&owner);
+    let original_binding = preparation.state.lock().await.roles[0].binding;
+    owner.prepare(deadline()).await.unwrap();
+    let (output, _, _) =
+        OriginalOutput::run_selected(&mut owner, &preparation, None, Some(&delegated)).await;
+    assert_eq!(
+        native_children(&delegated),
+        0,
+        "original native root joined"
+    );
+    let admitted = runtime.accounting().unwrap();
+    assert_eq!(admitted.active_bounded_producers, 1);
+    assert_eq!(admitted.unknown_peak_producers, 0);
+    assert_eq!(admitted.used, paid);
+
+    let demand = runtime.price_software_vod_successor(&next).unwrap();
+    let mut close = owner.prepare_cancel(deadline()).await.unwrap();
+    drop((output, owner, preparation));
+    let grant = close
+        .finish_retirement_into_successor(demand, deadline())
+        .await
+        .expect("original R positively closed")
+        .expect("one successor grant");
+    drop(close);
+    let binding = grant.reservation.custody_binding();
+    assert_ne!(binding, original_binding);
+    let rebound = runtime.accounting().unwrap();
+    assert_eq!(rebound.held, 1);
+    assert_eq!(rebound.active_bounded_producers, 1);
+    assert_eq!(rebound.unknown_peak_producers, 0);
+    assert_eq!(rebound.unknown_task_peak_producers, 0);
+    assert_eq!(rebound.used, paid);
+
+    next.rebound = Some(grant);
+    let mut owner = runtime
+        .prepare_software_vod(next, deadline())
+        .expect("consume the exact prior paid grant");
+    let preparation = fixture_preparation(&owner);
+    assert_eq!(preparation.state.lock().await.roles[0].binding, binding);
+    assert_eq!(runtime.accounting().unwrap().used, paid);
+    owner.prepare(deadline()).await.unwrap();
+    let (output, _, _) =
+        OriginalOutput::run_selected(&mut owner, &preparation, None, Some(&delegated)).await;
+    assert_eq!(
+        native_children(&delegated),
+        0,
+        "replacement native root joined"
+    );
+    assert!(
+        output
+            .file_len(FiniteFile::Segment(0))
+            .await
+            .unwrap()
+            .unwrap()
+            > 0
+    );
+    let mut close = owner.prepare_cancel(deadline()).await.unwrap();
+    drop((output, owner, preparation));
+    close.finish_retirement(deadline()).await.unwrap();
+    let terminal = runtime.accounting().unwrap();
+    assert_eq!(terminal.held, 0);
+    assert_eq!(terminal.used, standing.used);
+    assert_eq!(native_children(&delegated), 0);
+    drop((close, root));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
 async fn bounded_native_software_vod_retires_original_and_reuses_capacity() {
     let delegated = std::path::PathBuf::from(
         std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("explicit isolated finite root"),
@@ -295,6 +417,32 @@ impl OriginalOutput {
                 crate::adaptive_resources::FinalizationSupportPhase::Active
             );
         }
+        let (output, init_len, early_reader) =
+            Self::run_selected(&mut owner, &preparation, early, native_root).await;
+        let original_close_identity = preparation.finite_identity(0);
+        let original_reservation = preparation.state.lock().await.roles[0].binding.reservation;
+        (
+            Self {
+                runtime,
+                owner,
+                preparation,
+                member,
+                output,
+                init_len,
+                original_close_identity,
+                original_reservation,
+                root,
+            },
+            early_reader,
+        )
+    }
+
+    async fn run_selected(
+        owner: &mut SoftwareVodOwner,
+        preparation: &OwnedPreparation,
+        early: Option<EarlyReader>,
+        native_root: Option<&std::path::Path>,
+    ) -> (FiniteOutput, u64, Option<FiniteReader>) {
         let mut events = owner.take_events().expect("original producer events");
         owner
             .start(deadline())
@@ -416,22 +564,7 @@ impl OriginalOutput {
             .expect("original inventory")
             .expect("actual published init");
         assert!(init_len > 1);
-        let original_close_identity = preparation.finite_identity(0);
-        let original_reservation = preparation.state.lock().await.roles[0].binding.reservation;
-        (
-            Self {
-                runtime,
-                owner,
-                preparation,
-                member,
-                output,
-                init_len,
-                original_close_identity,
-                original_reservation,
-                root,
-            },
-            early_reader,
-        )
+        (output, init_len, early_reader)
     }
 
     async fn lifecycle(&self) -> ScratchLifecycleV1 {
