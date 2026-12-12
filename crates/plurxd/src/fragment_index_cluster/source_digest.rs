@@ -97,7 +97,7 @@ const ORPHAN_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 static PERSISTENCE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(super) enum CheckpointOwner<'a> {
-    Job(&'a crate::background_jobs::JobFence),
+    Job(&'a dyn super::CheckpointLease),
     Analysis {
         store: &'a dyn plurx_core::store::Store,
         request: &'a plurx_core::store::AnalysisRequest,
@@ -107,7 +107,7 @@ pub(super) enum CheckpointOwner<'a> {
 impl CheckpointOwner<'_> {
     async fn checkpoint(&self, checkpoint: serde_json::Value) -> Result<bool, String> {
         match self {
-            Self::Job(fence) => fence.checkpoint(checkpoint).await,
+            Self::Job(lease) => lease.checkpoint(checkpoint).await,
             Self::Analysis { store, request } => {
                 store
                     .checkpoint_analysis_source(
@@ -123,7 +123,7 @@ impl CheckpointOwner<'_> {
 
     async fn live(&self) -> Result<bool, String> {
         match self {
-            Self::Job(fence) => Ok(fence.snapshot().await.is_some()),
+            Self::Job(lease) => Ok(lease.live().await),
             Self::Analysis { store, request } => Ok(store
                 .analysis_request(&request.request_id)
                 .await
@@ -141,7 +141,7 @@ impl CheckpointOwner<'_> {
 
     async fn artifacts(&self, node_id: &str) -> Result<Vec<String>, String> {
         match self {
-            Self::Job(fence) => fence.source_checkpoint_artifacts(node_id).await,
+            Self::Job(lease) => lease.source_checkpoint_artifacts(node_id).await,
             Self::Analysis { store, .. } => store.source_checkpoint_artifacts(node_id).await,
         }
         .map_err(|error| format!("reading source checkpoint ownership: {error}"))
@@ -454,6 +454,13 @@ mod tests {
             expected.finalize().as_slice()
         );
         let name = artifact_name(&key);
+        assert!(storage.owner.live().await.expect("live checkpoint lease"));
+        assert!(storage
+            .owner
+            .artifacts(&key.node_id)
+            .await
+            .expect("enumerate referenced checkpoint artifacts")
+            .contains(&name));
         let saved = storage
             .directory
             .read_bounded_child(&name, MAX_ARTIFACT_BYTES)
@@ -485,6 +492,16 @@ mod tests {
             .expect("corrupt fixture");
         assert!(storage.load(&key).await.expect("safe rebuild").is_none());
         active.finish().await;
+        assert!(!storage
+            .owner
+            .live()
+            .await
+            .expect("finished checkpoint lease"));
+        assert!(!storage
+            .owner
+            .checkpoint(serde_json::json!({}))
+            .await
+            .expect("reject update from the finished lease"));
     }
 
     #[test]

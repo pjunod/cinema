@@ -862,6 +862,21 @@ impl Drop for ActiveBackgroundJob {
     }
 }
 
+#[async_trait::async_trait]
+impl crate::fragment_index_cluster::CheckpointLease for JobFence {
+    async fn checkpoint(&self, checkpoint: serde_json::Value) -> Result<bool, StoreError> {
+        JobFence::checkpoint(self, checkpoint).await
+    }
+
+    async fn live(&self) -> bool {
+        self.snapshot().await.is_some()
+    }
+
+    async fn source_checkpoint_artifacts(&self, node_id: &str) -> Result<Vec<String>, StoreError> {
+        JobFence::source_checkpoint_artifacts(self, node_id).await
+    }
+}
+
 impl JobFence {
     #[cfg_attr(
         not(target_os = "linux"),
