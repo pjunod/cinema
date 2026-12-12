@@ -444,6 +444,9 @@ async fn spawn_generation_with_input(
                     format!("vod-{}", generation_epoch),
                     Arc::clone(&shared.store),
                     required,
+                    |store, owner, cancel| {
+                        crate::background_jobs::SourceReadBudget::new(store, owner, cancel)
+                    },
                 )
                 .await
             } else {

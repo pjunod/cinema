@@ -2036,6 +2036,38 @@ fn media_session_takeover_placement(state: &AppState) -> Box<media_sessions::Tak
     })
 }
 
+fn source_access_root_paths(
+    config: &Config,
+    dirs: &crate::state::Dirs,
+    validated_tool_directories: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let media_programs = [
+        ffmpeg::ffmpeg_bin(),
+        ffmpeg::ffprobe_bin(),
+        ffmpeg::bound_ffprobe_bin(),
+    ];
+    source_custody::access_root_paths(config, dirs, &media_programs, validated_tool_directories)
+}
+
+async fn configure_source_access_roots(
+    config: &Config,
+    dirs: &crate::state::Dirs,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let validated = match dv_tools::ToolSet::capture().await {
+        Ok(Some(tools)) => tools.executable_directories(),
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            tracing::warn!(%error, "invalid DV helper bundle is excluded from source-access tool roots");
+            Vec::new()
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let validated = Vec::new();
+    let (owned, tools) = source_access_root_paths(config, dirs, &validated);
+    source_custody::configure_access_roots(&owned, &tools)
+}
+
 async fn run(config: Config) -> anyhow::Result<()> {
     let logs = init_logging();
     // After the subscriber and before the first task: a panic reported before
@@ -2101,7 +2133,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         let resource_runtime =
             resource_runtime::open_before_cleanup(&mut selected, &config).await?;
         let dirs = create_dirs_for_config_with_runtime(&config, resource_runtime.as_deref())?;
-        if let Err(error) = crate::source_custody::configure_access_roots(&config, &dirs).await {
+        if let Err(error) = configure_source_access_roots(&config, &dirs).await {
             tracing::warn!(%error, "source-access roots unavailable; launches remain unverified");
         }
         // Probing only measures ffmpeg and the host, so cancelling it leaves

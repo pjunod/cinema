@@ -3,14 +3,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
 pub(super) struct UnlimitedBudget(AtomicU64);
-impl SourceInputByteBudget for UnlimitedBudget {
-    fn allowance(
-        &self,
-        max: usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<usize>> + Send + '_>>
-    {
+#[async_trait::async_trait]
+impl SourceBudget for UnlimitedBudget {
+    async fn allowance(&self, max: usize) -> Result<usize, String> {
         self.0.fetch_add(max as u64, Ordering::SeqCst);
-        Box::pin(async move { Ok(max) })
+        Ok(max)
     }
 }
 pub(crate) struct ReadGate {
@@ -130,6 +127,40 @@ impl SourceInputByteBudget for SwitchingPurposeBudget {
         };
         Box::pin(async move { Ok(count) })
     }
+}
+
+#[tokio::test]
+async fn current_held_input_uses_the_scoped_byte_allocator() {
+    use std::io::Write;
+
+    let mut file = tempfile::tempfile().expect("source file");
+    let bytes = b"scoped source";
+    let len = bytes.len() as u64;
+    file.write_all(bytes).expect("source bytes");
+    let budget = Arc::new(UnlimitedBudget::default());
+    assert!(SourceInput::open_current_held(&file, "unscoped")
+        .await
+        .expect("open without an ambient budget")
+        .is_none());
+
+    let input = source_budget::scope(budget.clone(), async {
+        SourceInput::open_current_held(&file, "scoped")
+            .await
+            .expect("open with an ambient budget")
+            .expect("held input")
+    })
+    .await;
+    #[cfg(unix)]
+    assert!(input.has_background_budget(budget.clone()));
+    assert_eq!(
+        read_source(&input.state, 0, len)
+            .await
+            .expect("source read")
+            .as_slice(),
+        bytes
+    );
+    assert_eq!(budget.0.load(Ordering::SeqCst), len);
+    input.close_and_wait().await.expect("close the held input");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

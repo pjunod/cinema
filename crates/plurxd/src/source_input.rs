@@ -1,6 +1,7 @@
 //! Daemon-private, descriptor-bound AVIO input for producer byte service.
 //! A URL names one random loopback capability, never an arbitrary path. All
 //! ranges and demuxer inputs share one physical read budget and held object.
+use crate::source_budget::{self, SourceBudget};
 use crate::source_custody::{SourceCustody, SourceObserver, SourceRequest};
 use axum::{
     body::Body,
@@ -14,6 +15,7 @@ use plurx_core::store::background_jobs_resources::SourceServiceGrant;
 use plurx_core::store::background_jobs_resources::{BackgroundSourceOwner, ForegroundSourcePolicy};
 use plurx_core::store::Store;
 use std::{net::SocketAddr, sync::Arc};
+use tokio_util::sync::CancellationToken;
 const SOURCE_WINDOW_MAX: usize = 4 * 1024 * 1024;
 const SOURCE_WINDOW_CONTROL: usize = 256 * 1024;
 const SOURCE_HTTP_CHUNK: usize = 256 * 1024;
@@ -81,8 +83,12 @@ pub(crate) type SourceRequired = Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
 >;
 
+/// Build the companion's allocator after its exact custody token is known.
+type CompanionBudgetFactory =
+    fn(Arc<dyn Store>, BackgroundSourceOwner, CancellationToken) -> Arc<dyn SourceBudget>;
+
 struct CompanionReadBudget {
-    budget: Arc<crate::background_jobs::SourceReadBudget>,
+    budget: Arc<dyn SourceBudget>,
     observer: SourceObserver,
     required: SourceRequired,
     required_published: std::sync::atomic::AtomicBool,
@@ -181,20 +187,6 @@ impl SourceInputByteBudget for CompanionReadBudget {
     }
 }
 
-impl SourceInputByteBudget for crate::background_jobs::SourceReadBudget {
-    fn allowance(
-        &self,
-        max: usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<usize>> + Send + '_>>
-    {
-        Box::pin(async move {
-            crate::background_jobs::SourceReadBudget::allowance(self, max)
-                .await
-                .map_err(std::io::Error::other)
-        })
-    }
-}
-
 /// Publish the observer for the exact generation and return its retirement guard.
 pub(crate) trait SourcePublication: Sync {
     fn publish_source_observer(
@@ -289,7 +281,7 @@ struct InputState {
     custody: std::sync::Mutex<Option<SourceCustody>>,
     observer: Option<SourceObserver>,
     purpose_budget: Option<Arc<dyn SourceInputByteBudget>>,
-    background_budget: Option<Arc<dyn SourceInputByteBudget>>,
+    background_budget: Option<Arc<dyn SourceBudget>>,
     pause: Option<plurx_core::process::bounded::SourcePauseController>,
     budget: tokio::sync::Mutex<ByteBudget>,
     close: tokio_util::sync::CancellationToken,
@@ -399,14 +391,15 @@ impl SourceInput {
         attempt: impl ToString,
         store: Arc<dyn Store>,
         required: SourceRequired,
+        make_budget: CompanionBudgetFactory,
     ) -> Result<Self, String> {
-        Self::open_purposed(request, attempt, None, Some((store, required))).await
+        Self::open_purposed(request, attempt, None, Some((store, required, make_budget))).await
     }
     async fn open_purposed(
         request: SourceRequest,
         attempt: impl ToString,
         expected_version: Option<&str>,
-        companion: Option<(Arc<dyn Store>, SourceRequired)>,
+        companion: Option<(Arc<dyn Store>, SourceRequired, CompanionBudgetFactory)>,
     ) -> Result<Self, String> {
         let source = crate::fragment_index_cluster::open_source_playback_fence(
             request.file(),
@@ -427,13 +420,13 @@ impl SourceInput {
         let close = tokio_util::sync::CancellationToken::new();
         let mut initial_required = false;
         let purpose_budget: Option<Arc<dyn SourceInputByteBudget>> =
-            if let Some((store, required)) = companion {
+            if let Some((store, required, make_budget)) = companion {
                 let token = custody.token();
                 if token.owner.policy != ForegroundSourcePolicy::Companion {
                     return Err("companion source owner has the wrong purpose".into());
                 }
                 initial_required = (required)().await;
-                let budget = crate::background_jobs::SourceReadBudget::new(
+                let budget = make_budget(
                     store,
                     BackgroundSourceOwner::Companion {
                         token: Box::new(token),
@@ -491,7 +484,7 @@ impl SourceInput {
         attempt: &str,
     ) -> Result<Option<Self>, String> {
         let foreground = crate::source_custody::current_request();
-        let background = crate::background_jobs::source_budget();
+        let background = source_budget::current();
         if foreground.is_none() && background.is_none() {
             return Ok(None);
         }
@@ -557,7 +550,7 @@ impl SourceInput {
     }
     pub(crate) async fn open_background(
         file: &plurx_core::domain::MediaFile,
-        budget: Arc<crate::background_jobs::SourceReadBudget>,
+        budget: Arc<dyn SourceBudget>,
     ) -> Result<Self, String> {
         let source = crate::fragment_index_cluster::open_source_fence(file, None).await?;
         Self::open_background_held(
@@ -575,7 +568,7 @@ impl SourceInput {
     pub(crate) async fn open_background_held(
         source: crate::fragment_index_cluster::SourceFence,
         mime: &'static str,
-        budget: Arc<crate::background_jobs::SourceReadBudget>,
+        budget: Arc<dyn SourceBudget>,
     ) -> Result<Self, String> {
         if !source.unchanged().await {
             return Err("held source changed before input bridge".into());
@@ -876,11 +869,7 @@ impl SourceInput {
         Some(update)
     }
     #[cfg(unix)]
-    pub(crate) fn has_background_budget(
-        &self,
-        expected: Arc<crate::background_jobs::SourceReadBudget>,
-    ) -> bool {
-        let expected: Arc<dyn SourceInputByteBudget> = expected;
+    pub(crate) fn has_background_budget(&self, expected: Arc<dyn SourceBudget>) -> bool {
         self.state
             .background_budget
             .as_ref()
@@ -1225,7 +1214,7 @@ async fn read_source(
             .ok_or_else(|| std::io::Error::other("source budget missing"))?;
         tokio::select! {biased;
             ()=state.close.cancelled()=>return Err(std::io::Error::other("source input closed")),
-            allowance=allocator.allowance(wanted as usize)=>allowance? as u64,
+            allowance=allocator.allowance(wanted as usize)=>allowance.map_err(std::io::Error::other)? as u64,
         }
     };
     let allowance_ready_at = std::time::Instant::now();
