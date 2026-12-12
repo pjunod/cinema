@@ -170,6 +170,7 @@ impl TranscodeManager {
                 kind,
                 audio: audio_delivery.clone(),
                 grade,
+                tone_mapped: false,
                 height,
                 user_name: owner.user_name,
                 supersession_user: owner.supersession_user,
