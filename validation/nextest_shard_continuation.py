@@ -159,12 +159,15 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # rust_units.py re-reviewed for the plurxd lib/bin split: the merge-base check of failures names
 # the renamed plurxd test binary by either id (plurxd, plurxd::bin/plurxd) and classify reads a
 # pre-rename merge-base under the head id. No select, shard, verdict, report or archive step changes.
+# rust_units.py re-reviewed for package-scoped development checks: only a
+# workspace-scope dispatch can supply merge evidence. The lane's archive,
+# shard, verdict and merge-base commands and the continuation schema are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
  '.github/workflows/rust-units.yml': '7550e6d0722de67ebbafa8cefa5095d735329c14168480d96b6a9dbfd7cc9a34',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
- 'validation/rust_units.py': 'e5c18f13500f577bd7147d1faf0a50383ddac1c40d9bcbf2ed851724ab28c8ea'}
+ 'validation/rust_units.py': '2a322d4af9702580bdadca4eaa1407a2c0be1dca0dbd5d86e6a76a34dd31219c'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
