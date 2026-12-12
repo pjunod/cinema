@@ -10439,7 +10439,134 @@ final class AppleClientTests: XCTestCase {
         )
     }
 
+    func testPlayerQualityPillsBreakOntoLinesInsteadOfOutgrowingTheirWidth() {
+        let pill = { (width: CGFloat) in CGSize(width: width, height: 18) }
+        let sizes = [pill(60), pill(140), pill(50), pill(70), pill(170)]
+
+        let unbounded = PlayerChromeFlow.lines(sizes: sizes, width: nil, spacing: 5)
+        XCTAssertEqual(unbounded.map(\.indices), [[0, 1, 2, 3, 4]])
+        XCTAssertEqual(unbounded.first?.width, 510)
+
+        let portrait = PlayerChromeFlow.lines(sizes: sizes, width: 353, spacing: 5)
+        XCTAssertEqual(portrait.map(\.indices), [[0, 1, 2, 3], [4]])
+        XCTAssertEqual(portrait.map(\.width), [335, 170])
+        XCTAssertTrue(portrait.allSatisfy { $0.width <= 353 })
+
+        // A pill wider than the row still gets a line of its own rather than
+        // being dropped or looping.
+        let narrow = PlayerChromeFlow.lines(sizes: sizes, width: 100, spacing: 5)
+        XCTAssertEqual(narrow.map(\.indices), [[0], [1], [2], [3], [4]])
+        XCTAssertTrue(PlayerChromeFlow.lines(sizes: [], width: 100, spacing: 5).isEmpty)
+    }
+
     #if os(iOS)
+    /// Hosts `row` the way the player hosts its chrome (a leading `VStack`
+    /// inside the padded root `ZStack`) and returns the chrome's frame.
+    @MainActor
+    private func playerChromeFrame<Row: View>(
+        viewport: CGSize,
+        padding: CGFloat,
+        @ViewBuilder row: () -> Row
+    ) -> CGRect {
+        var chromeFrame: CGRect = .null
+        let controller = UIHostingController(rootView:
+            ZStack {
+                Color.black
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Title")
+                    row()
+                }
+                .frame(maxWidth: .infinity)
+                .reportLayoutFrame()
+                .padding(padding)
+            }
+            .onPreferenceChange(LayoutFramePreferenceKey.self) {
+                chromeFrame = $0
+            }
+        )
+        controller.view.frame = CGRect(origin: .zero, size: viewport)
+        let window = UIWindow(frame: controller.view.frame)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        window.isHidden = true
+        return chromeFrame
+    }
+
+    @MainActor
+    private func assertInsideViewport(
+        _ frame: CGRect,
+        viewport: CGSize,
+        padding: CGFloat,
+        _ message: String,
+        line: UInt = #line
+    ) {
+        XCTAssertFalse(frame.isNull, message, line: line)
+        XCTAssertGreaterThanOrEqual(frame.minX, padding - 0.5, message, line: line)
+        XCTAssertLessThanOrEqual(frame.maxX, viewport.width - padding + 0.5, message, line: line)
+    }
+
+    /// The pills and option buttons are rigid; on a portrait phone their sum
+    /// exceeds the screen. Each row must wrap inside the chrome instead of
+    /// widening it, which is what pushed the close button and title off the
+    /// display while the controls were up.
+    @MainActor
+    func testPortraitPhonePlaybackPillRowStaysInsideTheViewport() {
+        let viewport = CGSize(width: 320, height: 568)
+        let padding: CGFloat = 20
+        let pill = { (kind: PlayerMetadataBadge.Kind, tone: PlayerMetadataBadge.Tone, mark: String) in
+            PlayerMetadataBadge(kind: kind, tone: tone, mark: mark, accessibilityLabel: mark)
+        }
+        var dolbyVision = pill(.dynamicRange, .dolbyVision, "DV P7")
+        dolbyVision.renderedMark = "DV P8"
+        dolbyVision.dimmed = true
+        let badges = [
+            pill(.resolution, .resolution, "2160P"),
+            dolbyVision,
+            pill(.enhancement, .enhancement, "DYN"),
+            pill(.audio, .audio, "DD 5.1"),
+        ]
+
+        // The player's own pill row, with the pending chip trailing it.
+        assertInsideViewport(
+            playerChromeFrame(viewport: viewport, padding: padding) {
+                PlayerMetadataBadgeRow(badges: badges) {
+                    PlayerMetadataBadgeView(
+                        badge: pill(.enhancement, .enhancement, "Enhancement · qualifying")
+                    )
+                }
+            },
+            viewport: viewport, padding: padding, "quality pills"
+        )
+
+        // The player's own portrait option row at its fullest: eight buttons.
+        assertInsideViewport(
+            playerChromeFrame(viewport: viewport, padding: padding) {
+                PlayerCompactOptionRow {
+                    ForEach(0..<8, id: \.self) { _ in
+                        Color.clear.frame(
+                            width: IOSPlayerControlButtonStyle.width,
+                            height: IOSPlayerControlButtonStyle.height
+                        )
+                    }
+                }
+            },
+            viewport: viewport, padding: padding, "portrait option buttons"
+        )
+
+        // One item wider than the whole row still may not widen the chrome.
+        assertInsideViewport(
+            playerChromeFrame(viewport: viewport, padding: padding) {
+                PlayerChromeFlow {
+                    Color.clear.frame(width: 600, height: 18).fixedSize()
+                }
+            },
+            viewport: viewport, padding: padding, "one over-wide item"
+        )
+    }
+
     @MainActor
     func testIPadPlaybackWideRowExpandsTheTimelineAcrossThePlayer() {
         let viewportWidth: CGFloat = 1_366

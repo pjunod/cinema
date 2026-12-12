@@ -6032,6 +6032,15 @@ pub trait MediaSessionStore: Send + Sync + 'static {
 
     /// Server-only, proof-bearing first Source activation. Backends without
     /// the candidate conditional writer remain unavailable.
+    ///
+    /// An exact-identity guarded write: an `Err` for which
+    /// [`StoreError::is_commit_unknown`] holds may have committed. The caller
+    /// resolves it by replaying the same incarnation, session, fingerprint,
+    /// recipe and response under authority re-derived from a current member
+    /// observation (its own new time and lease); the replay commits it or
+    /// reads back the committed exact route, and every guard is re-evaluated.
+    /// This is the second exact-state class beside the byte-for-byte
+    /// idempotent writes: identical identity, re-derived authority.
     async fn activate_source_media_session(
         &self,
         _authority: &crate::sharing_source_sessions::SourceSessionWriteAuthority,
