@@ -23,6 +23,146 @@ pub(crate) struct RetainedAssetsV2 {
     pub transfer: MemberTransfer,
     pub reader_ids: Vec<Id>,
     pub reconciliation: Reconciliation,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_indexed_output"
+    )]
+    pub indexed_output: Option<IndexedOutputEvidence>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IndexedOutputEvidence {
+    version: u8,
+    command_binding: [u8; 32],
+    output_sha256: [u8; 32],
+    context_sha256: [u8; 32],
+}
+
+fn present_indexed_output<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<IndexedOutputEvidence>, D::Error> {
+    IndexedOutputEvidence::deserialize(deserializer).map(Some)
+}
+
+impl RetainedAssetsV2 {
+    fn indexed_context(
+        &self,
+        command_binding: [u8; 32],
+        output_sha256: [u8; 32],
+    ) -> Result<[u8; 32], CustodyError> {
+        use sha2::{Digest, Sha256};
+        let TransferIdentity::ScratchAssetsV3 { plan, snapshot } = &self.transfer.identity else {
+            return Err(codec::invalid());
+        };
+        if !scratch::indexed_recovery::is_single_indexed_output(&plan.outputs)
+            || self.generation_epoch != 1
+            || self.asset_id != plan.asset_id
+            || self.generation_epoch != plan.generation_epoch
+            || self.producer_obligation_id != snapshot.obligation_id
+            || self.transfer.source_member_id != snapshot.member_id
+        {
+            return Err(codec::invalid());
+        }
+        let mut inventory = [0; 32];
+        hex::decode_to_slice(&snapshot.inventory_sha256, &mut inventory)
+            .map_err(|_| codec::invalid())?;
+        let mut seal = Sha256::new();
+        seal.update(b"plurx-finite-indexed-retirement-v1");
+        seal.update(command_binding);
+        seal.update(self.producer_obligation_id.uuid().as_bytes());
+        seal.update(self.transfer.source_member_id.uuid().as_bytes());
+        seal.update(self.asset_id.uuid().as_bytes());
+        seal.update(self.generation_epoch.to_le_bytes());
+        seal.update(inventory);
+        seal.update(output_sha256);
+        Ok(seal.finalize().into())
+    }
+
+    pub(crate) fn record_indexed_output(
+        &mut self,
+        command_binding: [u8; 32],
+        output_sha256: [u8; 32],
+    ) -> Result<(), CustodyError> {
+        if self.indexed_output.is_some() {
+            return Err(codec::invalid());
+        }
+        self.indexed_output = Some(IndexedOutputEvidence {
+            version: 1,
+            command_binding,
+            output_sha256,
+            context_sha256: self.indexed_context(command_binding, output_sha256)?,
+        });
+        Ok(())
+    }
+
+    fn validate_indexed_output(&self) -> Result<(), CustodyError> {
+        use scratch::indexed_recovery::is_indexed_output_mode;
+        let indexed = matches!(&self.transfer.identity, TransferIdentity::ScratchAssetsV3 { plan, .. }
+            if is_indexed_output_mode(&plan.outputs));
+        match (indexed, &self.indexed_output) {
+            (false, None) => Ok(()),
+            (true, Some(evidence))
+                if evidence.version == 1
+                    && evidence.context_sha256
+                        == self.indexed_context(
+                            evidence.command_binding,
+                            evidence.output_sha256,
+                        )? =>
+            {
+                Ok(())
+            }
+            _ => Err(codec::invalid()),
+        }
+    }
+
+    pub(crate) fn validate_indexed_output_source(
+        &self,
+        producer: &Manifest,
+    ) -> Result<(), CustodyError> {
+        let Some(evidence) = &self.indexed_output else {
+            return Ok(());
+        };
+        if producer.graph_id != self.producer_graph_id {
+            return Err(codec::invalid());
+        }
+        let mut tasks = producer.members.iter().filter_map(|member| match member {
+            MemberPlan::VodOutputTaskV1 { task, .. }
+                if task.asset_id == self.asset_id
+                    && task.generation_epoch == self.generation_epoch
+                    && task.actor == VodActor::VodGenerationV1
+                    && task.graph_id == producer.graph_id =>
+            {
+                Some(&task.source_association)
+            }
+            _ => None,
+        });
+        let task = tasks.next().ok_or_else(codec::invalid)?;
+        if tasks.next().is_some()
+            || task.recipe_source_binding != hex::encode(evidence.command_binding)
+            || producer
+                .members
+                .iter()
+                .filter(|member| {
+                    matches!(member,
+                        MemberPlan::SourceV1 { source, .. } if source.source_association == *task
+                    )
+                })
+                .count()
+                != 1
+        {
+            return Err(codec::invalid());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn indexed_output_commitment(&self) -> Option<([u8; 32], [u8; 32])> {
+        self.indexed_output
+            .as_ref()
+            .map(|evidence| (evidence.command_binding, evidence.output_sha256))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +208,11 @@ pub(crate) fn decode_retained_assets(json: &str) -> Result<RetainedAssetsDocumen
     }
     match codec::decode::<Version>(json)?.version {
         1 => Ok(RetainedAssetsDocument::V1(codec::decode(json)?)),
-        2 => Ok(RetainedAssetsDocument::V2(codec::decode(json)?)),
+        2 => {
+            let custody: RetainedAssetsV2 = codec::decode(json)?;
+            custody.validate_indexed_output()?;
+            Ok(RetainedAssetsDocument::V2(custody))
+        }
         _ => Err(codec::invalid()),
     }
 }
@@ -139,6 +283,7 @@ pub(crate) fn validate_retained_assets_v2(
         return Err(codec::invalid());
     }
     let (plan, snapshot) = target(manifest, custody)?;
+    custody.validate_indexed_output()?;
     if plan.filesystem_domain.daemon_owner_id != custody.target_owner_id
         || custody.reader_ids.len() != snapshot.reader_count as usize
     {
@@ -164,6 +309,17 @@ pub(crate) fn retained_minimum_resources_v2(
     validate_retained_assets_v2(manifest, custody)?;
     let (plan, snapshot) = target(manifest, custody)?;
     validate_frozen_snapshot_ref(plan, snapshot, restored_full)?;
+    if custody.indexed_output.is_some()
+        && !scratch::indexed_recovery::indexed_inventory_matches(
+            &plan.outputs,
+            restored_full
+                .files
+                .iter()
+                .map(|file| (file.published, file.logical_len)),
+        )
+    {
+        return Err(codec::invalid());
+    }
     let actual_readers: BTreeSet<_> = restored_full.readers.iter().map(|r| r.lease_id).collect();
     let named_readers: BTreeSet<_> = custody.reader_ids.iter().copied().collect();
     if actual_readers.len() != restored_full.readers.len() || actual_readers != named_readers {

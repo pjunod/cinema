@@ -7,6 +7,9 @@ use crate::adaptive_resources::physical_graph::finite_pipes::FiniteRootPipes;
 use crate::adaptive_resources::{FamilyIdentity, ResourceLedger};
 use crate::fmp4::{CutPolicy, PromotionInputs, VideoCodec};
 use crate::process::priority::RegisteredChildControl;
+use crate::resource_custody::codec_v2::scratch::indexed_recovery::{
+    indexed_output_commitment, IndexedFileDigest,
+};
 use crate::segplan::SegmentPlan;
 use crate::vod_generation::indexed_avc::{run_bounded_indexed_avc, IndexedAvc, IndexedAvcRun};
 use crate::vod_generation::{
@@ -259,6 +262,15 @@ impl SoftwareAvcPumpPlan {
             .and_then(|n| n.checked_add(self.diagnostic_bytes))
             .and_then(|n| n.checked_add(self.metadata_bytes))
             .and_then(|n| n.checked_add(initial_event_requested_bytes()?))
+            // In-flight indexed digests, the synced segment slot, and
+            // commitment carried by the task result and compact summaries.
+            .and_then(|n| {
+                n.checked_add(size_of::<
+                    Option<([u8; 32], IndexedFileDigest, IndexedFileDigest)>,
+                >())
+            })
+            .and_then(|n| n.checked_add(size_of::<std::sync::Mutex<Option<IndexedFileDigest>>>()))
+            .and_then(|n| n.checked_add(3 * size_of::<Option<[u8; 32]>>()))
             .ok_or_else(overflow)?;
         u64::try_from(total).map_err(|_| overflow())
     }
@@ -321,6 +333,7 @@ pub(in crate::adaptive_resources) struct SoftwarePump {
 }
 pub(in crate::adaptive_resources) struct PumpFinished {
     pub outcome: Outcome,
+    indexed_output: Option<[u8; 32]>,
     pub diagnostics: Diagnostics,
     pub completed_output: bool,
     pub kill_error: Option<io::ErrorKind>,
@@ -349,6 +362,7 @@ pub enum FiniteWriterFailureKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FiniteWriterCompletion {
     pub outcome: FiniteWriterOutcome,
+    pub(crate) indexed_output: Option<[u8; 32]>,
     pub produced_through: Option<u32>,
     pub completed_output: bool,
     pub diagnostic_bytes: usize,
@@ -380,6 +394,7 @@ impl PumpFinished {
         };
         FiniteWriterCompletion {
             outcome,
+            indexed_output: self.indexed_output,
             produced_through,
             completed_output: self.completed_output,
             diagnostic_bytes: self.diagnostics.bytes.len(),
@@ -453,9 +468,10 @@ impl SoftwarePump {
             self.produce(pipes.stdout, control),
             drain(pipes.stderr, diagnostic_bytes, control)
         );
-        let (outcome, completed_output, kill_error) = production;
+        let (outcome, indexed_output, completed_output, kill_error) = production;
         PumpFinished {
             outcome,
+            indexed_output,
             diagnostics,
             completed_output,
             kill_error,
@@ -465,12 +481,13 @@ impl SoftwarePump {
         self,
         mut stdout: super::super::super::physical_graph::finite_pipes::FinitePipeReader,
         control: RegisteredChildControl,
-    ) -> (Outcome, bool, Option<io::ErrorKind>) {
+    ) -> (Outcome, Option<[u8; 32]>, bool, Option<io::ErrorKind>) {
         let complete = AtomicBool::new(false);
-        let outcome = match self.produce_inner(&mut stdout, &complete, control).await {
-            Ok(outcome) => outcome,
-            Err(error) => Outcome::Failed(Failure::Sink(error)),
-        };
+        let (outcome, indexed_output) =
+            match self.produce_inner(&mut stdout, &complete, control).await {
+                Ok(result) => result,
+                Err(error) => (Outcome::Failed(Failure::Sink(error)), None),
+            };
         // Signal the original launcher registration before waiting for stderr.
         // The original ChildJob stays in graph custody; a PID lookup is absent.
         let kill_error =
@@ -479,14 +496,19 @@ impl SoftwarePump {
             } else {
                 None
             };
-        (outcome, complete.load(Ordering::Acquire), kill_error)
+        (
+            outcome,
+            indexed_output,
+            complete.load(Ordering::Acquire),
+            kill_error,
+        )
     }
     async fn produce_inner(
         self,
         stdout: &mut crate::adaptive_resources::physical_graph::finite_pipes::FinitePipeReader,
         complete: &AtomicBool,
         control: RegisteredChildControl,
-    ) -> io::Result<Outcome> {
+    ) -> io::Result<(Outcome, Option<[u8; 32]>)> {
         #[cfg(target_os = "linux")]
         let telemetry = FiniteTelemetry::new(
             self.history_context,
@@ -502,7 +524,13 @@ impl SoftwarePump {
             first_output_seen: false,
         };
         let memory = self.plan.memory();
-        let encoded = matches!(&self.plan.mode, PumpMode::Encoded(_));
+        let indexed_binding = match &self.plan.mode {
+            PumpMode::Encoded(_) => None,
+            PumpMode::Indexed(indexed) => Some(indexed.command_binding().ok_or_else(|| {
+                invalid("indexed writer is missing its approved command binding")
+            })?),
+        };
+        let encoded = indexed_binding.is_none();
         if self.output.has_encoded_process_metadata() != encoded {
             return Err(invalid("finite output marker differs from writer mode"));
         }
@@ -521,7 +549,12 @@ impl SoftwarePump {
             ),
             PumpMode::Indexed(indexed) => match indexed.with_init(&muxer) {
                 Ok(checked) => PumpExecution::Indexed(checked),
-                Err(error) => return Ok(Outcome::Failed(Failure::SealedInit(error.to_string()))),
+                Err(error) => {
+                    return Ok((
+                        Outcome::Failed(Failure::SealedInit(error.to_string())),
+                        None,
+                    ))
+                }
             },
         };
         let identity = execution.identity();
@@ -564,6 +597,13 @@ impl SoftwarePump {
             },
         )
         .map_err(io::Error::other)?;
+        let indexed_headers = indexed_binding.map(|binding| {
+            (
+                binding,
+                IndexedFileDigest::from_bytes(&served.bytes),
+                IndexedFileDigest::from_bytes(&metadata.bytes),
+            )
+        });
         publish_file(
             &self.output,
             FiniteFile::IdentityMetadata,
@@ -633,6 +673,7 @@ impl SoftwarePump {
             first_entry,
             encoded,
             deferred_init: std::sync::Mutex::new(deferred_init),
+            segment_zero: std::sync::Mutex::new(None),
             #[cfg(target_os = "linux")]
             telemetry: std::sync::Mutex::new(telemetry),
         };
@@ -680,7 +721,25 @@ impl SoftwarePump {
         if let Some(history) = recorded_history {
             telemetry::persist_history(history).await;
         }
-        Ok(outcome)
+        let indexed_output = match (indexed_headers, &outcome) {
+            (
+                Some((binding, init, identity)),
+                Outcome::Ran {
+                    produced_through: Some(0),
+                },
+            ) if complete.load(Ordering::Acquire) => {
+                let segment = sink
+                    .segment_zero
+                    .into_inner()
+                    .map_err(|_| io::Error::other("indexed segment evidence unavailable"))?
+                    .ok_or_else(|| {
+                        invalid("indexed output completed without synced segment evidence")
+                    })?;
+                Some(indexed_output_commitment(binding, init, identity, segment))
+            }
+            _ => None,
+        };
+        Ok((outcome, indexed_output))
     }
 }
 
@@ -731,12 +790,16 @@ struct FiniteSink<'a> {
     first_entry: u32,
     encoded: bool,
     deferred_init: std::sync::Mutex<Option<SoftwareVodEvent>>,
+    segment_zero: std::sync::Mutex<Option<IndexedFileDigest>>,
     #[cfg(target_os = "linux")]
     telemetry: std::sync::Mutex<FiniteTelemetry>,
 }
 impl Sink for FiniteSink<'_> {
     async fn materialize(&self, entry: u32, mut bytes: Vec<u8>) -> io::Result<()> {
         use sha2::Digest as _;
+        if !self.encoded && entry != 0 {
+            return Err(invalid("indexed writer only publishes segment zero"));
+        }
         let count = u64::try_from(bytes.len()).map_err(|_| overflow())?;
         let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
         let entered_publish = Instant::now();
@@ -779,6 +842,16 @@ impl Sink for FiniteSink<'_> {
             announce_init(self.events, initialized).await?;
         } else {
             publish(self.output, segment, &mut bytes, self.stop, [segment]).await?;
+        }
+        if !self.encoded {
+            let mut evidence = self
+                .segment_zero
+                .lock()
+                .map_err(|_| io::Error::other("indexed segment evidence unavailable"))?;
+            *evidence = Some(IndexedFileDigest {
+                len: count,
+                sha256: digest,
+            });
         }
         if entry == self.first_entry {
             #[cfg(target_os = "linux")]

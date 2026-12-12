@@ -4,6 +4,56 @@
 use super::{OutputKey, OutputNamesV1, OutputNamingV1};
 use crate::resource_custody::codec_v2::SourceAssociation;
 
+/// Fixed facts for one byte slice already owned by its writer.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexedFileDigest {
+    pub(crate) len: u64,
+    pub(crate) sha256: [u8; 32],
+}
+
+impl IndexedFileDigest {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Self {
+            len: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        }
+    }
+}
+
+/// The indexed writer carries only this fixed commitment across task join.
+pub(crate) fn indexed_output_commitment(
+    command: [u8; 32],
+    init: IndexedFileDigest,
+    identity: IndexedFileDigest,
+    segment_zero: IndexedFileDigest,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"plurx-finite-indexed-output-v1");
+    hash.update(command);
+    for (tag, file) in [(1u8, init), (2, identity), (3, segment_zero)] {
+        hash.update([tag]);
+        hash.update(file.len.to_le_bytes());
+        hash.update(file.sha256);
+    }
+    hash.finalize().into()
+}
+
+pub(crate) fn is_indexed_output_mode(outputs: &OutputNamesV1) -> bool {
+    outputs.naming
+        == (OutputNamingV1::FiniteVodMetadataV2 {
+            encoded_process: false,
+        })
+}
+
+pub(crate) fn is_single_indexed_output(outputs: &OutputNamesV1) -> bool {
+    is_indexed_output_mode(outputs)
+        && outputs.init
+        && outputs.first_segment == 0
+        && outputs.segment_end_exclusive == 1
+}
+
 /// Frozen audit metadata only. An exact profile match carries neither a
 /// descriptor nor authority to import, serve or evict a retained output.
 pub(crate) struct IndexedRecoveryMetadata<'a> {
@@ -40,18 +90,11 @@ impl<'a> IndexedRecoveryMetadata<'a> {
     }
 }
 
-fn indexed_inventory_matches(
+pub(crate) fn indexed_inventory_matches(
     outputs: &OutputNamesV1,
     files: impl IntoIterator<Item = (Option<OutputKey>, u64)>,
 ) -> bool {
-    if !outputs.init
-        || outputs.first_segment != 0
-        || outputs.segment_end_exclusive != 1
-        || outputs.naming
-            != (OutputNamingV1::FiniteVodMetadataV2 {
-                encoded_process: false,
-            })
-    {
+    if !is_single_indexed_output(outputs) {
         return false;
     }
 
@@ -79,6 +122,27 @@ fn indexed_inventory_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_output_commitment_changes_for_each_same_length_mutation() {
+        let refs: [&[u8]; 3] = [b"init", b"meta", b"seg0"];
+        let digest = |parts: [&[u8]; 3], binding| {
+            indexed_output_commitment(
+                binding,
+                IndexedFileDigest::from_bytes(parts[0]),
+                IndexedFileDigest::from_bytes(parts[1]),
+                IndexedFileDigest::from_bytes(parts[2]),
+            )
+        };
+        let expected = digest(refs, [1; 32]);
+        for entry in 0..3 {
+            let mut changed = refs;
+            changed[entry] = b"edit";
+            assert_ne!(digest(changed, [1; 32]), expected);
+        }
+        assert_ne!(digest(refs, [2; 32]), expected);
+        assert_ne!(digest([refs[1], refs[0], refs[2]], [1; 32]), expected);
+    }
 
     #[test]
     fn indexed_recovery_metadata_matches_only_fresh_exact_source_and_binding() {

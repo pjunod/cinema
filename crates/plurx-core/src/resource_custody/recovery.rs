@@ -900,6 +900,11 @@ pub(crate) fn select_dormant_retained_s(
     let v2::RetainedAssetsDocument::V2(custody) = &asset.custody else {
         return Err(unavailable());
     };
+    // Indexed evidence does not authorize startup adoption. That profile
+    // still requires a fresh plan and descriptor-backed verification.
+    if custody.indexed_output.is_some() {
+        return Err(unavailable());
+    }
     let ObligationInventory::TypedV2 { manifest, members } = &record.inventory else {
         return Err(unavailable());
     };

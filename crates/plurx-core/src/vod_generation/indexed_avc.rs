@@ -174,6 +174,10 @@ impl IndexedAvc {
         Ok(binding)
     }
 
+    pub(crate) fn command_binding(&self) -> Option<[u8; 32]> {
+        self.command_binding
+    }
+
     pub(crate) fn matches_command(&self, binding: [u8; 32]) -> bool {
         self.command_binding == Some(binding)
     }

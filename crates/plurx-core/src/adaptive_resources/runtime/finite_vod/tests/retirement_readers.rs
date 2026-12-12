@@ -129,6 +129,7 @@ fn native_children(root: &std::path::Path) -> usize {
 #[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
 async fn bounded_native_indexed_avc_publishes_and_refunds_same_output_role() {
     use sha2::{Digest, Sha256};
+    use v2::scratch::indexed_recovery::{indexed_output_commitment, IndexedFileDigest};
     let delegated = std::path::PathBuf::from(
         std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("explicit isolated finite root"),
     );
@@ -138,6 +139,10 @@ async fn bounded_native_indexed_avc_publishes_and_refunds_same_output_role() {
     std::fs::create_dir_all(&parent).unwrap();
     let root = FixtureRoot(tempfile::tempdir_in(parent.canonicalize().unwrap()).unwrap());
     let (runtime, request) = original_indexed_native_request(root.path(), &delegated);
+    let binding = request
+        .command
+        .indexed_binding()
+        .expect("approved command binding");
     let mut owner = runtime
         .prepare_software_vod(request, deadline())
         .expect("original indexed R");
@@ -175,6 +180,7 @@ async fn bounded_native_indexed_avc_publishes_and_refunds_same_output_role() {
         hex::encode(Sha256::digest(init.as_ref())),
         identity.served_init
     );
+    let init_digest = IndexedFileDigest::from_bytes(init.as_ref());
     let segment = read_indexed_fixture_file(&output, FiniteFile::Segment(0)).await;
     assert_eq!(segment.len() as u64, bytes);
     assert_eq!(<[u8; 32]>::from(Sha256::digest(segment.as_ref())), digest);
@@ -193,7 +199,19 @@ async fn bounded_native_indexed_avc_publishes_and_refunds_same_output_role() {
         reader.next_unit().unwrap(),
         Some(crate::fmp4::Unit::Fragment(_))
     ));
+    let segment_digest = IndexedFileDigest {
+        len: bytes,
+        sha256: digest,
+    };
     drop(segment);
+    let metadata = read_indexed_fixture_file(&output, FiniteFile::IdentityMetadata).await;
+    let expected = indexed_output_commitment(
+        binding,
+        init_digest,
+        IndexedFileDigest::from_bytes(metadata.as_ref()),
+        segment_digest,
+    );
+    drop(metadata);
 
     let completion = owner
         .join_producer()
@@ -207,6 +225,7 @@ async fn bounded_native_indexed_avc_publishes_and_refunds_same_output_role() {
     let writer = completion.writer.expect("actual indexed writer result");
     assert_eq!(writer.outcome, FiniteWriterOutcome::Ran);
     assert!(writer.completed_output);
+    assert_eq!(writer.indexed_output, Some(expected));
     assert_eq!(native_children(&delegated), 0);
     assert_eq!(runtime.accounting().unwrap().used.processes, 1);
 
@@ -215,6 +234,30 @@ async fn bounded_native_indexed_avc_publishes_and_refunds_same_output_role() {
         .await
         .expect("same indexed output holds S");
     assert_eq!(runtime.accounting().unwrap().used.processes, 0);
+    {
+        let database = rusqlite::Connection::open_with_flags(
+            root.path()
+                .join("resource-custody")
+                .join("obligations.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("read only the committed fixture journal");
+        let json: String = database
+            .query_row(
+                "SELECT custody_json FROM retained_asset_owners WHERE rendition_id=?1",
+                ["original-finite"],
+                |row| row.get(0),
+            )
+            .expect("committed original R to S row");
+        let v2::RetainedAssetsDocument::V2(custody) = v2::decode_retained_assets(&json).unwrap()
+        else {
+            panic!("expected the finite V3 scratch custody row");
+        };
+        assert_eq!(
+            custody.indexed_output_commitment(),
+            Some((binding, expected))
+        );
+    }
     let mut ticket = retained
         .prepare_eviction(deadline())
         .await
