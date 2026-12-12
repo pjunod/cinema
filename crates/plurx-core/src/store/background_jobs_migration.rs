@@ -444,6 +444,81 @@ mod tests {
         assert_eq!(chosen(&legacy), fallback);
     }
 
+    #[test]
+    fn cache_repair_requires_the_latest_job_across_kinds() {
+        use crate::store::background_jobs::CACHE_REPAIR_PREDECESSOR_SQL;
+        use rusqlite::OptionalExtension;
+
+        let (_directory, _path, connection) = legacy_database();
+        let seed = |id: &str, kind: &str, state: &str, created_at: i64| {
+            connection
+                .execute(
+                    "INSERT INTO background_jobs
+                        (id, kind, payload_version, payload_json, dedupe_key, priority, state,
+                         not_before_ms, created_at_ms, updated_at_ms, result_ref)
+                     VALUES (?1, ?2, 1, '{}', 'shared', 0, ?3, 0, ?4, ?4, '{}')",
+                    rusqlite::params![id, kind, state, created_at],
+                )
+                .expect("seed retained job");
+        };
+        let guard_start = "WHEN json_type(body, '$.cache_repair_of') IS NOT NULL AND NOT EXISTS (";
+        let (_, rest) = ENQUEUE_SQL
+            .split_once(guard_start)
+            .expect("cache-repair guard");
+        let (guard, _) = rest.split_once(" THEN 'no_demand'").expect("guard verdict");
+        let guard_sql = format!(
+            "WITH input AS (SELECT json($1) AS body)
+             SELECT CASE {guard_start}{guard} THEN 0 ELSE 1 END FROM input"
+        );
+        let check = |id: &str, key: &str, expected: bool| {
+            let body = json!({"cache_repair_of": id, "dedupe_key": key}).to_string();
+            let predecessor: Option<String> = connection
+                .query_row(CACHE_REPAIR_PREDECESSOR_SQL, [&body], |row| row.get(0))
+                .optional()
+                .expect("advisory predecessor");
+            assert_eq!(
+                predecessor.map(|result| serde_json::from_str::<serde_json::Value>(&result)
+                    .expect("predecessor JSON")["id"]
+                    .clone()),
+                expected.then(|| json!(id))
+            );
+            let accepted: bool = connection
+                .query_row(&guard_sql, [&body], |row| row.get(0))
+                .expect("replicated guard");
+            assert_eq!(accepted, expected, "cache repair of {id} for {key}");
+        };
+        check("transcode-b", "shared", false);
+        seed("transcode-b", "transcode_prepare", "succeeded", 10);
+        seed("transcode-a", "transcode_prepare", "failed", 10);
+        seed("z-artwork", "artwork_fetch", "succeeded", 9);
+        check("transcode-b", "shared", true);
+        check("transcode-b", "missing", false);
+
+        seed("z-fragment", "fragment_index_build", "failed", 10);
+        check("transcode-b", "shared", false);
+        seed("transcode-c", "transcode_prepare", "succeeded", 11);
+        check("transcode-c", "shared", true);
+        seed("transcode-d", "transcode_prepare", "failed", 11);
+        check("transcode-c", "shared", false);
+
+        for sql in [CACHE_REPAIR_PREDECESSOR_SQL, &guard_sql] {
+            let mut explain = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("repair query plan");
+            let plan = explain
+                .query_map(["{}"], |row| row.get::<_, String>(3))
+                .expect("plan rows")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("plan details");
+            assert!(
+                plan.iter().any(
+                    |step| step.contains("background_jobs_later_run (kind=? AND dedupe_key=?)")
+                ),
+                "{plan:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn migration_overflow_retains_all_accepted_work_until_capacity_frees() {
         let (_directory, path, connection) = legacy_database();
