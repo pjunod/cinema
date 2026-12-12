@@ -3,7 +3,7 @@
 Companion to [DEVELOPMENT_PIPELINE.md](../DEVELOPMENT_PIPELINE.md) (how changes
 reach main) and [RUNNER-DISK.md](RUNNER-DISK.md) (builder storage limits).
 
-Cinema pins the published Jellyfin FFmpeg 8.1.3-2 runtime in the
+**Status:** built. Cinema pins the published Jellyfin FFmpeg 8.1.3-2 runtime in the
 `runtime-assets` stage of `Dockerfile`. The application builds the DV helper
 bundle against the separate `dv-processing-dependencies` image from December 4.
 
