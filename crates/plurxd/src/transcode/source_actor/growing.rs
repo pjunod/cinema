@@ -1244,19 +1244,17 @@ impl TranscodeManager {
                 .lock()
                 .expect("Source worker state")
                 .planned_session = Some(session_id.clone());
-            let outcome = self
-                .store
-                .activate_source_media_session(&authority, &activation)
+            // A commit-unknown answer is resolved exactly under current
+            // authority; anything else refuses with the Store's own reason.
+            let (outcome, authority) = self
+                .activate_source_exactly(&owner, deadline, authority, activation)
                 .await
-                // The store's own error is the reason: a quorum timeout reads
-                // "replicated store operation timed out", a refusal reads as
-                // itself. Both stay unresolved, because the write may have
-                // committed.
-                .map_err(refused_because(
-                    &mut startup_reason,
-                    SourceWorkerError::Unresolved,
-                ))?
-                .ok_or(SourceWorkerError::Unavailable)?;
+                .map_err(|refusal| {
+                    if refusal.reason.is_some() {
+                        startup_reason = refusal.reason;
+                    }
+                    refusal.class
+                })?;
             authority
                 .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
                 .map_err(|_| SourceWorkerError::Unavailable)?;
