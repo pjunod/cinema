@@ -1,6 +1,6 @@
 //! HTTP extraction and peer authorization for diagnostic snapshots.
 use crate::{
-    diagnostics::{self, SnapshotDeps, SnapshotTranscode, PEER_PATH},
+    diagnostics::{self, SnapshotDeps, PEER_PATH},
     http::extract::AuthUser,
     state::AppState,
 };
@@ -12,13 +12,6 @@ use axum::{
     routing::{get, post},
     Router,
 };
-
-#[async_trait::async_trait]
-impl SnapshotTranscode for crate::transcode::TranscodeManager {
-    async fn usage(&self) -> ((usize, usize), usize) {
-        (self.hardware_slots().await, self.active_sessions().await)
-    }
-}
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -57,6 +50,8 @@ pub(crate) async fn create(
             node_id: state.node_id.clone(),
             shutdown: state.shutdown.clone(),
             transcode: state.transcode.clone(),
+            app_version: crate::version::SEMVER,
+            build: crate::version::BUILD,
         },
         body,
     )

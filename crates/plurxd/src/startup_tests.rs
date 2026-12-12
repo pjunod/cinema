@@ -899,7 +899,7 @@ async fn sharing_h2_graceful_predecessor_drain_preserves_existing_successor_writ
         "graceful drain never hard-cuts either stream"
     );
     assert!(
-        !connection.closed().is_closed(),
+        !connection.closed().is_closed_for_test(),
         "queued predecessor ownership is unsettled"
     );
     drop(first_tx);
@@ -908,7 +908,7 @@ async fn sharing_h2_graceful_predecessor_drain_preserves_existing_successor_writ
     // not prove the accepted driver closed while the successor owns it.
     expect_empty_terminal_eof(&mut predecessor, "predecessor").await;
     assert!(
-        !connection.closed().is_closed(),
+        !connection.closed().is_closed_for_test(),
         "successor still owns its accepted writer"
     );
     drop(second_tx);
@@ -3208,12 +3208,14 @@ fn json_format_emits_lines_a_parser_can_read() {
 /// being listed. Test children (`tests.rs`, `tests/`) are skipped.
 #[test]
 fn split_children_log_under_their_parent_target() {
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let daemon = manifest.join("src");
+    let media = manifest.join("../plurxd-media-core/src");
     let mut events = 0;
-    for (directory, target) in [
-        ("transcode", "plurxd::transcode"),
-        ("http/hls", "plurxd::http::hls"),
-        ("vod", "plurxd::vodserve"),
+    for (src, directory, target) in [
+        (&media, "transcode", "plurxd::transcode"),
+        (&daemon, "http/hls", "plurxd::http::hls"),
+        (&media, "vod", "plurxd::vodserve"),
     ] {
         let mut files = Vec::new();
         let mut directories = vec![src.join(directory)];
@@ -3246,7 +3248,7 @@ fn split_children_log_under_their_parent_target() {
                     // Native FEL qualification uses the DV channel. Segment
                     // publication and confirmed presentation use the HLS channel.
                     // HDR10+ scan reads and peak measurements use dedicated channels.
-                    let relative = path.strip_prefix(&src).expect("split child under src");
+                    let relative = path.strip_prefix(src).expect("split child under src");
                     let dedicated = [
                         ("plurxd::retained_reuse", "transcode/manager/create.rs"),
                         ("plurxd::retained_reuse", "vod/retained.rs"),

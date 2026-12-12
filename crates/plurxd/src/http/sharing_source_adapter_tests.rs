@@ -311,7 +311,7 @@ async fn actual_actor_adapters(encoded: bool) {
     assert_eq!(owned.actor.settlement_status(), None);
     owned
         .actor
-        .retire()
+        .retire_for_test()
         .await
         .expect("actual body/producer/SQL retirement");
     assert_eq!(owned.actor.settlement_status(), Some(Ok(())));

@@ -698,11 +698,11 @@ mod tests {
             "private, no-store"
         );
         assert_eq!(response.headers()[header::CONTENT_LENGTH], "8");
-        assert!(readers.begin_eviction("recipe").is_err());
+        assert!(readers.begin_eviction_for_test("recipe").is_err());
         assert_eq!(global.available_permits(), 0);
         assert_eq!(peer.available_permits(), 0);
         drop(response);
-        assert!(readers.begin_eviction("recipe").is_ok());
+        assert!(readers.begin_eviction_for_test("recipe").is_ok());
         assert_eq!(global.available_permits(), 1);
         assert_eq!(peer.available_permits(), 1);
     }

@@ -1,8 +1,19 @@
-use super::*;
-use plurx_core::domain::{ItemKind, NewItem, NewLibrary, ProbeResult, SubtitleStream};
+use std::{path::Path, sync::Arc, time::Duration};
+
+use super::{
+    ensure_vtt_bytes_with_store, ensure_vtt_with_store, sweep_orphaned_sidecars, vtt_path,
+    warm_vtt_with_store, SidecarSweep, TEST_TRACK,
+};
+use crate::{background_jobs::subtitle_fixture::SubtitleFixture, subtitle_source::JobsPort};
+use plurx_core::domain::{ItemKind, MediaFile, NewItem, NewLibrary, ProbeResult, SubtitleStream};
 use plurx_core::store::{
     keys, ClusterFragmentIndexStore, LibraryStore, MediaStore, SettingsStore, SqliteStore,
     SubtitleSourcePublication, SubtitleSourceStamp,
+};
+use plurxd_media::subtitle_sidecars::vtt_name;
+use plurxd_media_core::subtitles::test_support::{
+    cluster_vtt_into, cluster_wait_burn, ensure_vtt_file_with_store, remembered_failure,
+    subtitle_clock_ms, valid_sidecar, MAX_SIDECAR_BYTES, SUBTITLE_WARM_UP,
 };
 
 /// Plan P-02 §3.2.2, review of #518 finding 1: a whole-track extraction
@@ -182,17 +193,22 @@ async fn catalogued_text_source(store: &SqliteStore, source: &Path) -> MediaFile
     }
 }
 
-async fn access(store: Arc<SqliteStore>, base: &Path) -> crate::subtitle_source::StoreAccess {
+async fn access(
+    store: Arc<SqliteStore>,
+    base: &Path,
+) -> (crate::subtitle_source::StoreAccess, Arc<dyn JobsPort>) {
     for key in [
         keys::SUBTITLE_CLUSTER_SOURCES,
         keys::SUBTITLE_STORED_SOURCES,
     ] {
         store.put_setting(key, "1").await.expect("enable fixture");
     }
-    let jobs = crate::job_manager::JobManager::test_new(store.clone(), base.join("artwork"));
-    crate::subtitle_source::StoreAccess::from_setting(store, &base.join("runtime"))
+    let jobs: Arc<dyn JobsPort> =
+        crate::job_manager::JobManager::test_new(store.clone(), base.join("artwork"));
+    let access = crate::subtitle_source::StoreAccess::from_setting(store, &base.join("runtime"))
         .on_node(Some("test-node"))
-        .with_jobs(jobs)
+        .with_jobs(Arc::clone(&jobs));
+    (access, jobs)
 }
 
 async fn source_and_access(
@@ -206,7 +222,7 @@ async fn source_and_access(
     std::fs::write(&source, b"not needed by queue-state tests").expect("source");
     let store = Arc::new(SqliteStore::open_in_memory().expect("SQLite"));
     let file = catalogued_text_source(&store, &source).await;
-    let access = access(Arc::clone(&store), base).await;
+    let (access, _) = access(Arc::clone(&store), base).await;
     (store, file, access)
 }
 
@@ -241,7 +257,7 @@ async fn cancelled_job_memos_for_negative_ttl_without_reenqueue() {
         .await
         .expect("cancel request");
     let cache = base.path().join("subs");
-    let first = ensure_vtt_with_store(&cache, &file, 0, &access, crate::subtitles::TEST_TRACK)
+    let first = ensure_vtt_with_store(&cache, &file, 0, &access, TEST_TRACK)
         .await
         .expect_err("operator cancellation is terminal for this flight");
     assert!(first.contains("cancelled"));
@@ -250,7 +266,7 @@ async fn cancelled_job_memos_for_negative_ttl_without_reenqueue() {
         remembered_failure(&cached).await.as_deref(),
         Some(first.as_str())
     );
-    let second = ensure_vtt_with_store(&cache, &file, 0, &access, crate::subtitles::TEST_TRACK)
+    let second = ensure_vtt_with_store(&cache, &file, 0, &access, TEST_TRACK)
         .await
         .expect_err("negative memo refuses immediate retry");
     assert_eq!(second, first);
@@ -351,7 +367,7 @@ async fn source_empty_publication_completes_vtt_without_inline_extraction() {
         .await
         .expect("empty publication");
     let cache = base.path().join("subs");
-    let path = ensure_vtt_with_store(&cache, &file, 0, &access, crate::subtitles::TEST_TRACK)
+    let path = ensure_vtt_with_store(&cache, &file, 0, &access, TEST_TRACK)
         .await
         .expect("empty representation");
     assert_eq!(std::fs::read(path).expect("sidecar"), b"WEBVTT\n\n");
@@ -369,8 +385,7 @@ async fn direct_text_and_offline_cold_queued_requests_complete_without_500() {
     let fixture = fixture(97_000, &[Sub::Srt]);
     let store = Arc::new(SqliteStore::open_in_memory().expect("SQLite"));
     let file = catalogued_text_source(&store, &fixture.source).await;
-    let access = access(Arc::clone(&store), fixture.dir.path()).await;
-    let jobs = Arc::clone(access.jobs().expect("queue worker"));
+    let (access, jobs) = access(Arc::clone(&store), fixture.dir.path()).await;
     let cache = fixture.dir.path().join("subs");
 
     let direct = {
@@ -378,8 +393,7 @@ async fn direct_text_and_offline_cold_queued_requests_complete_without_500() {
         let file = file.clone();
         let cache = cache.clone();
         tokio::spawn(async move {
-            ensure_vtt_bytes_with_store(&cache, &file, 0, &access, crate::subtitles::TEST_TRACK)
-                .await
+            ensure_vtt_bytes_with_store(&cache, &file, 0, &access, TEST_TRACK).await
         })
     };
     let offline = {
@@ -387,8 +401,7 @@ async fn direct_text_and_offline_cold_queued_requests_complete_without_500() {
         let file = file.clone();
         let cache = cache.clone();
         tokio::spawn(async move {
-            ensure_vtt_file_with_store(&cache, &file, 0, &access, crate::subtitles::TEST_TRACK)
-                .await
+            ensure_vtt_file_with_store(&cache, &file, 0, &access, TEST_TRACK).await
         })
     };
     // Both callers try the cue-indexed read (a real child process) before
@@ -440,8 +453,7 @@ async fn cold_hls_rendition_warm_enqueues_and_completes_queued_source() {
     let fixture = fixture(97_001, &[Sub::Srt]);
     let store = Arc::new(SqliteStore::open_in_memory().expect("SQLite"));
     let file = catalogued_text_source(&store, &fixture.source).await;
-    let access = access(Arc::clone(&store), fixture.dir.path()).await;
-    let jobs = Arc::clone(access.jobs().expect("queue worker"));
+    let (access, jobs) = access(Arc::clone(&store), fixture.dir.path()).await;
     let cache = fixture.dir.path().join("hls-subs");
 
     // The HLS segment returns while its detached warmer owns the flight.
@@ -507,7 +519,7 @@ async fn remote_running_beyond_wait_bound_never_starts_inline_producer() {
     let cache = base.path().join("vtt-cache");
     let error = tokio::time::timeout(
         Duration::from_secs(670),
-        ensure_vtt_with_store(&cache, &file, 0, &access, crate::subtitles::TEST_TRACK),
+        ensure_vtt_with_store(&cache, &file, 0, &access, TEST_TRACK),
     )
     .await
     .expect("bounded VTT wait")

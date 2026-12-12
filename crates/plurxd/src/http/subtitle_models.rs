@@ -50,7 +50,7 @@ fn file_options(file: &MediaFile, configuration: &Snapshot, languages: Vec<Strin
         "audio_tracks": file.audio_streams.iter().map(|audio| json!({
             "index": audio.index, "title": audio.title, "language": audio.language,
             "default": audio.default,
-            "normalized_language": crate::subtitle_models::spoken_language_tag(audio.language.as_deref()),
+            "normalized_language": crate::subtitle_models::spoken_language_tag_for_test(audio.language.as_deref()),
         })).collect::<Vec<_>>(),
         // These facts and the acquired-caption mapping come from one MediaFile
         // snapshot. An index is selectable only in this exact source revision.

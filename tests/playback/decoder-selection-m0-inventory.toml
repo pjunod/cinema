@@ -6,7 +6,7 @@ version = 1
 [[surfaces]]
 id = "builder.prepublication_retry"
 kind = "hls_builder"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "impl PrepublicationTranscodeRetry"
 obligation = "freeze the validated alternate plan and shared recovery budget"
 m2_state = "migrated"
@@ -15,7 +15,7 @@ m2_anchor = "fn build(\n        file: &plurx_core::domain::MediaFile,\n        p
 [[surfaces]]
 id = "builder.resumable_part"
 kind = "hls_builder"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "async fn produce_into("
 obligation = "carry plan identity and health evidence through every retained part"
 m2_state = "migrated"
@@ -24,7 +24,7 @@ m2_anchor = "struct PortableProduction<'a> {\n    file: &'a plurx_core::domain::
 [[surfaces]]
 id = "builder.live_hls"
 kind = "hls_builder"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "async fn start_with_audio_offset("
 obligation = "resolve once from the held source for command, identity, and admission"
 m2_state = "migrated"
@@ -33,7 +33,7 @@ m2_anchor = "transcode::hls_args(&plan, &execution)"
 [[surfaces]]
 id = "builder.live_tv_hls"
 kind = "hls_builder"
-source = "crates/plurxd/src/live_tv.rs"
+source = "crates/plurxd-media-core/src/live_tv.rs"
 anchor = "fn live_ffmpeg_command("
 obligation = "freeze direct Live TV HLS arguments and migrate its decoder choice to the same explicit plan"
 m2_state = "migrated"
@@ -44,14 +44,14 @@ m2_anchor = "struct LiveTvTranscodePlan {"
 [[surfaces]]
 id = "identity.retained_lookup_hls"
 kind = "hls_identity"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "transcode::hls_args(&retained_plan, &execution)"
 obligation = "compare exact canonical retained argv before producer admission; this does not launch a producer"
 
 [[surfaces]]
 id = "identity.retained_capture_hls"
 kind = "hls_identity"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "transcode::hls_args(&plan, &canonical_execution)"
 obligation = "bind original rolling output to canonical argv without issuing a second producer command"
 
@@ -65,56 +65,56 @@ obligation = "show the probed binary version as readiness evidence without treat
 [[surfaces]]
 id = "process.observed_ffmpeg"
 kind = "process_owner"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "fn spawn_ffmpeg("
 obligation = "return one owned child and joined diagnostic observation"
 
 [[surfaces]]
 id = "process.fragmented_ffmpeg"
 kind = "process_owner"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "fn spawn_ffmpeg_pipe_at("
 obligation = "preserve the media pipe while joining progress and diagnostics"
 
 [[surfaces]]
 id = "process.live_tv_producer"
 kind = "process_owner"
-source = "crates/plurxd/src/live_tv.rs"
+source = "crates/plurxd-media-core/src/live_tv.rs"
 anchor = "fn spawn_live_ffmpeg("
 obligation = "own the tuner producer under the same plan identity, observation result, and recovery budget"
 
 [[surfaces]]
 id = "process.live_tv_stderr"
 kind = "process_observer"
-source = "crates/plurxd/src/live_tv.rs"
+source = "crates/plurxd-media-core/src/live_tv.rs"
 anchor = "async fn capture_live_stderr("
 obligation = "replace substring latching with bounded selected-stream diagnostics and joined completion evidence"
 
 [[surfaces]]
 id = "process.live_tv_graph_probe"
 kind = "support_process"
-source = "crates/plurxd/src/live_tv.rs"
+source = "crates/plurxd-media-core/src/live_tv.rs"
 anchor = "async fn run_graph_probe(\n    encoder: Encoder,"
 obligation = "bind graph readiness to exact build, device, encoder, renderer, and output surface without qualifying arbitrary media"
 
 [[surfaces]]
 id = "process.live_tv_source_probe"
 kind = "support_process"
-source = "crates/plurxd/src/live_tv.rs"
+source = "crates/plurxd-media-core/src/live_tv.rs"
 anchor = "async fn probe_live_source("
 obligation = "inspect only the finite replay sample under a total deadline, output cap, kill-on-drop fallback, and explicit timeout reap"
 
 [[surfaces]]
 id = "process.vod_generation"
 kind = "process_owner"
-source = "crates/plurxd/src/vodserve.rs"
+source = "crates/plurxd-media-core/src/vodserve.rs"
 anchor = "async fn spawn_generation("
 obligation = "classify copied VOD output separately and own stderr completion"
 
 [[surfaces]]
 id = "process.vod_head_regeneration"
 kind = "process_owner"
-source = "crates/plurxd/src/vodserve.rs"
+source = "crates/plurxd-media-core/src/vodserve.rs"
 anchor = "async fn regenerate_init_head("
 obligation = "remain probe/head-only and never attest a complete producer"
 
@@ -128,14 +128,14 @@ obligation = "consume the producer pipe without becoming a second child owner"
 [[surfaces]]
 id = "process.pgs_demux"
 kind = "support_process"
-source = "crates/plurxd/src/pgs_overlay.rs"
+source = "crates/plurxd-media-core/src/pgs_overlay.rs"
 anchor = "async fn prepare_stage("
 obligation = "remain subtitle demux support and never attest video decode health"
 
 [[surfaces]]
 id = "process.fragment_index"
 kind = "copy_process"
-source = "crates/plurxd/src/fragindex.rs"
+source = "crates/plurxd-media-core/src/fragindex.rs"
 anchor = "async fn build_with_args("
 obligation = "own the FFmpeg copy/index child without claiming decoded-video health"
 
@@ -149,14 +149,14 @@ obligation = "own the progressive copy/remux child and classify audio-only trans
 [[surfaces]]
 id = "process.subtitle_extract"
 kind = "support_process"
-source = "crates/plurxd/src/subtitles.rs"
+source = "crates/plurxd-media-core/src/subtitles.rs"
 anchor = "async fn extract_vtt("
 obligation = "remain whole-track subtitle extraction, not video qualification"
 
 [[surfaces]]
 id = "process.subtitle_window"
 kind = "support_process"
-source = "crates/plurxd/src/subtitles.rs"
+source = "crates/plurxd-media-core/src/subtitles.rs"
 anchor = "async fn extract_vtt_window("
 obligation = "remain bounded subtitle extraction, not video qualification"
 
@@ -170,105 +170,105 @@ obligation = "keep capability/test probing distinct from producer health"
 [[surfaces]]
 id = "process.ffmpeg_engine_identity"
 kind = "support_process"
-source = "crates/plurxd/src/ffmpeg.rs"
+source = "crates/plurxd-media-core/src/ffmpeg.rs"
 anchor = "async fn fragment_index_engine_inner("
 obligation = "identify the binary and dependency graph without qualifying media output"
 
 [[surfaces]]
 id = "process.ffmpeg_capability_query"
 kind = "support_process"
-source = "crates/plurxd/src/ffmpeg.rs"
+source = "crates/plurxd-media-core/src/ffmpeg.rs"
 anchor = "async fn probe_ffmpeg("
 obligation = "treat help/list output as advertised capability only"
 
 [[surfaces]]
 id = "process.dovi_reshape_graph_probe"
 kind = "support_process"
-source = "crates/plurxd/src/ffmpeg.rs"
+source = "crates/plurxd-media-core/src/ffmpeg.rs"
 anchor = "async fn probe_dovi_reshape_graph("
 obligation = "retain graph-probe evidence without attesting an arbitrary source"
 
 [[surfaces]]
 id = "process.dovi_passthrough_probe"
 kind = "support_process"
-source = "crates/plurxd/src/ffmpeg.rs"
+source = "crates/plurxd-media-core/src/ffmpeg.rs"
 anchor = "pub async fn has_dovi_passthrough("
 obligation = "keep synthetic filter capability separate from per-file RPU evidence"
 
 [[surfaces]]
 id = "process.hdr10_passthrough_probe"
 kind = "support_process"
-source = "crates/plurxd/src/ffmpeg.rs"
+source = "crates/plurxd-media-core/src/ffmpeg.rs"
 anchor = "pub async fn has_hdr10_passthrough("
 obligation = "record synthetic Main10 capability without claiming producer completion"
 
 [[surfaces]]
 id = "process.hdr10_qsv_probe"
 kind = "support_process"
-source = "crates/plurxd/src/ffmpeg.rs"
+source = "crates/plurxd-media-core/src/ffmpeg.rs"
 anchor = "pub async fn has_hdr10_passthrough_qsv("
 obligation = "record the QSV upload/encode probe as node capability only"
 
 [[surfaces]]
 id = "process.dovi_qsv_probe"
 kind = "support_process"
-source = "crates/plurxd/src/ffmpeg.rs"
+source = "crates/plurxd-media-core/src/ffmpeg.rs"
 anchor = "pub async fn has_dovi_passthrough_with("
 obligation = "record QSV pairing evidence without replacing real Dolby media evidence"
 
 [[surfaces]]
 id = "process.dovi_pixel_probe"
 kind = "support_process"
-source = "crates/plurxd/src/ffmpeg.rs"
+source = "crates/plurxd-media-core/src/ffmpeg.rs"
 anchor = "async fn dovi_probe_output("
 obligation = "bind the per-file pixel probe to source identity and never to cache completion"
 
 [[surfaces]]
 id = "process.pacing_probe"
 kind = "support_process"
-source = "crates/plurxd/src/ffmpeg.rs"
+source = "crates/plurxd-media-core/src/ffmpeg.rs"
 anchor = "async fn probe_burst("
 obligation = "keep startup pacing measurement outside decoder qualification"
 
 [[surfaces]]
 id = "process.media_origin_probe"
 kind = "support_process"
-source = "crates/plurxd/src/transcode.rs"
-anchor = "pub(crate) async fn probe_media_origin("
+source = "crates/plurxd-media-core/src/transcode.rs"
+anchor = "pub async fn probe_media_origin("
 obligation = "keep FFprobe timeline evidence distinct from decoded-video health"
 
 [[surfaces]]
 id = "process.chapter_probe"
 kind = "support_process"
-source = "crates/plurxd/src/chapter_markers.rs"
-anchor = "pub(crate) async fn probe_chapters_until("
+source = "crates/plurxd-media-core/src/chapter_markers.rs"
+anchor = "pub async fn probe_chapters_until("
 obligation = "keep bounded FFprobe chapter discovery outside producer qualification"
 
 [[surfaces]]
 id = "process.dv_disk_capability"
 kind = "offline_process"
-source = "crates/plurxd/src/dv_disk.rs"
+source = "crates/plurxd-media-core/src/dv_disk.rs"
 anchor = "async fn bounded_tool_probe("
 obligation = "keep dovi_tool and mkvmerge version probes as capability evidence only"
 
 [[surfaces]]
 id = "process.dv_disk_media_probe"
 kind = "offline_process"
-source = "crates/plurxd/src/dv_disk.rs"
+source = "crates/plurxd-media-core/src/dv_disk.rs"
 anchor = "async fn probe_bound_with("
 obligation = "bind FFprobe input to the held source descriptor and independent source fence"
 
 [[surfaces]]
 id = "process.dv_disk_unbound_conversion"
 kind = "offline_process"
-source = "crates/plurxd/src/dv_disk.rs"
+source = "crates/plurxd-media-core/src/dv_disk.rs"
 anchor = "async fn run_tool_with_timeout("
 obligation = "inventory the unbound conversion child without confusing its output with qualified transcode health"
 
 [[surfaces]]
 id = "process.dv_disk_bound_conversion"
 kind = "offline_process"
-source = "crates/plurxd/src/dv_disk.rs"
+source = "crates/plurxd-media-core/src/dv_disk.rs"
 anchor = "#[cfg(unix)]\nasync fn run_tool_with_bound_media("
 obligation = "retain descriptor-bound conversion identity, timeout, and post-run source verification"
 
@@ -283,7 +283,7 @@ obligation = "preserve deterministic candidate order in explicit plan selection"
 [[surfaces]]
 id = "renderer.live_tv_filter"
 kind = "renderer_contract"
-source = "crates/plurxd/src/live_tv.rs"
+source = "crates/plurxd-media-core/src/live_tv.rs"
 anchor = "fn live_video_filter("
 obligation = "validate Live TV deinterlace, scale, pixel format, and upload transitions against the resolved plan"
 
@@ -368,28 +368,28 @@ obligation = "retain bounded refusal reasons when candidate constraints reject a
 [[surfaces]]
 id = "cache.shared_mount_io"
 kind = "cache_lookup"
-source = "crates/plurxd/src/shared_cache.rs"
-anchor = "pub(crate) async fn run_mount_io"
+source = "crates/plurxd-media-core/src/shared_cache.rs"
+anchor = "pub async fn run_mount_io"
 obligation = "keep blocking shared-cache access inside its bounded mount operation"
 
 [[surfaces]]
 id = "cache.shared_root_identity"
 kind = "cache_lookup"
-source = "crates/plurxd/src/shared_cache.rs"
+source = "crates/plurxd-media-core/src/shared_cache.rs"
 anchor = "async fn open_verified_root"
 obligation = "bind reads to the verified shared filesystem root before receipt validation"
 
 [[surfaces]]
 id = "cache.shared_root_admission"
 kind = "cache_write"
-source = "crates/plurxd/src/shared_cache.rs"
+source = "crates/plurxd-media-core/src/shared_cache.rs"
 anchor = "async fn publish_verified_root"
 obligation = "admit publication only through the verified shared root and preserve receipt identity"
 
 [[surfaces]]
 id = "cache.local_publish"
 kind = "cache_write"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "async fn publish_from("
 obligation = "publish a receipt with the immutable generation"
 
@@ -410,49 +410,49 @@ obligation = "bind receipt identity to descriptor-backed publication"
 [[surfaces]]
 id = "cache.shared_publish"
 kind = "cache_write"
-source = "crates/plurxd/src/shared_cache.rs"
+source = "crates/plurxd-media-core/src/shared_cache.rs"
 anchor = "pub(crate) async fn publish_generation("
 obligation = "copy and reverify the same qualified manifest and receipt"
 
 [[surfaces]]
 id = "cache.location_read"
 kind = "cache_lookup"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "async fn cache_read_location("
 obligation = "require a compatible receipt from either storage class"
 
 [[surfaces]]
 id = "cache.local_location_read"
 kind = "cache_lookup"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "async fn local_cache_read_location("
 obligation = "apply the same receipt rule to node-local fallback"
 
 [[surfaces]]
 id = "cache.speculative_hit"
 kind = "cache_lookup"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "async fn verified_cache_hit("
 obligation = "never report a hit from bytes without qualified completion"
 
 [[surfaces]]
 id = "cache.offer_verification"
 kind = "cache_lookup"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "async fn verify_cache_offer_location("
 obligation = "authenticate the offered generation and receipt"
 
 [[surfaces]]
 id = "cache.shared_read_prepare"
 kind = "cache_lookup"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "async fn prepare_shared_cached_read("
 obligation = "pin the exact shared generation before receipt validation"
 
 [[surfaces]]
 id = "cache.session_serve"
 kind = "cache_serve"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 anchor = "async fn serve_cached("
 obligation = "install only a receipt-compatible cached session"
 
@@ -481,14 +481,14 @@ obligation = "cache decoded manifests only under their fenced digest and receipt
 [[surfaces]]
 id = "offline.prepare"
 kind = "offline_owner"
-source = "crates/plurxd/src/offline.rs"
+source = "crates/plurxd-media-core/src/offline.rs"
 anchor = "async fn prepare("
 obligation = "persist one job-scoped recovery budget across claims and restarts"
 
 [[surfaces]]
 id = "offline.publish_ready"
 kind = "offline_owner"
-source = "crates/plurxd/src/offline.rs"
+source = "crates/plurxd-media-core/src/offline.rs"
 anchor = "async fn publish_ready("
 obligation = "refuse ready state without complete qualified producer evidence"
 

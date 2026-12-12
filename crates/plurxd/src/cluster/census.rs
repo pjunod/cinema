@@ -1202,19 +1202,24 @@ fn src_root() -> std::path::PathBuf {
 
 /// Every production file's reach-arounds.
 fn census() -> Census {
-    let root = src_root();
-    let files = source_inventory::production_files(&root, &[])
-        .into_iter()
-        .map(|path| {
+    // Moved daemon code still belongs to the census. Only daemon paths
+    // may claim a facade or transport exemption.
+    let media = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../plurxd-media-core/src")
+        .canonicalize()
+        .expect("media source directory");
+    let mut files = Vec::new();
+    for (prefix, root) in [("", src_root()), ("plurxd-media-core/", media)] {
+        for path in source_inventory::production_files(&root, &[]) {
             let rel = path
                 .strip_prefix(&root)
                 .expect("a production file under src")
                 .to_string_lossy()
                 .replace('\\', "/");
             let source = std::fs::read_to_string(&path).expect("read a production file");
-            (rel, source)
-        })
-        .collect::<Vec<_>>();
+            files.push((format!("{prefix}{rel}"), source));
+        }
+    }
     let mut declarations = Declarations::default();
     for (rel, source) in &files {
         let scope = if exempt(rel) {

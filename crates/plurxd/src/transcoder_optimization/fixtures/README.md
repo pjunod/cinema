@@ -16,7 +16,7 @@ All clips are lossy re-encodes; no mastering-display or content-light metadata
 was invented. These clips exercise throughput and backend completion, not a
 picture-fidelity acceptance corpus.
 
-[manifest.json](manifest.json) pins exact sizes, SHA-256 hashes, original URL,
+[manifest.json](../../../../plurxd-media-core/src/transcoder_optimization/fixtures/manifest.json) pins exact sizes, SHA-256 hashes, original URL,
 attribution, preparation versions and adaptations. The total embedded payload
 is 26,367,959 bytes. The daemon materializes and verifies these trusted bytes
 in its local runtime cache. It does not download a master, accept arbitrary

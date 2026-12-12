@@ -244,50 +244,31 @@ async fn cached_guide_reads_clip_the_window_and_generation_changes_discard_old_p
         state.store.put_setting(key, value).await.expect("settings");
     }
     let start = crate::live_tv::unix_seconds();
-    let programme = |at, title: &str| crate::live_tv::LiveTvProgramme {
-        start: at,
-        end: at + 1_800,
-        title: title.into(),
-        episode_title: None,
-        episode: None,
-        synopsis: None,
-        image_url: None,
-        original_air_date: None,
-        series_id: None,
-        programme_id: None,
-        is_new: None,
-        filters: Vec::new(),
-    };
+    let programme =
+        |at, title: &str| crate::live_tv::LiveTvProgramme::for_test(at, at + 1_800, title.into());
     state
         .live_tv
         .remember_relayed_guide(
             0,
-            LiveTvGuide {
-                source: "hdhomerun".into(),
-                freshness: crate::live_tv::GuideFreshness::Fresh,
-                age_seconds: 0,
-                fetched_at: Some(start),
-                window: GuideWindow {
+            LiveTvGuide::fresh_for_test(
+                "hdhomerun",
+                start,
+                GuideWindow {
                     start: start - 3_600,
                     end: start + 10_800,
                 },
-                refresh_error: None,
-                next_refresh_at: Some(start + 600),
-                matched_channels: 1,
-                lineup_channels: 1,
-                channels: vec![crate::live_tv::LiveTvGuideChannel {
-                    id: "7.1".into(),
-                    guide_number: "7.1".into(),
-                    affiliate: None,
-                    image_url: None,
-                    programmes: vec![
+                start + 600,
+                vec![crate::live_tv::LiveTvGuideChannel::for_test(
+                    "7.1",
+                    "7.1",
+                    vec![
                         programme(start - 1_800, "Past"),
                         programme(start, "Current"),
                         programme(start + 1_800, "Next"),
                         programme(start + 3_600, "Later"),
                     ],
-                }],
-            },
+                )],
+            ),
         )
         .await;
     let Json(clipped) = guide_document(

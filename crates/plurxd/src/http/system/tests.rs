@@ -383,26 +383,29 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                         source_processed: Vec::new(),
                         receiver_processed: Vec::new(),
                         analysis: Vec::new(),
-                        live_tv: vec![crate::live_tv::LiveTvActivity {
-                            client: None,
-                            stop_id: String::new(),
-                            channel_number: "7.1".into(),
-                            channel_name: "Remote TV".into(),
-                            user: "viewer".into(),
-                            owner_node_id: "node-b".into(),
-                            encoder: "software".into(),
-                            age_seconds: 1,
-                            output_height: 720,
-                            state: "active".into(),
-                            programme_title: Some("City Beat".into()),
-                            delivery: None,
-                            output_service: Some(crate::live_tv::LiveTvOutputService {
-                                generation: 2,
-                                phase: plurx_core::resource_observation::WorkPhase::InputPaced,
-                                committed_segment_bytes: 4_096,
-                                sample_age_ms: 500,
-                            }),
-                        }],
+                        live_tv: vec![crate::live_tv::LiveTvActivity::for_test(
+                            crate::live_tv::LiveTvActivityFixture {
+                                client: None,
+                                stop_id: String::new(),
+                                channel_number: "7.1".into(),
+                                channel_name: "Remote TV".into(),
+                                user: "viewer".into(),
+                                owner_node_id: "node-b".into(),
+                                encoder: "software".into(),
+                                age_seconds: 1,
+                                output_height: 720,
+                                state: "active".into(),
+                                programme_title: Some("City Beat".into()),
+                                output_service: Some(
+                                    crate::live_tv::LiveTvOutputService::for_test(
+                                        2,
+                                        plurx_core::resource_observation::WorkPhase::InputPaced,
+                                        4_096,
+                                        500,
+                                    ),
+                                ),
+                            },
+                        )],
                         dvr: None,
                         placements: Vec::new(),
                         live_clients: Vec::new(),
@@ -431,8 +434,8 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
     let output = live_tv[0]
         .output_service
         .expect("remote owner output service");
-    assert_eq!(output.generation, 2);
-    assert_eq!(output.committed_segment_bytes, 4_096);
+    assert_eq!(output.generation_for_test(), 2);
+    assert_eq!(output.committed_segment_bytes_for_test(), 4_096);
     let rows = rows.as_array().expect("delivery array");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["node_id"], "node-b");

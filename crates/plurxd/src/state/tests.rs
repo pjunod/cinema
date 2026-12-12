@@ -10,9 +10,13 @@ fn subtitle_source_job_argv_has_no_index_pipe_and_ends_in_null_sentinel() {
     std::fs::write(&source, b"source").expect("source");
     let stamp =
         crate::fragment_index_cluster::source_stamp(&std::fs::metadata(&source).expect("metadata"));
-    let plan =
-        crate::subtitle_ride_along::RideAlongPlan::standalone(temp.path(), 7, stamp, vec![0])
-            .expect("plan");
+    let plan = crate::subtitle_ride_along::RideAlongPlan::standalone_for_test(
+        temp.path(),
+        7,
+        stamp,
+        vec![0],
+    )
+    .expect("plan");
     let argv = subtitle_source_argv("/dev/fd/3", &[], &plan);
     assert!(argv.iter().all(|arg| arg != "pipe:1"));
     assert!(argv.last().is_some_and(|arg| arg.ends_with("[f=null]-")));
@@ -21,18 +25,12 @@ fn subtitle_source_job_argv_has_no_index_pipe_and_ends_in_null_sentinel() {
 
 #[test]
 fn subtitle_source_full_extracted_coverage_is_a_no_op_before_spawning() {
+    use crate::subtitle_ride_along::{ProbedKind, ProbedTrack};
     use plurx_core::store::SubtitleSourcePublication;
+
     let tracks = [
-        crate::subtitle_ride_along::ProbedTrack {
-            ordinal: 0,
-            kind: crate::subtitle_ride_along::ProbedKind::Text,
-            stream_index: 1,
-        },
-        crate::subtitle_ride_along::ProbedTrack {
-            ordinal: 1,
-            kind: crate::subtitle_ride_along::ProbedKind::Pgs,
-            stream_index: 2,
-        },
+        ProbedTrack::new_for_test(0, ProbedKind::Text, 1),
+        ProbedTrack::new_for_test(1, ProbedKind::Pgs, 2),
     ];
     let mut row = SubtitleSourcePublication {
         file_id: 7,
@@ -1958,8 +1956,7 @@ async fn subtitle_jobs_share_capacity_and_source_identity_in_either_builder_orde
             .shares_pool(&transcode.admissions()));
         let identity = jobs.source_identity.read().expect("source identity");
         let identity = identity.as_ref().expect("configured source identity");
-        assert_eq!(identity.node_id, "node-a");
-        assert_eq!(identity.boot_id, boot_id);
+        assert_eq!(identity.parts_for_test(), ("node-a", boot_id));
     }
 }
 
@@ -2566,9 +2563,13 @@ async fn normal_subtitle_job_yields_uncharged_to_playback_but_foreground_is_not_
     let _busy = transcode.test_mark_live_waiting();
     let lost = CancellationToken::new();
     for _ in 0..3 {
-        let plan =
-            crate::subtitle_ride_along::RideAlongPlan::standalone(work.path(), 8, stamp, vec![0])
-                .expect("normal plan");
+        let plan = crate::subtitle_ride_along::RideAlongPlan::standalone_for_test(
+            work.path(),
+            8,
+            stamp,
+            vec![0],
+        )
+        .expect("normal plan");
         assert!(matches!(
             run_subtitle_source_pass(
                 plan,
@@ -2587,9 +2588,13 @@ async fn normal_subtitle_job_yields_uncharged_to_playback_but_foreground_is_not_
             })
         ));
     }
-    let plan =
-        crate::subtitle_ride_along::RideAlongPlan::standalone(work.path(), 8, stamp, vec![0])
-            .expect("foreground plan");
+    let plan = crate::subtitle_ride_along::RideAlongPlan::standalone_for_test(
+        work.path(),
+        8,
+        stamp,
+        vec![0],
+    )
+    .expect("foreground plan");
     assert!(
         run_subtitle_source_pass(plan, &source, &[], true, work.path(), &lost, None, &|| {})
             .await
@@ -3762,7 +3767,7 @@ fn the_lease_that_bypasses_the_membership_gate_is_named_rather_than_denied() {
     }
 
     // And the exception is exactly one call site, still outside the gate.
-    let shared_cache = include_str!("../shared_cache.rs");
+    let shared_cache = include_str!("../../../plurxd-media-core/src/shared_cache.rs");
     assert_eq!(
         shared_cache.matches(needle.as_str()).count(),
         SHARED_STORAGE_SINGLETON_RESOURCES.len(),
@@ -4592,18 +4597,22 @@ async fn a_riding_pass_publishes_only_while_its_source_and_its_row_are_current()
     let dir = crate::subtitle_source::file_dir(&root, file.id);
     let pass = || async {
         let source = std::fs::File::open(&fixture.source).expect("held source");
-        crate::fragindex::build_from_attested_file_with_progress(
+        crate::fragindex::build_shared_from_attested_file_with_progress_and_store(
             &file,
             &source,
             "fixture-object-v1",
-            video,
+            &[video],
             cache.path(),
             std::time::Duration::from_secs(60),
             |_: &crate::fragindex::PassProgress| {},
             Some(&gate),
             &tokio_util::sync::CancellationToken::new(),
+            None,
         )
         .await
+        .into_iter()
+        .next()
+        .expect("the pass returned one identity")
         .ride_along
         .expect("the pass rode along")
     };
@@ -5256,18 +5265,22 @@ async fn a_riding_pass_finished_after_the_switch_went_off_publishes_nothing() {
     let root = crate::subtitle_source::store_root(cache.path());
     let gate = crate::subtitle_ride_along::RideAlongGate::for_test(root.clone());
     let source = std::fs::File::open(&fixture.source).expect("held source");
-    let pending = crate::fragindex::build_from_attested_file_with_progress(
+    let pending = crate::fragindex::build_shared_from_attested_file_with_progress_and_store(
         &file,
         &source,
         "fixture-object-v1",
-        plurx_core::transcode::CopyVideoOptions::new(false, false),
+        &[plurx_core::transcode::CopyVideoOptions::new(false, false)],
         cache.path(),
         std::time::Duration::from_secs(60),
         |_: &crate::fragindex::PassProgress| {},
         Some(&gate),
         &tokio_util::sync::CancellationToken::new(),
+        None,
     )
     .await
+    .into_iter()
+    .next()
+    .expect("the pass returned one identity")
     .ride_along
     .expect("the pass rode along");
     // Turned off after the gate let the pass ride.
@@ -7124,7 +7137,7 @@ async fn reanalyze_reports_a_held_or_ineligible_probe_repair_as_typed_refusals()
 /// lease.
 #[test]
 fn dv_title_progress_reports_stage_and_elapsed_and_leaves_with_its_attempt() {
-    use super::dv_title_stage as stage;
+    use crate::analysis_progress::test_dv_title_stage as stage;
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
     let artwork = crate::test_tempdir().expect("artwork");
     let jobs = manager(store, artwork.path());
@@ -7252,3 +7265,6 @@ fn a_pairing_refusal_keeps_the_enhancement_layer_on_disk() {
     };
     assert!(!refit_keeps_el(&identity));
 }
+
+#[path = "source_probe_daemon_tests.rs"]
+mod source_probe_daemon_tests;

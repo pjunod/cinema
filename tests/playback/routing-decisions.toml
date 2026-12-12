@@ -163,23 +163,23 @@ test_anchor = "pgs_overlay_contract_is_authenticated_typed_and_immutable"
 
 [[decisions]]
 id = "server.session-kind"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 source_anchor = "pub async fn create_session("
-test = "crates/plurxd/src/transcode/tests/chunk_07.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs"
 test_anchor = "manager_reads_prefs_and_runs_session_lifecycle"
 
 [[decisions]]
 id = "server.live-playlist-window"
-source = "crates/plurxd/src/transcode/rolling/segment_index.rs"
+source = "crates/plurxd-media-core/src/transcode/rolling/segment_index.rs"
 source_anchor = "fn served_live_playlist("
-test = "crates/plurxd/src/transcode/tests/chunk_05.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_05.rs"
 test_anchor = "retention_keeps_a_reload_margin_above_the_observed_fetch_lead"
 
 [[decisions]]
 id = "server.auto-rung"
-source = "crates/plurxd/src/transcode.rs"
+source = "crates/plurxd-media-core/src/transcode.rs"
 source_anchor = "pub async fn auto_height("
-test = "crates/plurxd/src/transcode/tests/chunk_02.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs"
 test_anchor = "hardware_auto_preserves_a_four_k_av1_sdr_source"
 
 [[decisions]]
@@ -207,9 +207,9 @@ test_anchor = "legacy_h264_preferences_match_existing_encoder_routes"
 
 [[decisions]]
 id = "server.hdr-encoder-grade"
-source = "crates/plurxd/src/transcode/manager/plan.rs"
+source = "crates/plurxd-media-core/src/transcode/manager/plan.rs"
 source_anchor = "pub(super) async fn encoder_and_grade_for_with_preference("
-test = "crates/plurxd/src/transcode/tests/chunk_01.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_01.rs"
 test_anchor = "the_hdr10_grade_is_refused_until_every_precondition_is_proved"
 
 [[decisions]]
@@ -221,7 +221,7 @@ test_anchor = "macos_processing_selects_only_proved_sdr_and_hdr10_surfaces"
 
 [[decisions]]
 id = "server.dv-processing-destination"
-source = "crates/plurxd/src/transcode/manager/candidates.rs"
+source = "crates/plurxd-media-core/src/transcode/manager/candidates.rs"
 source_anchor = "pub(super) fn processed_qualification_destination_with_ask("
 test = "crates/plurxd/src/http/hls/tests/chunk_06.rs"
 test_anchor = "reviewed_catalog_ingress_keeps_p81_scope_through_encode_and_reselection"
@@ -235,9 +235,9 @@ test_anchor = "every_preference_combination_preserves_conversion_and_native_cons
 
 [[decisions]]
 id = "server.dv-reconstructed-encoder"
-source = "crates/plurxd/src/dv_runtime.rs"
+source = "crates/plurxd-media-core/src/dv_runtime.rs"
 source_anchor = "pub(crate) fn completed_window_encoder("
-test = "crates/plurxd/src/dv_segment.rs"
+test = "crates/plurxd-media-core/src/dv_segment.rs"
 test_anchor = "reconstructed_intel_preferences_use_only_proved_vaapi_output"
 
 [[decisions]]
@@ -249,9 +249,9 @@ test_anchor = "completed_window_report_binds_publication_without_pixel_checksum_
 
 [[decisions]]
 id = "server.dv-failed-episode"
-source = "crates/plurxd/src/vodencode.rs"
+source = "crates/plurxd-media-core/src/vodencode.rs"
 source_anchor = "pub(crate) fn failed(key: &DvDigest) -> bool"
-test = "crates/plurxd/src/vodencode.rs"
+test = "crates/plurxd-media-core/src/vodencode.rs"
 test_anchor = "failed_later_window_excludes_fresh_create_without_predecessor_fields"
 
 [[decisions]]

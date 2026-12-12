@@ -3,6 +3,8 @@
 // (`staging_fixture_for_playback`), with the trial supplied by the test so no
 // renderer is needed.
 
+use crate::http::hls::processed_upgrade::RemoteUpgradeOwner;
+
 #[tokio::test]
 async fn remote_owned_original_arms_on_publication_and_waits_for_its_rendering_exchange() {
     use super::processed_upgrade::{
@@ -345,7 +347,9 @@ async fn a_busy_reconstruction_slot_leaves_the_upgrade_waiting() {
         &intent,
         &run,
         |_request, _recovery| {
-            std::future::ready(Err(crate::transcode::TranscodeManager::reconstruction_slot_busy()))
+            std::future::ready(Err(
+                crate::transcode::TranscodeManager::reconstruction_slot_busy_for_test(),
+            ))
         },
     )
     .await;
@@ -535,7 +539,8 @@ async fn auto_fel_refusal_reports_when_peer_selection_never_started() {
         .media_session_route_by_incarnation(&route.incarnation_id)
         .await
         .expect("route read");
-    let local_reason = crate::transcode::TranscodeManager::reconstruction_slot_busy();
+    let local_reason =
+        crate::transcode::TranscodeManager::reconstruction_slot_busy_for_test();
     let refusal = crate::transcode::vod_refusal_error(
         crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
         &local_reason,
@@ -631,7 +636,7 @@ async fn a_late_qualification_resumes_once_with_fresh_authority_and_keeps_its_re
         move |intent,run,pending| {
             let context=intent.request.candidate_context.as_ref().expect("fresh context");
             assert_eq!(context.planning_binding,Some(expected));
-            assert!(context.required_fel_qualification.is_some(),"the resumed trial is restricted to its exact receipt");
+            assert!(context.requires_fel_qualification_for_test(),"the resumed trial is restricted to its exact receipt");
             assert!(super::processed_upgrade::processing_skip(&intent.session_id,&intent.incarnation_id)
                 .expect("explanation until replacement").reason.contains("until replacement"));
             *resumed.lock().expect("resumed")=Some(intent.request);

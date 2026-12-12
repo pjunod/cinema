@@ -267,6 +267,7 @@ pub(crate) struct PlacementLog {
 impl PlacementLog {
     /// The collector to scope over the calls that record remote placement
     /// outcomes (`REMOTE_PLACEMENT_NOTES`).
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn notes(&self) -> crate::media_pool::RemotePlacementNotes {
         self.notes.clone()
     }
@@ -2339,18 +2340,14 @@ mod tests {
         let mut workers = local_workers(&state).await;
         workers.accepting_work = true;
         workers.observed_at_ms = 123;
-        workers.subtitles = Some(crate::subtitle_models::WorkerObservation {
-            node_id: "owner".to_owned(),
-            label: "subtitle worker".to_owned(),
-            eligible: true,
-            observed_at_ms: 123,
-            expires_at_ms: 60_123,
-            engine: None,
-            models: Vec::new(),
-            waits: Vec::new(),
-            cores: Some(4),
-            requirements: None,
-        });
+        workers.subtitles = Some(crate::subtitle_models::WorkerObservation::for_test(
+            "owner",
+            "subtitle worker",
+            true,
+            123,
+            60_123,
+            Some(4),
+        ));
         let mut snapshot = empty_snapshot("owner".to_owned());
         let old = PeerActivityOutcome::Answered(Box::new(snapshot.clone()));
         assert!(old.translation_owner("owner").is_none());
@@ -2641,24 +2638,26 @@ mod tests {
             dvr: Some(crate::live_tv::dvr::DvrObservationSnapshot {
                 observed_sink_count: 1,
                 truncated: false,
-                observations: vec![crate::live_tv::dvr::DvrCaptureObservation {
-                    recording_id: "recording-a".to_owned(),
-                    channel_id: "channel-a".to_owned(),
-                    airing_start: 1_789_000_800,
-                    owner_node_id: "node-b".to_owned(),
-                    config_generation: 0,
-                    serving_generation: 0,
-                    attempt: 1,
-                    phase: "writing".to_owned(),
-                    observation_age_ms: 0,
-                    last_write_age_ms: Some(250),
-                    first_write_at_ms: Some(1_789_000_000_000),
-                    attempt_bytes_written: 4_096,
-                    prior_attempt_bytes: Some(0),
-                    write_bps: Some(2_048),
-                    reason_code: None,
-                    capture_service: None,
-                }],
+                observations: vec![crate::live_tv::dvr::DvrCaptureObservation::for_test(
+                    crate::live_tv::dvr::DvrCaptureObservationFixture {
+                        recording_id: "recording-a".to_owned(),
+                        channel_id: "channel-a".to_owned(),
+                        airing_start: 1_789_000_800,
+                        owner_node_id: "node-b".to_owned(),
+                        config_generation: 0,
+                        serving_generation: 0,
+                        attempt: 1,
+                        phase: "writing".to_owned(),
+                        observation_age_ms: 0,
+                        last_write_age_ms: Some(250),
+                        first_write_at_ms: Some(1_789_000_000_000),
+                        attempt_bytes_written: 4_096,
+                        prior_attempt_bytes: Some(0),
+                        write_bps: Some(2_048),
+                        reason_code: None,
+                        capture_service: None,
+                    },
+                )],
                 recording_transports: 1,
                 storage_free_bytes: Some(1_000_000_000),
             }),
@@ -2677,12 +2676,12 @@ mod tests {
 
         let mut snapshot = snapshot;
         let row = &mut snapshot.dvr.as_mut().expect("DVR snapshot").observations[0];
-        row.capture_service = Some(crate::live_tv::dvr::DvrCaptureService {
-            sample_age_ms: 14_999,
-            acknowledged_bytes: 4_096,
-            write_deadline_slack_ms: Some(28_000),
-            queued_write_bytes: Some(0),
-        });
+        row.capture_service = Some(crate::live_tv::dvr::DvrCaptureService::for_test(
+            14_999,
+            4_096,
+            Some(28_000),
+            Some(0),
+        ));
         let new_body = serde_json::to_vec(&snapshot).expect("new DVR snapshot JSON");
         assert!(snapshot_is_bounded(&snapshot, "node-b"));
         #[derive(serde::Deserialize)]
@@ -2704,10 +2703,10 @@ mod tests {
         let service = aged.dvr.expect("DVR snapshot").observations[0]
             .capture_service
             .expect("source write observation");
-        assert_eq!(service.sample_age_ms, 15_001);
-        assert_eq!(service.acknowledged_bytes, 4_096);
-        assert_eq!(service.write_deadline_slack_ms, None);
-        assert_eq!(service.queued_write_bytes, None);
+        assert_eq!(service.sample_age_ms_for_test(), 15_001);
+        assert_eq!(service.acknowledged_bytes_for_test(), 4_096);
+        assert_eq!(service.write_deadline_slack_ms_for_test(), None);
+        assert_eq!(service.queued_write_bytes_for_test(), None);
     }
 
     #[test]
@@ -2813,7 +2812,7 @@ mod tests {
     #[test]
     fn live_tv_activity_reservation_handles_escaped_rows_and_checks_owner_identity() {
         let node_id = "\0".repeat(MAX_NODE_ID_BYTES);
-        let row = crate::live_tv::LiveTvActivity {
+        let row = crate::live_tv::LiveTvActivity::for_test(crate::live_tv::LiveTvActivityFixture {
             client: None,
             stop_id: String::new(),
             channel_number: "\0".repeat(32),
@@ -2824,15 +2823,14 @@ mod tests {
             age_seconds: u64::MAX,
             output_height: 1080,
             state: "\0".repeat(32),
-            delivery: None,
             programme_title: Some("\0".repeat(256)),
-            output_service: Some(crate::live_tv::LiveTvOutputService {
-                generation: u64::MAX,
-                phase: plurx_core::resource_observation::WorkPhase::InputPaced,
-                committed_segment_bytes: u64::MAX,
-                sample_age_ms: u64::MAX,
-            }),
-        };
+            output_service: Some(crate::live_tv::LiveTvOutputService::for_test(
+                u64::MAX,
+                plurx_core::resource_observation::WorkPhase::InputPaced,
+                u64::MAX,
+                u64::MAX,
+            )),
+        });
         let delivery = ActivityDelivery {
             stop_id: None,
             vod_observation: None,
@@ -2877,8 +2875,8 @@ mod tests {
         };
         let mut sample = aged.live_tv[0].output_service.expect("aged service");
         assert_eq!(sample.sample_age_ms, 15_001);
-        assert_eq!(sample.committed_segment_bytes, u64::MAX);
-        sample.phase = plurx_core::resource_observation::WorkPhase::Producing;
+        assert_eq!(sample.committed_segment_bytes_for_test(), u64::MAX);
+        sample.set_phase_for_test(plurx_core::resource_observation::WorkPhase::Producing);
         snapshot.live_tv[0].output_service = Some(sample);
         assert!(!snapshot_is_bounded(&snapshot, &node_id));
         snapshot.live_tv[0].output_service = None;
@@ -2977,7 +2975,7 @@ mod tests {
         attach_live_tv(
             &mut snapshot,
             vec![
-                crate::live_tv::LiveTvActivity {
+                crate::live_tv::LiveTvActivity::for_test(crate::live_tv::LiveTvActivityFixture {
                     client: None,
                     stop_id: String::new(),
                     channel_number: "\0".repeat(32),
@@ -2988,15 +2986,14 @@ mod tests {
                     age_seconds: u64::MAX,
                     output_height: 1080,
                     state: "\0".repeat(32),
-                    delivery: None,
                     programme_title: Some("\0".repeat(256)),
-                    output_service: Some(crate::live_tv::LiveTvOutputService {
-                        generation: u64::MAX,
-                        phase: plurx_core::resource_observation::WorkPhase::InputPaced,
-                        committed_segment_bytes: u64::MAX,
-                        sample_age_ms: u64::MAX,
-                    }),
-                };
+                    output_service: Some(crate::live_tv::LiveTvOutputService::for_test(
+                        u64::MAX,
+                        plurx_core::resource_observation::WorkPhase::InputPaced,
+                        u64::MAX,
+                        u64::MAX,
+                    )),
+                });
                 4
             ],
         );
@@ -3006,29 +3003,33 @@ mod tests {
                 observed_sink_count: 64,
                 truncated: false,
                 observations: vec![
-                    crate::live_tv::dvr::DvrCaptureObservation {
-                        recording_id: "\0".repeat(128),
-                        channel_id: "\0".repeat(256),
-                        airing_start: 1,
-                        owner_node_id: "node-b".into(),
-                        config_generation: 0,
-                        serving_generation: 0,
-                        attempt: 1,
-                        phase: "writing".into(),
-                        observation_age_ms: 0,
-                        last_write_age_ms: None,
-                        first_write_at_ms: None,
-                        attempt_bytes_written: u64::MAX,
-                        prior_attempt_bytes: None,
-                        write_bps: None,
-                        reason_code: None,
-                        capture_service: Some(crate::live_tv::dvr::DvrCaptureService {
-                            sample_age_ms: 0,
-                            acknowledged_bytes: u64::MAX,
-                            write_deadline_slack_ms: Some(i64::MIN),
-                            queued_write_bytes: Some(crate::live_tv::dvr::DVR_SINK_QUEUE_BYTES),
-                        }),
-                    };
+                    crate::live_tv::dvr::DvrCaptureObservation::for_test(
+                        crate::live_tv::dvr::DvrCaptureObservationFixture {
+                            recording_id: "\0".repeat(128),
+                            channel_id: "\0".repeat(256),
+                            airing_start: 1,
+                            owner_node_id: "node-b".into(),
+                            config_generation: 0,
+                            serving_generation: 0,
+                            attempt: 1,
+                            phase: "writing".into(),
+                            observation_age_ms: 0,
+                            last_write_age_ms: None,
+                            first_write_at_ms: None,
+                            attempt_bytes_written: u64::MAX,
+                            prior_attempt_bytes: None,
+                            write_bps: None,
+                            reason_code: None,
+                            capture_service: Some(
+                                crate::live_tv::dvr::DvrCaptureService::for_test(
+                                    0,
+                                    u64::MAX,
+                                    Some(i64::MIN),
+                                    Some(crate::live_tv::dvr::DVR_SINK_QUEUE_BYTES),
+                                )
+                            ),
+                        }
+                    );
                     64
                 ],
                 recording_transports: 1,
@@ -3808,20 +3809,21 @@ mod tests {
             "a label outside the vocabulary is not kept"
         );
 
-        let row = |stop: &str, client: Option<&str>| crate::live_tv::LiveTvActivity {
-            client: client.map(str::to_owned),
-            stop_id: stop.to_owned(),
-            channel_number: "7.1".into(),
-            channel_name: "KXTV".into(),
-            user: "ravi".into(),
-            owner_node_id: "node-owner".into(),
-            encoder: "copy".into(),
-            age_seconds: 1,
-            output_height: 1080,
-            state: "playing".into(),
-            delivery: None,
-            programme_title: None,
-            output_service: None,
+        let row = |stop: &str, client: Option<&str>| {
+            crate::live_tv::LiveTvActivity::for_test(crate::live_tv::LiveTvActivityFixture {
+                client: client.map(str::to_owned),
+                stop_id: stop.to_owned(),
+                channel_number: "7.1".into(),
+                channel_name: "KXTV".into(),
+                user: "ravi".into(),
+                owner_node_id: "node-owner".into(),
+                encoder: "copy".into(),
+                age_seconds: 1,
+                output_height: 1080,
+                state: "playing".into(),
+                programme_title: None,
+                output_service: None,
+            })
         };
         let mut rows = vec![
             row(&stop_id, None),

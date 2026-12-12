@@ -198,7 +198,7 @@ fn a_busy_reconstruction_slot_holds_the_waiting_upgrade_without_running_it() {
 fn the_trial_and_release_paths_keep_their_reconstruction_contracts() {
     // A trial refused for another play's slot must reach the upgrade
     // recognisably, not wrapped as a terminal "processed window refused".
-    let create = include_str!("../../transcode/manager/create.rs");
+    let create = include_str!("../../../../plurxd-media-core/src/transcode/manager/create.rs");
     let arm = create
         .find("if pending_fel_qualification(&reason).is_some()")
         .expect("the trial's refusal arm");

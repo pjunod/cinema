@@ -676,17 +676,17 @@ mod tests {
         use plurx_core::playback::candidate::{CandidateId, CandidateRoute};
         let mut engine = decision(PlaybackMethod::Remux);
         engine.prior_kbps = None;
-        engine.measured_candidate_outputs =
-            Some(vec![crate::vodserve::retained::MeasuredCandidateOutput {
-                candidate_id: CandidateId([4; 16]),
-                recipe_digest: [7; 32],
-                route: CandidateRoute::Remux,
-                artifact_id: "source-private-artifact".into(),
-                output_identity: "source-private-output".into(),
-                qualification: "complete_full_mux_rfc8216_v1",
-                average_bps: 2_000_000,
-                peak_bps: 3_000_000,
-            }]);
+        engine.measured_candidate_outputs = Some(vec![
+            crate::vodserve::retained::MeasuredCandidateOutput::complete_for_test(
+                CandidateId([4; 16]),
+                [7; 32],
+                CandidateRoute::Remux,
+                "source-private-artifact".into(),
+                "source-private-output".into(),
+                2_000_000,
+                3_000_000,
+            ),
+        ]);
         let public = serde_json::to_value(&engine).expect("public decision");
         assert!(public.get("measured_candidate_outputs").is_some());
         assert!(DecodedDecision::parse(public, i64::MAX).is_err());

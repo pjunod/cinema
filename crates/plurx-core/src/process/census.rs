@@ -32,6 +32,7 @@ const DAEMON_CRATES: &[&str] = &[
     "plurxd-admission",
     "plurxd-catalog-http",
     "plurxd-media",
+    "plurxd-media-core",
     "plurxd-telemetry",
     "plurxd-version",
     "plurx-pgs",
@@ -635,8 +636,8 @@ fn every_production_descriptor_install_uses_the_single_builder() {
         crates.join("plurx-core/src/process/fixed_probe/pi_namespace.rs"),
         crates.join("plurx-core/src/process/inherited_descriptors.rs"),
         held_producer_hook.clone(),
-        crates.join("plurxd/src/subtitle_ride_along.rs"),
-        crates.join("plurxd/src/subtitle_translation/runtime.rs"),
+        crates.join("plurxd-media-core/src/subtitle_ride_along.rs"),
+        crates.join("plurxd-media-core/src/subtitle_translation/runtime.rs"),
     ];
     let mut violations = Vec::new();
     let mut builder_seen = false;
@@ -825,6 +826,10 @@ fn clippy_refuses_every_spawning_method_outside_tests() {
         ),
         (
             "plurxd-media/src/lib.rs",
+            "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
+        ),
+        (
+            "plurxd-media-core/src/lib.rs",
             "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
         ),
     ] {

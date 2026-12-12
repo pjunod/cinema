@@ -432,18 +432,6 @@ pub(crate) enum ProcessedRecoveryEvidence {
 
 pub(crate) use crate::playback_control::recovery_unavailable::RecoveryUnavailable;
 
-impl From<super::link_receipts::SourceIdentityMiss> for RecoveryUnavailable {
-    fn from(miss: super::link_receipts::SourceIdentityMiss) -> Self {
-        use super::link_receipts::SourceIdentityMiss as Miss;
-        match miss {
-            Miss::NoUser => Self::NoNetworkUser,
-            Miss::NoCredentialGeneration => Self::NoCredentialGeneration,
-            Miss::FenceOpen => Self::SourceFenceOpen,
-            Miss::Changed => Self::SourceChanged,
-        }
-    }
-}
-
 /// The read a bind is waiting on, so a deadline can say which one it cut.
 /// Atomic because the bind runs inside spawned (`Send`) upgrade tasks.
 #[derive(Default)]

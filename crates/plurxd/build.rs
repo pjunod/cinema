@@ -1,4 +1,4 @@
-//! plurxd's build script: the M7 source identity and the Windows manifest.
+//! plurxd's build script: the Windows manifest.
 //!
 //! The version stamp (`PLURX_BUILD`, `PLURX_SOURCE_COMMIT`, `PLURX_BUILT_AT`)
 //! is made by the plurxd-version crate's build script; see its header.
@@ -9,32 +9,12 @@
 
 use std::path::PathBuf;
 
-#[path = "build_support/m7_source.rs"]
-mod m7_source;
-
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(plurx_dv_segment_probe)");
     // lib.rs reads `option_env!("PLURX_BUILD_SHA")` for the application
     // identity it reports.
     println!("cargo:rerun-if-env-changed=PLURX_BUILD_SHA");
-    println!("cargo:rerun-if-changed=build_support/m7_source.rs");
-    stamp_m7_source();
     embed_windows_manifest();
-}
-
-/// `PLURX_M7_SOURCE_SHA256`, the M7 half of a settled title's M7 identity;
-/// see `build_support/m7_source.rs` for the file set and where it lives. The
-/// sources are this workspace's own, so a missing one is a broken checkout
-/// and fails the build.
-fn stamp_m7_source() {
-    let crate_dir = PathBuf::from(
-        std::env::var("CARGO_MANIFEST_DIR").expect("Cargo always sets CARGO_MANIFEST_DIR"),
-    );
-    let lines = m7_source::cargo_directives(&crate_dir)
-        .unwrap_or_else(|err| panic!("hashing the M7 sources: {err}"));
-    for line in lines {
-        println!("{line}");
-    }
 }
 
 fn embed_windows_manifest() {

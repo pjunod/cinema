@@ -767,7 +767,7 @@
       },
       {
         "anchor": "pub async fn produce(",
-        "source": "crates/plurxd/src/transcode/manager/produce.rs",
+        "source": "crates/plurxd-media-core/src/transcode/manager/produce.rs",
         "table": "review \u00a73 artifact producer caller",
         "scope": "item",
         "item": "impl TranscodeManager > #[cfg(test)] fn produce",
@@ -775,7 +775,7 @@
       },
       {
         "anchor": "            true\n        } else if let Some(fence) = publication_fence {\n            PublicationStore::fenced(self.store.as_ref(), fence.clone())",
-        "source": "crates/plurxd/src/transcode/manager/produce.rs",
+        "source": "crates/plurxd-media-core/src/transcode/manager/produce.rs",
         "table": "review \u00a73 citation crates/plurxd/src/transcode/manager/produce.rs:2120",
         "scope": "item",
         "item": "impl TranscodeManager > fn produce_normalized",
@@ -1487,7 +1487,7 @@
       },
       {
         "table": "same-file dependency of produce: produce.rs fn produce_attempt",
-        "source": "crates/plurxd/src/transcode/manager/produce.rs",
+        "source": "crates/plurxd-media-core/src/transcode/manager/produce.rs",
         "anchor": "async fn produce_attempt(",
         "scope": "item",
         "item": "impl TranscodeManager > fn produce_attempt",
@@ -1495,7 +1495,7 @@
       },
       {
         "table": "same-file dependency of produce_normalized: produce.rs fn touch_claim",
-        "source": "crates/plurxd/src/transcode/manager/produce.rs",
+        "source": "crates/plurxd-media-core/src/transcode/manager/produce.rs",
         "anchor": "async fn touch_claim(&self, hash: &str, node_id: &str) {",
         "scope": "item",
         "item": "impl TranscodeManager > fn touch_claim",
@@ -1503,7 +1503,7 @@
       },
       {
         "table": "same-file dependency of produce_normalized: produce.rs fn produce_into_budgeted",
-        "source": "crates/plurxd/src/transcode/manager/produce.rs",
+        "source": "crates/plurxd-media-core/src/transcode/manager/produce.rs",
         "anchor": "async fn produce_into_budgeted(",
         "scope": "item",
         "item": "impl TranscodeManager > fn produce_into_budgeted",

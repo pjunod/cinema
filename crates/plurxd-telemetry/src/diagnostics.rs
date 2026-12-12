@@ -368,6 +368,9 @@ pub struct SnapshotDeps {
     pub node_id: String,
     pub shutdown: CancellationToken,
     pub transcode: Arc<dyn SnapshotTranscode>,
+    /// Identity of the running daemon, supplied by its composition layer.
+    pub app_version: &'static str,
+    pub build: &'static str,
 }
 
 pub fn snapshot_capabilities(recorder: Arc<Recorder>) -> Response {
@@ -605,8 +608,8 @@ async fn collect(
         );
         facts.insert("hw_slots".into(), (slots as u64).min(604_800_000).into());
         facts.insert("hw_max".into(), (maximum as u64).min(604_800_000).into());
-        facts.insert("app_version".into(), plurxd_version::version::SEMVER.into());
-        facts.insert("build".into(), plurxd_version::version::BUILD.into());
+        facts.insert("app_version".into(), state.app_version.into());
+        facts.insert("build".into(), state.build.into());
         facts.insert("phase".into(), "readiness".into());
         facts.insert("observed".into(), state.cluster.ready().into());
         result.events.push(Event {

@@ -3085,7 +3085,7 @@ mod tests {
             .await
             .expect("verified shared mount");
         assert!(shared
-            .publish_generation(&recipe, package.file_id, 7, &local_generation, &manifest,)
+            .publish_generation_for_test(&recipe, package.file_id, 7, &local_generation, &manifest,)
             .await
             .expect("shared publication"));
         fixture.state.shared_cache = Arc::clone(&shared);
@@ -3140,7 +3140,7 @@ mod tests {
             .expect("local fallback body")
             .to_bytes();
         assert_eq!(bytes.as_ref(), b"portable-video");
-        assert!(!shared.is_verified());
+        assert!(!shared.is_verified_for_test());
         assert!(shared.root().await.is_none());
         assert!(fixture
             .state

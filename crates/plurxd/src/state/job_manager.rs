@@ -9345,7 +9345,12 @@ impl JobManager {
                         crate::fragment_index_cluster::open_source_fence(&file, Some(&revision))
                             .await
                             .map_err(|_| unavailable())?;
-                    let chapters = match crate::chapter_markers::probe_chapters_until(
+                    #[cfg(not(test))]
+                    use crate::chapter_markers::probe_chapters_until;
+                    #[cfg(test)]
+                    use crate::chapter_markers::probe_chapters_with_fixture_until as probe_chapters_until;
+
+                    let chapters = match probe_chapters_until(
                         #[cfg(test)]
                         &file.path,
                         &source.handle,
@@ -12733,6 +12738,10 @@ mod tests;
 #[cfg(test)]
 #[path = "backfill_tests.rs"]
 mod backfill_tests;
+
+#[cfg(test)]
+#[path = "output_preparation_drain_tests.rs"]
+mod output_preparation_drain_tests;
 
 /// Why an admin probe repair (`POST /items/{id}/reanalyze`) produced no
 /// report. The first three are the cluster's ordinary rules, not faults, so

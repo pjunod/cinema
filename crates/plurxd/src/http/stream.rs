@@ -2871,9 +2871,9 @@ pub async fn stream_status(
 // --- direct-play range serving ---------------------------------------------
 
 #[cfg(test)]
-use crate::source_input::file_range::{file_content_type as content_type, parse_range};
+use plurxd_base::source_input::file_range::{file_content_type as content_type, parse_range};
 
-pub(crate) use crate::source_input::file_range::{
+pub(crate) use plurxd_base::source_input::file_range::{
     file_content_type, file_range_head, plan_file_range, FileRangePlan,
 };
 

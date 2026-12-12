@@ -194,13 +194,13 @@ class CatalogCase(unittest.TestCase):
             ("crates/plurxd-media/src/copyseg/presentation.rs", rolling),
             ("crates/plurxd-media/src/copyseg/picture_clock.rs", rolling),
             ("crates/plurxd-media/src/copyseg/split.rs", rolling),
-            ("crates/plurxd/src/source_fence.rs", (*rolling, "sharing.authority")),
+            ("crates/plurxd-media-core/src/source_fence.rs", (*rolling, "sharing.authority")),
             (
                 "crates/plurxd-media/src/subtitle_source_storage.rs",
                 (*rolling, "sharing.authority"),
             ),
             (
-                "crates/plurxd/src/copy_analysis/lease.rs",
+                "crates/plurxd-media-core/src/copy_analysis/lease.rs",
                 ("cluster.media-observation", "library.channels", "playback.pipeline"),
             ),
         ):
@@ -209,16 +209,24 @@ class CatalogCase(unittest.TestCase):
                 with self.subTest(path=path, point=point):
                     self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
 
-    def test_media_process_and_cache_owners_and_daemon_shims_select_playback(self):
+    def test_media_process_and_cache_implementations_and_adapters_select_playback(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
-        for crate in ("plurxd", "plurxd-media"):
-            for module in ("process_control", "producer_spawn", "playback_cache"):
-                path = f"crates/{crate}/src/{module}.rs"
+        paths = (
+            "crates/plurxd-media/src/playback_cache.rs",
+            "crates/plurxd-media/src/process_control.rs",
+            "crates/plurxd-media/src/producer_spawn.rs",
+            "crates/plurxd-media-core/src/playback_cache.rs",
+            "crates/plurxd-media-core/src/process_control.rs",
+            "crates/plurxd-media-core/src/producer_spawn.rs",
+            "crates/plurx-core/src/process/bounded.rs",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file())
                 selection = select_points(catalog, (path,))
-                with self.subTest(path=path):
-                    self.assertIn(
-                        f"path:{path}", selection.reasons.get("playback.pipeline", ())
-                    )
+                self.assertIn(
+                    f"path:{path}", selection.reasons.get("playback.pipeline", ())
+                )
 
     def test_ffmpeg_helpers_and_their_tests_select_playback(self):
         catalog = load_catalog(ROOT / "validation/points.toml")

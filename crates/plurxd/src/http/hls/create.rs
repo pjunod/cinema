@@ -9367,12 +9367,22 @@ pub(crate) use crate::transcode::source_playback::{
 #[cfg(test)]
 use crate::transcode::source_playback::validate_prepared_copy_head;
 
+pub(crate) trait PreparedSourcePlaybackResponse {
+    fn start_response(
+        &self,
+        state: &AppState,
+        info: &crate::transcode::StartInfo,
+        incarnation_id: &str,
+        owner_epoch: i64,
+    ) -> impl std::future::Future<Output = Result<StartResponse, ApiError>> + Send;
+}
+
 #[allow(dead_code)]
-impl PreparedSourcePlayback {
+impl PreparedSourcePlaybackResponse for PreparedSourcePlayback {
     /// Build the complete durable HLS response from the admitted engine facts.
     /// This describes the pending session; it grants neither readiness nor
     /// publication authority. The actor persists it before attaching a reader.
-    pub(crate) async fn start_response(
+    async fn start_response(
         &self,
         state: &AppState,
         info: &crate::transcode::StartInfo,
@@ -10491,12 +10501,15 @@ mod source_copy_head_tests {
                 scan: Some(10)
             }
         );
-        assert_eq!(refusal.condition(), "bit_depth");
+        assert_eq!(refusal.condition_for_test(), "bit_depth");
         assert_eq!(
             refusal.to_string(),
             "bit_depth: head depth 8, scan depth 10"
         );
-        assert_eq!(refusal.class(), CopyHeadRefusalClass::SourceDeclaration);
+        assert_eq!(
+            refusal.class_for_test(),
+            CopyHeadRefusalClass::SourceDeclaration
+        );
         let class = SourceWorkerError::from(&refusal);
         assert_eq!(
             class,
@@ -10534,7 +10547,7 @@ mod source_copy_head_tests {
         narrow.video[0].max_width = Some(1280);
         let refusal = validate_prepared_copy_head(&file(), &narrow, (false, false), &good)
             .expect_err("the client's geometry claim does not admit the head");
-        assert_eq!(refusal.condition(), "client_decoder");
+        assert_eq!(refusal.condition_for_test(), "client_decoder");
         assert_eq!(
             SourceWorkerError::from(&refusal),
             SourceWorkerError::Unsupported

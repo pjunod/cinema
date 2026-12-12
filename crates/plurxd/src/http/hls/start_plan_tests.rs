@@ -744,7 +744,7 @@ async fn a_peers_catalog_reads_its_view_and_answers_a_stale_binding() {
 /// every other caller says Quorum by name.
 #[test]
 fn the_catalog_sources_are_chosen_in_three_places() {
-    let pool = include_str!("../../media_pool.rs");
+    let pool = include_str!("../../../../plurxd-media-core/src/media_pool.rs");
     let squashed = |text: &str| {
         text.chars()
             .filter(|c| !c.is_whitespace())

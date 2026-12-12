@@ -255,7 +255,7 @@ fn a_displaced_qualified_run_waits_again_with_its_qualified_request() {
         .request
         .candidate_context
         .as_ref()
-        .is_some_and(|context| context.required_fel_qualification.is_some()));
+        .is_some_and(|context| context.requires_fel_qualification_for_test()));
     for displaced in [super::super::SLOT_HELD, super::super::STORE_UNAVAILABLE] {
         assert!(run.displaced(displaced), "{displaced}");
     }

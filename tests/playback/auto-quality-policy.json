@@ -588,7 +588,7 @@
       "viewer_state": "HDR fidelity",
       "rule": "a rung change must not silently change OutputGrade; a downward step out of HDR must be reported",
       "web_gate": null,
-      "finding": "`decideRung` has no grade input and `autoControllerTick` has no grade gate, so the policy cannot tell a rung that keeps HDR10 from one that drops to SDR. The server decides the grade per rung (`hdr10_rung_fits`, `crates/plurxd/src/transcode.rs`), so the client learns of an unexpected SDR transition only after the switch has landed. Design section 3.5 wants it refused while the cause is `link:` only, and section 5.3 counts unexpected SDR transitions as an acceptance metric, so the ladder the policy is given has to carry each rung's grade. That is a server-shaped change (the ladder gains a grade per rung) and belongs to the build plan, not here."
+      "finding": "`decideRung` has no grade input and `autoControllerTick` has no grade gate, so the policy cannot tell a rung that keeps HDR10 from one that drops to SDR. The server decides the grade per rung (`hdr10_rung_fits`, `crates/plurxd-media-core/src/transcode.rs`), so the client learns of an unexpected SDR transition only after the switch has landed. Design section 3.5 wants it refused while the cause is `link:` only, and section 5.3 counts unexpected SDR transitions as an acceptance metric, so the ladder the policy is given has to carry each rung's grade. That is a server-shaped change (the ladder gains a grade per rung) and belongs to the build plan, not here."
     },
     {
       "viewer_state": "A stall-scoped control verdict",

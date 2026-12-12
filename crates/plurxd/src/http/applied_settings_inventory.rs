@@ -63,7 +63,12 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     // A4 (`docs/cluster/IDLE-QUORUM-POLLERS-BUILD.md`): background loops
     // that read a switch or tunable to decide their next tick. Each is in a
     // stays file and is pinned again in `IDLE_LOOP_READS` below.
-    ("playback_cache.rs", "ceiling_setting", 1, true),
+    (
+        "plurxd-media-core/playback_cache.rs",
+        "ceiling_setting",
+        1,
+        true,
+    ),
     // The sharing listener and claim loops' switch between passes; every
     // step that acts on an import re-reads `sharing::enabled` from the Store.
     ("sharing.rs", "loop_enabled", 1, true),
@@ -217,9 +222,9 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "sweep_recordings_library",
     ),
     (
-        "playback_cache.rs",
+        "plurxd-media-core/playback_cache.rs",
         "ceiling_setting",
-        "playback_cache.rs",
+        "plurxd-media-core/playback_cache.rs",
         "read_max_gb",
     ),
     (
@@ -324,7 +329,7 @@ const STAYS_CHAINS: &[(&str, &str, &str, &str)] = &[(
 /// their periods. Every other read in these files, and every read before a
 /// write or a fence in them, stays a Store read. `(file, function)`.
 const IDLE_LOOP_READS: &[(&str, &str)] = &[
-    ("playback_cache.rs", "ceiling_setting"),
+    ("plurxd-media-core/playback_cache.rs", "ceiling_setting"),
     ("state/job_manager.rs", "lane_analysis_retry_policy"),
     ("state/job_manager.rs", "lane_subtitle_source_queue_enabled"),
     ("state/job_manager.rs", "read_preparation_lanes"),
@@ -354,7 +359,7 @@ const STAYS: &[&str] = &[
     "media_sessions.rs",
     "media_sessions/",
     "offline.rs",
-    "playback_cache.rs",
+    "plurxd-media-core/playback_cache.rs",
     // serving_fence.rs moved to plurxd-cluster (slice C1): that crate holds no
     // AppState; plurxd_cluster_never_reads_the_applied_settings_view guards it.
     "source_probe/",
@@ -400,9 +405,20 @@ fn is_test_path(rel: &str) -> bool {
         || rel == "http/applied_route_inventory.rs"
 }
 
-/// Every production Rust file under `src/`, masked by [`production`].
+/// Keep the settings and route inventories over both halves of the daemon.
+/// Existing pins are relative to src. Qualify colliding media paths so the
+/// daemon's lib.rs and background_jobs.rs keep their own identities.
 pub(super) fn sources() -> Vec<(String, String)> {
-    sources_under(&src_root())
+    let mut sources = sources_under(&src_root());
+    let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plurxd-media-core/src");
+    let daemon_paths: BTreeSet<_> = sources.iter().map(|(path, _)| path.clone()).collect();
+    for (mut path, text) in sources_under(&media) {
+        if daemon_paths.contains(&path) {
+            path = format!("plurxd-media-core/{path}");
+        }
+        sources.push((path, text));
+    }
+    sources
 }
 
 /// Every production Rust file under `root`, masked by [`production`].

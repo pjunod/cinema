@@ -60,11 +60,6 @@ pub(crate) async fn eligible_worker(
     eligible_local_worker(&local_worker(state), file, selected).await
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn execution(state: &AppState) -> crate::subtitle_translation::runtime::Execution<'_> {
-    local_worker(state).execution()
-}
-
 impl crate::subtitle_text_translation::SubtitleAccess for AppState {
     fn open_access(&self) -> crate::subtitle_source::StoreAccess {
         self.subtitle_source_access()
