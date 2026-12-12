@@ -1564,6 +1564,7 @@ final class PlayerController: ObservableObject {
     private var lastMarkerSkipEndMs: Int?
     private var markerOfferLedger = MarkerOfferLedger()
     private var markerAutoSkipLedger = MarkerAutoSkipLedger()
+    private let pgsAppearance = PGSAppearance()
     private var pgsOverlayTrackIndex: Int?
     private var pgsOverlayManifest: PGSOverlayManifest?
     private var pgsOverlayPrepareTask: Task<Void, Never>?
@@ -5360,8 +5361,9 @@ final class PlayerController: ObservableObject {
                                   decoded.width == object.width,
                                   decoded.height == object.height
                             else { throw PGSOverlayError.invalidImage }
-                            try self.storePGSOverlayImage(decoded, for: object.image)
-                            image = decoded
+                            image = try await self.pgsAppearance.adjusted(decoded)
+                            try Task.checkCancellation()
+                            try self.storePGSOverlayImage(image, for: object.image)
                         }
                         if decodedWindowPaths.insert(object.image).inserted {
                             let (bytes, overflow) = image.bytesPerRow

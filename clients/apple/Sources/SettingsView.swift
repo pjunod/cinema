@@ -317,6 +317,7 @@ struct SettingsView: View {
                 NavigationLink("Subtitle preferences and AI subtitles") { AISubtitleSettingsView() }
                     .accessibilityIdentifier("settings-ai-subtitles")
                     .focused($focusedEntry, equals: .subtitles)
+                NavigationLink("Picture subtitles (PGS)") { PGSAppearanceSettings() }
             } header: {
                 Text("Subtitles")
             }
@@ -625,5 +626,30 @@ private extension View {
         #else
         self
         #endif
+    }
+}
+
+private struct PGSAppearanceSettings: View {
+    @AppStorage(PGSAppearance.brightnessKey) private var brightness = 100
+    @AppStorage(PGSAppearance.saturationKey) private var saturation = 100
+
+    var body: some View {
+        Form {
+            Section {
+                SettingsPicker("Brightness", value: "\(brightness)%", selection: $brightness) {
+                    ForEach(PGSAppearance.brightnessOptions, id: \.self) { Text("\($0)%").tag($0) }
+                }
+                SettingsPicker("Saturation", value: "\(saturation)%", selection: $saturation) {
+                    ForEach(PGSAppearance.saturationOptions, id: \.self) { Text("\($0)%").tag($0) }
+                }
+                Button("Restore original colors") {
+                    brightness = 100
+                    saturation = 100
+                }
+            } footer: {
+                Text("Applies to PGS overlays on this device the next time you open a video. Signs and dialogue keep their original positions. Video colors stay the same.")
+            }
+        }
+        .navigationTitle("Picture subtitles")
     }
 }

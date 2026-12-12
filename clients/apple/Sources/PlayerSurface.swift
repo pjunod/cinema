@@ -453,7 +453,7 @@ final class PlayerSurfaceView: UIView {
     }
 
     private var captionLayer: AVSynchronizedLayer?
-    private var captionNodes: [CATextLayer] = []
+    private var captionNodes: [(layer: CATextLayer, text: String)] = []
     private var captionWindow: CaptionRenderWindow?
     private weak var captionItem: AVPlayerItem?
     private var synchronizedLayer: AVSynchronizedLayer?
@@ -473,6 +473,9 @@ final class PlayerSurfaceView: UIView {
         layer.addSublayer(playerLayer)
         layer.addSublayer(stagedLayer)
         clipsToBounds = true
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) {
+            (view: PlayerSurfaceView, _: UITraitCollection) in view.setNeedsLayout()
+        }
         observeVideoRect()
     }
 
@@ -490,13 +493,7 @@ final class PlayerSurfaceView: UIView {
         reportPresentationTarget()
         let videoRect = playerLayer.videoRect
         synchronizedLayer?.frame = videoRect
-        captionLayer?.frame = videoRect
-        for node in captionNodes {
-            let font = max(18, min(44, videoRect.width / 32))
-            node.fontSize = font
-            node.frame = CGRect(x: videoRect.width * 0.06, y: max(0, videoRect.height - font * 4.5),
-                                width: videoRect.width * 0.88, height: font * 4)
-        }
+        layoutCaptions(videoRect: videoRect)
         let destination = CGRect(origin: .zero, size: videoRect.size)
         for node in overlayNodes {
             node.layer.frame = PGSOverlayPolicy.objectFrame(
@@ -507,6 +504,16 @@ final class PlayerSurfaceView: UIView {
             )
         }
         CATransaction.commit()
+    }
+
+    func layoutCaptions(videoRect: CGRect) {
+        // Unlike authored objects, generated text may use the display margins.
+        captionLayer?.frame = bounds
+        let safeArea = captionLayer?.bounds.inset(by: safeAreaInsets) ?? .zero
+        for node in captionNodes {
+            CaptionPlacement.layout(node.layer, text: node.text, video: videoRect, safeArea: safeArea,
+                                    traits: traitCollection, displayScale: windowScale)
+        }
     }
 
     /// Literal text scheduled on AVPlayerItem time, including paused seeks.
@@ -525,12 +532,8 @@ final class PlayerSurfaceView: UIView {
         for cue in window.cues {
             guard let interval = CaptionRenderWindow.itemInterval(cue, baseMs: window.baseMs, offsetMs: window.offsetMs) else { continue }
             let text = CATextLayer()
-            text.string = cue.text
-            text.font = UIFont.boldSystemFont(ofSize: 24)
             text.alignmentMode = .center; text.isWrapped = true
-            text.foregroundColor = UIColor.white.cgColor
             text.backgroundColor = UIColor.black.withAlphaComponent(0.7).cgColor
-            text.contentsScale = windowScale
             text.opacity = 0
             text.actions = ["bounds": NSNull(), "position": NSNull(), "opacity": NSNull()]
             let visibility = CABasicAnimation(keyPath: "opacity")
@@ -539,7 +542,8 @@ final class PlayerSurfaceView: UIView {
             visibility.duration = Double(interval.count) / 1000
             visibility.fillMode = .removed; visibility.isRemovedOnCompletion = true
             text.add(visibility, forKey: "caption-visibility")
-            synchronized.addSublayer(text); captionNodes.append(text)
+            synchronized.addSublayer(text)
+            captionNodes.append((text, cue.text))
         }
         setNeedsLayout()
     }

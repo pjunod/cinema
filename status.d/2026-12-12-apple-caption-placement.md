@@ -1,0 +1,1 @@
+- **2026-12-12 · Apple caption placement:** Codex (E-106619A90B) added measured placement for generated and shared captions and local PGS brightness and saturation. Encoded bars and display qualification remain open in [P55](docs/features/PROJECT-BACKLOG.md).
