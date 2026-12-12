@@ -1179,7 +1179,7 @@ pub(crate) struct Renderer<'a> {
     pub(crate) path: &'a Path,
     pub(crate) tools: Option<&'a crate::vodencode::dv_runtime::ToolSet>,
     pub(crate) env: Vec<(String, std::ffi::OsString)>,
-    /// Where this node's renderer decodes (`processed_renderer_decode`).
+    /// Where this node's renderer decodes (`RendererDecode::from_capabilities`).
     pub(crate) decode: RendererDecode,
 }
 
