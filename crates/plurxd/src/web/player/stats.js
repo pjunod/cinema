@@ -419,7 +419,7 @@ function playbackStatsTelemetry(){
   const dvRows=typeof playerDvRows==="function"?playerDvRows(p):{metadata:null,target:null};
   const hdr10plusRow=typeof playerHdr10PlusRow==="function"?playerHdr10PlusRow(p):null;
   const switchLedger=preparedSwitchLedger(PLAYER);
-  const sourceVideo=[s.video_codec&&String(s.video_codec).toUpperCase(),s.profile,
+  const sourceVideo=[s.video_codec&&String(s.video_codec).toUpperCase(),s.video_profile,
     s.bit_depth?`${s.bit_depth}-bit`:null,s.hdr_format||(s.hdr?hdrLabel(s.hdr):null)].filter(Boolean).join(" · ")||null;
   const sourceAudio=audio?[audio.codec&&String(audio.codec).toUpperCase(),
     audio.channels?fmtChannels(audio.channels):null,
@@ -458,6 +458,16 @@ function playbackStatsTelemetry(){
   const status=p.vod?vodServerState(h):h?(h.suspended?"Holding buffer":"Active"):"No server-side session";
   const healthWord=p.vod?vodHealthWord(h):h?(h.suspended?"Held":"Active"):"Direct";
   const speed=h&&h.recent_speed!=null?h.recent_speed:h&&h.speed!=null?h.speed:null;
+  // An ordinary transcode's status has no ffmpeg speed. It has media produced
+  // over wall time across one uninterrupted run of completed fragments (its
+  // newest 15 s at most, 2 s at least), in thousandths: 1000 is 1.00×. The
+  // server withholds a sample older than 15 s; a sample this page is still
+  // holding ages out on the same bound.
+  const activeSpeed=h&&h.active_encode_milli_realtime!=null&&
+    (h.active_encode_age_ms||0)+(p.healthObservedAt==null?0:performance.now()-p.healthObservedAt)<=15000
+    ?h.active_encode_milli_realtime/1000:null;
+  const encodeSpeed=activeSpeed!=null?`${activeSpeed.toFixed(2)}×`:
+    speed==null?null:`${speed.toFixed(2)}×${h.recent_speed==null?" (avg)":""}`;
   let serverAheadNote=null;
   if(h&&h.suspended){
     const release=h.hold_reason==="time"&&h.resume_below_seconds!=null?`time release ≤${h.resume_below_seconds} s`:
@@ -488,7 +498,7 @@ function playbackStatsTelemetry(){
     switched:p.rescuedNote||((p.abr&&p.abr.switches)||[]).map(item=>`${item.from} → ${item.to} · ${item.reason}`).join(" · ")||null,
     source_video:sourceVideo,source_resolution:s.width&&s.height?`${s.width}×${s.height}`:null,
     source_bitrate:s.bitrate?fmtMbps(s.bitrate):null,container:s.container?String(s.container).toUpperCase():null,
-    source_audio:sourceAudio,source_file:s.filename||null,
+    source_audio:sourceAudio,
     av_offset:`${p.aoffset||0} ms`,av_offset_note:p.declared&&p.declared!==(p.aoffset||0)?`container ${p.declared>0?"+":""}${p.declared} ms`:null,
     decode_resolution:v&&v.videoWidth>0&&v.videoHeight>0?`${v.videoWidth}×${v.videoHeight}`:"Unavailable",
     decode_resolution_note:v&&v.videoWidth>0&&v.videoHeight>0?"Browser intrinsic dimensions":"Unavailable",
@@ -529,7 +539,7 @@ function playbackStatsTelemetry(){
     delivery_idle:h&&h.delivered_idle_ms!=null?`${Math.round(h.delivered_idle_ms)} ms`:null,
     status_age:h&&p.healthObservedAt!=null?`${Math.max(0,Math.round(performance.now()-p.healthObservedAt))} ms`:null,
     started_in:p.ttffMs!=null?`${(p.ttffMs/1000).toFixed(1)} s`:null,
-    status,encoder,encoder_note:stream?.pipeline_label?`Renderer: ${stream.pipeline_label} · ${stream.provenance||"Attached recipe"}`:null,encode_speed:speed==null?null:`${speed.toFixed(2)}×${h&&h.recent_speed==null?" (avg)":""}`,
+    status,encoder,encoder_note:stream?.pipeline_label?`Renderer: ${stream.pipeline_label} · ${stream.provenance||"Attached recipe"}`:null,encode_speed:encodeSpeed,
     production_actual:h&&h.production_ahead_seconds!=null?`${Math.max(0,h.production_ahead_seconds).toFixed(1)} s`:null,
     production_target:h&&h.production_target_seconds!=null?`${Math.max(0,h.production_target_seconds).toFixed(1)} s`:null,
     producer_state:h&&Object.prototype.hasOwnProperty.call(h,"resource_service")?
@@ -545,9 +555,8 @@ function playbackStatsTelemetry(){
     demand_window:h&&h.production_policy==="explicit_demand"?
       `${h.production_ahead_seconds==null?"waiting for publication":`${h.production_ahead_seconds} s produced ahead`}`+
         (h.production_target_seconds==null?"":` · target ${h.production_target_seconds} s`):null,
-    request_idle:h&&h.request_idle_seconds!=null?`${Number(h.request_idle_seconds).toFixed(1)} s`:
-      h&&h.request_idle_ms!=null?`${(h.request_idle_ms/1000).toFixed(1)} s`:null,
-    last_request:h&&h.last_request||null,playlist:h&&h.playlist||null,
+    request_idle:h&&h.idle_seconds!=null?`${Number(h.idle_seconds).toFixed(1)} s`:null,
+    last_request:h&&h.last_request||null,playlist:h&&h.playlist_shape||null,
     published_end:h&&h.published_end_ms!=null?`${Math.round(h.published_end_ms)} ms`:null,
     fetched_end:h&&h.fetched_end_ms!=null?`${Math.round(h.fetched_end_ms)} ms`:null,
     control,control_note:controlNote,
