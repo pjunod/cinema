@@ -3654,13 +3654,39 @@ fn progressive_sent_stream_follows_the_remux_plan() {
             ..Default::default()
         },
     ];
-    let copy = progressive_sent_stream("pb-1", &file, None, false, 1);
+    // A Dolby Vision source remuxed for a client without Dolby Vision: the
+    // copy strips it to the HDR10 base, and the decision says so.
+    let stripped = (
+        plurx_core::playback::delivered_dynamic_range(
+            &file,
+            plurx_core::playback::PlaybackMethod::Remux,
+            false,
+            plurx_core::transcode::OutputGrade::Sdr,
+        ),
+        plurx_core::playback::delivered_dolby_vision_profile(
+            &file,
+            plurx_core::playback::PlaybackMethod::Remux,
+            false,
+            false,
+        ),
+    );
+    assert_eq!(stripped, ("hdr10", None));
+    let copy = progressive_sent_stream("pb-1", &file, stripped, None, false, 1);
     assert!(copy.describes(SentSessionKind::Progressive, "pb-1"));
     let json = serde_json::to_value(&copy).expect("serialize");
     assert_eq!(
         json["video"],
-        serde_json::json!({"action": {"value": "copy", "basis": "planned"}})
+        serde_json::json!({
+            "action": {"value": "copy", "basis": "planned"},
+            "dynamic_range": {"value": "hdr10", "basis": "planned"},
+        })
     );
+    // Converted from Profile 7 to 8.1: Dolby Vision, Profile 8.
+    let converted =
+        progressive_sent_stream("pb-1", &file, ("dolby_vision", Some(8)), None, false, 1)
+            .video
+            .expect("video");
+    assert_eq!(converted.dolby_vision_profile, Some(Reading::planned(8)));
     assert_eq!(
         json["audio"],
         serde_json::json!({
@@ -3670,7 +3696,7 @@ fn progressive_sent_stream_follows_the_remux_plan() {
         })
     );
 
-    let fallback = progressive_sent_stream("pb-1", &file, None, true, 0)
+    let fallback = progressive_sent_stream("pb-1", &file, stripped, None, true, 0)
         .audio
         .expect("audio");
     assert_eq!(fallback.action, Reading::planned(TrackAction::Encode));
@@ -3696,14 +3722,23 @@ fn progressive_sent_stream_follows_the_remux_plan() {
         reason: "test".into(),
         source_index: None,
     };
-    let audio = progressive_sent_stream("pb-1", &file, Some(&typed), true, 1)
+    let audio = progressive_sent_stream("pb-1", &file, stripped, Some(&typed), true, 1)
         .audio
         .expect("audio");
     assert_eq!(audio.channels, Some(Reading::planned(6)));
     assert_eq!(audio.bitrate_bps, Some(Reading::planned(384_000)));
 
+    // `?audio=5` on a two-track file: `a:5?` maps nothing, so nothing is sent.
+    assert!(
+        progressive_sent_stream("pb-1", &file, stripped, None, false, 5)
+            .audio
+            .is_none()
+    );
+
     file.audio_streams.clear();
-    assert!(progressive_sent_stream("pb-1", &file, None, true, 0)
-        .audio
-        .is_none());
+    assert!(
+        progressive_sent_stream("pb-1", &file, stripped, None, true, 0)
+            .audio
+            .is_none()
+    );
 }

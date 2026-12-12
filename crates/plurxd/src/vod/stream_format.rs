@@ -114,10 +114,11 @@ impl StreamFormat {
 /// The shared description of what this session sends
 /// ([`plurx_core::playback::sent_stream`]), from the attached renditions'
 /// immutable recipes. Every value here is the plan; a copied track states the
-/// copy and repeats none of the source's values.
+/// copy and repeats only what the copy was planned to change.
 ///
 /// `audio` is the rendition that carries the session's soundtrack: the
-/// primary itself, or the shared soundtrack child of a split presentation.
+/// primary itself, or the split presentation's default soundtrack
+/// ([`default_soundtrack`]).
 pub(super) fn sent_stream(
     session_id: &str,
     primary: &Rendition,
@@ -135,17 +136,62 @@ pub(super) fn sent_stream(
     sent
 }
 
+/// The soundtrack a split presentation's master marks `DEFAULT=YES`: the
+/// requested track when one of the soundtracks carries it, otherwise the
+/// first soundtrack in attachment order, the rule `split_copy_presentation`
+/// applies. A player may switch to another soundtrack; the description then
+/// names a different `source_index` from the client's selection, which is
+/// how a client tells that this one is not what it is playing.
+pub(super) fn default_soundtrack<'a>(
+    children: impl IntoIterator<Item = &'a std::sync::Arc<Rendition>>,
+    requested: Option<i64>,
+) -> Option<&'a std::sync::Arc<Rendition>> {
+    let soundtracks = children
+        .into_iter()
+        .filter(|child| {
+            child
+                .recipe
+                .encoding
+                .as_ref()
+                .is_some_and(|encoding| encoding.shared_audio.is_some())
+        })
+        .collect::<Vec<_>>();
+    requested
+        .and_then(|index| {
+            soundtracks
+                .iter()
+                .copied()
+                .find(|child| child.recipe.audio_index == Some(index))
+        })
+        .or_else(|| soundtracks.first().copied())
+}
+
 fn sent_video(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream::SentVideo> {
     use plurx_core::playback::sent_stream::{Reading, SentFrameRate, SentVideo, TrackAction};
     let Some(encoding) = rendition.recipe.encoding.as_ref() else {
-        // A copy: the picture is the source's. Say so, and nothing more.
-        return rendition
-            .recipe
-            .file
-            .video_codec
+        // A copy sends the source's picture, but the copy's bitstream filter
+        // decides its signalling: Dolby Vision kept, stripped to its base,
+        // or converted from Profile 7 to 8.1. Report that, and nothing else.
+        let file = &rendition.recipe.file;
+        file.video_codec
             .as_ref()
-            .filter(|codec| !codec.is_empty())
-            .map(|_| SentVideo::action(Reading::planned(TrackAction::Copy)));
+            .filter(|codec| !codec.is_empty())?;
+        let video = rendition.recipe.video;
+        let preserve = video.preserves_dolby_vision();
+        return Some(SentVideo::planned_copy(
+            plurx_core::playback::delivered_dynamic_range(
+                file,
+                plurx_core::playback::PlaybackMethod::Remux,
+                preserve,
+                plurx_core::transcode::OutputGrade::Sdr,
+            ),
+            plurx_core::playback::delivered_dolby_vision_profile(
+                file,
+                plurx_core::playback::PlaybackMethod::Remux,
+                preserve,
+                video.converts_dolby_vision(),
+            ),
+        ));
     };
     // A shared soundtrack has no picture of its own.
     if encoding.shared_audio.is_some() {
@@ -160,15 +206,20 @@ fn sent_video(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream
             .map(|profile| Reading::planned(profile.to_owned())),
         width: contract.effective_width().map(Reading::planned),
         height: contract.effective_height().map(Reading::planned),
-        // The same answer `StreamFormat` and the native HLS master give.
+        // The grade the start response, the master and the encoded split
+        // report: a Dolby Vision processing plan to SDR overrides the
+        // pipeline's grade, and one to Profile 8.1 authors Dolby Vision.
         dynamic_range: Some(Reading::planned(
             if encoding.preserves_processed_dv() {
                 "dolby_vision"
             } else {
-                contract.output_dynamic_range()
+                encoding.delivered_output_grade().delivered_dynamic_range()
             }
             .to_owned(),
         )),
+        dolby_vision_profile: encoding
+            .preserves_processed_dv()
+            .then(|| Reading::planned(8)),
         bitrate_bps: (encoding.options.video_bitrate_kbps > 0)
             .then(|| Reading::planned(u64::from(encoding.options.video_bitrate_kbps) * 1000)),
         frame_rate: SentFrameRate::new(encoding.grid.numerator, encoding.grid.denominator)
@@ -191,6 +242,38 @@ fn sent_audio(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream
             .find(|stream| stream.index == index)
             .and_then(|stream| stream.language.clone())
     };
+    // A split soundtrack's own recipe says what it sends. Its request's
+    // audio delivery was the provisional AAC plan, which a prepared source
+    // copy (or a prepared TrueHD copy) replaces.
+    if let Some((encoding, shared)) = recipe
+        .encoding
+        .as_ref()
+        .and_then(|encoding| Some((encoding, encoding.shared_audio.as_ref()?)))
+    {
+        #[cfg(unix)]
+        let prepared_copy = encoding.prepared_truehd.is_some();
+        #[cfg(not(unix))]
+        let prepared_copy = false;
+        let mut audio = if shared.is_source_copy() || prepared_copy {
+            SentAudio::action(Reading::planned(TrackAction::Copy))
+        } else {
+            SentAudio {
+                codec: Some(Reading::planned("aac".to_owned())),
+                channels: (shared.audio_channels() > 0)
+                    .then(|| Reading::planned(shared.audio_channels())),
+                bitrate_bps: (shared.audio_bitrate_kbps() > 0)
+                    .then(|| Reading::planned(u64::from(shared.audio_bitrate_kbps()) * 1000)),
+                ..SentAudio::action(Reading::planned(TrackAction::Encode))
+            }
+        };
+        // The master names this soundtrack by its recipe's stream
+        // (`split_copy_presentation`); the shared recipe was built for it.
+        audio.set_track(
+            recipe.audio_index.or(Some(shared.audio_index())),
+            language_of,
+        );
+        return Some(audio);
+    }
     if let Some(delivery) = recipe.audio_delivery.as_ref() {
         return SentAudio::planned_from_delivery(delivery, recipe.audio_index, language_of);
     }

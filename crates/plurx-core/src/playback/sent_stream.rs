@@ -15,15 +15,19 @@
 //! 2. **Every value is optional and individually attributed.** Each value is
 //!    a [`Reading`]: the value and whether it is the server's plan
 //!    ([`Basis::Planned`]) or something it observed in the output it produced
-//!    ([`Basis::Sampled`]).
+//!    ([`Basis::Sampled`]). No producer reports a sampled value yet, so today
+//!    every basis is `planned`.
 //! 3. **Unknown is absent.** A producer that does not know a value leaves it
 //!    out: it serializes no key. It never puts the source's value in its place.
 //! 4. **Equal to the source is a fact, not a copy.** When a track is sent as
 //!    the file has it ([`TrackAction::Copy`]), the description says so and
 //!    carries none of the values the copy leaves unchanged; the client shows
-//!    the source track. A copied track may still carry a value the server
-//!    sampled from its own output. Direct play says the whole file is sent
-//!    unchanged with [`Packaging::File`] and carries no track descriptions.
+//!    the source track for those. A copy can still change some values: a
+//!    video copy can strip Dolby Vision, convert Profile 7 to 8.1 or refit it,
+//!    so a producer that decides the copy's signalling reports the planned
+//!    `dynamic_range` and `dolby_vision_profile` for it. Direct play says the
+//!    whole file is sent unchanged with [`Packaging::File`] and carries no
+//!    track descriptions.
 //!
 //! The selected audio track's `source_index` and `language` are the identity
 //! of the track being sent, not properties a copy or an encode changes, so a
@@ -74,7 +78,8 @@ pub enum SentSessionKind {
     Progressive,
     /// A Live TV session; the id is the session id the start returned.
     LiveTv,
-    /// Direct play of an original file; the id is the decision's `file_id`.
+    /// Direct play of an original file; the id is the decision's `file_id`
+    /// written as a decimal string (`"42"`).
     DirectFile,
 }
 
@@ -153,7 +158,13 @@ pub struct SentVideo {
     /// decision's `delivered_dynamic_range`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_range: Option<Reading<String>>,
-    /// Target average video bitrate, bits per second.
+    /// The Dolby Vision profile the sent bytes carry (`5`, `7`, `8`), the
+    /// vocabulary of the decision's `delivered_dolby_vision_profile`. Absent
+    /// when the picture carries no Dolby Vision or the profile is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dolby_vision_profile: Option<Reading<u8>>,
+    /// Target average video bitrate, bits per second. Under a quality-targeted
+    /// rate control it is the target the encoder was given, not a measurement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_bps: Option<Reading<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,8 +181,20 @@ impl SentVideo {
             width: None,
             height: None,
             dynamic_range: None,
+            dolby_vision_profile: None,
             bitrate_bps: None,
             frame_rate: None,
+        }
+    }
+
+    /// A planned video copy, with the signalling the copy was planned to
+    /// send: `dynamic_range` in the decision's vocabulary and the Dolby Vision
+    /// profile, if any, that survives the copy.
+    pub fn planned_copy(dynamic_range: &str, dolby_vision_profile: Option<u8>) -> Self {
+        Self {
+            dynamic_range: Some(Reading::planned(dynamic_range.to_owned())),
+            dolby_vision_profile: dolby_vision_profile.map(Reading::planned),
+            ..Self::action(Reading::planned(TrackAction::Copy))
         }
     }
 }
@@ -359,17 +382,36 @@ mod tests {
 
     #[test]
     fn every_description_carries_its_session_key() {
-        for sent in [
-            SentStream::new(SentSessionKind::Hls, "abc", Packaging::Hls),
-            SentStream::new(SentSessionKind::Progressive, "pb-1", Packaging::Progressive),
-            SentStream::new(SentSessionKind::LiveTv, "cap", Packaging::Hls),
-            SentStream::direct_file(42),
+        for (sent, kind, id) in [
+            (
+                SentStream::new(SentSessionKind::Hls, "abc", Packaging::Hls),
+                "hls",
+                "abc",
+            ),
+            (
+                SentStream::new(SentSessionKind::Progressive, "pb-1", Packaging::Progressive),
+                "progressive",
+                "pb-1",
+            ),
+            (
+                SentStream::new(SentSessionKind::LiveTv, "cap", Packaging::Hls),
+                "live_tv",
+                "cap",
+            ),
+            (SentStream::direct_file(42), "direct_file", "42"),
         ] {
+            // Nothing else filled in: the key is still there, exactly as given,
+            // and the id is a string for every kind, a file id included.
             let value = serde_json::to_value(&sent).expect("serialize");
-            let session = value.get("session").expect("session key is always present");
-            assert!(session.get("kind").and_then(|kind| kind.as_str()).is_some());
-            assert!(session.get("id").and_then(|id| id.as_str()).is_some());
+            assert_eq!(value["session"], json!({"kind": kind, "id": id}));
+            let back: SentStream = serde_json::from_value(value).expect("deserialize");
+            assert_eq!(back.session, sent.session);
         }
+        // A description without its key is not a description.
+        assert!(serde_json::from_value::<SentStream>(
+            json!({"packaging": {"value": "hls", "basis": "planned"}})
+        )
+        .is_err());
         let direct = SentStream::direct_file(42);
         assert!(direct.describes(SentSessionKind::DirectFile, "42"));
         // A previous session's late answer, or another kind with the same id,
@@ -442,6 +484,28 @@ mod tests {
             |_| { None }
         )
         .is_none());
+    }
+
+    #[test]
+    fn a_copy_reports_the_signalling_it_changes_and_nothing_else() {
+        // Profile 7 converted to 8.1 for a client that takes only 8.
+        assert_eq!(
+            serde_json::to_value(SentVideo::planned_copy("dolby_vision", Some(8)))
+                .expect("serialize"),
+            json!({
+                "action": {"value": "copy", "basis": "planned"},
+                "dynamic_range": {"value": "dolby_vision", "basis": "planned"},
+                "dolby_vision_profile": {"value": 8, "basis": "planned"},
+            })
+        );
+        // Dolby Vision stripped to its HDR10 base: no profile survives.
+        assert_eq!(
+            serde_json::to_value(SentVideo::planned_copy("hdr10", None)).expect("serialize"),
+            json!({
+                "action": {"value": "copy", "basis": "planned"},
+                "dynamic_range": {"value": "hdr10", "basis": "planned"},
+            })
+        );
     }
 
     #[test]
