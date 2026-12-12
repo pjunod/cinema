@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn cache_repair_requires_the_latest_job_across_kinds() {
         use crate::store::background_jobs::CACHE_REPAIR_PREDECESSOR_SQL;
-        use rusqlite::OptionalExtension;
+        use rusqlite::{OptionalExtension, StatementStatus};
 
         let (_directory, _path, connection) = legacy_database();
         let seed = |id: &str, kind: &str, state: &str, created_at: i64| {
@@ -470,10 +470,26 @@ mod tests {
             "WITH input AS (SELECT json($1) AS body)
              SELECT CASE {guard_start}{guard} THEN 0 ELSE 1 END FROM input"
         );
-        let check = |id: &str, key: &str, expected: bool| {
+        let has_statistics: bool = connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'sqlite_stat1')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fixture statistics");
+        assert!(!has_statistics);
+        let mut advisory = connection
+            .prepare(CACHE_REPAIR_PREDECESSOR_SQL)
+            .expect("advisory query");
+        let mut guard = connection
+            .prepare(&guard_sql)
+            .expect("replicated guard query");
+        let mut check = |id: &str, key: &str, expected: bool| {
             let body = json!({"cache_repair_of": id, "dedupe_key": key}).to_string();
-            let predecessor: Option<String> = connection
-                .query_row(CACHE_REPAIR_PREDECESSOR_SQL, [&body], |row| row.get(0))
+            advisory.reset_status(StatementStatus::VmStep);
+            guard.reset_status(StatementStatus::VmStep);
+            let predecessor: Option<String> = advisory
+                .query_row([&body], |row| row.get(0))
                 .optional()
                 .expect("advisory predecessor");
             assert_eq!(
@@ -482,10 +498,14 @@ mod tests {
                     .clone()),
                 expected.then(|| json!(id))
             );
-            let accepted: bool = connection
-                .query_row(&guard_sql, [&body], |row| row.get(0))
+            let accepted: bool = guard
+                .query_row([&body], |row| row.get(0))
                 .expect("replicated guard");
             assert_eq!(accepted, expected, "cache repair of {id} for {key}");
+            (
+                advisory.get_status(StatementStatus::VmStep),
+                guard.get_status(StatementStatus::VmStep),
+            )
         };
         check("transcode-b", "shared", false);
         seed("transcode-b", "transcode_prepare", "succeeded", 10);
@@ -497,7 +517,20 @@ mod tests {
         seed("z-fragment", "fragment_index_build", "failed", 10);
         check("transcode-b", "shared", false);
         seed("transcode-c", "transcode_prepare", "succeeded", 11);
-        check("transcode-c", "shared", true);
+        let before = check("transcode-c", "shared", true);
+        connection.execute_batch(
+            "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n < 8000)
+             INSERT INTO background_jobs
+                (id, kind, payload_version, payload_json, dedupe_key, priority, state,
+                 not_before_ms, created_at_ms, updated_at_ms)
+             SELECT 'unrelated:' || n, 'artwork_fetch', 1, '{}', 'other', 0, 'succeeded', 0, n, n
+             FROM rows;"
+        ).expect("unrelated retained history");
+        let after = check("transcode-c", "shared", true);
+        assert!(
+            after.0 <= before.0 + 8 && after.1 <= before.1 + 8,
+            "adding unrelated history grew the repair lookup from {before:?} to {after:?} VM steps"
+        );
         seed("transcode-d", "transcode_prepare", "failed", 11);
         check("transcode-c", "shared", false);
 
@@ -510,6 +543,12 @@ mod tests {
                 .expect("plan rows")
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .expect("plan details");
+            assert!(
+                plan.iter().any(
+                    |step| step.contains("SEARCH background_jobs") && step.contains("(kind>?)")
+                ),
+                "{plan:?}"
+            );
             assert!(
                 plan.iter().any(
                     |step| step.contains("background_jobs_later_run (kind=? AND dedupe_key=?)")

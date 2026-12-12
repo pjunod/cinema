@@ -504,12 +504,18 @@ macro_rules! claim_maintenance_reader {
     };
 }
 
-// Take the newest row per kind through the (kind, dedupe_key, created_at_ms) index.
+// Seek each distinct kind, then seek its newest row by kind and dedupe key.
 // The winner across kinds must be known before testing cache-repair eligibility.
 macro_rules! latest_job_for_dedupe {
     ($key:literal) => {
         concat!(
-            "SELECT winner.id FROM (SELECT DISTINCT kind FROM background_jobs) kinds
+            "WITH RECURSIVE kinds(kind) AS (
+               SELECT MIN(kind) FROM background_jobs
+               UNION ALL
+               SELECT (SELECT MIN(kind) FROM background_jobs WHERE kind > kinds.kind)
+               FROM kinds WHERE kinds.kind IS NOT NULL
+             )
+             SELECT winner.id FROM kinds
              JOIN background_jobs winner ON winner.id = (
                SELECT id FROM background_jobs WHERE kind = kinds.kind AND dedupe_key = ",
             $key,
