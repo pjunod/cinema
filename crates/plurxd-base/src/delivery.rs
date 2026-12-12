@@ -136,9 +136,7 @@ pub fn known_client_label(label: &str) -> Option<&'static str> {
     .find(|known| *known == label)
 }
 
-pub fn deserialize_known_client_label<'de, D>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error>
+pub fn deserialize_known_client_label<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
