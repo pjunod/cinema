@@ -1,6 +1,7 @@
 //! AI subtitles: one settings document and the authorization every start
 //! route shares. The queue SQL enforces the same `who` rule at claim time.
 pub(crate) mod preferences;
+pub(crate) mod provider_schedule;
 pub(crate) mod readiness;
 pub(crate) mod selection;
 pub(crate) mod settings;

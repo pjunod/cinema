@@ -20,7 +20,7 @@ pub(crate) const AUTOMATIC_KEY: &str = "subtitles.automatic";
 pub(crate) const LANGUAGES: &str = "subtitles.languages";
 pub(crate) const CURSOR: &str = "subtitles.auto_cursor";
 pub(crate) const AUTOMATIC_LEASE: &str = "subtitles:automatic";
-pub(crate) const NEXT_RUN: &str = "subtitles.auto_next_run";
+pub(crate) use crate::ai_subtitles::provider_schedule::{next_provider_attempt, NEXT_RUN};
 
 pub(crate) async fn setting(state: &AppState, key: &str) -> Result<String, ApiError> {
     Ok(state.store.get_setting(key).await?.unwrap_or_default())
@@ -159,18 +159,6 @@ async fn automatic_page(
         publisher.put_setting(CURSOR, &id.to_string()).await?;
     }
     Ok(())
-}
-
-pub(crate) fn next_provider_attempt(now: i64, failure: Option<&ApiError>) -> i64 {
-    let seconds = match failure {
-        Some(ApiError::TypedRetry {
-            retry_after_seconds,
-            ..
-        }) => (*retry_after_seconds).max(180),
-        Some(_) => 3600,
-        None => 180,
-    };
-    now.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX))
 }
 
 fn missing_language(tracks: &[plurx_core::domain::SubtitleStream], language: &str) -> bool {

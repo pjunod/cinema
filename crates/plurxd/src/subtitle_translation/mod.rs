@@ -7,6 +7,7 @@ mod read_attestation;
 pub(crate) use read_attestation::ReadPreparationSlot;
 pub(crate) mod runtime;
 pub(crate) mod schedule;
+mod sweep;
 
 use crate::{api_error::ApiError, state::AppState, subtitle_models::artifacts};
 use plurx_core::{
