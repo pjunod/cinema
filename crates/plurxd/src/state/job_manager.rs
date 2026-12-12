@@ -1334,9 +1334,37 @@ struct ClusterFragmentIndexWorker {
     retry_policy: AnalysisRetryPolicy,
 }
 
+/// A pipeline is a worker capability, not an authority-wide version verdict.
+pub(crate) struct FragmentPipeline<'a> {
+    pub(crate) engine_sha256: &'a str,
+    pub(crate) have_dovi: bool,
+    pub(crate) convert_dolby_vision: bool,
+}
+
+impl crate::background_jobs::FragmentCompatibility for FragmentPipeline<'_> {
+    async fn supports_pipeline(
+        &self,
+        store: &dyn Store,
+        file: &MediaFile,
+        pipeline_digest: &str,
+    ) -> Result<bool, StoreError> {
+        let identities = fragment_index_video_identity_options(
+            store,
+            file,
+            self.have_dovi,
+            self.convert_dolby_vision,
+        )
+        .await?;
+        Ok(identities.into_iter().any(|(video, _)| {
+            crate::fragment_index_cluster::pipeline_digest(file, self.engine_sha256, video)
+                == pipeline_digest
+        }))
+    }
+}
+
 impl ClusterFragmentIndexWorker {
-    fn pipeline(&self) -> crate::background_jobs::FragmentPipeline<'_> {
-        crate::background_jobs::FragmentPipeline {
+    fn pipeline(&self) -> FragmentPipeline<'_> {
+        FragmentPipeline {
             engine_sha256: &self.engine_sha256,
             have_dovi: self.have_dovi,
             convert_dolby_vision: self.convert_dolby_vision,
@@ -10232,11 +10260,7 @@ impl JobManager {
                 transcode.as_ref(),
                 &node_id,
                 &excluded,
-                &crate::background_jobs::FragmentPipeline {
-                    engine_sha256: &worker.engine_sha256,
-                    have_dovi: worker.have_dovi,
-                    convert_dolby_vision: worker.convert_dolby_vision,
-                },
+                &worker.pipeline(),
             )
             .await
             {

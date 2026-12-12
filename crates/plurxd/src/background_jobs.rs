@@ -2927,17 +2927,21 @@ pub(crate) async fn claim_pretranscode<A: BackgroundAdmission>(
     Ok(None)
 }
 
-/// A pipeline is a worker capability, not an authority-wide version verdict.
-pub(crate) struct FragmentPipeline<'a> {
-    pub(crate) engine_sha256: &'a str,
-    pub(crate) have_dovi: bool,
-    pub(crate) convert_dolby_vision: bool,
+/// The worker decides which copy recipes this node can build. Durable claim
+/// selection still checks the source version before consulting the worker.
+pub(crate) trait FragmentCompatibility: Sync {
+    async fn supports_pipeline(
+        &self,
+        store: &dyn Store,
+        file: &plurx_core::domain::MediaFile,
+        pipeline_digest: &str,
+    ) -> Result<bool, StoreError>;
 }
 
 async fn fragment_candidate_compatible(
     store: &dyn Store,
     payload: &plurx_core::store::background_jobs::JobPayload,
-    worker: &FragmentPipeline<'_>,
+    worker: &impl FragmentCompatibility,
 ) -> Result<bool, StoreError> {
     use plurx_core::store::background_jobs::JobPayload;
     let JobPayload::FragmentIndexBuild {
@@ -2956,17 +2960,9 @@ async fn fragment_candidate_compatible(
     if file.size != *source_size || file.mtime != *source_mtime {
         return Ok(true); // Let the claimed handler settle globally stale input.
     }
-    let identities = crate::job_manager::fragment_index_video_identity_options(
-        store,
-        &file,
-        worker.have_dovi,
-        worker.convert_dolby_vision,
-    )
-    .await?;
-    Ok(identities.into_iter().any(|(video, _)| {
-        crate::fragment_index_cluster::pipeline_digest(&file, worker.engine_sha256, video)
-            == *pipeline_digest
-    }))
+    worker
+        .supports_pipeline(store, &file, pipeline_digest)
+        .await
 }
 
 /// Reserve this node's actual indexing capacity before acquiring a durable lease.
@@ -2976,7 +2972,7 @@ pub(crate) async fn claim_fragment(
     transcode: &impl BackgroundAdmission,
     node: &str,
     excluded: &[String],
-    worker: &FragmentPipeline<'_>,
+    worker: &impl FragmentCompatibility,
 ) -> Result<
     Option<(
         plurx_core::store::ClusterFragmentIndexJob,
@@ -3130,7 +3126,7 @@ pub(crate) async fn fragment_siblings(
     lead: &plurx_core::store::ClusterFragmentIndexJob,
     pipelines: &[String],
     excluded: &[String],
-    worker: &FragmentPipeline<'_>,
+    worker: &impl FragmentCompatibility,
     claim: bool,
 ) -> Result<
     Vec<(
@@ -3935,7 +3931,7 @@ pub(crate) mod tests {
         let engine = "cd".repeat(32);
         let source = "ab".repeat(32);
         let now = unix_ms().expect("clock");
-        let worker = FragmentPipeline {
+        let worker = crate::job_manager::FragmentPipeline {
             engine_sha256: &engine,
             have_dovi: true,
             convert_dolby_vision: true,
@@ -4693,7 +4689,7 @@ pub(crate) mod tests {
             })
             .await
             .expect("enqueue shared work");
-        let incompatible = FragmentPipeline {
+        let incompatible = crate::job_manager::FragmentPipeline {
             engine_sha256: &"b".repeat(64),
             have_dovi: false,
             convert_dolby_vision: false,
@@ -4711,7 +4707,7 @@ pub(crate) mod tests {
         assert_eq!(unclaimed.state, JobState::Queued);
         assert_eq!(unclaimed.fence, 0);
         assert_eq!(unclaimed.failed_attempts, 0);
-        let compatible = FragmentPipeline {
+        let compatible = crate::job_manager::FragmentPipeline {
             engine_sha256: &"a".repeat(64),
             have_dovi: false,
             convert_dolby_vision: false,
