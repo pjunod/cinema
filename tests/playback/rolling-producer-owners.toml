@@ -18,6 +18,7 @@ module_roots = [
   "crates/plurxd-base/src",
   "crates/plurxd-cluster/src",
   "crates/plurxd-playback/src",
+  "crates/plurxd-telemetry/src",
   "crates/plurx-core/src/process",
   "crates/plurx-core/src/scan",
 ]
@@ -2171,7 +2172,7 @@ pattern = "publication_ready_at_ms"
 [module_symbols.occurrences]
 "crates/plurxd-playback/src/playback_control/fixtures.rs" = 2
 "crates/plurxd-playback/src/playback_control/tests.rs" = 3
-"crates/plurxd/src/diagnostics_snapshot_tests.rs" = 2
+"crates/plurxd/src/diagnostics/snapshot_lifecycle_tests.rs" = 2
 "crates/plurxd/src/http/cluster.rs" = 2
 "crates/plurxd/src/http/hls/candidate_recovery.rs" = 2
 "crates/plurxd/src/http/hls/control.rs" = 3
@@ -2302,7 +2303,7 @@ pattern = "MEDIA_SESSION_PUBLICATION_BLOCKED"
 [module_symbols.occurrences]
 "crates/plurxd-playback/src/playback_control/fixtures.rs" = 1
 "crates/plurxd-playback/src/playback_control/tests.rs" = 2
-"crates/plurxd/src/diagnostics_snapshot_tests.rs" = 1
+"crates/plurxd/src/diagnostics/snapshot_lifecycle_tests.rs" = 1
 "crates/plurxd/src/http/cluster.rs" = 1
 "crates/plurxd/src/http/hls.rs" = 1
 "crates/plurxd/src/http/hls/control.rs" = 1
@@ -3188,6 +3189,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-playback/src/playback_control.rs" = 3
 "crates/plurxd-playback/src/playback_control/rolling_lifetime.rs" = 3
 "crates/plurxd-playback/src/playback_control/tests.rs" = 53
+"crates/plurxd-telemetry/src/diagnostics.rs" = 2
+"crates/plurxd-telemetry/src/telemetry.rs" = 2
+"crates/plurxd-telemetry/src/telemetry/tests.rs" = 5
 # Main 7dfcde82b merge: main's copy-memory pool and its fixtures (4 -> 18).
 "crates/plurxd/src/admission.rs" = 18
 "crates/plurxd/src/availability.rs" = 1
@@ -3212,7 +3216,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # +1: end_children's spawn_blocking, which closes the spawn fence and reaps the
 # daemon's descendants at stop; awaited before the shutdown receipt is written.
 "crates/plurxd/src/desktop_control.rs" = 8
-"crates/plurxd/src/diagnostics.rs" = 2
 "crates/plurxd/src/discovery.rs" = 3
 "crates/plurxd/src/dv_disk.rs" = 17
 "crates/plurxd/src/dv_disk/tests.rs" = 3
@@ -3393,8 +3396,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/subtitles.rs" = 11
 "crates/plurxd/src/subtitles/cluster_consumer_tests.rs" = 2
 "crates/plurxd/src/subtitles/tests.rs" = 6
-"crates/plurxd/src/telemetry.rs" = 2
-"crates/plurxd/src/telemetry/tests.rs" = 5
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 4
 "crates/plurxd/src/transcode/content_encoding.rs" = 2
 "crates/plurxd/src/transcode/dovi_proofs.rs" = 1
@@ -3819,7 +3820,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # both handles are awaited and asserted on before the test ends. No shipped
 # task was added: the revocation coordinator still runs on the caller's own
 # request future, which is what keeps its RAII guard tied to that request.
-# +5 for C-06's telemetry queue review: `crates/plurxd/src/telemetry.rs` now
+# +5 for C-06's telemetry queue review: `crates/plurxd-telemetry/src/telemetry.rs` now
 # spawns the supervised bounded writer from three places instead of one --
 # `ensure_sink` (production), the test-only `install_test_sink`, and four
 # focused tests that drive a scripted Store that sleeps, fails or panics. Each
@@ -4887,6 +4888,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/process/spawn_faults.rs" = 1
 "crates/plurxd-base/src/mkv_sparse.rs" = 2
+"crates/plurxd-telemetry/src/telemetry/tests.rs" = 1
 "crates/plurxd/src/copyseg.rs" = 1
 "crates/plurxd/src/decoder_health.rs" = 1
 "crates/plurxd/src/desktop_control.rs" = 1
@@ -4923,7 +4925,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd/src/state/job_manager.rs" = 1
 "crates/plurxd/src/subtitle_translation/installer.rs" = 1
 "crates/plurxd/src/subtitle_translation/runtime.rs" = 1
-"crates/plurxd/src/telemetry/tests.rs" = 2
+"crates/plurxd/src/telemetry/tests.rs" = 1
 "crates/plurxd/src/transcode/manager/construct.rs" = 1
 "crates/plurxd/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 1
@@ -5119,6 +5121,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-playback/src/playback_control/rolling_ingress.rs" = 1
 "crates/plurxd-playback/src/playback_control/rolling_lifetime.rs" = 2
 "crates/plurxd-playback/src/playback_control/tests.rs" = 15
+"crates/plurxd-telemetry/src/diagnostics.rs" = 2
+"crates/plurxd-telemetry/src/telemetry.rs" = 2
+"crates/plurxd-telemetry/src/telemetry/tests.rs" = 7
+"crates/plurxd-telemetry/src/telemetry/writer_pressure.rs" = 3
 # Main 7dfcde82b merge: main's copy-memory pool and fixtures (2 -> 21); the effort's trial lane is in playback_trial.rs.
 "crates/plurxd/src/admission.rs" = 21
 "crates/plurxd/src/admission/playback_trial.rs" = 1
@@ -5149,8 +5155,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/decoder_health.rs" = 3
 "crates/plurxd/src/decoder_health/owned_drain_tests.rs" = 2
 "crates/plurxd/src/desktop_control.rs" = 15
-"crates/plurxd/src/diagnostics.rs" = 2
-"crates/plurxd/src/diagnostics_snapshot_tests.rs" = 2
+"crates/plurxd/src/diagnostics/snapshot_lifecycle_tests.rs" = 2
 "crates/plurxd/src/discovery.rs" = 14
 "crates/plurxd/src/dv_disk.rs" = 7
 "crates/plurxd/src/dv_disk/tests.rs" = 4
@@ -5370,9 +5375,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/subtitles.rs" = 8
 "crates/plurxd/src/subtitles/cluster_consumer_tests.rs" = 10
 "crates/plurxd/src/subtitles/tests.rs" = 5
-"crates/plurxd/src/telemetry.rs" = 2
-"crates/plurxd/src/telemetry/tests.rs" = 10
-"crates/plurxd/src/telemetry/writer_pressure.rs" = 3
+"crates/plurxd/src/telemetry/tests.rs" = 3
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 28
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 1
 "crates/plurxd/src/transcode/background_static.rs" = 1
@@ -7919,13 +7922,14 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-cluster/src/cluster.rs" = 8
 "crates/plurxd-playback/src/playback_control.rs" = 13
 "crates/plurxd-playback/src/playback_control/tests.rs" = 12
+"crates/plurxd-telemetry/src/diagnostics_delivery.rs" = 1
+"crates/plurxd-telemetry/src/telemetry/tests.rs" = 1
 "crates/plurxd/src/api_error.rs" = 3
 "crates/plurxd/src/copyrange/production.rs" = 2
 "crates/plurxd/src/copyseg.rs" = 2
 "crates/plurxd/src/decoder_health.rs" = 1
 "crates/plurxd/src/desktop_control.rs" = 5
-"crates/plurxd/src/diagnostics_delivery.rs" = 1
-"crates/plurxd/src/diagnostics_snapshot_tests.rs" = 2
+"crates/plurxd/src/diagnostics/snapshot_lifecycle_tests.rs" = 2
 "crates/plurxd/src/discovery.rs" = 4
 "crates/plurxd/src/dv_disk/tests.rs" = 1
 "crates/plurxd/src/dv_runtime.rs" = 7
@@ -8094,7 +8098,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/subtitles.rs" = 3
 "crates/plurxd/src/subtitles/stored_source_tests.rs" = 1
 "crates/plurxd/src/subtitles/tests.rs" = 1
-"crates/plurxd/src/telemetry/tests.rs" = 3
+"crates/plurxd/src/telemetry/tests.rs" = 2
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 2
 "crates/plurxd/src/transcode/manager/construct.rs" = 1
 # This runtime spawn settles the source. It launches no operating-system process.

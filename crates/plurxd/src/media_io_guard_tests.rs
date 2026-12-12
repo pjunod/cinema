@@ -49,6 +49,7 @@ fn media_identity_reads_go_through_media_io() {
         crates.join("plurxd-base/src"),
         crates.join("plurxd-cluster/src"),
         crates.join("plurxd-playback/src"),
+        crates.join("plurxd-telemetry/src"),
         crates.join("plurx-core/src"),
     ];
     while let Some(directory) = directories.pop() {
