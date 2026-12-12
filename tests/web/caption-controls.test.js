@@ -133,14 +133,19 @@ function externalTimingHarness(){
     const t={mode:"disabled",cues:[],addCue(cue){this.cues.push(cue);},removeCue(cue){this.cues.splice(this.cues.indexOf(cue),1);}};
     video.textTracks.push(t);return t;
   };
-  ctx.window.VTTCue=class{constructor(start,end,text){Object.assign(this,{start,end,text});}};
+  // This VM has no HTMLTrackElement. Chromium covers actual parsing and placement.
+  ctx.window.VTTCue=class{
+    constructor(startTime,endTime,text){Object.assign(this,{startTime,endTime,text});}
+    get start(){return this.startTime;}
+    get end(){return this.endTime;}
+  };
+  ctx.externalTimingCues=async text=>ctx.vttParse(text).map(c=>new ctx.window.VTTCue(c.start,c.end,c.text));
   return {ctx,player,video,fit,track,notices,vtt};
 }
 
 test("external speech timing scales both endpoints before seek offset and keeps manual trim on undo",async()=>{
-  const {ctx,player,video,vtt}=externalTimingHarness();
+  const {ctx,player,video}=externalTimingHarness();
   assert.match(ctx.captionActionsMenu(),/Match speech/);
-  assert.match(ctx.scaleSubtitleClock(vtt,1.04),/second\n00:00:20.800 --> 00:00:23.920 align:start\nStay --> here/);
   await ctx.changeExternalTiming("match");
   const cues=video._vsubs.cues;
   assert.equal(cues.length,1);
@@ -200,4 +205,47 @@ test("replacing the contents of a provider track invalidates its speech fit",asy
   assert.equal(video._vsubs.cues[0].start,10);
   await ctx.changeExternalTiming("match");
   assert.equal(player.preplay.subtitleTiming,undefined);
+});
+
+test("confirmed hls.js and native audio changes restore original subtitles during a delayed reattach",async()=>{
+  for(const native of [false,true])for(const reattaching of [false,true]){
+    const {ctx,player,video,vtt}=externalTimingHarness();
+    player.audio.push({index:5});player.mediaAttachment.audioOrdinal=0;
+    ctx.aiCaptionRetirePlayback=ctx.translationRetire=ctx.renderPlayerInfo=()=>{};
+    await ctx.changeExternalTiming("match");
+    assert.ok(Math.abs(video._vsubs.cues[0].start-12.3)<1e-6);
+    let release;
+    ctx.fetch=()=>new Promise(resolve=>{release=resolve;});
+    const pending=reattaching?ctx.attachPlaybackSubtitle(video,player,2):null;
+    if(native){
+      const source=fs.readFileSync(path.join(WEB,"player/player.js"),"utf8");
+      vm.runInContext(source.slice(source.indexOf("function nativeRenditionForTrack("),source.indexOf("function selectNativeAudio(")),ctx);
+      ctx.nativeHlsSourceOwner=()=>({current:()=>true});
+      video.audioTracks=Object.assign([{id:"a0",enabled:false},{id:"a5",enabled:true}],{addEventListener(){}});
+      ctx.observeNativeAudio(video,player,{native:{audioRenditions:[{stable:"a0"},{stable:"a5"}]}});
+    }else{
+      player.hls={audioTracks:[{},{}]};
+      player.requestedAudio={index:1,track:1,hls:player.hls};
+      ctx.splitAudioSwitched(player,player.hls,1);
+    }
+    await settle();
+    assert.equal(player.mediaAttachment.audioOrdinal,5);
+    assert.equal(player.preplay.subtitleTiming,undefined);
+    assert.equal(video._vsubs.mode,"showing");
+    assert.equal(video._vsubs.cues[0].start,10);
+    if(pending){release(new Response(vtt));await pending;}
+    assert.equal(video._vsubs.cues[0].start,10);
+  }
+});
+
+test("an ordinal change in place during fetch cannot reapply the old speech fit",async()=>{
+  const {ctx,player,video,vtt}=externalTimingHarness();
+  await ctx.changeExternalTiming("match");
+  let release;
+  ctx.fetch=()=>new Promise(resolve=>{release=resolve;});
+  const pending=ctx.attachPlaybackSubtitle(video,player,2);
+  player.mediaAttachment.audioOrdinal=1;
+  release(new Response(vtt));await pending;await settle();
+  assert.equal(player.preplay.subtitleTiming,undefined);
+  assert.equal(video._vsubs.cues[0].start,10);
 });

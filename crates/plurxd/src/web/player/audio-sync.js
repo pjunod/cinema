@@ -144,7 +144,7 @@ async function setSub(index){
 // Apply an existing subtitle choice to its current media element. A stream
 // handoff or offset change needs fresh rendition/track state without issuing
 // a viewer command that would supersede the handoff's reserved recipe.
-async function attachPlaybackSubtitle(v,me,index,loadedVtt=null){
+async function attachPlaybackSubtitle(v,me,index,loadedVtt=null,parsed=null){
   if(!v||!me||PLAYER!==me||me.curSub!==index||document.getElementById("video")!==v) return;
   const captionSerial=me.captionIntentSerial;
   const attachment=me.mediaAttachment,auth=typeof AUTH_GENERATION==="undefined"?null:AUTH_GENERATION;
@@ -154,10 +154,13 @@ async function attachPlaybackSubtitle(v,me,index,loadedVtt=null){
   const off=me.offset||0;
   me._subOff=off;                       // set before awaiting: stops pbTick re-firing
   const s=(me.subs||[]).find(x=>x.index===index);
-  const timing=me.preplay?.subtitleTiming;
+  let timing=me.preplay?.subtitleTiming;
+  if(timing?.external&&timing.audioIndex!==translationAttachedAudioOrdinal(me)){
+    delete me.preplay.subtitleTiming;
+    timing=undefined;
+  }
   const applies=timing&&auth!=null&&timing.auth===auth&&String(timing.fileId)===String(me.fileId)
-    &&timing.trackId===s?.downloaded_subtitle_id
-    &&(!timing.external||timing.audioIndex===translationAttachedAudioOrdinal(me));
+    &&timing.trackId===s?.downloaded_subtitle_id;
   const delayMs=applies?timing.delayMs:0;
   const rate=applies&&timing.external?timing.rate:1;
   const nativeOrdinal=nativeHlsSubtitleOrdinal(me,index);
@@ -188,7 +191,7 @@ async function attachPlaybackSubtitle(v,me,index,loadedVtt=null){
     }
     return;
   }
-  if(!off&&!delayMs&&rate===1){
+  if(!off&&!delayMs&&rate===1&&loadedVtt==null){
     const tr=document.createElement("track");
     tr.kind="subtitles"; tr.dataset.idx=index; tr.label=subLabelFor(s,index); tr.srclang=(s&&s.language)||"und";
     tr.src=subUrl(index);
@@ -199,27 +202,36 @@ async function attachPlaybackSubtitle(v,me,index,loadedVtt=null){
   }
   let text=loadedVtt;
   let changed=false;
-  if(text==null)try{
-    const r=await fetch(subUrl(index));
-    if(!r.ok) throw new Error("HTTP "+r.status);
-    text=await r.text();
-    if(applies&&timing.external&&timing.match){
-      changed=await externalTimingDigest(text)!==timing.match.vtt_sha256;
+  try{
+    if(text==null){
+      const r=await fetch(subUrl(index));
+      if(!r.ok) throw new Error("HTTP "+r.status);
+      text=await r.text();
+      if(applies&&timing.external&&timing.match){
+        changed=await externalTimingDigest(text)!==timing.match.vtt_sha256;
+      }
     }
+    if(!parsed&&s?.downloaded_subtitle_id?.startsWith("provider:"))parsed=await externalTimingCues(text);
   }catch(err){
     if(PLAYER===me && me.curSub===index && me.captionIntentSerial===captionSerial) toast("Couldn't load that subtitle track");
     return;
   }
   if(PLAYER!==me || document.getElementById("video")!==v || me.curSub!==index || me.captionIntentSerial!==captionSerial || me.mediaAttachment!==attachment || (auth!=null&&auth!==AUTH_GENERATION) || (me.offset||0)!==off) return;  // switched away mid-fetch
   if(me.preplay?.subtitleTiming!==timing)return;
+  // A confirmed HLS switch can mutate the existing attachment in place.
+  if(applies&&timing.external&&timing.audioIndex!==translationAttachedAudioOrdinal(me)){
+    externalTimingAudioChanged(me);
+    return;
+  }
   if(changed){
     delete me.preplay.subtitleTiming;
     toast("Subtitles changed. Original timing restored.");
-    return renderPlaybackVtt(v,text,off);
+    return renderPlaybackVtt(v,text,off,parsed);
   }
-  renderPlaybackVtt(v,rate===1?text:scaleSubtitleClock(text,rate),off-delayMs/1000);
+  if(applies&&timing.external)EXTERNAL_TIMING_ORIGINALS.set(timing,text);
+  renderPlaybackVtt(v,text,off-delayMs/1000,parsed,rate);
 }
-function renderPlaybackVtt(v,text,off){
+function renderPlaybackVtt(v,text,off,parsed=null,rate=1){
   const Cue=window.VTTCue||window.TextTrackCue;
   if(!Cue)return false;
   // One script track per <video>, reused: a script-created track can't be
@@ -231,9 +243,15 @@ function renderPlaybackVtt(v,text,off){
   if(track.mode==="disabled") track.mode="hidden";
   try{
     while(track.cues && track.cues.length) track.removeCue(track.cues[0]);
-    for(const c of vttParse(text)){
-      const en=c.end-off;
-      if(en>0)track.addCue(new Cue(Math.max(0,c.start-off),en,c.text));
+    for(const c of parsed||vttParse(text)){
+      const en=(parsed?c.endTime:c.end)*rate-off;
+      if(en<=0)continue;
+      const st=Math.max(0,(parsed?c.startTime:c.start)*rate-off);
+      if(parsed){
+        c.startTime=st;
+        c.endTime=en;
+        track.addCue(c);
+      }else track.addCue(new Cue(st,en,c.text));
     }
     track.mode="showing";
     return true;
@@ -327,6 +345,7 @@ function splitAudioSwitched(me,hls,trackId){
   const track=me.audio[want.index];
   const attachment=me.mediaAttachment||me.retainedCaptionAttachment;
   if(attachment&&track)attachment.audioOrdinal=track.index;
+  if(typeof externalTimingAudioChanged==="function")externalTimingAudioChanged(me);
   rememberPlaybackSelection("audio", track?track.index:want.index);
   renderPlayerInfo();
   toast("Audio: "+(langName(track&&track.language)||("Track "+(want.index+1))));
@@ -419,6 +438,18 @@ async function externalTimingDigest(text){
 }
 
 const EXTERNAL_TIMING_REQUESTS=new WeakMap();
+const EXTERNAL_TIMING_ORIGINALS=new WeakMap();
+function externalTimingAudioChanged(player){
+  EXTERNAL_TIMING_REQUESTS.delete(player);
+  const timing=player.preplay?.subtitleTiming;
+  if(!timing?.external||timing.audioIndex===translationAttachedAudioOrdinal(player))return;
+  delete player.preplay.subtitleTiming;
+  if(PLAYER!==player||timing.auth!==AUTH_GENERATION||timing.fileId!==String(player.fileId)
+    ||timing.trackId!==externalTimingTrack(player)?.downloaded_subtitle_id)return;
+  // The unshifted source is still available even if the network went away.
+  void attachPlaybackSubtitle(document.getElementById("video"),player,player.curSub,EXTERNAL_TIMING_ORIGINALS.get(timing));
+}
+
 async function changeExternalTiming(action){
   const player=PLAYER,track=externalTimingTrack(player),video=document.getElementById("video");
   if(!track||!video||!player.mediaAttachment)return;
@@ -456,30 +487,40 @@ async function changeExternalTiming(action){
       throw Error("Subtitles changed. Match the current track again.");
     if(!current())return;
     if(!/^\uFEFF?WEBVTT(?:[ \t][^\r\n]*)?(?:\r?\n|$)/.test(text))throw Error("Invalid subtitle track.");
+    const parsed=await externalTimingCues(text);
+    if(!current())return;
     const delayMs=(match?.offset_ms||0)+manualMs,rate=match?.rate||1;
     rememberPlaybackSelection("subtitle",track.index);
     if(match||manualMs)player.preplay.subtitleTiming={external:true,auth,fileId,trackId,audioIndex,manualMs,match,delayMs,rate};
     else delete player.preplay.subtitleTiming;
     if(player.hls)player.hls.subtitleTrack=-1;
-    await attachPlaybackSubtitle(video,player,track.index,text);
+    await attachPlaybackSubtitle(video,player,track.index,text,parsed);
     if(current())toast(match?`Speech match ${Math.round(match.confidence*100)}% · ${delayMs} ms · ${rate.toFixed(5)}×`:`Subtitle timing ${delayMs} ms`);
   }catch(error){if(current())toast(error.message);}
 }
 
-// Scale both cue boundaries in file time before applying the player's
-// seek origin and manual delay. Leave IDs, settings and payload untouched.
-function scaleSubtitleClock(vtt,rate){
-  const stamp=source=>{
-    const ms=Math.round(vttTime(source)*rate*1000);
-    const pad=n=>String(n).padStart(2,"0");
-    return `${pad(Math.floor(ms/3600000))}:${pad(Math.floor(ms/60000)%60)}:${pad(Math.floor(ms/1000)%60)}.${String(ms%1000).padStart(3,"0")}`;
-  };
-  return vtt.replace(/\r\n?/g,"\n").split("\n\n").map(block=>{
-    const lines=block.split("\n");
-    if(/^(WEBVTT|NOTE|STYLE|REGION)(\s|$)/.test(lines[0]))return block;
-    const i=lines[0].includes("-->")?0:1;
-    if(lines[i])lines[i]=lines[i].replace(/^((?:\d+:)?\d{2}:\d{2}\.\d{3})([ \t]+-->[ \t]+)((?:\d+:)?\d{2}:\d{2}\.\d{3})/,
-      (_,start,arrow,end)=>stamp(start)+arrow+stamp(end));
-    return lines.join("\n");
-  }).join("\n\n");
+// Let the browser parse WebVTT settings, then move the actual VTTCues
+// into the reusable playback track. Only their two clock values change.
+async function externalTimingCues(text){
+  const media=document.createElement("video"),tr=document.createElement("track");
+  const url=URL.createObjectURL(new Blob([text],{type:"text/vtt"}));
+  let timer;
+  try{
+    await new Promise((resolve,reject)=>{
+      tr.onload=()=>resolve(true);
+      tr.onerror=()=>reject(Error("Invalid subtitle track."));
+      timer=setTimeout(()=>reject(Error("Could not read subtitle cues.")),10000);
+      tr.src=url;
+      media.appendChild(tr);
+      tr.track.mode="hidden";
+    });
+    const cues=Array.from(tr.track.cues||[]);
+    if(!cues.length)throw Error("No readable subtitle cues.");
+    for(const cue of cues)tr.track.removeCue(cue);
+    return cues;
+  }finally{
+    clearTimeout(timer);
+    tr.remove();
+    URL.revokeObjectURL(url);
+  }
 }
