@@ -3,7 +3,7 @@
 use crate::fragment_admission::OriginalDisposableSourceRead;
 #[cfg(test)]
 use crate::http::error::ApiError;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::state::AppState;
 #[cfg(test)]
 use plurx_core::store::background_jobs::{CandidateQuery, EnqueueJob, JobRequest, JobSettlement};
