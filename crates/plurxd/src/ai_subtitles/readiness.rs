@@ -6,7 +6,7 @@
 //! node: `ready`, `downloading`, `failed` (with a reason), `unsupported`, or
 //! `unknown` when the node's observation is unavailable or predates
 //! self-install.
-use crate::{http::error::ApiError, state::AppState};
+use crate::{api_error::ApiError, state::AppState};
 use serde_json::{json, Value};
 
 /// Readiness of every node the existing worker observations cover.

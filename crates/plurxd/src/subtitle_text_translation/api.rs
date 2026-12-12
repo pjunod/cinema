@@ -84,7 +84,7 @@ pub(crate) async fn create(
         ));
     }
     crate::ai_subtitles::may_start(state, user).await?;
-    if !crate::ai_subtitles::settings::read(state)
+    if !crate::ai_subtitles::settings::read_store(state.store.as_ref())
         .await?
         .settings
         .translate_text
@@ -294,7 +294,7 @@ pub(crate) async fn retry(
             ..
         } => {
             crate::ai_subtitles::may_start(state, user).await?;
-            if !crate::ai_subtitles::settings::read(state)
+            if !crate::ai_subtitles::settings::read_store(state.store.as_ref())
                 .await?
                 .settings
                 .translate_text

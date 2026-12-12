@@ -8,8 +8,8 @@
 //! pressure pauses it; the next authorized read resumes the held prefix.
 use super::runtime::SourceHash;
 use crate::{
+    api_error::ApiError,
     fragment_index_cluster::{open_source_playback_fence, SourceFence},
-    http::error::ApiError,
     state::AppState,
 };
 use axum::http::StatusCode;

@@ -86,7 +86,7 @@ pub(crate) async fn get_settings(
     _user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let snapshot = settings::read(&state).await?;
+    let snapshot = settings::read_store(state.store.as_ref()).await?;
     let mut body = serde_json::to_value(&snapshot)
         .map_err(|_| ApiError::Internal("Could not encode AI subtitles settings".into()))?;
     body["readiness"] = readiness::cluster(&state).await?;
@@ -98,5 +98,7 @@ pub(crate) async fn put_settings(
     State(state): State<AppState>,
     Json(input): Json<settings::UpdateRequest>,
 ) -> Result<Json<settings::Snapshot>, ApiError> {
-    Ok(Json(settings::save(&state, input).await?))
+    Ok(Json(
+        settings::save_store(state.store.as_ref(), input).await?,
+    ))
 }

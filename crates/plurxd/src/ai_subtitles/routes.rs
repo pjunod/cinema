@@ -110,7 +110,7 @@ pub(crate) async fn start(
         .await?;
     if intent.is_none() {
         super::may_start(&state, &user).await?;
-        let options = settings::read(&state).await?.settings;
+        let options = settings::read_store(state.store.as_ref()).await?.settings;
         if input.quality.is_some() && input.route != selection::Route::Audio {
             return Err(ApiError::BadRequest(
                 "Choose the audio route to override AI quality".into(),
@@ -1069,7 +1069,7 @@ pub(crate) async fn describe(
             "search_online":crate::subtitle_downloads::configured(&state).await?,
         })));
     }
-    let current = settings::read(&state).await?.settings;
+    let current = settings::read_store(state.store.as_ref()).await?.settings;
     let may_start = user.is_admin || current.who == settings::Who::Everyone;
     let existing = selection::existing_english(&file);
     let candidates = selection::candidates(&file, selection::Route::Auto, input.audio_index);

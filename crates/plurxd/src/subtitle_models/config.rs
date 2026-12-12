@@ -4,7 +4,7 @@
 #[cfg(test)]
 use super::artifacts::CatalogModel;
 #[cfg(test)]
-use crate::http::error::ApiError;
+use crate::api_error::ApiError;
 use crate::subtitle_transcription::Settings;
 use plurx_core::store::background_jobs_transcription::whisper_language;
 #[cfg(test)]
