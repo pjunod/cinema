@@ -47,7 +47,7 @@ mod copy_normalization;
 mod copyrange;
 mod copyseg;
 mod decode_facts;
-mod decoder_health;
+pub(crate) use plurxd_media::decoder_health;
 pub(crate) use plurxd_base::delivery;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod desktop_control;

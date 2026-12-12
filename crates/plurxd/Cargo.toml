@@ -38,6 +38,7 @@ cluster-integration-tests = ["plurxd-playback/cluster-integration-tests"]
 [dependencies]
 plurxd-playback = { path = "../plurxd-playback" }
 plurxd-admission = { path = "../plurxd-admission" }
+plurxd-media = { path = "../plurxd-media" }
 plurxd-telemetry = { path = "../plurxd-telemetry" }
 # Leaf modules and the build stamp, split out of this crate (E-C93C62BED1 S1b).
 plurxd-base = { path = "../plurxd-base" }

@@ -4019,6 +4019,7 @@ dependencies = [
  "plurxd-admission",
  "plurxd-base",
  "plurxd-cluster",
+ "plurxd-media",
  "plurxd-playback",
  "plurxd-telemetry",
  "plurxd-version",
@@ -4122,6 +4123,21 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "plurxd-media"
+version = "0.11.0"
+dependencies = [
+ "hex",
+ "plurx-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]

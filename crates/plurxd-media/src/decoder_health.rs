@@ -1431,7 +1431,7 @@ impl DiagnosticPolicy {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn bounded_contract_for(
+    pub fn bounded_contract_for(
         &self,
         input_codec: &str,
         decoder: &str,
@@ -1596,7 +1596,7 @@ impl std::fmt::Debug for ObservedDiagnostics {
 }
 
 impl ObservedDiagnostics {
-    pub(crate) fn new(
+    pub fn new(
         plan_digest: String,
         contract_id: Option<String>,
         reader: Option<tokio::task::JoinHandle<HealthAccumulator>>,
@@ -1664,11 +1664,12 @@ impl ObservedDiagnostics {
             match tokio::time::timeout_at(deadline, &mut progress).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    tracing::warn!("producer progress reader failed: {error}");
+                    tracing::warn!(target: "plurxd::decoder_health", "producer progress reader failed: {error}");
                     progress_incomplete = true;
                 }
                 Err(_) => {
                     tracing::warn!(
+                        target: "plurxd::decoder_health",
                         "producer progress reader did not finish inside the drain budget"
                     );
                     progress_incomplete = true;
@@ -1685,7 +1686,7 @@ impl ObservedDiagnostics {
             Ok(Err(error)) => {
                 // Panicked or cancelled. There is no accumulator to read, and
                 // the honest receipt is one that says nothing was observed.
-                tracing::warn!("producer diagnostic reader failed: {error}");
+                tracing::warn!(target: "plurxd::decoder_health", "producer diagnostic reader failed: {error}");
                 return ProducerHealthReceipt::unobserved(
                     self.plan_digest.clone(),
                     exit_disposition,
@@ -1693,6 +1694,7 @@ impl ObservedDiagnostics {
             }
             Err(_) => {
                 tracing::warn!(
+                    target: "plurxd::decoder_health",
                     budget_ms = budget.as_millis(),
                     "producer diagnostics did not reach EOF inside the drain budget"
                 );
@@ -1758,7 +1760,7 @@ impl Drop for ObservedDiagnostics {
 /// rather than mutating a shared one, so the only way to obtain an attempt's
 /// health is to join its reader — which is what makes "the reader died" and
 /// "the stream was clean" different answers instead of the same silence.
-pub(crate) async fn read_diagnostics<R>(
+pub async fn read_diagnostics<R>(
     stream: R,
     grammar: Option<DiagnosticGrammar>,
     log: impl FnMut(&str),
@@ -1777,7 +1779,7 @@ where
 /// that would otherwise be the last word about this attempt, and the
 /// accumulator is not returned until stderr reaches EOF — which, for a
 /// producer that stops decoding and keeps running, is the rest of the film.
-pub(crate) async fn read_diagnostics_reporting<R>(
+pub async fn read_diagnostics_reporting<R>(
     stream: R,
     grammar: Option<DiagnosticGrammar>,
     mut log: impl FnMut(&str),
@@ -1814,7 +1816,7 @@ where
                 // The stream ended in a way that is not EOF. Whatever the
                 // child said after this point is unknown, so the attempt is
                 // not fully observed.
-                tracing::warn!("reading producer diagnostics: {error}");
+                tracing::warn!(target: "plurxd::decoder_health", "reading producer diagnostics: {error}");
                 accumulator.mark_observation_incomplete();
                 break;
             }

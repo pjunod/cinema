@@ -12,6 +12,7 @@ members = [
     "crates/plurxd-admission",
     "crates/plurxd-base",
     "crates/plurxd-cluster",
+    "crates/plurxd-media",
     "crates/plurxd-playback",
     "crates/plurxd-telemetry",
     "crates/plurxd-version",
