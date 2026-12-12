@@ -8,6 +8,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.TrackGroup
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
+import java.io.IOException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -52,6 +53,9 @@ class ContinuousSpliceTest {
         class Tx(val id: String, val revision: Long, val target: String) {
             var superseded = false
             var everAppended = false
+            var cancelRequested = false
+            var firstPresentedTick: Long? = null
+            var firstPresentedAtMs: Long? = null
             var state = "ready"
             val ready = mutableListOf<JsonObject>()
             val reserved = mutableListOf<JsonObject>()
@@ -60,7 +64,9 @@ class ContinuousSpliceTest {
             fun json() = buildJsonObject {
                 put("transaction_id", id); put("intent_revision", revision); put("target_rendition_id", target)
                 put("state", if (superseded) "superseded" else state); put("intent_superseded", superseded)
-                put("cancel_requested", false); put("ever_appended", everAppended)
+                put("cancel_requested", cancelRequested); put("ever_appended", everAppended)
+                firstPresentedTick?.let { put("first_presented_tick", it) }
+                firstPresentedAtMs?.let { put("first_presented_at_ms", it) }
                 put("ready", JsonArray(ready)); put("reserved", JsonArray(reserved)); put("appended", JsonArray(appended))
                 put("disposed", JsonArray(disposed.map(::JsonPrimitive)))
             }
@@ -123,6 +129,18 @@ class ContinuousSpliceTest {
                         owner.everAppended = true
                         owner.state = "appended"
                     }
+                    "presented" -> {
+                        val owner = requireNotNull(tx)
+                        owner.firstPresentedTick = requireNotNull(operation?.number("film_tick"))
+                        owner.firstPresentedAtMs = requireNotNull(operation.number("observed_at_ms"))
+                        owner.state = "presented"
+                    }
+                    "cancel_unappended" -> {
+                        val owner = requireNotNull(tx)
+                        check(!owner.everAppended)
+                        owner.cancelRequested = true
+                        owner.state = "cancelling"
+                    }
                 }
                 if (transition != null) sequence = requireNotNull(transition.number("sequence"))
                 val ledger = JsonObject(identity + mapOf("accepted_sequence" to JsonPrimitive(sequence),
@@ -139,24 +157,24 @@ class ContinuousSpliceTest {
         }
     }
 
-    private class Setup(val schedule: Schedule, val protocol: ContinuousQualityProtocol, val selection: ContinuousVideoSelection,
+    private class Setup(val schedule: Schedule, val protocol: ContinuousQualityProtocol, val track: ContinuousRenditionSelection,
         val reservations: ContinuousReservations, val media: ContinuousQualityMedia, val rendition: () -> Int)
 
-    private suspend fun TestScope.setup(produced: Long = Long.MAX_VALUE): Setup {
-        val schedule = Schedule(this, high, produced)
+    private suspend fun TestScope.setup(produced: Long = Long.MAX_VALUE, incumbent: String = low, initialAutomatic: Boolean = false): Setup {
+        val schedule = Schedule(this, supported.single { it != incumbent }, produced)
         val protocol = ContinuousQualityProtocol(identity, schedule::exchange)
         val selection = ContinuousVideoSelection(family, protocol)
         // The playhead at 10 s: a switch now splices at 22 s, tick 528.
-        val reservations = ContinuousReservations(family, protocol, selection, low,
+        val reservations = ContinuousReservations(family, protocol, selection, incumbent,
             playhead = { ContinuousReservations.Playhead(10_000, 1.0) }, elapsedMs = { testScheduler.currentTime }) { _, _ -> true }
         // 4 s of the incumbent is buffered: its frontier is tick 96.
-        reservations.initial(96, false)
+        reservations.initial(96, initialAutomatic)
         fun format(height: Int) = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).setCodecs("avc1.640032")
             .setWidth(if (height == 720) 1280 else 1920).setHeight(height).build()
         val track = requireNotNull(selection.selection(ExoTrackSelection.Definition(TrackGroup(format(720), format(1080)), 0, 1)))
         val media = ContinuousQualityMedia("http://plurx.test", "/api/v1/hls/44444444-4444-4444-8444-444444444444/quality-schedule",
             family, protocol)
-        return Setup(schedule, protocol, selection, reservations, media) {
+        return Setup(schedule, protocol, track, reservations, media) {
             track.updateSelectedTrack(0, 0, C.TIME_UNSET, mutableListOf(), emptyArray())
             track.selectedFormat.height
         }
@@ -229,6 +247,38 @@ class ContinuousSpliceTest {
         s.reservations.reserve(video(highRow, 528), null)
         assertEquals(1, s.schedule.maxInFlight)
         assertTrue(s.schedule.invalid.isEmpty())
+    }
+
+    @Test fun aManualSelectionOfTheArmedAutoTargetOwnsTheSpliceAndFailure() = runTest {
+        val s = setup(incumbent = high, initialAutomatic = true)
+        val incumbent = s.schedule.txs.single().id
+        val initialPin = pin(high, 96)
+        s.protocol.transition(incumbent, buildJsonObject {
+            put("kind", "appended"); put("intervals", JsonArray(listOf(initialPin)))
+        })
+        s.protocol.transition(incumbent, buildJsonObject {
+            put("kind", "presented"); put("artifact_id", initialPin.getValue("artifact_id"))
+            put("film_tick", 96); put("observed_at_ms", 1)
+        })
+        assertTrue(s.reservations.change(low, 96, true, supported, request = -7))
+        assertEquals(1080, s.rendition())
+        val sent = s.schedule.commands.size
+        assertTrue(s.reservations.change(low, 96, false, supported, request = 8))
+        assertEquals(sent, s.schedule.commands.size)
+
+        s.reservations.reserve(video(highRow, 480), null)
+        assertTrue(s.reservations.exposed(video(highRow, 480), pin(high, 480)))
+        s.reservations.spliceReached()
+        assertEquals(720, s.rendition())
+        assertEquals(C.SELECTION_REASON_MANUAL, s.track.getSelectionReason())
+
+        val firstTarget = video(lowRow, 528)
+        s.reservations.reserve(firstTarget, null)
+        assertTrue(runCatching { s.media.authorize(firstTarget, byteArrayOf(0)) }.exceptionOrNull() is IOException)
+        val retained = s.reservations.retainUnexposed(firstTarget)
+        assertEquals(ContinuousReservations.Retained(lowRow, request = 8), retained)
+        assertEquals(1080, s.rendition())
+        assertEquals(C.SELECTION_REASON_ADAPTIVE, s.track.getSelectionReason())
     }
 
     @Test fun anIncumbentThatCannotReserveTheBoundaryRetainsTheCurrentRendition() = runTest {

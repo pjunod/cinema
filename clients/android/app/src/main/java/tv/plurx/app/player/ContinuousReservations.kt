@@ -65,7 +65,7 @@ internal class ContinuousReservations(
         val answered = CompletableDeferred<Unit>()
         val released = CompletableDeferred<Unit>()
     }
-    private class Switch(val next: JsonObject, val automatic: Boolean, val transaction: String, val previous: Previous,
+    private data class Switch(val next: JsonObject, val automatic: Boolean, val transaction: String, val previous: Previous,
         val wasPresented: Boolean, val frontier: Long, val hold: Hold)
     private sealed interface Step {
         data class Done(val applied: Boolean) : Step
@@ -135,7 +135,12 @@ internal class ContinuousReservations(
     private suspend fun open(next: JsonObject, through: Long, automatic: Boolean, request: Long, started: Long,
         scope: CoroutineScope): Step {
         splice?.let { ready ->
-            if (ready.next == next) return Step.Done(true)
+            if (ready.next == next) {
+                // The existing reservation serves the new choice; keep the incumbent for rollback.
+                splice = ready.copy(automatic = automatic, previous = ready.previous.copy(request = request))
+                this.automatic = automatic
+                return Step.Done(true)
+            }
             // A newer choice abandons a ready splice that has not swapped. The
             // incumbent stays wanted; a reservation it needs re-prepares it,
             // which supersedes the abandoned target.

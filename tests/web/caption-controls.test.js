@@ -115,7 +115,7 @@ test("PGS honors the presented frame when currentTime lags and discards expired 
   const box=()=>({left:0,top:0,width:160,height:90});
   Object.assign(video,{parentElement:host,videoWidth:160,videoHeight:90,readyState:4,currentTime:5.9,getBoundingClientRect:box});
   host.getBoundingClientRect=box;
-  let frame,draws=0,closed=0,finish;
+  let frame,draws=0,closed=0,decodes=0,finish;
   Object.assign(canvas,{style:{},remove(){},getContext:()=>({clearRect(){},drawImage(){draws++;}})});
   ctx.document.createElement=()=>canvas;
   const generation="a".repeat(64),image="overlay/"+generation+"/objects/"+"b".repeat(64)+".png";
@@ -127,7 +127,7 @@ test("PGS honors the presented frame when currentTime lags and discards expired 
     pgsOverlaySupported:()=>true,requestPlaybackVideoFrame:(_,callback)=>{frame=callback;return 1;},
     cancelPlaybackVideoFrame(){},raisePlaybackSurface(){assert.fail("unexpected PGS failure");},
     api:async url=>url.split("?")[0].endsWith(".json")?{status:200,json:async()=>manifest}:{blob:async()=>({})},
-    createImageBitmap:()=>new Promise(resolve=>{finish=()=>resolve({close(){closed++;}});}),
+    createImageBitmap:()=>new Promise(resolve=>{decodes++;finish=()=>resolve({close(){closed++;}});}),
   });
   ctx.PLAYER.curSub=2;
   ctx.attachPgsOverlay(video,ctx.PLAYER,2);
@@ -135,12 +135,16 @@ test("PGS honors the presented frame when currentTime lags and discards expired 
   video.currentTime=5.983;
   frame(0,{mediaTime:6});
   await settle();
+  video.dispatchEvent(new Event("timeupdate"));
   finish();
   await settle();
   assert.equal(draws,1,"the presented 6 s frame owns the cue even before currentTime catches up");
   assert.equal(canvas.hidden,false);
-  video.currentTime=7;
+  video.currentTime=6.983;
   frame(0,{mediaTime:7});
+  video.dispatchEvent(new Event("timeupdate"));
+  await settle();
+  assert.equal(decodes,1,"a lagging timeupdate cannot reopen the cue after its final frame");
   assert.equal(canvas.hidden,true);
   video.currentTime=8;
   frame(0,{mediaTime:8});
@@ -150,5 +154,15 @@ test("PGS honors the presented frame when currentTime lags and discards expired 
   await settle();
   assert.equal(draws,1,"a PNG decoded at the exclusive end must not paint");
   assert.equal(closed,2);
+  video.seeking=true;
+  video.dispatchEvent(new Event("seeking"));
+  video.currentTime=6.5;
+  video.seeking=false;
+  video.dispatchEvent(new Event("seeked"));
+  await settle();
+  assert.equal(decodes,3,"seek completion can select a new cue before another frame arrives");
+  finish();
+  await settle();
+  assert.equal(draws,2);
   ctx.PLAYER._pgsOverlayCleanup();
 });
