@@ -2058,7 +2058,7 @@ async fn configure_source_access_roots(
         Ok(Some(tools)) => tools.executable_directories(),
         Ok(None) => Vec::new(),
         Err(error) => {
-            tracing::warn!(%error, "invalid DV helper bundle is excluded from source-access tool roots");
+            tracing::warn!(target: "plurxd::source_custody", %error, "invalid DV helper bundle is excluded from source-access tool roots");
             Vec::new()
         }
     };

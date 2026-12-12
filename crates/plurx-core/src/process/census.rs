@@ -31,6 +31,7 @@ const DAEMON_CRATES: [&str; 11] = [
     "plurxd-cluster",
     "plurxd-playback",
     "plurxd-admission",
+    "plurxd-catalog-http",
     "plurxd-media",
     "plurxd-telemetry",
     "plurxd-version",
@@ -824,6 +825,7 @@ fn clippy_refuses_every_spawning_method_outside_tests() {
             "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
         ),
         (
+            "plurxd-catalog-http/src/lib.rs",
             "plurxd-media/src/lib.rs",
             "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
         ),
