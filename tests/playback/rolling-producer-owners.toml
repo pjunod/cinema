@@ -3239,7 +3239,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/fragindex/ride_along_tests.rs" = 2
 # Main 7dfcde82b merge: the effort's admitted opener jobs plus main's media-pool fence test task (4 -> 5).
 "crates/plurxd/src/fragment_index_cluster.rs" = 3
-"crates/plurxd/src/source_fence.rs" = 2
 "crates/plurxd/src/fragment_index_cluster/tests/legacy_opener.rs" = 1
 "crates/plurxd/src/fragment_index_cluster/tests/timed_opener.rs" = 1
 "crates/plurxd/src/hdr10plus_generation.rs" = 6
@@ -3366,6 +3365,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/sharing_network.rs" = 1
 "crates/plurxd/src/sharing_playback_client.rs" = 3
 "crates/plurxd/src/source_custody.rs" = 3
+"crates/plurxd/src/source_fence.rs" = 2
 "crates/plurxd/src/source_generation.rs" = 2
 "crates/plurxd/src/source_input.rs" = 3
 "crates/plurxd/src/source_input/tests.rs" = 7
@@ -5186,7 +5186,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Main 7dfcde82b merge: main's media-pool fence test bounds its wait with one sleep and one timeout.
 # The native CRA preview deadline bounds the media slot wait before the source open.
 "crates/plurxd/src/fragment_index_cluster.rs" = 2
-"crates/plurxd/src/source_fence.rs" = 1
 "crates/plurxd/src/fragment_index_cluster/tests/legacy_opener.rs" = 3
 "crates/plurxd/src/fragment_index_cluster/tests/timed_opener.rs" = 5
 "crates/plurxd/src/hdr10plus_generation.rs" = 1
@@ -5355,6 +5354,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/sharing_network.rs" = 2
 "crates/plurxd/src/sharing_playback_client.rs" = 11
 "crates/plurxd/src/source_custody.rs" = 6
+"crates/plurxd/src/source_fence.rs" = 1
 "crates/plurxd/src/source_input.rs" = 2
 "crates/plurxd/src/source_input/tests.rs" = 6
 "crates/plurxd/src/source_probe.rs" = 17
@@ -9668,7 +9668,6 @@ pattern = "kill_on_drop\\s*\\("
 # /bin/false. ProducerSlot owns it through exit and writer settlement.
 # Settings UI batch (#2259): the two test-only `sleep 60` stand-ins above.
 [module_structures.occurrences]
-"crates/plurxd-media/src/subtitle_sidecars.rs" = 2
 "crates/plurx-core/src/process/bounded.rs" = 1
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 1
@@ -9677,6 +9676,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurx-core/src/process/observation.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 1
 "crates/plurx-core/src/scan/probe.rs" = 1
+"crates/plurxd-media/src/subtitle_sidecars.rs" = 2
 "crates/plurxd/src/chapter_markers.rs" = 1
 "crates/plurxd/src/copyseg.rs" = 1
 "crates/plurxd/src/dv_disk.rs" = 4
