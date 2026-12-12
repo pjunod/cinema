@@ -22,9 +22,10 @@
 //!
 //! Gated struct fields, struct-literal initialisers and `match` arms are
 //! counted apart from statements, each against the owner that holds it.
-//! Files reached only through a `#[cfg(test)] mod` (or `include!`d from one)
-//! are test code and are skipped, as are `#[cfg(test)]` items and `#[test]`
-//! functions.
+//! Test-only gates include `test` and `feature = "test-support"`. A single
+//! test-only condition suffices in `all`, while every branch of `any` must
+//! be test-only. Skip gated items, test functions, and files reached only
+//! through test-only modules or their includes.
 //!
 //! Run `cargo test -p plurxd --lib seam_census -- --nocapture` to
 //! print the table the plan records.
@@ -81,24 +82,39 @@ struct Site {
     seam: Seam,
 }
 
-/// `#[cfg(test)]` or `#[cfg(all(test, ..))]`: present only in test builds.
+/// A disjunction is test-only only when every alternative is test-only.
+/// In particular, a platform alternative can enable code in production.
+fn test_predicate(meta: &syn::Meta) -> bool {
+    if meta.path().is_ident("test") {
+        return true;
+    }
+    if let syn::Meta::NameValue(value) = meta {
+        return value.path.is_ident("feature")
+            && matches!(&value.value, syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(name), ..
+            }) if name.value() == "test-support");
+    }
+    let syn::Meta::List(list) = meta else {
+        return false;
+    };
+    let Ok(terms) = list.parse_args_with(
+        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+    ) else {
+        return false;
+    };
+    if list.path.is_ident("all") {
+        terms.iter().any(test_predicate)
+    } else {
+        list.path.is_ident("any") && !terms.is_empty() && terms.iter().all(test_predicate)
+    }
+}
+
 fn cfg_test(attributes: &[syn::Attribute]) -> bool {
     attributes.iter().any(|attribute| {
-        if !attribute.path().is_ident("cfg") {
-            return false;
-        }
-        let syn::Meta::List(list) = &attribute.meta else {
-            return false;
-        };
-        let predicate = list.tokens.to_string();
-        let predicate = predicate.trim();
-        predicate == "test"
-            || predicate
-                .strip_prefix("all")
-                .map(str::trim)
-                .and_then(|rest| rest.strip_prefix('('))
-                .and_then(|rest| rest.strip_suffix(')'))
-                .is_some_and(|arguments| arguments.split(',').any(|term| term.trim() == "test"))
+        attribute.path().is_ident("cfg")
+            && attribute
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|meta| test_predicate(&meta))
     })
 }
 
@@ -662,6 +678,54 @@ fn fixture_census(source: &str) -> Vec<(String, Seam)> {
 
 #[test]
 fn seam_census_classifies_pauses_faults_and_the_rest() {
+    let shared = fixture_census(
+        &r#"
+        struct Shared {
+            #[cfg(feature = "test-support")]
+            hook: bool,
+        }
+        #[cfg(feature = "test-support")]
+        fn helper() {
+            #[cfg(TEST)]
+            PAUSE.wait();
+        }
+        #[cfg(any(TEST, feature = "test-support"))]
+        impl Shared {
+            fn helper() {
+                #[cfg(TEST)]
+                PAUSE.wait();
+            }
+        }
+        fn dispatch() {
+            match command {
+                #[cfg(any(TEST, feature = "test-support"))]
+                Command::Hook => (),
+                _ => (),
+            }
+        }
+        fn owner() {
+            #[cfg(any(TEST, feature = "test-support"))]
+            CALLS.fetch_add(1, SeqCst);
+            #[cfg(all(any(feature = "test-support", TEST), target_os = "linux"))]
+            CALLS.fetch_add(1, SeqCst);
+            #[cfg(any(TEST, target_os = "linux"))]
+            CALLS.fetch_add(1, SeqCst);
+            #[cfg(any(feature = "test-support", feature = "shipping"))]
+            CALLS.fetch_add(1, SeqCst);
+        }
+    "#
+        .replace("TEST", "test"),
+    );
+    assert_eq!(
+        shared,
+        vec![
+            ("Shared".to_owned(), Seam::Field),
+            ("dispatch".to_owned(), Seam::Arm),
+            ("owner".to_owned(), Seam::Record),
+            ("owner".to_owned(), Seam::Record),
+        ]
+    );
+
     // Spelled `cfg(TEST)` here and swapped before parsing, so the line census
     // (`validation/cfg_test_census.py`), which reads source lines, does not
     // count this fixture's text as seams in this file.
@@ -780,10 +844,11 @@ fn seam_census_skips_files_reached_only_through_test_modules() {
     std::fs::create_dir_all(source.join("owner")).expect("source tree");
     std::fs::write(
         source.join("lib.rs"),
-        "mod owner;\n#[cfg(test)]\n#[path = \"owner/tests.rs\"]\nmod tests;\n\
+        "#[cfg(any(test, feature = \"test-support\"))]\nmod shared;\nmod owner;\n#[cfg(test)]\n#[path = \"owner/tests.rs\"]\nmod tests;\n\
          fn shipping() {\n    #[cfg(test)]\n    CALLS.fetch_add(1, SeqCst);\n}\n",
     )
     .expect("lib.rs");
+    std::fs::write(source.join("shared.rs"), "fn shared() {}").expect("shared.rs");
     std::fs::write(
         source.join("owner.rs"),
         "#[cfg(test)]\nmod inner;\nfn owned() {\n    #[cfg(test)]\n    PAUSE.wait();\n}\n",
@@ -805,7 +870,7 @@ fn seam_census_skips_files_reached_only_through_test_modules() {
     )
     .expect("owner/chunk.rs");
     let (sites, production, skipped) = workspace_census(root.path());
-    assert_eq!((production, skipped), (2, 3));
+    assert_eq!((production, skipped), (2, 4));
     let owners: Vec<(&str, Seam)> = sites
         .iter()
         .map(|site| (site.owner.as_str(), site.seam))

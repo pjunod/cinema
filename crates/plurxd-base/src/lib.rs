@@ -20,6 +20,7 @@ pub mod reader_formats;
 pub mod redact;
 pub mod rolling_output;
 pub mod schedule;
+pub mod seam_hooks;
 pub mod store_result;
 pub mod titlestore;
 pub mod trakt;

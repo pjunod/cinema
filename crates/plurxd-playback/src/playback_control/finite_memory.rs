@@ -17,7 +17,7 @@ use super::*;
 /// adding header+payload misses trailing alignment for Arc<AtomicBool>.
 /// Source: rust-lang/rust 8bab26f4f68e0e26f0bb7960be334d5b520ea452,
 /// library/alloc/src/sync.rs:365-386.
-pub(crate) fn arc_requested_layout(payload: std::alloc::Layout) -> Option<usize> {
+pub fn arc_requested_layout(payload: std::alloc::Layout) -> Option<usize> {
     std::alloc::Layout::new::<[std::sync::atomic::AtomicUsize; 2]>()
         .extend(payload)
         .ok()
@@ -41,7 +41,7 @@ fn string(value: &Option<String>) -> usize {
 }
 
 impl PlaybackDemandSnapshot {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         let mut bytes = self
             .intent
             .as_ref()
@@ -61,7 +61,7 @@ impl PlaybackDemandSnapshot {
 }
 
 impl DynamicCapabilities {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         let mut bytes = add(vec_bytes(&self.codecs)?, vec_bytes(&self.dynamic_ranges)?)?;
         if let Some(snapshot) = &self.decoder_caps {
             bytes = add(bytes, vec_bytes(&snapshot.video)?)?;
@@ -80,7 +80,7 @@ impl DynamicCapabilities {
 }
 
 impl DecoderCapsSnapshot {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         let mut bytes = vec_bytes(&self.video)?;
         for entry in &self.video {
             bytes = add(bytes, entry.codec.capacity())?;
@@ -96,7 +96,7 @@ impl DecoderCapsSnapshot {
 }
 
 impl ControlBootstrap {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         add(
             add(self.protocol.capacity(), self.url.capacity())?,
             self.generation.capacity(),
@@ -154,7 +154,7 @@ impl PreparedSuccessorAction {
 }
 
 impl ControlAction {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         match self {
             Self::None | Self::Hold { .. } | Self::RetryResource { .. } => Some(0),
             Self::Terminal { message, .. } => Some(message.capacity()),
@@ -249,7 +249,7 @@ impl PreparationSlot {
 }
 
 impl SelectionObservation {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         let mut bytes = 0usize;
         if let Some(persist) = &self.persist_desired {
             bytes = add(persist.digest.capacity(), persist.canonical_form.capacity())?;
@@ -262,7 +262,7 @@ impl SelectionObservation {
 }
 
 impl ControlState {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         let mut bytes = arc_requested_bytes::<AtomicBool>()?.checked_mul(2)?;
         for value in [
             &self.generation,
@@ -296,7 +296,7 @@ impl ControlState {
     /// the clone sites in ControlAcceptance::observed, accept_step_detached,
     /// accept_in_place, ControlState::observe, and preparation_directive.
     /// The caller holds a separate short-lived client slot through adoption.
-    pub(crate) fn finite_prepare_transient_bytes(
+    pub fn finite_prepare_transient_bytes(
         &self,
         generation: &str,
         snapshot: &PlaybackDemandSnapshot,
@@ -383,7 +383,7 @@ impl ControlState {
 /// A control exchange computed against private liveness tokens. A finite
 /// caller may reserve its entire next retained payload before accepting the
 /// sequence. Dropping this value leaves the published fence untouched.
-pub(crate) struct PreparedFiniteControl {
+pub struct PreparedFiniteControl {
     next: ControlState,
     result: Result<Disposition, ControlStateError>,
     private: DetachedObservationTokens,
@@ -398,11 +398,11 @@ type AdoptedFiniteControl = (
 );
 
 impl PreparedFiniteControl {
-    pub(crate) fn returns_result(&self) -> bool {
+    pub fn returns_result(&self) -> bool {
         self.result.is_ok()
     }
 
-    pub(crate) fn accepted(&self) -> bool {
+    pub fn accepted(&self) -> bool {
         matches!(
             &self.result,
             Ok(Disposition {
@@ -412,7 +412,7 @@ impl PreparedFiniteControl {
         )
     }
 
-    pub(crate) fn external_payload_bytes(&self) -> Option<usize> {
+    pub fn external_payload_bytes(&self) -> Option<usize> {
         let mut bytes = self
             .result
             .as_ref()
@@ -425,14 +425,14 @@ impl PreparedFiniteControl {
         Some(bytes)
     }
 
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         add(
             self.next.requested_heap_bytes()?,
             self.external_payload_bytes()?,
         )
     }
 
-    pub(crate) fn adopt(self, published: &mut ControlState) -> AdoptedFiniteControl {
+    pub fn adopt(self, published: &mut ControlState) -> AdoptedFiniteControl {
         let Self {
             mut next,
             result,
@@ -456,7 +456,7 @@ impl PreparedFiniteControl {
 }
 
 impl ControlState {
-    pub(crate) fn prepare_finite_control(
+    pub fn prepare_finite_control(
         &self,
         request: ControlRequestView<'_>,
         snapshot: &PlaybackDemandSnapshot,
@@ -485,7 +485,7 @@ impl ControlState {
 }
 
 impl VodSessionInfo {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         let mut bytes = add(self.id.capacity(), string(&self.producer_failed))?;
         if let Some(format) = &self.stream_format {
             for value in [&format.rendition_id, &format.video_codec] {
@@ -500,7 +500,7 @@ impl VodSessionInfo {
 }
 
 impl LocalControlResult {
-    pub(crate) fn requested_vod_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_vod_heap_bytes(&self) -> Option<usize> {
         let mut bytes = self.action.requested_heap_bytes()?;
         if let Some(directive) = &self.preparation_directive {
             bytes = add(bytes, directive.requested_heap_bytes())?;
@@ -520,7 +520,7 @@ impl ControlState {
     /// Upper increment for stage's owned arguments and capability clone.
     /// Replacing the observational token is a fixed-size exchange already
     /// counted by `requested_heap_bytes`.
-    pub(crate) fn finite_stage_growth_bytes(
+    pub fn finite_stage_growth_bytes(
         &self,
         staged: &str,
         predecessor: &str,
@@ -539,7 +539,7 @@ impl LocalControlResult {
     /// Requested heap behind one independent result clone. Shared terminal
     /// receipts and handoff Arcs keep their own original allocation; each
     /// clone pays for the owned action, directive, selection, and status.
-    pub(crate) fn requested_clone_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_clone_heap_bytes(&self) -> Option<usize> {
         let mut bytes = std::mem::size_of::<Self>();
         bytes = add(bytes, self.action.requested_heap_bytes()?)?;
         if let Some(directive) = &self.preparation_directive {
@@ -561,7 +561,7 @@ impl LocalControlResult {
 }
 
 impl ControlResponseV1 {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         let mut bytes = std::mem::size_of::<Self>();
         bytes = add(bytes, self.protocol.capacity())?;
         bytes = add(bytes, self.generation.capacity())?;
@@ -596,7 +596,7 @@ impl ControlState {
 }
 
 impl RollingProducerOperationalSnapshot {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         let RollingProducerOperationalSnapshot {
             phase: _,
             deadline_attempt: _,
@@ -653,7 +653,7 @@ impl RollingProducerOperationalSnapshot {
 }
 
 impl RollingLeaseSnapshot {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         let RollingLeaseSnapshot {
             mode: _,
             idle_for: _,
@@ -683,7 +683,7 @@ impl RollingLeaseSnapshot {
 }
 
 impl RollingControlOutcome {
-    pub(crate) fn requested_result_fields_bytes(&self) -> Option<usize> {
+    pub fn requested_result_fields_bytes(&self) -> Option<usize> {
         let mut bytes = add(
             std::mem::size_of::<LocalControlResult>(),
             self.action.requested_heap_bytes()?,
@@ -697,7 +697,7 @@ impl RollingControlOutcome {
         add(bytes, self.selection.requested_heap_bytes()?)
     }
 
-    pub(crate) fn requested_clone_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_clone_heap_bytes(&self) -> Option<usize> {
         let RollingControlOutcome {
             disposition: _,
             accepted_sequence: _,
@@ -724,7 +724,7 @@ impl RollingControlOutcome {
 }
 
 impl SessionInfo {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
         let SessionInfo {
             dolby_vision_refit,
             dv_refit_digest,
@@ -996,7 +996,7 @@ impl ControlRequestV1 {
     /// Exactly the owned fields in PlaybackDemandSnapshot::from, including
     /// its 64-byte digest. Private serializer/wire scratch remains Unknown.
     #[cfg(target_os = "linux")]
-    pub(crate) fn requested_snapshot_heap_bytes(&self) -> Option<usize> {
+    pub fn requested_snapshot_heap_bytes(&self) -> Option<usize> {
         let mut bytes = 64;
         bytes = add(
             bytes,
@@ -1028,7 +1028,7 @@ impl ControlRequestV1 {
     /// this short original-client reservation. Actor-owned Box/replies have
     /// their independent reservation before construction/adoption.
     #[cfg(target_os = "linux")]
-    pub(crate) fn requested_control_input_bytes(&self) -> Option<usize> {
+    pub fn requested_control_input_bytes(&self) -> Option<usize> {
         self.requested_snapshot_heap_bytes()?.checked_mul(2)
     }
 }
@@ -1234,7 +1234,9 @@ impl RollingControlActor {
             },
             &request.snapshot,
         );
-        transient.validate_actual(plan.requested_heap_bytes().ok_or(())?)?;
+        transient
+            .validate_actual(plan.requested_heap_bytes().ok_or(())?)
+            .map_err(|_| ())?;
         // The probe is advisory: a staged/rollover race can change this same
         // actor's plan. Refuse before adoption, sequence, or lease mutation.
         if plan.directive.is_some() && !preparation {

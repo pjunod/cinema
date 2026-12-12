@@ -1,3 +1,5 @@
+use super::fixtures::sdr;
+use super::fixtures::{activate_route, can_prepare, roomy, selection_at, view};
 use super::*;
 
 #[test]
@@ -9818,89 +9820,6 @@ fn metrics_expose_bounded_platform_and_relay_dimensions() {
     ));
 }
 
-pub(crate) async fn activate_route(
-    store: &plurx_core::store::SqliteStore,
-    now_ms: i64,
-    lease_expires_at_ms: i64,
-) -> (String, String) {
-    activate_route_with_recipe(store, now_ms, lease_expires_at_ms, None).await
-}
-
-/// `recipe` decides, for an expired route, whether a successor could ever
-/// take it over — and so which of the two owner-transition answers the
-/// authority check returns. `None` is the `{}` recipe every other test
-/// here uses, which no takeover can act on.
-pub(crate) async fn activate_route_with_recipe(
-    store: &plurx_core::store::SqliteStore,
-    now_ms: i64,
-    lease_expires_at_ms: i64,
-    recipe: Option<&dyn Fn(&str) -> String>,
-) -> (String, String) {
-    use plurx_core::store::MediaSessionStore as _;
-
-    let incarnation = uuid::Uuid::new_v4().to_string();
-    let session = uuid::Uuid::new_v4().to_string();
-    let fingerprint = "a".repeat(64);
-    store
-        .claim_media_session_request(
-            &plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 7 },
-            &incarnation,
-            &fingerprint,
-            "player-a",
-            &incarnation,
-            now_ms,
-            now_ms.saturating_add(60_000),
-        )
-        .await
-        .expect("claim route");
-    assert!(store
-        .assign_media_session_request_owner(
-            &plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 7 },
-            &incarnation,
-            &incarnation,
-            "node-a",
-            now_ms,
-        )
-        .await
-        .expect("assign owner"));
-    let activation = plurx_core::domain::MediaSessionActivation {
-        recovery_epoch: String::new(),
-        expected_desired_revision: None,
-        incarnation_id: incarnation.clone(),
-        session_id: session.clone(),
-        principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 7 },
-        playback_id: "player-a".to_owned(),
-        expected_predecessor_incarnation_id: None,
-        fence_predecessor: false,
-        request_id: Some(incarnation.clone()),
-        request_fingerprint: fingerprint,
-        owner_node_id: "node-a".to_owned(),
-        recipe_json: recipe.map_or_else(|| "{}".to_owned(), |build| build(&incarnation)),
-        response_json: "{}".to_owned(),
-        publication_ready_at_ms: plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,
-        media_origin_ms: 0,
-        now_ms,
-        lease_expires_at_ms,
-    };
-    store
-        .activate_media_session(&activation)
-        .await
-        .expect("activate route")
-        .expect("activation accepted");
-    store
-        .settle_media_session_activation(
-            &activation,
-            plurx_core::domain::MediaSessionActivationSettlement::Confirm {
-                publication_ready_at_ms: 0,
-            },
-            now_ms,
-        )
-        .await
-        .expect("confirm route")
-        .expect("route confirmed");
-    (incarnation, session)
-}
-
 fn playing(height: i64) -> EffectiveSelection {
     EffectiveSelection {
         audio_alternates: false,
@@ -9915,17 +9834,6 @@ fn playing(height: i64) -> EffectiveSelection {
     }
 }
 
-/// A recipe's grade intent. `sdr()` is the default both sides use, so a
-/// test that does not mention the grade is testing a transition that does
-/// not cross it.
-fn sdr() -> GradeIntent {
-    GradeIntent {
-        hdr10: false,
-        preserve_dolby_vision: false,
-        convert_dolby_vision: false,
-    }
-}
-
 fn hdr10() -> GradeIntent {
     GradeIntent {
         hdr10: true,
@@ -9933,35 +9841,8 @@ fn hdr10() -> GradeIntent {
     }
 }
 
-pub(crate) fn view(selection: &EffectiveSelection) -> RecipeView<'_> {
-    RecipeView {
-        selection,
-        grade: sdr(),
-    }
-}
-
 fn view_at(selection: &EffectiveSelection, grade: GradeIntent) -> RecipeView<'_> {
     RecipeView { selection, grade }
-}
-
-pub(crate) fn can_prepare(dual_player_preparation: bool) -> DynamicCapabilities {
-    DynamicCapabilities {
-        presentation_target: None,
-        decoder_caps: None,
-        platform: ClientPlatform::Apple,
-        max_height: 2160,
-        codecs: vec![CodecPolicy::H264, CodecPolicy::Hevc],
-        dynamic_ranges: vec![DynamicRangePolicy::Sdr, DynamicRangePolicy::Hdr10],
-        dual_player_preparation,
-    }
-}
-
-/// Representative advisory telemetry. Admission deliberately ignores it.
-pub(crate) fn roomy() -> PreparationConditions {
-    PreparationConditions {
-        observed_download_bps: Some(80_000_000),
-        delivered_bps: Some(12_000_000),
-    }
 }
 
 /// The axis M6 prepares across on a client that says it can, in **both**
@@ -10353,20 +10234,6 @@ fn the_normalized_selection_distinguishes_every_ask_the_wire_does() {
     }
     assert_eq!(normalized.len(), wire.len());
     assert_eq!(digests.len(), wire.len());
-}
-
-pub(crate) fn selection_at(quality: QualitySelection) -> ClientSelection {
-    ClientSelection {
-        quality,
-        audio_track: Some(0),
-        subtitle: SubtitleSelection {
-            mode: SubtitleMode::Off,
-            track: None,
-        },
-        audio_offset_ms: 0,
-        codec: CodecPolicy::Auto,
-        dynamic_range: DynamicRangePolicy::Auto,
-    }
 }
 
 /// D3-a. An Auto controller that moves rung has to be able to SAY so, and
@@ -15347,7 +15214,7 @@ fn decode_fault_qualified(
         action_qualified,
         producer_attempt,
         plan_digest: "plan-digest".to_owned(),
-        fault: crate::decoder_health::DecodeFaultKind::VideoDecodeFailure,
+        fault: plurx_core::transcode::health::DecodeFaultKind::VideoDecodeFailure,
         input_video_stream: 0,
         primary_error_records: records,
         diagnostic_contract: Some("contract".to_owned()),
@@ -15355,10 +15222,10 @@ fn decode_fault_qualified(
 }
 
 fn health_receipt(
-    qualification: crate::decoder_health::Qualification,
-) -> crate::decoder_health::ProducerHealthReceipt {
-    crate::decoder_health::ProducerHealthReceipt {
-        receipt_version: crate::decoder_health::PRODUCER_HEALTH_RECEIPT_VERSION,
+    qualification: plurx_core::transcode::health::Qualification,
+) -> plurx_core::transcode::health::ProducerHealthReceipt {
+    plurx_core::transcode::health::ProducerHealthReceipt {
+        receipt_version: plurx_core::transcode::health::PRODUCER_HEALTH_RECEIPT_VERSION,
         plan_digest: "plan-digest".to_owned(),
         diagnostic_contract: Some("contract".to_owned()),
         // Deliberately different from the fault's record count, so a
@@ -15367,7 +15234,7 @@ fn health_receipt(
         video_decode_error_records: 4,
         contract_qualified_error_records: 3,
         terminal_fault: None,
-        exit_disposition: crate::decoder_health::ExitDisposition::CleanEnd,
+        exit_disposition: plurx_core::transcode::health::ExitDisposition::CleanEnd,
         qualification,
     }
 }
@@ -16218,7 +16085,7 @@ fn a_decode_fault_survives_the_healthy_progress_and_clean_exit_that_follow_it() 
     assert_eq!(latched.primary_error_records, 5);
     assert_eq!(
         latched.fault,
-        crate::decoder_health::DecodeFaultKind::VideoDecodeFailure
+        plurx_core::transcode::health::DecodeFaultKind::VideoDecodeFailure
     );
     // And the exit really did reach the actor after it, so this is not a
     // fault that survived by never meeting one.
@@ -16319,7 +16186,7 @@ fn a_health_barrier_and_an_exit_barrier_do_not_displace_each_other() {
     ingress.publish_at(
         RollingProducerEvent::DiagnosticsComplete(ProducerDiagnosticsComplete {
             producer_attempt: 1,
-            receipt: health_receipt(crate::decoder_health::Qualification::Rejected),
+            receipt: health_receipt(plurx_core::transcode::health::Qualification::Rejected),
         }),
         ProducerIngressSlot::Diagnostics,
         started + Duration::from_millis(20),
@@ -16422,7 +16289,7 @@ fn a_settled_receipt_reaches_the_operational_snapshot() {
     assert!(
         actor.observe_producer_diagnostics_complete(ProducerDiagnosticsComplete {
             producer_attempt: attempt,
-            receipt: health_receipt(crate::decoder_health::Qualification::Rejected),
+            receipt: health_receipt(plurx_core::transcode::health::Qualification::Rejected),
         })
     );
     let snapshot = actor.producer_operational_snapshot_at(started);
@@ -16440,7 +16307,7 @@ fn a_settled_receipt_reaches_the_operational_snapshot() {
     assert!(
         actor.observe_producer_diagnostics_complete(ProducerDiagnosticsComplete {
             producer_attempt: attempt,
-            receipt: health_receipt(crate::decoder_health::Qualification::Unqualified),
+            receipt: health_receipt(plurx_core::transcode::health::Qualification::Unqualified),
         })
     );
     assert_eq!(
@@ -16478,7 +16345,7 @@ fn a_retired_session_accepts_no_health_observations() {
     assert!(
         !actor.observe_producer_diagnostics_complete(ProducerDiagnosticsComplete {
             producer_attempt: attempt + 1,
-            receipt: health_receipt(crate::decoder_health::Qualification::Qualified),
+            receipt: health_receipt(plurx_core::transcode::health::Qualification::Qualified),
         })
     );
 
@@ -16487,7 +16354,7 @@ fn a_retired_session_accepts_no_health_observations() {
     assert!(
         !actor.observe_producer_diagnostics_complete(ProducerDiagnosticsComplete {
             producer_attempt: attempt,
-            receipt: health_receipt(crate::decoder_health::Qualification::Qualified),
+            receipt: health_receipt(plurx_core::transcode::health::Qualification::Qualified),
         })
     );
     assert!(actor.latched_decode_fault().is_none());

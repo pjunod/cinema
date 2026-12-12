@@ -1144,21 +1144,24 @@ fn the_plan_slot_survives_cfg_gated_arguments() {
     );
 }
 
-/// serving_fence.rs left `STAYS` when it moved to plurxd-cluster (slice C1):
-/// that crate holds no AppState, so it must never read the applied view.
+/// Both lower crates must stay independent of the daemon's applied view.
 #[test]
 fn plurxd_cluster_never_reads_the_applied_settings_view() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plurxd-cluster/src");
-    let sources = sources_under(&root);
-    assert!(
-        sources.iter().any(|(path, _)| path == "serving_fence.rs"),
-        "the plurxd-cluster walk must see serving_fence.rs"
-    );
-    let reads = view_reads(&sources);
-    assert!(
-        reads.is_empty(),
-        "plurxd-cluster reads the applied settings view: {reads:?}"
-    );
+    for (root, sentinel) in [
+        ("../plurxd-cluster/src", "serving_fence.rs"),
+        ("../plurxd-playback/src", "playback_control.rs"),
+    ] {
+        let sources = sources_under(&Path::new(env!("CARGO_MANIFEST_DIR")).join(root));
+        assert!(
+            sources.iter().any(|(path, _)| path == sentinel),
+            "the {root} walk must see {sentinel}"
+        );
+        let reads = view_reads(&sources);
+        assert!(
+            reads.is_empty(),
+            "{root} reads the applied settings view: {reads:?}"
+        );
+    }
 }
 
 #[test]

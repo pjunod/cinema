@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
 
-pub(crate) const QUALITY_CONTROL_PATH: &str = "/internal/cluster/media/sessions/quality-control";
-pub(crate) const QUALITY_CONTROL_MAX_BYTES: usize = 4096;
+pub const QUALITY_CONTROL_PATH: &str = "/internal/cluster/media/sessions/quality-control";
+pub const QUALITY_CONTROL_MAX_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct QualityIntentIdentity {
+pub struct QualityIntentIdentity {
     pub generation: String,
     pub control_epoch: u64,
     pub client_instance_id: String,
@@ -15,9 +15,7 @@ pub(crate) struct QualityIntentIdentity {
 }
 
 impl QualityIntentIdentity {
-    pub(crate) fn from_control(
-        request: &crate::playback_control::ControlRequestV1,
-    ) -> Option<Self> {
+    pub fn from_control(request: &crate::playback_control::ControlRequestV1) -> Option<Self> {
         let intent = request.intent.as_ref()?;
         Some(Self {
             generation: request.generation.clone(),
@@ -43,14 +41,14 @@ impl QualityIntentIdentity {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum QualityControlOperation {
+pub enum QualityControlOperation {
     Discover,
     CancelUnappended,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct QualityControlRequest {
+pub struct QualityControlRequest {
     pub version: u8,
     pub generation: String,
     pub control_epoch: u64,
@@ -59,7 +57,7 @@ pub(crate) struct QualityControlRequest {
 }
 
 impl QualityControlRequest {
-    pub(crate) fn valid(&self) -> bool {
+    pub fn valid(&self) -> bool {
         self.version == 1
             && uuid::Uuid::parse_str(&self.generation).is_ok()
             && self.control_epoch > 0
@@ -78,7 +76,7 @@ impl QualityControlRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct QualityControlRelayRequest {
+pub struct QualityControlRelayRequest {
     pub session_id: String,
     pub expected_owner_node_id: String,
     pub deadline_unix_ms: i64,
@@ -87,7 +85,7 @@ pub(crate) struct QualityControlRelayRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct QualityControlResponse {
+pub struct QualityControlResponse {
     pub version: u8,
     pub generation: String,
     pub control_epoch: u64,
@@ -97,7 +95,7 @@ pub(crate) struct QualityControlResponse {
 }
 
 impl QualityControlResponse {
-    pub(crate) fn valid_for(&self, request: &QualityControlRequest) -> bool {
+    pub fn valid_for(&self, request: &QualityControlRequest) -> bool {
         self.version == 1
             && self.generation == request.generation
             && self.control_epoch == request.control_epoch

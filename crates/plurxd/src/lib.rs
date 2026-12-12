@@ -88,7 +88,7 @@ mod panics;
 mod pgs_overlay;
 mod pipeprobe;
 mod playback_cache;
-mod playback_control;
+pub(crate) use plurxd_playback::playback_control;
 #[path = "state/playback_viewer_demand.rs"]
 mod playback_viewer_demand;
 mod playstart;
@@ -109,7 +109,7 @@ mod rolling_provenance;
 pub(crate) use plurxd_base::schedule;
 mod scratch_ledger;
 mod scratch_put;
-mod seam_hooks;
+pub(crate) use plurxd_base::seam_hooks;
 pub(crate) use plurxd_cluster::serving_fence;
 mod settings_changes;
 mod shared_cache;

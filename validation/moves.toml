@@ -115,3 +115,27 @@ to = "crates/plurxd-cluster/src/wal_cli.rs"
 [[moves]]
 from = "crates/plurxd/src/wal_offline_tests.rs"
 to = "crates/plurxd-cluster/src/wal_offline_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/playback_control.rs"
+to = "crates/plurxd-playback/src/playback_control.rs"
+
+[[moves]]
+from = "crates/plurxd/src/playback_control/finite_memory.rs"
+to = "crates/plurxd-playback/src/playback_control/finite_memory.rs"
+
+[[moves]]
+from = "crates/plurxd/src/playback_control/rolling_ingress.rs"
+to = "crates/plurxd-playback/src/playback_control/rolling_ingress.rs"
+
+[[moves]]
+from = "crates/plurxd/src/playback_control/rolling_lifetime.rs"
+to = "crates/plurxd-playback/src/playback_control/rolling_lifetime.rs"
+
+[[moves]]
+from = "crates/plurxd/src/playback_control/tests.rs"
+to = "crates/plurxd-playback/src/playback_control/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/seam_hooks.rs"
+to = "crates/plurxd-base/src/seam_hooks.rs"

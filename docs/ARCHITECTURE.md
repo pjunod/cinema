@@ -501,7 +501,7 @@ Discovery and internal peer addresses stay unchanged. See
 There is no WebSocket or SSE push channel. Most client state is polled, while
 the playback-control exchange is a bounded long poll the server may hold for
 `` `EXCHANGE_DEADLINE` = 4 `` seconds, defined in
-[`playback_control.rs`](../crates/plurxd/src/playback_control.rs); a prepared
+[`playback_control.rs`](../crates/plurxd-playback/src/playback_control.rs); a prepared
 server decision therefore arrives on a held client request. [API.md](API.md)
 §10 specifies its cadence and floor. Two things this design called for are not
 built: an OpenAPI description (the routes were meant to generate one and do

@@ -5,7 +5,7 @@ Read the outline, then read only the lines you need (`Read` with offset and
 limit, or `sed -n 'A,Bp'`). Several files here run past 10,000 lines; reading
 one whole costs more context than the task it is for.
 
-    scripts/outline crates/plurxd/src/playback_control.rs
+    scripts/outline crates/plurxd-playback/src/playback_control.rs
     scripts/outline --tests crates/plurxd/src/state.rs   # include #[cfg(test)] items
     scripts/outline --top crates/plurxd/src/http/mod.rs  # top-level items only
     scripts/outline clients/apple/Sources/PlayerController.swift

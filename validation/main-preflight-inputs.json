@@ -169,6 +169,7 @@
         "crates/plurxd/src/**/*.rs",
         "crates/plurxd-base/src/**/*.rs",
         "crates/plurxd-cluster/src/**/*.rs",
+        "crates/plurxd-playback/src/**/*.rs",
         "crates/plurx-core/src/process/**/*.rs",
         "crates/plurx-core/src/scan/**/*.rs"
       ],
@@ -179,7 +180,7 @@
       "inputs": [
         "validation/__init__.py",
         "validation/rust_modules.py",
-        "crates/plurxd/src/playback_control.rs",
+        "crates/plurxd-playback/src/playback_control.rs",
         "crates/plurxd/src/transcode.rs",
         "crates/plurxd/src/transcode/planning.rs",
         "crates/plurxd/src/transcode/session_log.rs",
@@ -231,7 +232,7 @@
       "id_prefix": "validation:test_control_wire_conformance.",
       "inputs": [
         "validation/__init__.py",
-        "crates/plurxd/src/playback_control.rs",
+        "crates/plurxd-playback/src/playback_control.rs",
         "crates/plurxd/src/web/playback-control.js",
         "clients/apple/Sources/PlaybackControlReporter.swift",
         "clients/apple/Sources/PreparedReplacement.swift",
@@ -933,6 +934,7 @@
         "crates/plurxd/src/**/*.rs",
         "crates/plurxd-base/src/**/*.rs",
         "crates/plurxd-cluster/src/**/*.rs",
+        "crates/plurxd-playback/src/**/*.rs",
         "validation/__init__.py",
         "validation/history.py",
         "validation/main_preflight_adoption.py",
@@ -2641,7 +2643,7 @@
         "crates/plurxd/src/transcode/rolling/retention.rs",
         "crates/plurxd/src/transcode/ladder.rs",
         "crates/plurxd/src/transcode/test_support.rs",
-        "crates/plurxd/src/playback_control.rs",
+        "crates/plurxd-playback/src/playback_control.rs",
         "crates/plurxd/src/decoder_health.rs"
       ],
       "reason": "Reviewed exact method read sites plus actual common setup closure."
@@ -2839,7 +2841,7 @@
         "crates/plurxd/src/http/web.rs",
         "crates/plurxd/src/live_tv.rs",
         "crates/plurxd/src/live_tv/dvr.rs",
-        "crates/plurxd/src/playback_control.rs",
+        "crates/plurxd-playback/src/playback_control.rs",
         "crates/plurxd/src/transcode.rs",
         "docs/ARCHITECTURE.md",
         "tests/web/asset-graph.js",
@@ -4642,7 +4644,7 @@
         "docs/ARCHITECTURE.md",
         "crates/plurx-core/src/transcode/mod.rs",
         "crates/plurxd/src/transcode.rs",
-        "crates/plurxd/src/playback_control.rs",
+        "crates/plurxd-playback/src/playback_control.rs",
         "crates/plurxd/src/live_tv/dvr.rs",
         "crates/plurxd/src/live_tv.rs",
         "crates/plurxd/src/http/web.rs",

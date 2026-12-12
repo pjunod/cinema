@@ -2108,7 +2108,7 @@ qualification; the design is
     `X-Plurx-Recovery-Accepted: <event_id>`.
 - **Control exchange (§10).** `selection.quality` may be
   `{"mode":"auto","candidate_id":…}` (`QualitySelection`,
-  `crates/plurxd/src/playback_control.rs`), and `capabilities` may carry
+  `crates/plurxd-playback/src/playback_control.rs`), and `capabilities` may carry
   `presentation_target` and `decoder_caps: {revision, video[]}`
   (`DynamicCapabilities`); a missing value keeps the previous exchange's.
 

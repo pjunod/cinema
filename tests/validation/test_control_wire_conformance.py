@@ -26,10 +26,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 
-RUST = ROOT / "crates/plurxd/src/playback_control.rs"
+RUST = ROOT / "crates/plurxd-playback/src/playback_control.rs"
 # The module's unit tests live in their own file; the regression names
 # asserted below are read from there.
-RUST_TESTS = ROOT / "crates/plurxd/src/playback_control/tests.rs"
+RUST_TESTS = ROOT / "crates/plurxd-playback/src/playback_control/tests.rs"
 WEB = ROOT / "crates/plurxd/src/web/playback-control.js"
 APPLE = ROOT / "clients/apple/Sources/PlaybackControlReporter.swift"
 ANDROID = ROOT / (
@@ -44,7 +44,7 @@ APPLE_PREPARED = ROOT / "clients/apple/Sources/PreparedReplacement.swift"
 def rust_struct_fields(source: str, name: str) -> set[str]:
     """Serde field names of one struct, honouring an explicit `rename`."""
     match = re.search(
-        r"pub\(crate\) struct " + re.escape(name) + r"\s*\{(.*?)\n\}",
+        r"pub struct " + re.escape(name) + r"\s*\{(.*?)\n\}",
         source,
         re.DOTALL,
     )
@@ -125,7 +125,7 @@ def kotlin_fields(source: str, name: str) -> set[str]:
 def rust_enum_values(source: str, name: str) -> set[str]:
     """Variant names of a `rename_all = "snake_case"` enum, as sent."""
     match = re.search(
-        r"pub\(crate\) enum " + re.escape(name) + r"\s*\{(.*?)\n\}", source, re.DOTALL
+        r"pub enum " + re.escape(name) + r"\s*\{(.*?)\n\}", source, re.DOTALL
     )
     assert match, f"{name} is no longer an enum in {RUST.name}"
     return {
@@ -346,7 +346,7 @@ class ControlRequestWireCase(unittest.TestCase):
         )
 
     def test_negotiated_target_and_decoder_snapshots_keep_legacy_omission(self) -> None:
-        match = re.search(r"pub\(crate\) struct DynamicCapabilities\s*\{(.*?)\n\}", self.rust, re.DOTALL)
+        match = re.search(r"pub struct DynamicCapabilities\s*\{(.*?)\n\}", self.rust, re.DOTALL)
         self.assertIsNotNone(match)
         self.assertRegex(match.group(1), r'#\[serde\(default, skip_serializing_if = "Option::is_none"\)\]\s*pub presentation_target: Option<plurx_core::playback::candidate::PresentationTarget>')
         self.assertRegex(match.group(1), r'#\[serde\(default, skip_serializing_if = "Option::is_none"\)\]\s*pub decoder_caps: Option<DecoderCapsSnapshot>')
@@ -446,7 +446,7 @@ class ControlRequestWireCase(unittest.TestCase):
         a hole in it.
         """
         listed = re.search(
-            r"pub\(crate\) const ALL: \[Self; (\d+)\] = \[(.*?)\];",
+            r"pub const ALL: \[Self; (\d+)\] = \[(.*?)\];",
             self.rust,
             re.DOTALL,
         )
@@ -455,7 +455,7 @@ class ControlRequestWireCase(unittest.TestCase):
         entries = re.findall(r"Self::([A-Za-z]+),", listed.group(2))
         self.assertEqual(len(entries), count)
         declared = re.search(
-            r"pub\(crate\) enum ProducerDecisionReason \{(.*?)\n\}",
+            r"pub enum ProducerDecisionReason \{(.*?)\n\}",
             self.rust,
             re.DOTALL,
         )

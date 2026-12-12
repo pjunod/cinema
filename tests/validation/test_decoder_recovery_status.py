@@ -23,9 +23,9 @@ CORE_RECIPE = ROOT / "crates/plurx-core/src/transcode/recipe.rs"
 DAEMON_TRANSCODE = ROOT / "crates/plurxd/src/transcode.rs"
 LIVE_TV = ROOT / "crates/plurxd/src/live_tv.rs"
 DECODER_HEALTH = ROOT / "crates/plurxd/src/decoder_health.rs"
-PLAYBACK_CONTROL = ROOT / "crates/plurxd/src/playback_control.rs"
+PLAYBACK_CONTROL = ROOT / "crates/plurxd-playback/src/playback_control.rs"
 # The module's unit tests live in their own file; the contract reads both.
-PLAYBACK_CONTROL_TESTS = ROOT / "crates/plurxd/src/playback_control/tests.rs"
+PLAYBACK_CONTROL_TESTS = ROOT / "crates/plurxd-playback/src/playback_control/tests.rs"
 CORE_HEALTH = ROOT / "crates/plurx-core/src/transcode/health.rs"
 CORE_MANIFEST = ROOT / "crates/plurx-core/src/transcode/manifest.rs"
 FORGEJO_MAIN_LINEAGE = "4a6a0268bd314ad5587cb3037f12ebd992c0074e"
@@ -1591,7 +1591,7 @@ class DecoderRecoveryStatusContract(unittest.TestCase):
         # Four permanent reasons after main merged in, so the match is no
         # longer one line. What this pins is that the decode verdict is one
         # of them, which is the fact M5c1 exists to establish.
-        self.assertIn("pub(crate) fn is_permanent(self) -> bool {", control)
+        self.assertIn("pub fn is_permanent(self) -> bool {", control)
         self.assertIn("| Self::SourceDecodeFailed", control)
         self.assertIn(
             "this source did not decode, and trying again will not change that",

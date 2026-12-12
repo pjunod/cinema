@@ -199,7 +199,7 @@ def _rust_integer(name: str) -> Callable[[str], int]:
 def _duration_seconds(name: str) -> Callable[[str], int]:
     return lambda contents: _one(
         contents,
-        rf"^\s*(?:pub\(crate\)\s+)?const {re.escape(name)}:[^=\n]+="
+        rf"^\s*(?:pub(?:\(crate\))?\s+)?const {re.escape(name)}:[^=\n]+="
         rf"\s*(?:std::time::)?Duration::from_secs\((\d+)\)\s*;",
         f"{name} definition",
     )
@@ -269,7 +269,7 @@ _DOCUMENTED_CONSTANTS = {
         "crates/plurxd/src/transcode.rs", _duration_seconds("PROGRESS_STALL")
     ),
     "EXCHANGE_DEADLINE": _DocumentedConstant(
-        "crates/plurxd/src/playback_control.rs",
+        "crates/plurxd-playback/src/playback_control.rs",
         _duration_seconds("EXCHANGE_DEADLINE"),
     ),
     "DVR_TICK": _DocumentedConstant(
