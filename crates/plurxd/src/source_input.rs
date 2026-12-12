@@ -237,14 +237,14 @@ impl SourceInputRangeReader {
             let read=async {
                 let mut response=self.client.get(&self.url)
                     .header(reqwest::header::RANGE,format!("bytes={offset}-{end}"))
-                    .send().await.map_err(|error|Error::other(crate::scratch_put::redact(&error.to_string())))?;
+                    .send().await.map_err(|error|Error::other(plurx_core::process::redact_loopback_capabilities(&error.to_string())))?;
                 if response.status()!=reqwest::StatusCode::PARTIAL_CONTENT
                     || response.headers().get(reqwest::header::CONTENT_RANGE).and_then(|value|value.to_str().ok())!=Some(expected.as_str())
                     || response.content_length()!=Some(wanted as u64) {
                     return Err(Error::new(ErrorKind::InvalidData,"source capability returned an invalid bounded range"));
                 }
                 let mut bytes=Vec::with_capacity(wanted);
-                while let Some(chunk)=response.chunk().await.map_err(|error|Error::other(crate::scratch_put::redact(&error.to_string())))? {
+                while let Some(chunk)=response.chunk().await.map_err(|error|Error::other(plurx_core::process::redact_loopback_capabilities(&error.to_string())))? {
                     if chunk.len()>wanted.saturating_sub(bytes.len()) {return Err(Error::new(ErrorKind::InvalidData,"source capability exceeded range bound"));}
                     bytes.extend_from_slice(&chunk);
                 }
@@ -393,7 +393,7 @@ impl SourceInput {
         let len = plurx_core::media_io::fstat(&source.handle)
             .map_err(|error| error.to_string())?
             .len();
-        let mime = crate::http::stream::file_content_type(&request.file().path);
+        let mime = crate::source_input::file_range::file_content_type(&request.file().path);
         let custody = request
             .clone()
             .object_version(source.object_version())
@@ -488,7 +488,7 @@ impl SourceInput {
         source: crate::fragment_index_cluster::SourceFence,
         attempt: impl ToString,
     ) -> Result<Self, String> {
-        let mime = crate::http::stream::file_content_type(&request.file().path);
+        let mime = crate::source_input::file_range::file_content_type(&request.file().path);
         Self::open_held_with_request(source, mime, request, attempt).await
     }
     async fn open_held_with_request(
@@ -539,7 +539,7 @@ impl SourceInput {
         let source = crate::fragment_index_cluster::open_source_fence(file, None).await?;
         Self::open_background_held(
             source,
-            crate::http::stream::file_content_type(&file.path),
+            crate::source_input::file_range::file_content_type(&file.path),
             budget,
         )
         .await
@@ -978,9 +978,10 @@ async fn serve_input(
     if method != Method::GET && method != Method::HEAD {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    use crate::http::stream::FileRangePlan;
-    let plan = crate::http::stream::plan_file_range(&headers, &method, state.len);
-    let (status, fields) = crate::http::stream::file_range_head(plan, state.len, state.mime);
+    use crate::source_input::file_range::FileRangePlan;
+    let plan = crate::source_input::file_range::plan_file_range(&headers, &method, state.len);
+    let (status, fields) =
+        crate::source_input::file_range::file_range_head(plan, state.len, state.mime);
     let source_len = state.len;
     let body = match plan {
         FileRangePlan::Unsatisfiable => Body::empty(),

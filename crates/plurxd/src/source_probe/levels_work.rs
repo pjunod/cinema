@@ -238,7 +238,7 @@ struct LevelsRead {
 async fn run(
     state: AppState,
     input: LevelsRead,
-    admission: Arc<crate::transcode::FragmentAdmission>,
+    admission: Arc<crate::fragment_admission::FragmentAdmission>,
     shutdown: CancellationToken,
     job: BackgroundJob,
     active: ActiveBackgroundJob,
@@ -359,7 +359,7 @@ async fn read_levels(
             source.object_version(),
         )
         .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?,
-        crate::http::stream::file_content_type(&file.path),
+        crate::source_input::file_range::file_content_type(&file.path),
         budget,
     )
     .await

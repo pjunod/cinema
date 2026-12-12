@@ -12,8 +12,9 @@ mod tests;
 use super::{dv_title::TitleScanError, now_ms, snapshot};
 use crate::{
     background_jobs::ActiveBackgroundJob,
+    background_work::box_background_work,
     dv_tools::ToolSet,
-    state::{box_background_work, dv_title_stage, AppState},
+    state::{dv_title_stage, AppState},
 };
 use plurx_core::{
     error::StoreError,
@@ -1124,7 +1125,7 @@ async fn execute(
     demand: TitleDemand,
     reused: Option<plurx_core::scan::dv_title::DvTitleStats>,
     tools: Arc<ToolSet>,
-    admission: crate::transcode::FragmentAdmission,
+    admission: crate::fragment_admission::FragmentAdmission,
     job: plurx_core::store::background_jobs::BackgroundJob,
     active: ActiveBackgroundJob,
     shutdown: CancellationToken,
@@ -1380,7 +1381,7 @@ async fn qualify_owned(
     file: &plurx_core::domain::MediaFile,
     demand: &TitleDemand,
     tools: &ToolSet,
-    admission: &Arc<crate::transcode::FragmentAdmission>,
+    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
     fence: &crate::background_jobs::JobFence,

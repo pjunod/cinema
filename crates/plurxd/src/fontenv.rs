@@ -376,7 +376,7 @@ where
 pub(crate) async fn freeze(
     runtime_cache: &Path,
     sources: FontSources<'_>,
-    execution: Option<&crate::transcode::source_preparation::SourceCommandExecutor<'_>>,
+    execution: Option<&dyn crate::ffmpeg::CommandOutput>,
 ) -> (Result<Arc<FontEnvironment>, String>, FreezeCost) {
     let mut cost = FreezeCost::default();
     let result = freeze_charged(runtime_cache, sources, &mut cost, execution).await;
@@ -403,7 +403,7 @@ async fn freeze_charged(
     runtime_cache: &Path,
     sources: FontSources<'_>,
     cost: &mut FreezeCost,
-    execution: Option<&crate::transcode::source_preparation::SourceCommandExecutor<'_>>,
+    execution: Option<&dyn crate::ffmpeg::CommandOutput>,
 ) -> Result<Arc<FontEnvironment>, String> {
     if sources.fonts.is_empty() {
         return Err("Fontconfig listed no font files".to_owned());
@@ -527,7 +527,7 @@ async fn build(
     frozen: Frozen,
     sources: FontSources<'_>,
     cost: &mut FreezeCost,
-    execution: Option<&crate::transcode::source_preparation::SourceCommandExecutor<'_>>,
+    execution: Option<&dyn crate::ffmpeg::CommandOutput>,
 ) -> Result<FontEnvironment, String> {
     let started = Instant::now();
     let materialised = {

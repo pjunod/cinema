@@ -1,11 +1,9 @@
 //! Administrator-only, revision-bound subtitle setup and progress projections.
 //! Caption bodies, paths, payloads and claim authority never enter these DTOs.
+use super::{error::ApiError, extract::AdminUser};
+use crate::state::AppState;
 #[cfg(test)]
-use super::config::{Mode, Snapshot};
-use crate::{
-    http::{error::ApiError, extract::AdminUser},
-    state::AppState,
-};
+use crate::subtitle_models::config::{Mode, Snapshot};
 use axum::{
     extract::{Path as ApiPath, State},
     Json,
@@ -52,7 +50,7 @@ fn file_options(file: &MediaFile, configuration: &Snapshot, languages: Vec<Strin
         "audio_tracks": file.audio_streams.iter().map(|audio| json!({
             "index": audio.index, "title": audio.title, "language": audio.language,
             "default": audio.default,
-            "normalized_language": super::spoken_language_tag(audio.language.as_deref()),
+            "normalized_language": crate::subtitle_models::spoken_language_tag(audio.language.as_deref()),
         })).collect::<Vec<_>>(),
         // These facts and the acquired-caption mapping come from one MediaFile
         // snapshot. An index is selectable only in this exact source revision.
@@ -87,7 +85,7 @@ pub async fn job(
     let attempts = state.store.job_attempts(&id).await?;
     let mut value = job_public(&job, &payload, &attempts, crate::clock::clock_ms())?;
     if job.state == JobState::Queued {
-        let reason = super::job_wait_reason(&state, &job).await?;
+        let reason = crate::subtitle_models::job_wait_reason(&state, &job).await?;
         let reason = safe_reason(reason.as_deref());
         if matches!(
             reason,

@@ -11,7 +11,7 @@
         "anchor": "pub(crate) async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "b9c19342baaa45cc9c366a1fe8cef58059e1a0a33bd6db25033b3f69762feb9e"
       },
       {
         "table": "02 claim ambiguity deadline",
@@ -371,7 +371,7 @@
         "anchor": ".background_work_loop(std::sync::Arc::clone(&state.transcode)),",
         "scope": "item",
         "item": "#![cfg_attr(plurx_dv_segment_probe, allow(dead_code))] #![cfg_attr(test, allow(clippy::disallowed_methods))] file > fn spawn_background_loops",
-        "item_sha256": "cdf49c90fe62394d8a5b2fb4045c9852cb2d12fc33ae109a12c2566a3b02dbdf"
+        "item_sha256": "2a632118963c6d0b180590d46a54784ab58b30009e4988724488a9fed1ba41bb"
       },
       {
         "table": "45 completion trigger updates waiter and parent job",
@@ -667,7 +667,7 @@
         "anchor": "pub(super) fn new(",
         "scope": "item",
         "item": "impl<'a> TokioEnvironment<'a> > fn new",
-        "item_sha256": "faeb58bb8c11de0a397c57505e3f37fa5f89c9f5e7831afaa30706a6f52ca35b"
+        "item_sha256": "c9fa04b0173945b3e4637dbdcea0e65538feff9199c86d0cd723b18d85be56df"
       },
       {
         "table": "same-file dependency of perform: env.rs fn poll_work",

@@ -2,8 +2,8 @@
 use super::{artifacts, config, engine, text, ADAPTER_CONTRACT, MODEL_ID};
 use crate::{
     background_jobs::{ActiveBackgroundJob, JobFence},
+    fragment_admission::FragmentAdmission,
     state::AppState,
-    transcode::FragmentAdmission,
 };
 use plurx_core::{
     domain::{DownloadedSubtitle, MediaFile, SubtitleTextTranslation},

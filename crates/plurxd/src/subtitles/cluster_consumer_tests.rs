@@ -215,7 +215,7 @@ async fn stamp(file: &MediaFile) -> SubtitleSourceStamp {
         file_id: file.id,
         source_size: file.size,
         source_mtime: file.mtime,
-        pipeline_version: crate::state::subtitle_source_pipeline_version().await,
+        pipeline_version: crate::subtitle_source::subtitle_source_pipeline_version().await,
     }
 }
 
@@ -413,7 +413,7 @@ async fn direct_text_and_offline_cold_queued_requests_complete_without_500() {
     assert_eq!(request.priority, "foreground");
     assert!(!request.force_rebuild);
     assert!(
-        jobs.self_claim_subtitle_source(&request.request_id, &fixture.dir.path().join("runtime"))
+        jobs.claim_queued_source(&request.request_id, &fixture.dir.path().join("runtime"))
             .await
     );
     let direct = direct
@@ -465,7 +465,7 @@ async fn cold_hls_rendition_warm_enqueues_and_completes_queued_source() {
     assert_eq!(request.priority, "foreground");
     assert!(!request.force_rebuild);
     assert!(
-        jobs.self_claim_subtitle_source(&request.request_id, &fixture.dir.path().join("runtime"))
+        jobs.claim_queued_source(&request.request_id, &fixture.dir.path().join("runtime"))
             .await
     );
     let sidecar = tokio::time::timeout(Duration::from_secs(5), async {

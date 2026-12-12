@@ -57,7 +57,7 @@ pub(super) async fn enqueue(
 /// after its async waiter is dropped. This is lifetime ownership, not a new
 /// admission or a proof that the model's native runtime has become absent.
 fn spawn_admitted_inference<T, F>(
-    admission: Arc<crate::transcode::FragmentAdmission>,
+    admission: Arc<crate::fragment_admission::FragmentAdmission>,
     inference: F,
 ) -> tokio::task::JoinHandle<T>
 where

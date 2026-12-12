@@ -308,7 +308,9 @@ impl JobManager {
     ) -> Option<(BackgroundJob, ActiveBackgroundJob)> {
         use sha2::Digest;
         let pipeline = hex::encode(sha2::Sha256::digest(
-            subtitle_source_pipeline_version().await.as_bytes(),
+            crate::subtitle_source::subtitle_source_pipeline_version()
+                .await
+                .as_bytes(),
         ));
         match crate::background_jobs::claim_subtitle(
             Arc::clone(&self.store),
@@ -332,7 +334,10 @@ impl JobManager {
         job: BackgroundJob,
         active: ActiveBackgroundJob,
         runtime_cache: &Path,
-        background: Option<(&TranscodeManager, &crate::transcode::FragmentAdmission)>,
+        background: Option<(
+            &TranscodeManager,
+            &crate::fragment_admission::FragmentAdmission,
+        )>,
         keeper: Arc<dyn OriginalWorkKeeper>,
         cancellation: CancellationToken,
     ) -> bool {

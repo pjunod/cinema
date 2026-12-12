@@ -27,6 +27,7 @@ mod test_runtime;
 mod ai_subtitles;
 mod artifact_integrity;
 mod background_jobs;
+mod background_work;
 mod backup;
 mod cachekeep;
 mod channel_subjects;
@@ -62,7 +63,9 @@ mod ffmpeg;
 mod ffmpeg_support;
 mod fontenv;
 mod fragindex;
+mod fragment_admission;
 mod fragment_index_cluster;
+mod fs_space;
 mod hdr10plus_copy_serving;
 mod hdr10plus_generation;
 mod hdr10plus_rolling;
@@ -78,6 +81,7 @@ pub(crate) use plurxd_base::live_tv_delivery;
 mod logbuf;
 mod macos_video;
 pub(crate) use plurxd_base::manifest_cache;
+mod media_io;
 mod media_pool;
 mod media_sessions;
 mod meter;
@@ -128,7 +132,9 @@ mod source_probe;
 mod state;
 pub(crate) use plurxd_base::store_result;
 mod storeprobe;
+mod subtitle_downloads;
 mod subtitle_models;
+mod subtitle_names;
 mod subtitle_ranges;
 mod subtitle_ride_along;
 mod subtitle_source;
@@ -4104,7 +4110,7 @@ fn spawn_background_loops(
         state.clone(),
         background_shutdown.clone(),
     ));
-    tokio::spawn(http::subtitle_downloads::automatic_loop(
+    tokio::spawn(subtitle_downloads::automatic_loop(
         state.clone(),
         background_shutdown.clone(),
     ));
