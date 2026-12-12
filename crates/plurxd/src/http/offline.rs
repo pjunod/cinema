@@ -283,7 +283,7 @@ fn status(package: OfflinePackage) -> PackageStatus {
             video_codec: "h264",
             audio_codec: "aac",
             dynamic_range: "sdr",
-            subtitle_mode: package.subtitle_mode.clone(),
+            subtitle_mode: crate::offline::subtitle_mode(&package).to_owned(),
         },
         error: package.error_code.as_ref().map(|code| PackageError {
             code: code.clone(),
@@ -429,7 +429,8 @@ pub async fn create(
                 .find(|stream| stream.index == index)
         })
         .or_else(|| file.audio_streams.first());
-    let audio_delivery = plurx_core::playback::audio::resolve_audio(
+    let audio_delivery = plurx_core::playback::audio::resolve_program_audio(
+        &file.audio_streams,
         selected_audio,
         &plurx_core::playback::DeviceProfile::from_caps_v2(
             &plurx_core::playback::DeviceCaps::default(),
@@ -437,6 +438,9 @@ pub async fn create(
         plurx_core::playback::audio::AudioRoute::EncodedVod,
         file.audio_offset_ms,
     );
+    let saved = request
+        .subtitle_index
+        .and_then(|index| file.downloaded_subtitle(index));
     let new = NewOfflinePackage {
         id: uuid::Uuid::new_v4().to_string(),
         request_id: request.request_id,
@@ -455,9 +459,22 @@ pub async fn create(
         output_height: output_size.map(|(_, height)| height),
         audio_index: request.audio_index,
         audio_offset_ms: file.audio_offset_ms,
-        subtitle_index: request.subtitle_index,
+        subtitle_index: request.subtitle_index.filter(|_| saved.is_none()),
         subtitle_language,
-        subtitle_mode: subtitle_mode.to_owned(),
+        subtitle_cache_identity: request.subtitle_index.map(|index| {
+            file.downloaded_subtitle(index).map_or_else(
+                || plurx_core::domain::EMBEDDED_SUBTITLE_CACHE_IDENTITY.to_owned(),
+                crate::subtitles::stored_subtitle_digest,
+            )
+        }),
+        // An older package reader understands only ordinal subtitles. Leave
+        // those fields Off when the durable digest owns the stored rendition.
+        subtitle_mode: if saved.is_some() {
+            "none"
+        } else {
+            subtitle_mode
+        }
+        .to_owned(),
         estimated_bytes: duration_ms
             .saturating_mul(rung.total_kbps as i64)
             .saturating_div(8),
@@ -1510,7 +1527,7 @@ pub async fn subtitle(
 ) -> Result<Response, ApiError> {
     let (token, index, segment) = path;
     let package = authorized_package(&state, &token).await?;
-    if package.subtitle_mode != "native" || package.subtitle_index != Some(index) {
+    if crate::offline::native_subtitle_slot(&package) != Some(index) {
         return Err(ApiError::NotFound("offline subtitle"));
     }
     if segment == "index.m3u8" {
@@ -1527,13 +1544,31 @@ pub async fn subtitle(
     if segment != "seg00000.vtt" {
         return Err(ApiError::NotFound("offline subtitle"));
     }
-    let sidecar = crate::subtitles::vtt_path_for_identity(
-        &state.subs_dir,
-        package.file_id,
-        index,
-        package.source_size,
-        package.source_mtime,
-    );
+    if package.subtitle_cache_identity.is_none()
+        && !state
+            .store
+            .get_file(package.file_id)
+            .await?
+            .is_some_and(|file| {
+                file.path.to_string_lossy() == package.source_path
+                    && (file.size, file.mtime) == (package.source_size, package.source_mtime)
+                    && crate::offline::selected_subtitle_index(&package, &file, index).is_some()
+            })
+    {
+        return Err(typed(
+            StatusCode::GONE,
+            "subtitle_unavailable",
+            "This older download cannot verify its saved subtitle. Prepare it again.",
+        ));
+    }
+    let sidecar = crate::offline::subtitle_sidecar_path(&state.subs_dir, &package, index)
+        .ok_or_else(|| {
+            typed(
+                StatusCode::GONE,
+                "subtitle_unavailable",
+                "The offline subtitle could not be restored.",
+            )
+        })?;
     const MAX_OFFLINE_VTT_BYTES: u64 = 8 * 1024 * 1024;
     let bytes =
         match plurx_core::fs_secure::read_bounded_regular(&sidecar, MAX_OFFLINE_VTT_BYTES).await {
@@ -1558,23 +1593,26 @@ pub async fn subtitle(
                             "The source for this offline subtitle is no longer available.",
                         )
                     })?;
+                let selected = crate::offline::selected_subtitle_index(&package, &file, index);
                 let source_matches = file.path.to_string_lossy() == package.source_path
                     && file.size == package.source_size
                     && file.mtime == package.source_mtime
-                    && file.subtitle_streams.iter().any(|stream| {
-                        stream.index == index && is_native_text_subtitle(&stream.codec)
+                    && selected.is_some_and(|selected| {
+                        file.subtitle_streams.iter().any(|stream| {
+                            stream.index == selected && is_native_text_subtitle(&stream.codec)
+                        })
                     });
-                if !source_matches {
+                let Some(selected) = selected.filter(|_| source_matches) else {
                     return Err(typed(
                         StatusCode::GONE,
                         "source_changed",
                         "The source for this offline subtitle has changed.",
                     ));
-                }
+                };
                 let recovered = crate::subtitles::ensure_vtt_with_store(
                     &state.subs_dir,
                     &file,
-                    index,
+                    selected,
                     &state.subtitle_source_access(),
                     crate::process_control::ChildWork::background(
                         "subtitle track for an offline package",
@@ -2044,6 +2082,8 @@ mod tests {
             audio_offset_ms: 0,
             subtitle_index,
             subtitle_language: subtitle_index.map(|_| "en".into()),
+            subtitle_cache_identity: subtitle_index
+                .map(|_| plurx_core::domain::EMBEDDED_SUBTITLE_CACHE_IDENTITY.to_owned()),
             subtitle_mode: subtitle_mode.into(),
             estimated_bytes: 100,
             reserved_bytes: 120,

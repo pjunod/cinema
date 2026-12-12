@@ -363,16 +363,50 @@ pub fn set_launchd_login_registration(i: &InstallationV1, enabled: bool) -> Resu
     Ok(())
 }
 
+fn launchd_disabled_override(code: i32, output: &str, label: &str) -> Result<bool> {
+    let mut lines = output.lines().map(str::trim);
+    if code != 0 || lines.find(|line| !line.is_empty()) != Some("disabled services = {") {
+        return Err(Error::new(
+            ErrorCode::PolicyConflict,
+            "cannot establish launchd startup overrides",
+        ));
+    }
+    if output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        != Some("}")
+    {
+        return Err(Error::new(
+            ErrorCode::PolicyConflict,
+            "incomplete launchd startup overrides",
+        ));
+    }
+    let key = format!("\"{label}\"");
+    let policy = lines
+        .take_while(|line| *line != "}")
+        .filter_map(|line| line.split_once("=>"))
+        .find(|(name, _)| name.trim() == key);
+    match policy.map(|(_, value)| value.trim()) {
+        Some("disabled" | "true") => Ok(true),
+        Some("enabled" | "false") | None => Ok(false),
+        Some(_) => Err(Error::new(
+            ErrorCode::PolicyConflict,
+            "unknown launchd startup override for this service",
+        )),
+    }
+}
+
 fn observe_launchd(i: &InstallationV1) -> Result<Observation> {
     let target = format!("{}/{}", i.service.domain, i.service.name);
     let (code, text) = output(LAUNCHCTL, &s(&["print", &target]), Duration::from_secs(2))?;
-    let (_, disabled) = output(
+    let (disabled_code, disabled) = output(
         LAUNCHCTL,
         &s(&["print-disabled", &i.service.domain]),
         Duration::from_secs(2),
     )?;
-    let disabled_key = format!("\"{}\" => true", i.service.name);
-    let external_disabled = disabled.contains(&disabled_key);
+    let external_disabled = launchd_disabled_override(disabled_code, &disabled, &i.service.name)?;
     let canonical_bytes = canonical_launchd_bytes(i)?;
     let registered = launchd_login_registered(i)?;
     let startup = StartupStateV1::new(if external_disabled {
@@ -425,9 +459,24 @@ fn observe_launchd(i: &InstallationV1) -> Result<Observation> {
     })
 }
 pub fn start(i: &InstallationV1) -> Result<Observation> {
-    let before = observe(i)?;
+    match submit_start(observe(i)?, || launch(i))? {
+        Some(running) => Ok(running),
+        None => observe(i),
+    }
+}
+
+/// Submit the start for a caller that will confirm readiness and identity.
+/// A launchd wrapper can exit between kickstart and a single process lookup.
+pub(crate) fn request_start(i: &InstallationV1) -> Result<bool> {
+    submit_start(observe(i)?, || launch(i)).map(|existing| existing.is_none())
+}
+
+fn submit_start(
+    before: Observation,
+    launch: impl FnOnce() -> Result<()>,
+) -> Result<Option<Observation>> {
     if before.process.is_some() {
-        return Ok(before);
+        return Ok(Some(before));
     }
     if !before.stopped() {
         return Err(Error::new(
@@ -435,8 +484,14 @@ pub fn start(i: &InstallationV1) -> Result<Observation> {
             "service is not positively stopped",
         ));
     }
+    ensure_start_allowed(&before.startup)?;
+    launch()?;
+    Ok(None)
+}
+
+pub(crate) fn ensure_start_allowed(startup: &StartupStateV1) -> Result<()> {
     if matches!(
-        before.startup.state,
+        startup.state,
         StartupState::Masked | StartupState::PolicyManaged | StartupState::Unknown
     ) {
         return Err(Error::new(
@@ -444,6 +499,10 @@ pub fn start(i: &InstallationV1) -> Result<Observation> {
             "external service policy requires explicit enable/repair",
         ));
     }
+    Ok(())
+}
+
+fn launch(i: &InstallationV1) -> Result<()> {
     if i.method == InstallMethod::MacosNative {
         let canonical =
             i.paths.canonical_plist.as_ref().ok_or_else(|| {
@@ -473,7 +532,7 @@ pub fn start(i: &InstallationV1) -> Result<Observation> {
     } else {
         fixed(SYSTEMCTL, &s(&["start", SYSTEM_UNIT]))?;
     }
-    observe(i)
+    Ok(())
 }
 pub fn set_startup(i: &InstallationV1, enabled: bool) -> Result<Observation> {
     let before = observe(i)?;
@@ -528,5 +587,65 @@ pub fn logs(i: &InstallationV1, lines: usize) -> Result<(Vec<String>, bool)> {
             ));
         }
         Ok((text.lines().map(str::to_string).collect(), true))
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use crate::protocol::SupervisorKind;
+
+    #[test]
+    fn macos_launchd_override_requires_an_authoritative_probe() {
+        let label = "com.plurx.plurxd";
+        for (value, disabled) in [
+            ("disabled", true),
+            ("true", true),
+            ("enabled", false),
+            ("false", false),
+        ] {
+            let map = format!("disabled services = {{\n\"{label}\" => {value}\n}}");
+            assert_eq!(
+                launchd_disabled_override(0, &map, label).expect("known override"),
+                disabled
+            );
+        }
+        let unrelated = "disabled services = {\n\"com.plurx.plurxd-other\" => disabled\n}";
+        assert!(!launchd_disabled_override(0, unrelated, label).expect("no matching override"));
+        assert!(launchd_disabled_override(113, unrelated, label).is_err());
+        assert!(launchd_disabled_override(0, "", label).is_err());
+        let unknown = format!("disabled services = {{\n\"{label}\" => unexpected\n}}");
+        assert!(launchd_disabled_override(0, &unknown, label).is_err());
+    }
+
+    #[test]
+    fn start_submission_leaves_process_confirmation_to_the_caller() {
+        let mut observation = Observation {
+            state: ServiceState::Stopped,
+            startup: StartupStateV1::new(StartupState::Enabled),
+            process: None,
+            supervisor: SupervisorIdentityV1 {
+                kind: SupervisorKind::Launchd,
+                name: "fixture".into(),
+                invocation_id: String::new(),
+            },
+            policy_revision: "unchanged".into(),
+        };
+        let mut submissions = 0;
+        assert!(submit_start(observation.clone(), || {
+            submissions += 1;
+            Ok(())
+        })
+        .expect("launch accepted without having a daemon PID yet")
+        .is_none());
+        assert_eq!(submissions, 1);
+        observation.state = ServiceState::Unknown;
+        assert!(submit_start(observation.clone(), || panic!(
+            "unknown process state cannot launch"
+        ))
+        .is_err());
+        observation.state = ServiceState::Stopped;
+        observation.startup = StartupStateV1::new(StartupState::PolicyManaged);
+        assert!(submit_start(observation, || panic!("external policy cannot launch")).is_err());
     }
 }

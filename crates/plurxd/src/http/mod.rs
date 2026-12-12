@@ -11,6 +11,7 @@ pub(crate) mod annotations;
 mod auth;
 pub(crate) mod background_jobs;
 pub(crate) mod curation;
+mod enhancement_work;
 pub(crate) mod playback_devices;
 mod preparation;
 pub(crate) use auth::{LoginThrottle, PasswordCapacity};
@@ -18,6 +19,7 @@ mod browse;
 pub(crate) use browse::index_refusal_summary;
 pub(crate) mod chapter_thumbs;
 mod cluster;
+pub(crate) mod cluster_features;
 pub(crate) mod cluster_operations;
 pub mod comingsoon;
 pub use comingsoon::ComingSoonCache;
@@ -32,6 +34,9 @@ pub(crate) mod file_grants;
 pub(crate) mod playback_handoffs;
 pub(crate) use extract::CacheOnlyAdminProofCache;
 pub(crate) mod activity_starts;
+// Activity controls (activity redesign)
+pub(crate) mod activity_controls;
+mod fix_match;
 pub(crate) mod hls;
 mod hls_request_metrics;
 mod https_admin;
@@ -50,15 +55,18 @@ pub(crate) use jellyfin::{
     standard_port_app as jellyfin_standard_port_app, StandardPort as JellyfinStandardPort,
     StandardPortStatus as JellyfinStandardPortStatus,
 };
+mod access_tokens;
 mod keys;
 mod libraries;
 pub(crate) mod library_channels;
 pub(crate) mod live_tv;
+pub(crate) mod maintenance;
 mod network;
 mod offline;
 pub(crate) mod peer_transport;
 mod pgs_overlay;
 mod photos;
+mod picture;
 mod plex;
 pub(crate) use plex::looks_like_plex;
 #[cfg(test)]
@@ -402,7 +410,15 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/users/{id}/devices"
         | "/api/v1/users/{id}/devices/{prefix}"
         | "/api/v1/keys"
-        | "/api/v1/keys/{id}" => 0,
+        | "/api/v1/keys/{id}"
+        | "/api/v1/keys/{id}/replace"
+        // Personal access tokens and the one administrator read of every
+        // credential kind (Settings → Integrations → Access tokens).
+        | "/api/v1/access-tokens"
+        | "/api/v1/me/access-tokens"
+        | "/api/v1/me/access-tokens/{fingerprint}"
+        | "/api/v1/me/access-tokens/{fingerprint}/replace"
+        | "/api/v1/users/{id}/access-tokens/{fingerprint}" => 0,
 
         // Home projections.
         "/api/v1/home/previews"
@@ -419,6 +435,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/libraries/{id}/items"
         | "/api/v1/libraries/{id}/schedule"
         | "/api/v1/libraries/{id}/scan"
+        | "/api/v1/libraries/{id}/files"
+        | "/api/v1/libraries/{id}/files/requests/{request_id}"
         | "/api/v1/libraries/{id}/refresh"
         | "/api/v1/libraries/{id}/dv-conversion"
         | "/api/v1/libraries/{id}/dv-conversions"
@@ -442,15 +460,15 @@ fn http_route_group(path: &str) -> usize {
 
         // Item metadata, artwork, reading, analysis and DVR catalogue rows.
         "/api/v1/items/{id}"
+        | "/api/v1/items/{id}/fix-match"
         | "/api/v1/files/{id}/subtitles/search"
         | "/api/v1/files/{id}/subtitles/download"
-        | "/api/v1/files/{id}/subtitles/transcribe"
-        | "/api/v1/files/{id}/subtitle-text-translation/options"
-        | "/api/v1/files/{id}/subtitle-translation/options"
+        | "/api/v1/files/{id}/ai-subtitles"
         | "/api/v1/files/{id}/subtitle-translation/assets"
         | "/api/v1/items/{id}/classification"
         | "/api/v1/items/{id}/photo"
         | "/api/v1/items/{id}/reanalyze"
+        | "/api/v1/items/{id}/m7/reevaluate"
         | "/api/v1/items/{id}/get-it-back"
         | "/api/v1/items/{id}/offload-status"
         | "/api/v1/items/{id}/refresh-artwork"
@@ -472,6 +490,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/rows/{id}"
         | "/api/v1/rows/{id}/items"
         | "/api/v1/files/{id}/preparation"
+        | "/api/v1/files/{id}/enhancements/prepare"
+        | "/api/v1/enhancement-work/{job_id}"
         | "/api/v1/files/{id}/analysis"
         | "/api/v1/files/{id}/dv-conversion"
         | "/api/v1/files/{id}/timeline-annotations/{kind}"
@@ -556,8 +576,13 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/items/{id}/unscrobble"
         | "/api/v1/files/{id}/decision"
         | "/api/v1/files/{id}/hls/startup-decision"
-        | "/api/v1/files/{id}/subtitle-translation"
+        | "/api/v1/files/{id}/picture"
         | "/api/v1/subtitle-translation/operations/{id}"
+        | "/api/v1/ai-subtitles/operations/{id}"
+        | "/api/v1/ai-subtitles/operations/{id}/cues"
+        | "/api/v1/ai-subtitles/operations/{id}/viewer"
+        | "/api/v1/ai-subtitles/operations/{id}/stop"
+        | "/api/v1/files/{id}/subtitles/{index}"
         | "/api/v1/subtitle-translation/operations/{id}/demands/{demand}"
         | "/api/v1/subtitle-translation/operations/{id}/stop"
         | "/api/v1/subtitle-translation/operations/{id}/retry"
@@ -571,6 +596,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/files/{id}/offline-packages"
         | "/api/v1/files/{id}/publication"
         | "/api/v1/files/{id}/direct"
+        | "/api/v1/files/{id}/speaker-atmos/{track}"
+        | "/api/v1/files/{id}/speaker-atmos/{track}/{version}"
         | "/api/v1/files/{id}/download"
         | "/api/v1/files/{id}/content"
         | "/api/v1/files/{id}/grants"
@@ -609,9 +636,12 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/hls/{session}/master.m3u8"
         | "/api/v1/hls/{session}/index.m3u8"
         | "/api/v1/hls/{session}/video.m3u8"
+        | "/api/v1/hls/{session}/prepared-video.m3u8"
         | "/api/v1/hls/{session}/subs/{index}/index.m3u8"
         | "/api/v1/hls/{session}/subs/{index}/{segment}"
         | "/api/v1/hls/{session}/status"
+        | "/api/v1/hls/{session}/speaker-atmos/{track}"
+        | "/api/v1/hls/{session}/speaker-atmos/{track}/{version}"
         | "/api/v1/hls/{session}/quality-control"
         | "/api/v1/hls/{session}/quality-schedule"
         | "/api/v1/hls/{session}/retain-output"
@@ -651,20 +681,14 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/server/node"
         | crate::discovery::PATH
         | "/api/v1/settings"
-        | "/api/v1/subtitle-transcription"
-        | "/api/v1/subtitle-translation"
-        | "/api/v1/subtitle-translation/models"
-        | "/api/v1/subtitle-text-translation/config"
-        | "/api/v1/subtitle-text-translation/models"
-        | "/api/v1/subtitle-text-translation/models/install"
-        | "/api/v1/subtitle-text-translation/models/verify"
-        | "/api/v1/files/{id}/subtitles/{index}/translation"
+        | "/api/v1/maintenance"
+        | "/api/v1/maintenance/jobs/{job}/run"
+        | "/api/v1/ai-subtitles/settings"
+        | "/api/v1/ai-subtitles/preferences"
+        | "/api/v1/files/{id}/subtitles/{index}/timing"
+        | "/api/v1/settings/transcode-capacity"
         | "/api/v1/subtitle-text-translation/jobs/{id}"
         | "/api/v1/subtitle-text-translation/jobs/{id}/retry"
-        | "/api/v1/subtitle-transcription/managed"
-        | "/api/v1/subtitle-transcription/models"
-        | "/api/v1/subtitle-transcription/models/{id}/install"
-        | "/api/v1/subtitle-transcription/models/{id}/verify"
         | "/api/v1/subtitle-transcription/jobs/{id}"
         | "/api/v1/subtitle-provider"
         | "/api/v1/developer/readiness"
@@ -683,6 +707,14 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/activity/retained/{nonce}"
         | "/api/v1/activity/processes/{pid}"
         | "/api/v1/activity/starts"
+        // Activity controls (activity redesign)
+        | "/api/v1/activity/streams/stop"
+        | "/api/v1/activity/processes/stop"
+        | "/api/v1/activity/retained/release"
+        | "/api/v1/activity/offline/stop"
+        | "/api/v1/activity/producer/skip"
+        | "/api/v1/activity/producer/stop"
+        | "/api/v1/cluster/nodes/{node_id}/intake"
         | "/api/v1/trakt/status"
         | "/api/v1/trakt/link"
         | "/api/v1/trakt/sync"
@@ -725,17 +757,26 @@ fn http_route_group(path: &str) -> usize {
         // Cluster administration and authenticated internal transport.
         "/api/v1/cluster/nodes"
         | "/api/v1/cluster/status"
+        | "/api/v1/cluster/features"
         | "/api/v1/cluster/work/storage-domains"
         | "/api/v1/cluster/jobs"
         | "/api/v1/cluster/jobs/{id}"
+        | "/api/v1/cluster/jobs/{id}/prioritize"
         | "/api/v1/cluster/jobs/{id}/cancel"
         | "/api/v1/cluster/jobs/{id}/retry"
+        | "/api/v1/cluster/jobs/overview"
+        | "/api/v1/cluster/jobs/{id}/front"
+        | "/api/v1/cluster/jobs/{id}/run-on"
+        | "/api/v1/cluster/jobs/pause"
+        | "/api/v1/cluster/jobs/drain"
+        | "/api/v1/cluster/jobs/retry-cause"
         | "/api/v1/cluster/backups"
         | "/api/v1/cluster/ingress"
         | "/api/v1/cluster/media"
         | "/api/v1/cluster/media/offers"
         | "/api/v1/cluster/artwork/{filename}"
         | "/api/v1/cluster/join-tokens"
+        | "/api/v1/cluster/join-tokens/{fingerprint}"
         | "/api/v1/cluster/learner-join-tokens"
         | "/api/v1/cluster/support-bundle"
         | "/api/v1/cluster/nodes/{node_id}/restart-preparation"
@@ -757,9 +798,13 @@ fn http_route_group(path: &str) -> usize {
         crate::diagnostics::PEER_PATH
         | internal_activity::PATH
         | internal_activity::SOURCE_STOP_PATH
+        // Activity controls (activity redesign)
+        | activity_controls::CONTROL_PATH
+        | activity_controls::INTAKE_PATH
         | activity_starts::PEER_PATH
         | internal_clock::PATH
         | cluster_operations::INTERNAL_PATH
+        | cluster_features::INTERNAL_PATH
         | internal_auth_revocation::PATH
         | crate::subtitle_ranges::PATH
         | crate::media_pool::SNAPSHOT_PATH
@@ -787,6 +832,11 @@ fn http_route_group(path: &str) -> usize {
         | hls::QUALITY_SCHEDULE_PATH
         | hls::RETAIN_OUTPUT_PATH
         | crate::media_sessions::CONTROL_PATH => 7,
+        #[cfg(target_os = "linux")]
+        crate::media_sessions::ADAPTIVE_ATTEMPT_PREPARE_PATH
+        | crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH
+        | crate::media_sessions::ADAPTIVE_ATTEMPT_CANCEL_PATH
+        | crate::media_sessions::ADAPTIVE_ATTEMPT_STATUS_PATH => 7,
         _ => 8,
     }
 }
@@ -1730,12 +1780,9 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(auth::me))
         .route("/features", get(system::features))
         .route("/settings", get(system::get_settings))
+        .route("/maintenance", get(maintenance::status))
         .route("/system/https", get(https_admin::get))
         .route("/system/https/certificate", get(https_admin::certificate))
-        .route(
-            "/subtitle-transcription",
-            get(crate::subtitle_transcription::settings),
-        )
         .route("/subtitle-provider", get(subtitle_downloads::settings))
         // Advisory only. The Developer section lists what must be true
         // before each switch is safe; this is the other half — what this
@@ -1792,7 +1839,9 @@ pub fn router(state: AppState) -> Router {
         .route("/system/playback-events", get(system::playback_events))
         .route("/cluster/nodes", get(cluster::nodes))
         .route("/cluster/status", get(cluster_operations::aggregate))
+        .route("/cluster/features", get(cluster_features::features))
         .route("/cluster/jobs", get(background_jobs::list))
+        .route("/cluster/jobs/overview", get(background_jobs::overview))
         .route(
             "/cluster/work/storage-domains",
             get(background_jobs::storage_domains),
@@ -1810,7 +1859,30 @@ pub fn router(state: AppState) -> Router {
         // API keys (admin) — the machine credential. Managing keys is a
         // user action; USING one is not, and those routes take ScopedKey.
         .route("/keys", get(keys::list).post(keys::create))
-        .route("/keys/{id}", delete(keys::delete))
+        .route(
+            "/keys/{id}",
+            delete(keys::delete).patch(access_tokens::update_key),
+        )
+        .route("/keys/{id}/replace", post(access_tokens::replace_key))
+        // Personal access tokens: a sign-in kind with a name and an end
+        // date, made by its own account (Settings → Integrations).
+        .route("/access-tokens", get(access_tokens::overview))
+        .route(
+            "/me/access-tokens",
+            get(access_tokens::list_mine).post(access_tokens::create),
+        )
+        .route(
+            "/me/access-tokens/{fingerprint}",
+            delete(access_tokens::revoke_mine).patch(access_tokens::update),
+        )
+        .route(
+            "/me/access-tokens/{fingerprint}/replace",
+            post(access_tokens::replace),
+        )
+        .route(
+            "/users/{id}/access-tokens/{fingerprint}",
+            delete(access_tokens::revoke_for_user),
+        )
         // Targeted scan — key-scoped, for other applications. Not under
         // /libraries/{id} on purpose: the caller knows a path, not a plurx
         // library id, and plurx resolving it is one less thing for two
@@ -1834,6 +1906,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/dv-conversions", get(dv_disk::status))
         .route("/files/{id}/preparation", get(preparation::status))
+        .route(
+            "/files/{id}/enhancements/prepare",
+            post(enhancement_work::prepare),
+        )
+        .route("/enhancement-work/{job_id}", get(enhancement_work::work))
         .route("/analysis/summary", get(analysis::summary))
         .route(
             "/analysis/coverage",
@@ -1998,33 +2075,16 @@ pub fn router(state: AppState) -> Router {
             delete(users::revoke_user_device),
         )
         .route(
-            "/subtitle-transcription",
-            put(crate::subtitle_transcription::update_settings),
+            "/ai-subtitles/settings",
+            get(crate::ai_subtitles::get_settings).put(crate::ai_subtitles::put_settings),
         )
         .route(
-            "/subtitle-text-translation/config",
-            get(crate::subtitle_text_translation::api::settings)
-                .put(crate::subtitle_text_translation::api::update_settings),
+            "/ai-subtitles/preferences",
+            get(crate::ai_subtitles::preferences::get).put(crate::ai_subtitles::preferences::put),
         )
         .route(
-            "/subtitle-text-translation/models",
-            get(crate::subtitle_text_translation::api::models),
-        )
-        .route(
-            "/subtitle-text-translation/models/install",
-            post(crate::subtitle_text_translation::api::install),
-        )
-        .route(
-            "/subtitle-text-translation/models/verify",
-            post(crate::subtitle_text_translation::api::verify),
-        )
-        .route(
-            "/files/{id}/subtitle-text-translation/options",
-            get(crate::subtitle_text_translation::api::options),
-        )
-        .route(
-            "/files/{id}/subtitles/{index}/translation",
-            post(crate::subtitle_text_translation::api::create),
+            "/files/{id}/subtitles/{index}/timing",
+            get(crate::ai_subtitles::timing::get).put(crate::ai_subtitles::timing::put),
         )
         .route(
             "/subtitle-text-translation/jobs/{id}",
@@ -2035,21 +2095,29 @@ pub fn router(state: AppState) -> Router {
             post(crate::subtitle_text_translation::api::retry),
         )
         .route(
-            "/subtitle-translation",
-            get(crate::subtitle_translation::api::settings)
-                .put(crate::subtitle_translation::api::update_settings),
+            "/files/{id}/ai-subtitles",
+            get(crate::ai_subtitles::routes::describe).post(crate::ai_subtitles::routes::start),
         )
         .route(
-            "/subtitle-translation/models",
-            get(crate::subtitle_translation::api::models),
+            "/ai-subtitles/operations/{id}",
+            get(crate::ai_subtitles::routes::status),
         )
         .route(
-            "/files/{id}/subtitle-translation/options",
-            get(crate::subtitle_translation::api::options),
+            "/ai-subtitles/operations/{id}/cues",
+            get(crate::ai_subtitles::routes::cues),
         )
         .route(
-            "/files/{id}/subtitle-translation",
-            post(crate::subtitle_translation::api::create),
+            "/ai-subtitles/operations/{id}/viewer",
+            put(crate::ai_subtitles::routes::update_viewer)
+                .delete(crate::ai_subtitles::routes::release_viewer),
+        )
+        .route(
+            "/ai-subtitles/operations/{id}/stop",
+            post(crate::ai_subtitles::routes::release_viewer),
+        )
+        .route(
+            "/files/{id}/subtitles/{index}",
+            axum::routing::delete(crate::ai_subtitles::routes::delete_track),
         )
         .route(
             "/files/{id}/subtitle-translation/assets",
@@ -2093,31 +2161,15 @@ pub fn router(state: AppState) -> Router {
             get(crate::subtitle_translation::api::segment),
         )
         .route(
-            "/subtitle-transcription/managed",
-            get(crate::subtitle_models::api::settings)
-                .put(crate::subtitle_models::api::update_settings),
-        )
-        .route(
-            "/subtitle-transcription/models",
-            get(crate::subtitle_models::api::models),
-        )
-        .route(
-            "/subtitle-transcription/models/{id}/install",
-            post(crate::subtitle_models::install),
-        )
-        .route(
-            "/subtitle-transcription/models/{id}/verify",
-            post(crate::subtitle_models::verify),
-        )
-        .route(
             "/subtitle-transcription/jobs/{id}",
             get(crate::subtitle_models::api::job),
         )
-        .route(
-            "/files/{id}/subtitles/transcribe",
-            get(crate::subtitle_models::api::options).post(crate::subtitle_models::generate),
-        )
         .route("/settings", put(system::update_settings))
+        .route("/maintenance/jobs/{job}/run", post(maintenance::run_now))
+        .route(
+            "/settings/transcode-capacity",
+            put(system::update_resource_capacity),
+        )
         .route(
             "/system/https",
             put(https_admin::put).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -2139,7 +2191,14 @@ pub fn router(state: AppState) -> Router {
         .route("/trakt/sync", post(trakt::sync_now))
         // Membership control is admin-only. Join tokens remain the narrow
         // credential for role-specific peer admission.
-        .route("/cluster/join-tokens", post(cluster::issue_join_token))
+        .route(
+            "/cluster/join-tokens",
+            get(access_tokens::list_join_tokens).post(cluster::issue_join_token),
+        )
+        .route(
+            "/cluster/join-tokens/{fingerprint}",
+            delete(access_tokens::revoke_join_token),
+        )
         .route(
             "/cluster/learner-join-tokens",
             post(cluster::issue_learner_join_token),
@@ -2160,13 +2219,55 @@ pub fn router(state: AppState) -> Router {
             "/cluster/nodes/{node_id}/maintenance",
             post(cluster::enter_maintenance).delete(cluster::exit_maintenance),
         )
+        // Activity controls (activity redesign). Long deadline: a stop or an
+        // intake change may be forwarded to the node that runs the work.
+        .route(
+            "/activity/streams/stop",
+            post(activity_controls::stop_stream),
+        )
+        .route(
+            "/activity/processes/stop",
+            post(activity_controls::stop_process),
+        )
+        .route(
+            "/activity/retained/release",
+            post(activity_controls::release_retained),
+        )
+        .route(
+            "/activity/offline/stop",
+            post(activity_controls::stop_offline),
+        )
+        .route(
+            "/activity/producer/skip",
+            post(activity_controls::skip_producer),
+        )
+        .route(
+            "/activity/producer/stop",
+            post(activity_controls::stop_producer),
+        )
+        .route(
+            "/cluster/nodes/{node_id}/intake",
+            post(activity_controls::set_intake),
+        )
         .route("/cluster/election", post(cluster::force_election))
         .route(
             "/cluster/work/storage-domains",
             put(background_jobs::replace_storage_domains),
         )
+        .route(
+            "/cluster/jobs/{id}/prioritize",
+            post(background_jobs::prioritize_enhancement),
+        )
         .route("/cluster/jobs/{id}/cancel", post(background_jobs::cancel))
         .route("/cluster/jobs/{id}/retry", post(background_jobs::retry))
+        .route("/cluster/jobs/{id}/front", post(background_jobs::front))
+        .route("/cluster/jobs/{id}/run-on", post(background_jobs::run_on))
+        .route("/cluster/jobs/pause", post(background_jobs::pause))
+        .route("/cluster/jobs/drain", post(background_jobs::drain))
+        .route(
+            "/cluster/jobs/retry-cause",
+            post(background_jobs::retry_cause),
+        )
         .route("/cluster/backups", post(crate::backup::create))
         .route("/cluster/leave", post(cluster::leave))
         .route(
@@ -2211,6 +2312,10 @@ pub fn router(state: AppState) -> Router {
             post(system::rebuild_search_index),
         )
         .route("/scan", post(scan::scan))
+        .route(
+            "/items/{id}/fix-match",
+            get(fix_match::preview).post(fix_match::fix_match),
+        )
         .route("/libraries", post(libraries::create))
         .route(
             "/libraries/{id}",
@@ -2218,6 +2323,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/libraries/{id}/schedule", put(libraries::set_schedule))
         .route("/libraries/{id}/scan", post(libraries::scan))
+        .route("/libraries/{id}/files", post(scan::add_file))
+        .route(
+            "/libraries/{id}/files/requests/{request_id}",
+            get(scan::add_file_status),
+        )
         .route(
             "/libraries/{id}/identity-repairs/preview",
             post(scan_identity::preview),
@@ -2237,6 +2347,7 @@ pub fn router(state: AppState) -> Router {
             post(libraries::reset_root_identity),
         )
         .route("/items/{id}/reanalyze", post(items::reanalyze))
+        .route("/items/{id}/m7/reevaluate", post(items::reevaluate_m7))
         .route("/items/{id}/get-it-back", post(offload::get_it_back))
         .route("/items/{id}/offload-status", get(offload::offload_status))
         .route("/items/{id}/refresh-artwork", post(items::refresh_artwork))
@@ -2324,6 +2435,14 @@ pub fn router(state: AppState) -> Router {
         .route("/offline/media/{token}/{segment}", get(offline::segment))
         // A playback handoff token may read its own file (direct play).
         .route("/files/{id}/direct", get(playback_handoffs::scoped_direct))
+        .route(
+            "/files/{id}/speaker-atmos/{track}",
+            get(playback_handoffs::scoped_speaker_atmos),
+        )
+        .route(
+            "/files/{id}/speaker-atmos/{track}/{version}",
+            get(playback_handoffs::scoped_speaker_atmos_media),
+        )
         .route("/files/{id}/download", get(stream::download))
         .route("/files/{id}/content", get(stream::book_content))
         .route("/grants/{token}/content", get(file_grants::content))
@@ -2374,6 +2493,10 @@ pub fn router(state: AppState) -> Router {
             post(stream::startup_decision_post).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route(
+            "/files/{id}/picture",
+            post(stream::picture_post).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
             "/files/{id}/hls/continuous-candidates",
             post(hls::continuous_candidates).layer(DefaultBodyLimit::max(64 * 1024)),
         )
@@ -2389,6 +2512,10 @@ pub fn router(state: AppState) -> Router {
         .route("/hls/{session}/index.m3u8", get(hls::playlist))
         .route("/hls/{session}/video.m3u8", get(hls::video_playlist))
         .route(
+            "/hls/{session}/prepared-video.m3u8",
+            get(hls::prepared_video_playlist),
+        )
+        .route(
             "/hls/{session}/subs/{index}/index.m3u8",
             get(hls::subtitle_playlist),
         )
@@ -2399,6 +2526,14 @@ pub fn router(state: AppState) -> Router {
         // Before the `{segment}` catch-all in intent, though the router
         // prefers the static segment regardless of registration order.
         .route("/hls/{session}/status", get(hls::status))
+        .route(
+            "/hls/{session}/speaker-atmos/{track}",
+            get(hls::speaker_atmos),
+        )
+        .route(
+            "/hls/{session}/speaker-atmos/{track}/{version}",
+            get(hls::speaker_atmos_media),
+        )
         .route("/hls/{session}/quality-family", get(hls::continuous_family))
         .route(
             "/hls/{session}/control",
@@ -2554,6 +2689,15 @@ pub fn router(state: AppState) -> Router {
             internal_activity::SOURCE_STOP_PATH,
             post(internal_activity::stop_source_processed).layer(DefaultBodyLimit::max(256)),
         )
+        // Activity controls (activity redesign)
+        .route(
+            activity_controls::CONTROL_PATH,
+            post(activity_controls::control).layer(DefaultBodyLimit::max(1_024)),
+        )
+        .route(
+            activity_controls::INTAKE_PATH,
+            post(activity_controls::intake).layer(DefaultBodyLimit::max(1_024)),
+        )
         .route(
             activity_starts::PEER_PATH,
             post(activity_starts::peer).layer(DefaultBodyLimit::max(1_024)),
@@ -2562,6 +2706,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             cluster_operations::INTERNAL_PATH,
             get(cluster_operations::local),
+        )
+        .route(
+            cluster_features::INTERNAL_PATH,
+            get(cluster_features::local),
         )
         .route(
             internal_auth_revocation::PATH,
@@ -2680,6 +2828,7 @@ pub fn router(state: AppState) -> Router {
                 crate::media_sessions::MAX_CONTROL_REQUEST_BYTES,
             )),
         )
+        .merge(internal_media_sessions::adaptive_attempt_router())
         .merge(shared_receiver_playback::internal_forwarding_router())
         .route(
             crate::media_sessions::ACTIVATE_PATH,
@@ -2826,10 +2975,12 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
             "/api/v1/cluster/nodes"
                 | crate::discovery::PATH
                 | "/api/v1/cluster/status"
+                | "/api/v1/cluster/features"
                 | "/api/v1/cluster/support-bundle"
                 | "/api/v1/cluster/media"
                 | "/api/v1/cluster/ingress"
                 | cluster_operations::INTERNAL_PATH
+                | cluster_features::INTERNAL_PATH
                 | internal_clock::PATH
                 | internal_activity::PATH
         )
@@ -2843,6 +2994,30 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
         return true;
     }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
+        return true;
+    }
+    // Activity controls (activity redesign). Stopping work a node already
+    // runs is draining it, and a node in maintenance must be able to hear the
+    // intake change that brings it back.
+    if method == Method::POST
+        && matches!(
+            path,
+            activity_controls::CONTROL_PATH
+                | activity_controls::INTAKE_PATH
+                | "/api/v1/activity/streams/stop"
+                | "/api/v1/activity/processes/stop"
+                | "/api/v1/activity/retained/release"
+                | "/api/v1/activity/offline/stop"
+                | "/api/v1/activity/producer/skip"
+                | "/api/v1/activity/producer/stop"
+        )
+    {
+        return true;
+    }
+    if method == Method::POST
+        && path.starts_with("/api/v1/cluster/nodes/")
+        && path.ends_with("/intake")
+    {
         return true;
     }
     if method == Method::POST && path == "/api/v1/cluster/election" {
@@ -2963,8 +3138,10 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
             "/api/v1/cluster/nodes"
                 | crate::discovery::PATH
                 | "/api/v1/cluster/status"
+                | "/api/v1/cluster/features"
                 | "/api/v1/cluster/support-bundle"
                 | cluster_operations::INTERNAL_PATH
+                | cluster_features::INTERNAL_PATH
                 | internal_clock::PATH
                 | internal_activity::PATH
         )
@@ -2980,6 +3157,16 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         return true;
     }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
+        return true;
+    }
+    // Activity controls (activity redesign): a learner runs streams and
+    // processes Activity lists, so a member must be able to stop them there.
+    if method == Method::POST
+        && matches!(
+            path,
+            activity_controls::CONTROL_PATH | activity_controls::INTAKE_PATH
+        )
+    {
         return true;
     }
     // The content-addressed fragment-index read. `fragment_index_cluster`
@@ -3380,8 +3567,12 @@ async fn desktop_http_admission_gate(
     // The legacy prepare/maintenance HTTP request cannot count itself as
     // work it must drain. These read-only observations also keep cluster
     // diagnostics and authenticated clock sampling usable while fenced.
+    // The forwarded intake change is that same maintenance request carried
+    // here by another node: counted, it would wait on itself to settle.
     let control_plane = path.starts_with("/api/v1/cluster/")
+        || path == activity_controls::INTAKE_PATH
         || path == cluster_operations::INTERNAL_PATH
+        || path == cluster_features::INTERNAL_PATH
         || path == internal_clock::PATH
         || matches!(
             path,
@@ -3406,9 +3597,52 @@ async fn desktop_http_admission_gate(
         )
             .into_response();
     };
-    next.run(request)
-        .await
-        .map(|body| axum::body::Body::new(RestartAdmissionBody::new(body, Some(admission))))
+    with_http_restart_admission(admission, next.run(request)).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+tokio::task_local! {
+    static HTTP_RESTART_ADMISSION: std::cell::RefCell<Option<HttpRestartAdmission>>;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn with_http_restart_admission(
+    admission: crate::serving_fence::RestartAdmission,
+    response: impl std::future::Future<Output = Response>,
+) -> Response {
+    let mut scope = std::pin::pin!(HTTP_RESTART_ADMISSION.scope(
+        std::cell::RefCell::new(Some(HttpRestartAdmission::Original { _owner: admission })),
+        response,
+    ));
+    let response = scope.as_mut().await;
+    let admission = scope
+        .as_mut()
+        .take_value()
+        .and_then(std::cell::RefCell::into_inner);
+    response.map(|body| axum::body::Body::new(RestartAdmissionBody::new(body, admission)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn retain_relay_restart_admission(
+) -> Option<std::sync::Arc<crate::serving_fence::RestartAdmission>> {
+    HTTP_RESTART_ADMISSION
+        .try_with(|admission| {
+            let mut admission = admission.borrow_mut();
+            let owner = match admission.take()? {
+                HttpRestartAdmission::Original { _owner: owner } => std::sync::Arc::new(owner),
+                HttpRestartAdmission::Shared(owner) => owner,
+            };
+            *admission = Some(HttpRestartAdmission::Shared(std::sync::Arc::clone(&owner)));
+            Some(owner)
+        })
+        .ok()
+        .flatten()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn retain_relay_restart_admission(
+) -> Option<std::sync::Arc<crate::serving_fence::RestartAdmission>> {
+    None
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 async fn desktop_http_admission_gate(
@@ -3419,17 +3653,22 @@ async fn desktop_http_admission_gate(
     next.run(request).await
 }
 
+enum HttpRestartAdmission {
+    Original {
+        _owner: crate::serving_fence::RestartAdmission,
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Shared(std::sync::Arc<crate::serving_fence::RestartAdmission>),
+}
+
 /// Direct response bodies (including Range reconnects) own admission until
 /// delivery finishes or the connection closes, rather than merely to headers.
 struct RestartAdmissionBody {
     body: axum::body::Body,
-    _admission: Option<crate::serving_fence::RestartAdmission>,
+    _admission: Option<HttpRestartAdmission>,
 }
 impl RestartAdmissionBody {
-    fn new(
-        body: axum::body::Body,
-        mut admission: Option<crate::serving_fence::RestartAdmission>,
-    ) -> Self {
+    fn new(body: axum::body::Body, mut admission: Option<HttpRestartAdmission>) -> Self {
         if http_body::Body::is_end_stream(&body) {
             admission.take();
         }
@@ -3479,7 +3718,7 @@ async fn mutable_media_serving_gate(
     let path = request.uri().path().to_owned();
     hls::fence::observe_hls_session_response(state.cluster.authority(), route, &path, async {
         if route.existing_session_read {
-            hls::fence::hold_for_outage_resolution(&state).await;
+            hls::fence::hold_for_outage_resolution(&state, None).await;
         }
         serving_gate(&state, request, next).await
     })
@@ -3519,8 +3758,12 @@ async fn serving_gate(
     };
     let Some(policy) = state.cluster.http_refusal(request.uri().path()) else {
         let response = next.run(request).await;
-        return response
-            .map(|body| axum::body::Body::new(RestartAdmissionBody::new(body, restart_admission)));
+        return response.map(|body| {
+            axum::body::Body::new(RestartAdmissionBody::new(
+                body,
+                restart_admission.map(|owner| HttpRestartAdmission::Original { _owner: owner }),
+            ))
+        });
     };
 
     let mut response = (

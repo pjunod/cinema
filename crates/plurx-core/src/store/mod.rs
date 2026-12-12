@@ -15,9 +15,11 @@
 //!   value is pending, and the response exposes only the durable state.
 //! - Implementations are shared via `Arc`, never cloned per-request.
 
+pub mod adaptive_resource_attempts;
 pub mod analysis_coordination;
 mod analysis_source_scope;
 mod copy_index_v3;
+pub mod hdr10plus_generated;
 pub mod playback_device_caps;
 pub use playback_device_caps::PlaybackDeviceCaps;
 pub mod playback_input_keys;
@@ -55,6 +57,8 @@ pub mod sharing_receiver_retirement;
 pub use sharing_receiver_retirement::SharingReceiverRetirementStore;
 pub mod sharing_receiver_sessions;
 pub use sharing_receiver_progress::SharingReceiverProgressStore;
+#[cfg(any(test, feature = "hiqlite-store"))]
+pub(crate) mod sharing_source_layout;
 #[cfg(feature = "hiqlite-store")]
 pub(crate) mod sharing_source_schema;
 pub use sharing_receiver_sessions::SharingReceiverSessionStore;
@@ -70,6 +74,8 @@ pub mod classification;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_sharing;
 pub use classification::ClassificationStore;
+mod tmdb_match;
+pub use tmdb_match::TmdbMatchChange;
 mod downloaded_subtitles;
 mod dv_conversion;
 mod field_order_backfill;
@@ -79,6 +85,8 @@ pub use field_order_backfill::{
 mod file_grants;
 pub mod invitations;
 pub use invitations::InvitationStore;
+mod ai_subtitle_compat;
+pub mod ai_subtitles;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_invitations;
 pub mod remote;
@@ -96,6 +104,10 @@ pub use downloaded_subtitles::{
     valid_downloaded_vtt, MAX_DOWNLOADED_SUBTITLES, MAX_DOWNLOADED_SUBTITLE_BYTES,
 };
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
+pub mod access_tokens;
+pub use access_tokens::AccessTokenStore;
+pub(crate) mod analysis_history_sweep;
+pub(crate) mod apply_indexes;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -186,7 +198,7 @@ pub use applied_view::{
 pub use applied_view::{
     AppliedRoute, AppliedSettings, AppliedSnapshot, AppliedTable, AppliedView, AppliedViewMetrics,
     AppliedViewObservation, FactInstant, SettingsDigest, SettingsWriteFloor, StampCheck,
-    ViewFallback, ViewSource, ViewStamp, APPLIED_VIEW_TABLES,
+    ViewFallback, ViewSource, ViewStamp, APPLIED_VIEW_TABLES, LIBRARY_RECEIPT_WATCH_TABLE,
 };
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite;
@@ -264,8 +276,11 @@ mod consistent_read_census;
 
 #[macro_use]
 pub mod background_jobs;
+pub(crate) mod encoded_output_publications;
 pub use background_jobs::{AnalysisViewerInterest, ArtifactViewerInterest, BackgroundJobStore};
 mod background_job_turns;
+#[cfg(test)]
+mod background_jobs_activity_tests;
 pub mod background_jobs_artwork;
 mod background_jobs_copy_output;
 mod background_jobs_delivery;
@@ -296,6 +311,10 @@ pub mod classification_schedule;
 mod copy_index_v3_tests;
 pub(crate) mod curation_sql;
 mod custody_retention;
+mod dv_levels_jobs;
+pub mod dv_m7_attempts;
+pub mod dv_m7_outcomes;
+pub mod dv_m7_receipts;
 pub mod dv_refit_jobs;
 pub mod dv_title_jobs;
 mod dv_title_jobs_schema;
@@ -304,7 +323,10 @@ mod library_annotations_schema;
 mod library_curation_schema;
 pub mod offline_claim;
 pub mod offline_expiry;
+mod planning_capacity;
 pub mod replicated;
+mod resource_settings_schema;
+pub use planning_capacity::{CapacityInstallation, PlanningCapacity};
 pub mod scan_request_v2;
 mod source_leases;
 #[cfg(all(test, feature = "hiqlite-store"))]
@@ -315,6 +337,7 @@ mod subtitle_managed_schema;
 pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;
 mod subtitle_translation_schema;
+mod subtitle_translation_tracks;
 pub mod watched_drain;
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -323,9 +346,22 @@ pub use dv_conversion::validation_pre_provenance_admission_trigger;
 /// Canonical expanded generation and its generated contract for owned fixtures.
 #[cfg(feature = "hiqlite-contract-tests")]
 pub fn validation_expanded_source_lease_fixture(
+    ai_authority: bool,
 ) -> Result<(rusqlite::Connection, Vec<String>), crate::error::StoreError> {
     let conn = sqlite::SqliteStore::open_migrated_through(source_leases::EXPANDED_VERSION)?;
     fragment_publication::install_sqlite(&conn)?;
+    if ai_authority {
+        // Keep the current non-lease triggers in the expanded catalogue oracle.
+        conn.execute_batch(dv_m7_attempts::SQLITE_MIGRATION)?;
+        conn.execute_batch(dv_m7_outcomes::SCHEMA)?;
+        conn.execute_batch(dv_m7_attempts::SQLITE_SUPERSESSION_MIGRATION)?;
+        conn.execute_batch(background_job_turns::AI_AUTHORITY_MIGRATION)?;
+        conn.execute_batch(subtitle_translation_schema::AUTHORITY_MIGRATION)?;
+        conn.execute_batch(subtitle_translation_schema::FINISH_MIGRATION)?;
+        conn.execute_batch(subtitle_translation_schema::PROVISIONAL_MIGRATION)?;
+        conn.execute_batch(source_leases::EXPANDED_AI_AUTHORITY_MIGRATION)?;
+        conn.execute_batch(source_leases::JOB_RESOURCES_MIGRATION)?;
+    }
     Ok((conn, source_leases::statements(source_leases::CONTRACT)))
 }
 
@@ -453,6 +489,10 @@ pub enum TokenAuthentication {
 pub struct TokenAuthenticationProof {
     pub authentication: TokenAuthentication,
     pub lease: Option<TokenAuthenticationLease>,
+    /// The bearer is a personal access token, not a sign-in. It must never
+    /// stand in as a cached proof of any kind: its end date, revocation and
+    /// password check are read from the Store on every request.
+    pub personal_access_token: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -514,6 +554,20 @@ impl TokenAuthenticationProof {
         Self {
             authentication,
             lease: None,
+            personal_access_token: false,
+        }
+    }
+
+    /// A native miss on `tokens`: a live personal access token's account, or
+    /// unknown. Never cacheable (see [`Self::personal_access_token`]).
+    pub fn personal_access_token(user: Option<User>) -> Self {
+        match user {
+            Some(user) => Self {
+                authentication: TokenAuthentication::Authenticated(user),
+                lease: None,
+                personal_access_token: true,
+            },
+            None => Self::uncached(TokenAuthentication::Unknown),
         }
     }
 
@@ -537,6 +591,7 @@ impl TokenAuthenticationProof {
             expires_at.min(policy.expires_at(last_seen_at))
         });
         Self {
+            personal_access_token: false,
             authentication: TokenAuthentication::Authenticated(user),
             lease: (expires_at > observed_at).then_some(TokenAuthenticationLease {
                 observed_at,
@@ -615,8 +670,8 @@ pub enum DeleteTokenByPrefixOutcome {
     ClaimLost,
 }
 
-#[cfg(feature = "hiqlite-store")]
 impl CacheAdminMutationClaim {
+    #[cfg(feature = "hiqlite-store")]
     pub(crate) fn new(claim_id: String) -> Self {
         Self(claim_id)
     }
@@ -773,6 +828,12 @@ pub(crate) const MEDIA_SESSION_PREPARATIONS_SCHEMA: &str =
         PRIMARY KEY (user_id, playback_id)
     ) STRICT;";
 
+// Common caps for ordinary and adaptive session preparation.
+pub(crate) const MEDIA_SESSION_MAX_CURRENT_PER_USER: i64 = 64;
+pub(crate) const MEDIA_SESSION_MAX_SESSION_ROWS_PER_USER: i64 = 4_096;
+pub(crate) const MEDIA_SESSION_MAX_OWNED: i64 = 4_096;
+pub(crate) const MEDIA_SESSION_MAX_MEDIA_MILLIS: i64 = 366 * 24 * 60 * 60 * 1_000;
+
 /// The server-owned recovery epoch, on the session row that carries it.
 ///
 /// `media_session_producer_recovery` is keyed by `(user_id, playback_id,
@@ -798,6 +859,9 @@ pub(crate) const MEDIA_SESSION_RECOVERY_EPOCH_SCHEMA: &str = "ALTER TABLE media_
 /// `recovery_pending`, then the current owner freezes its alternate. Re-homing
 /// either consumed state moves to `rehome_pending` and clears both node-local
 /// recipe references, but can never return the budget to `primary`.
+pub(crate) const OFFLINE_STORED_SUBTITLE_COLUMN: &str =
+    "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity TEXT;";
+
 pub(crate) const OFFLINE_CLAIM_GENERATION_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0
         CHECK (claim_generation >= 0)";
@@ -2114,12 +2178,35 @@ pub struct PlaybackPlanningSnapshot {
     pub file: crate::domain::MediaFile,
     pub probe_json: Option<String>,
     pub settings: BTreeMap<String, String>,
+    /// Saved intent and independently verified installation from this same
+    /// statement. Raw numeric/companion bytes remain unchanged in settings.
+    pub capacity: PlanningCapacity,
     pub generation: i64,
     /// The file's item title, sub-selected in the same statement, so a
     /// session start that names its item for attribution needs no
     /// `get_item` read. Not a planning input: `PlanningBinding` does not
     /// hash it. `None` when the item row is gone.
     pub item_title: Option<String>,
+}
+
+/// Result of the adaptive worker's bounded planning projection.
+#[derive(Debug)]
+pub enum BoundedPlaybackPlanningSnapshot {
+    Found(Box<PlaybackPlanningSnapshot>),
+    Missing,
+    CapacityExceeded,
+}
+
+impl BoundedPlaybackPlanningSnapshot {
+    fn into_unbounded(self) -> Result<Option<PlaybackPlanningSnapshot>, StoreError> {
+        match self {
+            Self::Found(snapshot) => Ok(Some(*snapshot)),
+            Self::Missing => Ok(None),
+            Self::CapacityExceeded => Err(StoreError::Task(
+                "capacity refusal from an unbounded planning read".into(),
+            )),
+        }
+    }
 }
 
 /// All playback/transcode keys invalidate planning. Triggers cover every write
@@ -2294,6 +2381,16 @@ pub mod keys {
     pub const JOB_LAST_PROBE_RETRY: &str = "jobs.last_probe_retry";
     pub const JOB_LAST_TRANSCODE_CLEANUP: &str = "jobs.last_transcode_cleanup";
     pub const JOB_LAST_ARTWORK_RETRY: &str = "jobs.last_artwork_retry";
+    /// What each Maintenance job last did: a JSON run record (when it started
+    /// and finished, which node ran it, what it found or why it failed) for
+    /// Settings › Maintenance's Status column. The stamps above stay the
+    /// scheduler's clock; these are the report. The transcode-cleanup record
+    /// is node-local (suffixed `.node.<id>`) like its stamp.
+    pub const JOB_RUN_PROBE_RETRY: &str = "jobs.run.probe_retry";
+    pub const JOB_RUN_ARTWORK_RETRY: &str = "jobs.run.artwork_retry";
+    pub const JOB_RUN_TRANSCODE_CLEANUP: &str = "jobs.run.transcode_cleanup";
+    pub const JOB_RUN_SCAN_ON_STARTUP: &str = "jobs.run.scan_on_startup";
+    pub const JOB_RUN_CACHE_PRODUCE: &str = "jobs.run.cache_produce";
     /// Node-local playback telemetry retention, in days. Missing means
     /// [`TELEMETRY_RETAIN_DEFAULT_DAYS`]; `0` disables both writes and pruning.
     /// This is deliberately on by default: it is bounded local bookkeeping and
@@ -2394,10 +2491,6 @@ pub mod keys {
     /// `PLURX_CLUSTER_BOUNDED_REPLICA_READS` says otherwise); only an explicit
     /// "0"/"false"/"no"/"off" turns it off.
     pub const BOUNDED_REPLICA_READS: &str = "cluster.bounded_replica_reads";
-    /// Content-addressed cluster coordination for VOD indexes. Missing/zero is
-    /// off so an upgrade never starts full-library reads without the operator's
-    /// topology measurement and explicit opt-in.
-    pub const VOD_INDEX_CLUSTER_CACHE: &str = "playback.vod_index_cluster_cache";
     /// Durable analysis retry budget. The settings API constrains this to a
     /// small positive range so an operator can tune slow media without making
     /// a corrupt source retry forever.
@@ -2544,6 +2637,8 @@ pub mod keys {
     /// right number is a property of the silicon: a discrete card with two
     /// NVENC chips is not a NUC.
     pub const MAX_HW_SESSIONS: &str = "transcode.max_hw_sessions";
+    /// Versioned operator provenance bound to the stored numeric bytes.
+    pub const MAX_HW_SESSIONS_PROVENANCE: &str = "transcode.max_hw_sessions.provenance";
     /// Background readers per configured source root, default 2 (1-16).
     /// One additional slot is reserved for live demand. The replicated
     /// writer applies lower limits to new admissions without stopping readers.
@@ -2566,6 +2661,8 @@ pub mod keys {
     /// write pins one machine's core count on the whole cluster — which is why
     /// the page sends this field only when an operator actually moved it.
     pub const SW_POOL_THREADS: &str = "transcode.software_pool_threads";
+    /// Absent legacy provenance never proves an intentional Automatic choice.
+    pub const SW_POOL_THREADS_PROVENANCE: &str = "transcode.software_pool_threads.provenance";
     /// Disk the pre-transcode cache may occupy, in gigabytes. `0` turns the
     /// cache off: nothing is produced, and what is already there is evicted.
     ///
@@ -2659,6 +2756,11 @@ pub mod keys {
     /// cursor written for another digest restarts at the beginning.
     pub const JOB_UNSIGNALLED_TRANSFER_BACKFILL_CURSOR: &str =
         "jobs.unsignalled_transfer_backfill_cursor";
+    /// The leaf probe pipeline digest the HDR10+ first-frame walk last
+    /// completed for; the same rerun rule as the unsignalled-transfer walk.
+    pub const JOB_HDR10PLUS_FRAME_BACKFILL_DONE: &str = "jobs.hdr10plus_frame_backfilled";
+    /// Node-local `<digest>:<id>` strictly-after cursor for that walk.
+    pub const JOB_HDR10PLUS_FRAME_BACKFILL_CURSOR: &str = "jobs.hdr10plus_frame_backfill_cursor";
     /// Per-library permanent Profile 7 conversion policy, encoded as a JSON
     /// object from decimal library id to `off`, `manual`, or `auto`. Missing
     /// libraries are always off: an upgrade must never rewrite media by
@@ -2699,6 +2801,18 @@ pub trait SettingsStore: Send + Sync + 'static {
     /// single snapshot keeps those values mutually consistent and, on a
     /// replicated backend, avoids paying one linearizable read per field.
     async fn settings_snapshot(&self) -> Result<BTreeMap<String, String>, StoreError>;
+    /// Exact revision and four stored capacity keys from one snapshot. None
+    /// means absent/partial/unknown schema: no adaptive typed write is allowed.
+    async fn resource_capacity_snapshot(
+        &self,
+    ) -> Result<Option<crate::resource_settings::CapacitySnapshot>, StoreError>;
+    /// Atomic operator mode/limit update. Every legacy numeric writer changes
+    /// this revision too, including a same-value UPSERT. False is a stale form,
+    /// not success; no key is written on that path.
+    async fn put_resource_capacity(
+        &self,
+        update: &crate::resource_settings::CapacityUpdate,
+    ) -> Result<bool, StoreError>;
     /// One setting as this node's own replica holds it, read without
     /// consensus and without a leader round trip.
     ///
@@ -2804,6 +2918,9 @@ pub(crate) fn validate_generated_settings(
     expected_generation: i64,
     values: &[(&str, &str)],
 ) -> Result<(), StoreError> {
+    crate::resource_settings::validate_legacy_keys(
+        std::iter::once(generation_key).chain(values.iter().map(|(key, _)| *key)),
+    )?;
     let next = expected_generation
         .checked_add(1)
         .ok_or_else(|| StoreError::Database("settings generation exhausted".to_owned()))?;
@@ -2835,6 +2952,8 @@ pub trait UserStore: Send + Sync + 'static {
         is_admin: bool,
     ) -> Result<User, StoreError>;
     async fn get_user(&self, id: i64) -> Result<Option<User>, StoreError>;
+    /// Authority existence check without materializing the principal record.
+    async fn user_exists(&self, id: i64) -> Result<bool, StoreError>;
     async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError>;
     async fn list_users(&self) -> Result<Vec<User>, StoreError>;
     /// Deterministic bounded page for background fan-out. Interactive admin
@@ -3150,6 +3269,14 @@ pub trait LibraryChannelStore: Send + Sync + 'static {
     ) -> Result<Option<crate::library_channels::LibraryChannelGeneration>, StoreError>;
 }
 
+// Both backends inspect latent and active capture commitments in one snapshot.
+// Unknown states and unknown rule enablement conservatively withhold a trial.
+const DVR_TRIAL_OBLIGATIONS_CLEAR_SQL: &str = "SELECT NOT (
+    EXISTS(SELECT 1 FROM dvr_recordings WHERE state IS NULL OR state NOT IN
+        ('done','partial','failed','missed','cancelled','deleted'))
+    OR EXISTS(SELECT 1 FROM dvr_rules WHERE enabled IS NULL OR enabled != 0)
+) AS count";
+
 /// Recording rules, the airings they and people schedule, and reminders.
 ///
 /// Three habits run through every method here, and each one exists because of
@@ -3166,6 +3293,31 @@ pub trait LibraryChannelStore: Send + Sync + 'static {
 ///   so a 30-second progress write racing a viewer's Stop cannot erase it.
 #[async_trait]
 pub trait DvrStore: Send + Sync + 'static {
+    /// Local capture commits use the serving daemon's protected entry path.
+    /// The backend must separately grant exclusive authority for a trial.
+    #[cfg(target_os = "linux")]
+    fn has_local_dvr_commit_authority(&self) -> bool {
+        false
+    }
+
+    /// Prove the absence of capture obligations while owning the backend's
+    /// relevant writer boundary. The caller retains this through trial close
+    /// and rechecks its local capture epoch before entering physical work.
+    #[cfg(target_os = "linux")]
+    async fn local_dvr_trial_exclusion(
+        &self,
+        _deadline: tokio::time::Instant,
+    ) -> Result<Option<DvrTrialExclusion>, StoreError> {
+        Ok(None)
+    }
+
+    /// A local applied observer for a committed multi-voter deployment.
+    /// The original attempt must also obtain the durable trial hold.
+    #[cfg(target_os = "linux")]
+    fn cluster_dvr_trial_observer(&self) -> Option<DvrTrialExclusion> {
+        None
+    }
+
     async fn list_dvr_rules(&self) -> Result<Vec<crate::dvr::DvrRule>, StoreError>;
 
     async fn get_dvr_rule(&self, id: &str) -> Result<Option<crate::dvr::DvrRule>, StoreError>;
@@ -3764,6 +3916,14 @@ pub trait MediaStore: Send + Sync + 'static {
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<PlaybackPlanningSnapshot>, StoreError>;
+    /// Read the same snapshot after checking the raw row and selected options
+    /// before collection and decode. CapacityExceeded is distinct from Missing.
+    /// These limits cover the snapshot projection, including its JSON aggregates.
+    async fn bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError>;
     async fn get_file(&self, id: i64) -> Result<Option<MediaFile>, StoreError>;
     /// False means duplicate, full, or a source revision replaced during download.
     async fn add_downloaded_subtitle(
@@ -3908,6 +4068,46 @@ pub trait MediaStore: Send + Sync + 'static {
         candidate: &MissingVideoCodecTag,
         observed: &crate::scan::probe::FrameDynamicRange,
     ) -> Result<bool, StoreError>;
+    /// Rows catalogued plain HDR10 (`hdr = 'hdr10'`, `hdr_format = 'HDR10'`)
+    /// whose video is HEVC or AV1, with a stored probe, strictly after
+    /// `after_id` in ascending id order: the rows whose HDR10+ only the first
+    /// frame can show. A coarse superset: the caller applies
+    /// `scan::probe::stored_document_may_carry_hdr10plus`. Same identity
+    /// projection, so the write below is fenced to this snapshot.
+    async fn files_with_plain_hdr10(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError>;
+    /// Label the row HDR10+, only while it is still plain HDR10 and still the
+    /// exact source and probe snapshot `files_with_plain_hdr10` returned.
+    async fn set_file_hdr10plus(
+        &self,
+        candidate: &MissingVideoCodecTag,
+    ) -> Result<bool, StoreError>;
+    /// Dolby Vision titles with an HDR10 base, not already HDR10+, that have
+    /// no generated-HDR10+ row for their current identity and `version`,
+    /// strictly after `after_id` in ascending id order. The identity
+    /// projection fences the write below.
+    async fn hdr10plus_generation_candidates(
+        &self,
+        after_id: i64,
+        version: &str,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError>;
+    /// Record a title scan, only while the file is still the identity it
+    /// scanned. Answers whether it was written.
+    async fn put_hdr10plus_generation(
+        &self,
+        generation: &hdr10plus_generated::Hdr10PlusGeneration,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// The file's current, successful scan at `version`.
+    async fn hdr10plus_generation(
+        &self,
+        file_id: i64,
+        version: &str,
+    ) -> Result<Option<hdr10plus_generated::Hdr10PlusGeneration>, StoreError>;
     /// Write one file's Dolby Vision columns, and the display label derived
     /// from them.
     ///
@@ -3956,6 +4156,12 @@ pub trait MediaStore: Send + Sync + 'static {
     /// size and mtime, and a probe to graft onto, or nothing is written and
     /// the answer is `false`. A rescan that replaced the file replaces the
     /// probe too, so a census can never outlive the bytes it described.
+    ///
+    /// Monotonic for one revision: an `inconclusive` record is refused (and
+    /// the answer is `false`) over a record for the same revision, size and
+    /// mtime that is conclusive, or inconclusive after at least as many
+    /// index attempts. Census runs on two nodes are not serialised, so a
+    /// start that stalled must not undo another node's verdict.
     async fn merge_file_probe_hevc_parameter_sets(
         &self,
         file_id: i64,
@@ -4393,13 +4599,14 @@ pub trait AnnotationStore: Send + Sync + 'static {
         &self,
         item_id: i64,
     ) -> Result<Option<crate::annotations::ItemRatings>, StoreError>;
-    /// Replace an item's scores with one fetch's answer: a source missing from
-    /// `ratings` is gone. Writes nothing for an item deleted meanwhile.
+    /// Replace the scores and fetch status together if the item's rating
+    /// provider identity still matches the one used for this fetch.
+    /// Returns false if the item was deleted or its identity changed.
     async fn put_item_ratings(
         &self,
-        item_id: i64,
+        item: &Item,
         ratings: &crate::annotations::ItemRatings,
-    ) -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
     /// Put an item on, or take it off, one of a person's lists. Idempotent;
     /// putting it on again moves it to the front. Writes nothing for an item
     /// that does not exist.
@@ -5511,6 +5718,12 @@ pub trait FencedPublicationStore: Send + Sync + 'static {
         lease: &Lease,
         replacement: &Lease,
     ) -> Result<(), StoreError>;
+    async fn replace_tmdb_match_fenced(
+        &self,
+        change: &TmdbMatchChange,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError>;
     async fn apply_series_tmdb_hint_fenced(
         &self,
         library_id: i64,
@@ -5788,7 +6001,12 @@ pub trait MediaSessionStore: Send + Sync + 'static {
     ) -> Result<Option<crate::domain::MediaSessionRequestProgress>, StoreError>;
 
     /// Bind a Library-channel start's canonical worker recipe to its claimed
-    /// durable identity before producer placement.
+    /// durable identity: once before producer placement, so the purpose is
+    /// durable before anything can attach, and again with the sealed recipe
+    /// the session activates with. Only the incarnation the claim currently
+    /// names (state `starting`, unexpired) can write, so a retry that
+    /// reacquired the request rebinds the row and a superseded attempt's late
+    /// write changes nothing. `false` means no such claim.
     async fn record_library_channel_session_recipe(
         &self,
         principal: &crate::playback_principal::PlaybackPrincipal,
@@ -5814,6 +6032,15 @@ pub trait MediaSessionStore: Send + Sync + 'static {
 
     /// Server-only, proof-bearing first Source activation. Backends without
     /// the candidate conditional writer remain unavailable.
+    ///
+    /// An exact-identity guarded write: an `Err` for which
+    /// [`StoreError::is_commit_unknown`] holds may have committed. The caller
+    /// resolves it by replaying the same incarnation, session, fingerprint,
+    /// recipe and response under authority re-derived from a current member
+    /// observation (its own new time and lease); the replay commits it or
+    /// reads back the committed exact route, and every guard is re-evaluated.
+    /// This is the second exact-state class beside the byte-for-byte
+    /// idempotent writes: identical identity, re-derived authority.
     async fn activate_source_media_session(
         &self,
         _authority: &crate::sharing_source_sessions::SourceSessionWriteAuthority,
@@ -6679,6 +6906,7 @@ pub trait TimelineAnnotationStore: Send + Sync + 'static {
 /// The full storage boundary — what plurxd holds as `Arc<dyn Store>`.
 pub trait Store:
     crate::live_tv_resource::LiveTvResourceStore
+    + adaptive_resource_attempts::AdaptiveResourceAttemptStore
     + SharingStore
     + SharingCatalogueStore
     + SharingFileLocatorStore
@@ -6722,6 +6950,7 @@ pub trait Store:
     + FileGrantStore
     + PlaybackHandoffStore
     + DelegationStore
+    + AccessTokenStore
     + RemoteStore
     + InvitationStore
     + PlaybackTelemetryStore
@@ -6741,6 +6970,7 @@ pub trait Store:
 
 impl<T> Store for T where
     T: crate::live_tv_resource::LiveTvResourceStore
+        + adaptive_resource_attempts::AdaptiveResourceAttemptStore
         + SharingStore
         + SharingCatalogueStore
         + SharingFileLocatorStore
@@ -6785,6 +7015,7 @@ impl<T> Store for T where
         + FileGrantStore
         + PlaybackHandoffStore
         + DelegationStore
+        + AccessTokenStore
         + RemoteStore
         + InvitationStore
         + PlaybackTelemetryStore
@@ -7292,6 +7523,12 @@ pub struct CatalogueReader {
 }
 
 #[cfg(feature = "hiqlite-store")]
+static BOUNDED_LOCAL_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "hiqlite-store")]
+static BOUNDED_LEADER_FALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "hiqlite-store")]
 #[derive(Clone)]
 struct BoundedCatalogueReader {
     store: Arc<HiqliteAuthStore>,
@@ -7343,6 +7580,21 @@ impl CatalogueReader {
             return bounded.enabled;
         }
         true
+    }
+
+    /// Bounded catalogue reads served from the local replica and those that
+    /// fell back to the leader, since process start, while the operator's
+    /// switch was on. `None` without a replicated reader (SQLite).
+    #[must_use]
+    pub fn bounded_read_counts(&self) -> Option<(u64, u64)> {
+        #[cfg(feature = "hiqlite-store")]
+        if self.bounded.is_some() {
+            return Some((
+                BOUNDED_LOCAL_READS.load(std::sync::atomic::Ordering::Relaxed),
+                BOUNDED_LEADER_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+            ));
+        }
+        None
     }
 
     /// Advisory observation only; every actual read obtains its own permit.
@@ -7429,6 +7681,40 @@ impl CatalogueReader {
         Fut: std::future::Future<Output = Result<T, StoreError>>,
     {
         let bounded = self.bounded.as_ref()?;
+        let switched_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = self
+            .bounded_attempt(
+                bounded,
+                min_applied_index,
+                local_read,
+                Arc::clone(&switched_off),
+            )
+            .await;
+        // The operator's switch being off is not a fallback; it is off.
+        if !switched_off.load(std::sync::atomic::Ordering::Relaxed) {
+            let counter = if result.is_some() {
+                &BOUNDED_LOCAL_READS
+            } else {
+                &BOUNDED_LEADER_FALLBACKS
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+
+    #[cfg(feature = "hiqlite-store")]
+    async fn bounded_attempt<T, R, F, Fut>(
+        &self,
+        bounded: &BoundedCatalogueReader,
+        min_applied_index: R,
+        local_read: F,
+        switched_off: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<T>
+    where
+        R: FnOnce(&HiqliteAuthStore) -> Option<u64>,
+        F: FnOnce(Arc<HiqliteAuthStore>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, StoreError>>,
+    {
         let min_applied_index = min_applied_index(&bounded.store)?;
         let store = Arc::clone(&bounded.store);
         #[cfg(feature = "cluster-read-cost-validation")]
@@ -7450,6 +7736,7 @@ impl CatalogueReader {
                     let result = if store.local_bounded_reads_enabled(bounded.enabled).await? {
                         local_read(store).await.map(Some)
                     } else {
+                        switched_off.store(true, std::sync::atomic::Ordering::Relaxed);
                         Ok(None)
                     };
                     #[cfg(feature = "cluster-read-cost-validation")]
@@ -7907,3 +8194,175 @@ mod sharing_recovery_principal_tests;
 
 #[cfg(test)]
 mod http_operation_method_tests;
+
+// The DVR trial exclusion handles sit after the `Store` composite: their
+// private helpers are not trait methods, and the contract inventory reads
+// every indented `async fn` above that boundary as one.
+/// Original database authority retained with a finite trial through its close.
+#[cfg(target_os = "linux")]
+pub struct DvrTrialExclusion(DvrTrialExclusionKind);
+
+#[cfg(target_os = "linux")]
+enum DvrTrialExclusionKind {
+    Sqlite,
+    #[cfg(feature = "hiqlite-store")]
+    Replicated {
+        owner: ::hiqlite::LocalSingletonWriteAuthority,
+        changes: Arc<::hiqlite::AppliedWatch>,
+    },
+    #[cfg(feature = "hiqlite-store")]
+    Cluster(ClusterDvrTrialWatch),
+}
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+#[derive(Clone)]
+struct ClusterDvrTrialWatch {
+    membership: ::hiqlite::LocalDbRaftMetrics,
+    membership_log: (u64, u64, u64),
+    changes: Arc<::hiqlite::AppliedWatch>,
+}
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+impl ClusterDvrTrialWatch {
+    fn is_current(&self) -> bool {
+        self.membership.multi_voter_membership_log() == Some(self.membership_log)
+            && !self.changes.moved()
+    }
+
+    async fn invalidated(&self) {
+        let mut membership = self.membership.clone();
+        while self.is_current() {
+            tokio::select! {
+                () = self.changes.changed() => return,
+                advanced = membership.wait_for_change() => {
+                    if !advanced {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for DvrTrialExclusion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DvrTrialExclusion").finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DvrTrialExclusion {
+    /// A distributed observer needs the exact original durable hold before
+    /// native work may enter.
+    pub fn is_distributed(&self) -> bool {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            matches!(self.0, DvrTrialExclusionKind::Cluster(_))
+        }
+        #[cfg(not(feature = "hiqlite-store"))]
+        false
+    }
+
+    /// The same boot still owns the database mutation boundary.
+    pub fn is_current(&self) -> bool {
+        match &self.0 {
+            DvrTrialExclusionKind::Sqlite => true,
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Replicated { owner, changes } => {
+                owner.is_current() && !changes.moved()
+            }
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Cluster(watch) => watch.is_current(),
+        }
+    }
+
+    /// A non-owning observer for the original trial driver.
+    #[must_use]
+    pub fn invalidation(&self) -> DvrTrialInvalidation {
+        match &self.0 {
+            DvrTrialExclusionKind::Sqlite => DvrTrialInvalidation::default(),
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Replicated { owner, changes } => DvrTrialInvalidation(Some(
+                DvrTrialWatchKind::Singleton(owner.watch(), Arc::clone(changes)),
+            )),
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Cluster(watch) => {
+                DvrTrialInvalidation(Some(DvrTrialWatchKind::Cluster(watch.clone())))
+            }
+        }
+    }
+}
+
+/// Signals durable capture changes or loss of replicated database authority.
+/// This observer retains no authority to hold or release the membership gate.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+pub struct DvrTrialInvalidation(#[cfg(feature = "hiqlite-store")] Option<DvrTrialWatchKind>);
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+#[derive(Clone)]
+enum DvrTrialWatchKind {
+    Singleton(
+        ::hiqlite::LocalSingletonAuthorityWatch,
+        Arc<::hiqlite::AppliedWatch>,
+    ),
+    Cluster(ClusterDvrTrialWatch),
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for DvrTrialInvalidation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DvrTrialInvalidation")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DvrTrialInvalidation {
+    #[must_use]
+    pub fn moved(&self) -> bool {
+        #[cfg(feature = "hiqlite-store")]
+        match &self.0 {
+            Some(DvrTrialWatchKind::Singleton(membership, changes)) => {
+                return !membership.is_current() || changes.moved();
+            }
+            Some(DvrTrialWatchKind::Cluster(watch)) => return !watch.is_current(),
+            None => {}
+        }
+        false
+    }
+
+    pub async fn changed(&self) {
+        #[cfg(feature = "hiqlite-store")]
+        match &self.0 {
+            Some(DvrTrialWatchKind::Singleton(membership, changes)) => {
+                tokio::select! {
+                    () = membership.invalidated() => {},
+                    () = changes.changed() => {},
+                }
+                return;
+            }
+            Some(DvrTrialWatchKind::Cluster(watch)) => return watch.invalidated().await,
+            None => {}
+        }
+        std::future::pending::<()>().await;
+    }
+
+    /// The replicated watch's shared allocation and two subscribed revisions.
+    /// The observer and the Arc handle are already in the charged signal.
+    #[must_use]
+    pub fn requested_heap_bytes() -> Option<usize> {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            let revisions = applied_view::DVR_TRIAL_WATCH_TABLES
+                .len()
+                .checked_mul(std::mem::size_of::<(::hiqlite::AppliedSlot, u64)>())?;
+            std::mem::size_of::<::hiqlite::AppliedWatch>()
+                .checked_add(2 * std::mem::size_of::<usize>())?
+                .checked_add(revisions)
+        }
+        #[cfg(not(feature = "hiqlite-store"))]
+        Some(0)
+    }
+}

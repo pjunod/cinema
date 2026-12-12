@@ -26,139 +26,18 @@
 use std::path::{Path, PathBuf};
 
 use plurx_core::domain::MediaFile;
-use plurx_core::fmp4::{self, Init};
-use plurx_core::fmp4::{FragmentReader, Published, SegmentCounts, Segmenter, TrackKind, Unit};
-use plurx_core::transcode::{
-    COPY_FIRST_SEGMENT_SECONDS, COPY_PUBLISH_GATE_SECS, COPY_SEGMENT_MAX_BYTES,
-    COPY_SEGMENT_MAX_SECS, COPY_SEGMENT_SECONDS, ROLLING_PRESENTATION_TARGET_SECS,
-};
-use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(test)]
+use plurx_core::fmp4::TrackKind;
+use plurx_core::fmp4::{self, Init, Published, SegmentCounts};
+#[cfg(any(test, target_os = "linux"))]
+use plurx_core::fmp4::{FragmentReader, Unit};
+#[cfg(test)]
+use plurx_core::transcode::COPY_SEGMENT_SECONDS;
+use tokio::io::AsyncRead;
 
-/// How much pipe is read at a time. Big enough that a 12 MB/s copy is not a
-/// syscall storm, small enough that a SIGSTOPped ffmpeg leaves the reader
-/// parked in one `read` rather than holding a large buffer.
-const READ_CHUNK: usize = 256 * 1024;
-
-/// A reader holding more than this has stopped making sense: the byte ceiling
-/// bounds a published segment, so the only bytes in hand should be one pending
-/// segment plus one fragment in flight. Exceeding it is logged once — it does
-/// not stop the session, because a stream that is merely unusual is still a
-/// stream someone is watching.
-///
-/// What a healthy session actually costs, since the number should be honest:
-/// the pending fragments (up to the floor's worth of media — ~52 MB at the
-/// 69 Mb/s reference bitrate) plus, for the instant the merge runs, a second
-/// copy of the same bytes in the merged buffer. So peak is roughly 2× a
-/// segment, ~105 MB, and this threshold sits above that on purpose: it is
-/// meant to catch a policy that has stopped cutting, not to complain about
-/// the copy every merge makes.
-const MEMORY_WARN_BYTES: usize = 160 * 1024 * 1024;
-
-/// The floor and the two ceilings, as a session sees them.
-///
-/// A struct rather than three constants read at the point of use, because the
-/// tests need to reach a ceiling without a 4K file: the policy is the thing
-/// under test, and a 48 MB ceiling is not reachable from a 12-second fixture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
-    pub floor_seconds: u32,
-    /// The floor for the first segment only — see
-    /// [`plurx_core::fmp4::CutPolicy::first_floor_ticks`].
-    pub first_floor_seconds: u32,
-    pub max_bytes: usize,
-    pub max_seconds: u32,
-    /// Fixed covering target advertised before the first rolling response.
-    pub target_seconds: u32,
-    /// Hold `index.m3u8` until this many seconds of media exist, so playback
-    /// starts behind a cushion instead of at the live edge — the whole story
-    /// is on [`plurx_core::transcode::COPY_PUBLISH_GATE_SECS`]. Seconds, not
-    /// a segment count: a count multiplies by whatever the opening cuts, and
-    /// a quiet opening cuts ceiling-length segments. End of stream overrides
-    /// the gate: a film shorter than the cushion publishes whole.
-    pub publish_gate_secs: u32,
-}
-
-impl Default for Limits {
-    fn default() -> Limits {
-        Limits {
-            floor_seconds: COPY_SEGMENT_SECONDS,
-            first_floor_seconds: COPY_FIRST_SEGMENT_SECONDS,
-            max_bytes: COPY_SEGMENT_MAX_BYTES,
-            max_seconds: COPY_SEGMENT_MAX_SECS,
-            target_seconds: ROLLING_PRESENTATION_TARGET_SECS,
-            publish_gate_secs: COPY_PUBLISH_GATE_SECS,
-        }
-    }
-}
-
-/// How a segmenter session ended.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Outcome {
-    /// The stream was not one this reader could follow. This is a typed shape
-    /// fact only: local playlist creation does not prove client visibility.
-    /// The actor uses exact response-publication ordering to choose the one
-    /// frozen direct-HLS retry before publication or retained failure after
-    /// publication.
-    Unsupported(String),
-    /// The emitted out-of-band HEVC init is not decodable. Retrying through
-    /// ffmpeg's legacy HLS muxer would publish the same invalid decoder
-    /// configuration, so this failure is terminal even when probe metadata
-    /// did not predict that promotion would be needed.
-    InvalidHevcConfiguration(String),
-    /// The reader consumed the complete pipe and durably published every final
-    /// segment plus the exact ENDLIST. Process exit and duration/frontier proof
-    /// remain separate actor facts; this outcome alone is not session success.
-    Completed(SegmentCounts),
-    /// The stream was structurally supported, but the reader could not finish
-    /// parsing, merging, or durably publishing it. This never authorizes the
-    /// legacy retry; the actor decides discard versus retained failure from
-    /// exact attempt-media publication ordering.
-    ReaderFailed {
-        reason: String,
-        counts: SegmentCounts,
-    },
-    /// Scratch disappeared because lifecycle teardown already owns the
-    /// session. This is not producer-failure evidence and must not overwrite
-    /// the actor's End/authority/lease verdict.
-    Cancelled(SegmentCounts),
-}
-
-/// Turn a failed HEVC-init promotion into the copy reader's policy-bearing
-/// outcome.
-///
-/// A multi-entry `stsd` is fallback-safe only when validation has independently
-/// inspected every description and proved its decoder configuration complete.
-/// The typed layout prevents a matching parser error string from standing in
-/// for that proof. Any missing or incomplete hvcC remains terminal.
-fn hevc_promotion_failure(
-    promotion: fmp4::Fmp4Error,
-    validation: Result<fmp4::HevcSampleEntryLayout, fmp4::Fmp4Error>,
-) -> Outcome {
-    let reason = format!("preparing the HLS init segment: {promotion}");
-    if matches!(
-        &promotion,
-        fmp4::Fmp4Error::MultipleHevcSampleEntries { .. }
-    ) && matches!(
-        &validation,
-        Ok(fmp4::HevcSampleEntryLayout::Multiple { .. })
-    ) {
-        return Outcome::Unsupported(reason);
-    }
-    match validation {
-        Ok(_) => match promotion {
-            fmp4::Fmp4Error::Unsupported(_) | fmp4::Fmp4Error::MultipleHevcSampleEntries { .. } => {
-                Outcome::Unsupported(reason)
-            }
-            fmp4::Fmp4Error::Malformed(_) => Outcome::ReaderFailed {
-                reason,
-                counts: SegmentCounts::default(),
-            },
-        },
-        Err(configuration) => {
-            Outcome::InvalidHevcConfiguration(format!("{reason}; {configuration}"))
-        }
-    }
-}
+#[cfg(test)]
+use plurx_core::copy_segmenter::hevc_promotion_failure;
+pub use plurx_core::copy_segmenter::{CopyPublicationSink, Limits, Outcome, PublishError};
 
 /// Everything a session writes, and the playlist it keeps in step.
 ///
@@ -328,6 +207,26 @@ const ORDINARY_NEED_MARGIN: f64 = 2.0;
 /// an undecided split holds some: the split yields first.
 const SPLIT_YIELDS: &str = "an undecided native split holds scratch an ordinary write needs";
 
+pub(crate) fn selected_split_eac3_channels(
+    delivery: &plurx_core::playback::audio::AudioDelivery,
+) -> Option<u16> {
+    match &delivery.action {
+        plurx_core::playback::audio::AudioAction::Encode {
+            codec,
+            channels,
+            sample_rate: 48_000,
+            ..
+        } if codec == "eac3" => Some(u16::from(*channels)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SplitAudioFacts {
+    codec: &'static str,
+    channels: u16,
+}
+
 /// Project the existing copy mux, keeping the copy child's audio clock
 /// and the rolling segment's extent. Prepared FEL may replace a video object
 /// only within that same extent before publication.
@@ -335,7 +234,7 @@ pub(crate) struct NativeSplitAuthor {
     tracks: fmp4::track_projection::CopyTrackProjection,
     /// The projected soundtrack's proved sample entry. The split master
     /// writes CODECS and CHANNELS from it, never from a constant.
-    audio_facts: fmp4::AacSampleEntryFacts,
+    audio_facts: SplitAudioFacts,
     pub(crate) video: std::sync::Arc<fmp4::video_splice::SpliceVideoFormat>,
     audio_end: Option<u64>,
     video_end: Option<u64>,
@@ -383,7 +282,7 @@ impl NativeFelSegmentProof {
         plan: &plurx_core::transcode::dv_processing::DvProcessingPlan,
         incarnation: &str,
     ) -> Result<plurx_core::transcode::dv_processing::DvEffectiveProcessingReport, String> {
-        use plurx_core::transcode::dv_processing::{DvDigest, DvProductionRegistry};
+        use plurx_core::transcode::dv_processing::{DvDestination, DvDigest, DvProductionRegistry};
         use sha2::Digest;
 
         if hex::encode(sha2::Sha256::digest(bytes)) != self.shape.as_str() {
@@ -397,7 +296,16 @@ impl NativeFelSegmentProof {
             receipt
                 .effective_report(&DvProductionRegistry, plan, incarnation, shape)
                 .map_err(|error| error.to_string())?
-                .filter(|report| report.profile81_reconstructed() && report.fel_contributed())
+                .filter(|report| {
+                    report.fel_contributed()
+                        && match plan.destination() {
+                            DvDestination::Profile81 => report.profile81_reconstructed(),
+                            DvDestination::Hdr10 => {
+                                !report.profile81_reconstructed() && !report.sdr_processed()
+                            }
+                            _ => false,
+                        }
+                })
                 .ok_or_else(|| "native splice did not produce a FEL delivery report".to_owned())
         });
         let report = reports
@@ -416,7 +324,7 @@ impl NativeSplitSegment {
     /// Plan private encode windows on the source frame grid. The caller has
     /// a continuous film-head copy and verifies every observed picture
     /// against this exact ordinary segment when packaging the result.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn fel_windows(
         &self,
         grid: plurx_core::transcode::VodFrameGrid,
@@ -425,6 +333,7 @@ impl NativeSplitSegment {
             self.first_source_frame,
             self.ordinary.tracks[0].sample_count() as u64,
             grid,
+            None,
         )
     }
 
@@ -468,6 +377,105 @@ impl NativeFelSegment {
             format,
             first_fragment_sequence,
         )?;
+        Self::from_packaged(bytes, output_extent, windows)
+    }
+
+    pub(crate) fn package_hdr10(
+        ordinary_init: &Init,
+        ordinary: &fmp4::Fragment,
+        windows: Vec<crate::vodencode::dv_runtime::NativeFelWindow>,
+        first_fragment_sequence: u32,
+    ) -> Result<(Init, Self), String> {
+        let (init, bytes) = crate::vodencode::dv_runtime::package_hdr10_fel_segment(
+            &windows,
+            ordinary_init,
+            ordinary,
+            first_fragment_sequence,
+        )?;
+        Ok((init, Self::from_packaged(bytes, ordinary, windows)?))
+    }
+
+    pub(crate) fn package_hdr10_in_band(
+        format: &fmp4::video_splice::SpliceVideoFormat,
+        ordinary: &fmp4::Fragment,
+        windows: Vec<crate::vodencode::dv_runtime::NativeFelWindow>,
+        first_fragment_sequence: u32,
+    ) -> Result<Self, String> {
+        use fmp4::video_splice::{CopyStaticMetadata, SpliceBoundary, VideoSpliceClock};
+
+        // First retain the existing source-picture, encoder-configuration,
+        // and timestamp checks. Then seed each verified producer window for
+        // the one HEV1 init the Linux player already has open.
+        let (producer, staged) = crate::vodencode::dv_runtime::package_hdr10_fel_segment(
+            &windows,
+            format
+                .ordinary_hdr10_init()
+                .ok_or("HDR10 splice has no ordinary configuration")?,
+            ordinary,
+            first_fragment_sequence,
+        )?;
+        let track = producer
+            .video()
+            .ok_or("HDR10 splice producer has no video")?;
+        if format.init().video().map(|video| video.timescale) != Some(track.timescale) {
+            return Err("HDR10 splice changed the issued video clock".into());
+        }
+        let ordinary_track = format
+            .init()
+            .video()
+            .ok_or("HDR10 splice has no published video")?;
+        let static_metadata =
+            CopyStaticMetadata::of(ordinary, ordinary_track).map_err(|error| error.to_string())?;
+        let rendition = format
+            .admit(&producer)
+            .map_err(|error| error.to_string())?
+            .replacing(&static_metadata);
+        let mut reader = FragmentReader::new();
+        reader.push(&producer.bytes);
+        if !matches!(
+            reader.next_unit().map_err(|error| error.to_string())?,
+            Some(Unit::Init(_))
+        ) {
+            return Err("HDR10 splice producer has no initialization".into());
+        }
+        reader.push(&staged);
+        let mut bytes = Vec::new();
+        let mut sequence = first_fragment_sequence;
+        while let Some(unit) = reader.next_unit().map_err(|error| error.to_string())? {
+            let Unit::Fragment(fragment) = unit else {
+                return Err("HDR10 splice producer changed initialization".into());
+            };
+            let extent = fragment
+                .track(track.id)
+                .ok_or("HDR10 splice producer lost video")?;
+            let authored = rendition
+                .fragment(
+                    &fragment,
+                    VideoSpliceClock {
+                        input_presentation_anchor: 0,
+                        output_presentation_anchor: 0,
+                        output_decode_start: extent.base_decode_time,
+                    },
+                    sequence,
+                    SpliceBoundary::ProducerChange,
+                )
+                .map_err(|error| error.to_string())?;
+            bytes.extend_from_slice(&authored.bytes);
+            sequence = sequence
+                .checked_add(1)
+                .ok_or("HDR10 splice fragment sequence overflows")?;
+        }
+        if bytes.is_empty() || reader.buffered() != 0 {
+            return Err("HDR10 splice produced incomplete video".into());
+        }
+        Self::from_packaged(bytes, ordinary, windows)
+    }
+
+    fn from_packaged(
+        bytes: Vec<u8>,
+        ordinary: &fmp4::Fragment,
+        windows: Vec<crate::vodencode::dv_runtime::NativeFelWindow>,
+    ) -> Result<Self, String> {
         use plurx_core::transcode::dv_processing::DvDigest;
         use sha2::Digest;
         let shape = DvDigest::new(hex::encode(sha2::Sha256::digest(&bytes)))
@@ -475,7 +483,7 @@ impl NativeFelSegment {
         Ok(NativeFelSegment {
             bytes,
             proof: NativeFelSegmentProof {
-                ordinary_video: sha2::Sha256::digest(&output_extent.bytes).into(),
+                ordinary_video: sha2::Sha256::digest(&ordinary.bytes).into(),
                 shape,
                 receipts: windows.into_iter().map(|window| window.receipt).collect(),
             },
@@ -488,6 +496,7 @@ pub(crate) fn native_fel_windows(
     first_source_frame: u64,
     frames: u64,
     grid: plurx_core::transcode::VodFrameGrid,
+    rolling_window_base: Option<u32>,
 ) -> Result<Vec<plurx_core::segplan::PlanEntry>, String> {
     use plurx_core::segplan::{PlanCut, PlanEntry, PlanEntryKind};
     let per_window = u64::from(grid.frames_per_segment).min(64);
@@ -498,12 +507,25 @@ pub(crate) fn native_fel_windows(
         .checked_add(frames)
         .ok_or("source frame overflow")?;
     let step = u64::from(grid.denominator);
+    // The rolling owner already proved this segment's first picture.
+    // Begin with a full private window at that cut so the helper can reuse
+    // the same frame cap through the segment. The film-head producer uses
+    // its original grid boundaries when preparing indexed reusable media.
+    let origin = rolling_window_base.map_or(0, |_| first_source_frame);
     let mut first = first_source_frame;
     let mut entries = Vec::new();
     while first < last {
-        let count = (per_window - first % per_window).min(last - first);
+        let count = (per_window - (first - origin) % per_window).min(last - first);
+        let index = if let Some(base) = rolling_window_base {
+            u32::try_from(entries.len())
+                .ok()
+                .and_then(|offset| base.checked_add(offset))
+        } else {
+            u32::try_from(first / per_window).ok()
+        }
+        .ok_or("private FEL index overflow")?;
         entries.push(PlanEntry {
-            index: u32::try_from(first / per_window).map_err(|_| "private FEL index overflow")?,
+            index,
             kind: PlanEntryKind::Video,
             start_ticks: first
                 .checked_mul(step)
@@ -521,16 +543,20 @@ pub(crate) fn native_fel_windows(
 }
 
 impl NativeSplitAuthor {
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn new(init: Init) -> Result<Self, fmp4::Fmp4Error> {
-        let tracks = fmp4::track_projection::CopyTrackProjection::new(init)?;
+        Self::with_selected_audio(init, None)
+    }
+
+    fn with_selected_audio(
+        init: Init,
+        eac3_channels: Option<u16>,
+    ) -> Result<Self, fmp4::Fmp4Error> {
+        let (tracks, audio_facts) = project_split_tracks(init, eac3_channels)?;
         let video = std::sync::Arc::new(fmp4::video_splice::SpliceVideoFormat::new(
             tracks.video_init(),
             48_000,
         )?);
-        // Only AAC sample entries can be proved today. Any other soundtrack
-        // keeps the ordinary mux rather than a master that names a codec it
-        // cannot attest (P62 S2 rule 6; S3 adds AC-3 and E-AC-3 facts).
-        let audio_facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
         Ok(Self {
             tracks,
             audio_facts,
@@ -618,9 +644,28 @@ impl NativeSplitAuthor {
 
 struct UnprocessedSplitAuthor {
     tracks: fmp4::track_projection::CopyTrackProjection,
-    audio_facts: fmp4::AacSampleEntryFacts,
+    video_format: Option<std::sync::Arc<fmp4::video_splice::SpliceVideoFormat>>,
+    audio_facts: SplitAudioFacts,
     audio_end: Option<u64>,
     video_end: Option<u64>,
+    source_frames: u64,
+}
+
+fn project_split_tracks(
+    init: Init,
+    eac3_channels: Option<u16>,
+) -> Result<(fmp4::track_projection::CopyTrackProjection, SplitAudioFacts), fmp4::Fmp4Error> {
+    use fmp4::track_projection::CopyTrackProjection;
+
+    let (tracks, codec, channels) = if let Some(channels) = eac3_channels {
+        let (tracks, facts) = CopyTrackProjection::new_with_eac3(init, channels)?;
+        (tracks, facts.codec, facts.channels)
+    } else {
+        let tracks = CopyTrackProjection::new(init)?;
+        let facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
+        (tracks, facts.codec, facts.channels)
+    };
+    Ok((tracks, SplitAudioFacts { codec, channels }))
 }
 
 enum RollingSplitAuthor {
@@ -629,33 +674,74 @@ enum RollingSplitAuthor {
 }
 
 impl RollingSplitAuthor {
-    fn new(init: Init, unprocessed: bool) -> Result<Self, fmp4::Fmp4Error> {
+    fn new(
+        init: Init,
+        unprocessed: bool,
+        eac3_channels: Option<u16>,
+    ) -> Result<Self, fmp4::Fmp4Error> {
         if unprocessed {
-            let tracks = fmp4::track_projection::CopyTrackProjection::new(init)?;
-            let audio_facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
-            Ok(Self::Unprocessed(UnprocessedSplitAuthor {
-                tracks,
-                audio_facts,
-                audio_end: None,
-                video_end: None,
-            }))
+            Self::new_unprocessed(init, eac3_channels, false)
         } else {
-            NativeSplitAuthor::new(init).map(Self::NativeFel)
+            NativeSplitAuthor::with_selected_audio(init, eac3_channels).map(Self::NativeFel)
         }
     }
 
-    fn inits(&self) -> (&Init, &Init, fmp4::AacSampleEntryFacts) {
+    fn new_unprocessed(
+        init: Init,
+        eac3_channels: Option<u16>,
+        in_band_hdr10: bool,
+    ) -> Result<Self, fmp4::Fmp4Error> {
+        let (tracks, audio_facts) = project_split_tracks(init, eac3_channels)?;
+        let video_format = in_band_hdr10
+            .then(|| fmp4::video_splice::SpliceVideoFormat::new_hdr10(tracks.video_init()))
+            .transpose()?
+            .map(std::sync::Arc::new);
+        Ok(Self::Unprocessed(UnprocessedSplitAuthor {
+            tracks,
+            video_format,
+            audio_facts,
+            audio_end: None,
+            video_end: None,
+            source_frames: 0,
+        }))
+    }
+
+    fn inits(&self) -> (&Init, &Init, SplitAudioFacts) {
         match self {
-            Self::NativeFel(author) => (
-                author.video.init(),
-                author.audio_init(),
-                author.audio_facts.clone(),
-            ),
+            Self::NativeFel(author) => {
+                (author.video.init(), author.audio_init(), author.audio_facts)
+            }
             Self::Unprocessed(author) => (
-                author.tracks.video_init(),
+                author
+                    .video_format
+                    .as_ref()
+                    .map_or(author.tracks.video_init(), |format| format.init()),
                 author.tracks.audio_init(),
-                author.audio_facts.clone(),
+                author.audio_facts,
             ),
+        }
+    }
+
+    fn init_ids(&self) -> Result<NativeSplitInitIds, fmp4::Fmp4Error> {
+        match self {
+            Self::NativeFel(author) => NativeSplitInitIds::of(author),
+            Self::Unprocessed(_) => {
+                let (video, audio, audio_facts) = self.inits();
+                Ok(NativeSplitInitIds::from_pair(
+                    video,
+                    audio,
+                    audio_facts,
+                    Some(RollingSplitVideoFacts::of(video)?),
+                ))
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn video_format(&self) -> Option<&std::sync::Arc<fmp4::video_splice::SpliceVideoFormat>> {
+        match self {
+            Self::NativeFel(author) => Some(&author.video),
+            Self::Unprocessed(author) => author.video_format.as_ref(),
         }
     }
 
@@ -710,9 +796,12 @@ impl RollingSplitAuthor {
                         .checked_add(video.duration())
                         .ok_or_else(error)?,
                 );
+                let samples = video.sample_count() as u64;
+                let first_source_frame = author.source_frames;
+                author.source_frames = first_source_frame.checked_add(samples).ok_or_else(error)?;
                 Ok(RollingSplitMedia {
-                    first_source_frame: 0,
-                    samples: video.sample_count() as u64,
+                    first_source_frame,
+                    samples,
                     audio: media.audio,
                     video: media.video,
                 })
@@ -732,6 +821,16 @@ struct RollingSplitMedia {
 /// layout. Each segment is added only after its two immutable objects land.
 #[cfg(target_os = "linux")]
 pub(crate) const COPY_PICTURE_LIMIT: usize = 512;
+
+#[cfg(target_os = "linux")]
+pub(crate) struct NativeCraResume {
+    pub(crate) source_version: String,
+    pub(crate) video_index: u32,
+    pub(crate) media_origin_us: i64,
+    pub(crate) init_digest: [u8; 32],
+    pub(crate) fragment_digest: [u8; 32],
+    pub(crate) pictures: Vec<plurx_core::segplan::packet_clock::SourcePictureObservation>,
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) struct CopyPicturePipe {
@@ -791,13 +890,12 @@ impl CopyPicturePipe {
         }
     }
 
-    /// Bind the rolling child's first fragment to its source pictures, or
-    /// say which part of the binding was missing.
-    async fn observe(
+    async fn read_opening(
         &mut self,
         init: &Init,
         fragment: &fmp4::Fragment,
-    ) -> Result<RollingCopySourceClock, &'static str> {
+    ) -> Result<Vec<plurx_core::segplan::packet_clock::SourcePictureObservation>, &'static str>
+    {
         let count = init
             .video()
             .and_then(|video| fragment.track(video.id))
@@ -809,7 +907,7 @@ impl CopyPicturePipe {
         if fragment.len() > plurx_core::transcode::COPY_SEGMENT_MAX_BYTES {
             return Err("resume_clock_fragment_too_large");
         }
-        let observations = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+        tokio::time::timeout(std::time::Duration::from_millis(50), async {
             let mut observations = Vec::with_capacity(count);
             for _ in 0..count {
                 observations.push(
@@ -822,10 +920,36 @@ impl CopyPicturePipe {
             Ok::<_, &'static str>(observations)
         })
         .await
-        .map_err(|_| "resume_clock_records_late")??;
-        let clock = fmp4::video_splice::observe_copy_picture_clock(fragment, init, &observations)
-            .map_err(|error| {
-            tracing::info!(target: "plurxd::copyseg", %error, samples = count,
+        .map_err(|_| "resume_clock_records_late")?
+    }
+
+    /// Prove a splice's source-to-copy decode clock from the opening records.
+    fn bind_split_opening(
+        &self,
+        init: &Init,
+        fragment: &fmp4::Fragment,
+        observations: &[plurx_core::segplan::packet_clock::SourcePictureObservation],
+        cra: Option<&NativeCraResume>,
+    ) -> Result<RollingCopySourceClock, &'static str> {
+        let clock = if let Some(cra) = cra {
+            use sha2::Digest;
+            if self.version != cra.source_version
+                || self.absolute_video_index != cra.video_index
+                || cra.fragment_digest != <[u8; 32]>::from(sha2::Sha256::digest(&fragment.bytes))
+                || cra.pictures != observations
+            {
+                return Err("native_cra_resume_opening_changed");
+            }
+            fmp4::video_splice::observe_native_resume_copy_picture_clock(
+                fragment,
+                init,
+                observations,
+            )
+        } else {
+            fmp4::video_splice::observe_copy_picture_clock(fragment, init, observations)
+        }
+        .map_err(|error| {
+            tracing::info!(target: "plurxd::copyseg", %error, samples = observations.len(),
                     "native splice copy clock did not match the copied pictures");
             "resume_clock_mismatch"
         })?;
@@ -873,6 +997,202 @@ fn rolling_profile81_opening() -> (Init, Published) {
             seconds: 1.0,
         },
     )
+}
+
+#[cfg(test)]
+pub(crate) async fn write_native_fel_opening_for_http_test(
+    dir: &std::path::Path,
+    inventory: std::sync::Arc<NativeSplitInventory>,
+) -> NativeSplitInitIds {
+    let (init, opening) = rolling_profile81_opening();
+    let mut writer = SessionDir::new(dir.to_owned(), 0, 16, None);
+    writer.split_inventory = Some(std::sync::Arc::clone(&inventory));
+    writer
+        .write_init(&init)
+        .await
+        .expect("stage native FEL init");
+    writer
+        .write_segment(&opening)
+        .await
+        .expect("publish native FEL opening");
+    assert!(
+        inventory.primary_video(),
+        "writer owns the primary video paths"
+    );
+    inventory
+        .active_ids()
+        .expect("sealed split identities")
+        .clone()
+}
+
+#[cfg(test)]
+#[test]
+fn native_fel_split_preserves_the_negotiated_eac3_soundtrack() {
+    let mut reader = FragmentReader::new();
+    reader.push(&plurx_core::testfixtures::rolling_hdr10_with_eac3());
+    let Some(Unit::Init(mut init)) = reader.next_unit().expect("E-AC-3 fixture init") else {
+        panic!("missing fixture init");
+    };
+    let record = fmp4::DolbyVisionRecord::new(8, 6, false, true, true, 1).expect("Profile 8.1");
+    fmp4::set_dolby_vision_record(&mut init, &record).expect("author fixture DV init");
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("E-AC-3 fixture media") else {
+        panic!("missing fixture media");
+    };
+    let opening = fmp4::merge_retaining(std::slice::from_ref(&fragment), &init, 1, true)
+        .expect("join the fixture tracks");
+
+    assert!(
+        NativeSplitAuthor::new(init.clone()).is_err(),
+        "AAC-only route"
+    );
+    assert!(NativeSplitAuthor::with_selected_audio(init.clone(), Some(2)).is_err());
+    let entry = init
+        .bytes
+        .windows(4)
+        .position(|tag| tag == b"ec-3")
+        .expect("E-AC-3 entry");
+    let dec3 = init
+        .bytes
+        .windows(4)
+        .position(|tag| tag == b"dec3")
+        .expect("decoder configuration");
+    let mut wrong_entry_rate = init.clone();
+    wrong_entry_rate.bytes[entry + 28..entry + 32]
+        .copy_from_slice(&(44_100_u32 << 16).to_be_bytes());
+    assert!(NativeSplitAuthor::with_selected_audio(wrong_entry_rate, Some(6)).is_err());
+    let mut wrong_decoder_rate = init.clone();
+    wrong_decoder_rate.bytes[dec3 + 6] |= 1 << 6;
+    assert!(NativeSplitAuthor::with_selected_audio(wrong_decoder_rate, Some(6)).is_err());
+    let mut author =
+        NativeSplitAuthor::with_selected_audio(init, Some(6)).expect("admit the selected encode");
+    let ids = NativeSplitInitIds::of(&author).expect("publish verified split codecs");
+    assert_eq!((ids.audio_codec, ids.audio_channels), ("ec-3", 6));
+
+    let projected = author
+        .segment(&opening.bytes, 1)
+        .expect("project the same E-AC-3 packets");
+    let audio = &projected.audio.tracks[0];
+    assert_eq!(
+        audio.base_decode_time,
+        fragment
+            .track(audio.track_id)
+            .expect("original audio")
+            .base_decode_time
+    );
+    assert!(
+        projected
+            .audio
+            .samples_with_bytes(audio.track_id)
+            .into_iter()
+            .map(|(sample, bytes)| (sample.duration, bytes))
+            .eq(fragment
+                .samples_with_bytes(audio.track_id)
+                .into_iter()
+                .map(|(sample, bytes)| (sample.duration, bytes))),
+        "split playback must preserve the selected audio packets and times"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn linux_hdr10_split_keeps_one_hev1_init_and_continuous_eac3() {
+    let mut reader = FragmentReader::new();
+    reader.push(&plurx_core::testfixtures::rolling_hdr10_with_eac3());
+    let Some(Unit::Init(init)) = reader.next_unit().expect("HDR10 fixture init") else {
+        panic!("missing fixture init");
+    };
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("HDR10 fixture media") else {
+        panic!("missing fixture media");
+    };
+    let opening = fmp4::merge_retaining(std::slice::from_ref(&fragment), &init, 1, true)
+        .expect("join fixture media");
+    let mut author = RollingSplitAuthor::new_unprocessed(init.clone(), Some(6), true)
+        .expect("author the Linux in-band presentation");
+    let ids = author.init_ids().expect("verify the issued initialization");
+    let facts = ids
+        .video_facts
+        .expect("verify the clear HDR10 sample entry");
+    assert!(facts.codec.starts_with("hev1."));
+    assert!(facts.supplemental_codecs.is_none());
+    assert_eq!((ids.audio_codec, ids.audio_channels), ("ec-3", 6));
+
+    let segment = author
+        .segment(&opening.bytes, 1)
+        .expect("split ordinary video");
+    let output = author.inits().0.video().expect("public video");
+    let authored = segment.video.track(output.id).expect("video extent");
+    let source_video = init.video().expect("source video");
+    let ordinary = fragment.track(source_video.id).expect("ordinary extent");
+    assert_eq!(authored.base_decode_time, ordinary.base_decode_time);
+    assert!(segment
+        .video
+        .samples_with_bytes(output.id)
+        .into_iter()
+        .map(|(sample, bytes)| ((sample.duration, sample.cto), bytes))
+        .eq(fragment
+            .samples_with_bytes(source_video.id)
+            .into_iter()
+            .map(|(sample, bytes)| ((sample.duration, sample.cto), bytes))));
+    let audio = &segment.audio.tracks[0];
+    let input_audio = fragment.track(audio.track_id).expect("source soundtrack");
+    assert_eq!(audio.base_decode_time, input_audio.base_decode_time);
+    assert!(segment
+        .audio
+        .samples_with_bytes(audio.track_id)
+        .into_iter()
+        .map(|(sample, bytes)| (sample.duration, bytes))
+        .eq(fragment
+            .samples_with_bytes(audio.track_id)
+            .into_iter()
+            .map(|(sample, bytes)| (sample.duration, bytes))));
+}
+
+#[cfg(test)]
+#[test]
+fn rolling_hdr10_split_preserves_the_negotiated_eac3_soundtrack() {
+    use plurx_core::transcode::split_master::VideoRange;
+
+    let mut reader = FragmentReader::new();
+    reader.push(&plurx_core::testfixtures::rolling_hdr10_with_eac3());
+    let Some(Unit::Init(init)) = reader.next_unit().expect("E-AC-3 fixture init") else {
+        panic!("missing fixture init");
+    };
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("E-AC-3 fixture media") else {
+        panic!("missing fixture media");
+    };
+    let opening = fmp4::merge_retaining(std::slice::from_ref(&fragment), &init, 1, true)
+        .expect("join the fixture tracks");
+
+    let source_video =
+        fmp4::copy_video_sample_entry_facts(&init).expect("source video sample entry");
+    assert!(RollingSplitAuthor::new(init.clone(), true, None).is_err());
+    assert!(RollingSplitAuthor::new(init.clone(), true, Some(2)).is_err());
+    let mut author = RollingSplitAuthor::new(init, true, Some(6)).expect("selected E-AC-3 encode");
+    let (video_init, _, audio_facts) = author.inits();
+    let video_facts = RollingSplitVideoFacts::of(video_init).expect("verified video sample entry");
+    assert_eq!(video_facts.range, VideoRange::Pq);
+    assert_eq!(
+        video_facts.codec.split('.').next().map(str::as_bytes),
+        Some(source_video.sample_entry.as_slice())
+    );
+    assert_eq!((audio_facts.codec, audio_facts.channels), ("ec-3", 6));
+
+    let projected = author
+        .segment(&opening.bytes, 1)
+        .expect("split HDR10 media");
+    for media in [&projected.audio, &projected.video] {
+        let track = &media.tracks[0];
+        let source = fragment.track(track.track_id).expect("original track");
+        assert_eq!(track.base_decode_time, source.base_decode_time);
+        assert!(media
+            .samples_with_bytes(track.track_id)
+            .into_iter()
+            .map(|(sample, bytes)| (sample.duration, bytes))
+            .eq(fragment
+                .samples_with_bytes(track.track_id)
+                .into_iter()
+                .map(|(sample, bytes)| (sample.duration, bytes))));
+    }
 }
 
 #[cfg(test)]
@@ -1019,6 +1339,50 @@ async fn rolling_split_reproduces_issued_children_in_a_new_sequence_epoch() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
+async fn native_fel_exact_successor_wakes_flow_before_render_finishes() {
+    use futures_util::FutureExt;
+
+    let split = NativeSplitInventory::default();
+    split.seed_for_http_test(1);
+    split.choose(Some((0, 0))).expect("active split");
+    let control = crate::playback_control::RollingControlHandle::spawn_for_test("split-return");
+    let attempt = control.current_producer_attempt();
+    let start = control.request_flow();
+    let ticket_after = |handled| control.next_flow_request(handled).now_or_never();
+    let request = split
+        .request_fel_return(&control, attempt, 2)
+        .expect("request exact successor");
+    assert_eq!(ticket_after(start), Some(start + 1));
+    assert_eq!(split.unstaged_fel_return(attempt), Some(2));
+    assert_eq!(split.unstaged_fel_return(attempt + 1), None);
+    assert!(split.request_fel_return(&control, attempt, 3).is_none());
+
+    let entry = NativeSplitEntry {
+        bytes: 1,
+        audio_ticks: 48_000,
+        first_source_frame: 1,
+        samples: 1,
+        ordinary_video: Some([7; 32]),
+    };
+    split.record_split_segment(1, entry);
+    assert_eq!(split.unstaged_fel_return(attempt), Some(2));
+    split.record_split_segment(2, entry);
+    assert_eq!(ticket_after(start + 1), Some(start + 2));
+    assert_eq!(split.unstaged_fel_return(attempt), None);
+    // The splice can still be rendering after the ordinary writer has stopped.
+    drop(request);
+
+    let cancelled = split
+        .request_fel_return(&control, attempt, 3)
+        .expect("request following successor");
+    assert_eq!(ticket_after(start + 2), Some(start + 3));
+    drop(cancelled);
+    assert_eq!(ticket_after(start + 3), Some(start + 4));
+    assert_eq!(split.unstaged_fel_return(attempt), None);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
 async fn native_fel_reads_verified_split_video_without_muxed_media() {
     use fmp4::video_splice::CopyStaticMetadata;
     let (init, published) = rolling_profile81_opening();
@@ -1080,34 +1444,99 @@ async fn native_fel_reads_verified_split_video_without_muxed_media() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
-async fn native_copy_picture_clock_binds_before_pipe_eof() {
+async fn rolling_opening_shares_split_and_hdr10plus_observations() {
+    use crate::hdr10plus_rolling::{RollingGeneratedHdr10Plus, RollingHdr10PlusState};
+    use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+    use plurx_core::transcode::hdr10plus_scan::{GeneratedShot, HDR10PLUS_GENERATION_VERSION};
+    use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
-    let mut reader = FragmentReader::new();
-    reader.push(include_bytes!(
-        "../../plurx-core/tests/fixtures/dv-runtime/authored-with-aac.mp4"
-    ));
-    let Some(Unit::Init(init)) = reader.next_unit().expect("fixture init") else {
-        panic!("missing fixture init");
-    };
-    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("fixture fragment") else {
-        panic!("missing fixture fragment");
-    };
-    let (read, mut write) = tokio::net::UnixStream::pair().expect("fixture picture pipe");
-    let mut clock = CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read);
-    write
-        .write_all(include_bytes!(
-            "../../plurx-core/tests/fixtures/dv-runtime/authored-with-aac.framehash"
-        ))
-        .await
-        .expect("send first GOP clock");
 
-    // FFmpeg keeps the descriptor open for the ordinary film. Only one
-    // complete record per retained video sample is needed to bind the proof.
-    let witness = clock.observe(&init, &fragment).await.expect("before EOF");
-    assert_eq!(witness.version, "fixture-source");
-    assert_eq!(witness.attempt, 12);
-    assert_eq!(witness.absolute_video_index, 3);
-    drop(write);
+    for (bytes, hashes, time_base, can_splice) in [
+        (
+            include_bytes!("../../plurx-core/tests/fixtures/dv-runtime/authored-with-aac.mp4")
+                .as_slice(),
+            include_bytes!(
+                "../../plurx-core/tests/fixtures/dv-runtime/authored-with-aac.framehash"
+            )
+            .as_slice(),
+            (1, 24_000),
+            true,
+        ),
+        (
+            include_bytes!("../../plurx-core/tests/fixtures/dv-runtime/native-cra-resume.mp4")
+                .as_slice(),
+            include_bytes!(
+                "../../plurx-core/tests/fixtures/dv-runtime/native-cra-resume.framehash"
+            )
+            .as_slice(),
+            (1, 1_000),
+            false,
+        ),
+    ] {
+        let mut reader = FragmentReader::new();
+        reader.push(bytes);
+        let Some(Unit::Init(init)) = reader.next_unit().expect("fixture init") else {
+            panic!("missing fixture init");
+        };
+        let Some(Unit::Fragment(mut fragment)) = reader.next_unit().expect("fixture fragment")
+        else {
+            panic!("missing fixture fragment");
+        };
+        let root = crate::test_tempdir().expect("rolling split directory");
+        let split =
+            Arc::new(NativeSplitInventory::with_budget(0, u64::MAX).with_unprocessed_projection());
+        let mut writer = SessionDir::new(root.path().to_owned(), 0, 16, None);
+        writer.split_inventory = Some(Arc::clone(&split));
+        let payload = plurx_core::testfixtures::st2094_40(1);
+        let generation = Arc::new(Hdr10PlusGeneration {
+            file_id: 1,
+            size: 1,
+            mtime: 1,
+            version: HDR10PLUS_GENERATION_VERSION.into(),
+            digest: String::new(),
+            time_base,
+            shots: vec![GeneratedShot {
+                first_pts: 0,
+                end_pts: 100_000,
+                payload: payload.clone(),
+            }],
+            failure: None,
+        });
+        let (report, state) = crate::hdr10plus_rolling::report();
+        writer.hdr10plus = Some(crate::hdr10plus_rolling::RollingHdr10Plus::Generated(
+            RollingGeneratedHdr10Plus::new(generation, report),
+        ));
+        let (read, mut write) = tokio::net::UnixStream::pair().expect("fixture picture pipe");
+        writer.picture_clock = Some(CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read));
+        write.write_all(hashes).await.expect("send opening clock");
+
+        // The producer keeps its descriptor open for the rest of the film.
+        writer
+            .observe_first_fragment(&init, &fragment)
+            .await
+            .expect("observe before EOF");
+        assert_eq!(split.source_clock.get().is_some(), can_splice);
+        assert!(writer.split_inventory.is_some());
+        if let Some(witness) = split.source_clock.get() {
+            assert_eq!(witness.version, "fixture-source");
+            assert_eq!(witness.attempt, 12);
+            assert_eq!(witness.absolute_video_index, 3);
+        }
+        writer.rewrite_fragment(&init, &mut fragment).await;
+        writer
+            .hdr10plus
+            .as_mut()
+            .expect("HDR10+ writer")
+            .published();
+        assert_eq!(*state.borrow(), RollingHdr10PlusState::Carrying);
+        let video = init.video().expect("video track");
+        for (_, sample) in fragment.samples_with_bytes(video.id) {
+            let metadata =
+                fmp4::sample_st2094_40(sample.expect("sample"), 4).expect("metadata parses");
+            assert_eq!(metadata.as_deref(), Some(payload.as_ref()));
+        }
+        drop(write);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1128,22 +1557,22 @@ async fn native_copy_picture_clock_names_why_it_could_not_bind() {
     drop(write);
     let mut clock = CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read);
     assert_eq!(
-        clock.observe(&init, &fragment).await.err(),
+        clock.read_opening(&init, &fragment).await.err(),
         Some("resume_clock_pipe_closed")
     );
     // An open side output that never writes is late, not closed.
     let (read, _write) = tokio::net::UnixStream::pair().expect("fixture picture pipe");
     let mut clock = CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read);
     assert_eq!(
-        clock.observe(&init, &fragment).await.err(),
+        clock.read_opening(&init, &fragment).await.err(),
         Some("resume_clock_records_late")
     );
     // The writer's decline is the layout's recorded reason, once, and it does
     // not decide the layout: the resumed split still owns its FEL processing
     // until the master chooses, so no hidden successor can start meanwhile.
     let split = NativeSplitInventory::with_budget(100, u64::MAX).require_resume_clock();
-    split.decline_unselected("resume_clock_records_late", "fixture-session");
-    split.decline_unselected("enhancement_layer_not_full", "fixture-session");
+    split.decline_unselected("resume_clock_records_late", Some("s-fixture"));
+    split.decline_unselected("enhancement_layer_not_full", Some("s-fixture"));
     assert_eq!(split.decline_reason(), Some("resume_clock_records_late"));
     assert!(split.owns_fel_processing(), "the layout is still undecided");
     assert!(split.choose(Some((0, 0))).is_none());
@@ -1152,6 +1581,61 @@ async fn native_copy_picture_clock_names_why_it_could_not_bind() {
         !split.owns_fel_processing(),
         "the master chose the ordinary mux"
     );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn required_cra_resume_does_not_publish_muxed_media_on_opening_refusal() {
+    use sha2::Digest;
+
+    let (init, opening) = rolling_profile81_opening();
+    let root = crate::test_tempdir().expect("unpublished Resume directory");
+    let split = std::sync::Arc::new(
+        NativeSplitInventory::with_budget(0, u64::MAX)
+            .with_writer_layout()
+            .require_resume_clock()
+            .with_native_cra_resume(Some(NativeCraResume {
+                source_version: "expected-held-source".into(),
+                video_index: 0,
+                media_origin_us: 1_685_625,
+                init_digest: sha2::Sha256::digest(&init.bytes).into(),
+                fragment_digest: sha2::Sha256::digest(&opening.segment.bytes).into(),
+                pictures: Vec::new(),
+            })),
+    );
+    let mut writer = SessionDir::new(root.path().to_owned(), 0, 16, None);
+    writer.split_inventory = Some(std::sync::Arc::clone(&split));
+    assert_eq!(writer.validate_opening_init(&init), Ok(()));
+    let mut changed = init.clone();
+    changed.bytes.push(0);
+    assert_eq!(
+        writer.validate_opening_init(&changed),
+        Err("native_cra_resume_init_changed")
+    );
+    let mut fragments = FragmentReader::new();
+    fragments.push(&init.bytes);
+    fragments.push(&opening.segment.bytes);
+    assert!(matches!(
+        fragments.next_unit().expect("parse fixture initialization"),
+        Some(Unit::Init(_))
+    ));
+    let Some(Unit::Fragment(fragment)) = fragments.next_unit().expect("parse fixture media") else {
+        panic!("fixture media fragment");
+    };
+    assert_eq!(
+        writer.observe_first_fragment(&init, &fragment).await,
+        Err("resume_clock_pipe_missing")
+    );
+    assert!(!split.allows_scalar());
+    assert!(split.seal_for_activation().is_err());
+    assert!(split
+        .retire_reader_for_muxed_retry(RollingMuxedRetry::Fragmented)
+        .await
+        .is_err());
+    assert!(std::fs::read_dir(root.path())
+        .expect("read unpublished Resume directory")
+        .next()
+        .is_none());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1177,7 +1661,9 @@ pub(crate) struct NativeSplitInventory {
     /// The source audio stream the copy carries, for the master's NAME,
     /// LANGUAGE and stable rendition id.
     audio_index: Option<i64>,
+    eac3_channels: Option<u16>,
     project_unprocessed: bool,
+    prefer_hdr10_in_band: bool,
     init_ids: std::sync::OnceLock<NativeSplitInitIds>,
     #[cfg(target_os = "linux")]
     video_format: std::sync::OnceLock<std::sync::Arc<fmp4::video_splice::SpliceVideoFormat>>,
@@ -1193,11 +1679,18 @@ pub(crate) struct NativeSplitInventory {
     declined: std::sync::OnceLock<&'static str>,
     reported_presentation: std::sync::atomic::AtomicBool,
     pub(crate) changed: tokio::sync::Notify,
+    #[cfg(target_os = "linux")]
+    fel_return: std::sync::Mutex<Option<PendingNativeFelReturn>>,
     rendered_fel: std::sync::Mutex<std::collections::BTreeMap<u64, NativeSplitFelReport>>,
+    hdr10_discontinuities: std::sync::Mutex<Hdr10Discontinuities>,
     #[cfg(target_os = "linux")]
     compare_prepared_head: bool,
     #[cfg(target_os = "linux")]
     resume_clock_required: bool,
+    #[cfg(target_os = "linux")]
+    native_cra_resume: Option<NativeCraResume>,
+    #[cfg(target_os = "linux")]
+    native_cra_refusal: std::sync::OnceLock<&'static str>,
     #[cfg(target_os = "linux")]
     pub(crate) source_clock: std::sync::OnceLock<RollingCopySourceClock>,
     #[cfg(target_os = "linux")]
@@ -1292,7 +1785,7 @@ impl NativeSplitInitIds {
         Ok(Self::from_pair(
             author.video.init(),
             author.audio_init(),
-            author.audio_facts.clone(),
+            author.audio_facts,
             Some(RollingSplitVideoFacts::of_native(author)?),
         ))
     }
@@ -1300,7 +1793,7 @@ impl NativeSplitInitIds {
     fn from_pair(
         video: &Init,
         audio: &Init,
-        facts: fmp4::AacSampleEntryFacts,
+        facts: SplitAudioFacts,
         video_facts: Option<RollingSplitVideoFacts>,
     ) -> Self {
         use sha2::Digest;
@@ -1344,7 +1837,47 @@ struct NativeSplitFelReport {
     object: String,
     incarnation_id: String,
     delivered: bool,
+    video_init: Option<String>,
     report: plurx_core::transcode::dv_processing::DvEffectiveProcessingReport,
+}
+
+#[derive(Default)]
+struct Hdr10Discontinuities {
+    first_retained: u64,
+    preceding: u64,
+    boundaries: std::collections::BTreeSet<u64>,
+}
+
+impl Hdr10Discontinuities {
+    #[cfg(any(test, target_os = "linux"))]
+    fn set(&mut self, index: u64, boundary: bool) {
+        if boundary {
+            self.boundaries.insert(index);
+        } else {
+            self.boundaries.remove(&index);
+        }
+    }
+
+    fn advance(&mut self, first: u64) {
+        if first <= self.first_retained || self.preceding == 0 && self.boundaries.is_empty() {
+            return;
+        }
+        self.first_retained = first;
+        let remaining = self.boundaries.split_off(&first);
+        self.preceding = self.preceding.saturating_add(self.boundaries.len() as u64);
+        self.boundaries = remaining;
+    }
+
+    fn window(&self, first: u64, last: u64) -> Option<(u64, std::collections::BTreeSet<u64>)> {
+        if last < first || first < self.first_retained {
+            return None;
+        }
+        let preceding = self
+            .preceding
+            .checked_add(self.boundaries.range(..first).count() as u64)?;
+        let retained = self.boundaries.range(first..=last).copied().collect();
+        Some((preceding, retained))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1359,6 +1892,28 @@ pub(crate) struct NativeSplitEntry {
     ordinary_video: Option<[u8; 32]>,
 }
 
+#[cfg(target_os = "linux")]
+struct PendingNativeFelReturn {
+    attempt: u64,
+    successor: u64,
+    control: crate::playback_control::RollingControlHandle,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct NativeFelReturnStage<'a> {
+    split: &'a NativeSplitInventory,
+    attempt: u64,
+    successor: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NativeFelReturnStage<'_> {
+    fn drop(&mut self) {
+        self.split
+            .clear_fel_return(self.successor, Some(self.attempt));
+    }
+}
+
 impl NativeSplitInventory {
     pub(crate) fn with_budget(ordinary_startup_estimate: u64, session_ceiling: u64) -> Self {
         Self {
@@ -1371,6 +1926,11 @@ impl NativeSplitInventory {
     /// Name the source audio stream the copy carries.
     pub(crate) fn with_audio_index(mut self, audio_index: Option<i64>) -> Self {
         self.audio_index = audio_index;
+        self
+    }
+
+    pub(crate) fn with_eac3_channels(mut self, channels: Option<u16>) -> Self {
+        self.eac3_channels = channels;
         self
     }
 
@@ -1392,6 +1952,9 @@ impl NativeSplitInventory {
     ) -> Result<Option<crate::transcode::RollingHlsLayout>, String> {
         use crate::transcode::RollingHlsLayout;
         if self.retry_muxed.get() == Some(&RollingMuxedRetry::TransportStream) {
+            if self.requires_split() {
+                return Err("rolling writer could not reproduce its split Resume".into());
+            }
             return Ok(None);
         }
         let layout = if let Some(ids) = self.active_ids() {
@@ -1444,6 +2007,36 @@ impl NativeSplitInventory {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn with_native_cra_resume(mut self, resume: Option<NativeCraResume>) -> Self {
+        self.native_cra_resume = resume;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refuse_native_cra(&self, reason: &'static str) -> bool {
+        if self.native_cra_resume.is_none() {
+            return false;
+        }
+        let _ = self.native_cra_refusal.set(reason);
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn native_cra_refused(&self) -> bool {
+        self.native_cra_refusal.get().is_some()
+    }
+
+    fn requires_split(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.native_cra_resume.is_some() {
+            return true;
+        }
+        self.expected_layout
+            .as_ref()
+            .is_some_and(crate::transcode::RollingHlsLayout::split)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn compare_prepared_head(mut self) -> Self {
         self.compare_prepared_head = true;
         self.prepared_head = std::sync::Mutex::new(PreparedNativeFelHead::Pending);
@@ -1460,12 +2053,23 @@ impl NativeSplitInventory {
 
     /// Verify the committed single-track object independently of open files
     /// for the ordinary mux or the other role.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) async fn open_splice_video(
         &self,
         dir: &std::path::Path,
         index: u64,
         format: &fmp4::video_splice::SpliceVideoFormat,
+    ) -> Result<fmp4::Fragment, String> {
+        self.open_splice_video_with_init(dir, index, format.init())
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn open_splice_video_with_init(
+        &self,
+        dir: &std::path::Path,
+        index: u64,
+        init: &Init,
     ) -> Result<fmp4::Fragment, String> {
         use sha2::Digest;
         let ids = self
@@ -1483,7 +2087,7 @@ impl NativeSplitInventory {
             return Err("native split video differs from its committed digest".into());
         }
         let mut reader = FragmentReader::new();
-        reader.push(&format.init().bytes);
+        reader.push(&init.bytes);
         let Some(Unit::Init(_)) = reader.next_unit().map_err(|error| error.to_string())? else {
             return Err("native split format lacks its init".into());
         };
@@ -1499,6 +2103,29 @@ impl NativeSplitInventory {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) async fn open_ordinary_hdr10_init(
+        &self,
+        dir: &std::path::Path,
+        ordinary_name: &str,
+    ) -> Result<Init, String> {
+        use sha2::Digest;
+        let ids = self.active_ids().ok_or("rolling split is not active")?;
+        let object = self.child_object("video", None, ordinary_name);
+        let bytes = tokio::fs::read(dir.join(object))
+            .await
+            .map_err(|error| error.to_string())?;
+        if hex::encode(sha2::Sha256::digest(&bytes)) != ids.video {
+            return Err("rolling HDR10 init differs from the published video identity".into());
+        }
+        let mut reader = FragmentReader::new();
+        reader.push(&bytes);
+        match reader.next_unit().map_err(|error| error.to_string())? {
+            Some(Unit::Init(init)) if reader.buffered() == 0 => Ok(init),
+            _ => Err("rolling HDR10 child has no complete initialization".into()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn observed_video(&self, index: u64, init: &NativeSplitInitIds) -> Option<[u8; 32]> {
         if self.init_ids.get()?.video != init.video {
             return None;
@@ -1508,6 +2135,68 @@ impl NativeSplitInventory {
             .expect("split inventory")
             .get(&index)?
             .ordinary_video
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_fel_return<'a>(
+        &'a self,
+        control: &crate::playback_control::RollingControlHandle,
+        attempt: u64,
+        successor: u64,
+    ) -> Option<NativeFelReturnStage<'a>> {
+        let mut pending = self.fel_return.lock().expect("split FEL return");
+        let ids = self.active_ids()?;
+        if control.current_producer_attempt() != attempt
+            || pending
+                .as_ref()
+                .is_some_and(|request| request.attempt == attempt)
+            || self.observed_video(successor, ids).is_some()
+        {
+            return None;
+        }
+        *pending = Some(PendingNativeFelReturn {
+            attempt,
+            successor,
+            control: control.clone(),
+        });
+        control.request_flow();
+        Some(NativeFelReturnStage {
+            split: self,
+            attempt,
+            successor,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unstaged_fel_return(&self, attempt: u64) -> Option<u64> {
+        let pending = self.fel_return.lock().expect("split FEL return");
+        let request = pending.as_ref()?;
+        let ids = self.active_ids()?;
+        (request.attempt == attempt && self.observed_video(request.successor, ids).is_none())
+            .then_some(request.successor)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clear_fel_return(&self, successor: u64, attempt: Option<u64>) {
+        let mut pending = self.fel_return.lock().expect("split FEL return");
+        if let Some(request) = pending.take_if(|request| {
+            request.successor == successor
+                && attempt.is_none_or(|attempt| request.attempt == attempt)
+        }) {
+            request.control.request_flow();
+        }
+    }
+
+    fn record_split_segment(&self, index: u64, entry: NativeSplitEntry) {
+        self.segments
+            .lock()
+            .expect("split inventory")
+            .insert(index, entry);
+        #[cfg(target_os = "linux")]
+        if entry.ordinary_video.is_some() {
+            self.clear_fel_return(index, None);
+        }
+        self.changed.notify_waiters();
     }
 
     #[cfg(target_os = "linux")]
@@ -1591,6 +2280,7 @@ impl NativeSplitInventory {
                     object: entry.object,
                     incarnation_id: incarnation.to_owned(),
                     delivered: false,
+                    video_init: None,
                     report: entry.report,
                 },
             )
@@ -1678,14 +2368,14 @@ impl NativeSplitInventory {
     /// layout itself stays undecided, so a resumed split keeps owning its FEL
     /// processing until the master chooses, exactly as before.
     #[cfg(target_os = "linux")]
-    pub(crate) fn decline_unselected(&self, reason: &'static str, session_id: &str) {
+    pub(crate) fn decline_unselected(&self, reason: &'static str, session: Option<&str>) {
         if self.chosen.get() == Some(&true) {
             return;
         }
         if self.declined.set(reason).is_ok() {
             tracing::info!(
                 target: "plurxd::copyseg",
-                session = %crate::transcode::session_log_id(session_id),
+                session = ?session,
                 reason,
                 "native split layout declined before selection"
             );
@@ -1716,6 +2406,21 @@ impl NativeSplitInventory {
         self.active_ids().is_some()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn owns_hdr10_picture_upgrade(&self) -> bool {
+        use plurx_core::transcode::split_master::VideoRange;
+        self.project_unprocessed
+            && self.active_ids().is_some_and(|ids| {
+                ids.video_facts.as_ref().is_some_and(|video| {
+                    video.range == VideoRange::Pq
+                        && (video.codec.starts_with("hvc1.")
+                            || self
+                                .committed_video_format()
+                                .is_some_and(|format| format.is_clear_hdr10()))
+                })
+            })
+    }
+
     pub(crate) fn writer_owns_layout(&self) -> bool {
         self.writer_owns_layout
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1727,12 +2432,21 @@ impl NativeSplitInventory {
         self
     }
 
+    pub(crate) fn with_hdr10_in_band(mut self, requested: bool) -> Self {
+        self.prefer_hdr10_in_band = requested;
+        self
+    }
+
     pub(crate) fn with_unprocessed_projection(mut self) -> Self {
         self.project_unprocessed = true;
         self.with_writer_layout()
     }
 
     pub(crate) fn allows_scalar(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.native_cra_resume.is_some() {
+            return false;
+        }
         !self.writer_owns_layout()
             || self.retry_muxed.get().is_some()
             || self.chosen.get() == Some(&false)
@@ -1756,7 +2470,10 @@ impl NativeSplitInventory {
         &self,
         output: RollingMuxedRetry,
     ) -> Result<(), String> {
-        if self.sealed_layout.get().is_some() || self.expected_layout.is_some() {
+        if self.sealed_layout.get().is_some()
+            || self.expected_layout.is_some()
+            || self.requires_split()
+        {
             return Err("a producer retry cannot replace an issued rolling generation".into());
         }
         self.writer_cancellation.cancel();
@@ -1821,29 +2538,80 @@ impl NativeSplitInventory {
         index: u64,
         attempt: u64,
         incarnation_id: String,
-        object: &str,
-        report: plurx_core::transcode::dv_processing::DvEffectiveProcessingReport,
-        bytes: i64,
+        prepared: PreparedNativeFelObject,
+        video_init: Option<String>,
     ) -> bool {
         let mut entries = self.rendered_fel.lock().expect("split FEL inventory");
         let std::collections::btree_map::Entry::Vacant(entry) = entries.entry(index) else {
             return false;
         };
+        let hdr10 = video_init.is_some();
         entry.insert(NativeSplitFelReport {
-            bytes,
+            bytes: prepared.bytes,
             attempt,
-            object: object.to_owned(),
+            object: prepared.object,
             incarnation_id,
             delivered: false,
-            report,
+            video_init,
+            report: prepared.report,
         });
+        if hdr10 {
+            let id = |sequence| {
+                entries
+                    .get(&sequence)
+                    .filter(|entry| entry.attempt == attempt)
+                    .and_then(|entry| entry.video_init.as_deref())
+            };
+            let mut discontinuities = self
+                .hdr10_discontinuities
+                .lock()
+                .expect("HDR10 video discontinuities");
+            discontinuities.set(index, index.checked_sub(1).and_then(id) != id(index));
+            if let Some(next) = index.checked_add(1) {
+                discontinuities.set(next, id(index) != id(next));
+            }
+        }
         true
+    }
+
+    pub(crate) fn hdr10_discontinuities(
+        &self,
+        first: u64,
+        last: u64,
+    ) -> Option<(u64, std::collections::BTreeSet<u64>)> {
+        self.hdr10_discontinuities
+            .lock()
+            .expect("HDR10 video discontinuities")
+            .window(first, last)
+    }
+
+    pub(crate) fn advance_hdr10_discontinuities(&self, first: u64) {
+        self.hdr10_discontinuities
+            .lock()
+            .expect("HDR10 video discontinuities")
+            .advance(first);
     }
 
     pub(crate) fn fel_object(&self, index: u64, attempt: u64) -> Option<String> {
         let entries = self.rendered_fel.lock().expect("split FEL inventory");
         let entry = entries.get(&index)?;
         (entry.attempt == attempt).then(|| entry.object.clone())
+    }
+
+    pub(crate) fn fel_video_init(&self, index: u64, attempt: u64) -> Option<String> {
+        let entries = self.rendered_fel.lock().expect("split FEL inventory");
+        let entry = entries
+            .get(&index)
+            .filter(|entry| entry.attempt == attempt)?;
+        entry.video_init.clone()
+    }
+
+    pub(crate) fn owns_fel_video_init(&self, init: &str, attempt: u64) -> bool {
+        self.rendered_fel
+            .lock()
+            .expect("split FEL inventory")
+            .values()
+            .any(|entry| entry.attempt == attempt && entry.video_init.as_deref() == Some(init))
     }
 
     pub(crate) fn mark_fel_delivered(&self, index: u64, attempt: u64) {
@@ -1926,6 +2694,11 @@ struct SessionDir {
     init_name: String,
     split_inventory: Option<std::sync::Arc<NativeSplitInventory>>,
     split_author: Option<RollingSplitAuthor>,
+    #[cfg(target_os = "linux")]
+    picture_clock: Option<CopyPicturePipe>,
+    /// The HDR10+ this copy or re-encode writes into each fragment before it
+    /// is segmented (E-3EDECE2CA6).
+    hdr10plus: Option<crate::hdr10plus_rolling::RollingHdr10Plus>,
     split_first_index: Option<u64>,
     pending_native_split: Option<PendingNativeSplit>,
     exclusive_native_split: bool,
@@ -2012,6 +2785,9 @@ impl SessionDir {
             init_name: "init.mp4".to_owned(),
             split_inventory: None,
             split_author: None,
+            #[cfg(target_os = "linux")]
+            picture_clock: None,
+            hdr10plus: None,
             split_first_index: None,
             pending_native_split: None,
             exclusive_native_split: false,
@@ -2419,24 +3195,36 @@ impl SessionDir {
             inventory
                 .writer_owns_layout
                 .store(true, std::sync::atomic::Ordering::Release);
-            let author = RollingSplitAuthor::new(init.clone(), inventory.project_unprocessed)
-                .and_then(|author| {
-                    let ids = match &author {
-                        RollingSplitAuthor::NativeFel(native) => NativeSplitInitIds::of(native)?,
-                        RollingSplitAuthor::Unprocessed(_) => {
-                            let (video, audio, audio_facts) = author.inits();
-                            NativeSplitInitIds::from_pair(
-                                video,
-                                audio,
-                                audio_facts,
-                                Some(RollingSplitVideoFacts::of(video)?),
-                            )
-                        }
-                    };
-                    Ok((author, ids))
-                });
+            let in_band = inventory.project_unprocessed
+                && (inventory.prefer_hdr10_in_band || inventory.requires_split());
+            // Reconstruct the in-band format on a takeover only when its
+            // video init exactly matches the previously issued identity.
+            let in_band_author = in_band
+                .then(|| {
+                    RollingSplitAuthor::new_unprocessed(init.clone(), inventory.eac3_channels, true)
+                        .and_then(|author| Ok((author.init_ids()?, author)))
+                        .ok()
+                        .filter(|(ids, _)| match &inventory.expected_layout {
+                            Some(crate::transcode::RollingHlsLayout::SplitV1 { video, .. }) => {
+                                video == &ids.video
+                            }
+                            _ => true,
+                        })
+                })
+                .flatten();
+            let author = in_band_author.map_or_else(
+                || {
+                    RollingSplitAuthor::new(
+                        init.clone(),
+                        inventory.project_unprocessed,
+                        inventory.eac3_channels,
+                    )
+                    .and_then(|author| Ok((author.init_ids()?, author)))
+                },
+                Ok,
+            );
             match author {
-                Ok((author, ids)) => {
+                Ok((ids, author)) => {
                     if let Some(crate::transcode::RollingHlsLayout::SplitV1 {
                         video,
                         audio,
@@ -2472,10 +3260,8 @@ impl SessionDir {
                             ));
                         }
                         #[cfg(target_os = "linux")]
-                        if let RollingSplitAuthor::NativeFel(native) = &author {
-                            let _ = inventory
-                                .video_format
-                                .set(std::sync::Arc::clone(&native.video));
+                        if let Some(format) = author.video_format() {
+                            let _ = inventory.video_format.set(std::sync::Arc::clone(format));
                         }
                         self.split_author = Some(author);
                         return Ok(());
@@ -2484,11 +3270,9 @@ impl SessionDir {
                     return Ok(());
                 }
                 Err(error) => {
-                    if inventory
-                        .expected_layout
-                        .as_ref()
-                        .is_some_and(crate::transcode::RollingHlsLayout::split)
-                    {
+                    #[cfg(target_os = "linux")]
+                    inventory.refuse_native_cra("native_cra_resume_init_unsplittable");
+                    if inventory.requires_split() {
                         return Err(std::io::Error::other(error));
                     }
                     inventory.settle("split_init_unsplittable");
@@ -2511,12 +3295,19 @@ impl SessionDir {
     }
 
     async fn fallback_native_split(&mut self) -> Result<(), PublishError> {
+        #[cfg(target_os = "linux")]
         if self.split_inventory.as_ref().is_some_and(|inventory| {
-            inventory
-                .expected_layout
-                .as_ref()
-                .is_some_and(crate::transcode::RollingHlsLayout::split)
+            inventory.refuse_native_cra("native_cra_resume_split_staging_refused")
         }) {
+            return Err(PublishError::Contract(
+                "unissued CRA Resume cannot keep its split layout".into(),
+            ));
+        }
+        if self
+            .split_inventory
+            .as_ref()
+            .is_some_and(|inventory| inventory.requires_split())
+        {
             return Err(PublishError::Contract(
                 "issued split rendition cannot fall back".into(),
             ));
@@ -2725,7 +3516,7 @@ impl SessionDir {
             .split_inventory
             .as_ref()
             .expect("split writer has inventory");
-        inventory.segments.lock().expect("split inventory").insert(
+        inventory.record_split_segment(
             published.index,
             NativeSplitEntry {
                 bytes: (media.audio.bytes.len()
@@ -2744,7 +3535,6 @@ impl SessionDir {
                 }),
             },
         );
-        inventory.changed.notify_waiters();
         Ok(Some(video_seconds))
     }
 
@@ -2884,27 +3674,6 @@ impl SessionDir {
     }
 }
 
-#[derive(Debug)]
-enum PublishError {
-    Io(std::io::Error),
-    Contract(String),
-}
-
-impl std::fmt::Display for PublishError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(error) => error.fmt(formatter),
-            Self::Contract(reason) => formatter.write_str(reason),
-        }
-    }
-}
-
-impl From<std::io::Error> for PublishError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
 /// Did this write fail because the session was torn down under us?
 ///
 /// Every teardown path removes the session directory (`Session::discard_dir`),
@@ -2925,6 +3694,202 @@ async fn session_directory_gone(dir: &Path) -> bool {
         tokio::fs::metadata(dir).await,
         Err(ref error) if session_gone(error)
     )
+}
+
+impl CopyPublicationSink for SessionDir {
+    fn first_media_sequence(&self) -> u64 {
+        self.first_media_sequence
+    }
+
+    #[cfg(target_os = "linux")]
+    fn validate_opening_init(&self, init: &Init) -> Result<(), &'static str> {
+        use sha2::Digest;
+        if let Some(split) = self.split_inventory.as_ref() {
+            if split.native_cra_resume.as_ref().is_some_and(|resume| {
+                resume.init_digest != <[u8; 32]>::from(sha2::Sha256::digest(&init.bytes))
+            }) {
+                let reason = "native_cra_resume_init_changed";
+                split.refuse_native_cra(reason);
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
+
+    async fn observe_first_fragment(
+        &mut self,
+        init: &Init,
+        fragment: &fmp4::Fragment,
+    ) -> Result<(), &'static str> {
+        let needs_hdr10plus_clock = self
+            .hdr10plus
+            .as_ref()
+            .is_some_and(|writer| writer.needs_clock());
+        #[cfg(target_os = "linux")]
+        let split = self.split_inventory.as_ref().filter(|split| {
+            split.resume_clock_required
+                || (split.project_unprocessed && self.picture_clock.is_some())
+        });
+        #[cfg(target_os = "linux")]
+        let opening = {
+            if split.is_none() && !needs_hdr10plus_clock {
+                return Ok(());
+            }
+            match self.picture_clock.take() {
+                Some(mut pipe) => Some(
+                    pipe.read_opening(init, fragment)
+                        .await
+                        .map(|records| (pipe, records)),
+                ),
+                None => None,
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(split) = split {
+            let clock = opening
+                .as_ref()
+                .map_or(Err("resume_clock_pipe_missing"), |opening| {
+                    opening.as_ref().map_err(|reason| *reason)
+                })
+                .and_then(|(pipe, records)| {
+                    pipe.bind_split_opening(
+                        init,
+                        fragment,
+                        records,
+                        split.native_cra_resume.as_ref(),
+                    )
+                });
+            match clock {
+                Ok(clock) => {
+                    if let (Some(resume), Some(opening)) =
+                        (split.native_cra_resume.as_ref(), clock.clock.cra_opening())
+                    {
+                        tracing::info!(
+                            target: "plurxd::copyseg",
+                            session = self.diagnostic_session.as_deref(),
+                            producer_attempt = clock.attempt,
+                            rasl_pictures = opening.rasl_pictures,
+                            media_origin_us = resume.media_origin_us,
+                            "native CRA Resume matched the prepublication audio and video opening"
+                        );
+                    }
+                    let _ = split.source_clock.set(clock);
+                }
+                Err(reason) if split.resume_clock_required => {
+                    if split.refuse_native_cra(reason) {
+                        return Err(reason);
+                    }
+                    split.decline_unselected(reason, self.diagnostic_session.as_deref());
+                    if split.writer_owns_layout() {
+                        split.settle(reason);
+                    }
+                    self.split_inventory = None;
+                }
+                Err(reason) => {
+                    tracing::debug!(
+                        target: "plurxd::copyseg", reason, session = self.diagnostic_session.as_deref(),
+                        "rolling split opened without a picture splice clock"
+                    );
+                }
+            }
+        }
+        if needs_hdr10plus_clock {
+            // Reuse a proved decode clock. A copy that cannot splice can still
+            // time HDR10+ on the same records, without consuming the pipe twice.
+            #[cfg(target_os = "linux")]
+            let bound = match self
+                .split_inventory
+                .as_ref()
+                .and_then(|split| split.source_clock.get())
+            {
+                Some(resume) => Ok(resume.clock.clone()),
+                None => opening
+                    .unwrap_or(Err("hdr10plus_clock_pipe_missing"))
+                    .and_then(|(_, records)| {
+                        fmp4::video_splice::observe_copy_picture_timing(fragment, init, &records)
+                            .map_err(|_| "resume_clock_mismatch")
+                    }),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let bound: Result<fmp4::video_splice::CopiedPictureClock, &'static str> = {
+                let _ = (init, fragment);
+                Err("hdr10plus_clock_unavailable_here")
+            };
+            let writer = self.hdr10plus.as_mut().expect("checked above");
+            match bound {
+                Ok(clock) => writer.bind(clock),
+                Err(reason) => writer.stop(reason),
+            }
+        }
+        Ok(())
+    }
+
+    fn rewrites_fragments(&self) -> bool {
+        self.hdr10plus.is_some()
+    }
+
+    async fn rewrite_fragment(&mut self, init: &Init, fragment: &mut fmp4::Fragment) {
+        if let Some(writer) = self.hdr10plus.as_mut() {
+            writer.write(fragment, init).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn observe_dv_enhancement_layer(
+        &mut self,
+        layer: plurx_core::transcode::dvconvert::EnhancementLayer,
+    ) -> Result<(), &'static str> {
+        if layer != plurx_core::transcode::dvconvert::EnhancementLayer::Full {
+            if let Some(split) = self.split_inventory.as_ref() {
+                let reason = "native_cra_resume_requires_full_enhancement_layer";
+                if split.refuse_native_cra(reason) {
+                    return Err(reason);
+                }
+                split.decline_unselected(
+                    "enhancement_layer_not_full",
+                    self.diagnostic_session.as_deref(),
+                );
+                if split.writer_owns_layout() {
+                    split.settle("enhancement_layer_not_full");
+                }
+            }
+            self.split_inventory = None;
+        }
+        Ok(())
+    }
+
+    async fn torn_down(&self) -> bool {
+        SessionDir::torn_down(self).await
+    }
+
+    async fn write_init(&mut self, init: &Init) -> std::io::Result<()> {
+        SessionDir::write_init(self, init).await
+    }
+
+    async fn write_segment(&mut self, published: &Published) -> Result<(), PublishError> {
+        let written = SessionDir::write_segment(self, published).await;
+        // Carriage is claimed only once a segment carrying it has landed.
+        if written.is_ok() {
+            if let Some(writer) = self.hdr10plus.as_mut() {
+                writer.published();
+            }
+        }
+        written
+    }
+
+    async fn write_endlist(&mut self) -> std::io::Result<()> {
+        SessionDir::write_endlist(self).await
+    }
+
+    fn started(&self) -> bool {
+        self.started
+    }
+
+    async fn verify_endlist(&self) -> std::io::Result<bool> {
+        Ok(tokio::fs::read_to_string(self.dir.join("index.m3u8"))
+            .await?
+            .ends_with("#EXT-X-ENDLIST\n"))
+    }
 }
 
 /// Read `src` to exhaustion, publishing segments into `dir`.
@@ -2985,13 +3950,14 @@ pub(crate) async fn run_observed<R: AsyncRead + Unpin>(
         None,
         None,
         None,
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)] // existing writer plus private optional retained owner
 pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
-    mut src: R,
+    src: R,
     dir: PathBuf,
     session_id: &str,
     limits: Limits,
@@ -3003,12 +3969,11 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     >,
     retained: Option<std::sync::Arc<crate::vodserve::retained::RollingCollection>>,
     split_inventory: Option<std::sync::Arc<NativeSplitInventory>>,
-    #[cfg(target_os = "linux")] mut picture_clock: Option<CopyPicturePipe>,
+    #[cfg(target_os = "linux")] picture_clock: Option<CopyPicturePipe>,
+    hdr10plus: Option<crate::hdr10plus_rolling::RollingHdr10Plus>,
     epoch: Option<&crate::transcode::SessionTakeoverStart>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
-    let strip_dolby_vision_record = video.leaves_a_stale_dolby_vision_record(source);
-    let retain_hevc_parameter_sets = video.retains_hevc_parameter_sets();
     match tokio::fs::metadata(&dir).await {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
@@ -3024,7 +3989,6 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
             };
         }
     }
-    let mut reader = FragmentReader::new();
     let mut out = SessionDir::new(dir, limits.publish_gate_secs, limits.target_seconds, grants);
     if let Some(epoch) = epoch {
         let Ok(first_media_sequence) = u64::try_from(epoch.media_sequence) else {
@@ -3039,601 +4003,24 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     out.retained = retained;
     out.split_inventory = split_inventory;
     out.diagnostic_session = Some(crate::transcode::session_log_id(session_id));
-    // Hold the initialization segment until the first video sample arrives.
-    // ffmpeg may put HDR10's static SEIs only in that sample; Apple needs the
-    // same records in hvcC before it will accept a PQ HLS variant.
-    let mut pending_init: Option<(Init, fmp4::CutPolicy)> = None;
-    let mut segmenter: Option<Segmenter> = None;
-    let mut guarded_dvh1_init: Option<Init> = None;
-    let mut converter: Option<crate::dvpipe::Converter> = None;
-    let mut buf = vec![0u8; READ_CHUNK];
-    let mut warned_memory = false;
-
-    loop {
-        if cancellation.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-            return Outcome::Cancelled(
-                segmenter
-                    .as_ref()
-                    .map_or_else(SegmentCounts::default, Segmenter::counts),
-            );
-        }
-        let n = match src.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                let counts = segmenter
-                    .as_ref()
-                    .map_or_else(SegmentCounts::default, Segmenter::counts);
-                if out.torn_down().await {
-                    tracing::debug!(session = %crate::transcode::session_log_id(session_id), "copy segmenter pipe closed after session teardown: {e}");
-                    return Outcome::Cancelled(counts);
-                }
-                return Outcome::ReaderFailed {
-                    reason: format!("reading the fragmented MP4 pipe: {e}"),
-                    counts,
-                };
-            }
-        };
-        reader.push(&buf[..n]);
-
-        loop {
-            if cancellation.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                return Outcome::Cancelled(
-                    segmenter
-                        .as_ref()
-                        .map_or_else(SegmentCounts::default, Segmenter::counts),
-                );
-            }
-            let unit = match reader.next_unit() {
-                Ok(Some(unit)) => unit,
-                Ok(None) => break,
-                Err(e) => {
-                    // The reader reports stream shape, never publication
-                    // policy. A local playlist file is not proof that any
-                    // response crossed actor authorization; conversely the
-                    // actor may already have published media before this
-                    // task observes the file. Preserve structural Unsupported
-                    // exactly and let the actor choose Retry or
-                    // RetainPublished from its ordered response state.
-                    if guarded_dvh1_init.is_some() {
-                        return Outcome::InvalidHevcConfiguration(e.to_string());
-                    }
-                    return match e {
-                        fmp4::Fmp4Error::Unsupported(reason) => Outcome::Unsupported(reason),
-                        error @ fmp4::Fmp4Error::MultipleHevcSampleEntries { .. } => {
-                            Outcome::Unsupported(error.to_string())
-                        }
-                        fmp4::Fmp4Error::Malformed(reason) => Outcome::ReaderFailed {
-                            reason: format!("parsing the fragmented MP4 stream: {reason}"),
-                            counts: segmenter
-                                .as_ref()
-                                .map_or_else(SegmentCounts::default, Segmenter::counts),
-                        },
-                    };
-                }
-            };
-            match unit {
-                Unit::Init(mut init) => {
-                    if guarded_dvh1_init.is_some() {
-                        return Outcome::InvalidHevcConfiguration(
-                            "rolling dvh1 decoder configuration changed after publication".into(),
-                        );
-                    }
-                    let Some(init_video) = init.video() else {
-                        return Outcome::Unsupported("the pipe's moov has no video track".into());
-                    };
-                    if init_video.codec.is_none() || init_video.nal_length_size == 0 {
-                        return Outcome::Unsupported(
-                            "the video track carries no hvcC/avcC to read keyframes with".into(),
-                        );
-                    }
-                    // A copy session maps exactly one video stream and at most
-                    // one audio stream, so anything else in the `moov` is
-                    // something ffmpeg added on its own — a chapter `text`
-                    // track is what it was the first time, and Safari refused
-                    // the stream over it while Chrome played on. Report the
-                    // shape exactly; the actor may use the known-playable
-                    // legacy muxer only while response publication still
-                    // permits a retry, and otherwise retains the admitted
-                    // timeline as a typed failure.
-                    if let Some(odd) = init.tracks.iter().find(|t| t.kind == TrackKind::Other) {
-                        return Outcome::Unsupported(format!(
-                            "the pipe declared a track this path never asked for \
-                             (id {}, timescale {})",
-                            odd.id, odd.timescale
-                        ));
-                    }
-                    let video_timescale = init_video.timescale;
-                    // FFmpeg 8 repeats one decoder configuration as a second
-                    // sample description (see the fmp4 function). Collapse it
-                    // here, before the converter and the record removal read
-                    // the init; a genuinely different second description is
-                    // left alone and refused below exactly as before.
-                    match fmp4::collapse_equivalent_hevc_sample_entries(&mut init) {
-                        Ok(0) => {}
-                        Ok(removed) => tracing::info!(
-                            session = %crate::transcode::session_log_id(session_id),
-                            removed,
-                            "collapsed repeated HEVC sample descriptions in the HLS init segment"
-                        ),
-                        Err(fmp4::Fmp4Error::Malformed(reason)) => {
-                            return Outcome::ReaderFailed {
-                                reason: format!("preparing the HLS init segment: {reason}"),
-                                counts: SegmentCounts::default(),
-                            };
-                        }
-                        Err(error) => {
-                            return Outcome::Unsupported(format!(
-                                "preparing the HLS init segment: {error}"
-                            ));
-                        }
-                    }
-                    // Legacy live copy has no exact source row clock. Keep
-                    // the historical v1 conversion even when F+ is enabled.
-                    if video.converts_dolby_vision() {
-                        match crate::dvpipe::Converter::for_init(&init) {
-                            Ok(ready) => converter = Some(ready),
-                            Err(refused) => {
-                                return Outcome::InvalidHevcConfiguration(format!(
-                                    "this stream cannot be converted: {refused}"
-                                ))
-                            }
-                        }
-                    }
-                    // This path builds its served init itself rather than
-                    // through `fmp4::promote_from`, so the removal the VOD
-                    // path gets from the stored promotion inputs has to be
-                    // asked for here too. It is the same defect either way:
-                    // `filter_units` took the Dolby Vision layers out by NAL
-                    // type and the DOVI side data the muxer wrote the record
-                    // from is not a NAL unit, so on an ffmpeg without
-                    // `dovi_rpu` the init declares Profile 7 with an
-                    // enhancement layer over a stream carrying neither.
-                    //
-                    // The removal fixes the `dby1` file-type brand itself, so
-                    // the sanitizer below is a no-op after it fires. It runs
-                    // anyway, for the sessions where `strip_dolby_vision_record`
-                    // is false and ffmpeg's own `dovi_rpu` filter emptied the
-                    // sample entry while movenc had already written the brand.
-                    if strip_dolby_vision_record {
-                        match fmp4::remove_dolby_vision_record(&mut init) {
-                            Ok(true) => tracing::info!(
-                                session = %crate::transcode::session_log_id(session_id),
-                                "removed the stale Dolby Vision record from the HLS init segment"
-                            ),
-                            Ok(false) => {}
-                            // Terminal, deliberately, and not `Unsupported`.
-                            //
-                            // `Unsupported` is the one classification the actor
-                            // may retry — `copy_retry_is_unsupported_only_and_\
-                            // successor_classifier_is_recipe_owned` in
-                            // `playback_control` pins that, and pins that
-                            // `InvalidConfiguration` fails outright instead.
-                            // The retry it permits is the legacy muxer, which
-                            // renders the same half-strip and writes its own
-                            // `init.mp4` with nothing to remove the record from
-                            // it. Reporting a failed removal that way would
-                            // hand the session to the path this removal exists
-                            // to keep it off: the viewer would get the stutter
-                            // silently instead of an error.
-                            //
-                            // This choice of variant is NOT pinned by a test,
-                            // and it is worth saying so rather than leaving a
-                            // reader to assume it is. Reaching it needs an init
-                            // that parses as an init and whose removal then
-                            // fails, and every corruption that makes
-                            // `shrink_box` refuse — a box size smaller than the
-                            // record it contains — is one `FragmentReader`
-                            // rejects first. The trigger is correspondingly
-                            // unlikely in production: the ancestors are movenc's
-                            // own `moov/trak/mdia/minf/stbl/stsd/hvc1`, all
-                            // 32-bit sized.
-                            Err(error) => {
-                                return Outcome::InvalidHevcConfiguration(format!(
-                                    "the stale Dolby Vision record could not be removed \
-                                     from the init: {error}"
-                                ))
-                            }
-                        }
-                    }
-                    sanitize_stale_dolby_brand(&mut init);
-                    let policy = fmp4::CutPolicy::new(
-                        limits.floor_seconds,
-                        limits.first_floor_seconds,
-                        limits.max_bytes,
-                        limits.max_seconds,
-                        video_timescale,
-                    )
-                    .with_strict_max_seconds(limits.target_seconds, video_timescale);
-                    pending_init = Some((init, policy));
-                }
-                Unit::Fragment(mut fragment) => {
-                    #[cfg(target_os = "linux")]
-                    if segmenter.is_none()
-                        && out
-                            .split_inventory
-                            .as_ref()
-                            .is_some_and(|split| split.resume_clock_required)
-                    {
-                        let clock = if let (Some(mut pipe), Some((init, _))) =
-                            (picture_clock.take(), pending_init.as_ref())
-                        {
-                            pipe.observe(init, &fragment).await
-                        } else {
-                            Err("resume_clock_pipe_missing")
-                        };
-                        match (clock, out.split_inventory.as_ref()) {
-                            (Ok(clock), Some(split)) => {
-                                let _ = split.source_clock.set(clock);
-                            }
-                            (outcome, split) => {
-                                if let (Err(reason), Some(split)) = (outcome, split) {
-                                    split.decline_unselected(reason, session_id);
-                                    if split.writer_owns_layout() {
-                                        split.settle(reason);
-                                    }
-                                }
-                                out.split_inventory = None;
-                            }
-                        }
-                    }
-                    if let Some(converter) = converter.as_mut() {
-                        let before = converter.report().source_profile;
-                        if let Err(refused) = converter.convert(&mut fragment) {
-                            return Outcome::ReaderFailed {
-                                reason: format!("this stream cannot be converted: {refused}"),
-                                counts: segmenter
-                                    .as_ref()
-                                    .map_or_else(SegmentCounts::default, Segmenter::counts),
-                            };
-                        }
-                        let report = converter.report();
-                        if segmenter.is_none() && report.rpus == 0 {
-                            return Outcome::InvalidHevcConfiguration(
-                                "this source is recorded as Dolby Vision Profile 7 but its first \
-                                 fragment carries no RPUs to convert"
-                                    .into(),
-                            );
-                        }
-                        if before.is_none() && report.source_profile.is_some() {
-                            #[cfg(target_os = "linux")]
-                            if report.enhancement_layer
-                                != plurx_core::transcode::dvconvert::EnhancementLayer::Full
-                            {
-                                if let Some(split) = out.split_inventory.as_ref() {
-                                    split.decline_unselected(
-                                        "enhancement_layer_not_full",
-                                        session_id,
-                                    );
-                                    if split.writer_owns_layout() {
-                                        split.settle("enhancement_layer_not_full");
-                                    }
-                                }
-                                out.split_inventory = None;
-                            }
-                            tracing::info!(
-                                session = %crate::transcode::session_log_id(session_id),
-                                source_profile = report.source_profile,
-                                enhancement_layer = ?report.enhancement_layer,
-                                "converting Dolby Vision to Profile 8.1: {}",
-                                report.enhancement_layer.reason()
-                            );
-                        }
-                    }
-                    if segmenter.is_none() {
-                        let Some((mut init, policy)) = pending_init.take() else {
-                            return Outcome::ReaderFailed {
-                                reason: "a fragment arrived before the moov".into(),
-                                counts: SegmentCounts::default(),
-                            };
-                        };
-                        // A rolling source has no whole-film stability proof.
-                        // Repair this muxer omission only with a strict per-sample
-                        // guard: matching definitions can be stripped; a later
-                        // contradiction terminates before its bytes are buffered.
-                        let guard_dvh1 = retain_hevc_parameter_sets
-                            && !fmp4::PromotionInputs::from_fragment(&fragment, &init)
-                                .dvh1_parameter_sets
-                                .is_empty();
-                        match fmp4::promote_hevc_parameter_sets(&mut init, &fragment) {
-                            Ok(true) => tracing::info!(
-                                session = %crate::transcode::session_log_id(session_id),
-                                "promoted in-band HEVC parameter sets into the HLS init segment"
-                            ),
-                            Ok(false) => {}
-                            Err(error) => {
-                                return hevc_promotion_failure(
-                                    error,
-                                    fmp4::validate_hevc_sample_entries(&init),
-                                );
-                            }
-                        }
-                        match fmp4::validate_hevc_sample_entries(&init) {
-                            Ok(fmp4::HevcSampleEntryLayout::Multiple { count }) => {
-                                return Outcome::Unsupported(format!(
-                                    "preparing the HLS init segment: {}",
-                                    fmp4::Fmp4Error::MultipleHevcSampleEntries { count }
-                                ));
-                            }
-                            Ok(_) => {}
-                            Err(error) => {
-                                return Outcome::InvalidHevcConfiguration(format!(
-                                    "validating the HEVC decoder configuration: {error}"
-                                ));
-                            }
-                        }
-                        match fmp4::promote_hdr10_static_metadata(&mut init, &fragment) {
-                            Ok(true) => tracing::info!(
-                                session = %crate::transcode::session_log_id(session_id),
-                                "promoted HDR10 static metadata into the HLS init segment"
-                            ),
-                            Ok(false) => {}
-                            Err(fmp4::Fmp4Error::Unsupported(reason)) => {
-                                return Outcome::Unsupported(format!(
-                                    "preparing the HLS init segment: {reason}"
-                                ));
-                            }
-                            Err(error @ fmp4::Fmp4Error::MultipleHevcSampleEntries { .. }) => {
-                                return Outcome::Unsupported(format!(
-                                    "preparing the HLS init segment: {error}"
-                                ));
-                            }
-                            Err(fmp4::Fmp4Error::Malformed(reason)) => {
-                                return Outcome::ReaderFailed {
-                                    reason: format!("preparing the HLS init segment: {reason}"),
-                                    counts: SegmentCounts::default(),
-                                };
-                            }
-                        }
-                        if video.converts_dolby_vision() {
-                            let record =
-                                match crate::fragindex::converted_dolby_vision_record(source) {
-                                    Ok(record) => record,
-                                    Err(reason) => {
-                                        return Outcome::InvalidHevcConfiguration(reason)
-                                    }
-                                };
-                            if let Err(error) = fmp4::set_dolby_vision_record(&mut init, &record) {
-                                return Outcome::InvalidHevcConfiguration(format!(
-                                    "writing the converted Dolby Vision record: {error}"
-                                ));
-                            }
-                        }
-                        if let Err(error) = fmp4::validate_hevc_decoder_configuration(&init) {
-                            return Outcome::InvalidHevcConfiguration(format!(
-                                "validating the HEVC decoder configuration: {error}"
-                            ));
-                        }
-                        if guard_dvh1 {
-                            if let Err(error) =
-                                fmp4::validate_rolling_dvh1_fragment(&init, &fragment)
-                            {
-                                return Outcome::InvalidHevcConfiguration(error.to_string());
-                            }
-                            guarded_dvh1_init = Some(init.clone());
-                            reader.reject_reinitialization();
-                        }
-                        if let Err(e) = out.write_init(&init).await {
-                            return if out.torn_down().await {
-                                Outcome::Cancelled(SegmentCounts::default())
-                            } else {
-                                Outcome::ReaderFailed {
-                                    reason: format!("writing init.mp4: {e}"),
-                                    counts: SegmentCounts::default(),
-                                }
-                            };
-                        }
-                        segmenter = Some(
-                            Segmenter::starting_at(init, policy, out.first_media_sequence)
-                                .retaining_hevc_parameter_sets(
-                                    retain_hevc_parameter_sets && !guard_dvh1,
-                                ),
-                        );
-                    }
-                    if let Some(init) = guarded_dvh1_init.as_ref() {
-                        if let Err(error) = fmp4::validate_rolling_dvh1_fragment(init, &fragment) {
-                            return Outcome::InvalidHevcConfiguration(error.to_string());
-                        }
-                    }
-                    let Some(seg) = segmenter.as_mut() else {
-                        unreachable!("the first fragment constructs the segmenter");
-                    };
-                    match seg.push(fragment) {
-                        Ok(Some(published)) => {
-                            if let Err(e) = out.write_segment(&published).await {
-                                if let PublishError::Contract(reason) = e {
-                                    return Outcome::Unsupported(reason);
-                                }
-                                return if out.torn_down().await {
-                                    tracing::debug!(
-                                        session = %crate::transcode::session_log_id(session_id),
-                                        "session directory went away mid-write; stopping"
-                                    );
-                                    Outcome::Cancelled(seg.counts())
-                                } else {
-                                    Outcome::ReaderFailed {
-                                        reason: format!("writing {}: {e}", published.name()),
-                                        counts: seg.counts(),
-                                    }
-                                };
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            return match e {
-                                fmp4::Fmp4Error::Unsupported(reason) => {
-                                    Outcome::Unsupported(reason)
-                                }
-                                error @ fmp4::Fmp4Error::MultipleHevcSampleEntries { .. } => {
-                                    Outcome::Unsupported(error.to_string())
-                                }
-                                fmp4::Fmp4Error::Malformed(reason) => Outcome::ReaderFailed {
-                                    reason: format!("merging a fragmented MP4 segment: {reason}"),
-                                    counts: seg.counts(),
-                                },
-                            };
-                        }
-                    }
-                    if !warned_memory {
-                        let held = seg.pending_bytes() + reader.buffered();
-                        if held > MEMORY_WARN_BYTES {
-                            warned_memory = true;
-                            tracing::warn!(
-                                session = %crate::transcode::session_log_id(session_id), held_bytes = held,
-                                "copy segmenter is holding more than a segment's worth of \
-                                 bytes; the byte ceiling should have cut before here"
-                            );
-                        }
-                    }
-                }
-                // ffmpeg's random-access index, written at EOF. It describes
-                // a file nobody will ever open; publishing it would append
-                // bytes to a segment that is already complete.
-                Unit::Trailer => {}
-            }
-        }
-    }
-
-    // A clean end is one where everything sent was consumed: either ffmpeg
-    // wrote its `mfra` trailer, or the pipe closed on a fragment boundary. A
-    // truncated fragment left in hand means the child was killed mid-write,
-    // and an ENDLIST there would tell the player the film ends early.
-    let complete = reader.saw_trailer() || reader.buffered() == 0;
-    if segmenter.is_none() && pending_init.is_some() {
-        return Outcome::ReaderFailed {
-            reason: "the pipe ended before its first media fragment".into(),
-            counts: SegmentCounts::default(),
-        };
-    }
-    finish(segmenter, &mut out, session_id, complete).await
-}
-
-/// Remove a Dolby Vision file-type claim after ffmpeg has removed the Dolby
-/// configuration and RPUs from the video sample entry.
-///
-/// ffmpeg 7.1's `dovi_rpu=strip=1` correctly removes `dvcC`/`dvvC` and the RPU
-/// NALs, but movenc has already copied `dby1` into `ftyp` by the time the
-/// bitstream filter's output parameters reach it. AVPlayer treats that as a
-/// contradictory initialization segment and fails the item immediately. The
-/// base layer is ordinary `hvc1` HDR10, so replace only the stale file-type
-/// brand with the ISO fragmented-MP4 brand already used by this muxer. A real
-/// Dolby Vision sample entry keeps its brand untouched.
-pub(crate) fn sanitize_stale_dolby_brand(init: &mut Init) -> bool {
-    if init.video().is_none_or(|video| video.dolby_vision_config) {
-        return false;
-    }
-
-    // The rewrite itself lives in `fmp4` because a second caller needs it:
-    // `remove_dolby_vision_record` creates this same contradiction when it
-    // deletes a record the muxer had written, and it has to fix the brand in
-    // the same call rather than depending on this one running again.
-    fmp4::replace_dolby_file_type_brand(&mut init.bytes)
-}
-
-async fn finish(
-    segmenter: Option<Segmenter>,
-    out: &mut SessionDir,
-    session_id: &str,
-    complete: bool,
-) -> Outcome {
-    let Some(mut seg) = segmenter else {
-        return Outcome::ReaderFailed {
-            reason: "the pipe ended before its moov arrived".into(),
-            counts: SegmentCounts::default(),
-        };
-    };
-    if !complete {
-        let counts = seg.counts();
-        return Outcome::ReaderFailed {
-            reason: "the fragmented MP4 pipe ended inside an incomplete unit".into(),
-            counts,
-        };
-    }
+    #[cfg(target_os = "linux")]
     {
-        // `#EXT-X-ENDLIST` says "this is the whole film". Only write it if the
-        // last segment actually landed — a playlist terminated one segment
-        // short of what was produced tells the player it has everything while
-        // the picture stops early, which is worse than a playlist that simply
-        // stops growing.
-        match seg.finish() {
-            Ok(published) => {
-                for segment in published {
-                    if let Err(e) = out.write_segment(&segment).await {
-                        if let PublishError::Contract(reason) = e {
-                            return Outcome::Unsupported(reason);
-                        }
-                        if out.torn_down().await {
-                            tracing::debug!(
-                                session = %crate::transcode::session_log_id(session_id),
-                                "session directory went away before the final segment; stopping"
-                            );
-                            return Outcome::Cancelled(seg.counts());
-                        }
-                        return Outcome::ReaderFailed {
-                            reason: format!("writing a final segment: {e}"),
-                            counts: seg.counts(),
-                        };
-                    }
-                }
-            }
-            Err(fmp4::Fmp4Error::Unsupported(reason)) => {
-                return Outcome::Unsupported(reason);
-            }
-            Err(error @ fmp4::Fmp4Error::MultipleHevcSampleEntries { .. }) => {
-                return Outcome::Unsupported(error.to_string());
-            }
-            Err(fmp4::Fmp4Error::Malformed(reason)) => {
-                return Outcome::ReaderFailed {
-                    reason: format!("merging the final segment: {reason}"),
-                    counts: seg.counts(),
-                };
-            }
-        }
-        if let Err(e) = out.write_endlist().await {
-            return if out.torn_down().await {
-                Outcome::Cancelled(seg.counts())
-            } else {
-                Outcome::ReaderFailed {
-                    reason: format!("writing the playlist end: {e}"),
-                    counts: seg.counts(),
-                }
-            };
-        }
-        if !out.started {
-            return Outcome::ReaderFailed {
-                reason: "the reader completed without publishing an ENDLIST".into(),
-                counts: seg.counts(),
-            };
-        }
-        let endlist = tokio::fs::read_to_string(out.dir.join("index.m3u8")).await;
-        match endlist {
-            Ok(text) if text.ends_with("#EXT-X-ENDLIST\n") => {}
-            Ok(_) => {
-                return Outcome::ReaderFailed {
-                    reason: "the final playlist did not end with ENDLIST".into(),
-                    counts: seg.counts(),
-                };
-            }
-            Err(e) => {
-                if out.torn_down().await {
-                    return Outcome::Cancelled(seg.counts());
-                }
-                return Outcome::ReaderFailed {
-                    reason: format!("verifying the final playlist: {e}"),
-                    counts: seg.counts(),
-                };
-            }
-        }
+        out.picture_clock = picture_clock;
     }
-    let counts = seg.counts();
-    if counts.segments == 0 {
-        return Outcome::ReaderFailed {
-            reason: "the pipe ended before a single segment".into(),
-            counts,
-        };
-    }
-    Outcome::Completed(counts)
+    out.hdr10plus = hdr10plus;
+    plurx_core::copy_segmenter::run_copy_pipe(
+        src,
+        &mut out,
+        &crate::transcode::session_log_id(session_id),
+        limits,
+        source,
+        video,
+        cancellation,
+    )
+    .await
 }
+
+pub(crate) use plurx_core::vod_generation::sanitize_stale_dolby_brand;
 
 /// The end-of-session line `scripts/perf-report` greps.
 ///
@@ -3680,6 +4067,76 @@ async fn blocking_reserved_write<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_fel_private_windows_fill_from_the_proved_rolling_cut() {
+        let grid = plurx_core::transcode::VodFrameGrid::new(24_000, 1_001)
+            .expect("exact movie frame grid");
+        let local = super::native_fel_windows(13, 144, grid, Some(3_072))
+            .expect("144 pictures at a non-grid rolling cut");
+        assert_eq!(
+            local
+                .iter()
+                .map(|entry| (entry.index, entry.start_ticks, entry.duration_ticks))
+                .collect::<Vec<_>>(),
+            [
+                (3_072, 13 * 1_001, 48 * 1_001),
+                (3_073, 61 * 1_001, 48 * 1_001),
+                (3_074, 109 * 1_001, 48 * 1_001),
+            ],
+        );
+        assert_eq!(
+            local.last().map(|entry| entry.end_ticks()),
+            Some(157 * 1_001)
+        );
+
+        let film_grid = super::native_fel_windows(13, 144, grid, None)
+            .expect("same pictures on the existing film grid");
+        assert_eq!(
+            film_grid
+                .iter()
+                .map(|entry| entry.duration_ticks)
+                .collect::<Vec<_>>(),
+            [35 * 1_001, 48 * 1_001, 48 * 1_001, 13 * 1_001],
+        );
+    }
+
+    #[test]
+    fn profile81_resume_windows_fit_one_helper_from_the_ordinary_cut() {
+        let grid = plurx_core::transcode::VodFrameGrid::new(24_000, 1_001)
+            .expect("exact movie frame grid");
+        let first = 1_884 * 48 + 26;
+        let entries = super::native_fel_windows(first, 154, grid, Some(19 * 256))
+            .expect("ordinary Resume segment");
+        assert_eq!(entries[0].start_ticks, first * 1_001);
+        assert_eq!(entries[3].end_ticks(), (first + 154) * 1_001);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.duration_ticks / 1_001)
+                .collect::<Vec<_>>(),
+            [48, 48, 48, 10],
+        );
+    }
+
+    #[test]
+    fn hdr10_discontinuity_sequence_survives_a_sliding_video_window() {
+        let mut clock = super::Hdr10Discontinuities::default();
+        clock.set(5, true);
+        clock.set(6, true);
+        // The next unpublished segment uses the same prepared init, so the
+        // return to the ordinary map moves from segment 6 to segment 7.
+        clock.set(6, false);
+        clock.set(7, true);
+        assert_eq!(clock.window(4, 8), Some((0, [5, 7].into())));
+        assert_eq!(clock.window(6, 8), Some((1, [7].into())));
+        assert_eq!(clock.window(4, 8), Some((0, [5, 7].into())));
+        clock.advance(6);
+        assert_eq!(clock.window(6, 8), Some((1, [7].into())));
+        clock.advance(8);
+        assert_eq!(clock.window(8, 9), Some((2, Default::default())));
+        assert!(clock.window(7, 8).is_none());
+    }
+
     #[test]
     fn split_layout_records_why_it_settled_on_the_ordinary_mux() {
         let uninitialized = super::NativeSplitInventory::with_budget(100, u64::MAX);
@@ -4203,6 +4660,89 @@ mod tests {
         assert!(
             refused.to_string().contains('8'),
             "the segment's RPUs must already declare Profile 8: {refused}"
+        );
+    }
+
+    /// The served session — `init.mp4` then every media segment in playlist
+    /// order — as one fragmented stream.
+    fn served_stream(dir: &Path) -> Vec<u8> {
+        let mut bytes = std::fs::read(dir.join("init.mp4")).expect("init.mp4");
+        let playlist = std::fs::read_to_string(dir.join("index.m3u8")).expect("index.m3u8");
+        let segments: Vec<&str> = playlist
+            .lines()
+            .filter(|line| line.ends_with(".m4s"))
+            .collect();
+        assert!(!segments.is_empty(), "a media segment");
+        for name in segments {
+            bytes.extend(std::fs::read(dir.join(name)).expect("segment"));
+        }
+        bytes
+    }
+
+    /// HLS copy, Dolby Vision preserved: every served sample's RPU carries
+    /// the source's extension blocks — the SYNTHETIC vector's L15, L18,
+    /// extended L11 and level 200 included — identical and in order.
+    #[tokio::test]
+    async fn an_hls_copy_session_keeps_every_extension_block() {
+        let source = plurx_core::testfixtures::synthetic_dv_vector("p81");
+        let dir = tempfile::tempdir().expect("scratch");
+        let outcome = run(
+            &source[..],
+            dir.path().to_path_buf(),
+            "test",
+            brisk(),
+            &hevc_source(Some("dolby_vision")),
+            plurx_core::transcode::CopyVideoOptions::new(true, true),
+            None,
+        )
+        .await;
+        assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+        let frames = plurx_core::testfixtures::assert_dv_blocks_kept(
+            "HLS copy",
+            &source,
+            &served_stream(dir.path()),
+            Some(0),
+            plurx_core::testfixtures::BlockKeeping::Every,
+        );
+        assert_eq!(
+            frames,
+            plurx_core::transcode::dv_ext_blocks::fmp4_frame_blocks(&source)
+                .expect("source")
+                .len(),
+            "every source frame is served"
+        );
+    }
+
+    /// A converting HLS session (Profile 7 FEL → 8.1) keeps the blocks it
+    /// has no reading for in every served RPU.
+    #[tokio::test]
+    async fn a_converting_hls_session_keeps_unread_extension_blocks() {
+        let source = plurx_core::testfixtures::synthetic_dv_vector("p7-fel");
+        let (media, video) = converting();
+        let dir = tempfile::tempdir().expect("scratch");
+        let outcome = run(
+            &source[..],
+            dir.path().to_path_buf(),
+            "test",
+            brisk(),
+            &media,
+            video,
+            None,
+        )
+        .await;
+        assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+        let frames = plurx_core::testfixtures::assert_dv_blocks_kept(
+            "HLS copy, converted to 8.1",
+            &source,
+            &served_stream(dir.path()),
+            Some(0),
+            plurx_core::testfixtures::BlockKeeping::Unread,
+        );
+        assert_eq!(
+            frames,
+            plurx_core::transcode::dv_ext_blocks::fmp4_frame_blocks(&source)
+                .expect("source")
+                .len()
         );
     }
 

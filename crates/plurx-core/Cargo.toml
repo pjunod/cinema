@@ -36,6 +36,7 @@ hiqlite-contract-tests = ["hiqlite-store"]
 scratch-fault-injection = []
 
 [dependencies]
+bytes = { workspace = true }
 hickory-proto = { version = "=0.26.3", default-features = false, features = ["std"] }
 tempfile = { workspace = true }
 dolby_vision = { workspace = true }
@@ -52,7 +53,7 @@ rustls = { version = "0.23", default-features = false, features = [
 ] }
 rusqlite = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 ipnet = { workspace = true }
 icu_normalizer = { workspace = true }
 thiserror = { workspace = true }
@@ -95,6 +96,10 @@ chacha20poly1305 = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 zeroize = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rayon = "1.12"
+wasmtime = { version = "=50.0.0", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Wdk_Foundation",
@@ -105,6 +110,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Storage_FileSystem",
   "Win32_System_IO",
   "Win32_System_JobObjects",
+  "Win32_System_ProcessStatus",
   "Win32_System_Threading",
 ] }
 
@@ -123,6 +129,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # statement rather than one per item. Tests only — resolver 2 keeps a
 # dev-dependency's features out of the shipped build.
 rusqlite = { workspace = true, features = ["trace"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+wat = "=1.261.0"
 
 [lints]
 workspace = true

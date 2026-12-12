@@ -278,14 +278,16 @@ pub(super) async fn try_spawn(
         )
         .await;
     });
-    tokio::spawn(on_writer_panic(task, move || {
-        record_failure(
-            &supervisor_shared,
-            &supervisor_rendition,
-            crate::playback_control::ProducerDecisionReason::ReaderFailed,
-            "indexed local range writer panicked".to_owned(),
-        );
-    }));
+    tokio::spawn(async move {
+        if task.await.is_err() {
+            record_failure(
+                &supervisor_shared,
+                &supervisor_rendition,
+                crate::playback_control::ProducerDecisionReason::ReaderFailed,
+                "indexed local range writer panicked".to_owned(),
+            );
+        }
+    });
     Ok(true)
 }
 
@@ -364,7 +366,7 @@ async fn supervise(
         )
     });
     let cancelled = retirement.is_cancelled();
-    let refusal = match (observed, outcome.as_ref()) {
+    let mut refusal = match (observed, outcome.as_ref()) {
         // A closed duplex is the generation having stopped; say why it did.
         (Err(Refusal::Downstream(_)), Some(Outcome::Failed(failure))) => {
             Some(Refusal::Generation(format!("{failure:?}")))
@@ -378,6 +380,9 @@ async fn supervise(
         ) if *last >= at => None,
         (Ok(()), outcome) => Some(Refusal::Verification(format!("{outcome:?}"))),
     };
+    if let Err(error) = rendition.dir.join_writes().await {
+        refusal.get_or_insert_with(|| Refusal::Generation(error.to_string()));
+    }
     if refusal.is_some() && !cancelled && current(&rendition, epoch) {
         // The driver is the only launcher. Decide before the exact slot
         // becomes available, so there is never a concurrent fallback spawn.
@@ -631,7 +636,7 @@ mod tests {
                     .expect("entry")
                     .is_materialized());
                 rendition.gen_epoch.fetch_add(1, AcqRel);
-                spawn_generation(&serve.shared, &rendition, at, None).await;
+                spawn_generation(&serve.shared, &rendition, at, None, None).await;
             }
             tokio::time::timeout(Duration::from_secs(90), async {
                 loop {

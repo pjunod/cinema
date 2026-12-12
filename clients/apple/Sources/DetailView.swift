@@ -239,33 +239,6 @@ private struct IOSWebMediaGlyph: View {
 }
 #endif
 
-/// How the version plays on each of the account's devices, as the server
-/// judged it. A fallback or a dropped enhancement layer carries the warning
-/// mark, so it is seen rather than hidden.
-struct PlaysOnList: View {
-    let file: MediaFile
-
-    var body: some View {
-        if let rows = file.playsOn, !rows.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Plays on").font(.caption).foregroundStyle(Palette.muted)
-                ForEach(rows) { row in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(row.deviceName).font(.callout)
-                        Spacer(minLength: 12)
-                        if row.isCaution {
-                            Label(row.label, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(Palette.muted)
-                        } else {
-                            Text(row.label).font(.callout)
-                        }
-                    }
-                }
-            }
-            .frame(maxWidth: EpisodeMediaInfoMetrics.maximumWidth, alignment: .leading)
-        }
-    }
-}
-
 /// The versions of a title as rows on the page rather than a menu: an iOS
 /// menu shows only the first line of a row, truncated after three lines, so
 /// each version's Dolby Vision line from the server was never seen there.
@@ -315,65 +288,60 @@ struct VersionChoiceList: View {
 }
 
 #if os(tvOS)
-/// The selected version's Dolby Vision line and how it plays on each device,
-/// in the quiet style of the cost notice above it: the tvOS hero has no media
-/// section, so this is where the facts the iOS Media section shows live.
-struct TVVersionDolbyVision: View {
+/// The selected version's facts for the tvOS hero, which has no media section:
+/// Video, Dolby Vision and File as labelled values in horizontal rows that fit a
+/// television, and the Picture row for this Apple TV. Flat, separated by
+/// hairlines; the Picture row is focusable so the Siri Remote can open its
+/// stages and press Prepare.
+struct TVVersionFacts: View {
     let file: MediaFile
+    let picture: PictureOutlook?
+    let preparing: Bool
+    let prepare: () -> Void
+    let openJob: (String) -> Void
 
     var body: some View {
-        let rows = file.playsOn ?? []
-        if file.dvFacts != nil || !rows.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                if let facts = file.dvFacts {
-                    Text("Dolby Vision · \(facts)").lineLimit(2)
-                }
-                ForEach(rows) { row in
-                    if row.isCaution {
-                        Label("\(row.deviceName) · \(row.label)", systemImage: "exclamationmark.triangle.fill").lineLimit(1)
-                    } else {
-                        Text("\(row.deviceName) · \(row.label)").lineLimit(1)
-                    }
-                }
+        let rows = TrackFacts.mediaFactRows(file)
+        let facts = rows.filter { $0.label != "File" }
+        let stored = rows.filter { $0.label == "File" }
+        VStack(alignment: .leading, spacing: 0) {
+            FactRowsView(rows: facts)
+            if let picture {
+                HairlineDivider()
+                PictureRowView(outlook: picture, busy: preparing, prepare: prepare, openJob: openJob)
+                    .padding(.vertical, FactMetrics.rowPadding)
             }
-            .font(.system(size: 22, weight: .medium))
-            .foregroundStyle(Palette.muted)
-            .frame(maxWidth: 1500, alignment: .leading)
+            if !stored.isEmpty {
+                HairlineDivider()
+                FactRowsView(rows: stored)
+            }
         }
+        .frame(maxWidth: 1500, alignment: .leading)
     }
 }
 #endif
 
-struct EpisodeMediaInfoRow: Equatable, Identifiable {
-    let label: String
-    let value: String
-
-    var id: String { label }
-}
+/// One labelled row of the item window's media facts.
+typealias EpisodeMediaInfoRow = TrackFacts.FactRow
 
 enum EpisodeMediaInfoMetrics {
     /// A technical value line should wrap before it turns into an iPad-wide
     /// ruler. Phones naturally use less than this through DetailBodyFrame.
     static let maximumWidth: CGFloat = 620
-    static let minimumLabelWidth: CGFloat = 48
 }
 
-struct EpisodeMediaInfoLabel: View {
-    let text: String
-
-    var body: some View {
-        Text(text)
-            .font(.system(.caption, design: .rounded).weight(.semibold))
-            .foregroundStyle(Palette.muted)
-            .fixedSize(horizontal: true, vertical: false)
-            .frame(minWidth: EpisodeMediaInfoMetrics.minimumLabelWidth, alignment: .leading)
-    }
-}
-
+/// The facts of one version as flat, hairline-separated rows of labelled
+/// values, with the Picture row for this device after the Dolby Vision row.
 struct EpisodeMediaInfoSection: View {
     let rows: [EpisodeMediaInfoRow]
+    var picture: PictureOutlook? = nil
+    var preparing = false
+    var prepare: () -> Void = {}
+    var openJob: (String) -> Void = { _ in }
 
     var body: some View {
+        let leading = rows.filter { $0.label == "Video" || $0.label == "Dolby Vision" }
+        let trailing = rows.filter { $0.label != "Video" && $0.label != "Dolby Vision" }
         VStack(alignment: .leading, spacing: 7) {
             Text("MEDIA INFO")
                 .font(.system(size: 10, weight: .bold, design: .rounded))
@@ -381,30 +349,18 @@ struct EpisodeMediaInfoSection: View {
                 .foregroundStyle(Palette.accent.opacity(0.9))
 
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                    if index > 0 {
-                        Divider().overlay(Palette.outline.opacity(0.5))
-                    }
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        EpisodeMediaInfoLabel(text: row.label)
-                        Text(row.value)
-                            .font(.system(.caption, design: .rounded))
-                            .foregroundStyle(Palette.onBg.opacity(0.82))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.vertical, 8)
-                    .accessibilityElement(children: .combine)
+                HairlineDivider()
+                FactRowsView(rows: leading)
+                if let picture {
+                    if !leading.isEmpty { HairlineDivider() }
+                    PictureRowView(outlook: picture, busy: preparing, prepare: prepare, openJob: openJob)
+                        .padding(.vertical, FactMetrics.rowPadding)
                 }
-            }
-            .padding(.horizontal, 11)
-            .background(
-                Palette.surfaceHi.opacity(0.66),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .stroke(Palette.outline.opacity(0.72), lineWidth: 0.75)
+                if !trailing.isEmpty {
+                    if !leading.isEmpty || picture != nil { HairlineDivider() }
+                    FactRowsView(rows: trailing)
+                }
+                HairlineDivider()
             }
         }
         .frame(maxWidth: EpisodeMediaInfoMetrics.maximumWidth, alignment: .leading)
@@ -535,6 +491,7 @@ struct PlayContext: Identifiable {
     /// default — including for the next episode autoplay hands over, which is
     /// how a choice stays confined to the playback it was made for.
     var selection: PrePlaySelection = .none
+    var initialCapabilities: CapabilitySnapshot? = nil
 }
 
 enum AudiobookTimeline {
@@ -705,6 +662,9 @@ struct DetailBodyFrame<Content: View>: View {
 /// container on iPhone, which is wider than a pushed navigation destination.
 struct DetailViewportFrame<Content: View>: View {
     @ViewBuilder let content: Content
+    /// Marquee's backdrop is full-bleed, so its page must not clip at the
+    /// safe area. False (the default clipping) for every other layout.
+    @Environment(\.marqueeTV) private var marqueeTV
 
     var body: some View {
         GeometryReader { viewport in
@@ -713,6 +673,7 @@ struct DetailViewportFrame<Content: View>: View {
                     .environment(\.detailViewportWidth, viewport.size.width)
                     .frame(width: viewport.size.width, alignment: .leading)
             }
+            .scrollClipDisabled(marqueeTV)
             .frame(width: viewport.size.width, height: viewport.size.height)
         }
     }
@@ -800,20 +761,35 @@ struct DetailView: View {
     /// choice made for one file is never spent on another's stream indices.
     @State private var pendingTrackSelection = PrePlaySelection.none
     @State private var pendingTrackSelectionFileId: Int?
+    @State private var trackChoiceRevision = 0
     @State private var selectedMediaFileID: Int?
+    /// This device's Picture row for one version, asked of `/picture` when the
+    /// item opens (and again after Prepare). Keyed by file so a stale answer for
+    /// another version is never shown.
+    @State private var picture: (fileId: Int, outlook: PictureOutlook)?
+    @State private var pictureBusy = false
+    /// Bumped after Prepare so the Picture task asks again and follows the
+    /// scan.
+    @State private var pictureTick = 0
+    /// The job whose "View job" sheet is open.
+    @State private var workJob: EnhancementJobRef?
     @State private var remoteChoiceTitle: String?
     @State private var remoteChoices: [RemoteChoice] = []
     @State private var remoteChoiceSource: RemoteOwnedChoiceSource?
+    /// The control the open pre-play panel returns to.
+    @State private var remoteChoiceOpener: String?
     @State private var aboutPresented = false
     /// A panel the More panel asked for, opened once More has gone.
     @State private var pendingDetailPanel: PendingDetailPanel?
-    private enum PendingDetailPanel { case about, version }
+    private enum PendingDetailPanel { case about, version, audio(fileId: Int), subtitles(fileId: Int) }
     #if os(iOS)
     @State private var downloadBusy = false
     @State private var reader: ReaderContext?
     @State private var offlineReader: OfflineBook?
     #endif
     #if os(tvOS)
+    /// Set on Marquee tvOS screens: no copy there is under 23 pt.
+    @Environment(\.marqueeTV) private var marqueeTV
     @FocusState private var tvFocusedAction: TVDetailFocus?
     @State private var tvDetailAuthorizationGeneration: UInt64?
     @State private var tvFullscreenTarget: PresentationTarget?
@@ -943,6 +919,26 @@ struct DetailView: View {
                 loadError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
         }
+        .task(id: PictureTaskKey(fileId: pictureTarget, tick: pictureTick)) {
+            guard let fileId = pictureTarget else { picture = nil; return }
+            await refreshPicture(fileId)
+            // Follow a running scan, as the web item page does, so the row
+            // moves from preparing to ready without a reopen.
+            while !Task.isCancelled, picture?.fileId == fileId, picture?.outlook.state == "preparing" {
+                try? await Task.sleep(for: .seconds(10))
+                guard !Task.isCancelled else { return }
+                await refreshPicture(fileId)
+            }
+        }
+        #if os(iOS)
+        .sheet(item: $workJob) { job in
+            EnhancementWorkView(jobId: job.id) { workJob = nil }.environmentObject(model)
+        }
+        #else
+        .fullScreenCover(item: $workJob) { job in
+            EnhancementWorkView(jobId: job.id) { workJob = nil }.environmentObject(model)
+        }
+        #endif
         .fullScreenCover(item: $play, onDismiss: {
             // Finishing an episode changes Continue Watching and Next Up, and
             // nothing else ever asked the server about it: leaving the player
@@ -1059,6 +1055,7 @@ struct DetailView: View {
         Binding(
             get: { trackSelection(for: file) },
             set: { chosen in
+                trackChoiceRevision &+= 1
                 pendingTrackSelection = chosen
                 pendingTrackSelectionFileId = file.id
             }
@@ -1080,8 +1077,13 @@ struct DetailView: View {
         if let file, detail.item.isPlayable, !detail.item.isBook {
             if position > 3000 { keys.append("detail:start-over") }
             #if os(tvOS)
-            if TrackFacts.audioRows(file).count > 1 { keys.append("detail:audio") }
-            if !TrackFacts.subtitleRows(file).isEmpty { keys.append("detail:subtitles") }
+            if model.layout == .marquee {
+                // Marquee folds audio, subtitles and version into one line.
+                if Self.marqueeHasSelection(file, files: detail.files ?? []) { keys.append("detail:selection") }
+            } else {
+                if TrackFacts.audioRows(file).count > 1 { keys.append("detail:audio") }
+                if !TrackFacts.subtitleRows(file).isEmpty { keys.append("detail:subtitles") }
+            }
             #endif
         }
         #if os(tvOS)
@@ -1119,6 +1121,7 @@ struct DetailView: View {
             }
         }
         remoteChoiceTitle = title
+        remoteChoiceOpener = opener
         remoteNavigation.openModal(scope: "item:\(itemId):preplay", opener: opener) {
             remoteChoiceTitle = nil; remoteChoices = []; remoteChoiceSource = nil
         }
@@ -1132,11 +1135,19 @@ struct DetailView: View {
         #if os(tvOS)
         switch pending {
         case .about: openAbout(opener: "detail:more")
-        case .version: if let detail { openPreplayVersions(detail, opener: "detail:more") }
+        case .version:
+            if let detail {
+                openPreplayVersions(detail, opener: model.layout == .marquee && remoteChoiceOpener == "detail:selection" ? "detail:selection" : "detail:more")
+            }
+        case .audio(let fileId), .subtitles(let fileId):
+            if let file = detail?.files?.first(where: { $0.id == fileId }) {
+                if case .audio = pending { openPreplayTracks(file, subtitles: false, opener: "detail:selection") }
+                else { openPreplayTracks(file, subtitles: true, opener: "detail:selection") }
+            }
         }
         #endif
     }
-    private func openPreplayTracks(_ file: MediaFile, subtitles: Bool) {
+    private func openPreplayTracks(_ file: MediaFile, subtitles: Bool, opener: String? = nil) {
         let binding = trackSelectionBinding(for: file)
         let selected = subtitles ? trackSelection(for: file).subtitleIndex : trackSelection(for: file).audioIndex
         let rows = subtitles ? TrackFacts.subtitleRows(file) : TrackFacts.audioRows(file)
@@ -1149,7 +1160,7 @@ struct DetailView: View {
         choices += rows.map { row in RemoteChoice(id: String(row.index), label: row.summary, selected: selected == row.index) {
             if subtitles { binding.wrappedValue.subtitleIndex = row.index } else { binding.wrappedValue.audioIndex = row.index }
         } }
-        showPreplayChoices(title: subtitles ? "Subtitles" : "Audio", opener: subtitles ? "detail:subtitles" : "detail:audio", choices: choices)
+        showPreplayChoices(title: subtitles ? "Subtitles" : "Audio", opener: opener ?? (subtitles ? "detail:subtitles" : "detail:audio"), choices: choices)
     }
     private func openPreplayVersions(_ detail: ItemDetail, opener: String = "detail:version") {
         showPreplayChoices(title: "Version", opener: opener, choices: (detail.files ?? []).map { file in
@@ -1218,12 +1229,91 @@ struct DetailView: View {
         }
     }
 
+    private struct PictureTaskKey: Hashable {
+        let fileId: Int?
+        let tick: Int
+    }
+
+    /// The version whose Picture row the window shows: a playable video file
+    /// that is available, the same one the media facts describe.
+    private var pictureTarget: Int? {
+        guard let detail, detail.item.isPlayable, !detail.item.isBook else { return nil }
+        let files = detail.files ?? []
+        let file = files.first(where: { $0.id == selectedMediaFileID })
+            ?? Self.playbackFile(in: detail, positionMs: detail.item.watch?.positionMs ?? 0)
+            ?? files.first
+        guard let file, file.videoCodec != nil, file.available != false else { return nil }
+        return file.id
+    }
+
+    private func pictureOutlook(for file: MediaFile) -> PictureOutlook? {
+        guard let picture, picture.fileId == file.id else { return nil }
+        return picture.outlook
+    }
+
+    /// Ask `/files/{id}/picture` for this device's Picture row. A failed or absent answer
+    /// hides the row; it is never a reason to block the window.
+    private func refreshPicture(_ fileId: Int) async {
+        let outlook = (try? await model.pictureOutlook(fileId: fileId)) ?? nil
+        guard !Task.isCancelled else { return }
+        picture = outlook.flatMap { $0.isShown ? (fileId, $0) : nil }
+    }
+
+    /// The one thing here that starts work: a one-time title-scan request.
+    /// Play never waits on it.
+    private func preparePicture(_ file: MediaFile) {
+        guard !pictureBusy else { return }
+        pictureBusy = true
+        actionError = nil
+        Task {
+            do {
+                try await model.requireAPI().prepareEnhancements(fileId: file.id)
+                pictureTick += 1
+            } catch {
+                actionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+            pictureBusy = false
+        }
+    }
+
     @ViewBuilder
     private func trackFacts(item: Item, file: MediaFile?) -> some View {
         if let file, item.isMovieOrEpisode || item.kind == "video" {
             VStack(alignment: .leading, spacing: 10) {
                 TrackFactsSection(file: file)
                 TrackChoiceCostNotice(file: file, selection: trackSelection(for: file))
+                if file.videoCodec != nil {
+                    let code = file.playbackDefaults?.subtitle?.preferredLanguage ?? "en"
+                    let language = Locale.current.localizedString(forLanguageCode: code) ?? code
+                    NavigationLink((file.subtitleStreams ?? []).contains(where: { $0.ai == true })
+                                   ? "Manage AI subtitles" : "Add \(language) subtitles") {
+                        AISubtitleItemView(file: file, audioIndex: trackSelection(for: file).audioIndex,
+                                          selectionRevision: { trackChoiceRevision }) { change in
+                            let prior = detail?.files?.first { $0.id == file.id } ?? file
+                            let before = prior.subtitleStreams ?? []
+                            let binding = trackSelectionBinding(for: prior)
+                            let chosen = binding.wrappedValue.subtitleIndex
+                            let provisional = change.selectedIndex(chosen, before: before, after: nil)
+                            if provisional != chosen { binding.wrappedValue.subtitleIndex = provisional }
+                            let revision = trackChoiceRevision
+                            guard let refreshed = try? await model.itemDetail(itemId),
+                                  let current = refreshed.files?.first(where: { $0.id == file.id }) else { return }
+                            // A manual choice during the read belongs to the catalog
+                            // still on screen. Preserve its identity if the new track
+                            // changed the order before the response arrived.
+                            let updated: Int?
+                            if revision == trackChoiceRevision {
+                                updated = change.selectedIndex(chosen, before: before, after: current.subtitleStreams ?? [])
+                            } else {
+                                let visible = detail?.files?.first { $0.id == file.id } ?? prior
+                                updated = ItemSubtitleChange.refresh.selectedIndex(binding.wrappedValue.subtitleIndex,
+                                    before: visible.subtitleStreams ?? [], after: current.subtitleStreams ?? [])
+                            }
+                            detail = refreshed
+                            if updated != binding.wrappedValue.subtitleIndex { binding.wrappedValue.subtitleIndex = updated }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1282,7 +1372,9 @@ struct DetailView: View {
     @ViewBuilder
     private func detailBody(_ detail: ItemDetail) -> some View {
         #if os(tvOS)
-        if Self.presentation(kind: detail.item.kind, compact: false) == .tvSeries {
+        if model.layout == .marquee {
+            marqueeTVContent(detail)
+        } else if Self.presentation(kind: detail.item.kind, compact: false) == .tvSeries {
             tvSeriesContent(detail)
         } else {
             tvPlayableContent(detail)
@@ -1292,6 +1384,8 @@ struct DetailView: View {
             kind: detail.item.kind,
             compact: horizontalSizeClass == .compact
         ) {
+        case .calm where model.layout == .marquee && horizontalSizeClass == .compact && !detail.item.isBook:
+            marqueePhoneContent(detail)
         case .calm:
             calmContent(detail)
         case .mobile:
@@ -1335,14 +1429,21 @@ struct DetailView: View {
                 if let actionError { Text(actionError).foregroundStyle(Palette.accent) }
                 if let file {
                     VStack(alignment: .leading, spacing: 16) {
+                        HairlineDivider()
                         Text("Media").font(.headline)
                         if files.count > 1 {
                             VersionChoiceList(files: files, selectedID: file.id) { selectedMediaFileID = $0 }
                         }
-                        ForEach(Self.episodeMediaInfoRows(file).filter { $0.label != "Audio" && $0.label != "File" }) { row in
-                            VStack(alignment: .leading, spacing: 4) { Text(row.label).font(.caption).foregroundStyle(Palette.muted); Text(row.value).font(.callout) }
+                        let facts = Self.episodeMediaInfoRows(file)
+                        VStack(alignment: .leading, spacing: 0) {
+                            FactRowsView(rows: facts.filter { $0.label == "Video" || $0.label == "Dolby Vision" })
+                            if let outlook = pictureOutlook(for: file) {
+                                HairlineDivider()
+                                PictureRowView(outlook: outlook, busy: pictureBusy, prepare: { preparePicture(file) },
+                                               openJob: { workJob = EnhancementJobRef(id: $0) })
+                                    .padding(.vertical, FactMetrics.rowPadding)
+                            }
                         }
-                        PlaysOnList(file: file)
                         CalmTrackList(file: file, selection: trackSelectionBinding(for: file), isSubtitle: false).id("audio-\(file.id)")
                         CalmTrackList(file: file, selection: trackSelectionBinding(for: file), isSubtitle: true).id("subtitles-\(file.id)")
                         TrackChoiceCostNotice(file: file, selection: trackSelection(for: file))
@@ -1355,10 +1456,10 @@ struct DetailView: View {
                             Text("Diagnostics").font(.caption).foregroundStyle(Palette.muted)
                             Text(file.videoCodec == nil ? "Media metadata has not been read yet." : "Media metadata available.").font(.callout)
                         }
-                        ForEach(Self.episodeMediaInfoRows(file).filter { $0.label == "File" }) { row in Text(row.value).font(.caption).foregroundStyle(Palette.muted) }
-                        if file.available == false { Text("This file is unavailable. Choose another version or check its library location.").foregroundStyle(Palette.accent) }
+                        FactRowsView(rows: facts.filter { $0.label == "File" })
+                        if file.available == false { Text(Self.unavailableFileNotice).foregroundStyle(Palette.accent) }
                     }
-                    .padding(18).background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.vertical, 8)
                 }
             }
             .padding(.top, 24).padding(.bottom, 32)
@@ -1753,7 +1854,9 @@ struct DetailView: View {
                     if let file, item.isPlayable, !item.isBook {
                         tvCostNotice(file)
                             .padding(.top, 14)
-                        TVVersionDolbyVision(file: file)
+                        TVVersionFacts(file: file, picture: pictureOutlook(for: file),
+                                       preparing: pictureBusy, prepare: { preparePicture(file) },
+                                       openJob: { workJob = EnhancementJobRef(id: $0) })
                             .padding(.top, 14)
                     }
 
@@ -2240,7 +2343,7 @@ struct DetailView: View {
             #endif
             Text([target.subtitle, target.title].compactMap { $0 }.joined(separator: " · "))
                 #if os(tvOS)
-                .font(.system(size: 22, weight: .medium))
+                .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
                 .lineLimit(1)
                 #else
                 .font(.subheadline)
@@ -2414,64 +2517,33 @@ struct DetailView: View {
         if item.kind == "episode", let file {
             let rows = Self.episodeMediaInfoRows(file)
             if !rows.isEmpty {
-                EpisodeMediaInfoSection(rows: rows)
-                    .padding(.top, 3)
+                EpisodeMediaInfoSection(
+                    rows: rows,
+                    picture: pictureOutlook(for: file),
+                    preparing: pictureBusy,
+                    prepare: { preparePicture(file) },
+                    openJob: { workJob = EnhancementJobRef(id: $0) }
+                )
+                .padding(.top, 3)
             }
         }
     }
 
+    /// Video, Dolby Vision, Audio and File as labelled values (never joined
+    /// strings). Video, Dolby Vision and File come from `TrackFacts`.
     static func episodeMediaInfoRows(_ file: MediaFile) -> [EpisodeMediaInfoRow] {
-        var rows: [EpisodeMediaInfoRow] = []
-        var video: [String] = []
-
-        if let codec = nonempty(file.videoCodec) {
-            video.append(tvCodecLabel(codec))
+        var rows = TrackFacts.mediaFactRows(file)
+        let audio = (file.audioStreams ?? []).compactMap { track -> TrackFacts.Fact? in
+            guard let sound = PlayerView.soundLabel(track) else { return nil }
+            let language = nonempty(track.language)
+            let label = language == nil || language?.lowercased() == "und"
+                ? "audio" : TrackFacts.languageName(language)
+            return TrackFacts.Fact(value: sound.accessibilityLabel, label: label)
         }
-        if let profile = nonempty(file.videoProfile) {
-            video.append(profile)
-        }
-        if let width = file.width, width > 0, let height = file.height, height > 0 {
-            video.append("\(width)×\(height)")
-        } else if let resolution = resolutionLabel(width: file.width, height: file.height) {
-            video.append(resolution)
-        }
-        if let format = nonempty(file.hdrFormat) {
-            video.append(format)
-        } else if let grade = DynamicRange.source(hdr: file.hdr, hdrFormat: nil) {
-            video.append(DynamicRange.longLabel(grade))
-        }
-        if let bitDepth = file.bitDepth, bitDepth > 0 {
-            video.append("\(bitDepth)-bit")
-        }
-        if let bitrate = mediaBitrateLabel(file.bitrate) {
-            video.append(bitrate)
-        }
-        if !video.isEmpty {
-            rows.append(EpisodeMediaInfoRow(label: "Video", value: video.joined(separator: " · ")))
-        }
-        if let facts = nonempty(file.dvFacts) {
-            rows.append(EpisodeMediaInfoRow(label: "Dolby Vision", value: facts))
-        }
-
-        let audio = (file.audioStreams ?? []).compactMap(audioDescription(_:))
         if !audio.isEmpty {
-            rows.append(EpisodeMediaInfoRow(label: "Audio", value: audio.joined(separator: " / ")))
+            let at = rows.firstIndex { $0.label == "File" } ?? rows.endIndex
+            rows.insert(EpisodeMediaInfoRow(label: "Audio", facts: audio), at: at)
         }
-
-        var storedFile: [String] = []
-        if let filename = nonempty(file.filename) {
-            storedFile.append(filename)
-        }
-        if let container = nonempty(file.container) {
-            storedFile.append(container.uppercased())
-        }
-        if let size = mediaFileSizeLabel(file.size) {
-            storedFile.append(size)
-        }
-        if !storedFile.isEmpty {
-            rows.append(EpisodeMediaInfoRow(label: "File", value: storedFile.joined(separator: " · ")))
-        }
-
         return rows
     }
 
@@ -2485,38 +2557,6 @@ struct DetailView: View {
         return tracks.first(where: {
             $0.title?.localizedCaseInsensitiveContains("atmos") == true
         }) ?? tracks.first(where: { $0.default }) ?? tracks.first
-    }
-
-    private static func audioDescription(_ track: AudioTrack) -> String? {
-        guard let sound = PlayerView.soundLabel(track) else { return nil }
-        let languageCode = nonempty(track.language)
-        let language = languageCode?.lowercased() == "und"
-            ? nil
-            : languageCode?.uppercased()
-        return [sound.accessibilityLabel, language]
-            .compactMap { $0 }
-            .joined(separator: " · ")
-    }
-
-    private static func mediaBitrateLabel(_ bitsPerSecond: Int?) -> String? {
-        guard let bitsPerSecond, bitsPerSecond > 0 else { return nil }
-        if bitsPerSecond >= 1_000_000 {
-            let megabits = Double(bitsPerSecond) / 1_000_000
-            return bitsPerSecond >= 10_000_000
-                ? String(format: "%.0f Mb/s", megabits)
-                : String(format: "%.1f Mb/s", megabits)
-        }
-        return "\(Int((Double(bitsPerSecond) / 1_000).rounded())) kb/s"
-    }
-
-    private static func mediaFileSizeLabel(_ bytes: Int?) -> String? {
-        guard let bytes, bytes > 0 else { return nil }
-        let gibibytes = Double(bytes) / 1_073_741_824
-        if gibibytes >= 1 {
-            return String(format: "%.1f GB", gibibytes)
-        }
-        let mebibytes = Double(bytes) / 1_048_576
-        return String(format: "%.1f MB", mebibytes)
     }
 
     static func itemMetadataBadges(
@@ -2652,7 +2692,7 @@ struct DetailView: View {
         #if os(tvOS)
         if let ratings = annotations?.ratings, !ratings.isEmpty {
             Text(ratings.map { "\(RatingFormat.name($0.source, short: true)) \(RatingFormat.text($0))" }.joined(separator: " · "))
-                .font(.system(size: 22, weight: .medium))
+                .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
                 .foregroundColor(Palette.muted)
                 .lineLimit(1)
                 .accessibilityLabel(ratings.map { RatingFormat.accessibility($0) }.joined(separator: ", "))
@@ -3342,3 +3382,331 @@ struct EpisodePlayAttempt {
         token = nil; itemID = nil
     }
 }
+
+extension DetailView {
+    /// Said wherever a chosen file cannot be played, on every layout.
+    static let unavailableFileNotice = "This file is unavailable. Choose another version or check its library location."
+}
+
+#if os(tvOS)
+// MARK: - Marquee (tv-detail.html; focus map on MarqueeTVDetailLayout)
+
+extension DetailView {
+    static func marqueeHasSelection(_ file: MediaFile, files: [MediaFile]) -> Bool {
+        TrackFacts.audioRows(file).count > 1 || !TrackFacts.subtitleRows(file).isEmpty || files.count > 1
+    }
+
+    static func marqueeVersionLabel(_ file: MediaFile, files: [MediaFile]) -> String {
+        let resolution = resolutionLabel(width: file.width, height: file.height) ?? "Version"
+        guard files.count > 1, let index = files.firstIndex(where: { $0.id == file.id }) else { return resolution }
+        return "\(resolution) · \(index + 1) of \(files.count)"
+    }
+
+    private func marqueeSelectionParts(_ file: MediaFile, files: [MediaFile]) -> [MarqueeSelectionPart] {
+        let chosen = trackSelection(for: file)
+        var parts = [
+            MarqueeSelectionPart(label: "Audio", value: TrackFacts.audioButtonValue(file, chosen: chosen.audioIndex)),
+            MarqueeSelectionPart(label: "Subtitles", value: TrackFacts.subtitleButtonValue(file, chosen: chosen.subtitleIndex))
+        ]
+        if files.count > 1 {
+            parts.append(MarqueeSelectionPart(label: "Version", value: Self.marqueeVersionLabel(file, files: files)))
+        }
+        return parts
+    }
+
+    /// One control, the existing pickers: a single applicable choice opens
+    /// directly; otherwise a short panel names each and opens the one chosen.
+    private func openMarqueeSelection(_ detail: ItemDetail, file: MediaFile) {
+        let files = detail.files ?? []
+        let audio = TrackFacts.audioRows(file).count > 1
+        let subtitles = !TrackFacts.subtitleRows(file).isEmpty
+        let versions = files.count > 1
+        switch (audio, subtitles, versions) {
+        case (true, false, false): openPreplayTracks(file, subtitles: false, opener: "detail:selection")
+        case (false, true, false): openPreplayTracks(file, subtitles: true, opener: "detail:selection")
+        case (false, false, true): openPreplayVersions(detail, opener: "detail:selection")
+        default:
+            let chosen = trackSelection(for: file)
+            var choices: [RemoteChoice] = []
+            if audio {
+                choices.append(RemoteChoice(id: "audio", label: "Audio", selected: false,
+                    detail: TrackFacts.audioButtonValue(file, chosen: chosen.audioIndex)) {
+                    pendingDetailPanel = .audio(fileId: file.id)
+                })
+            }
+            if subtitles {
+                choices.append(RemoteChoice(id: "subtitles", label: "Subtitles", selected: false,
+                    detail: TrackFacts.subtitleButtonValue(file, chosen: chosen.subtitleIndex)) {
+                    pendingDetailPanel = .subtitles(fileId: file.id)
+                })
+            }
+            if versions {
+                choices.append(RemoteChoice(id: "version", label: "Version", selected: false,
+                    detail: Self.marqueeVersionLabel(file, files: files)) {
+                    pendingDetailPanel = .version
+                })
+            }
+            showPreplayChoices(title: "Playback choices", opener: "detail:selection", choices: choices)
+        }
+    }
+
+    @ViewBuilder
+    func marqueeTVContent(_ detail: ItemDetail) -> some View {
+        let item = detail.item
+        let series = Self.presentation(kind: item.kind, compact: false) == .tvSeries
+        let files = detail.files ?? []
+        let resumeMs = item.watch?.positionMs ?? 0
+        let resumeFile = Self.playbackFile(in: detail, positionMs: resumeMs)
+        let durationMs = item.isAudiobook ? (item.runtimeMs ?? resumeFile?.durationMs) : (resumeFile?.durationMs ?? item.runtimeMs)
+        let nearlyDone = (durationMs ?? 0) > 0 && Double(resumeMs) > Double(durationMs ?? 0) * 0.95
+        let canResume = !series && resumeMs > 3000 && !nearlyDone
+        let file: MediaFile? = series ? nil
+            : (files.first(where: { $0.id == selectedMediaFileID }) ?? Self.playbackFile(in: detail, positionMs: canResume ? resumeMs : 0))
+        let badges = Self.tvPlayableBadges(item, file: file, durationMs: series ? nil : durationMs)
+        let preparation = series ? nil : tvStartupPreparation(
+            item: item, file: file, durationMs: durationMs ?? 0, resumeMs: resumeMs, canResume: canResume)
+        let progress: MarqueeProgress? = canResume && (durationMs ?? 0) > 0
+            ? MarqueeProgress(fraction: min(1, max(0, Double(resumeMs) / Double(durationMs ?? 1))),
+                              label: Self.tvTimeLeftLabel(positionMs: resumeMs, durationMs: durationMs ?? 0))
+            : nil
+
+        MarqueeTVDetailLayout(
+            eyebrow: series ? tvSeriesEyebrow(detail) : (item.kind == "episode" ? tvPlayableEyebrow(detail) : nil),
+            title: item.title,
+            metadata: series ? tvSeriesMeta(item, childCount: (detail.children ?? []).count)
+                : MarqueeQualityPills.metadataLine(from: badges),
+            pills: MarqueeQualityPills.pills(from: badges),
+            synopsis: item.overview,
+            progress: progress,
+            background: { MarqueeTVDetailBackdrop(path: item.backdrop ?? item.poster) },
+            actions: {
+                if series {
+                    if let seriesPlayback {
+                        seriesPlaybackButton(seriesPlayback).fixedSize()
+                    } else if resolvingSeries {
+                        ProgressView().tint(Palette.accent)
+                    }
+                } else if let file, item.isPlayable {
+                    resumeButton(item: item, file: file, durationMs: durationMs ?? 0,
+                                 resumeMs: resumeMs, canResume: canResume)
+                        .fixedSize()
+                    if canResume {
+                        startOverButton(item: item, file: file, durationMs: durationMs ?? 0).fixedSize()
+                    }
+                }
+                watchlistButton(item)
+                moreButton(detail)
+            },
+            selection: {
+                if let file, item.isPlayable, !item.isBook, Self.marqueeHasSelection(file, files: files) {
+                    MarqueeTVSelectionLine(parts: marqueeSelectionParts(file, files: files)) {
+                        openMarqueeSelection(detail, file: file)
+                    }
+                    .remoteControl("detail:selection", label: "Choose audio, subtitles and version") {
+                        openMarqueeSelection(detail, file: file)
+                    }
+                }
+            },
+            notice: {
+                // Owed before pressing Play, so on the first screen: an action
+                // error, an unplayable file, and the cost of the chosen tracks.
+                if let actionError, !actionError.isEmpty {
+                    Text(actionError)
+                        .font(.system(size: MarqueeTVMetrics.secondary))
+                        .foregroundStyle(Palette.accent)
+                        .lineLimit(2)
+                }
+                if let file, item.isPlayable, !item.isBook {
+                    if file.available == false {
+                        Text(Self.unavailableFileNotice)
+                            .font(.system(size: MarqueeTVMetrics.secondary))
+                            .foregroundStyle(Palette.accent)
+                            .lineLimit(2)
+                    }
+                    tvCostNotice(file)
+                }
+            },
+            rows: {
+                audiobookContents(detail)
+                if let editions = detail.editions, !editions.isEmpty {
+                    MediaRow(title: "Other editions", items: editions)
+                }
+                if let children = detail.children, !children.isEmpty {
+                    MediaRow(
+                        title: childrenHeading(item.kind),
+                        remoteShelf: "detail:children",
+                        items: children,
+                        style: Self.seriesChildStyle(for: item.kind),
+                        startingEpisodeID: startingEpisodeID,
+                        onPlayEpisode: playEpisodeFromSeason
+                    )
+                }
+            },
+            info: {
+                if let file, item.isPlayable, !item.isBook {
+                    let rows = TrackFacts.mediaFactRows(file)
+                    MarqueeTVInfoSection {
+                        // Read-only facts in one focusable block; the File row
+                        // joins them so nothing read-only sits after a control.
+                        FactRowsView(rows: rows.filter { $0.label != "File" })
+                        let stored = rows.filter { $0.label == "File" }
+                        if !stored.isEmpty {
+                            HairlineDivider()
+                            FactRowsView(rows: stored)
+                        }
+                        ratingsRow
+                    } controls: {
+                        if let picture = pictureOutlook(for: file) {
+                            PictureRowView(outlook: picture, busy: pictureBusy, prepare: { preparePicture(file) },
+                                           openJob: { workJob = EnhancementJobRef(id: $0) })
+                        }
+                        tagsSection(item)
+                    }
+                    .frame(maxWidth: 1500, alignment: .leading)
+                }
+            }
+        )
+        .padding(.bottom, 60)
+        .background {
+            if !series, model.displayAwareAuto, tvScenePhase == .active {
+                TVFullscreenTargetProbe { target in
+                    if tvFullscreenTarget != target { tvFullscreenTarget = target }
+                }
+            }
+        }
+        .task(id: preparation) {
+            await preparation?.run(using: model)
+        }
+    }
+}
+#endif
+
+#if os(iOS)
+// MARK: - Marquee iPhone item page (phone-detail.html)
+
+extension DetailView {
+    /// The file the Marquee phone page shows and plays: the same choice as
+    /// the calm page, including its last resort, the first file.
+    static func marqueePhoneFile(in detail: ItemDetail, selectedID: Int?) -> MediaFile? {
+        let files = detail.files ?? []
+        return files.first(where: { $0.id == selectedID })
+            ?? playbackFile(in: detail, positionMs: detail.item.watch?.positionMs ?? 0)
+            ?? files.first
+    }
+
+    /// The TV hierarchy in one column: artwork, title, one metadata line,
+    /// pills, a full-width accent Resume, the other actions, the track
+    /// choices, the synopsis, then media facts. Every control is the one the
+    /// calm page uses; only their order and the primary button differ.
+    func marqueePhoneContent(_ detail: ItemDetail) -> some View {
+        let item = detail.item
+        let files = detail.files ?? []
+        let file = Self.marqueePhoneFile(in: detail, selectedID: selectedMediaFileID)
+        let resume = item.watch?.watched == true ? 0 : (item.watch?.positionMs ?? 0)
+        let duration = file?.durationMs ?? item.runtimeMs ?? 0
+        let canResume = resume > 3000
+        let badges = Self.itemMetadataBadges(item, file: file, durationMs: duration, includeSeries: true)
+        return VStack(alignment: .leading, spacing: 0) {
+            AuthImage(path: item.backdrop ?? item.poster, contentMode: .fill)
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .clipped()
+                .overlay {
+                    LinearGradient(colors: [Palette.bg.opacity(0), Palette.bg], startPoint: .center, endPoint: .bottom)
+                }
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 16) {
+                if let ancestors = detail.ancestors, !ancestors.isEmpty { DetailBreadcrumb(ancestors: ancestors) }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(item.title)
+                        .font(.largeTitle.bold())
+                        .foregroundStyle(Palette.onBg)
+                        .fixedSize(horizontal: false, vertical: true)
+                    let metadata = MarqueeQualityPills.metadataLine(from: badges)
+                    if !metadata.isEmpty {
+                        Text(metadata).font(.subheadline).foregroundStyle(Palette.muted)
+                    }
+                    let pills = MarqueeQualityPills.pills(from: badges)
+                    if !pills.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            MarqueePillRow(pills: pills, fontSize: 13)
+                        }
+                    }
+                }
+                if let file, file.available != false, item.isPlayable {
+                    let action = {
+                        play = primaryPlayContext(item: item, file: file, durationMs: duration,
+                                                  resumeMs: resume, canResume: canResume)
+                    }
+                    Button(action: action) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "play.fill")
+                            Text(canResume ? "Resume" : "Play")
+                            if canResume {
+                                Text("· " + Self.compactRuntimeLabel(max(0, duration - resume)) + " left")
+                                    .fontWeight(.medium)
+                            }
+                        }
+                        .font(.headline)
+                        .foregroundStyle(Palette.onAccent)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                        .background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(canResume ? "Resume from \(formatTime(resume))" : "Play")
+                    .accessibilityIdentifier("marquee-primary-play")
+                    .remoteControl("detail:play", label: canResume ? "Resume" : "Play", activate: action)
+                } else if let file, file.available == false {
+                    // Where Play would be, so the viewer is told before anything else.
+                    Text(Self.unavailableFileNotice)
+                        .font(.callout)
+                        .foregroundStyle(Palette.accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("marquee-file-unavailable")
+                        .marqueeProbe("marquee-file-unavailable")
+                }
+                mobileSecondaryActions(detail, file: file, durationMs: duration, canResume: canResume)
+                listButtons(item)
+                trackChoiceRow(item: item, file: file)
+                if let actionError { Text(actionError).font(.callout).foregroundStyle(Palette.accent) }
+                if let overview = item.overview, !overview.isEmpty {
+                    Text(overview)
+                        .font(.body)
+                        .foregroundStyle(Palette.onBg.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ratingsRow
+                tagsSection(item)
+                if let file {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HairlineDivider()
+                        Text("Info").font(.headline).foregroundStyle(Palette.onBg)
+                        if files.count > 1 {
+                            VersionChoiceList(files: files, selectedID: file.id) { selectedMediaFileID = $0 }
+                        }
+                        TrackChoiceCostNotice(file: file, selection: trackSelection(for: file))
+                        FactRowsView(rows: Self.episodeMediaInfoRows(file))
+                        if let outlook = pictureOutlook(for: file) {
+                            PictureRowView(outlook: outlook, busy: pictureBusy, prepare: { preparePicture(file) },
+                                           openJob: { workJob = EnhancementJobRef(id: $0) })
+                        }
+                        // The calm page's Preparation and Diagnostics rows.
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Preparation").font(.caption).foregroundStyle(Palette.muted)
+                            Text(file.preparationSummary).font(.callout)
+                            if let reason = file.vodIndexRefusal { Text(reason).font(.caption).foregroundStyle(Palette.muted) }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Diagnostics").font(.caption).foregroundStyle(Palette.muted)
+                            Text(file.videoCodec == nil ? "Media metadata has not been read yet." : "Media metadata available.").font(.callout)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, screenHPad)
+            .padding(.bottom, 32)
+        }
+    }
+}
+#endif

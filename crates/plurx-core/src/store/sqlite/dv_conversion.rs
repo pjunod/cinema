@@ -1280,6 +1280,9 @@ mod tests {
         let connection = rusqlite::Connection::open(&path).expect("downgrade fixture");
         crate::queue_fixture::remove_jellyfin_compatibility_schema(&connection);
         crate::queue_fixture::remove_common_queue_schema(&connection);
+        // v43 predates the session columns and queue tables that the
+        // post-migration extensions guard; the reopen reinstalls them.
+        crate::queue_fixture::remove_empty_post_migration_extensions(&connection);
         connection
             .execute_batch(
                 "DROP TRIGGER IF EXISTS playback_settings_insert;
@@ -1794,6 +1797,50 @@ mod tests {
             // lease table and restores the v1 owners and replaced dependents.
             "CREATE TABLE source_leases",
             "UPDATE source_lease_schema SET version=3",
+            // v142–v144: the shared title rewind removes the three empty M7
+            // tables and the two outcome triggers before rewinding source leases.
+            "CREATE TABLE dv_m7_candidate_attempts_v1",
+            "CREATE TABLE dv_m7_title_outcomes_v1",
+            "CREATE TABLE dv_m7_rate_supersessions_v1",
+            // v145/v146 are reversed before the shared source-lease rewind.
+            "DROP VIEW dispatch_turn_translation_viewer",
+            "DROP TRIGGER subtitle_translation_capture_continuity",
+            // v147 restores the predecessor mutation trigger and drops only empty tables.
+            "CREATE TABLE subtitle_translation_finish_demands(",
+            // v148 replaces two lease definitions removed by the lease rewind.
+            "DROP TRIGGER IF EXISTS source_lease_resume_admission;",
+            // v149 adds the offline subtitle receipt column stripped above.
+            "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity",
+            // v150 repairs rolling AI settings. The shared rewind removes its bridge.
+            "The checked legacy settings bridge is installed by apply_migration_step",
+            // v151 adds the Prepare column and its index to the title demand
+            // table. The guarded title rewind removes the entire v4 extension.
+            "ADD COLUMN prepare_until_ms",
+            // v152 adds the access token extension; the source-tail rewind
+            // removes it while it is empty.
+            "CREATE TABLE IF NOT EXISTS access_tokens_schema",
+            // v153 replaces background_job_required_resources with the per-job
+            // view. The source-tail rewind steps its ordinal back and the lease
+            // rewind restores the published view by name.
+            "resource.value AS resource_key FROM background_jobs job",
+            // v154 adds the apply-path index extension; the source-tail rewind
+            // drops its three indexes and marker.
+            "CREATE TABLE IF NOT EXISTS apply_indexes_schema",
+            // v155 adds the terminal history sweep; the source-tail rewind
+            // drops its cursor and marker and restores the v67 trigger.
+            "CREATE TABLE IF NOT EXISTS analysis_history_sweep_schema",
+            // v156 replaces the F+ publish and prune triggers; the
+            // source-tail rewind restores the version-1 triggers and marker.
+            "INSERT INTO background_dv_refit_schema VALUES (1, 2)",
+            // v157 adds the provisional source proof columns; the source-tail
+            // rewind drops them while no local proof exists.
+            "ADD COLUMN promoted_sha256",
+            // v158 carries the whole retention rule in the history sweep; the
+            // source-tail rewind restores the version-1 trigger and marker.
+            "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)",
+            // v159 adds the Activity later-run indexes; the source-tail
+            // rewind drops both.
+            "CREATE INDEX IF NOT EXISTS background_jobs_later_run",
         ];
 
         assert!(

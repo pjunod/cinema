@@ -57,6 +57,14 @@ a doc split, a status move) still fail, with the fix printed under them. A
 session that never ran `make hooks` still meets the rules within a minute of
 opening its pull request, before any compiler job is allocated.
 
+PR workflows read the complete description from the runner-owned event file.
+They set `PR_BODY_FROM_EVENT=1`; paperwork and the regression-field validator
+require a valid `GITHUB_EVENT_PATH` with a string or null `pull_request.body`.
+This keeps large effort histories out of individual process environment values,
+which Linux limits separately from the total environment. Missing or malformed
+selected event data fails the check. Local `--body-file`, explicit `PR_BODY`
+and `--body` inputs keep their existing precedence; no fields are truncated.
+
 ## The rules
 
 `scripts/paperwork --list` prints this table from the script itself.
@@ -79,12 +87,16 @@ opening its pull request, before any compiler job is allocated.
 | Every `scripts/` Python file parses | `test_script_syntax` | fix the syntax error |
 | The cluster-facade census only tightens: no higher `CEILING` or pin, no new (file, class) pin, no wider `EXEMPT` or `NOT_CLUSTER`, no shorter name list; an unresolvable base fails under CI | `test_cluster_facade_ratchet` (against the PR's base) | ask `state.cluster` instead ([CLUSTER-FACADE-BUILD.md](../cluster/CLUSTER-FACADE-BUILD.md)) |
 | Docs stay under 40 KB; the shrink-only list only shrinks (running `*_LOG.md` logs, STATUS-HISTORY files, the project backlog and tool-maintained docs are outside it) | `test_doc_size_budget` | move a status doc's dated log into a sibling `*_LOG.md`, or split the doc; never add to the allowlist |
+| Every corrective commit keeps its evidence: `tests/client-fixes.toml` anchor rows (each commit anchored once, each anchor still in its file), `regressions.d` mappings, and the `Regression-Test:` lines on landing commits | `validation.history` via `start_history`/`check_history`, on the commit landing would make (HEAD merged into the base's tip), minus the base's own errors; run beside the other checks (~15 s) | `make history-check` prints each gap and its fix; an error the base already has is a note here, never a failure (main's landing check owns it) |
 | A new web file is registered everywhere; Developer cards graduate | `tests/web/asset-*.test.js`, `settings-sections.test.js` (only when web files changed) | file + `WEB_ASSETS` row + shell tag + [WEB-SHELL-LAYOUT.md](../clients/WEB-SHELL-LAYOUT.md) row, one commit |
 
-The corrective-history audit (`make history-check`; in the PR lane it fails
-only on the PR's own gaps, [CI-THROUGHPUT.md](CI-THROUGHPUT.md) §2a) and the
-operations suite (~110 s) stay in the preflight job. Paperwork is the subset
-that fails for a missing piece of bookkeeping rather than a behavior.
+The corrective-history audit is asked three times, each of a commit that
+cannot change under it ([CI-THROUGHPUT.md](CI-THROUGHPUT.md) §2a): here, on
+every push; by `scripts/land`, of the exact landing commit against the main
+it lands on; and on every push to `main` by the landing check, which audits
+main whole and fails on any error. The operations suite (~110 s) stays in
+the preflight job. Paperwork is the subset that fails for a missing piece of
+bookkeeping rather than a behavior.
 
 ## Batching is unaffected
 

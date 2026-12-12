@@ -1,3 +1,52 @@
+plurx-player (0.5.13-1) stonking; urgency=medium
+
+  * Use the server's speaker Atmos render for Dolby Vision HLS sessions on
+    ROG laptops when the session owner has one prepared, aligned to the
+    session's exact media origin.
+  * Keep the ordinary soundtrack when no render is available, the source
+    changes or the speaker route changes.
+
+ -- Claude <noreply@anthropic.com>  Thu, 10 Dec 2026 10:10:00 +0000
+
+plurx-player (0.5.12-1) stonking; urgency=medium
+
+  * Use prepared Atmos speaker renders automatically for compatible Direct
+    Play titles on ROG laptops.
+  * Keep the ordinary soundtrack when the render or speaker route changes.
+
+ -- Codex <noreply@openai.com>  Tue, 08 Dec 2026 22:24:52 -0500
+
+plurx-player (0.5.11-1) stonking; urgency=medium
+
+  * Recognize ranged PipeWire HDMI carrier rates for muxed TrueHD and DTS-HD MA.
+
+ -- Codex <noreply@openai.com>  Tue, 08 Dec 2026 13:07:53 -0500
+
+plurx-player (0.5.10-1) stonking; urgency=medium
+
+  * Preserve TrueHD and DTS-family audio in muxed HLS remux sessions for
+    single-soundtrack titles with the Cinema Jellyfin companion.
+  * Keep split playback for soundtrack switching, native Dolby Vision
+    conversion and servers that cannot supply the soundtrack in muxed HLS.
+
+ -- Codex <noreply@openai.com>  Wed, 02 Dec 2026 15:45:04 -0500
+
+plurx-player (0.5.9-1) stonking; urgency=medium
+
+  * Use the packaged Cinema Jellyfin runtime for normal playback when it is
+    installed, including playback started from the desktop menu or a link.
+  * Recommend installing the Cinema Jellyfin companion where available.
+
+ -- Codex <noreply@openai.com>  Mon, 30 Nov 2026 12:35:00 -0500
+
+plurx-player (0.5.8-1) stonking; urgency=medium
+
+  * Ship route-aware playback so a change between a passthrough receiver
+    and a PCM output can keep the current title, position and audio track.
+  * Keep playback responsive when the route monitor or mpv IPC fails.
+
+ -- Codex <noreply@openai.com>  Sun, 29 Nov 2026 20:09:00 -0500
+
 plurx-player (0.5.7-1) stonking; urgency=medium
 
   * Name the EL pill FEL or MEL from the renderer's own per-frame NLQ level

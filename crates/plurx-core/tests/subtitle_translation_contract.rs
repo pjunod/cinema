@@ -1,7 +1,7 @@
 //! The real SQLite bridge, schema migration and common queue execute together.
 use plurx_core::store::{
     background_jobs::{BackgroundJobStore, ClaimJob, ClaimOutcome, JobKind},
-    subtitle_translation::{SourceRevision, TranslationProfile},
+    subtitle_translation::{SourceProofKind, SourceRevision, TranslationProfile},
     subtitle_translation_mutation::{TranslationAction, TranslationMutation},
     SqliteStore,
 };
@@ -24,7 +24,7 @@ fn fixture() -> (tempfile::TempDir, SqliteStore, rusqlite::Connection) {
     let path = dir.path().join("store.db");
     let store = SqliteStore::open(&path).expect("real migration");
     let conn = rusqlite::Connection::open(path).expect("fixture connection");
-    conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1),(2,'viewer','hash',0); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]');INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}');INSERT INTO settings(key,value) VALUES('subtitles.translation.config.v1','{\"version\":1,\"enabled\":true}');").expect("catalog fixture");
+    conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1),(2,'viewer','hash',0); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]');INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}');INSERT INTO settings(key,value) VALUES('subtitles.translation.config.v1','{\"version\":1,\"enabled\":true}'); INSERT OR REPLACE INTO settings(key,value) VALUES('subtitles.ai.v1','{\"version\":1,\"download_match\":true,\"translate_text\":true,\"from_audio\":true,\"ahead_of_time\":false,\"who\":\"admins\",\"quality\":\"balanced\"}');").expect("catalog fixture");
     (dir, store, conn)
 }
 fn create(now: i64) -> TranslationMutation {
@@ -49,6 +49,7 @@ fn create(now: i64) -> TranslationMutation {
             position_ms: 0,
             playback_rate: 1.0,
             paused: false,
+            finish: false,
             continuity_id: None,
         },
     }
@@ -62,6 +63,169 @@ fn mutate(action: TranslationAction, now: i64) -> TranslationMutation {
         now_ms: now,
         action,
     }
+}
+
+#[tokio::test]
+async fn automatic_language_is_resolved_by_fenced_preparation_before_asset_publication() {
+    use plurx_core::store::{
+        subtitle_translation_publication::BindTranslationSource,
+        subtitle_translation_read::{TranslationQuery, TranslationRead},
+    };
+    let (_dir, store, _) = fixture();
+    let mut request = create(1000);
+    let TranslationAction::Create {
+        finish,
+        spoken_language,
+        ..
+    } = &mut request.action
+    else {
+        unreachable!()
+    };
+    *finish = true;
+    *spoken_language = "auto".into();
+    let receipt = store
+        .mutate_subtitle_translation(request)
+        .await
+        .expect("auto start");
+    let job = claim(
+        &store,
+        receipt["job_id"].as_str().expect("prepare job"),
+        JobKind::SubtitleTranslationPrepare,
+        1100,
+    )
+    .await;
+    let proof = BindTranslationSource {
+        token: job.token.clone().expect("attempt"),
+        source: job.supported_payload().expect("auto prepare"),
+        source_sha256: "c".repeat(64),
+        proof: SourceProofKind::Sha256,
+        content_sha256: None,
+        local_identity: "held-model-and-source".into(),
+        resolved_language: Some("en".into()),
+        now_ms: 1200,
+    };
+    assert!(store
+        .bind_translation_source(proof.clone())
+        .await
+        .expect("fenced source binding"));
+    assert!(store
+        .bind_translation_source(proof)
+        .await
+        .expect("exact retry"));
+    let rows = store
+        .read_subtitle_translation(TranslationRead {
+            user_id: 1,
+            now_ms: 1300,
+            query: TranslationQuery::Operation {
+                operation_id: receipt["operation_id"]
+                    .as_str()
+                    .expect("accepted operation ID")
+                    .into(),
+            },
+        })
+        .await
+        .expect("read the English operation");
+    assert_eq!(rows[0]["spoken_language"], "en");
+    assert_eq!(rows[0]["output_language"], "en");
+    assert_eq!(rows[0]["task"], "transcribe");
+    assert!(rows[0]["asset_id"].is_string());
+}
+
+#[tokio::test]
+async fn ai_intent_pins_the_route_and_viewer_release_is_scoped_to_its_playback() {
+    use plurx_core::store::ai_subtitles::{Intent, IntentAccess, IntentRoute, Viewer};
+    use plurx_core::store::subtitle_translation_read::{TranslationQuery, TranslationRead};
+    let (_dir, store, _) = fixture();
+    let mut request = create(1000);
+    let TranslationAction::Create { finish, .. } = &mut request.action else {
+        unreachable!()
+    };
+    *finish = true;
+    let recipe = prepared_from(&store, request).await;
+    let first = uuid::Uuid::new_v4().to_string();
+    let second = uuid::Uuid::new_v4().to_string();
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let initial = Intent {
+        id: uuid::Uuid::new_v4().to_string(),
+        digest: "f".repeat(64),
+        source: recipe.source.clone(),
+        route: IntentRoute::Audio,
+        track_index: 0,
+        language: None,
+        speech_profile_id: None,
+        playback_id: Some(first.clone()),
+        position_ms: 0,
+        issued_at_ms: 20_000,
+        producer_id: None,
+        stored_track_id: None,
+        text_input_sha256: None,
+    };
+    let reserved = store
+        .ai_subtitle_intent(
+            1,
+            20_000,
+            IntentAccess::Reserve {
+                request_id: request_id.clone(),
+                intent: initial.clone(),
+            },
+        )
+        .await
+        .expect("reserve subtitle intent")
+        .expect("reserved intent");
+    assert_eq!(reserved.route, IntentRoute::Audio);
+    let replayed = store
+        .ai_subtitle_intent(
+            1,
+            20_000,
+            IntentAccess::Reserve {
+                request_id: request_id.clone(),
+                intent: Intent {
+                    route: IntentRoute::Text,
+                    id: uuid::Uuid::new_v4().to_string(),
+                    ..initial.clone()
+                },
+            },
+        )
+        .await
+        .expect("read the existing subtitle intent")
+        .expect("original intent");
+    assert_eq!(replayed.id, initial.id);
+    assert_eq!(replayed.route, IntentRoute::Audio);
+    assert!(store
+        .ai_subtitle_intent(2, 20_000, IntentAccess::Operation { id: initial.id })
+        .await
+        .expect("check another account cannot read the intent")
+        .is_none());
+    let update = |playback_id: String, time, window| Viewer {
+        operation_id: recipe.operation_id.clone(),
+        playback_id,
+        user_id: 1,
+        now_ms: time,
+        window,
+    };
+    for playback in [&first, &second] {
+        assert!(store
+            .ai_subtitle_viewer(update(playback.clone(), 20_000, Some((0, 1.0))))
+            .await
+            .expect("join viewer demand"));
+    }
+    assert!(store
+        .ai_subtitle_viewer(update(first, 20_001, None))
+        .await
+        .expect("release the first viewer"));
+    let demands = store
+        .read_subtitle_translation(TranslationRead {
+            user_id: 0,
+            now_ms: 20_002,
+            query: TranslationQuery::LiveDemands {
+                operation_id: recipe.operation_id,
+                operation_epoch: recipe.operation_epoch,
+            },
+        })
+        .await
+        .expect("read remaining active viewers");
+    assert_eq!(demands.len(), 1);
+    assert_eq!(demands[0]["playback_id"], second);
 }
 #[tokio::test]
 async fn durable_preparation_stop_and_exact_replay_never_resurrect_work() {
@@ -391,6 +555,16 @@ async fn claim_on_boot(
     now: i64,
     boot_id: &str,
 ) -> plurx_core::store::background_jobs::BackgroundJob {
+    claim_as(store, id, kind, now, "worker", boot_id).await
+}
+async fn claim_as(
+    store: &SqliteStore,
+    id: &str,
+    kind: JobKind,
+    now: i64,
+    node_id: &str,
+    boot_id: &str,
+) -> plurx_core::store::background_jobs::BackgroundJob {
     let job = store
         .background_job(id)
         .await
@@ -400,7 +574,7 @@ async fn claim_on_boot(
         .claim_artifact_job(ClaimJob {
             job_id: id.into(),
             expected_revision: job.revision,
-            node_id: "worker".into(),
+            node_id: node_id.into(),
             boot_id: boot_id.into(),
             claim_id: uuid::Uuid::new_v4().to_string(),
             kind,
@@ -438,12 +612,15 @@ async fn source_bind_cannot_replace_same_epoch_bytes_and_retry_can_revive_verifi
     // with unchanged scanner metadata cannot change that epoch's asset binding.
     let a = "c".repeat(64);
     let b = "d".repeat(64);
-    conn.execute("INSERT INTO subtitle_translation_source_bindings VALUES(?1,1,'worker',?2,'held-A',?3,1050)",rusqlite::params![first["operation_id"].as_str().expect("root"),token.boot_id,a]).expect("accepted binding");
+    conn.execute("INSERT INTO subtitle_translation_source_bindings(operation_id,operation_epoch,node_id,boot_id,local_identity,source_sha256,verified_at_ms) VALUES(?1,1,'worker',?2,'held-A',?3,1050)",rusqlite::params![first["operation_id"].as_str().expect("root"),token.boot_id,a]).expect("accepted binding");
     assert!(!store
         .bind_translation_source(BindTranslationSource {
             token: token.clone(),
             source: source.clone(),
             source_sha256: b,
+            proof: SourceProofKind::Sha256,
+            content_sha256: None,
+            resolved_language: None,
             local_identity: "held-B".into(),
             now_ms: 1200
         })
@@ -454,6 +631,9 @@ async fn source_bind_cannot_replace_same_epoch_bytes_and_retry_can_revive_verifi
             token,
             source,
             source_sha256: a,
+            proof: SourceProofKind::Sha256,
+            content_sha256: None,
+            resolved_language: None,
             local_identity: "held-A".into(),
             now_ms: 1250
         })
@@ -515,6 +695,9 @@ async fn source_bind_cannot_replace_same_epoch_bytes_and_retry_can_revive_verifi
             token: job.token.expect("token"),
             source: serde_json::from_value(job.payload).expect("payload"),
             source_sha256: "c".repeat(64),
+            proof: SourceProofKind::Sha256,
+            content_sha256: None,
+            resolved_language: None,
             local_identity: "fresh-held-A".into(),
             now_ms: 1700
         })
@@ -523,9 +706,706 @@ async fn source_bind_cannot_replace_same_epoch_bytes_and_retry_can_revive_verifi
     assert_eq!(conn.query_row("SELECT count(*) FROM subtitle_translation_assets WHERE id=?1 AND retired_at_ms IS NULL",[asset],|r|r.get::<_,i64>(0)).expect("revived"),1);
 }
 
+#[tokio::test]
+async fn a_hard_failure_is_retryable_by_the_viewer_after_a_cooldown() {
+    // Regression: a prepare that failed with a non-retryable reason (here
+    // `decode_failed`) left its recipe resolving to the dead operation. Every
+    // later request for the same file was refused with `state_conflict`.
+    let (_dir, store, conn) = fixture();
+    let first = store
+        .mutate_subtitle_translation(create(1000))
+        .await
+        .expect("create");
+    let op = first["operation_id"]
+        .as_str()
+        .expect("operation")
+        .to_owned();
+    conn.execute(
+        "UPDATE background_jobs SET state='failed',last_error_code='decode_failed',updated_at_ms=2000 WHERE id=?1",
+        [first["job_id"].as_str().expect("prepare job")],
+    )
+    .expect("prepare fails");
+    let failed = |conn: &rusqlite::Connection| -> (String, String, i64, i64, i64) {
+        conn.query_row(
+            "SELECT state,coalesce(reason,''),retryable,operation_epoch,view_revision FROM subtitle_translation_operations WHERE id=?1",
+            [&op],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .expect("operation row")
+    };
+    let (state, reason, retryable, epoch, view) = failed(&conn);
+    assert_eq!(
+        (state.as_str(), reason.as_str(), retryable),
+        ("failed", "decode_failed", 0)
+    );
+    let retry = |epoch: i64, view: i64, now: i64| {
+        mutate(
+            TranslationAction::RetryOperation {
+                operation_id: op.clone(),
+                expected_operation_epoch: epoch,
+                expected_view_revision: view,
+                expected_state: "failed".into(),
+                playback_id: uuid::Uuid::new_v4().to_string(),
+                position_ms: 0,
+                playback_rate: 1.0,
+                paused: false,
+                continuity_id: None,
+            },
+            now,
+        )
+    };
+    let early = store
+        .mutate_subtitle_translation(retry(epoch, view, 30_000))
+        .await
+        .expect("early retry");
+    assert_eq!(early["outcome"], "retry_cooldown");
+    let accepted = store
+        .mutate_subtitle_translation(retry(epoch, view, 62_001))
+        .await
+        .expect("retry after cooldown");
+    assert_eq!(accepted["outcome"], "accepted");
+    assert_ne!(accepted["job_id"], first["job_id"]);
+    let (state, _, _, next_epoch, _) = failed(&conn);
+    assert_eq!(state, "checking_source");
+    assert_eq!(next_epoch, epoch + 1);
+
+    // A failure because the file changed is never retried: that revision is gone.
+    conn.execute("UPDATE files SET size=101 WHERE id=1", [])
+        .expect("source changes");
+    let (state, reason, _, epoch, view) = failed(&conn);
+    assert_eq!(
+        (state.as_str(), reason.as_str()),
+        ("failed", "source_changed")
+    );
+    let refused = store
+        .mutate_subtitle_translation(retry(epoch, view, 500_000))
+        .await
+        .expect("retry of changed source");
+    assert_eq!(refused["outcome"], "state_conflict");
+}
+
 async fn prepared(store: &SqliteStore) -> plurx_core::store::subtitle_translation::RangeRecipe {
     prepared_from(store, create(1000)).await
 }
+
+#[tokio::test]
+async fn vad_asset_identity_separates_producers_and_survives_retries() {
+    let (_dir, store, _) = fixture();
+    let mut recipe = prepared(&store).await;
+    let old = recipe.expected_asset_id().expect("legacy asset identity");
+    recipe.operation_id = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        recipe
+            .expected_asset_id()
+            .expect("same legacy asset identity"),
+        old,
+        "published legacy asset IDs stay readable"
+    );
+    for pipeline in ["translation-window-v2", "translation-window-v2-fast"] {
+        recipe.profile.pipeline_revision = pipeline.into();
+        let first = recipe
+            .expected_asset_id()
+            .expect("first VAD asset identity");
+        recipe.operation_epoch += 1;
+        assert_eq!(
+            recipe
+                .expected_asset_id()
+                .expect("VAD identity after retry"),
+            first
+        );
+        recipe.operation_id = uuid::Uuid::new_v4().to_string();
+        assert_ne!(
+            recipe
+                .expected_asset_id()
+                .expect("VAD identity for another producer"),
+            first
+        );
+    }
+}
+
+#[tokio::test]
+async fn finish_demand_publishes_each_core_after_the_viewer_leaves() {
+    use plurx_core::store::{
+        subtitle_translation_publication::{BindTranslationSource, PublishTranslationSegment},
+        subtitle_translation_read::{TranslationQuery, TranslationRead},
+        MediaStore,
+    };
+
+    let (_dir, store, connection) = fixture();
+    let mut request = create(1000);
+    let TranslationAction::Create { finish, .. } = &mut request.action else {
+        unreachable!()
+    };
+    *finish = true;
+    let mut recipe = prepared_from(&store, request).await;
+    let first_background_pass = 20_000;
+    let query = |now_ms, query| TranslationRead {
+        user_id: 0,
+        now_ms,
+        query,
+    };
+    assert!(store
+        .read_subtitle_translation(query(
+            first_background_pass,
+            TranslationQuery::LiveDemands {
+                operation_id: recipe.operation_id.clone(),
+                operation_epoch: recipe.operation_epoch,
+            }
+        ))
+        .await
+        .expect("viewer demands")
+        .is_empty());
+    assert_eq!(
+        store
+            .ai_subtitle_active_work(1, None, first_background_pass)
+            .await
+            .expect("count background work before completion"),
+        1
+    );
+    for core_index in 0..recipe.core_count() {
+        let now = first_background_pass + core_index * 10;
+        assert_eq!(
+            store
+                .next_translation_finish_core(&recipe.operation_id, recipe.operation_epoch, now)
+                .await
+                .expect("next finish core"),
+            Some((core_index, 0))
+        );
+        recipe.core_index = core_index;
+        let job = range_for_consumer(
+            &store,
+            &recipe,
+            &format!("finish-{core_index}"),
+            now,
+            "subtitle_translation_range",
+        )
+        .await;
+        assert!(range_interested(&store, &job.id, now + 2).await);
+        let captured: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM subtitle_translation_range_continuities WHERE job_id=?1",
+                [&job.id],
+                |row| row.get(0),
+            )
+            .expect("finish creates no viewer continuation");
+        assert_eq!(captured, 0);
+        assert!(store
+            .publish_translation_segment(PublishTranslationSegment {
+                token: job.token.clone().expect("token"),
+                source: job.supported_payload().expect("range"),
+                segment: draft(&recipe, job.fence, "Finished <caption>"),
+                now_ms: now + 3,
+            })
+            .await
+            .expect("durable finish publication"));
+    }
+    let operation = store
+        .read_subtitle_translation(query(
+            21_000,
+            TranslationQuery::Operation {
+                operation_id: recipe.operation_id.clone(),
+            },
+        ))
+        .await
+        .expect("completed operation");
+    assert_eq!(operation[0]["state"], "complete");
+    assert_eq!(
+        store
+            .ai_subtitle_active_work(1, None, 21_000)
+            .await
+            .expect("count background work after completion"),
+        0
+    );
+    let file = store
+        .get_file(1)
+        .await
+        .expect("read the completed file")
+        .expect("current file");
+    let caption = file.downloaded_subtitle(0).expect("completed stored track");
+    assert!(caption.vtt.contains("Finished &lt;caption&gt;"));
+    assert!(plurx_core::store::valid_downloaded_vtt(&caption.vtt));
+    assert!(caption
+        .transcription
+        .as_ref()
+        .expect("completed caption provenance")
+        .progressive_asset_id
+        .is_none());
+
+    // Deleting the stored track neither discards the cached cues nor lets
+    // maintenance immediately recreate the track. An explicit retry can
+    // rebind the same asset and restore the track from its accepted cores.
+    let track_id = caption.stable_id();
+    store
+        .delete_ai_subtitle_track(recipe.source.clone(), &track_id)
+        .await
+        .expect("delete AI track");
+    assert!(store
+        .ai_subtitle_excluded_from_schedule(recipe.source.clone())
+        .await
+        .expect("check automatic scheduling"));
+    assert!(store
+        .get_file(1)
+        .await
+        .expect("read the file after deletion")
+        .expect("file survives caption deletion")
+        .downloaded_subtitle(0)
+        .is_none());
+    let stopped = store
+        .read_subtitle_translation(query(
+            22_000,
+            TranslationQuery::Operation {
+                operation_id: recipe.operation_id.clone(),
+            },
+        ))
+        .await
+        .expect("deleted operation");
+    assert_eq!(stopped[0]["state"], "stopped");
+    assert_eq!(stopped[0]["reason"], "track_deleted");
+    let remaining: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM subtitle_translation_segments WHERE asset_id=?1",
+            [&recipe.asset_id],
+            |row| row.get(0),
+        )
+        .expect("retained segments");
+    assert_eq!(remaining, recipe.core_count());
+
+    let retry = store
+        .mutate_subtitle_translation(mutate(
+            TranslationAction::RetryOperation {
+                operation_id: recipe.operation_id.clone(),
+                expected_operation_epoch: recipe.operation_epoch,
+                expected_view_revision: stopped[0]["view_revision"]
+                    .as_str()
+                    .expect("stopped operation revision")
+                    .parse()
+                    .expect("numeric stopped operation revision"),
+                expected_state: "stopped".into(),
+                playback_id: String::new(),
+                position_ms: 0,
+                playback_rate: 1.0,
+                paused: false,
+                continuity_id: None,
+            },
+            22_000,
+        ))
+        .await
+        .expect("explicit retry");
+    assert_eq!(retry["outcome"], "accepted");
+    let preparation = claim(
+        &store,
+        retry["job_id"].as_str().expect("replacement prep"),
+        JobKind::SubtitleTranslationPrepare,
+        22_100,
+    )
+    .await;
+    assert!(store
+        .bind_translation_source(BindTranslationSource {
+            source: preparation.supported_payload().expect("closed producer"),
+            token: preparation.token.expect("fenced producer"),
+            source_sha256: recipe.source_sha256.clone(),
+            proof: SourceProofKind::Sha256,
+            content_sha256: None,
+            resolved_language: None,
+            local_identity: "owned-source".into(),
+            now_ms: 22_200,
+        })
+        .await
+        .expect("cached result republishes atomically"));
+    let refreshed = store
+        .get_file(1)
+        .await
+        .expect("read regenerated file")
+        .expect("current file after retry");
+    let restored = refreshed.downloaded_subtitle(0).expect("restored captions");
+    assert_eq!(restored.stable_id(), track_id);
+    assert_eq!(restored.vtt, caption.vtt);
+    store
+        .maintain_translation_cache(100_000_000)
+        .await
+        .expect("retire unused inline backing");
+    let metadata = store
+        .read_subtitle_translation(query(
+            100_000_001,
+            TranslationQuery::Operation {
+                operation_id: recipe.operation_id,
+            },
+        ))
+        .await
+        .expect("stored track survives cache retirement");
+    assert_eq!(metadata[0]["state"], "complete");
+    assert_eq!(metadata[0]["asset_id"], track_id);
+}
+
+#[tokio::test]
+async fn failed_finish_core_retries_within_budget_then_releases_the_viewer_slot() {
+    use plurx_core::store::{
+        background_jobs::{JobSettlement, SettleJob},
+        subtitle_translation_publication::PublishTranslationSegment,
+        subtitle_translation_read::{TranslationQuery, TranslationRead},
+    };
+    for (reason, attempts) in [("decode_failed", 1), ("inference_timeout", 3)] {
+        let (_dir, store, conn) = fixture();
+        set_ai_who(&conn, "everyone");
+        let mut request = create(1000);
+        request.user_id = 2;
+        let TranslationAction::Create { finish, .. } = &mut request.action else {
+            unreachable!()
+        };
+        *finish = true;
+        let mut recipe = prepared_from(&store, request).await;
+        let last = recipe.core_count() - 1;
+        let mut now = 20_000;
+        for core in 0..last {
+            recipe.core_index = core;
+            let job = range(&store, &recipe, &format!("finished-{core}"), now).await;
+            assert!(store
+                .publish_translation_segment(PublishTranslationSegment {
+                    source: job.supported_payload().expect("range"),
+                    token: job.token.expect("current claim"),
+                    segment: draft(&recipe, job.fence, "Available caption"),
+                    now_ms: now + 2,
+                })
+                .await
+                .expect("publish every other core"));
+            now += 10;
+        }
+        recipe.core_index = last;
+        for attempt in 1..=attempts {
+            let (index, _) = store
+                .next_translation_finish_core(&recipe.operation_id, recipe.operation_epoch, now)
+                .await
+                .expect("finish scheduling")
+                .expect("missing gap");
+            assert_eq!(index, last);
+            let job = range(&store, &recipe, &format!("failed-{attempt}"), now).await;
+            assert!(store
+                .settle_job(SettleJob {
+                    token: job.token.expect("current claim"),
+                    settlement: JobSettlement::Fail {
+                        error_code: reason.into()
+                    },
+                    now_ms: now + 2,
+                })
+                .await
+                .expect("record the range failure"));
+            assert_eq!(
+                store
+                    .next_translation_finish_core(
+                        &recipe.operation_id,
+                        recipe.operation_epoch,
+                        now + 3
+                    )
+                    .await
+                    .expect("reconcile the failed gap"),
+                None
+            );
+            now += 10;
+        }
+        assert_eq!(
+            store
+                .next_translation_finish_core(&recipe.operation_id, recipe.operation_epoch, now)
+                .await
+                .expect("finish scheduling after terminal failure"),
+            None
+        );
+        let operation = store
+            .read_subtitle_translation(TranslationRead {
+                user_id: 2,
+                now_ms: now,
+                query: TranslationQuery::Operation {
+                    operation_id: recipe.operation_id.clone(),
+                },
+            })
+            .await
+            .expect("terminal outcome");
+        assert_eq!(operation[0]["state"], "failed");
+        assert_eq!(operation[0]["reason"], reason);
+        assert_eq!(
+            store
+                .ai_subtitle_active_work(2, None, now)
+                .await
+                .expect("quota released"),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM subtitle_translation_segments",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .expect("count retained caption segments"),
+            last
+        );
+        // Reclaiming expired partial bytes must never resurrect a terminal finish.
+        store
+            .maintain_translation_cache(now + 86_400_001)
+            .await
+            .expect("retire old partial");
+        assert_eq!(
+            store
+                .ai_subtitle_active_work(2, None, now + 86_400_001)
+                .await
+                .expect("quota stays released"),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn four_hour_caption_over_the_inline_cap_retains_a_stored_track() {
+    use plurx_core::store::{
+        subtitle_translation_publication::PublishTranslationSegment,
+        subtitle_translation_read::{AcquireTranslationLease, TranslationQuery, TranslationRead},
+        MediaStore, MAX_DOWNLOADED_SUBTITLE_BYTES,
+    };
+
+    let (dir, store, mut conn) = fixture();
+    let mut request = create(1000);
+    let TranslationAction::Create {
+        finish,
+        duration_ms,
+        ..
+    } = &mut request.action
+    else {
+        unreachable!()
+    };
+    *finish = true;
+    *duration_ms = 4 * 60 * 60 * 1000;
+    let mut recipe = prepared_from(&store, request).await;
+    let text = "Spoken words. ".repeat(50);
+    let preceding_cores = recipe.core_count() - 1;
+    let tx = conn.transaction().expect("earlier published cores");
+    let mut accepted_bytes = 0;
+    for core_index in 0..preceding_cores {
+        recipe.core_index = core_index;
+        let segment = draft(&recipe, 1, &text);
+        let body = String::from_utf8(segment.canonical_body().expect("canonical segment body"))
+            .expect("decode canonical segment JSON");
+        accepted_bytes += i64::try_from(body.len()).expect("segment byte count fits storage");
+        tx.execute(
+            "INSERT INTO subtitle_translation_segments
+             (asset_id,core_index,segment_id,publication_id,digest,body,start_ms,end_ms,accepted_revision,created_at_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,3000)",
+            rusqlite::params![recipe.asset_id,core_index,segment.segment_id(),uuid::Uuid::new_v4().to_string(),
+                "d".repeat(64),body,segment.start_ms,segment.end_ms,core_index+1],
+        ).expect("accepted core");
+    }
+    tx.execute(
+        "UPDATE subtitle_translation_assets SET manifest_revision=?1,accepted_bytes=?2 WHERE id=?3",
+        rusqlite::params![preceding_cores, accepted_bytes, recipe.asset_id],
+    )
+    .expect("accepted manifest");
+    tx.commit().expect("fixture committed");
+
+    recipe.core_index = preceding_cores;
+    let job = range(&store, &recipe, "long-finish", 20_000).await;
+    assert!(store
+        .publish_translation_segment(PublishTranslationSegment {
+            token: job.token.clone().expect("token"),
+            source: job.supported_payload().expect("range"),
+            segment: draft(&recipe, job.fence, &text),
+            now_ms: 20_003,
+        })
+        .await
+        .expect("atomic completion"));
+    let inline: String = conn
+        .query_row(
+            "SELECT downloaded_subtitles FROM files WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("read inline subtitle storage");
+    assert_eq!(inline, "[]");
+
+    let reopened = SqliteStore::open(&dir.path().join("store.db")).expect("reopened catalog");
+    reopened
+        .maintain_translation_cache(90_000_000)
+        .await
+        .expect("idle cache sweep");
+    let file = reopened
+        .get_file(1)
+        .await
+        .expect("read the file after reopening")
+        .expect("file");
+    let caption = file
+        .downloaded_subtitle(0)
+        .expect("asset-backed stored track");
+    assert_eq!(caption.stable_id(), recipe.asset_id);
+    assert_eq!(
+        caption
+            .transcription
+            .as_ref()
+            .expect("stored progressive caption provenance")
+            .progressive_asset_id
+            .as_deref(),
+        Some(recipe.asset_id.as_str())
+    );
+    let rows = reopened
+        .read_subtitle_translation(TranslationRead {
+            user_id: 0,
+            now_ms: 90_001_000,
+            query: TranslationQuery::CompletedVtt {
+                asset_id: recipe.asset_id.clone(),
+                source: recipe.source.clone(),
+            },
+        })
+        .await
+        .expect("stored track VTT");
+    let vtt = rows[0].as_str().expect("WebVTT");
+    assert!(vtt.len() > MAX_DOWNLOADED_SUBTITLE_BYTES);
+    assert!(vtt.contains("03:59:30.000 -->"));
+
+    reopened
+        .acquire_translation_lease(AcquireTranslationLease {
+            user_id: 1,
+            asset_id: recipe.asset_id.clone(),
+            now_ms: 90_001_100,
+        })
+        .await
+        .expect("completed asset lease")
+        .expect("completed asset is readable");
+    conn.execute("UPDATE files SET mtime=mtime+1 WHERE id=1", [])
+        .expect("replace source revision");
+    reopened
+        .maintain_translation_cache(90_001_200)
+        .await
+        .expect("unlink stale stored track");
+    let remaining = |table| {
+        conn.query_row(
+            &format!("SELECT count(*) FROM {table} WHERE asset_id=?1"),
+            [&recipe.asset_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("retained subtitle rows")
+    };
+    assert_eq!(remaining("subtitle_translation_stored_tracks"), 0);
+    assert_eq!(
+        remaining("subtitle_translation_segments"),
+        recipe.core_count()
+    );
+    reopened
+        .maintain_translation_cache(90_032_000)
+        .await
+        .expect("collect expired unlinked segments");
+    assert_eq!(remaining("subtitle_translation_segments"), 0);
+}
+
+#[tokio::test]
+async fn scheduled_finish_needs_no_viewer_and_respects_the_saved_choice() {
+    let (_dir, store, conn) = fixture();
+    let mut request = create(1000);
+    request.user_id = 0;
+    let TranslationAction::Create {
+        finish,
+        playback_id,
+        ..
+    } = &mut request.action
+    else {
+        unreachable!()
+    };
+    *finish = true;
+    playback_id.clear();
+    assert_eq!(
+        store
+            .mutate_subtitle_translation(request.clone())
+            .await
+            .expect("request disabled scheduled work")["outcome"],
+        "disabled"
+    );
+    conn.execute(
+        "UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('true')) WHERE key='subtitles.ai.v1'",
+        [],
+    ).expect("enable ahead-of-time subtitles");
+    request.request_id = uuid::Uuid::new_v4().to_string();
+    let result = store
+        .mutate_subtitle_translation(request)
+        .await
+        .expect("scheduled start");
+    assert_eq!(result["outcome"], "accepted");
+    assert!(result["demand_id"].is_null());
+    let id = result["job_id"].as_str().expect("preparation job");
+    let job = store
+        .background_job(id)
+        .await
+        .expect("read scheduled preparation job")
+        .expect("scheduled preparation job exists");
+    assert_eq!(job.priority, 0);
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('false')) WHERE key='subtitles.ai.v1'", []).expect("change scheduled-work policy");
+    let refused = store
+        .claim_artifact_job(ClaimJob {
+            job_id: id.into(),
+            expected_revision: job.revision,
+            node_id: "worker".into(),
+            boot_id: "00000000-0000-4000-8000-000000000002".into(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::SubtitleTranslationPrepare,
+            payload_version: 1,
+            now_ms: 1099,
+            dispatched_at_ms: 1099,
+        })
+        .await
+        .expect("scheduled claim after disabling ahead of time");
+    assert!(!matches!(refused, ClaimOutcome::Claimed { .. }));
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('true')) WHERE key='subtitles.ai.v1'", []).expect("change scheduled-work policy");
+    assert_eq!(
+        claim(&store, id, JobKind::SubtitleTranslationPrepare, 1100)
+            .await
+            .priority,
+        0
+    );
+}
+#[tokio::test]
+async fn disabling_scheduled_work_fences_held_publish_until_an_explicit_finish_joins() {
+    use plurx_core::store::subtitle_translation_publication::PublishTranslationSegment;
+    let (_dir, store, conn) = fixture();
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('true')) WHERE key='subtitles.ai.v1'", []).expect("change scheduled-work policy");
+    let mut request = create(1000);
+    request.user_id = 0;
+    let TranslationAction::Create {
+        finish,
+        playback_id,
+        ..
+    } = &mut request.action
+    else {
+        unreachable!()
+    };
+    *finish = true;
+    playback_id.clear();
+    let recipe = prepared_from(&store, request.clone()).await;
+    let job = range(&store, &recipe, "scheduled-core", 1300).await;
+    let publication = PublishTranslationSegment {
+        token: job.token.clone().expect("held scheduled range"),
+        source: job.supported_payload().expect("scheduled range payload"),
+        segment: draft(&recipe, job.fence, "Explicit subtitle request"),
+        now_ms: 1400,
+    };
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('false')) WHERE key='subtitles.ai.v1'", []).expect("change scheduled-work policy");
+    assert!(!range_interested(&store, &job.id, 1400).await);
+    assert!(!store
+        .publish_translation_segment(publication.clone())
+        .await
+        .expect("fenced scheduled publication"));
+    request.user_id = 1;
+    request.request_id = uuid::Uuid::new_v4().to_string();
+    request.now_ms = 1401;
+    assert_eq!(
+        store
+            .mutate_subtitle_translation(request)
+            .await
+            .expect("explicit finish joins")["outcome"],
+        "accepted"
+    );
+    assert!(range_interested(&store, &job.id, 1402).await);
+    assert!(store
+        .publish_translation_segment(PublishTranslationSegment {
+            now_ms: 1402,
+            ..publication
+        })
+        .await
+        .expect("authorized finish publication"));
+}
+
 async fn prepared_from(
     store: &SqliteStore,
     initial: TranslationMutation,
@@ -571,6 +1451,7 @@ async fn prepared_from(
             source_mtime,
         },
         source_sha256: "c".repeat(64),
+        source_proof: SourceProofKind::Sha256,
         profile,
         audio_index,
         spoken_language,
@@ -583,6 +1464,9 @@ async fn prepared_from(
             token: job.token.expect("token"),
             source,
             source_sha256: recipe.source_sha256.clone(),
+            proof: SourceProofKind::Sha256,
+            content_sha256: None,
+            resolved_language: None,
             local_identity: "verified-held-source".into(),
             now_ms: 1200
         })
@@ -997,6 +1881,9 @@ async fn expired_preparation_and_existing_asset_can_acquire_fresh_owned_preparat
             token: owned.token.clone().expect("new boot claim"),
             source: owned.supported_payload().expect("owned payload"),
             source_sha256: recipe.source_sha256.clone(),
+            proof: SourceProofKind::Sha256,
+            content_sha256: None,
+            resolved_language: None,
             local_identity: "new-boot-held-source".into(),
             now_ms: 1800,
         })
@@ -1132,22 +2019,22 @@ async fn idle_cache_collection_preserves_live_read_lease_and_stop_tombstone() {
 }
 
 #[tokio::test]
-async fn translation_qualification_never_mints_unrun_generation_readiness() {
+async fn one_model_receipt_qualifies_and_legacy_translation_actions_publish_nothing() {
     use plurx_core::store::{
         background_jobs::{EnqueueJob, JobPayload, JobRequest},
-        background_jobs_transcription::{
-            ModelAction, PublishSubtitleModel, SubtitleModelReceipt, TranslationQualification,
-        },
+        background_jobs_transcription::{ModelAction, PublishSubtitleModel, SubtitleModelReceipt},
     };
-    let (_dir, store, conn) = fixture();
-    for (label, action, qualified) in [
+    for (label, action, legacy) in [
         ("translation", ModelAction::TranslationVerify, true),
         ("ordinary", ModelAction::Verify, false),
     ] {
+        // A rejected publication leaves the claim active. Give each action its
+        // own worker slot so both cases exercise publication.
+        let (_dir, store, conn) = fixture();
         let id = uuid::Uuid::new_v4().to_string();
         let selected = profile();
         let source = JobPayload::SubtitleModelOperation {
-            translation_profile: qualified.then_some(selected.clone()),
+            translation_profile: legacy.then_some(selected.clone()),
             action,
             model_id: "small".into(),
             catalog_revision: "catalog".into(),
@@ -1191,35 +2078,39 @@ async fn translation_qualification_never_mints_unrun_generation_readiness() {
             fence: token.fence,
             verified_at_ms: 1200,
         };
-        assert!(store
+        let published = store
             .publish_subtitle_model(PublishSubtitleModel {
                 token,
                 source,
                 receipt,
-                translation: qualified.then_some(TranslationQualification {
-                    profile: selected,
-                    self_test_sha256: "f".repeat(64)
-                }),
-                now_ms: 1200
+                now_ms: 1200,
             })
-            .await
-            .expect("publish"));
+            .await;
+        if legacy {
+            assert!(
+                published.is_err(),
+                "a legacy translation action publishes nothing"
+            );
+        } else {
+            assert!(published.expect("publish"));
+        }
         assert_eq!(
             conn.query_row(
                 "SELECT count(*) FROM subtitle_translation_capabilities",
                 [],
                 |r| r.get::<_, i64>(0)
             )
-            .expect("translation receipt"),
-            1
+            .expect("capability rows"),
+            0,
+            "no per-profile capability rows are written any more"
         );
         assert_eq!(
             store
                 .subtitle_model_receipts("worker")
                 .await
-                .expect("normal receipt")
+                .expect("model receipts")
                 .len(),
-            if qualified { 0 } else { 1 }
+            if legacy { 0 } else { 1 }
         );
     }
 }
@@ -1418,6 +2309,24 @@ async fn shared_grant_reads_reuse_fixed_lease_and_never_create_compute_authority
         .expect("lease")
         .remove(0);
     let id = lease["lease_id"].as_str().expect("ID").to_owned();
+    let other_asset = "a".repeat(64);
+    for query in [
+        Q::Lease {
+            asset_id: other_asset.clone(),
+            lease_id: id.clone(),
+        },
+        Q::Window {
+            asset_id: other_asset,
+            lease_id: id.clone(),
+            position_ms: 0,
+        },
+    ] {
+        assert!(store
+            .read_shared_captions(read(principal.clone(), query, 1800))
+            .await
+            .expect("asset-scoped shared read")
+            .is_empty());
+    }
     for seek in 0..300_i64 {
         let reused = store
             .read_shared_captions(read(
@@ -1882,6 +2791,9 @@ async fn final_readable_core_completes_without_gaps_or_loser_downgrade_and_cache
             token: prep.token.clone().expect("new claim"),
             source: prep.supported_payload().expect("new preparation"),
             source_sha256: recipe.source_sha256.clone(),
+            proof: SourceProofKind::Sha256,
+            content_sha256: None,
+            resolved_language: None,
             local_identity: "fresh owned source attestation".into(),
             now_ms: 2800
         })
@@ -2500,4 +3412,1268 @@ async fn late_create_upsert_never_revives_old_out_of_window_continuity_grant() {
 #[tokio::test]
 async fn continuity_uuid_aba_never_revives_an_already_withdrawn_attempt_grant() {
     withdrawn_continuity_never_revives_case(false, true).await;
+}
+
+fn set_ai_who(conn: &rusqlite::Connection, who: &str) {
+    conn.execute(
+        "UPDATE settings SET value=json_set(value,'$.who',?1) WHERE key='subtitles.ai.v1'",
+        [who],
+    )
+    .expect("AI subtitles who");
+}
+
+/// AI subtitles T2: `who` replaces `is_admin` in translation admission. A
+/// viewer (user 2) can start, prepare and claim a range only while
+/// `subtitles.ai.v1` says everyone; with admins-only the same range is not
+/// claimable and a new start is forbidden.
+#[tokio::test]
+async fn non_admin_translation_range_is_claimable_only_when_ai_subtitles_who_is_everyone() {
+    for finish in [false, true] {
+        check_non_admin_range_authority(finish).await;
+    }
+}
+
+async fn check_non_admin_range_authority(finish_requested: bool) {
+    use plurx_core::store::background_jobs::{EnqueueJob, EnqueueOutcome, JobPayload, JobRequest};
+    let (_dir, store, conn) = fixture();
+    let viewer = |now| {
+        let mut input = create(now);
+        input.user_id = 2;
+        let TranslationAction::Create { finish, .. } = &mut input.action else {
+            unreachable!()
+        };
+        *finish = finish_requested;
+        input
+    };
+    let refused = store
+        .mutate_subtitle_translation(viewer(1000))
+        .await
+        .expect("admins-only verdict");
+    assert_eq!(refused["outcome"], "forbidden", "{refused}");
+    set_ai_who(&conn, "everyone");
+    let recipe = prepared_from(&store, viewer(1000)).await;
+    let claimed = range_for_consumer(
+        &store,
+        &recipe,
+        "viewer-core-0",
+        1300,
+        "subtitle_translation_range",
+    )
+    .await;
+    assert!(!claimed.id.is_empty());
+
+    conn.execute(
+        "INSERT INTO settings(key,value) VALUES(?1,'1')",
+        [plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT],
+    )
+    .expect("one maintenance reader plus one protected reader");
+    conn.execute_batch(
+        r#"
+        INSERT INTO background_jobs(id,kind,payload_version,payload_json,dedupe_key,priority,state,not_before_ms,created_at_ms,updated_at_ms)
+        VALUES('manual','library_scan',1,'{"kind":"library_scan","library_id":1}','manual',0,'queued',0,1300,1300);
+        INSERT INTO background_job_waiters(request_scope,request_id,request_digest,job_id,consumer_kind,consumer_ref,priority,state,receipt_expires_ms,created_at_ms,updated_at_ms,deadline_ms)
+        VALUES('library','manual','digest','manual','library_work','1',0,'pending',9999,1300,1300,NULL);
+        INSERT INTO background_library_requests(request_id,library_id,job_id,input_json)
+        VALUES('manual',1,'manual','{"kind":"full","trigger":"manual"}');
+        INSERT INTO dispatch_turn_ready VALUES('manual','worker',0,9999,'["/media"]');
+        DELETE FROM dispatch_turn_attempt;
+        INSERT INTO dispatch_turn_attempt(singleton,owner,work,keys_json,now_ms,queued_ms,allowed)
+        VALUES(1,'candidate','manual','["source_io"]',1301,1300,0);
+        "#,
+    )
+    .expect("manual scan competing on the same root");
+    let manual_contenders = || {
+        conn.query_row(
+            "SELECT count(*) FROM dispatch_turn_contenders WHERE job_id='manual'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("persistent dispatch view")
+    };
+    assert_eq!(manual_contenders(), 1, "the viewer uses the protected slot");
+
+    let mut next = recipe.clone();
+    next.core_index = 1;
+    let operations = store
+        .read_subtitle_translation(plurx_core::store::subtitle_translation_read::TranslationRead {
+            user_id: 0,
+            now_ms: 1400,
+            query: plurx_core::store::subtitle_translation_read::TranslationQuery::WorkerOperations {
+                node_id: "worker".into(),
+                after: None,
+            },
+        })
+        .await
+        .expect("worker operations");
+    let producer = operations
+        .iter()
+        .find(|op| op["operation_id"] == recipe.operation_id)
+        .and_then(|op| op["preparation_job_id"].as_str())
+        .expect("producer")
+        .to_owned();
+    let id = uuid::Uuid::new_v4().to_string();
+    let outcome = store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::SubtitleTranslationRange {
+                file_id: 1,
+                recipe: next,
+                target_node_id: "worker".into(),
+                producer_preparation_job_id: producer,
+            },
+            dedupe_key: "translation-contract-viewer-core-1".into(),
+            priority: 1,
+            not_before_ms: 0,
+            now_ms: 1400,
+            request: JobRequest {
+                scope: "translation-contract".into(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "e".repeat(64),
+                consumer_kind: "subtitle_translation_range".into(),
+                consumer_ref: recipe.operation_id.clone(),
+                target_node_id: Some("worker".into()),
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("range enqueue");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    set_ai_who(&conn, "admins");
+    assert_eq!(
+        manual_contenders(),
+        0,
+        "revoked viewer authority leaves the held read charged to maintenance"
+    );
+    conn.execute("DELETE FROM dispatch_turn_ready WHERE job_id='manual'", [])
+        .expect("settle the fixture's competing scan");
+    let queued = store
+        .background_job(&id)
+        .await
+        .expect("job")
+        .expect("queued");
+    let attempt = |revision| ClaimJob {
+        job_id: id.clone(),
+        expected_revision: revision,
+        node_id: "worker".into(),
+        boot_id: "00000000-0000-4000-8000-000000000002".into(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        kind: JobKind::SubtitleTranslationRange,
+        payload_version: 1,
+        now_ms: 1401,
+        dispatched_at_ms: 1401,
+    };
+    assert!(!range_interested(&store, &claimed.id, 1401).await);
+    let publication =
+        plurx_core::store::subtitle_translation_publication::PublishTranslationSegment {
+            token: claimed.token.clone().expect("held range"),
+            source: claimed.supported_payload().expect("held range payload"),
+            segment: draft(&recipe, claimed.fence, "No unauthorized captions"),
+            now_ms: 1401,
+        };
+    assert!(!store
+        .publish_translation_segment(publication)
+        .await
+        .expect("policy changed before publish"));
+    let refused = store
+        .claim_artifact_job(attempt(queued.revision))
+        .await
+        .expect("admins-only claim");
+    assert!(
+        !matches!(refused, ClaimOutcome::Claimed { .. }),
+        "a non-admin's range is not claimable while AI subtitles are admins-only: {refused:?}"
+    );
+    set_ai_who(&conn, "everyone");
+    let queued = store
+        .background_job(&id)
+        .await
+        .expect("job")
+        .expect("still queued");
+    let claimed = store
+        .claim_artifact_job(attempt(queued.revision))
+        .await
+        .expect("everyone claim");
+    assert!(
+        matches!(claimed, ClaimOutcome::Claimed { .. }),
+        "{claimed:?}"
+    );
+}
+
+#[tokio::test]
+async fn audio_and_text_starts_share_the_same_atomic_viewer_limit() {
+    use plurx_core::store::background_jobs::{EnqueueJob, EnqueueOutcome, JobPayload, JobRequest};
+
+    let (_dir, store, conn) = fixture();
+    conn.execute(
+        "UPDATE settings SET value=json_set(value,'$.who','everyone') WHERE key='subtitles.ai.v1'",
+        [],
+    )
+    .expect("enable viewer work");
+    let audio = |language: &str| {
+        let mut request = create(1_000);
+        request.user_id = 2;
+        let TranslationAction::Create {
+            spoken_language,
+            finish,
+            ..
+        } = &mut request.action
+        else {
+            unreachable!();
+        };
+        *spoken_language = language.into();
+        *finish = true;
+        request
+    };
+    let first = store
+        .mutate_subtitle_translation(audio("de"))
+        .await
+        .expect("first audio");
+    assert_eq!(first["outcome"], "accepted", "{first}");
+    let text = EnqueueJob {
+        id: uuid::Uuid::new_v4().to_string(),
+        payload: JobPayload::SubtitleTextTranslateArtifact {
+            file_id: 1,
+            source_size: 100,
+            source_mtime: 20,
+            subtitle_index: 0,
+            input_sha256: "a".repeat(64),
+            source_language: "de".into(),
+            target_language: "en".into(),
+            engine_sha256: "e".repeat(64),
+            model_id: "opus-mt-mul-en".into(),
+            model_sha256: "b".repeat(64),
+            adapter_contract: "candle-marian-0.11-v1".into(),
+            target_node_id: "worker".into(),
+            admin_user_id: 2,
+        },
+        dedupe_key: "text-mixed-cap".into(),
+        priority: 1,
+        not_before_ms: 1_000,
+        now_ms: 1_000,
+        request: JobRequest {
+            scope: "subtitle-text-user:2".into(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            request_digest: "d".repeat(64),
+            consumer_kind: "subtitle_text_translation".into(),
+            consumer_ref: "mixed-cap".into(),
+            target_node_id: Some("worker".into()),
+            deadline_ms: Some(11_000),
+            retain_identity: false,
+        },
+    };
+    let (text, audio_result) = tokio::join!(
+        store.enqueue_job(text),
+        store.mutate_subtitle_translation(audio("fr"))
+    );
+    let text = text.expect("text mutation");
+    let audio_result = audio_result.expect("audio mutation");
+    match text {
+        EnqueueOutcome::Accepted { .. } => {
+            assert_eq!(audio_result["outcome"], "demand_quota", "{audio_result}")
+        }
+        EnqueueOutcome::UserQuota => {
+            assert_eq!(audio_result["outcome"], "accepted", "{audio_result}")
+        }
+        other => panic!("unexpected admission {other:?}"),
+    }
+    assert_eq!(
+        store
+            .ai_subtitle_active_work(2, None, 1_000)
+            .await
+            .expect("active count"),
+        2
+    );
+    let joined = store
+        .mutate_subtitle_translation(audio("de"))
+        .await
+        .expect("join at capacity");
+    assert_eq!(joined["outcome"], "accepted", "{joined}");
+    assert_eq!(joined["operation_id"], first["operation_id"]);
+}
+
+fn finish_request(user_id: i64, audio_index: i64) -> TranslationMutation {
+    let mut request = create(1_000 + audio_index);
+    request.user_id = user_id;
+    let TranslationAction::Create {
+        finish,
+        audio_index: index,
+        playback_id,
+        ..
+    } = &mut request.action
+    else {
+        unreachable!();
+    };
+    *finish = true;
+    *index = audio_index;
+    playback_id.clear();
+    request
+}
+
+async fn worker_operations_at(store: &SqliteStore, now_ms: i64) -> Vec<serde_json::Value> {
+    use plurx_core::store::subtitle_translation_read::{TranslationQuery, TranslationRead};
+    store
+        .read_subtitle_translation(TranslationRead {
+            user_id: 0,
+            now_ms,
+            query: TranslationQuery::WorkerOperations {
+                node_id: "worker".into(),
+                after: None,
+            },
+        })
+        .await
+        .expect("worker operations")
+}
+
+#[tokio::test]
+async fn revoked_audio_finishes_free_slots_and_resume_within_the_global_bound() {
+    let (_dir, store, conn) = fixture();
+    set_ai_who(&conn, "everyone");
+    for user_id in 3..=9 {
+        conn.execute(
+            "INSERT INTO users(id,username,password_hash,is_admin) VALUES(?1,'viewer-'||?1,'hash',0)",
+            [user_id],
+        )
+        .expect("viewer");
+    }
+    let mut original = Vec::new();
+    for index in 0..16 {
+        let receipt = store
+            .mutate_subtitle_translation(finish_request(2 + index / 2, index))
+            .await
+            .expect("viewer finish");
+        assert_eq!(receipt["outcome"], "accepted", "{receipt}");
+        original.push(
+            receipt["operation_id"]
+                .as_str()
+                .expect("accepted finish includes an operation ID")
+                .to_owned(),
+        );
+    }
+    let full = store
+        .mutate_subtitle_translation(finish_request(1, 16))
+        .await
+        .expect("global quota");
+    assert_eq!(full["outcome"], "demand_quota");
+
+    set_ai_who(&conn, "admins");
+    let mut explicit = finish_request(1, 16);
+    let TranslationAction::Create { playback_id, .. } = &mut explicit.action else {
+        unreachable!();
+    };
+    *playback_id = uuid::Uuid::new_v4().to_string();
+    let admin = store
+        .mutate_subtitle_translation(explicit)
+        .await
+        .expect("admin starts a distinct finish while all previous owners are suspended");
+    assert_eq!(admin["outcome"], "accepted", "{admin}");
+    let active = worker_operations_at(&store, 1_100).await;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["operation_id"], admin["operation_id"]);
+    assert_eq!(active[0]["finish_requested_by"], 1);
+
+    set_ai_who(&conn, "everyone");
+    let active = worker_operations_at(&store, 1_101).await;
+    assert_eq!(
+        active.len(),
+        17,
+        "the live viewer keeps independent authority"
+    );
+    assert!(active.iter().any(
+        |op| op["operation_id"] == admin["operation_id"] && op["finish_requested_by"].is_null()
+    ));
+    let detached = worker_operations_at(&store, 20_000).await;
+    assert_eq!(detached.len(), 16);
+    for op in &detached {
+        assert!(original
+            .iter()
+            .any(|id| op["operation_id"].as_str() == Some(id.as_str())));
+    }
+
+    let stop = store
+        .mutate_subtitle_translation(mutate(
+            TranslationAction::Stop {
+                operation_id: original[0].clone(),
+                expected_operation_epoch: 1,
+            },
+            20_001,
+        ))
+        .await
+        .expect("free the oldest slot");
+    assert_eq!(stop["outcome"], "accepted", "{stop}");
+    let resumed = worker_operations_at(&store, 20_002).await;
+    assert_eq!(resumed.len(), 16);
+    assert!(resumed
+        .iter()
+        .any(|op| op["operation_id"] == admin["operation_id"] && op["finish_requested_by"] == 1));
+}
+
+#[tokio::test]
+async fn ahead_of_time_admission_reserves_four_finish_slots_for_playback() {
+    let (_dir, store, conn) = fixture();
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('true')) WHERE key='subtitles.ai.v1'", [])
+        .expect("enable ahead of time");
+    for index in 0..12 {
+        let accepted = store
+            .mutate_subtitle_translation(finish_request(0, index))
+            .await
+            .expect("schedule");
+        assert_eq!(accepted["outcome"], "accepted", "{accepted}");
+    }
+    let scheduled_full = store
+        .mutate_subtitle_translation(finish_request(0, 12))
+        .await
+        .expect("scheduled quota");
+    assert_eq!(
+        scheduled_full["outcome"], "demand_quota",
+        "{scheduled_full}"
+    );
+
+    for index in 12..16 {
+        let mut viewer = finish_request(1, index);
+        let TranslationAction::Create { playback_id, .. } = &mut viewer.action else {
+            unreachable!();
+        };
+        *playback_id = uuid::Uuid::new_v4().to_string();
+        let accepted = store
+            .mutate_subtitle_translation(viewer)
+            .await
+            .expect("reserved finish slot");
+        assert_eq!(accepted["outcome"], "accepted", "{accepted}");
+    }
+
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('false')) WHERE key='subtitles.ai.v1'", [])
+        .expect("pause the scheduler");
+    let explicit = store
+        .mutate_subtitle_translation(finish_request(1, 16))
+        .await
+        .expect("replace a paused scheduler slot");
+    assert_eq!(explicit["outcome"], "accepted", "{explicit}");
+    conn.execute("UPDATE settings SET value=json_set(value,'$.ahead_of_time',json('true')) WHERE key='subtitles.ai.v1'", [])
+        .expect("resume the scheduler");
+    let active = worker_operations_at(&store, 20_000).await;
+    assert_eq!(active.len(), 16);
+    assert_eq!(
+        active
+            .iter()
+            .filter(|op| op["finish_requested_by"] == 0)
+            .count(),
+        11
+    );
+
+    set_ai_who(&conn, "everyone");
+    conn.execute("UPDATE users SET is_admin=0 WHERE id=1", [])
+        .expect("demote the owner of five explicit finishes");
+    let active = worker_operations_at(&store, 20_001).await;
+    assert_eq!(active.len(), 14);
+    assert_eq!(
+        active
+            .iter()
+            .filter(|op| op["finish_requested_by"] == 1)
+            .count(),
+        2
+    );
+    assert_eq!(
+        active
+            .iter()
+            .filter(|op| op["finish_requested_by"] == 0)
+            .count(),
+        12
+    );
+}
+
+// Provisional source proof: a node-local revision key binds the asset first;
+// the complete digest later promotes it without re-keying.
+const DEFAULT_BOOT: &str = "00000000-0000-4000-8000-000000000002";
+const OLD_BOOT: &str = "00000000-0000-4000-8000-000000000003";
+const NEW_BOOT: &str = "00000000-0000-4000-8000-000000000004";
+
+fn finish_start(audio_index: i64, node: &str, now: i64) -> TranslationMutation {
+    let mut request = create(now);
+    let TranslationAction::Create {
+        finish,
+        playback_id,
+        audio_index: index,
+        target_node_id,
+        ..
+    } = &mut request.action
+    else {
+        unreachable!()
+    };
+    *finish = true;
+    playback_id.clear();
+    *index = audio_index;
+    *target_node_id = node.into();
+    request
+}
+
+fn recipe_of(
+    source: &plurx_core::store::background_jobs::JobPayload,
+    proof: SourceProofKind,
+    key: &str,
+) -> plurx_core::store::subtitle_translation::RangeRecipe {
+    use plurx_core::store::{background_jobs::JobPayload, subtitle_translation::RangeRecipe};
+    let JobPayload::SubtitleTranslationPrepare {
+        file_id,
+        source_size,
+        source_mtime,
+        operation_id,
+        operation_epoch,
+        profile,
+        audio_index,
+        spoken_language,
+        duration_ms,
+        ..
+    } = source.clone()
+    else {
+        panic!("preparation payload")
+    };
+    let mut recipe = RangeRecipe {
+        asset_id: String::new(),
+        operation_id,
+        operation_epoch,
+        source: SourceRevision {
+            file_id,
+            source_size,
+            source_mtime,
+        },
+        source_sha256: key.into(),
+        source_proof: proof,
+        profile,
+        audio_index,
+        spoken_language,
+        duration_ms,
+        core_index: 0,
+    };
+    recipe.asset_id = recipe.expected_asset_id().expect("asset identity");
+    recipe
+}
+
+async fn bind_proof(
+    store: &SqliteStore,
+    job: &plurx_core::store::background_jobs::BackgroundJob,
+    proof: SourceProofKind,
+    key: &str,
+    identity: &str,
+    now: i64,
+) -> (bool, plurx_core::store::subtitle_translation::RangeRecipe) {
+    use plurx_core::store::subtitle_translation_publication::BindTranslationSource;
+    let source = job.supported_payload().expect("typed preparation");
+    let recipe = recipe_of(&source, proof, key);
+    let bound = store
+        .bind_translation_source(BindTranslationSource {
+            token: job.token.clone().expect("preparation token"),
+            source,
+            source_sha256: key.into(),
+            proof,
+            content_sha256: None,
+            local_identity: identity.into(),
+            resolved_language: None,
+            now_ms: now,
+        })
+        .await
+        .expect("fenced bind");
+    (bound, recipe)
+}
+
+/// Start a durable finish on `node` and bind its preparation from `boot`.
+async fn start_bound(
+    store: &SqliteStore,
+    audio_index: i64,
+    node: &str,
+    boot: &str,
+    proof: SourceProofKind,
+    key: &str,
+    now: i64,
+) -> plurx_core::store::subtitle_translation::RangeRecipe {
+    let receipt = store
+        .mutate_subtitle_translation(finish_start(audio_index, node, now))
+        .await
+        .expect("finish start");
+    assert_eq!(receipt["outcome"], "accepted", "{receipt}");
+    let job = claim_as(
+        store,
+        receipt["job_id"].as_str().expect("preparation"),
+        JobKind::SubtitleTranslationPrepare,
+        now + 100,
+        node,
+        boot,
+    )
+    .await;
+    let (bound, recipe) = bind_proof(
+        store,
+        &job,
+        proof,
+        key,
+        &format!("{node}-{boot}"),
+        now + 200,
+    )
+    .await;
+    assert!(bound, "{proof:?} bind on {node}/{boot}");
+    recipe
+}
+
+async fn read_as_service(
+    store: &SqliteStore,
+    now: i64,
+    query: plurx_core::store::subtitle_translation_read::TranslationQuery,
+) -> Vec<serde_json::Value> {
+    store
+        .read_subtitle_translation(
+            plurx_core::store::subtitle_translation_read::TranslationRead {
+                user_id: 0,
+                now_ms: now,
+                query,
+            },
+        )
+        .await
+        .expect("service read")
+}
+
+async fn operation_row(store: &SqliteStore, operation_id: &str, now: i64) -> serde_json::Value {
+    read_as_service(
+        store,
+        now,
+        plurx_core::store::subtitle_translation_read::TranslationQuery::Operation {
+            operation_id: operation_id.into(),
+        },
+    )
+    .await
+    .remove(0)
+}
+
+fn promotion(
+    recipe: &plurx_core::store::subtitle_translation::RangeRecipe,
+    node: &str,
+    boot: &str,
+    sha256: &str,
+    now: i64,
+) -> plurx_core::store::subtitle_translation_publication::PromoteTranslationSource {
+    plurx_core::store::subtitle_translation_publication::PromoteTranslationSource {
+        asset_id: recipe.asset_id.clone(),
+        operation_id: recipe.operation_id.clone(),
+        node_id: node.into(),
+        boot_id: boot.into(),
+        local_identity: format!("{node}-{boot}"),
+        revision_key: recipe.source_sha256.clone(),
+        sha256: sha256.into(),
+        now_ms: now,
+    }
+}
+
+fn retarget_to(operation: &serde_json::Value, node: &str, now: i64) -> TranslationMutation {
+    let counter = |key: &str| {
+        operation[key]
+            .as_str()
+            .expect("counter")
+            .parse()
+            .expect("number")
+    };
+    mutate(
+        TranslationAction::Retarget {
+            operation_id: operation["operation_id"].as_str().expect("id").into(),
+            expected_operation_epoch: counter("operation_epoch"),
+            expected_view_revision: counter("view_revision"),
+            expected_preparation_job_id: operation["preparation_job_id"]
+                .as_str()
+                .expect("producer")
+                .into(),
+            expected_target_node_id: operation["target_node_id"].as_str().expect("target").into(),
+            target_node_id: node.into(),
+        },
+        now,
+    )
+}
+
+/// Retarget the operation and claim its replacement preparation there. A
+/// refused preparation still running first stops, as its worker would.
+async fn reprepare(
+    store: &SqliteStore,
+    operation_id: &str,
+    node: &str,
+    boot: &str,
+    now: i64,
+    refused: Option<plurx_core::store::background_jobs::BackgroundJob>,
+) -> plurx_core::store::background_jobs::BackgroundJob {
+    use plurx_core::store::background_jobs::{JobSettlement, SettleJob};
+    if let Some(job) = refused {
+        assert!(store
+            .settle_job(SettleJob {
+                token: job.token.expect("refused preparation"),
+                settlement: JobSettlement::Stop {
+                    error_code: "producer_retargeted".into(),
+                },
+                now_ms: now,
+            })
+            .await
+            .expect("stop the refused preparation"));
+    }
+    let before = operation_row(store, operation_id, now).await;
+    let moved = store
+        .mutate_subtitle_translation(retarget_to(&before, node, now + 1))
+        .await
+        .expect("retarget");
+    assert_eq!(moved["outcome"], "accepted", "{moved}");
+    let after = operation_row(store, operation_id, now + 2).await;
+    claim_as(
+        store,
+        after["preparation_job_id"].as_str().expect("replacement"),
+        JobKind::SubtitleTranslationPrepare,
+        now + 3,
+        node,
+        boot,
+    )
+    .await
+}
+
+/// Stop a refused preparation and request the suspended operation again on
+/// `node`, as the next viewer request does, then claim its new preparation.
+async fn resume_on(
+    store: &SqliteStore,
+    operation_id: &str,
+    node: &str,
+    boot: &str,
+    now: i64,
+    refused: plurx_core::store::background_jobs::BackgroundJob,
+) -> plurx_core::store::background_jobs::BackgroundJob {
+    use plurx_core::store::background_jobs::{JobSettlement, SettleJob};
+    assert!(store
+        .settle_job(SettleJob {
+            token: refused.token.expect("refused preparation"),
+            settlement: JobSettlement::Stop {
+                error_code: "source_rebound".into(),
+            },
+            now_ms: now,
+        })
+        .await
+        .expect("stop the refused preparation"));
+    let receipt = store
+        .mutate_subtitle_translation(finish_start(0, node, now + 1))
+        .await
+        .expect("request again");
+    assert_eq!(receipt["outcome"], "accepted", "{receipt}");
+    let operation = operation_row(store, operation_id, now + 2).await;
+    claim_as(
+        store,
+        operation["preparation_job_id"]
+            .as_str()
+            .expect("new preparation"),
+        JobKind::SubtitleTranslationPrepare,
+        now + 3,
+        node,
+        boot,
+    )
+    .await
+}
+
+/// Bind a local proof together with the complete digest this boot hashed.
+async fn bind_content(
+    store: &SqliteStore,
+    job: &plurx_core::store::background_jobs::BackgroundJob,
+    key: &str,
+    content: &str,
+    now: i64,
+) -> bool {
+    use plurx_core::store::subtitle_translation_publication::BindTranslationSource;
+    store
+        .bind_translation_source(BindTranslationSource {
+            token: job.token.clone().expect("preparation token"),
+            source: job.supported_payload().expect("typed preparation"),
+            source_sha256: key.into(),
+            proof: SourceProofKind::Local,
+            content_sha256: Some(content.into()),
+            local_identity: format!("{}-content", job.token.as_ref().expect("token").node_id),
+            resolved_language: None,
+            now_ms: now,
+        })
+        .await
+        .expect("fenced bind")
+}
+
+fn retired(conn: &rusqlite::Connection, asset_id: &str) -> bool {
+    conn.query_row(
+        "SELECT retired_at_ms IS NOT NULL FROM subtitle_translation_assets WHERE id=?1",
+        [asset_id],
+        |row| row.get(0),
+    )
+    .expect("asset row")
+}
+
+async fn shared_asset(store: &SqliteStore, asset_id: &str, now: i64) -> usize {
+    use plurx_core::store::shared_caption_read::{
+        GrantCaptionPrincipal, GrantCaptionQuery, GrantCaptionRead,
+    };
+    store
+        .read_shared_captions(GrantCaptionRead {
+            principal: GrantCaptionPrincipal {
+                grant_id: "00000000-0000-4000-8000-0000000000aa".into(),
+                binding_sha256: "9".repeat(64),
+                file_id: 1,
+            },
+            now_ms: now,
+            query: GrantCaptionQuery::Asset {
+                asset_id: asset_id.into(),
+            },
+        })
+        .await
+        .expect("shared read")
+        .len()
+}
+
+#[tokio::test]
+async fn provisional_bind_publishes_cues_but_withholds_stored_track_until_promotion() {
+    use plurx_core::store::{
+        subtitle_translation_publication::PublishTranslationSegment,
+        subtitle_translation_read::TranslationQuery, MediaStore,
+    };
+    let (_dir, store, conn) = fixture();
+    let key = "e".repeat(64);
+    let content = "f".repeat(64);
+    let mut recipe = start_bound(
+        &store,
+        0,
+        "worker",
+        DEFAULT_BOOT,
+        SourceProofKind::Local,
+        &key,
+        1000,
+    )
+    .await;
+    let operation = operation_row(&store, &recipe.operation_id, 1300).await;
+    assert_eq!(operation["asset_id"], recipe.asset_id.as_str());
+    assert_eq!(operation["content_revision"], key.as_str());
+    assert_eq!(operation["source_proof_kind"], "local");
+    assert!(operation["content_sha256"].is_null());
+    let binding = read_as_service(
+        &store,
+        1300,
+        TranslationQuery::SourceBinding {
+            asset_id: recipe.asset_id.clone(),
+            node_id: "worker".into(),
+        },
+    )
+    .await;
+    assert_eq!(binding[0]["source_proof_kind"], "local");
+    assert_eq!(binding[0]["boot_id"], DEFAULT_BOOT);
+    assert!(binding[0]["promoted_sha256"].is_null());
+
+    for core_index in 0..recipe.core_count() {
+        let now = 20_000 + core_index * 10;
+        assert_eq!(
+            store
+                .next_translation_finish_core(&recipe.operation_id, recipe.operation_epoch, now)
+                .await
+                .expect("next finish core"),
+            Some((core_index, 0))
+        );
+        recipe.core_index = core_index;
+        let job = range_for_consumer(
+            &store,
+            &recipe,
+            &format!("provisional-{core_index}"),
+            now,
+            "subtitle_translation_range",
+        )
+        .await;
+        assert!(store
+            .publish_translation_segment(PublishTranslationSegment {
+                token: job.token.clone().expect("token"),
+                source: job.supported_payload().expect("range"),
+                segment: draft(&recipe, job.fence, "Provisional cue"),
+                now_ms: now + 3,
+            })
+            .await
+            .expect("provisional cues publish"));
+    }
+    let complete = operation_row(&store, &recipe.operation_id, 21_000).await;
+    assert_eq!(complete["state"], "complete");
+    let stored: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM subtitle_translation_stored_tracks",
+            [],
+            |row| row.get(0),
+        )
+        .expect("stored tracks");
+    assert_eq!(stored, 0, "no stored track before promotion");
+    assert!(store
+        .get_file(1)
+        .await
+        .expect("file")
+        .expect("current file")
+        .downloaded_subtitle(0)
+        .is_none());
+
+    let mut wrong_key = promotion(&recipe, "worker", DEFAULT_BOOT, &content, 21_100);
+    wrong_key.revision_key = "d".repeat(64);
+    assert!(!store
+        .promote_translation_source(wrong_key)
+        .await
+        .expect("mismatched key is refused"));
+    assert!(store
+        .promote_translation_source(promotion(&recipe, "worker", DEFAULT_BOOT, &content, 21_200))
+        .await
+        .expect("promotion"));
+    let promoted = operation_row(&store, &recipe.operation_id, 21_300).await;
+    assert_ne!(promoted["view_revision"], complete["view_revision"]);
+    assert_eq!(promoted["content_revision"], key.as_str(), "never re-keyed");
+    assert_eq!(promoted["content_sha256"], content.as_str());
+    let asset = read_as_service(
+        &store,
+        21_300,
+        TranslationQuery::Asset {
+            asset_id: recipe.asset_id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(asset[0]["source_proof_kind"], "local");
+    assert_eq!(asset[0]["content_sha256"], content.as_str());
+    let file = store
+        .get_file(1)
+        .await
+        .expect("file")
+        .expect("current file");
+    let caption = file.downloaded_subtitle(0).expect("promoted stored track");
+    assert_eq!(caption.stable_id(), recipe.asset_id);
+    assert!(caption.vtt.contains("Provisional cue"));
+    assert!(store
+        .promote_translation_source(promotion(&recipe, "worker", DEFAULT_BOOT, &content, 21_400))
+        .await
+        .expect("exact replay"));
+    let file = store
+        .get_file(1)
+        .await
+        .expect("file")
+        .expect("current file");
+    assert!(file.downloaded_subtitle(1).is_none(), "one stored track");
+}
+
+#[tokio::test]
+async fn promotion_refuses_other_boot_changed_revision_retired_or_failed_asset() {
+    let content = "f".repeat(64);
+    let promoted = |conn: &rusqlite::Connection, asset: &str| -> bool {
+        conn.query_row(
+            "SELECT promoted_sha256 IS NOT NULL FROM subtitle_translation_assets WHERE id=?1",
+            [asset],
+            |row| row.get(0),
+        )
+        .expect("asset")
+    };
+    let (_dir, store, conn) = fixture();
+    let recipe = start_bound(
+        &store,
+        0,
+        "worker",
+        DEFAULT_BOOT,
+        SourceProofKind::Local,
+        &"e".repeat(64),
+        1000,
+    )
+    .await;
+    let full = start_bound(
+        &store,
+        1,
+        "worker",
+        DEFAULT_BOOT,
+        SourceProofKind::Sha256,
+        &"c".repeat(64),
+        1000,
+    )
+    .await;
+    let held = &store;
+    let refused =
+        |request: plurx_core::store::subtitle_translation_publication::PromoteTranslationSource| async move {
+            !held
+                .promote_translation_source(request)
+                .await
+                .expect("guarded promotion")
+        };
+    assert!(refused(promotion(&recipe, "worker", NEW_BOOT, &content, 2000)).await);
+    assert!(refused(promotion(&recipe, "peer", DEFAULT_BOOT, &content, 2000)).await);
+    let mut identity = promotion(&recipe, "worker", DEFAULT_BOOT, &content, 2000);
+    identity.local_identity = "replaced-inode".into();
+    assert!(refused(identity).await);
+    assert!(refused(promotion(&full, "worker", DEFAULT_BOOT, &content, 2000)).await);
+    conn.execute(
+        "INSERT INTO settings(key,value) VALUES('internal.cluster_job_owner_removed.worker','1')",
+        [],
+    )
+    .expect("removed node");
+    assert!(refused(promotion(&recipe, "worker", DEFAULT_BOOT, &content, 2000)).await);
+    conn.execute(
+        "DELETE FROM settings WHERE key='internal.cluster_job_owner_removed.worker'",
+        [],
+    )
+    .expect("restored node");
+    conn.execute(
+        "UPDATE subtitle_translation_assets SET retired_at_ms=1500 WHERE id=?1",
+        [&recipe.asset_id],
+    )
+    .expect("retired");
+    assert!(refused(promotion(&recipe, "worker", DEFAULT_BOOT, &content, 2000)).await);
+    conn.execute(
+        "UPDATE subtitle_translation_assets SET retired_at_ms=NULL WHERE id=?1",
+        [&recipe.asset_id],
+    )
+    .expect("live again");
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM subtitle_translation_operations WHERE id=?1",
+            [&recipe.operation_id],
+            |row| row.get(0),
+        )
+        .expect("state");
+    conn.execute(
+        "UPDATE subtitle_translation_operations SET state='failed' WHERE id=?1",
+        [&recipe.operation_id],
+    )
+    .expect("failed");
+    assert!(refused(promotion(&recipe, "worker", DEFAULT_BOOT, &content, 2000)).await);
+    conn.execute(
+        "UPDATE subtitle_translation_operations SET state=?2 WHERE id=?1",
+        rusqlite::params![&recipe.operation_id, state],
+    )
+    .expect("restored");
+    assert!(!promoted(&conn, &recipe.asset_id));
+    assert!(!refused(promotion(&recipe, "worker", DEFAULT_BOOT, &content, 2000)).await);
+    assert!(promoted(&conn, &recipe.asset_id));
+
+    // A replaced source revision fails the operation and moves its epoch:
+    // the attested binding no longer holds.
+    let (_dir, store, conn) = fixture();
+    let recipe = start_bound(
+        &store,
+        0,
+        "worker",
+        DEFAULT_BOOT,
+        SourceProofKind::Local,
+        &"e".repeat(64),
+        1000,
+    )
+    .await;
+    conn.execute("UPDATE files SET size=101 WHERE id=1", [])
+        .expect("changed revision");
+    assert!(!store
+        .promote_translation_source(promotion(&recipe, "worker", DEFAULT_BOOT, &content, 2000))
+        .await
+        .expect("guarded promotion"));
+    assert!(!promoted(&conn, &recipe.asset_id));
+}
+
+#[tokio::test]
+async fn discard_retires_only_this_nodes_stale_boot_provisional_assets_despite_read_leases() {
+    use plurx_core::store::{
+        subtitle_translation_publication::DiscardProvisionalSources,
+        subtitle_translation_read::AcquireTranslationLease,
+    };
+    let (_dir, store, conn) = fixture();
+    let local = SourceProofKind::Local;
+    let stale = start_bound(&store, 0, "worker", OLD_BOOT, local, &"1".repeat(64), 1000).await;
+    let promoted = start_bound(&store, 1, "worker", OLD_BOOT, local, &"2".repeat(64), 1000).await;
+    let current = start_bound(&store, 2, "worker", NEW_BOOT, local, &"3".repeat(64), 1000).await;
+    let peer = start_bound(&store, 3, "peer", OLD_BOOT, local, &"4".repeat(64), 1000).await;
+    let content = start_bound(
+        &store,
+        4,
+        "worker",
+        OLD_BOOT,
+        SourceProofKind::Sha256,
+        &"5".repeat(64),
+        1000,
+    )
+    .await;
+    assert!(store
+        .promote_translation_source(promotion(
+            &promoted,
+            "worker",
+            OLD_BOOT,
+            &"6".repeat(64),
+            1500
+        ))
+        .await
+        .expect("promoted before restart"));
+    assert!(store
+        .acquire_translation_lease(AcquireTranslationLease {
+            user_id: 1,
+            asset_id: stale.asset_id.clone(),
+            now_ms: 1600,
+        })
+        .await
+        .expect("lease")
+        .is_some());
+    let discard = |node: &str, asset: Option<&str>| DiscardProvisionalSources {
+        node_id: node.into(),
+        boot_id: NEW_BOOT.into(),
+        asset_id: asset.map(str::to_owned),
+        now_ms: 1700,
+    };
+    store
+        .discard_provisional_translation_sources(discard("worker", None))
+        .await
+        .expect("discard this node's dead boot");
+    assert!(
+        retired(&conn, &stale.asset_id),
+        "read lease does not protect"
+    );
+    for kept in [&promoted, &current, &peer, &content] {
+        assert!(!retired(&conn, &kept.asset_id));
+        let operation = operation_row(&store, &kept.operation_id, 1800).await;
+        assert_eq!(operation["asset_id"], kept.asset_id.as_str());
+    }
+    let suspended = operation_row(&store, &stale.operation_id, 1800).await;
+    assert!(suspended["asset_id"].is_null());
+    assert_eq!(suspended["operation_epoch"], "2");
+    assert_eq!(suspended["state"], "suspended");
+    assert!(read_as_service(
+        &store,
+        1800,
+        plurx_core::store::subtitle_translation_read::TranslationQuery::Asset {
+            asset_id: stale.asset_id.clone(),
+        },
+    )
+    .await
+    .is_empty());
+
+    // A named asset is retired only when it is that node's dead-boot proof.
+    store
+        .discard_provisional_translation_sources(discard("peer", Some(&current.asset_id)))
+        .await
+        .expect("another node's asset");
+    assert!(!retired(&conn, &current.asset_id));
+    store
+        .discard_provisional_translation_sources(discard("peer", Some(&peer.asset_id)))
+        .await
+        .expect("peer's own dead boot");
+    assert!(retired(&conn, &peer.asset_id));
+}
+
+#[tokio::test]
+async fn retarget_bind_replaces_dead_provisional_asset_but_cannot_join_promoted_or_content_asset_locally(
+) {
+    let (_dir, store, conn) = fixture();
+    let local = SourceProofKind::Local;
+    let first = start_bound(&store, 0, "worker", OLD_BOOT, local, &"1".repeat(64), 1000).await;
+    assert_eq!(shared_asset(&store, &first.asset_id, 1500).await, 0);
+
+    // The peer cannot vouch for the worker's provisional key: its preparation
+    // retires the asset and the worker's binding, and suspends the operation
+    // into a new epoch so no range row of the dead asset carries over.
+    let job = reprepare(&store, &first.operation_id, "peer", NEW_BOOT, 2000, None).await;
+    let (bound, _) = bind_proof(&store, &job, local, &"2".repeat(64), "peer-new", 2100).await;
+    assert!(
+        !bound,
+        "the dead asset's operation re-proves in a new epoch"
+    );
+    assert!(retired(&conn, &first.asset_id));
+    let operation = operation_row(&store, &first.operation_id, 2200).await;
+    assert!(operation["asset_id"].is_null());
+    assert_eq!(operation["operation_epoch"], "2");
+    assert_eq!(operation["state"], "suspended");
+    let job = resume_on(&store, &first.operation_id, "peer", NEW_BOOT, 2300, job).await;
+    let (bound, second) = bind_proof(&store, &job, local, &"2".repeat(64), "peer-new", 2400).await;
+    assert!(bound, "the new epoch binds the peer's own proof");
+    assert_eq!(second.operation_epoch, 2);
+    let operation = operation_row(&store, &first.operation_id, 2450).await;
+    assert_eq!(operation["asset_id"], second.asset_id.as_str());
+    let old_bindings: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM subtitle_translation_source_bindings WHERE source_sha256=?1",
+            ["1".repeat(64)],
+            |row| row.get(0),
+        )
+        .expect("bindings");
+    assert_eq!(old_bindings, 0);
+    assert_eq!(shared_asset(&store, &second.asset_id, 2200).await, 0);
+    let mut promote = promotion(&second, "peer", NEW_BOOT, &"7".repeat(64), 2300);
+    promote.local_identity = "peer-new".into();
+    assert!(store
+        .promote_translation_source(promote)
+        .await
+        .expect("promotion"));
+    assert_eq!(shared_asset(&store, &second.asset_id, 2400).await, 1);
+
+    // A promoted asset holds a content proof: neither another node's key nor
+    // its own provisional key can bind into it.
+    let job = reprepare(
+        &store,
+        &first.operation_id,
+        "worker",
+        DEFAULT_BOOT,
+        3000,
+        None,
+    )
+    .await;
+    let (bound, _) = bind_proof(&store, &job, local, &"3".repeat(64), "worker-new", 3100).await;
+    assert!(!bound);
+    let job = reprepare(
+        &store,
+        &first.operation_id,
+        "peer",
+        NEW_BOOT,
+        4000,
+        Some(job),
+    )
+    .await;
+    let (bound, same) = bind_proof(&store, &job, local, &"2".repeat(64), "peer-new", 4100).await;
+    assert_eq!(same.asset_id, second.asset_id);
+    assert!(!bound);
+    assert!(!retired(&conn, &second.asset_id));
+    let operation = operation_row(&store, &first.operation_id, 4200).await;
+    assert_eq!(operation["asset_id"], second.asset_id.as_str());
+
+    // After a restart the attesting node rejoins its promoted asset only by
+    // presenting the complete digest it promoted to.
+    let job = reprepare(
+        &store,
+        &first.operation_id,
+        "worker",
+        DEFAULT_BOOT,
+        4300,
+        Some(job),
+    )
+    .await;
+    let bound = bind_content(&store, &job, &"2".repeat(64), &"8".repeat(64), 4400).await;
+    assert!(!bound, "a different content digest cannot join");
+    let job = reprepare(
+        &store,
+        &first.operation_id,
+        "peer",
+        DEFAULT_BOOT,
+        4500,
+        Some(job),
+    )
+    .await;
+    let bound = bind_content(&store, &job, &"2".repeat(64), &"7".repeat(64), 4600).await;
+    assert!(bound, "the promoted digest rejoins the same asset");
+    assert!(!retired(&conn, &second.asset_id));
+    let operation = operation_row(&store, &first.operation_id, 4700).await;
+    assert_eq!(operation["asset_id"], second.asset_id.as_str());
+    let boot: String = conn
+        .query_row(
+            "SELECT boot_id FROM subtitle_translation_source_bindings WHERE operation_id=?1 AND node_id='peer' AND operation_epoch=2",
+            [&first.operation_id],
+            |row| row.get(0),
+        )
+        .expect("rejoined binding");
+    assert_eq!(boot, DEFAULT_BOOT);
+
+    // A full-digest asset is never replaced by a provisional proof.
+    let full = start_bound(
+        &store,
+        1,
+        "worker",
+        OLD_BOOT,
+        SourceProofKind::Sha256,
+        &"c".repeat(64),
+        5000,
+    )
+    .await;
+    assert_eq!(shared_asset(&store, &full.asset_id, 5500).await, 1);
+    let job = reprepare(&store, &full.operation_id, "peer", NEW_BOOT, 6000, None).await;
+    let (bound, _) = bind_proof(&store, &job, local, &"8".repeat(64), "peer-new", 6100).await;
+    assert!(!bound);
+    assert!(!retired(&conn, &full.asset_id));
+    let operation = operation_row(&store, &full.operation_id, 6200).await;
+    assert_eq!(operation["asset_id"], full.asset_id.as_str());
 }

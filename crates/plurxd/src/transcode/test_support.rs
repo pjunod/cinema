@@ -22,6 +22,7 @@ enum DeliveryFixtureKind {
     Unhooked,
     ProcessFree,
     NativeSplit,
+    WriterNativeSplit(Vec<plurx_core::domain::DownloadedSubtitle>),
 }
 
 #[cfg(test)]
@@ -210,6 +211,44 @@ impl HlsDeliveryFixture {
         (fixture, ids)
     }
 
+    pub(crate) async fn publish_writer_native_split_actor_managed(
+        dir: &std::path::Path,
+        session_id: &str,
+        subtitles: Vec<plurx_core::domain::DownloadedSubtitle>,
+    ) -> (Self, crate::copyseg::NativeSplitInitIds) {
+        let fixture = Self::publish_with_takeover_and_state_root(
+            dir,
+            dir,
+            session_id,
+            None,
+            true,
+            true,
+            DeliveryFixtureKind::WriterNativeSplit(subtitles),
+        )
+        .await;
+        let ids = crate::copyseg::write_native_fel_opening_for_http_test(
+            dir,
+            Arc::clone(
+                fixture
+                    .session
+                    .native_split
+                    .as_ref()
+                    .expect("split fixture"),
+            ),
+        )
+        .await;
+        fixture.mark_started().await;
+        let raw = tokio::fs::read(dir.join("index.m3u8"))
+            .await
+            .expect("writer playlist");
+        let mut publication = fixture.session.publication.lock().await;
+        let served = publication.served.as_mut().expect("split served window");
+        served.raw = Arc::from(raw);
+        served.last_segment = 0;
+        drop(publication);
+        (fixture, ids)
+    }
+
     pub(crate) async fn publish_takeover(
         dir: &std::path::Path,
         session_id: &str,
@@ -228,6 +267,7 @@ impl HlsDeliveryFixture {
                     .saturating_mul(crate::media_sessions::TAKEOVER_SEQUENCE_STRIDE),
                 discontinuity_sequence: owner_epoch.saturating_sub(1),
                 owner_epoch,
+                predecessor_node_id: None,
             }),
             false,
             false,
@@ -287,6 +327,55 @@ impl HlsDeliveryFixture {
         .await
     }
 
+    /// An actor-managed transcode generation that owns a durable route the
+    /// way a started one does: it names the route's incarnation at the first
+    /// owner epoch and retires through its manager. Its prepublication executor runs
+    /// only once [`Self::spawn_prepublication_executor`] starts it.
+    pub(crate) async fn publish_actor_managed_route_owner(
+        dir: &std::path::Path,
+        session_id: &str,
+        recovery: SessionRecoveryIdentity,
+    ) -> Self {
+        Self::publish_fixture(
+            dir,
+            dir,
+            session_id,
+            None,
+            false,
+            true,
+            DeliveryFixtureKind::Hooked,
+            Some(recovery),
+        )
+        .await
+    }
+
+    /// Start the real prepublication executor on this fixture's registration.
+    /// It acts once the returned sender is sent on, the manager publication
+    /// a real start signals.
+    pub(crate) fn spawn_prepublication_executor(
+        &mut self,
+        session_id: &str,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let registration = self
+            ._executor_registration
+            .take()
+            .expect("an actor-managed fixture holds its executor registration");
+        let (activation, manager_publication) = tokio::sync::oneshot::channel();
+        spawn_prepublication_executor_owner(
+            &self.session,
+            registration,
+            manager_publication,
+            None,
+            session_id.to_owned(),
+        );
+        activation
+    }
+
+    /// The fixture's actor, for a test that drives its decisions.
+    pub(crate) fn control(&self) -> &crate::playback_control::RollingControlHandle {
+        &self.session.control
+    }
+
     async fn publish_with_takeover_and_state_root(
         session_dir: &std::path::Path,
         state_root: &std::path::Path,
@@ -295,6 +384,30 @@ impl HlsDeliveryFixture {
         copy: bool,
         actor_managed: bool,
         fixture_kind: DeliveryFixtureKind,
+    ) -> Self {
+        Self::publish_fixture(
+            session_dir,
+            state_root,
+            session_id,
+            takeover,
+            copy,
+            actor_managed,
+            fixture_kind,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_fixture(
+        session_dir: &std::path::Path,
+        state_root: &std::path::Path,
+        session_id: &str,
+        takeover: Option<SessionTakeoverStart>,
+        copy: bool,
+        actor_managed: bool,
+        mut fixture_kind: DeliveryFixtureKind,
+        route_owner: Option<SessionRecoveryIdentity>,
     ) -> Self {
         use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
         use plurx_core::store::SqliteStore;
@@ -335,11 +448,29 @@ impl HlsDeliveryFixture {
                 stamp.mtime,
                 &ProbeResult {
                     duration_ms: Some(6_000_000),
+                    video_codec: matches!(fixture_kind, DeliveryFixtureKind::WriterNativeSplit(_))
+                        .then(|| "hevc".into()),
+                    raw_json: matches!(&fixture_kind, DeliveryFixtureKind::WriterNativeSplit(tracks) if !tracks.is_empty())
+                        .then(|| r#"{"streams":[]}"#.into()),
                     ..ProbeResult::default()
                 },
             )
             .await
             .expect("file");
+        if let DeliveryFixtureKind::WriterNativeSplit(subtitles) = &mut fixture_kind {
+            for track in subtitles {
+                track.source_size = stamp.size as i64;
+                track.source_mtime = stamp.mtime;
+                assert!(
+                    store
+                        .add_downloaded_subtitle(file_id, track)
+                        .await
+                        .expect("seed stored subtitle before freezing the writer presentation"),
+                    "Store declined fixture subtitle {}",
+                    track.stable_id()
+                );
+            }
+        }
 
         let (control, mut executor_registration) = if actor_managed {
             let (control, registration) = if copy {
@@ -364,10 +495,15 @@ impl HlsDeliveryFixture {
             !matches!(fixture_kind, DeliveryFixtureKind::ProcessFree),
         );
         raw_session.takeover = takeover;
-        if matches!(fixture_kind, DeliveryFixtureKind::NativeSplit) {
-            raw_session.native_split =
-                Some(Arc::new(crate::copyseg::NativeSplitInventory::default()));
-        }
+        raw_session.native_split = match fixture_kind {
+            DeliveryFixtureKind::NativeSplit => {
+                Some(Arc::new(crate::copyseg::NativeSplitInventory::default()))
+            }
+            DeliveryFixtureKind::WriterNativeSplit(_) => Some(Arc::new(
+                crate::copyseg::NativeSplitInventory::with_budget(0, u64::MAX).with_writer_layout(),
+            )),
+            _ => None,
+        };
         raw_session.file_id = file_id;
         if copy {
             raw_session.kind = SessionKind::Copy {
@@ -393,7 +529,10 @@ impl HlsDeliveryFixture {
                 start_seconds: 0.0,
                 media_origin_seconds: 0.0,
                 codecs: match fixture_kind {
-                    DeliveryFixtureKind::NativeSplit => "hvc1.2.4.L153.B0,mp4a.40.2".into(),
+                    DeliveryFixtureKind::NativeSplit
+                    | DeliveryFixtureKind::WriterNativeSplit(_) => {
+                        "hvc1.2.4.L153.B0,mp4a.40.2".into()
+                    }
                     _ => "avc1.640034,mp4a.40.2".into(),
                 },
                 supplemental_codecs: None,
@@ -443,7 +582,6 @@ impl HlsDeliveryFixture {
                 .actor_prepublication_producer
                 .store(true, Release);
         }
-        let session = Arc::new(raw_session);
         let construct = if matches!(fixture_kind, DeliveryFixtureKind::Unhooked) {
             crate::state::AppState::new_unhooked
         } else {
@@ -465,6 +603,27 @@ impl HlsDeliveryFixture {
             Default::default(),
             Arc::new(crate::logbuf::LogBuffer::new(64)),
         );
+        // On Linux a non-cached rolling session without scratch is, by
+        // construction, a selected core copy that owns `core_copy`; publication
+        // and retirement branch on exactly that. This fixture is an ordinary
+        // rolling session, so it holds the scratch admission one always does,
+        // from its own manager's ledger.
+        #[cfg(target_os = "linux")]
+        {
+            raw_session.scratch = Some(
+                state
+                    .transcode
+                    .scratch_ledger
+                    .reserve(0, super::HLS_SCRATCH_MAX_BYTES_DEFAULT)
+                    .expect("fixture scratch admission")
+                    .bound_to(session_id, 0),
+            );
+        }
+        if let Some(recovery) = route_owner {
+            raw_session.recovery = Some(recovery);
+            raw_session.retirement_context = Some(state.transcode.rolling_retirement_context());
+        }
+        let session = Arc::new(raw_session);
         state
             .transcode
             .register_session_for_test(session_id, Arc::clone(&session))
@@ -747,6 +906,42 @@ impl HlsDeliveryFixture {
     }
 }
 
+#[cfg(test)]
+impl TranscodeManager {
+    /// A producer-less muxed rolling session with the speaker-sidecar facts a
+    /// real start records: its file, selected soundtrack, achieved origin and
+    /// (when pinned) the create's source version.
+    pub(crate) async fn install_speaker_atmos_test_session(
+        &self,
+        session_id: &str,
+        file_id: i64,
+        audio_index: Option<i64>,
+        origin: crate::transcode::MediaOrigin,
+        pin: Option<&str>,
+        dir: PathBuf,
+    ) {
+        let mut session = test_session_with_optional_child(
+            dir,
+            crate::playback_control::RollingControlHandle::spawn_for_test("speaker-atmos"),
+            false,
+        );
+        session.file_id = file_id;
+        session.source_audio_index = audio_index;
+        session.media_origin_seconds = origin.seconds;
+        session.media_origin_exact = origin.exact;
+        if let Some(pin) = pin {
+            session
+                .speaker_atmos_source
+                .set(pin.to_owned())
+                .expect("fresh pin");
+        }
+        self.sessions
+            .lock()
+            .await
+            .insert(session_id.to_owned(), Arc::new(session));
+    }
+}
+
 /// A session with no encoder behind it, for exercising the index, the
 /// retention window and the pruner without spawning ffmpeg. The child is a
 /// real (idle) process because `Session` owns one; nothing here signals it.
@@ -785,7 +980,12 @@ fn test_session_with_optional_child(
         AttemptChild::new(0, child, control.clone(), None)
     });
     Session {
+        #[cfg(target_os = "linux")]
+        playback_lane: std::sync::Mutex::new(None),
         audio_delivery: None,
+        source_audio_index: None,
+        speaker_atmos_source: std::sync::OnceLock::new(),
+        media_origin_exact: true,
         backing: RollingBacking::Writer { directory: dir },
         recovery: None,
         response_incarnation: uuid::Uuid::new_v4(),
@@ -796,6 +996,16 @@ fn test_session_with_optional_child(
         rolling_collection: None,
         rolling_artifact: None,
         copy_output_measurement: std::sync::Mutex::new(None),
+        copy_reader_task: Mutex::new(CopyReaderTask::default()),
+        #[cfg(target_os = "linux")]
+        core_copy: Mutex::new(None),
+        #[cfg(target_os = "linux")]
+        core_copy_close: Mutex::new(None),
+        #[cfg(target_os = "linux")]
+        core_copy_quota: std::sync::Mutex::new(None),
+        #[cfg(target_os = "linux")]
+        core_copy_refresh_gate: Mutex::new(()),
+        selected_core_copy: false,
         actor_managed_response_publication: false,
         actor_managed_prepublication_process: false,
         actor_prepublication_producer: Arc::new(AtomicBool::new(false)),
@@ -827,6 +1037,7 @@ fn test_session_with_optional_child(
         native_split: None,
         publication_worker_started: AtomicBool::new(false),
         flow_worker_started: AtomicBool::new(false),
+        client: std::sync::OnceLock::new(),
         file_id: 1,
         item_id: 1,
         item_title: "T".into(),
@@ -875,6 +1086,7 @@ fn test_session_with_optional_child(
         suspended: AtomicBool::new(false),
         suspended_at: Mutex::new(None),
         suspend_count: AtomicU64::new(0),
+        placed_by: std::sync::OnceLock::new(),
         takeover: None,
         first_slide_logged: AtomicBool::new(false),
     }

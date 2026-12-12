@@ -269,11 +269,13 @@ impl VodServe {
                 settings,
                 None,
                 None,
+                None,
+                true,
                 super::shared::AttachmentPurpose::SelectedDetail,
             )
             .await
         {
-            Ok((attachment, _)) => attachment,
+            Ok((attachment, _, _)) => attachment,
             Err(reason) => {
                 tracing::debug!(target: "plurxd::vodserve", file_id = file.id, %reason,
                     "selected detail copy prerequisites unavailable");

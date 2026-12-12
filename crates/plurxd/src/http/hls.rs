@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use plurx_core::domain::{
     MediaFile, MediaSessionActivation, MediaSessionActivationOutcome,
@@ -184,6 +183,11 @@ mod subtitle_playlist;
 pub use subtitle_playlist::*;
 // split: end hls-subtitle-playlist
 
+// The session-scoped speaker-Atmos sidecar, rebased to the session origin.
+#[path = "hls/speaker_atmos.rs"]
+mod speaker_atmos;
+pub use speaker_atmos::*;
+
 // split: begin hls-context
 #[path = "hls/context.rs"]
 mod context;
@@ -193,7 +197,7 @@ use context::*;
 
 // split: begin hls-subtitle-names
 #[path = "hls/subtitle_names.rs"]
-mod subtitle_names;
+pub(crate) mod subtitle_names;
 use subtitle_names::*;
 // split: end hls-subtitle-names
 

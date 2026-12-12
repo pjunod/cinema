@@ -303,6 +303,155 @@ impl LuminanceFixture {
             .await
             .expect("stamp")
     }
+
+    /// A row catalogued as the stream read classified it: `hdr` and
+    /// `hdr_format` from the same rules, for a signalled PQ or HLG stream.
+    async fn signalled_hdr_row(&self, name: &str, codec: &str, transfer: &str) -> (i64, PathBuf) {
+        let path = self.root.join(name);
+        std::fs::write(&path, path.to_string_lossy().as_bytes()).expect("media stand-in");
+        let (size, mtime) = scan::file_stat(&path).await.expect("stat");
+        let document = serde_json::json!({"streams": [{
+            "codec_type": "video", "codec_name": codec, "pix_fmt": "yuv420p10le",
+            "color_transfer": transfer, "color_primaries": "bt2020"
+        }], "path": path.display().to_string()});
+        let classified = plurx_core::scan::probe::parse_probe_json(&document);
+        let id = self
+            .store
+            .upsert_file(
+                self.item,
+                path.to_str().expect("utf8 path"),
+                size,
+                mtime,
+                &ProbeResult {
+                    video_codec: Some(codec.to_owned()),
+                    bit_depth: Some(10),
+                    hdr: classified.hdr,
+                    hdr_format: classified.hdr_format,
+                    raw_json: Some(document.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("file");
+        (id, path)
+    }
+
+    async fn run_hdr10plus<F, Fut>(&self, digest: &str, read_frame: F)
+    where
+        F: Fn(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = Result<serde_json::Value, plurx_core::error::ProbeError>>,
+    {
+        self.jobs
+            .backfill_hdr10plus_frames_with(digest, read_frame, || std::future::ready(true))
+            .await;
+    }
+
+    async fn hdr10plus_cursor(&self) -> Option<String> {
+        let key = self
+            .jobs
+            .local_job_key(keys::JOB_HDR10PLUS_FRAME_BACKFILL_CURSOR);
+        self.store.get_setting(&key).await.expect("cursor")
+    }
+
+    async fn hdr10plus_done(&self) -> Option<String> {
+        self.store
+            .get_setting(keys::JOB_HDR10PLUS_FRAME_BACKFILL_DONE)
+            .await
+            .expect("stamp")
+    }
+}
+
+fn hdr10plus_frame() -> serde_json::Value {
+    serde_json::json!({"frames": [{
+        "color_transfer": "smpte2084", "color_primaries": "bt2020",
+        "side_data_list": [
+            {"side_data_type": "Content light level metadata", "max_content": 0, "max_average": 0},
+            {"side_data_type": "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"}
+        ]
+    }]})
+}
+
+/// E-3EDECE2CA6: HDR10+ titles catalogued before the scanner asked their
+/// frames are labelled "HDR10" and never rescanned, so this walk relabels
+/// them, once per pipeline digest, and leaves every other row alone.
+#[tokio::test]
+async fn hdr10plus_backfill_relabels_plain_hdr10_rows_once_per_pipeline_digest() {
+    let fixture = LuminanceFixture::new().await;
+    let (plus_id, plus) = fixture
+        .signalled_hdr_row("plus.mkv", "hevc", "smpte2084")
+        .await;
+    let (plain_id, plain) = fixture
+        .signalled_hdr_row("plain.mkv", "hevc", "smpte2084")
+        .await;
+    let (av1_id, av1) = fixture
+        .signalled_hdr_row("plus.mp4", "av1", "smpte2084")
+        .await;
+    // Not candidates: HLG, and PQ H.264.
+    let (hlg_id, _) = fixture
+        .signalled_hdr_row("hlg.mkv", "hevc", "arib-std-b67")
+        .await;
+    let (h264_id, _) = fixture
+        .signalled_hdr_row("pq264.mkv", "h264", "smpte2084")
+        .await;
+    assert_eq!(
+        fixture.file(plus_id).await.hdr_format.as_deref(),
+        Some("HDR10")
+    );
+
+    let reads = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let read_frame = {
+        let reads = Arc::clone(&reads);
+        let (plus, av1) = (plus.clone(), av1.clone());
+        move |path: PathBuf| {
+            reads.lock().expect("reads").push(path.clone());
+            let answer = if path == plus || path == av1 {
+                Ok(hdr10plus_frame())
+            } else {
+                Ok(frame_with_transfer("smpte2084"))
+            };
+            async move { answer }
+        }
+    };
+
+    fixture.run_hdr10plus("digest-one", &read_frame).await;
+    assert_eq!(
+        *reads.lock().expect("reads"),
+        vec![plus.clone(), plain.clone(), av1.clone()],
+        "only plain-HDR10 HEVC and AV1 rows are read, in id order"
+    );
+    for (id, label) in [
+        (plus_id, "HDR10+"),
+        (av1_id, "HDR10+"),
+        (plain_id, "HDR10"),
+        (hlg_id, "HLG"),
+        (h264_id, "HDR10"),
+    ] {
+        let row = fixture.file(id).await;
+        assert_eq!(row.hdr_format.as_deref(), Some(label), "row {id}");
+    }
+    assert_eq!(fixture.file(plus_id).await.hdr.as_deref(), Some("hdr10"));
+    assert_eq!(
+        fixture.hdr10plus_cursor().await,
+        Some(format!("digest-one:{av1_id}"))
+    );
+    assert_eq!(fixture.hdr10plus_done().await, None);
+
+    fixture.run_hdr10plus("digest-one", &read_frame).await;
+    assert_eq!(
+        fixture.hdr10plus_done().await.as_deref(),
+        Some("digest-one")
+    );
+    fixture.run_hdr10plus("digest-one", &read_frame).await;
+    assert_eq!(
+        reads.lock().expect("reads").len(),
+        3,
+        "a completed digest never reads again"
+    );
+
+    // Another digest walks again and reads only the rows still plain HDR10.
+    reads.lock().expect("reads").clear();
+    fixture.run_hdr10plus("digest-two", &read_frame).await;
+    assert_eq!(*reads.lock().expect("reads"), vec![plain.clone()]);
 }
 
 fn frame_with_transfer(transfer: &str) -> serde_json::Value {
@@ -893,9 +1042,12 @@ async fn playback_preparation_is_durable_exact_and_independent_of_discovery() {
     use plurx_core::transcode::CopyVideoOptions;
     let store = SqliteStore::open_in_memory().expect("store");
     store
-        .put_setting(keys::VOD_INDEX_MINS, "0")
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
         .await
-        .expect("disable discovery");
+        .expect("pause analysis discovery");
     let library = store
         .create_library(&NewLibrary {
             name: "Movies".to_owned(),
@@ -1034,11 +1186,13 @@ async fn playback_preparation_is_durable_exact_and_independent_of_discovery() {
     );
     assert_eq!(
         store
-            .get_setting(keys::VOD_INDEX_MINS)
+            .get_setting(&plurx_core::store::background_jobs::job_pause_key(Some(
+                "analysis"
+            )))
             .await
             .expect("setting")
             .as_deref(),
-        Some("0")
+        Some("true")
     );
 }
 
@@ -1073,10 +1227,6 @@ async fn playback_preparation_wakes_busy_analysis_for_any_live_request_waiter() 
     use plurx_core::transcode::CopyVideoOptions;
 
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("shared indexing on");
     let library = store
         .create_library(&NewLibrary {
             name: "Movies".to_owned(),
@@ -1245,10 +1395,6 @@ async fn playback_preparation_wakes_idle_analysis_within_two_seconds() {
     use plurx_core::transcode::CopyVideoOptions;
 
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("shared indexing on");
     let library = store
         .create_library(&NewLibrary {
             name: "Movies".to_owned(),
@@ -2007,6 +2153,7 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
         mtime: file.mtime,
         samples: 7,
         differing: 1,
+        index_attempts: 0,
     };
     assert!(store
         .merge_file_probe_hevc_parameter_sets(file_id, file.size, file.mtime, &verdict.to_json())
@@ -2195,11 +2342,7 @@ async fn seed_subtitle_backfill(store: &SqliteStore, media: &Path, count: usize)
 }
 
 async fn enable_subtitle_backfill(store: &SqliteStore) {
-    for key in [
-        keys::VOD_INDEX_CLUSTER_CACHE,
-        keys::SUBTITLE_CLUSTER_SOURCES,
-        keys::SUBTITLE_BACKFILL,
-    ] {
+    for key in [keys::SUBTITLE_CLUSTER_SOURCES, keys::SUBTITLE_BACKFILL] {
         store.put_setting(key, "1").await.expect("setting");
     }
 }
@@ -2251,10 +2394,7 @@ async fn busy_workers_allow_one_foreground_self_claim_and_one_subtitle_producer(
         )
         .await
         .expect("catalog file");
-    for key in [
-        keys::VOD_INDEX_CLUSTER_CACHE,
-        keys::SUBTITLE_CLUSTER_SOURCES,
-    ] {
+    for key in [keys::SUBTITLE_CLUSTER_SOURCES] {
         store.put_setting(key, "1").await.expect("setting");
     }
     let jobs = manager(store.clone(), artwork.path());
@@ -2333,10 +2473,7 @@ async fn unready_learner_cannot_claim_a_foreground_subtitle_source_request() {
     let artwork = tempfile::tempdir().expect("artwork");
     let work = tempfile::tempdir().expect("work");
     let file_id = seed_subtitle_backfill(store.as_ref(), media.path(), 1).await[0];
-    for key in [
-        keys::VOD_INDEX_CLUSTER_CACHE,
-        keys::SUBTITLE_CLUSTER_SOURCES,
-    ] {
+    for key in [keys::SUBTITLE_CLUSTER_SOURCES] {
         store.put_setting(key, "1").await.expect("setting");
     }
     let jobs = Arc::new(JobManager::new_with_scan_prune_percent(
@@ -2375,10 +2512,7 @@ async fn full_subtitle_coverage_settles_ready_without_spawning_a_pass() {
             .expect("sampled source digest")
             .observation
             .source_sha256;
-    for key in [
-        keys::VOD_INDEX_CLUSTER_CACHE,
-        keys::SUBTITLE_CLUSTER_SOURCES,
-    ] {
+    for key in [keys::SUBTITLE_CLUSTER_SOURCES] {
         store.put_setting(key, "1").await.expect("setting");
     }
     store
@@ -2433,10 +2567,7 @@ async fn remove_original_complete_publisher_and_request_third_ordinal_recovers_t
     let file = catalogued_fixture(&store, &fixture).await;
     let artwork = tempfile::tempdir().expect("artwork");
     let work = tempfile::tempdir().expect("work");
-    for key in [
-        keys::VOD_INDEX_CLUSTER_CACHE,
-        keys::SUBTITLE_CLUSTER_SOURCES,
-    ] {
+    for key in [keys::SUBTITLE_CLUSTER_SOURCES] {
         store.put_setting(key, "1").await.expect("setting");
     }
     let jobs = manager(store.clone(), artwork.path());
@@ -3083,43 +3214,41 @@ async fn background_lanes_look_at_their_settings_through_the_applied_view() {
         assert!(read, "a readable view is a read switch");
         (
             lanes,
-            lane_cluster_fragment_index_enabled(&jobs.applied).await,
             lane_subtitle_source_queue_enabled(&jobs.applied).await,
             lane_analysis_retry_policy(&jobs.applied).await,
         )
     };
 
     // Idle: nothing configured, every lane closed, nothing from authority.
-    let (lanes, fragments, subtitles, policy) = look(Arc::clone(&jobs)).await;
-    assert!(lanes.is_empty() && !fragments && !subtitles);
+    let (lanes, subtitles, policy) = look(Arc::clone(&jobs)).await;
+    assert!(lanes.is_empty() && !subtitles);
     assert_eq!(policy, jobs.analysis_retry_policy().await);
     assert_eq!(
         lane_view_reads(&jobs),
-        (4, 0),
-        "four looks, all from the view"
+        (3, 0),
+        "three looks, all from the view"
     );
 
     // Work present: each switch on opens its lane, still from the view.
     for (key, value) in [
         (keys::JOB_CACHE_PRODUCE_MINS, "5"),
         (keys::VOD_OUTPUT_PREPARATION, "copy"),
-        (keys::VOD_INDEX_CLUSTER_CACHE, "1"),
         (keys::SUBTITLE_CLUSTER_SOURCES, "1"),
     ] {
         store.put_setting(key, value).await.expect("setting");
     }
-    let (lanes, fragments, subtitles, _) = look(Arc::clone(&jobs)).await;
+    let (lanes, subtitles, _) = look(Arc::clone(&jobs)).await;
     assert!(lanes.speculative, "the discovery schedule opens its lane");
     assert_eq!(lanes.output, crate::vodserve::OutputPreparation::Copy);
-    assert!(fragments && subtitles);
-    assert_eq!(lane_view_reads(&jobs), (8, 0));
+    assert!(subtitles);
+    assert_eq!(lane_view_reads(&jobs), (6, 0));
 
     // The drain's switch is the Store's: no view read.
     assert_eq!(
         jobs.output_preparation_for_drain().await,
         Some(crate::vodserve::OutputPreparation::Copy)
     );
-    assert_eq!(lane_view_reads(&jobs), (8, 0));
+    assert_eq!(lane_view_reads(&jobs), (6, 0));
 }
 
 // ---- D2 (main-merge defects 2026-10-04): preparation lanes ----------
@@ -3222,7 +3351,7 @@ async fn copy_and_encoded_preparation_publish_producing_now() {
     assert_eq!(source.matches(call).count(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn cachekeep_sweep_runs_only_with_the_schedule_on() {
     let store = Arc::new(SqliteStore::open_in_memory().expect("empty queue store"));
     store
@@ -3252,23 +3381,26 @@ async fn cachekeep_sweep_runs_only_with_the_schedule_on() {
         .with_decoders(vec!["h264".to_owned()])
         .with_cache(cache_root, "test-ffmpeg".to_owned(), "test-node".to_owned()),
     );
-    Arc::clone(&jobs)
-        .work_pretranscode_queue(
-            Arc::clone(&transcode),
-            crate::background_jobs::PreparationLanes {
-                speculative: false,
-                output: crate::vodserve::OutputPreparation::CopyAndEncoded,
-            },
-        )
-        .await;
-    assert!(
-        orphan.exists(),
-        "output preparation alone does not sweep the pre-transcode cache"
-    );
-    Arc::clone(&jobs)
-        .work_pretranscode_queue(transcode, crate::background_jobs::PreparationLanes::ALL)
-        .await;
-    assert!(!orphan.exists(), "the speculative lane maintains its cache");
+    tokio::spawn(async move {
+        Arc::clone(&jobs)
+            .work_pretranscode_queue(
+                Arc::clone(&transcode),
+                crate::background_jobs::PreparationLanes {
+                    speculative: false,
+                    output: crate::vodserve::OutputPreparation::CopyAndEncoded,
+                },
+            )
+            .await;
+        assert!(
+            orphan.exists(),
+            "output preparation alone does not sweep the pre-transcode cache"
+        );
+        jobs.work_pretranscode_queue(transcode, crate::background_jobs::PreparationLanes::ALL)
+            .await;
+        assert!(!orphan.exists(), "the speculative lane maintains its cache");
+    })
+    .await
+    .expect("preparation pass on a Tokio worker");
 }
 
 fn targeted_show_tmdb(
@@ -4198,7 +4330,11 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
     ));
     assert!(jobs.schedule_tick(&transcode).await);
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    // The tick spawns the DV disk pass; wait for its ledger retirement. The
+    // bound is liveness only (a loaded runner can take seconds to schedule
+    // the spawned pass), and the poll sleeps rather than yields so it does
+    // not contend with that pass for the store on every turn.
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if store
                 .dv_recovery_guard_by_id(&intent.guard_id)
@@ -4208,7 +4344,7 @@ async fn safe_rollback_hands_guarded_scratch_to_tool_independent_orphan_retireme
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -4363,6 +4499,88 @@ async fn successful_zero_row_cleanup_does_not_repeat_or_advance_busy_discovery()
         .cluster_fragment_index_job("due-later", "node")
         .await
         .expect("shared interval")
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_paused_analysis_group_looks_for_nothing_until_run() {
+    let dir = crate::test_tempdir().expect("work directory");
+    let database = dir.path().join("catalogue.sqlite");
+    let store = Arc::new(SqliteStore::open(&database).expect("store"));
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Movies".to_owned(),
+            kind: LibraryKind::Movies,
+            paths: vec![dir.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Waiting".to_owned(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    store
+        .upsert_file(
+            item,
+            dir.path().join("waiting.mp4").to_str().expect("path"),
+            100,
+            1,
+            &ProbeResult {
+                video_codec: Some("h264".to_owned()),
+                raw_json: Some(
+                    r#"{"streams":[{"codec_type":"video","codec_name":"h264"}]}"#.to_owned(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file");
+    let jobs = manager(store.clone(), dir.path());
+    let transcode = Arc::new(TranscodeManager::new(
+        store.clone(),
+        dir.path().join("work"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    ));
+    let requests = || {
+        rusqlite::Connection::open(&database)
+            .expect("count connection")
+            .query_row("SELECT COUNT(*) FROM analysis_requests", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("count requests")
+    };
+    let stamp = jobs.local_job_key(keys::JOB_LAST_VOD_INDEX);
+    let pause = plurx_core::store::background_jobs::job_pause_key(Some("analysis"));
+
+    store.put_setting(&pause, "true").await.expect("pause");
+    Arc::clone(&jobs)
+        .build_fragment_indexes(Arc::clone(&transcode))
+        .await;
+    assert_eq!(requests(), 0, "a paused group queues nothing");
+    assert_eq!(
+        store.get_setting(&stamp).await.expect("read stamp"),
+        None,
+        "a paused pass leaves discovery due for the moment Run is pressed"
+    );
+
+    // Activity's Run stores "false"; the next tick looks at once.
+    store.put_setting(&pause, "false").await.expect("run");
+    Arc::clone(&jobs).build_fragment_indexes(transcode).await;
+    assert!(requests() > 0, "a running group queues the waiting file");
+    assert!(store
+        .get_setting(&stamp)
+        .await
+        .expect("read stamp")
         .is_some());
 }
 
@@ -4526,485 +4744,6 @@ async fn a_riding_pass_publishes_only_while_its_source_and_its_row_are_current()
     assert!(dir.join(crate::subtitle_source::MANIFEST_NAME).is_file());
 }
 
-/// Review finding 7, end to end on the non-cluster path: with the gate
-/// open (on this test's thread only), the background index pass over a
-/// file with a PGS track builds its index and publishes the track.
-#[tokio::test]
-async fn the_non_cluster_index_pass_rides_and_publishes() {
-    use crate::subtitle_ride_along::testing::{fixture, Sub};
-    use plurx_core::store::FragmentIndexStore as _;
-
-    let fixture = fixture(0, &[Sub::Pgs]);
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    let file = catalogued_fixture(&store, &fixture).await;
-    let artwork = tempfile::tempdir().expect("artwork");
-    let transcode_dir = crate::test_tempdir().expect("transcode");
-    let jobs = manager(store.clone(), artwork.path());
-    let transcode = Arc::new(TranscodeManager::new(
-        store.clone(),
-        transcode_dir.path().join("work"),
-        EncoderCaps::default(),
-        Pipeline::Cpu,
-    ));
-    let _open = crate::subtitle_ride_along::force_gate_open_on_this_thread();
-
-    Arc::clone(&jobs)
-        .build_fragment_indexes(Arc::clone(&transcode))
-        .await;
-
-    assert!(
-        store
-            .holds_fragment_index_for_source(file.id, file.size, file.mtime)
-            .await
-            .expect("read"),
-        "the index was built"
-    );
-    let dir = crate::subtitle_source::file_dir(
-        &crate::subtitle_source::store_root(transcode.runtime_cache_dir()),
-        file.id,
-    );
-    let manifest = crate::subtitle_source::read_manifest(&dir)
-        .await
-        .expect("the pass published its PGS track");
-    assert_eq!(manifest.ordinals, vec![0]);
-    assert_eq!(
-        manifest.track(0).map(|track| track.verdict),
-        Some(crate::subtitle_source::Verdict::Kept)
-    );
-    // #463 review findings 1 and 6: the local pass — the default one —
-    // has a progress row like the queue's, and the real pass wrote its
-    // ride-along onto it.
-    let row = finished_row_of(&jobs, file.id);
-    assert!(
-        row.job_id.starts_with(&format!("local-index:{}:", file.id)),
-        "{row:?}"
-    );
-    assert_eq!(row.component, "fragment_index");
-    assert!(row.fragments_indexed > 0, "{row:?}");
-    assert_eq!(
-        row.pgs_tracks, 1,
-        "the row names the track it kept: {row:?}"
-    );
-}
-
-/// A local pass over one catalogued fixture, with what it needs.
-async fn local_index_fixture() -> (
-    crate::subtitle_ride_along::testing::Fixture,
-    Arc<SqliteStore>,
-    MediaFile,
-    tempfile::TempDir,
-    tempfile::TempDir,
-    Arc<JobManager>,
-    Arc<TranscodeManager>,
-) {
-    use crate::subtitle_ride_along::testing::{fixture, Sub};
-    let fixture = fixture(0, &[Sub::Pgs]);
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    let file = catalogued_fixture(&store, &fixture).await;
-    let artwork = tempfile::tempdir().expect("artwork");
-    let transcode_dir = crate::test_tempdir().expect("transcode");
-    let jobs = manager(store.clone(), artwork.path());
-    let transcode = Arc::new(TranscodeManager::new(
-        store.clone(),
-        transcode_dir.path().join("work"),
-        EncoderCaps::default(),
-        Pipeline::Cpu,
-    ));
-    (
-        fixture,
-        store,
-        file,
-        artwork,
-        transcode_dir,
-        jobs,
-        transcode,
-    )
-}
-
-/// Lab5 (2026-10-26): the local pass quit whenever the pool was not idle,
-/// and a Dolby Vision title scan holds a background admission for minutes at
-/// a time, back to back, so titles waited days for an index. The pass now
-/// queues behind that work for the heavy lane and builds once it is free.
-#[tokio::test]
-async fn the_local_index_pass_queues_behind_background_work_instead_of_quitting() {
-    use plurx_core::store::FragmentIndexStore as _;
-    let (_fixture, store, file, _artwork, _transcode_dir, jobs, transcode) =
-        local_index_fixture().await;
-    // What a title scan holds while it runs: the heavy lane and its threads.
-    let scan = transcode
-        .admit_fragment()
-        .await
-        .expect("the scan's background admission");
-    let pass = tokio::spawn(Arc::clone(&jobs).build_fragment_indexes(Arc::clone(&transcode)));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        !pass.is_finished(),
-        "the pass waits its turn rather than giving up"
-    );
-    drop(scan);
-    tokio::time::timeout(Duration::from_secs(60), pass)
-        .await
-        .expect("the pass finishes once the lane is free")
-        .expect("the pass");
-    assert!(
-        store
-            .holds_fragment_index_for_source(file.id, file.size, file.mtime)
-            .await
-            .expect("read"),
-        "built after the scan released the lane"
-    );
-}
-
-/// The queued pass still yields to a viewer: when its turn on the lane comes
-/// while playback waits for capacity, it leaves the file due and the pool to
-/// the viewer, and the next pass builds it.
-#[tokio::test]
-async fn a_queued_local_index_pass_yields_to_a_waiting_viewer() {
-    use plurx_core::store::FragmentIndexStore as _;
-    let (_fixture, store, file, _artwork, _transcode_dir, jobs, transcode) =
-        local_index_fixture().await;
-    let scan = transcode
-        .admit_fragment()
-        .await
-        .expect("the scan's background admission");
-    let pass = tokio::spawn(Arc::clone(&jobs).build_fragment_indexes(Arc::clone(&transcode)));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!pass.is_finished(), "queued behind the scan");
-    let viewer = transcode.test_mark_live_waiting();
-    drop(scan);
-    tokio::time::timeout(Duration::from_secs(10), pass)
-        .await
-        .expect("the pass yields promptly")
-        .expect("the pass");
-    let built = || async {
-        store
-            .holds_fragment_index_for_source(file.id, file.size, file.mtime)
-            .await
-            .expect("read")
-    };
-    assert!(!built().await, "the waiting viewer keeps the pool");
-    drop(viewer);
-    Arc::clone(&jobs)
-        .build_fragment_indexes(Arc::clone(&transcode))
-        .await;
-    assert!(built().await, "the next pass builds the file it left due");
-}
-
-/// Review of #1299: the heavy lane has one permit and everything else
-/// try-acquires it, so a pass that waited for the lane before every file won
-/// every turn and held the lane for the whole pass. It waits once; after its
-/// file it releases the lane, and a speech pass queued meanwhile goes next
-/// while the pass stops instead of re-taking the lane.
-#[tokio::test]
-async fn a_local_index_pass_waits_for_the_heavy_lane_once_and_lets_a_queued_worker_go_next() {
-    use crate::subtitle_ride_along::testing::{fixture, Sub};
-    use plurx_core::store::FragmentIndexStore as _;
-    let first = fixture(0, &[Sub::Pgs]);
-    let second = fixture(1, &[Sub::Pgs]);
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    let files = [
-        catalogued_fixture(&store, &first).await,
-        catalogued_fixture(&store, &second).await,
-    ];
-    let artwork = tempfile::tempdir().expect("artwork");
-    let transcode_dir = crate::test_tempdir().expect("transcode");
-    let jobs = manager(store.clone(), artwork.path());
-    let transcode = Arc::new(TranscodeManager::new(
-        store.clone(),
-        transcode_dir.path().join("work"),
-        EncoderCaps::default(),
-        Pipeline::Cpu,
-    ));
-    let scan = transcode
-        .admit_fragment()
-        .await
-        .expect("the scan's background admission");
-    let pass = tokio::spawn(Arc::clone(&jobs).build_fragment_indexes(Arc::clone(&transcode)));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let speech = tokio::spawn({
-        let transcode = Arc::clone(&transcode);
-        async move {
-            transcode
-                .admit_speech_queued(&tokio_util::sync::CancellationToken::new())
-                .await
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    drop(scan);
-    tokio::time::timeout(Duration::from_secs(60), pass)
-        .await
-        .expect("the pass ends")
-        .expect("the pass");
-    let speech = tokio::time::timeout(Duration::from_secs(10), speech)
-        .await
-        .expect("the queued speech pass gets its turn")
-        .expect("speech task")
-        .expect("a speech admission");
-    let mut built = 0;
-    for file in &files {
-        if store
-            .holds_fragment_index_for_source(file.id, file.size, file.mtime)
-            .await
-            .expect("read")
-        {
-            built += 1;
-        }
-    }
-    assert_eq!(
-        built, 1,
-        "one file under the queued turn, then the lane went on"
-    );
-    drop(speech);
-}
-
-/// Lab N4 (2026-10-11): a changed title waited for the round-robin
-/// cursor to wrap the whole library, 4 files a pass. A file a scan just
-/// added or changed is now examined before the backlog, under the same
-/// per-pass bound, and does not move the cursor: the backlog resumes
-/// where it stood.
-#[tokio::test]
-async fn a_fresh_file_is_indexed_before_the_round_robin_backlog() {
-    use plurx_core::store::FragmentIndexStore as _;
-    let media = crate::test_tempdir().expect("media");
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "0")
-        .await
-        .expect("local indexing");
-    let library = store
-        .create_library(&NewLibrary {
-            name: "Backlog".into(),
-            kind: LibraryKind::Movies,
-            paths: vec![media.path().to_owned()],
-            anime: false,
-        })
-        .await
-        .expect("library");
-    let mut files = Vec::new();
-    for n in 0..INDEX_MAX_PER_PASS + 2 {
-        let source = media.path().join(format!("film-{n}.mkv"));
-        std::fs::copy(plurx_core::testfixtures::source("h264"), &source)
-            .expect("copy H.264 fixture");
-        let metadata = std::fs::metadata(&source).expect("stat");
-        let item = store
-            .insert_item(&NewItem {
-                library_id: library.id,
-                kind: ItemKind::Movie,
-                parent_id: None,
-                title: format!("Film {n}"),
-                year: None,
-                season_number: None,
-                episode_number: None,
-            })
-            .await
-            .expect("item");
-        let probe = ProbeResult {
-            video_codec: Some("h264".into()),
-            duration_ms: Some(12_000),
-            ..Default::default()
-        };
-        let mtime = metadata
-            .modified()
-            .expect("mtime")
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("epoch")
-            .as_secs() as i64;
-        let id = store
-            .upsert_file(
-                item,
-                &source.to_string_lossy(),
-                metadata.len() as i64,
-                mtime,
-                &probe,
-            )
-            .await
-            .expect("file");
-        files.push(id);
-    }
-    let work = crate::test_tempdir().expect("work");
-    let jobs = manager(store.clone(), work.path());
-    let transcode = Arc::new(TranscodeManager::new(
-        store.clone(),
-        work.path().join("transcode"),
-        EncoderCaps::default(),
-        Pipeline::Cpu,
-    ));
-    let indexed = async |id: i64| {
-        let file = store.get_file(id).await.expect("read").expect("file");
-        let identity = crate::fragindex::identity_for(
-            &file,
-            plurx_core::transcode::CopyVideoOptions::new(false, false),
-        );
-        store
-            .fragment_index(id, &identity)
-            .await
-            .expect("read")
-            .is_some()
-    };
-    let fresh = *files.last().expect("files");
-    jobs.note_fresh_index_files(vec![fresh]);
-    jobs.clone().build_fragment_indexes(transcode.clone()).await;
-    assert!(indexed(fresh).await, "the fresh file is indexed first");
-    for &id in &files[..INDEX_MAX_PER_PASS - 1] {
-        assert!(indexed(id).await, "the backlog fills the rest of the pass");
-    }
-    let next = files[INDEX_MAX_PER_PASS - 1];
-    assert!(!indexed(next).await, "the per-pass bound still holds");
-    assert!(
-        jobs.fresh_index_files.lock().expect("fresh").is_empty(),
-        "an examined fresh file goes back to the backlog's order"
-    );
-
-    jobs.clone().build_fragment_indexes(transcode.clone()).await;
-    assert!(
-        indexed(next).await,
-        "the backlog resumes where it stood, not after the fresh file"
-    );
-}
-
-#[tokio::test]
-async fn local_hevc_index_refreshes_object_proof_without_cluster_queue() {
-    use plurx_core::store::FragmentIndexStore as _;
-    let media = crate::test_tempdir().expect("media");
-    let source = media.path().join("source.mp4");
-    std::fs::copy(plurx_core::testfixtures::source("closed-gop"), &source)
-        .expect("copy HEVC fixture");
-    let metadata = std::fs::metadata(&source).expect("stat");
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "0")
-        .await
-        .expect("local indexing");
-    let library = store
-        .create_library(&NewLibrary {
-            name: "HEVC proof refresh".into(),
-            kind: LibraryKind::Movies,
-            paths: vec![media.path().to_owned()],
-            anime: false,
-        })
-        .await
-        .expect("library");
-    let item = store
-        .insert_item(&NewItem {
-            library_id: library.id,
-            kind: ItemKind::Movie,
-            parent_id: None,
-            title: "HEVC".into(),
-            year: None,
-            season_number: None,
-            episode_number: None,
-        })
-        .await
-        .expect("item");
-    let probe = ProbeResult {
-        video_codec: Some("hevc".into()),
-        duration_ms: Some(12000),
-        ..Default::default()
-    };
-    let id = store
-        .upsert_file(
-            item,
-            &source.to_string_lossy(),
-            metadata.len() as i64,
-            metadata
-                .modified()
-                .expect("mtime")
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("epoch")
-                .as_secs() as i64,
-            &probe,
-        )
-        .await
-        .expect("file");
-    let file = store.get_file(id).await.expect("read").expect("file");
-    let identity = crate::fragindex::identity_for(
-        &file,
-        plurx_core::transcode::CopyVideoOptions::new(false, false),
-    );
-    let work = crate::test_tempdir().expect("work");
-    let jobs = manager(store.clone(), work.path());
-    let transcode = Arc::new(TranscodeManager::new(
-        store.clone(),
-        work.path().join("transcode"),
-        EncoderCaps::default(),
-        Pipeline::Cpu,
-    ));
-    jobs.clone().build_fragment_indexes(transcode.clone()).await;
-    let mut index = store
-        .fragment_index(id, &identity)
-        .await
-        .expect("read")
-        .expect("initial index");
-    let object = crate::fragment_index_cluster::inspect_source(&file)
-        .await
-        .expect("object");
-    let proof = index
-        .promotion
-        .hevc_configuration
-        .as_mut()
-        .expect("original proof");
-    assert!(proof.current_on_node(&object, jobs.coordinator.node_id()));
-    // Model a prior object's proof with the same catalog size/mtime.
-    proof.source_object_version = "stale-same-size-and-mtime".into();
-    store
-        .put_fragment_index(id, &index)
-        .await
-        .expect("stale row");
-    jobs.clone().build_fragment_indexes(transcode.clone()).await;
-    let mut rebuilt = store
-        .fragment_index(id, &identity)
-        .await
-        .expect("read")
-        .expect("rebuilt index");
-    assert!(rebuilt
-        .promotion
-        .hevc_configuration
-        .as_ref()
-        .expect("refreshed proof")
-        .current_on_node(&object, jobs.coordinator.node_id()));
-
-    let proof = rebuilt
-        .promotion
-        .hevc_configuration
-        .as_mut()
-        .expect("proof");
-    proof.refusal = Some("completed unsupported configuration".into());
-    // An unstamped refusal from the old reader must be analysed again.
-    proof.parser = 0;
-    store
-        .put_fragment_index(id, &rebuilt)
-        .await
-        .expect("old refusal row");
-    jobs.clone().build_fragment_indexes(transcode.clone()).await;
-    assert!(store
-        .fragment_index(id, &identity)
-        .await
-        .expect("read")
-        .expect("re-examined index")
-        .promotion
-        .hevc_configuration
-        .as_ref()
-        .expect("re-examined proof")
-        .permits_on_node(&object, jobs.coordinator.node_id()));
-
-    // A completed refusal from the current reader must remain untouched.
-    rebuilt
-        .promotion
-        .hevc_configuration
-        .as_mut()
-        .expect("proof")
-        .parser = plurx_core::hevc_configuration::PARSER;
-    store
-        .put_fragment_index(id, &rebuilt)
-        .await
-        .expect("refused row");
-    jobs.clone().build_fragment_indexes(transcode.clone()).await;
-    assert_eq!(
-        store.fragment_index(id, &identity).await.expect("read"),
-        Some(rebuilt)
-    );
-}
-
 /// The row a finished pass over `file_id` left behind, as it stood when
 /// the pass ended.
 fn finished_row_of(jobs: &JobManager, file_id: i64) -> AnalysisProgress {
@@ -5027,10 +4766,6 @@ async fn the_queue_worker_row_carries_its_ride_along() {
 
     let fixture = fixture(0, &[Sub::Pgs]);
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("the queue on");
     let file = catalogued_fixture(&store, &fixture).await;
     let artwork = tempfile::tempdir().expect("artwork");
     let transcode_dir = crate::test_tempdir().expect("transcode");
@@ -5083,10 +4818,6 @@ async fn a_foreground_permission_after_the_claim_yields_before_the_hash() {
 
     let fixture = fixture(0, &[Sub::Pgs]);
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("the queue on");
     let file = catalogued_fixture(&store, &fixture).await;
     let artwork = tempfile::tempdir().expect("artwork");
     let transcode_dir = crate::test_tempdir().expect("transcode");
@@ -5174,10 +4905,6 @@ async fn a_serving_node_indexes_its_own_requests_and_an_idle_one_takes_others() 
 
     let fixture = fixture(0, &[Sub::Pgs]);
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("the queue on");
     let file = catalogued_fixture(&store, &fixture).await;
     let artwork = tempfile::tempdir().expect("artwork");
     let transcode_dir = crate::test_tempdir().expect("transcode");
@@ -5278,7 +5005,6 @@ async fn an_idle_node_does_not_reclaim_an_identity_it_cannot_emit() {
     let fixture = fixture(0, &[Sub::Pgs]);
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
     for (key, value) in [
-        (keys::VOD_INDEX_CLUSTER_CACHE, "1"),
         // The uncharged retry comes due within a second.
         (keys::ANALYSIS_BACKOFF_BASE_SECS, "1"),
         (keys::ANALYSIS_BACKOFF_MAX_SECS, "1"),
@@ -5406,10 +5132,6 @@ async fn a_learner_resolves_the_analysis_request_targeted_at_it() {
 
     let fixture = fixture(0, &[Sub::Pgs]);
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("the queue on");
     let file = catalogued_fixture(&store, &fixture).await;
     let artwork = tempfile::tempdir().expect("artwork");
     let transcode_dir = crate::test_tempdir().expect("transcode");
@@ -5697,142 +5419,9 @@ async fn an_analysis_row_carries_its_ride_along() {
     );
 }
 
-/// A file the indexer cannot index is asked once, not once per pass.
-///
-/// Before this, `Truncated` and `Unsupported` were a `tracing::warn!` and
-/// nothing else: the cursor moved on, the next wrap of the library found
-/// the same file with no index, and spent the whole-file read again — up
-/// to thirty minutes of one node's disk, forever, for a title `vodserve`
-/// would go on answering `vod_index_pending` for. Nothing durable said the
-/// question had already been asked.
-///
-/// The fixture is a file whose probe row says HEVC over bytes that are not
-/// video, which is the cheapest reachable `Unsupported`: `copyseg::supports`
-/// lets it through on the codec, and the index pipe then produces no
-/// fragments. Deleting the outcome check in the identity loop makes the
-/// second pass record a second attempt, which is what this fails on.
-#[tokio::test]
-async fn a_file_that_cannot_be_indexed_is_asked_once_per_identity() {
-    use plurx_core::domain::{ItemKind, NewItem, ProbeResult};
-    use plurx_core::store::FragmentIndexStore as _;
-
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    let artwork = tempfile::tempdir().expect("artwork");
-    let transcode_dir = tempfile::tempdir().expect("transcode");
-    let media = tempfile::tempdir().expect("media");
-    let library = store
-        .create_library(&NewLibrary {
-            name: "Movies".into(),
-            kind: LibraryKind::Movies,
-            paths: vec![media.path().to_path_buf()],
-            anime: false,
-        })
-        .await
-        .expect("library");
-    let item = store
-        .insert_item(&NewItem {
-            library_id: library.id,
-            kind: ItemKind::Movie,
-            parent_id: None,
-            title: "Unindexable".into(),
-            year: Some(2026),
-            season_number: None,
-            episode_number: None,
-        })
-        .await
-        .expect("item");
-    let path = media.path().join("unindexable.mkv");
-    std::fs::write(&path, b"not video, but the probe row says otherwise").expect("fixture");
-    let probe = ProbeResult {
-        duration_ms: Some(60_000),
-        container: Some("mkv".into()),
-        video_codec: Some("hevc".into()),
-        width: Some(1920),
-        height: Some(1080),
-        ..Default::default()
-    };
-    let file_id = store
-        .upsert_file(item, &path.to_string_lossy(), 43, 1, &probe)
-        .await
-        .expect("file");
-    let identity = {
-        let file = store.get_file(file_id).await.expect("read").expect("file");
-        let videos = fragment_index_video_identities(store.as_ref(), &file, false, false)
-            .await
-            .expect("identities");
-        crate::fragindex::identity_for(&file, videos[0])
-    };
-
-    let jobs = manager(store.clone(), artwork.path());
-    let transcode = Arc::new(TranscodeManager::new(
-        store.clone(),
-        transcode_dir.path().join("work"),
-        EncoderCaps::default(),
-        Pipeline::Cpu,
-    ));
-
-    Arc::clone(&jobs)
-        .build_fragment_indexes(Arc::clone(&transcode))
-        .await;
-    let first = store
-        .fragment_index_outcome(file_id, &identity)
-        .await
-        .expect("read the outcome")
-        .expect("the pass records why it could not index this file");
-    assert_eq!(first.attempts, 1);
-    assert!(
-        first.is_terminal(clock_ms()),
-        "an unsupported source is terminal, not a wait: {first:?}"
-    );
-    assert!(!first.reason.is_empty(), "the builder's own words are kept");
-
-    // The pass that follows must not spend the read again.
-    Arc::clone(&jobs)
-        .build_fragment_indexes(Arc::clone(&transcode))
-        .await;
-    assert_eq!(
-        store
-            .fragment_index_outcome(file_id, &identity)
-            .await
-            .expect("reread the outcome")
-            .expect("the outcome survives the next pass")
-            .attempts,
-        1,
-        "the second pass re-attempted a file that had already answered"
-    );
-
-    // …until the file itself changes, at which point it is a new question
-    // and the old answer stops matching. Nothing has to notice: the
-    // identity simply differs.
-    store
-        .upsert_file(item, &path.to_string_lossy(), 44, 2, &probe)
-        .await
-        .expect("replace the file");
-    let replaced = {
-        let file = store.get_file(file_id).await.expect("read").expect("file");
-        let videos = fragment_index_video_identities(store.as_ref(), &file, false, false)
-            .await
-            .expect("identities");
-        crate::fragindex::identity_for(&file, videos[0])
-    };
-    assert_ne!(replaced, identity, "the fixture must change the identity");
-    assert_eq!(
-        store
-            .fragment_index_outcome(file_id, &replaced)
-            .await
-            .expect("read the replacement's outcome"),
-        None,
-        "a replaced file does not inherit its predecessor's refusal"
-    );
-}
-
 #[tokio::test]
 async fn analysis_hash_stop_signal_observes_foreground_playback() {
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    store
-        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "1")
-        .await
-        .expect("enable analysis");
     let artwork = tempfile::tempdir().expect("artwork");
     let transcode_dir = tempfile::tempdir().expect("transcode");
     let jobs = manager(store.clone(), artwork.path());
@@ -5870,16 +5459,17 @@ async fn analysis_hash_stop_signal_observes_foreground_playback() {
     );
 }
 
-/// Lab N4: demand, then fresh files, then the backlog from its cursor —
-/// each file once, and only files a library still lists.
+/// Discovery order: the files a scan added or changed come first, in the
+/// order they were noted, then the backlog from its cursor -- each file once,
+/// and only files a library still lists. Only backlog entries are flagged.
 #[test]
-fn index_demand_and_fresh_files_go_before_the_backlog() {
+fn fresh_files_go_before_the_backlog() {
     let paths = [1, 9, 17, 120, 5910]
         .into_iter()
         .map(|file_id| (file_id, PathBuf::from(format!("/{file_id}.mkv"))))
         .collect();
     let ordered: Vec<(i64, bool)> =
-        prioritised_index_paths(paths, Some(17), &[9, 404], &[1, 9, 5910])
+        fresh_first(ordered_index_paths(paths, Some(17)), &[9, 404, 1, 9, 5910])
             .into_iter()
             .map(|(file_id, _, backlog)| (file_id, backlog))
             .collect();
@@ -5986,47 +5576,6 @@ fn a_budget_failure_budgets_the_retry_from_the_rate_it_measured() {
     );
 }
 
-#[test]
-fn shared_timeout_budgets_the_first_individual_index_retry() {
-    use crate::fragindex::{IndexFailure, IndexOutcome};
-    use plurx_core::content_analysis::IndexFailureCode;
-
-    let film_ms = 10_700_000;
-    let duration_ms = Some(film_ms);
-    let size_bytes = 52_384_545_280;
-    let measured = budget_exceeded(2_112_000, 8_700_000, film_ms);
-    let shared = IndexFailure {
-        code: IndexFailureCode::IndexBudgetExceeded,
-        reason: measured.reason.clone(),
-        rows: 900,
-        transient_allowlisted: false,
-        diagnostic: measured
-            .diagnostic
-            .clone()
-            .expect("measured budget diagnostic"),
-    };
-    let retry = index_file_budget_after_shared_pass(
-        duration_ms,
-        size_bytes,
-        None,
-        &IndexOutcome::Failed(Box::new(shared.clone())),
-    );
-    assert_eq!(
-        retry,
-        index_file_budget(duration_ms, size_bytes, Some(&measured))
-    );
-    assert!(retry > index_file_budget(duration_ms, size_bytes, None));
-
-    let process_error = IndexOutcome::Failed(Box::new(IndexFailure {
-        code: IndexFailureCode::IndexProcessFailed,
-        ..shared
-    }));
-    assert_eq!(
-        index_file_budget_after_shared_pass(duration_ms, size_bytes, None, &process_error),
-        index_file_budget(duration_ms, size_bytes, None)
-    );
-}
-
 /// A first attempt on a large, high-bitrate remux is budgeted from its size
 /// too: 79 GB at the slowest planned read rate, not 197 minutes at 8x.
 #[test]
@@ -6037,6 +5586,45 @@ fn a_first_attempt_on_a_large_remux_is_budgeted_from_its_size() {
     assert_eq!(
         index_file_budget(Some(11_820_000), 4_000_000_000, None),
         Duration::from_secs(1_508)
+    );
+}
+
+/// A node whose storage measures slower than the planned minimum budgets its
+/// first attempt from what it measured, so the pass is not killed a third of
+/// the way through and reread from byte 0.
+#[test]
+fn a_first_attempt_plans_for_the_read_rate_this_node_measured() {
+    assert_eq!(
+        planned_index_read_rate_from(0),
+        INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC
+    );
+    assert_eq!(planned_index_read_rate_from(8_000_000), 6_000_000);
+    assert_eq!(
+        planned_index_read_rate_from(200_000_000),
+        INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC
+    );
+    assert_eq!(
+        planned_index_read_rate_from(1_000),
+        INDEX_PLANNED_READ_FLOOR_BYTES_PER_SEC
+    );
+    // Cinema's remuxes: 79 GB at a measured 8 MB/s needs about 2.7 hours.
+    let slow = index_file_budget_at(Some(11_820_000), 79_000_000_000, None, 6_000_000);
+    assert_eq!(
+        slow,
+        Duration::from_secs(79_000_000_000_u64.div_ceil(6_000_000) + 30)
+    );
+    assert!(
+        slow > index_file_budget_at(
+            Some(11_820_000),
+            79_000_000_000,
+            None,
+            INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC
+        )
+    );
+    // The six-hour ceiling still bounds a pathological rate.
+    assert_eq!(
+        index_file_budget_at(Some(11_820_000), 79_000_000_000, None, 1),
+        Duration::from_secs(INDEX_MEASURED_BUDGET_CEILING_SECS)
     );
 }
 
@@ -7649,4 +7237,141 @@ async fn reanalyze_reports_a_held_or_ineligible_probe_repair_as_typed_refusals()
         .await
         .expect("a free lease runs the pass");
     assert_eq!(report.attempted, 0);
+}
+
+/// A Dolby Vision title job's Activity row: its plain-language stage, the
+/// elapsed time measured at read, the attempt it belongs to, and nothing a
+/// reader could turn into a percentage. The row leaves with its attempt on
+/// every exit (finish, failure, a panic), and a stale attempt's guard never
+/// removes the row of the attempt that replaced it after a yield or a lost
+/// lease.
+#[test]
+fn dv_title_progress_reports_stage_and_elapsed_and_leaves_with_its_attempt() {
+    use super::dv_title_stage as stage;
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let artwork = crate::test_tempdir().expect("artwork");
+    let jobs = manager(store, artwork.path());
+    let token = |fence| plurx_core::store::background_jobs::JobToken {
+        job_id: "dv-title-job".into(),
+        node_id: "node".into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        fence,
+        revision: 1,
+        lease_expires_ms: clock_ms() + 30_000,
+    };
+    let probing = || {
+        jobs.analysis_metrics.current_by_stage[AnalysisRuntimeMetrics::stage_index("probing")]
+            .load(Ordering::Relaxed)
+    };
+    let idle = || {
+        jobs.analysis_metrics
+            .current_by_stage
+            .iter()
+            .all(|value| value.load(Ordering::Relaxed) == 0)
+    };
+
+    let first = jobs.start_title_progress(&token(3), 9);
+    let row = jobs.analysis_progress_snapshot().remove(0);
+    assert_eq!(row.component, "dolby_vision_title");
+    assert_eq!(row.stage, stage::STARTING);
+    assert_eq!(row.durable_job_id.as_deref(), Some("dv-title-job"));
+    assert_eq!(row.durable_fence, Some(3));
+    assert_eq!(row.file_id, 9);
+    assert_eq!((row.total_bytes, row.bytes_read), (0, 0), "no percentage");
+    assert_eq!((row.throughput_bps, row.eta_ms), (0, None));
+    assert_eq!(probing(), 1, "title work counts as source-probe lane work");
+
+    for next in [
+        stage::SCANNING,
+        stage::RENDER_AND_COMPARE,
+        stage::PREPARING_PLAYBACK,
+        stage::FINGERPRINTING,
+        stage::PLANNING,
+        stage::COMPARING,
+        stage::PUBLISHING,
+    ] {
+        first.stage(next);
+        assert_eq!(jobs.analysis_progress_snapshot()[0].stage, next);
+        assert_eq!(probing(), 1, "{next} stays in the probing gauge");
+    }
+
+    // Elapsed is measured when the row is read; keep_fresh refreshes the
+    // observation without touching the stage the owner last reported.
+    let before = jobs.analysis_progress_snapshot().remove(0);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    first.keep_fresh();
+    let after = jobs.analysis_progress_snapshot().remove(0);
+    assert_eq!(after.stage, stage::PUBLISHING);
+    assert!(
+        after.updated_at_ms >= before.updated_at_ms + 30,
+        "{after:?}"
+    );
+    assert!(after.elapsed_ms >= before.elapsed_ms + 30, "{after:?}");
+    assert_eq!(after.started_at_ms, before.started_at_ms);
+
+    // A reclaimed attempt (after a yield or a lost lease) owns the row; the
+    // old attempt's guard leaving does not take it away.
+    let second = jobs.start_title_progress(&token(4), 9);
+    second.stage(stage::SCANNING);
+    drop(first);
+    let row = jobs.analysis_progress_snapshot().remove(0);
+    assert_eq!(
+        (row.durable_fence, row.stage.as_str()),
+        (Some(4), stage::SCANNING)
+    );
+    assert_eq!(probing(), 1);
+    drop(second);
+    assert!(jobs.analysis_progress_snapshot().is_empty());
+    assert!(idle());
+    // The replaced attempt was discarded, the second finished: one wall-time
+    // sample and no zero byte samples.
+    let metrics = &jobs.analysis_metrics;
+    assert_eq!(metrics.wall_seconds.count.load(Ordering::Relaxed), 1);
+    for histogram in [&metrics.bytes, &metrics.media_seconds, &metrics.throughput] {
+        assert_eq!(histogram.count.load(Ordering::Relaxed), 0);
+    }
+
+    // An attempt that unwinds leaves no running row behind either.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = jobs.start_title_progress(&token(5), 9);
+        guard.stage(stage::RENDER_AND_COMPARE);
+        panic!("title attempt failed");
+    }));
+    assert!(unwound.is_err());
+    assert!(jobs.analysis_progress_snapshot().is_empty());
+    assert!(idle());
+}
+
+/// A pairing refusal never licenses the disk conversion that drops the
+/// enhancement layer; a content refusal, identity or fit keeps its old
+/// meaning.
+#[test]
+fn a_pairing_refusal_keeps_the_enhancement_layer_on_disk() {
+    use plurx_core::store::dv_refit_jobs::RefitVerdict;
+    use plurx_core::transcode::dv_processing::el_pairing_refusal;
+    use plurx_core::transcode::dv_refit_title::{refusal, RefitSource};
+    let source = RefitSource {
+        file_id: 7,
+        source_size: 1,
+        source_mtime: 2,
+        video_index: 0,
+        probe_revision: 3,
+        helper_identity: "helper".into(),
+    };
+    let paired = refusal(
+        &source,
+        &el_pairing_refusal("unmatched or ambiguous BL/EL PTS/duration"),
+    );
+    assert!(refit_keeps_el(&paired));
+    let content = refusal(
+        &source,
+        "Segment refused: full-resolution enhancement layer",
+    );
+    assert!(!refit_keeps_el(&content));
+    let identity = plurx_core::store::dv_refit_jobs::RefitTitle {
+        verdict: RefitVerdict::Identity,
+        ..paired
+    };
+    assert!(!refit_keeps_el(&identity));
 }

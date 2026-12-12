@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: piotrasd <piotr.kasprzak@me.com>
+Date: Wed, 9 Sep 2026 00:34:10 +0100
+Subject: [PATCH] avformat/spdifenc: preserve pending MAT data on finalization
+
+Adapt the proposed FFmpeg change to the two-buffer MAT muxer in Jellyfin FFmpeg 8.1.3. Preserve complete earlier bursts and mark whether the active buffer contains payload before padding and writing it at EOF.
+
+Adapted from FFmpeg PR 24424, commit 75679cb578d5d3cf8cd282592cbb0af5cf2707b0. Upstream proposal remains unmerged.
+---
+ libavformat/spdifenc.c | 67 ++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 55 insertions(+), 12 deletions(-)
+
+diff --git a/libavformat/spdifenc.c b/libavformat/spdifenc.c
+index ab3f73d..aeb8ce1 100644
+--- a/libavformat/spdifenc.c
++++ b/libavformat/spdifenc.c
+@@ -81,6 +81,7 @@ typedef struct IEC61937Context {
+ 
+     uint16_t truehd_prev_time;      ///< input_timing from the last frame
+     int truehd_prev_size;           ///< previous frame size in bytes, including any MAT codes
++    int truehd_active_has_payload;  ///< active MAT contains coded AU bytes
+     int truehd_samples_per_frame;   ///< samples per frame for padding calculation
+ 
+     /* AVOptions: */
+@@ -509,6 +510,7 @@ static int spdif_header_truehd(AVFormatContext *s, AVPacket *pkt)
+                 ctx->hd_buf_idx ^= 1;
+                 hd_buf = ctx->hd_buf[ctx->hd_buf_idx];
+                 ctx->hd_buf_filled = 0;
++                ctx->truehd_active_has_payload = 0;
+ 
+                 /* inter-frame gap has to be counted as well, add it */
+                 code_len_remaining += MAT_PKT_OFFSET - MAT_FRAME_SIZE;
+@@ -544,6 +546,7 @@ static int spdif_header_truehd(AVFormatContext *s, AVPacket *pkt)
+ 
+             memcpy(hd_buf + ctx->hd_buf_filled, dataptr, data_to_insert);
+             ctx->hd_buf_filled += data_to_insert;
++            ctx->truehd_active_has_payload = 1;
+             dataptr += data_to_insert;
+             data_remaining -= data_to_insert;
+         }
+@@ -623,20 +626,11 @@ static av_always_inline void spdif_put_16(IEC61937Context *ctx,
+         avio_wl16(pb, val);
+ }
+ 
+-static int spdif_write_packet(struct AVFormatContext *s, AVPacket *pkt)
++static int spdif_write_burst(AVFormatContext *s)
+ {
+     IEC61937Context *ctx = s->priv_data;
+-    int ret, padding;
+-
+-    ctx->out_buf = pkt->data;
+-    ctx->out_bytes = pkt->size;
+-    ctx->length_code = FFALIGN(pkt->size, 2) << 3;
+-    ctx->use_preamble = 1;
+-    ctx->extra_bswap = 0;
++    int padding;
+ 
+-    ret = ctx->header_info(s, pkt);
+-    if (ret < 0)
+-        return ret;
+     if (!ctx->pkt_offset)
+         return 0;
+ 
+@@ -672,7 +666,55 @@ static int spdif_write_packet(struct AVFormatContext *s, AVPacket *pkt)
+     av_log(s, AV_LOG_DEBUG, "type=%x len=%i pkt_offset=%i\n",
+            ctx->data_type, ctx->out_bytes, ctx->pkt_offset);
+ 
+-    return 0;
++    return s->pb->error < 0 ? s->pb->error : 0;
++}
++
++static int spdif_write_packet(struct AVFormatContext *s, AVPacket *pkt)
++{
++    IEC61937Context *ctx = s->priv_data;
++    int ret;
++
++    ctx->out_buf = pkt->data;
++    ctx->out_bytes = pkt->size;
++    ctx->length_code = FFALIGN(pkt->size, 2) << 3;
++    ctx->use_preamble = 1;
++    ctx->extra_bswap = 0;
++
++    ret = ctx->header_info(s, pkt);
++    if (ret < 0)
++        return ret;
++    return spdif_write_burst(s);
++}
++
++static int spdif_write_trailer(AVFormatContext *s)
++{
++    IEC61937Context *ctx = s->priv_data;
++    uint8_t *hd_buf;
++
++    if (ctx->header_info != spdif_header_truehd || !ctx->truehd_active_has_payload)
++        return 0;
++
++    hd_buf = ctx->hd_buf[ctx->hd_buf_idx];
++    for (int i = 0; i < FF_ARRAY_ELEMS(mat_codes); i++) {
++        if (ctx->hd_buf_filled > mat_codes[i].pos)
++            continue;
++        memset(hd_buf + ctx->hd_buf_filled, 0,
++               mat_codes[i].pos - ctx->hd_buf_filled);
++        memcpy(hd_buf + mat_codes[i].pos, mat_codes[i].code, mat_codes[i].len);
++        ctx->hd_buf_filled = mat_codes[i].pos + mat_codes[i].len;
++    }
++
++    if (ctx->hd_buf_filled != MAT_FRAME_SIZE)
++        return AVERROR_BUG;
++
++    ctx->out_buf      = hd_buf;
++    ctx->out_bytes    = MAT_FRAME_SIZE;
++    ctx->data_type    = IEC61937_TRUEHD;
++    ctx->length_code  = MAT_FRAME_SIZE;
++    ctx->pkt_offset   = MAT_PKT_OFFSET;
++    ctx->use_preamble = 1;
++    ctx->extra_bswap  = 0;
++    return spdif_write_burst(s);
+ }
+ 
+ const FFOutputFormat ff_spdif_muxer = {
+@@ -685,6 +727,7 @@ const FFOutputFormat ff_spdif_muxer = {
+     .p.subtitle_codec  = AV_CODEC_ID_NONE,
+     .write_header      = spdif_write_header,
+     .write_packet      = spdif_write_packet,
++    .write_trailer     = spdif_write_trailer,
+     .deinit            = spdif_deinit,
+     .p.flags           = AVFMT_NOTIMESTAMPS,
+     .p.priv_class      = &spdif_class,

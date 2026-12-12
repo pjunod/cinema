@@ -216,6 +216,8 @@ fn partial_coverage_preserves_legacy_settings_facts_and_reports_the_enabled_poli
 
 fn test_delivery(method: &'static str, started_unix: i64) -> Delivery {
     Delivery {
+        stop_kind: None,
+        stop_id: None,
         vod_observation: None,
         method,
         presentation: Some("live-recovery"),
@@ -228,6 +230,8 @@ fn test_delivery(method: &'static str, started_unix: i64) -> Delivery {
         session_id: Some(format!("session-{started_unix}")),
         delivered_bytes: Some(4_096),
         delivered_bps: Some(8_000),
+        viewer: Default::default(),
+        route: Default::default(),
     }
 }
 
@@ -280,7 +284,7 @@ fn shipped_marker_prewarm_placeholder_is_correlatable_without_a_session_id() {
     );
 
     let streams = crate::progressive::Streams::new();
-    let (_stream, guard) = streams.register("progressive", 11, "paul", 7, 70, 1.0);
+    let (_stream, guard) = streams.register("progressive", 11, ("paul", None), 7, 70, 1.0);
     assert!(
         streams.contains_delivery(11, 7),
         "a concurrent progressive remux blocks sessionless VOD attribution"
@@ -295,6 +299,61 @@ fn shipped_marker_prewarm_placeholder_is_correlatable_without_a_session_id() {
 }
 
 #[test]
+fn clustered_activity_names_the_client_from_the_node_the_viewer_reached() {
+    let stop_id = crate::live_tv::live_stop_id("relayed-capability");
+    let session = crate::transcode::session_log_id("peer-placed-session");
+    let snapshot = |value: serde_json::Value| {
+        PeerActivityOutcome::Answered(Box::new(
+            serde_json::from_value::<crate::http::internal_activity::ActivitySnapshot>(value)
+                .expect("peer snapshot"),
+        ))
+    };
+    // node-b runs the stream and owns the tuner; node-c took both requests.
+    let peers = PeerActivityRead::Peers(
+        vec![
+            (
+                "node-b".to_owned(),
+                snapshot(serde_json::json!({
+                    "node_id": "node-b",
+                    "deliveries": [{"method": "hls-transcode", "user": "viewer", "file_id": 3,
+                        "item_id": 103, "title": "Placed title", "session_id": session,
+                        "started_unix": 3, "idle_seconds": 0,
+                        "ingress_node_id": "node-c", "worker_node_id": "node-b",
+                        "via": "remote_placement"}],
+                    "live_tv": [{"stop_id": stop_id, "channel_number": "7.1",
+                        "channel_name": "KXTV", "user": "viewer", "owner_node_id": "node-b",
+                        "encoder": "copy", "age_seconds": 1, "output_height": 1080,
+                        "state": "active"}],
+                })),
+            ),
+            (
+                "node-c".to_owned(),
+                snapshot(serde_json::json!({
+                    "node_id": "node-c",
+                    "deliveries": [],
+                    "placements": [{"session_id": session, "worker_node_id": "node-b",
+                        "attempts": [], "client": "Apple TV"}],
+                    "live_clients": [{"stop_id": stop_id, "client": "Android TV"}],
+                })),
+            ),
+        ]
+        .into(),
+    );
+    let live_tv = clustered_live_tv(Vec::new(), &peers);
+    assert_eq!(live_tv.len(), 1);
+    assert_eq!(live_tv[0].client.as_deref(), Some("Android TV"));
+    let rows = serde_json::to_value(clustered_deliveries("node-a", Vec::new(), &peers))
+        .expect("cluster deliveries serialize");
+    let placed = rows
+        .as_array()
+        .expect("delivery array")
+        .iter()
+        .find(|row| row["session_id"] == session.as_str())
+        .expect("the placed stream");
+    assert_eq!(placed["client"], "Apple TV", "{placed}");
+}
+
+#[test]
 fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
     let peers = PeerActivityRead::Peers(
         vec![
@@ -305,6 +364,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                         workers: None,
                         node_id: "node-b".to_owned(),
                         deliveries: vec![ActivityDelivery {
+                            stop_id: None,
                             vod_observation: None,
                             method: "direct".to_owned(),
                             presentation: None,
@@ -317,11 +377,15 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                             idle_seconds: 1,
                             delivered_bytes: None,
                             delivered_bps: None,
+                            viewer: Default::default(),
+                            route: Default::default(),
                         }],
                         source_processed: Vec::new(),
                         receiver_processed: Vec::new(),
                         analysis: Vec::new(),
                         live_tv: vec![crate::live_tv::LiveTvActivity {
+                            client: None,
+                            stop_id: String::new(),
                             channel_number: "7.1".into(),
                             channel_name: "Remote TV".into(),
                             user: "viewer".into(),
@@ -332,8 +396,17 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                             state: "active".into(),
                             programme_title: Some("City Beat".into()),
                             delivery: None,
+                            output_service: Some(crate::live_tv::LiveTvOutputService {
+                                generation: 2,
+                                phase: plurx_core::resource_observation::WorkPhase::InputPaced,
+                                committed_segment_bytes: 4_096,
+                                sample_age_ms: 500,
+                            }),
                         }],
                         dvr: None,
+                        placements: Vec::new(),
+                        live_clients: Vec::new(),
+                        node_work: None,
                     },
                 )),
             ),
@@ -355,6 +428,11 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
     assert_eq!(live_tv.len(), 1);
     assert_eq!(live_tv[0].owner_node_id, "node-b");
     assert_eq!(live_tv[0].channel_name, "Remote TV");
+    let output = live_tv[0]
+        .output_service
+        .expect("remote owner output service");
+    assert_eq!(output.generation, 2);
+    assert_eq!(output.committed_segment_bytes, 4_096);
     let rows = rows.as_array().expect("delivery array");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["node_id"], "node-b");
@@ -1671,6 +1749,7 @@ async fn client_event_joins_and_persists_every_live_session_measurement() {
         pending_fetched_segment: None,
         speed: Some(2.0),
         recent_speed: Some(1.7),
+        resource_service: None,
         out_time_ms: Some(10_000),
         progress_idle_ms: 15,
         producer_exit_success: Some(false),
@@ -1697,6 +1776,7 @@ async fn client_event_joins_and_persists_every_live_session_measurement() {
         readrate: 2.0,
         suspended: true,
         suspend_count: 1,
+        placement: Default::default(),
     };
     emit_client_playback_event(Arc::clone(&store), event, Some(&info), None, None);
     let row = tokio::time::timeout(Duration::from_secs(2), async {
@@ -2180,4 +2260,29 @@ fn cluster_directory_metrics_render_each_outcome() {
     ] {
         assert!(rendered.contains(line), "missing {line:?} in\n{rendered}");
     }
+}
+
+#[test]
+fn the_header_pill_counts_running_background_jobs_only() {
+    let count =
+        |kind: &str, state: &str, count: i64| plurx_core::store::background_jobs::JobCount {
+            kind: kind.to_owned(),
+            state: state.to_owned(),
+            count,
+            expired_leases: 0,
+            oldest_age_ms: 0,
+            overdue_manual: 0,
+        };
+    assert!(running_jobs_activity(&[count("probe", "queued", 9)]).is_none());
+    let pill = running_jobs_activity(&[
+        count("probe", "running", 2),
+        count("subtitle", "running", 1),
+        count("probe", "queued", 9),
+        count("probe", "cancelling", 4),
+    ])
+    .expect("running jobs show");
+    assert_eq!(pill.kind, "background_jobs");
+    assert_eq!(pill.label, "3 background jobs running");
+    let one = running_jobs_activity(&[count("probe", "running", 1)]).expect("one");
+    assert_eq!(one.label, "1 background job running");
 }

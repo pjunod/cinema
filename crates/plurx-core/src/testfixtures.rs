@@ -234,6 +234,82 @@ pub fn source_with_eac3_audio() -> PathBuf {
     path
 }
 
+/// Keep the authored HDR10 video and mux a six-channel 48 kHz E-AC-3 encode.
+pub fn rolling_hdr10_with_eac3() -> Vec<u8> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/dv-runtime/rolling-hdr10-with-aac.mp4");
+    run(Command::new(ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(source)
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=5.1",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "eac3",
+            "-b:a",
+            "640k",
+            "-ar",
+            "48000",
+            "-shortest",
+            "-avoid_negative_ts",
+            "make_zero",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+            "-use_editlist",
+            "0",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]))
+}
+
+/// The repository's authored PGS track (`scripts/mkpgs 1920 1080`): two
+/// cues, 1–7 s and 9–15 s, on a 1920×1080 canvas.
+const AUTHORED_PGS: &[u8] = include_bytes!("../../../fuzz/corpus/inspect_sup/mkpgs-1920x1080.sup");
+
+/// A broadcast-shaped MPEG-TS with one DVB image subtitle track.
+///
+/// 640×360 black MPEG-2 video for three seconds, and the authored PGS cues
+/// re-encoded bitmap-to-bitmap as `dvb_subtitle` and delayed by one second,
+/// so the first cue appears about one second into the picture and every
+/// frame before it has no subtitle. The subtitle canvas (1920×1080) is larger
+/// than the picture, as a DVB track's often is on a downscaled delivery, so a
+/// graph that forgot to scale the subtitle plane would draw nothing at all.
+pub fn dvb_subtitle_source() -> PathBuf {
+    require_ffmpeg();
+    let dir = fixture_dir();
+    let path = dir.join("dvb-subtitle.ts");
+    publish_fixture_if_absent(&path, "dvb-subtitle.ts", |temporary| {
+        let pgs = scratch_path(&dir, "dvb-subtitle-input.sup");
+        std::fs::write(&pgs, AUTHORED_PGS).expect("writing the PGS input");
+        let mut cmd = Command::new(ffmpeg());
+        cmd.args(["-y", "-v", "error"])
+            .args(["-f", "lavfi", "-i", "color=c=black:s=640x360:r=25:d=3"])
+            .args(["-itsoffset", "1", "-f", "sup", "-i"])
+            .arg(&pgs)
+            .args(["-map", "0:v", "-map", "1:s"])
+            .args(["-c:v", "mpeg2video", "-q:v", "31", "-c:s", "dvbsub"])
+            .args(["-metadata:s:s:0", "language=deu", "-f", "mpegts"])
+            .arg(temporary);
+        let out = cmd.output().expect("running ffmpeg");
+        let _ = std::fs::remove_file(&pgs);
+        assert!(
+            out.status.success(),
+            "{cmd:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    });
+    path
+}
+
 /// The production pipe command — the same arguments `copy_pipe_args` builds —
 /// run against a fixture, cached beside the source.
 pub fn pipe(kind: &str) -> Vec<u8> {
@@ -443,6 +519,85 @@ pub fn replace_avc_sample_entry(init: &mut crate::fmp4::Init, sample_entry: [u8;
 }
 
 /// Where [`pipe`] caches its output, for tests that hand the path to ffprobe.
+/// An SMPTE ST 2094-40 (HDR10+) T.35 message with one processing window,
+/// written field by field from the standard's syntax. `tag` is stored in the
+/// first maxscl component and in average_maxrgb, so a decoder that parses
+/// the message reports which picture it came from (`tag/100000`).
+pub fn st2094_40(tag: u32) -> Vec<u8> {
+    let fields: [(u32, u32); 21] = [
+        (0xB5, 8),    // itu_t_t35_country_code
+        (0x003C, 16), // itu_t_t35_terminal_provider_code
+        (0x0001, 16), // itu_t_t35_terminal_provider_oriented_code
+        (4, 8),       // application_identifier
+        (1, 8),       // application_version
+        (1, 2),       // num_windows
+        (1000, 27),   // targeted_system_display_maximum_luminance
+        (0, 1),       // targeted_system_display_actual_peak_luminance_flag
+        (tag, 17),    // maxscl[0]
+        (50_000, 17), // maxscl[1]
+        (40_000, 17), // maxscl[2]
+        (tag, 17),    // average_maxrgb
+        (2, 4),       // num_distribution_maxrgb_percentiles
+        (1, 7),       // distribution_maxrgb_percentages[0]
+        (100, 17),    // distribution_maxrgb_percentiles[0]
+        (99, 7),      // distribution_maxrgb_percentages[1]
+        (90_000, 17), // distribution_maxrgb_percentiles[1]
+        (0, 10),      // fraction_bright_pixels
+        (0, 1),       // mastering_display_actual_peak_luminance_flag
+        (0, 1),       // tone_mapping_flag
+        (0, 1),       // color_saturation_mapping_flag
+    ];
+    let mut out = Vec::new();
+    let mut used = 0u32;
+    for (value, width) in fields {
+        for bit in (0..width).rev() {
+            if used.is_multiple_of(8) {
+                out.push(0);
+            }
+            let last = out.last_mut().expect("a byte was pushed");
+            *last |= (((value >> bit) & 1) as u8) << (7 - used % 8);
+            used += 1;
+        }
+    }
+    out
+}
+
+/// The `open-gop` pipe (B-frame HEVC with AAC) with an HDR10+ message on
+/// every picture: [`st2094_40`] tagged with the picture's presentation time
+/// in track ticks, modulo 100 000. A fragmented MP4 file, cached.
+pub fn hdr10plus_source() -> PathBuf {
+    use crate::fmp4::{FragmentReader, Unit};
+    let out = fixture_dir().join("hdr10plus-open-gop.pipe.mp4");
+    let stream = pipe("open-gop");
+    publish_fixture_if_absent(&out, "hdr10plus-open-gop", |temporary| {
+        let mut reader = FragmentReader::new();
+        reader.push(&stream);
+        let mut init = None;
+        let mut bytes = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("the pipe fixture parses") {
+            match unit {
+                Unit::Init(parsed) => {
+                    bytes.extend_from_slice(&parsed.bytes);
+                    init = Some(parsed);
+                }
+                Unit::Fragment(mut fragment) => {
+                    let init = init.as_ref().expect("init precedes fragments");
+                    crate::fmp4::write_st2094_40_fragment(&mut fragment, init, |time| {
+                        let tag =
+                            u32::try_from(time.presentation()).expect("a short fixture") % 100_000;
+                        Ok(Some(std::sync::Arc::from(st2094_40(tag))))
+                    })
+                    .expect("HDR10+ fits every fixture picture");
+                    bytes.extend_from_slice(&fragment.bytes);
+                }
+                Unit::Trailer => {}
+            }
+        }
+        std::fs::write(temporary, bytes).expect("writing the HDR10+ fixture");
+    });
+    out
+}
+
 pub fn pipe_path(kind: &str) -> PathBuf {
     // Keep the cache key tied to the authored timeline. Older fixture files
     // contain movie edit lists and therefore expose different first-frame
@@ -665,6 +820,324 @@ fn trailer_at(stream: &[u8]) -> Option<usize> {
         at = at.checked_add(size)?;
     }
     None
+}
+
+/// A stripped rolling copy of `source(kind)` from `start_seconds`, made by the
+/// production picture-clock recipe (`copy_pipe_args_with_picture_clock`) with
+/// its audio muxed beside it, and FFmpeg's record of every picture it copied.
+pub fn rolling_copy_with_picture_clock(
+    kind: &str,
+    start_seconds: f64,
+) -> (
+    Vec<u8>,
+    Vec<crate::segplan::packet_clock::SourcePictureObservation>,
+) {
+    use crate::segplan::packet_clock::PictureClockParser;
+    use crate::transcode::{copy_pipe_args_with_picture_clock, CopyVideoOptions, Pacing};
+
+    require_ffmpeg();
+    let file = hevc_media_file(source(kind));
+    let clock_path = fixture_dir().join(format!(
+        "rolling-picture-clock-{kind}-{}-{:?}.framehash",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let mut args = copy_pipe_args_with_picture_clock(
+        &file,
+        start_seconds,
+        Some(1),
+        false,
+        Pacing::unpaced(),
+        CopyVideoOptions::new(false, false),
+        None,
+        "pipe:7",
+        std::num::NonZeroUsize::new(100_000).expect("nonzero"),
+    )
+    .expect("picture clock args");
+    *args.last_mut().expect("clock output") = clock_path.to_string_lossy().into_owned();
+    let stream = run(Command::new(ffmpeg()).args(&args));
+    let framehash = std::fs::read_to_string(&clock_path).expect("framehash");
+    std::fs::remove_file(&clock_path).ok();
+    let mut parser = PictureClockParser::default();
+    let observed = framehash
+        .lines()
+        .filter_map(|line| parser.push_line(line).expect("framehash row"))
+        .collect();
+    (stream, observed)
+}
+
+/// An 8-bit 640x360 HEVC Matroska title with one AAC track, as the source
+/// fixtures are, at `path`.
+pub fn hevc_media_file(path: PathBuf) -> crate::domain::MediaFile {
+    crate::domain::MediaFile {
+        downloaded_subtitles: Vec::new(),
+        id: 1,
+        item_id: 1,
+        path,
+        size: 1,
+        mtime: 1,
+        duration_ms: Some(12_000),
+        container: Some("mkv".into()),
+        video_codec: Some("hevc".into()),
+        video_codec_tag: None,
+        field_order: None,
+        video_profile: Some("Main".into()),
+        width: Some(640),
+        height: Some(360),
+        bit_depth: Some(8),
+        hdr: None,
+        hdr_format: None,
+        max_cll: None,
+        max_fall: None,
+        mastering_max_luminance: None,
+        luminance_source: None,
+        bitrate: None,
+        audio_streams: vec![crate::domain::AudioStream {
+            index: 1,
+            codec: "aac".into(),
+            channels: Some(1),
+            ..Default::default()
+        }],
+        subtitle_streams: vec![],
+        scanned_at: 1,
+        audio_offset_ms: 0,
+        probed: true,
+        dolby_vision: crate::domain::DolbyVisionFacts::default(),
+    }
+}
+
+/// The HDR10+ fixture re-encoded to HEVC on the HDR10 passthrough grade by
+/// the production rolling fMP4 recipe from `start_seconds`, with an `fps`
+/// filter put in front of its video graph when `fps` is given.
+pub fn rolling_hdr10plus_reencode(start_seconds: f64, fps: Option<(u32, u32)>) -> Vec<u8> {
+    use crate::transcode::{Encoder, Pipeline, TranscodeOptions, VideoCodec};
+    let mut file = hevc_media_file(hdr10plus_source());
+    file.audio_streams.clear();
+    file.container = Some("mp4".into());
+    file.hdr = Some("hdr10".into());
+    file.hdr_format = Some("HDR10+".into());
+    let options = TranscodeOptions {
+        output_codec: Some(VideoCodec::Hevc),
+        target_height: 360,
+        start_seconds,
+        pipeline: Pipeline::Hdr10Passthrough,
+        ..Default::default()
+    };
+    let mut args = crate::transcode::fixture_rolling_fmp4_args(&file, Encoder::Software, &options);
+    if let Some((num, den)) = fps {
+        let graph = args
+            .iter()
+            .position(|arg| arg == "-vf")
+            .map(|at| at + 1)
+            .expect("a video graph");
+        args[graph] = format!("fps={num}/{den},{}", args[graph]);
+    }
+    run(Command::new(ffmpeg()).args(&args))
+}
+
+/// The format start time FFprobe reports for `path`, in seconds.
+pub fn format_start_seconds(path: &Path) -> f64 {
+    let probe = run(Command::new(ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=start_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path));
+    String::from_utf8_lossy(&probe)
+        .trim()
+        .parse()
+        .unwrap_or(0.0)
+}
+
+/// `stream` (fragmented MP4) with a SYNTHETIC CM4+ RPU appended to every
+/// video sample: the authored Profile 8.1 RPU of
+/// `tests/fixtures/dv-runtime/frame-000.nal`, given stand-in L15, L18,
+/// extended L11 and level-200 blocks whose payloads carry the sample's
+/// decode index (`dv_ext_blocks::synthetic`). For routes that need more
+/// fragments and keyframes than the 64x64 vectors have — seeks and segment
+/// boundaries. Deterministic, so an index pipe and a feed rewritten
+/// separately still agree sample for sample. Not Dolby Vision 2.
+pub fn with_synthetic_cm4plus_rpus(stream: &[u8]) -> Vec<u8> {
+    use crate::fmp4::{FragmentReader, Init, Unit};
+    use crate::transcode::dv_ext_blocks::synthetic;
+
+    let base = include_bytes!("../tests/fixtures/dv-runtime/frame-000.nal");
+    let mut reader = FragmentReader::new();
+    reader.push(stream);
+    let mut out: Vec<u8> = Vec::with_capacity(stream.len() * 2);
+    let mut init: Option<Init> = None;
+    let mut frame: u32 = 0;
+    while let Some(unit) = reader.next_unit().expect("parsing the fixture stream") {
+        match unit {
+            Unit::Init(parsed) => {
+                out.extend_from_slice(&parsed.bytes);
+                init = Some(parsed);
+            }
+            Unit::Fragment(mut fragment) => {
+                let init = init.as_ref().expect("an init before any fragment");
+                let video = init.video().expect("a video track");
+                let width = usize::from(video.nal_length_size);
+                assert!(matches!(width, 1 | 2 | 4), "an hvcC length width");
+                crate::fmp4::rewrite_video_samples(
+                    &mut fragment,
+                    &init.tracks,
+                    video.id,
+                    |sample| {
+                        let rpu = synthetic::inject_nal(base, frame).expect("a CM v4.0 RPU");
+                        frame += 1;
+                        let mut next = Vec::with_capacity(sample.len() + width + rpu.len());
+                        next.extend_from_slice(sample);
+                        next.extend_from_slice(&(rpu.len() as u64).to_be_bytes()[8 - width..]);
+                        next.extend_from_slice(&rpu);
+                        Ok(next)
+                    },
+                )
+                .expect("injecting the RPUs");
+                out.extend_from_slice(&fragment.bytes);
+            }
+            Unit::Trailer => {}
+        }
+    }
+    if let Some(at) = trailer_at(stream) {
+        out.extend_from_slice(&stream[at..]);
+    }
+    out
+}
+
+/// A SYNTHETIC CM4+ Dolby Vision vector (`tests/fixtures/dv-synthetic`):
+/// `p81` (Profile 8.1) or `p7-fel` (Profile 7 FEL), every RPU carrying
+/// stand-in L15, L18, extended L11 and level-200 blocks with invented
+/// payloads. Not Dolby Vision 2; see that directory's README.
+pub fn synthetic_dv_vector(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/dv-synthetic")
+        .join(format!("SYNTHETIC-cm4plus-{name}.mp4"));
+    std::fs::read(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; run scripts/generate-dv-synthetic-vectors",
+            path.display()
+        )
+    })
+}
+
+/// What a delivery route may do to an RPU's extension blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKeeping {
+    /// The RPU travels untouched: every block, typed or not, identical and
+    /// in the same order.
+    Every,
+    /// The RPU is rewritten (Profile 8.1 conversion, F+ refit): the blocks
+    /// plurx has no reading for are kept byte for byte and in their order;
+    /// the typed ones are the rewrite's to change.
+    Unread,
+}
+
+/// Every delivered frame's extension blocks against its source frame, block
+/// by block. `delivered` and `source` are fragmented MP4 (init then
+/// fragments); delivered times are read in the source's video timescale.
+/// Frames pair in presentation order: the delivered frames must be
+/// consecutive source frames, each once and in order. The run starts at the
+/// source frame at the first delivered time plus `offset` (in that
+/// timescale), or with `None` (a seek or a remux that restarts the clock) at
+/// the source frame whose blocks the first delivered frame carries. The
+/// synthetic vectors number every frame in their unread blocks, so equal
+/// blocks name the frame. Panics naming the route, frame and block that
+/// differ.
+/// Returns how many delivered frames were compared, which must be every
+/// delivered frame.
+pub fn assert_dv_blocks_kept(
+    route: &str,
+    source: &[u8],
+    delivered: &[u8],
+    offset: Option<i128>,
+    keeping: BlockKeeping,
+) -> usize {
+    use crate::transcode::dv_ext_blocks::{fmp4_frame_blocks, ExtBlock};
+    let source = fmp4_frame_blocks(source).expect("source blocks read");
+    let mut delivered = fmp4_frame_blocks(delivered)
+        .unwrap_or_else(|e| panic!("{route}: delivered RPUs unreadable: {e}"));
+    assert!(!delivered.is_empty(), "{route}: no video frames delivered");
+    // A remux may write another video timescale: compare in the source's.
+    let scale = source.first().map_or(1, |f| i128::from(f.timescale));
+    for frame in &mut delivered {
+        let ticks = frame.presentation * scale;
+        let own = i128::from(frame.timescale.max(1));
+        assert_eq!(
+            ticks % own,
+            0,
+            "{route}: delivered time {} in 1/{own} s is no source tick (1/{scale} s)",
+            frame.presentation
+        );
+        frame.presentation = ticks / own;
+        frame.timescale = u32::try_from(scale).expect("timescale");
+    }
+    let kept = |blocks: &[ExtBlock]| -> Vec<ExtBlock> {
+        match keeping {
+            BlockKeeping::Every => blocks.to_vec(),
+            BlockKeeping::Unread => blocks.iter().filter(|b| !b.typed).cloned().collect(),
+        }
+    };
+    // Pair frames by presentation order: the delivered frames must be a run
+    // of consecutive source frames, each once and in order. Times place the
+    // run, not each frame: ffmpeg clamps a first frame's negative composition
+    // offset to zero, so one frame of a remux may sit off its source's time.
+    let mut source = source;
+    source.sort_by_key(|f| f.presentation);
+    delivered.sort_by_key(|f| f.presentation);
+    if let Some(pair) = delivered
+        .windows(2)
+        .find(|pair| pair[0].presentation == pair[1].presentation)
+    {
+        panic!("{route}: two delivered frames at {}", pair[0].presentation);
+    }
+    let first = &delivered[0];
+    let start = match offset {
+        Some(offset) => source
+            .iter()
+            .position(|f| f.presentation == first.presentation + offset)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{route}: the first delivered frame, at {}, has no source frame",
+                    first.presentation + offset
+                )
+            }),
+        None => source
+            .iter()
+            .position(|f| kept(&f.blocks) == kept(&first.blocks))
+            .unwrap_or_else(|| {
+                panic!("{route}: the first delivered frame matches no source frame")
+            }),
+    };
+    assert!(
+        start + delivered.len() <= source.len(),
+        "{route}: {} delivered frames from source frame {start}, the source has {}",
+        delivered.len(),
+        source.len()
+    );
+    for (n, (frame, from)) in delivered.iter().zip(&source[start..]).enumerate() {
+        let at = from.presentation;
+        let want = kept(&from.blocks);
+        assert!(
+            want.iter().any(|b| !b.typed),
+            "{route}: source frame at {at} carries no unread block, so it proves nothing"
+        );
+        let got = kept(&frame.blocks);
+        if got != want {
+            let levels = |b: &[ExtBlock]| b.iter().map(|b| b.level).collect::<Vec<_>>();
+            panic!(
+                "{route}: frame {n} (delivered at {}) is not source frame {} at {at}: levels {:?} for {:?}\n  got  {got:?}\n  want {want:?}",
+                frame.presentation,
+                start + n,
+                levels(&got),
+                levels(&want)
+            );
+        }
+    }
+    delivered.len()
 }
 
 #[cfg(test)]

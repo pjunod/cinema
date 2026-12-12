@@ -1,6 +1,10 @@
 use super::*;
 use crate::fragment_index_cluster::HeldSource as _;
 
+#[path = "generation/owner.rs"]
+mod owner;
+use owner::{GenerationOutput, GenerationResources, VodGenerationOwner};
+
 #[cfg(unix)]
 #[path = "indexed_generation.rs"]
 mod indexed;
@@ -17,7 +21,13 @@ pub(super) async fn spawn_generation(
     rendition: &Arc<Rendition>,
     at: u32,
     permit: Option<crate::vodencode::EncodePermit>,
+    initial_start: Option<&super::session::InitialHardwareEntry>,
 ) {
+    #[cfg(unix)]
+    if let Some(prepared) = rendition.recipe.prepared_truehd() {
+        materialize_prepared_truehd(shared, rendition, prepared, at).await;
+        return;
+    }
     // One epoch read for both the generation and its leftover-custody close,
     // so an epoch move in between cannot strand resume custody unjoined.
     let generation_epoch = rendition.gen_epoch.load(Relaxed);
@@ -40,6 +50,7 @@ pub(super) async fn spawn_generation(
         generation_epoch,
         resume_work.clone(),
         &mut source_custody,
+        initial_start,
     )
     .await;
     if let (Some(work), Some(input)) = (resume_work, source_custody) {
@@ -54,6 +65,63 @@ pub(super) async fn spawn_generation(
     }
 }
 
+/// A prepared soundtrack already owns its media. Fill one requested gap
+/// through the normal rendition sink without opening the original source.
+#[cfg(unix)]
+async fn materialize_prepared_truehd(
+    shared: &Arc<Shared>,
+    rendition: &Arc<Rendition>,
+    prepared: &crate::vodencode::PreparedTrueHdPlayback,
+    entry: u32,
+) {
+    let epoch = rendition.gen_epoch.load(Relaxed);
+    let Some(plan_entry) = rendition.plan.entry(entry) else {
+        return;
+    };
+    let max_bytes = plan_entry.est_bytes.min(rendition.working_set_budget);
+    let Ok(max_bytes) = usize::try_from(max_bytes) else {
+        return;
+    };
+    let sink = RenditionSink {
+        shared: Arc::clone(shared),
+        rendition: Arc::clone(rendition),
+        epoch,
+        retirement: tokio_util::sync::CancellationToken::new(),
+    };
+    let result = async {
+        if rendition.closed.load(Relaxed) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if !rendition.dir.has_init().await {
+            establish_or_verify(shared, rendition, prepared.reader.init(), epoch)
+                .await
+                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        }
+        let segment = Arc::clone(&prepared.reader)
+            .materialize(entry, 0, max_bytes)
+            .await?;
+        sink.materialize_observed(entry, segment.bytes)
+            .await
+            .map(|_| ())
+    }
+    .await;
+    if let Err(error) = result {
+        if error.kind() != io::ErrorKind::NotFound
+            && !rendition.closed.load(Relaxed)
+            && rendition.gen_epoch.load(Relaxed) == epoch
+        {
+            record_failure(
+                shared,
+                rendition,
+                crate::playback_control::ProducerDecisionReason::ProducerWriteFailed,
+                format!("prepared TrueHD interval {entry}: {error}"),
+            );
+        }
+    }
+    rendition.kick();
+}
+
+#[allow(clippy::too_many_arguments)] // the generation's exact epoch, resume work, source custody and original start
 async fn spawn_generation_with_input(
     shared: &Arc<Shared>,
     rendition: &Arc<Rendition>,
@@ -62,6 +130,7 @@ async fn spawn_generation_with_input(
     generation_epoch: u64,
     resume_work: Option<Arc<super::resume_preparation::ResumePreparation>>,
     source_custody: &mut Option<crate::source_input::SourceInput>,
+    initial_start: Option<&super::session::InitialHardwareEntry>,
 ) {
     let spawn_started = std::time::Instant::now();
     if rendition.closed.load(Relaxed) || rendition.failure().is_some() {
@@ -69,9 +138,10 @@ async fn spawn_generation_with_input(
     }
     let companion_source = {
         let readers = rendition.readers.lock().await;
-        readers
+        let companion = readers
             .values()
-            .any(|reader| reader.companion_bootstrap && !reader.draining_after_prepared_commit)
+            .any(|reader| reader.companion_bootstrap && !reader.draining_after_prepared_commit);
+        companion
     };
     let source_request = shared
         .source_identity
@@ -115,6 +185,28 @@ async fn spawn_generation_with_input(
                 != generation_epoch.saturating_add(1)
             && resume_work.as_ref().is_none_or(|work| work.is_live())
     };
+    let start_expired = || initial_start.is_some_and(|initial| !initial.start.entry_is_live());
+    let record_expired_start = || async {
+        if generation_current().await {
+            record_failure(
+                shared,
+                rendition,
+                crate::playback_control::ProducerDecisionReason::StartupDeadline,
+                "the original hardware startup deadline is closed".to_owned(),
+            );
+        }
+    };
+    if let Some(initial) = initial_start {
+        let readers = rendition.readers.lock().await;
+        if !initial.reader_is_current(&readers) {
+            rendition.kick();
+            return;
+        }
+        if start_expired() {
+            record_expired_start().await;
+            return;
+        }
+    }
     if !generation_current().await {
         return;
     }
@@ -166,6 +258,15 @@ async fn spawn_generation_with_input(
     if !generation_current().await {
         return;
     }
+    if let Some(initial) = initial_start.filter(|_| start_expired()) {
+        let readers = rendition.readers.lock().await;
+        if initial.reader_is_current(&readers) {
+            record_expired_start().await;
+        } else {
+            rendition.kick();
+        }
+        return;
+    }
     // A spawn position must be a VIDEO entry — the scheduler can name an
     // audio-tail index (a blocked GET on the tail is real demand), but the
     // generation that serves it starts at the last video boundary and its
@@ -190,6 +291,16 @@ async fn spawn_generation_with_input(
         recipe.encoding.is_some() || rendition.key.starts_with("source-"),
         permit.is_some(),
     );
+    #[cfg(target_os = "linux")]
+    let processed_original = rendition.adaptive_processed_root();
+    #[cfg(target_os = "linux")]
+    if processed_original
+        .is_some_and(|root| root.cancellation.is_cancelled() || root.window_pending.load(Acquire))
+    {
+        // Only the original window can settle its pending close. A later
+        // window cannot overwrite that fact or spend the same held permit.
+        return;
+    }
     // A family may retain this reservation through several generations, but
     // only the exact unreaped process may use it. Refuse a duplicate launch
     // before opening inputs or spawning a second producer under one credit.
@@ -336,12 +447,13 @@ async fn spawn_generation_with_input(
                             return false;
                         };
                         let readers = rendition.readers.lock().await;
-                        readers.values().any(|reader| {
+                        let foreground = readers.values().any(|reader| {
                             !reader.authority_only
                                 && !reader.draining_after_prepared_commit
                                 && reader.admission_priority
                                     != crate::admission::Priority::Speculative
-                        })
+                        });
+                        foreground
                     })
                 });
                 crate::source_input::SourceInput::open_companion(
@@ -352,8 +464,19 @@ async fn spawn_generation_with_input(
                 )
                 .await
             } else {
-                crate::source_input::SourceInput::open(request, format!("vod-{}", generation_epoch))
-                    .await
+                // The encoder reads the bridge's original descriptor. A
+                // later check on a separate descriptor cannot attest it.
+                let expected_version = rendition
+                    .source
+                    .as_ref()
+                    .filter(|_| rendition.key.starts_with("source-") && recipe.encoding.is_some())
+                    .map(|source| source.object_version());
+                crate::source_input::SourceInput::open_versioned(
+                    request,
+                    format!("vod-{}", generation_epoch),
+                    expected_version,
+                )
+                .await
             } {
                 Ok(custody) => Some(custody),
                 Err(cause) => {
@@ -502,11 +625,15 @@ async fn spawn_generation_with_input(
                     &encoding.executable.path,
                     admission,
                     Arc::clone(&rendition.slot),
-                    tokio_util::sync::CancellationToken::new(),
+                    processed_original
+                        .map_or_else(tokio_util::sync::CancellationToken::new, |root| {
+                            root.cancellation.clone()
+                        }),
                     Some(hook),
                     source_custody,
-                    None,
+                    crate::vodencode::dv_runtime::WindowDeadline::Preparation(None),
                     source_open,
+                    processed_original.map(|root| &root.window_pending),
                     // The entries a window run may render after this one.
                     rendition
                         .plan
@@ -737,24 +864,24 @@ async fn spawn_generation_with_input(
     // One ffmpeg, converting or not. The conversion happens on the far side of
     // the muxer now — `dvpipe` rewrites the RPUs inside the fragments this
     // process writes — so the producer is the producer it always was.
-    let (child, child_job, stdout, stderr, landing_probe) = {
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+    let output = GenerationOutput::new();
+    let (registration, pid) = {
         if !generation_current().await {
             return;
         }
-        let mut args = crate::source_input::source_args(
-            &recipe_pipe_args(recipe, start_seconds, attested),
-            &recipe.file.path,
-            if attested {
-                if audio_source.is_some() {
-                    &[3, 4]
-                } else {
-                    &[3]
-                }
-            } else {
+        let mut args = recipe_pipe_args(recipe, start_seconds, attested);
+        if let Some(input) = source_custody.as_ref() {
+            let descriptors: &[i32] = if !attested {
                 &[]
-            },
-            source_custody.as_ref().map(|input| input.url()),
-        );
+            } else if audio_source.is_some() {
+                &[3, 4]
+            } else {
+                &[3]
+            };
+            args = input.vod_producer_args(&args, &recipe.file.path, descriptors);
+        }
         if rendition.key.starts_with("source-") && recipe.encoding.is_none() {
             bound_source_copy_threads(&mut args);
         }
@@ -770,11 +897,11 @@ async fn spawn_generation_with_input(
                 .source
                 .as_ref()
                 .filter(|_| source_custody.is_none())
-                .map(|source| &source.handle),
+                .map(|source| source.handle.as_ref()),
             audio_source
                 .as_ref()
                 .filter(|_| source_custody.is_none())
-                .map(|audio| &audio.handle),
+                .map(|audio| audio.handle.as_ref()),
             recipe
                 .encoding
                 .as_ref()
@@ -785,6 +912,23 @@ async fn spawn_generation_with_input(
         let descriptors = crate::producer_spawn::Descriptors::default();
         let program = recipe_program(recipe);
         let env = recipe_child_env(recipe);
+        // The exact attachment may have gone away during source/engine
+        // work. Serialize its final check with removal, replacement and
+        // seek through the synchronous native dispatch only.
+        let original_readers = if let Some(initial) = initial_start {
+            let readers = rendition.readers.lock().await;
+            if !initial.reader_is_current(&readers) || !generation_current().await {
+                drop(readers);
+                if let Some(input) = source_custody.take() {
+                    let _ = input.close_and_wait().await;
+                }
+                rendition.kick();
+                return;
+            }
+            Some(readers)
+        } else {
+            None
+        };
         if let Some(authority) = &source_authority {
             if let Err(cause) = authority.validate_before_spawn() {
                 if !generation_current().await {
@@ -797,7 +941,44 @@ async fn spawn_generation_with_input(
                 return;
             }
         }
-        let spawned = match crate::producer_spawn::spawn(
+        let empty = match rendition.slot.try_reserve_empty() {
+            Ok(empty) => empty,
+            Err(error) => {
+                if generation_current().await {
+                    record_failure(
+                        shared,
+                        rendition,
+                        crate::playback_control::ProducerDecisionReason::ProducerLaunchFailed,
+                        format!("reserving the producer slot before launch: {error}"),
+                    );
+                }
+                return;
+            }
+        };
+        // This original elapsed-time authority survives every async
+        // source/engine check above. Reserve the original slot before the
+        // last check and perform no more awaited work before native entry.
+        if start_expired() {
+            record_expired_start().await;
+            drop(empty);
+            drop(original_readers);
+            if let Some(input) = source_custody.take() {
+                let _ = input.close_and_wait().await;
+            }
+            return;
+        }
+        output.retain_source(audio_source);
+        let writer = VodGenerationOwner {
+            shared: Arc::clone(shared),
+            rendition: Arc::clone(rendition),
+            at,
+            epoch: generation_epoch,
+            ready: ready_rx,
+            completed: completed_tx,
+            landing_probe,
+            output: Arc::clone(&output),
+        };
+        let spawned = empty.spawn_registered_owned(
             &program,
             &args,
             crate::producer_spawn::SpawnOptions {
@@ -811,7 +992,16 @@ async fn spawn_generation_with_input(
                     crate::process_control::ChildWork::realtime("VOD transcode")
                 },
             },
-        ) {
+            at,
+            Some(Box::new(GenerationResources {
+                _admission: permit.map(|permit| Box::new(permit) as Box<dyn Send>),
+                _output: Arc::clone(&output),
+            })),
+            source_custody.take(),
+            move |registration, stdout, stderr| writer.run(registration, stdout, stderr),
+        );
+        drop(original_readers);
+        match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
                 if !generation_current().await {
@@ -824,55 +1014,31 @@ async fn spawn_generation_with_input(
                 );
                 return;
             }
-        };
-        (
-            spawned.child,
-            spawned.child_job,
-            spawned.stdout,
-            spawned.stderr,
-            landing_probe,
-        )
+        }
     };
-    rendition
-        .last_child_pid
-        .store(child.id().unwrap_or(0), Relaxed);
-    // Transfer the raw child and physical resources synchronously before the
-    // first registration await. Losing this caller can only lose its waiter.
+    if let Some(work) = resume_work.as_ref() {
+        work.producer_registered(&registration);
+    }
+    rendition.last_child_pid.store(pid.unwrap_or(0), Relaxed);
+    // Child, capacity and ACTUAL writer handle already belong to the slot.
+    // Dispatch association remains cancellation independent as before.
     let (registration_tx, registration_rx) = tokio::sync::oneshot::channel();
-    let source_custody = source_custody.take();
     tokio::spawn({
         let rendition = Arc::clone(rendition);
         let shared = Arc::clone(shared);
-        let resume_work = resume_work.clone();
+        let registration = registration.clone();
         async move {
             let _private_operation = private_operation;
             if _private_operation.is_some() {
                 shared.hooks.get().before_private_registration().await;
             }
             rendition.hooks.before_producer_registration().await;
-            let (registration, writers) = rendition
-                .slot
-                .attach_registered_source_job_owned(
-                    child,
-                    child_job,
-                    at,
-                    permit.map(|permit| Box::new(permit) as Box<dyn Send>),
-                    source_custody,
-                )
-                .await;
-            if let Some(work) = resume_work.as_ref() {
-                work.producer_registered(&registration);
-            }
             rendition
                 .source_owners
                 .registered(&source_dispatch, &registration);
             drop(source_dispatch);
-            if let Err((registration, writers, stdout, stderr)) =
-                registration_tx.send((registration, writers, stdout, stderr))
-            {
-                drop(stdout);
-                drop(stderr);
-                writers.settled();
+            let _ = ready_tx.send(());
+            if registration_tx.send(()).is_err() {
                 let _ = rendition
                     .slot
                     .request_registered_retirement(&registration)
@@ -881,22 +1047,91 @@ async fn spawn_generation_with_input(
             }
         }
     });
-    let Ok((registration, writers, stdout, stderr)) = registration_rx.await else {
-        if !generation_current().await {
-            return;
+    // Metadata is OUTSIDE the joined writer: it may await retirement without
+    // causing the actual task to wait on its own JoinHandle.
+    tokio::spawn({
+        let shared = Arc::clone(shared);
+        let rendition = Arc::clone(rendition);
+        let registration = registration.clone();
+        let resume_work = resume_work.clone();
+        async move {
+            let panic_resume = resume_work.clone();
+            let result = on_writer_panic(completed_rx, || {
+                if let Some(work) = panic_resume {
+                    // A speculative fault never latches a foreground verdict.
+                    // The registered input's exact reaper is still joined below.
+                    work.cancel();
+                    rendition.kick();
+                    return;
+                }
+                if !rendition.closed.load(Relaxed)
+                    && rendition.failure().is_none()
+                    && rendition.gen_epoch.load(Relaxed) == generation_epoch
+                    && rendition.cancelled_preparation_epoch.load(Acquire)
+                        != generation_epoch.saturating_add(1)
+                {
+                    record_failure(
+                        &shared,
+                        &rendition,
+                        crate::playback_control::ProducerDecisionReason::ReaderFailed,
+                        "producer writer task ended without reporting completion".to_owned(),
+                    );
+                }
+            })
+            .await;
+            // This also retires cancelled-before-publication and panicked tasks.
+            let _ = rendition
+                .slot
+                .request_registered_retirement(&registration)
+                .await;
+            match rendition
+                .slot
+                .wait_registered_retirement(&registration)
+                .await
+            {
+                Ok(receipt) => {
+                    debug_assert!(receipt.matches(&registration));
+                }
+                Err(error) => {
+                    tracing::warn!(target: "plurxd::vodserve",%error,"generation retirement was superseded");
+                    // A successor in the slot is not old-owner closure. Wait
+                    // the exact registration rather than discarding its sink
+                    // or treating the slot mismatch as successful retirement.
+                    let receipt = registration.wait_confirmed_reap().await;
+                    debug_assert!(receipt.matches(&registration));
+                }
+            }
+            let Some(()) = result else {
+                return;
+            };
+            output
+                .finish(
+                    &shared,
+                    &rendition,
+                    generation_epoch,
+                    at,
+                    resume_work.as_ref(),
+                )
+                .await;
         }
-        fail(
-            crate::playback_control::ProducerDecisionReason::ProducerLaunchFailed,
-            "owned producer registration did not complete".to_owned(),
-        );
+    });
+    if registration_rx.await.is_err() {
+        if generation_current().await {
+            record_failure(
+                shared,
+                rendition,
+                crate::playback_control::ProducerDecisionReason::ProducerLaunchFailed,
+                "owned producer registration did not complete".to_owned(),
+            );
+        }
+        let _ = rendition
+            .slot
+            .request_registered_retirement(&registration)
+            .await;
+        let _ = registration.wait_confirmed_reap().await;
         return;
-    };
-    // A child launched before a close/failure still belongs to the actual
-    // registered reaper. Wait errors retain its permit and descendant job.
+    }
     if !generation_current().await {
-        drop(stdout);
-        drop(stderr);
-        writers.settled();
         let _ = rendition
             .slot
             .request_registered_retirement(&registration)
@@ -916,113 +1151,11 @@ async fn spawn_generation_with_input(
             VodProducerKind::Copy
         },
     );
-    let epoch = rendition.gen_epoch.load(Relaxed);
-    // The writer task takes the rendition; the spawn line below still has to
-    // name it, because a per-rendition count is a grep for this key.
-    let spawned_key = rendition.key.clone();
-    let shared = Arc::clone(shared);
-    let rendition = Arc::clone(rendition);
-    let (supervised_shared, supervised) = (Arc::clone(&shared), Arc::clone(&rendition));
-    let writer_resume_work = resume_work.clone();
-    let writer = tokio::spawn(async move {
-        let key = rendition.key.clone();
-        let (retiring, retired) = tokio::sync::oneshot::channel();
-        let (outcome, diagnostic) = tokio::join!(
-            async {
-                let outcome = run_generation(
-                    Arc::clone(&shared),
-                    Arc::clone(&rendition),
-                    Box::new(stdout),
-                    at,
-                    epoch,
-                    registration.retirement(),
-                    GenerationInput::Ordinary(landing_probe),
-                )
-                .await;
-                // Killing starts before diagnostic drain is joined, while the
-                // owned reaper waits for this task's actual writer settlement.
-                let _ = super::driver::request_registered_driver_retirement(
-                    &shared,
-                    &rendition,
-                    &registration,
-                )
-                .await;
-                let _ = retiring.send(());
-                outcome
-            },
-            async {
-                let diagnostic = crate::ffmpeg::drain_diagnostics(stderr);
-                tokio::pin!(diagnostic);
-                tokio::select! {
-                    text=&mut diagnostic=>text,
-                    _=retired=>match tokio::time::timeout(Duration::from_secs(5),&mut diagnostic).await{
-                        Ok(text)=>text,
-                        Err(_)=>"producer diagnostic drain exceeded its retirement deadline".to_owned(),
-                    },
-                }
-            }
-        );
-        writers.settled();
-        let retirement_confirmed = match rendition
-            .slot
-            .wait_registered_retirement(&registration)
-            .await
-        {
-            Ok(receipt) => receipt.matches(&registration),
-            Err(error) => {
-                tracing::warn!(target: "plurxd::vodserve",%error,"generation retirement was superseded");
-                false
-            }
-        };
-        // Completion is metadata about already-settled writes. It may wait
-        // for the manifest only after the reaper has released the writer's
-        // resources and any cleanup owner can release its publication gate.
-        let (outcome, completed) = outcome;
-        if let Some((sink, _)) = completed {
-            vodgen::Sink::completed_output(&sink).await;
-        }
-        let diagnostic = crate::ffmpeg::classify_diagnostic(&diagnostic);
-        if !diagnostic.informational.is_empty() {
-            tracing::debug!(target: "plurxd::vodserve", rendition = %key, generation = epoch, informational = %diagnostic.informational, "VOD producer informational output");
-        }
-        if !diagnostic.actionable.is_empty() {
-            tracing::warn!(target: "plurxd::vodserve", rendition = %key, generation = epoch, diagnostic = %diagnostic.actionable, "VOD producer diagnostic");
-        }
-        if let Some(work) = writer_resume_work {
-            work.cancel();
-            if retirement_confirmed {
-                rendition.settle_resume_preparation(&work);
-            }
-            rendition.kick();
-        } else if let Some(outcome) = outcome {
-            on_generation_end(&shared, &rendition, outcome, epoch, at).await;
-        }
-    });
-    // The writer task owns this generation's segment writes and its end. A
-    // panic unwinds past `on_generation_end` and drops the writer barrier, so
-    // the reaper releases the slot but nothing tells the rendition. Only the
-    // join can: record the failure, which wakes waiters with a terminal class
-    // and kicks the driver to reclaim the producer.
-    tokio::spawn(on_writer_panic(writer, move || {
-        if let Some(work) = resume_work {
-            // A speculative fault never latches a foreground verdict. The
-            // driver still joins the registered input's exact reaper.
-            work.cancel();
-            supervised.kick();
-            return;
-        }
-        record_failure(
-            &supervised_shared,
-            &supervised,
-            crate::playback_control::ProducerDecisionReason::ReaderFailed,
-            "producer writer task panicked".to_owned(),
-        );
-    }));
     tracing::info!(
         target: "plurxd::vodserve",
-        rendition = %spawned_key,
+        rendition = %rendition.key,
         start_entry = at,
-        generation = epoch,
+        generation = generation_epoch,
         prelude_ms = authorize_started.duration_since(spawn_started).as_millis() as u64,
         authorize_ms = authorized_at.duration_since(authorize_started).as_millis() as u64,
         source_open_ms = source_opened_at.duration_since(authorized_at).as_millis() as u64,
@@ -1031,15 +1164,26 @@ async fn spawn_generation_with_input(
     );
 }
 
-/// Join a generation writer and report only a panic. Every other end is the
-/// writer's own to report through `on_generation_end`.
-async fn on_writer_panic(writer: tokio::task::JoinHandle<()>, on_panic: impl FnOnce()) {
-    if writer.await.is_err_and(|error| error.is_panic()) {
-        on_panic();
+/// A panic/abandonment drops the result channel. The actual JoinHandle belongs
+/// to the reaper, not this independent completion-metadata observer.
+async fn on_writer_panic<T>(
+    writer: tokio::sync::oneshot::Receiver<T>,
+    on_panic: impl FnOnce(),
+) -> Option<T> {
+    match writer.await {
+        Ok(result) => Some(result),
+        Err(_) => {
+            on_panic();
+            None
+        }
     }
 }
 
 pub(super) async fn recipe_engine_is_current(recipe: &Recipe) -> bool {
+    #[cfg(unix)]
+    if recipe.prepared_truehd().is_some() {
+        return true;
+    }
     if let Some(encoding) = recipe.encoding.as_ref() {
         // One blocking batch for the whole encoding attestation. The
         // executable used to be statted inline here, ahead of the batch and
@@ -1295,6 +1439,33 @@ pub(super) fn copy_landing_probe(production: &[String]) -> Option<LandingProbe> 
     })
 }
 
+/// Exact landing clock over a job-owned SourceInput bridge. The caller
+/// keeps the bridge and its source holder alive through publication.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn m7_copy_landing_clock(
+    args: &[String],
+    program: PathBuf,
+    runtime_cache: PathBuf,
+    timescale: u32,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<vodgen::LandingClock> {
+    let probe = copy_landing_probe(args)?;
+    Some(Box::new(move || {
+        Box::pin(async move {
+            measure_landing(
+                &program,
+                &probe,
+                None,
+                &tokio::sync::OnceCell::new(),
+                timescale,
+                &runtime_cache,
+                Some(&cancel),
+            )
+            .await
+        })
+    }))
+}
+
 /// A [`vodgen::LandingClock`] that runs `probe` against this rendition's
 /// source. Cancelled with the generation it measures.
 fn landing_clock(
@@ -1378,7 +1549,7 @@ async fn run_landing_probe(
     command.args(args);
     crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
     if let Some(reopened) = &reopened {
-        crate::ffmpeg::inherit_file_descriptors(&mut command, &[(&reopened.handle, 3)]);
+        crate::ffmpeg::inherit_file_descriptors(&mut command, &[(reopened.handle.as_ref(), 3)]);
     }
     let output = crate::ffmpeg::bounded_command_output_cancellable(
         command,
@@ -1446,6 +1617,156 @@ pub(super) fn first_packet_time(framecrc: &str) -> Result<LandingPacket, String>
         });
     }
     Err("the probe printed no video packet".to_owned())
+}
+
+/// The HDR10+ carriage for an encoded rendition whose recipe carries it.
+///
+/// Its source reads use the producer's own input and clock: the rendition's
+/// held descriptor, reopened so a second demuxer never shares the
+/// producer's file offset, or the recipe's path where nothing is held.
+fn hdr10plus_carriage(
+    shared: &Arc<Shared>,
+    rendition: &Arc<Rendition>,
+    retirement: &tokio_util::sync::CancellationToken,
+) -> Option<vodgen::Hdr10PlusCarriage> {
+    let encoding = rendition.recipe.encoding.as_ref()?;
+    let report = Arc::clone(encoding.hdr10plus.as_ref()?);
+    let film_seconds = rendition.recipe.file.duration_ms.unwrap_or(0).max(0) as f64 / 1_000.0;
+    let program = recipe_program(&rendition.recipe);
+    let clock = encoding.source_clock;
+    let codec = plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::from_scan(
+        rendition.recipe.file.video_codec.as_deref(),
+    )?;
+    let stream = encoding.plan.decode().input_video_stream() as usize;
+    let runtime_cache = shared.runtime_cache.clone();
+    let owner = Arc::clone(rendition);
+    let cancel = retirement.clone();
+    let generated = encoding.hdr10plus_generated.clone();
+    let spans: vodgen::Hdr10PlusSpans = Arc::new(move |start, duration| {
+        let program = program.clone();
+        let runtime_cache = runtime_cache.clone();
+        let rendition = Arc::clone(&owner);
+        let cancel = cancel.clone();
+        let generated = generated.clone();
+        Box::pin(async move {
+            read_hdr10plus_span(
+                &program,
+                &rendition,
+                generated.as_deref(),
+                codec,
+                clock,
+                stream,
+                start,
+                duration,
+                &runtime_cache,
+                &cancel,
+            )
+            .await
+        })
+    });
+    Some(vodgen::Hdr10PlusCarriage {
+        spans,
+        grid: encoding.grid,
+        film_seconds,
+        report,
+    })
+}
+
+/// One span's two source reads, assembled
+/// (`plurx_core::transcode::vod_hdr10plus`).
+#[allow(clippy::too_many_arguments)]
+async fn read_hdr10plus_span(
+    program: &std::path::Path,
+    rendition: &Rendition,
+    generated: Option<&plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>,
+    codec: plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec,
+    clock: plurx_core::transcode::VodSourceClock,
+    stream: usize,
+    start: f64,
+    duration: f64,
+    runtime_cache: &std::path::Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<plurx_core::fmp4::Hdr10PlusTimeline, String> {
+    use plurx_core::transcode::vod_hdr10plus as carriage;
+    let source = rendition
+        .source
+        .as_ref()
+        .filter(|_| attested_source_setup(rendition))
+        .map(|source| (source, &rendition.recipe.file));
+    let input = if source.is_some() {
+        "/dev/fd/3".to_owned()
+    } else {
+        rendition.recipe.file.path.to_string_lossy().into_owned()
+    };
+    let reads = carriage::hdr10plus_span_reads(&input, codec, clock, stream, start, duration);
+    let listing = run_hdr10plus_read(
+        program,
+        &reads.listing,
+        source,
+        runtime_cache,
+        cancel,
+        HDR10PLUS_LISTING_MAX_BYTES,
+    )
+    .await?;
+    if let Some(generated) = generated {
+        // Generated metadata: only the pictures are read; each takes its
+        // shot's message from the scan this rendition pinned.
+        let listing = carriage::parse_hdr10plus_listing(&String::from_utf8_lossy(&listing))?;
+        return carriage::generated_span_timeline(
+            &listing,
+            clock,
+            generated.time_base,
+            &generated.shots,
+        );
+    }
+    let payloads = run_hdr10plus_read(
+        program,
+        &reads.payloads,
+        source,
+        runtime_cache,
+        cancel,
+        HDR10PLUS_PAYLOAD_MAX_BYTES,
+    )
+    .await?;
+    let listing = carriage::parse_hdr10plus_listing(&String::from_utf8_lossy(&listing))?;
+    carriage::assemble_hdr10plus_span(codec, &listing, &payloads)
+}
+
+/// A span's listing: two short lines per picture.
+const HDR10PLUS_LISTING_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// A span's SEI units: metadata messages are a few hundred bytes a picture.
+const HDR10PLUS_PAYLOAD_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// A stream copy of one span reads, and never decodes, its packets.
+const HDR10PLUS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+async fn run_hdr10plus_read(
+    program: &std::path::Path,
+    args: &[String],
+    source: Option<(&crate::fragment_index_cluster::SourceFence, &MediaFile)>,
+    runtime_cache: &std::path::Path,
+    cancel: &tokio_util::sync::CancellationToken,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let reopened = match source {
+        Some((source, file)) => Some(source.reopen(file).await?),
+        None => None,
+    };
+    let mut command = tokio::process::Command::new(program);
+    command.args(args);
+    crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
+    if let Some(reopened) = &reopened {
+        crate::ffmpeg::inherit_file_descriptors(&mut command, &[(&reopened.handle, 3)]);
+    }
+    let output = crate::ffmpeg::bounded_command_output_cancellable(
+        command,
+        HDR10PLUS_READ_TIMEOUT,
+        max_bytes,
+        "VOD HDR10+ source read",
+        Some(cancel),
+        crate::process_control::ChildWork::realtime("VOD HDR10+ source read"),
+    )
+    .await?;
+    Ok(output.stdout)
 }
 
 /// Read one generation to its end: establish or verify the init identity,
@@ -1524,7 +1845,30 @@ async fn run_generation(
         },
         None => None,
     };
+    let hdr10plus_copy = match rendition.recipe.video.hdr10plus_generated() {
+        Some(digest) => match crate::hdr10plus_copy_serving::current(
+            shared.store.as_ref(),
+            &rendition.recipe.file,
+        )
+        .await
+        {
+            Ok(Some(generation))
+                if crate::dv_refit_serving::digest_bytes(&generation.digest) == Some(digest) =>
+            {
+                Some(generation)
+            }
+            Ok(_) => return (Some(Outcome::Failed(Failure::Stream(
+                "the rendition's generated HDR10+ scan is no longer current; it needs a new generation identity".into()
+            ))), None),
+            Err(error) => return (Some(Outcome::Failed(Failure::Stream(
+                format!("reading the rendition's generated HDR10+ scan: {error}")
+            ))), None),
+        },
+        None => None,
+    };
     let generation = Generation {
+        hdr10plus_copy,
+        hdr10plus: hdr10plus_carriage(&shared, &rendition, &retirement),
         plan: rendition.plan.clone(),
         index: rendition.index.clone(),
         landing_clock: landing_probe.map(|probe| {
@@ -1582,6 +1926,14 @@ async fn run_generation(
         identity,
         start_entry: at,
         policy: rendition.policy,
+        parser_input_bytes: match (&rendition.index, rendition.recipe.encoding.as_ref()) {
+            (None, Some(encoding)) => plurx_core::vod_generation::encoded_parser_input_bytes(
+                &rendition.plan,
+                encoding.plan.options().video_bitrate_kbps,
+                encoding.plan.options().audio_bitrate_kbps,
+            ),
+            _ => plurx_core::vod_generation::copy_parser_input_bytes(&rendition.plan),
+        },
         // The recipe's own answer, which is also the answer the index this
         // generation is matched against was built with — they share one
         // `CopyVideoOptions`, so they cannot disagree.
@@ -1598,14 +1950,8 @@ async fn run_generation(
     let completion = DeferredCompletionSink::new(&sink);
     let outcome = match verified_eof {
         Some(eof) => {
-            vodgen::run_with_verified_input(
-                src,
-                generation,
-                &completion,
-                &rendition.key,
-                Some(&eof),
-            )
-            .await
+            vodgen::run_with_verified_input(src, generation, &completion, &rendition.key, &eof)
+                .await
         }
         None => vodgen::run(src, generation, &completion, &rendition.key).await,
     };
@@ -1616,8 +1962,8 @@ async fn run_generation(
 
 /// Why this generation's muxer init cannot serve a recipe planned from a v3
 /// copy index, or `None` when it can (or the recipe has no sealed contract).
-/// The served init is `promote_from(muxer, index.promotion)`; the seal
-/// published the contract of that same promotion.
+/// The seal published a video-only init. A muxed generation may add
+/// compatible file-type brands when it includes audio.
 pub(super) fn sealed_init_refusal(
     recipe: &Recipe,
     index: Option<&FragmentIndex>,
@@ -1629,15 +1975,39 @@ pub(super) fn sealed_init_refusal(
             "the recipe names a sealed init contract but carries no index".to_owned(),
         ));
     };
-    match crate::copy_normalization::served_init_contract_sha256(muxer, &index.promotion) {
-        Ok(served) if served == sealed => None,
-        Ok(served) => Some(SealedInitRefusal::Mismatch(format!(
-            "this engine's promoted init has contract {served}, and the index was sealed with {sealed}"
-        ))),
-        Err(error) => Some(SealedInitRefusal::Unverifiable(format!(
+    let mut served = muxer.clone();
+    if let Err(error) = crate::copy_normalization::normalize_init(&mut served, &index.promotion) {
+        return Some(SealedInitRefusal::Unverifiable(format!(
             "this engine's init cannot be promoted with the sealed inputs: {error}"
-        ))),
+        )));
     }
+    let exact = match plurx_core::fmp4::copy_video_init_contract_sha256(&served) {
+        Ok(digest) => digest,
+        Err(error) => {
+            return Some(SealedInitRefusal::Unverifiable(format!(
+                "this engine's promoted init does not have a valid video contract: {error}"
+            )));
+        }
+    };
+    if exact == sealed {
+        return None;
+    }
+    // Keep the persisted digest byte-exact. Only the muxed output can use
+    // the companion digest, which removes audio-added brands and still
+    // checks the same video sample descriptions, track defaults and timing.
+    if !recipe.audio_excluded
+        && served
+            .tracks
+            .iter()
+            .any(|track| track.kind == plurx_core::fmp4::TrackKind::Audio)
+        && plurx_core::fmp4::copy_video_companion_init_sha256(&served)
+            .is_ok_and(|digest| digest == sealed)
+    {
+        return None;
+    }
+    Some(SealedInitRefusal::Mismatch(format!(
+        "this engine's promoted init has contract {exact}, and the index was sealed with {sealed}"
+    )))
 }
 
 /// Why a generation does not serve its v3 recipe. Either way the generation
@@ -1717,11 +2087,26 @@ pub(super) async fn establish_or_verify(
         );
         return Err(Outcome::Failed(Failure::SealedInit(refused)));
     }
+    #[cfg(unix)]
+    let prepared_truehd = rendition.recipe.prepared_truehd();
+    #[cfg(unix)]
+    if let Some(prepared) = prepared_truehd {
+        if muxer.bytes != prepared.reader.init().bytes {
+            return Err(Outcome::Failed(Failure::Stream(
+                "prepared TrueHD init differs from its witness".into(),
+            )));
+        }
+    }
+    #[cfg(unix)]
+    let verify_shared_audio = prepared_truehd.is_none();
+    #[cfg(not(unix))]
+    let verify_shared_audio = true;
     if let Some(audio) = rendition
         .recipe
         .encoding
         .as_ref()
         .and_then(|encoding| encoding.shared_audio.as_ref())
+        .filter(|_| verify_shared_audio)
     {
         if let Err(error) = audio.verify_init(muxer) {
             return Err(Outcome::Failed(Failure::Stream(format!(
@@ -1793,6 +2178,7 @@ pub(super) async fn establish_or_verify(
                     &rendition.identity_path(),
                     &identity,
                     rendition.private_storage.as_ref(),
+                    Some(&rendition.dir),
                     resume_work.as_deref(),
                 )
                 .await
@@ -1802,10 +2188,14 @@ pub(super) async fn establish_or_verify(
                         rendition = %rendition.key,
                         "persisting identity.json: {error}"
                     );
+                    #[cfg(unix)]
+                    let finite = rendition.dir.is_finite();
+                    #[cfg(not(unix))]
+                    let finite = false;
                     if let Some(work) = resume_work.as_ref() {
                         work.cancel();
                         return Err(Outcome::Failed(Failure::Sink(error)));
-                    } else if rendition.private_storage.is_some() {
+                    } else if rendition.private_storage.is_some() || finite {
                         rendition.revoke_preparation();
                         drop(state);
                         return Err(Outcome::Failed(Failure::Sink(error)));
@@ -1964,10 +2354,10 @@ pub(super) async fn on_init_drift(shared: &Arc<Shared>, rendition: &Arc<Renditio
     let from_disk = rendition.identity.lock().await.from_disk;
     let admitted = rendition.manifest.lock().await.is_admitted();
     if from_disk && !admitted {
-        let _dependency_guard = shared
-            .rendition_build_gate(&rendition.key)
-            .lock_owned()
-            .await;
+        let Ok(gate) = shared.rendition_build_gate(&rendition.key) else {
+            return;
+        };
+        let _dependency_guard = gate.lock_owned().await;
         let dependencies = shared
             .store
             .quality_reserved_intervals(&rendition.key)
@@ -2143,7 +2533,8 @@ pub(super) fn classify_failure(
         // the reopened session plans from another index.
         Failure::SealedInit(_) => Reason::RenditionInitChanged,
         Failure::Landing(_) | Failure::Unplaced { .. } => Reason::MediaLandingFailed,
-        Failure::Stream(_) => Reason::ReaderFailed,
+        // The producer emitted more than its own recipe permits.
+        Failure::Stream(_) | Failure::MemoryBound { .. } => Reason::ReaderFailed,
         Failure::Sink(_) => Reason::ProducerWriteFailed,
     }
 }
@@ -2156,12 +2547,17 @@ pub(super) fn describe_failure(failure: &Failure) -> String {
         Failure::Landing(why) | Failure::Unplaced { why, .. } => format!("landing failed: {why}"),
         Failure::Stream(why) => format!("stream failed: {why}"),
         Failure::Sink(error) => format!("sink refused: {error}"),
+        Failure::MemoryBound {
+            partition,
+            held,
+            bound,
+        } => format!("memory bound: {partition} would hold {held} of {bound} bytes"),
     }
 }
 
-/// The film-indexed sink one generation writes through: bytes to the
-/// directory under the manifest lock, the node-wide counter, the wait pool,
-/// the slot's progress, and the driver's wake — in that order.
+/// The film-indexed sink one generation writes through: publication under the
+/// manifest lock, the node-wide counter, the wait pool, the slot's progress,
+/// and the driver's wake, in that order.
 pub(super) struct RenditionSink {
     pub(super) shared: Arc<Shared>,
     pub(super) rendition: Arc<Rendition>,
@@ -2408,7 +2804,7 @@ impl RenditionSink {
     async fn reserved_dependencies(
         &self,
     ) -> io::Result<(
-        tokio::sync::OwnedMutexGuard<()>,
+        super::shared::RenditionBuildGuard,
         Vec<plurx_core::playback::continuous_quality::QualityInterval>,
     )> {
         if !quality_reservations_possible(&self.rendition.recipe) {
@@ -2416,6 +2812,7 @@ impl RenditionSink {
                 .publication_lock(
                     self.shared
                         .rendition_build_gate(&self.rendition.key)
+                        .map_err(io::Error::other)?
                         .lock_owned(),
                 )
                 .await?;
@@ -2435,6 +2832,7 @@ impl RenditionSink {
                 .publication_lock(
                     self.shared
                         .rendition_build_gate(&self.rendition.key)
+                        .map_err(io::Error::other)?
                         .lock_owned(),
                 )
                 .await?;
@@ -2545,8 +2943,12 @@ impl RenditionSink {
             .get()
             .after_cache_presence_observed()
             .await;
+        #[cfg(unix)]
+        let finite_output = self.rendition.dir.is_finite();
+        #[cfg(not(unix))]
+        let finite_output = false;
         let len = bytes.len() as u64;
-        let reservation = if already_present {
+        let reservation = if already_present || finite_output {
             None
         } else {
             // Cache reservation may evict another rendition. Refuse bytes
@@ -2695,6 +3097,24 @@ impl RenditionSink {
             .await?
             .identity
             .clone();
+        // Only ordinary output stages outside the manifest. The registered
+        // writer still owns the reservation and temporary until the current
+        // generation grants publication under the manifest below.
+        #[cfg(unix)]
+        let (bytes, reservation, staged) =
+            if self.rendition.private_storage.is_none() && !finite_output {
+                let staged = self
+                    .rendition
+                    .dir
+                    .stage_ordinary_segment(entry, bytes, reservation)
+                    .await?;
+                self.shared.hooks.get().before_ordinary_materialize().await;
+                (None, None, Some(staged))
+            } else {
+                (Some(bytes), reservation, None)
+            };
+        #[cfg(not(unix))]
+        let bytes = Some(bytes);
         {
             // The attachment path takes the reader lock before the
             // manifest. Recheck the exact consumer before publication.
@@ -2707,7 +3127,7 @@ impl RenditionSink {
                 .publication_lock(self.rendition.manifest.lock())
                 .await?;
             // Checked under the manifest lock, so a driver bumping the epoch
-            // cannot interleave between the check and the write.
+            // cannot interleave between the check and publication.
             if self.rendition.gen_epoch.load(Relaxed) != self.epoch {
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             }
@@ -2744,17 +3164,22 @@ impl RenditionSink {
             } else {
                 None
             };
-            if pending.is_some() {
-                self.shared.hooks.get().before_private_materialize().await;
+            if let Some(bytes) = bytes {
+                if pending.is_some() {
+                    self.shared.hooks.get().before_private_materialize().await;
+                } else {
+                    self.shared.hooks.get().before_ordinary_materialize().await;
+                }
+                self.rendition
+                    .dir
+                    .materialize_owned(&mut manifest, entry, bytes, now_ms(), reservation)
+                    .await?;
             } else {
-                self.shared.hooks.get().before_ordinary_materialize().await;
-            }
-            self.rendition
-                .dir
-                .materialize(&mut manifest, entry, &bytes, now_ms())
-                .await?;
-            if let Some(reservation) = reservation {
-                reservation.commit(len);
+                #[cfg(unix)]
+                staged
+                    .expect("ordinary output staged before publication")
+                    .publish(&mut manifest, now_ms())
+                    .await?;
             }
             let publication =
                 credit_marker_prewarm_publication(&self.rendition, self.epoch, entry).await;
@@ -2800,7 +3225,10 @@ impl RenditionSink {
                 &self.rendition.recipe.encoding,
                 self.rendition.plan.entry(entry),
             ) {
-                if planned.kind == plurx_core::segplan::PlanEntryKind::Video {
+                use plurx_core::segplan::PlanEntryKind;
+                if planned.kind == PlanEntryKind::Video
+                    || (planned.kind == PlanEntryKind::AudioTail && encoding.shared_audio.is_some())
+                {
                     encoding.note_active_segment(
                         self.epoch,
                         entry,
@@ -2824,6 +3252,76 @@ impl RenditionSink {
 
 #[cfg(test)]
 mod writer_supervision_tests {
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_staging_keeps_cached_reads_open_and_discards_a_retired_write() {
+        use super::*;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("single-worker runtime")
+            .block_on(async {
+                let base = crate::test_tempdir().expect("ordinary staging fixture");
+                let serve = super::super::tests::bare_serve(base.path());
+                let rendition = super::super::tests::synthetic_rendition(base.path()).await;
+                let sink = RenditionSink {
+                    shared: Arc::clone(&serve.shared),
+                    rendition: Arc::clone(&rendition),
+                    epoch: 0,
+                    retirement: tokio_util::sync::CancellationToken::new(),
+                };
+                let cached = b"previously published member";
+                sink.materialize_observed(0, cached.to_vec())
+                    .await
+                    .expect("cached member");
+                let pause = serve
+                    .shared
+                    .test_hooks()
+                    .ordinary_materialize
+                    .arm("ordinary publication awaits its manifest permit");
+                let continuation =
+                    tokio::spawn(async move { sink.materialize_observed(1, vec![1; 4096]).await });
+                let writer = pause.reached().await;
+                {
+                    let manifest = rendition
+                        .manifest
+                        .try_lock()
+                        .expect("the bulk write must not lock out ready readers");
+                    assert!(manifest.state(0).expect("cached entry").is_materialized());
+                    assert_eq!(
+                        tokio::time::timeout(
+                            Duration::from_secs(5),
+                            tokio::fs::read(rendition.dir.path().join(segment_name(0))),
+                        )
+                        .await
+                        .expect("cached read must acquire the only blocking worker")
+                        .expect("read cached member"),
+                        cached
+                    );
+                    rendition.gen_epoch.fetch_add(1, Relaxed);
+                }
+                writer.release();
+                let error = continuation
+                    .await
+                    .expect("continuation task")
+                    .expect_err("retired generation must not publish");
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                rendition.dir.join_writes().await.expect("discard joined");
+                let manifest = rendition.manifest.lock().await;
+                assert!(!manifest
+                    .state(1)
+                    .expect("unpublished entry")
+                    .is_materialized());
+                let mut files = tokio::fs::read_dir(rendition.dir.path())
+                    .await
+                    .expect("rendition files");
+                while let Some(file) = files.next_entry().await.expect("directory entry") {
+                    assert_eq!(file.file_name(), std::ffi::OsStr::new(&segment_name(0)));
+                }
+            });
+    }
+
     #[tokio::test]
     async fn retained_replay_pins_presence_across_working_set_pressure() {
         use super::*;
@@ -2937,19 +3435,26 @@ mod writer_supervision_tests {
     #[tokio::test]
     async fn a_panicked_generation_writer_is_reported_and_a_clean_end_is_not() {
         let reported = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let panicked = tokio::spawn(async { panic!("writer fixture panics") });
+        let (sender, panicked) = tokio::sync::oneshot::channel::<()>();
+        let writer = tokio::spawn(async move {
+            let _sender = sender;
+            panic!("writer fixture panics");
+        });
         let seen = std::sync::Arc::clone(&reported);
         super::on_writer_panic(panicked, move || {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         })
         .await;
+        assert!(writer.await.expect_err("actual task panicked").is_panic());
         assert_eq!(reported.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let clean = tokio::spawn(async {});
+        let (sender, clean) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(async move { sender.send(()).expect("observer alive") });
         let seen = std::sync::Arc::clone(&reported);
         super::on_writer_panic(clean, move || {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         })
         .await;
+        writer.await.expect("clean task joined");
         assert_eq!(reported.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

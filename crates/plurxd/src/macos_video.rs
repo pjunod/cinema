@@ -2980,12 +2980,8 @@ mod tests {
         let a = root.path().join("program-a");
         let b = root.path().join("program-b");
         let configured = root.path().join("configured");
-        tokio::fs::write(&a, b"implementation a")
-            .await
-            .expect("first implementation");
-        tokio::fs::write(&b, b"implementation b")
-            .await
-            .expect("second implementation");
+        crate::write_test_executable(&a, "#!/bin/sh\necho implementation-a\n", 0o700);
+        crate::write_test_executable(&b, "#!/bin/sh\necho implementation-b\n", 0o700);
         std::os::unix::fs::symlink(&a, &configured).expect("configured alias to A");
         let captured = crate::ffmpeg::EncodedExecutable::capture_program(
             configured.to_str().expect("UTF-8 test path"),

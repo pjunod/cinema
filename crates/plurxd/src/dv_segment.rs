@@ -328,20 +328,24 @@ pub(crate) fn supervise_streaming_helper(
 ) -> HelperCompletion {
     let (completed, completion) = tokio::sync::watch::channel(None);
     tokio::spawn(async move {
-        tokio::pin!(helper);
         let retirement = registration.retirement();
-        let result = tokio::select! {
-            result = &mut helper => result,
-            _ = cancel.cancelled() => {
-                helper_cancel.cancel();
-                // Retire the encoder before joining a helper that may be
-                // blocked writing into it. The original slot still owns reap.
-                if let Some(slot) = slot.upgrade() {
-                    let _ = slot.request_registered_retirement(&registration).await;
-                }
-                helper.await
-            },
-            _ = retirement.cancelled() => { helper_cancel.cancel(); helper.await },
+        let result = {
+            // The actual helper future's captures die before we publish its
+            // result. The remaining supervisor can only forward retirement.
+            tokio::pin!(helper);
+            tokio::select! {
+                result = &mut helper => result,
+                _ = cancel.cancelled() => {
+                    helper_cancel.cancel();
+                    // Retire the encoder before joining a helper that may be
+                    // blocked writing into it. The original slot still owns reap.
+                    if let Some(slot) = slot.upgrade() {
+                        let _ = slot.request_registered_retirement(&registration).await;
+                    }
+                    helper.await
+                },
+                _ = retirement.cancelled() => { helper_cancel.cancel(); helper.await },
+            }
         };
         let outcome = if cancel.is_cancelled() || retirement.is_cancelled() {
             HelperOutcome::Cancelled
@@ -869,7 +873,7 @@ pub(crate) async fn spawn(request: SegmentRequest) -> Result<SegmentProducer, St
     let work_cancel = cancel.clone();
     let receiver_cancel = cancel.clone();
     tokio::spawn(async move {
-        let result = run(request, work_cancel).await;
+        let result = plurx_core::process::observation::graph_scope(run(request, work_cancel)).await;
         // A refused oneshot handoff drops SegmentProducer: its cancellation
         // token retires the registered encoder and its abandoned pipes settle.
         let _ = sender.send(result);
@@ -1161,6 +1165,8 @@ pub(crate) struct StreamingSegmentRequest {
     pub(crate) background: bool,
     /// Renderer completion must be bounded even after encoder handoff.
     pub(crate) renderer_deadline: Instant,
+    /// An owned rolling candidate keeps the same cutoff across its windows.
+    pub(crate) rolling_deadline: Option<Instant>,
     pub(crate) window: Option<SegmentWindow>,
     pub(crate) mode: plurx_core::transcode::dv_processing::DvProcessingMode,
     /// Where the renderer was admitted to decode its layers. It decides the
@@ -1265,7 +1271,13 @@ async fn spawn_launch(
     let cancel = request.request.cancel.child_token();
     let owner_cancel = cancel.clone();
     tokio::spawn(async move {
-        let _ = sender.send(launch_streaming(request, owner_cancel, run).await);
+        let result = plurx_core::process::observation::graph_scope(launch_streaming(
+            request,
+            owner_cancel,
+            run,
+        ))
+        .await;
+        let _ = sender.send(result);
     });
     struct CancelOnDrop(Option<CancellationToken>);
     impl Drop for CancelOnDrop {
@@ -1652,7 +1664,10 @@ async fn launch_streaming(
         }
     };
     let encoded = check_source(&resources.source).and_then(|()| {
-        if cancel.is_cancelled() || Instant::now() >= request.preparation_deadline {
+        let deadline = stream
+            .rolling_deadline
+            .unwrap_or(request.preparation_deadline);
+        if cancel.is_cancelled() || Instant::now() >= deadline {
             return Err("streaming segment cancelled before encoder".into());
         }
         spawn_streaming_encoder(
@@ -1834,6 +1849,43 @@ async fn drain_bounded(
         Ok(bytes)
     }
 }
+
+/// A stage's stderr as a failure detail that leads with its own verdict.
+///
+/// The helpers end with one `Segment refused: …` or `Probe failed: …` line,
+/// but FFmpeg's demuxer warnings (for example "Could not find codec
+/// parameters" for the soundtrack streams the helper discards) come first.
+/// Every consumer of the detail is bounded -- the enhancement status keeps
+/// 512 characters -- so leading with the log hid the cause behind noise.
+/// The verdict goes first and the remaining lines follow, one per `|`, so
+/// the log is still there for whoever reads the full detail. Every `stage`
+/// goes through this; a stage without a verdict line (the FFmpeg encoder and
+/// muxer) keeps its lines in order, trimmed and joined the same way.
+fn helper_failure_detail(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let verdict = lines.iter().rposition(|line| {
+        line.starts_with("Segment refused: ") || line.starts_with("Probe failed: ")
+    });
+    let Some(verdict) = verdict else {
+        return lines.join(" | ");
+    };
+    let log: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != verdict)
+        .map(|(_, line)| *line)
+        .collect();
+    if log.is_empty() {
+        lines[verdict].to_owned()
+    } else {
+        format!("{}; helper log: {}", lines[verdict], log.join(" | "))
+    }
+}
+
 async fn stage<R: Send + Sync + 'static>(
     spawned: Spawned,
     resources: Arc<R>,
@@ -1852,6 +1904,26 @@ async fn stage<R: Send + Sync + 'static>(
         None,
     )
     .await
+}
+/// The error a helper's unsuccessful exit becomes. An EL pairing refusal
+/// (exit 4) is a classified refusal, `dv_el_pairing_refused: …`, so it stays
+/// recognisable across the String seams up to the upgrade's decline and the
+/// viewer's status; exit 1 is any other refused segment; anything else failed.
+fn helper_exit_error(name: &str, code: Option<i32>, stderr: &str) -> String {
+    use plurx_core::transcode::dv_processing::{
+        DV_HELPER_EXIT_EL_PAIRING, EL_PAIRING_REFUSAL_CODE,
+    };
+    match code {
+        Some(DV_HELPER_EXIT_EL_PAIRING) => crate::transcode::vod_refusal_error(
+            EL_PAIRING_REFUSAL_CODE,
+            format!(
+                "{name} could not pair the base and enhancement layers frame for frame: {}",
+                stderr.trim()
+            ),
+        ),
+        Some(1) => format!("{name} refused segment: {stderr}"),
+        _ => format!("{name} failed: {stderr}"),
+    }
 }
 /// [`stage`], also handing out the child's registration once it is attached,
 /// so an owner can settle on that exact process's reap.
@@ -1900,7 +1972,8 @@ async fn stage_with<R: Send + Sync + 'static>(
         tokio::select! {
             result = completed => result.and_then(|(status,(stdout,stderr))| {
                 if status.success() { Ok(stdout) } else {
-                    Err(format!("{name} {}: {}",if status.code()==Some(1) {"refused segment"} else {"failed"},crate::scratch_put::redact(&String::from_utf8_lossy(&stderr))))
+                    let stderr = crate::scratch_put::redact(&helper_failure_detail(&String::from_utf8_lossy(&stderr)));
+                    Err(helper_exit_error(name, status.code(), &stderr))
                 }
             }),
             _ = cancel.cancelled() => Err(format!("{name} cancelled")),
@@ -1932,6 +2005,7 @@ async fn probe_spawn(request: SegmentRequest, streaming: bool) -> Result<Segment
             decode: RendererDecode::Software,
             request,
             renderer_deadline: Instant::now() + Duration::from_secs(30),
+            rolling_deadline: None,
             window: std::env::var("PLURX_DV_SEGMENT_WINDOW_START")
                 .ok()
                 .map(|start| {
@@ -2479,6 +2553,33 @@ pub(crate) async fn physical_probe() {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Only the exit status classifies: 4 is a typed EL pairing refusal that
+    /// survives the String seams, 1 any other refused segment.
+    #[test]
+    fn a_pairing_exit_is_a_classified_refusal() {
+        let error = helper_exit_error(
+            "renderer",
+            Some(4),
+            "Segment refused: unmatched or ambiguous BL/EL PTS/duration\n",
+        );
+        let (code, message) = crate::transcode::vod_refusal(&error).expect("classified");
+        assert_eq!(
+            code,
+            plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE
+        );
+        assert!(
+            message.contains("unmatched or ambiguous BL/EL PTS/duration"),
+            "{message}"
+        );
+        let refused = helper_exit_error("renderer", Some(1), "Segment refused: x");
+        assert_eq!(refused, "renderer refused segment: Segment refused: x");
+        assert!(crate::transcode::vod_refusal(&refused).is_none());
+        assert_eq!(
+            helper_exit_error("renderer", None, "y"),
+            "renderer failed: y"
+        );
+    }
 
     #[tokio::test]
     async fn window_observations_allow_exact_bound_and_refuse_overflow() {
@@ -3476,6 +3577,35 @@ mod tests {
             "returns only after registered child reap and writers ended"
         );
     }
+    #[test]
+    fn a_helper_failure_leads_with_its_own_verdict() {
+        // The Man with the Bag on a cluster node: two soundtrack warnings came
+        // before the renderer's verdict, and the 512-character status showed
+        // only the warnings.
+        let stderr = "[matroska,webm @ 0x1] Could not find codec parameters for stream 1 (Audio: eac3, 48000 Hz, 6 channels): unspecified sample format\n\
+            Consider increasing the value for the 'analyzeduration' (1000000) and 'probesize' (1048576) options\n\
+            [matroska,webm @ 0x1] Could not find codec parameters for stream 2 (Audio: eac3, 48000 Hz, 6 channels): unspecified sample format\n\
+            Probe failed: bounded decoder-derived base metadata mapping\n";
+        let detail = helper_failure_detail(stderr);
+        assert!(
+            detail.starts_with("Probe failed: bounded decoder-derived base metadata mapping; helper log: [matroska,webm"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("sample format | Consider"),
+            "lines stay apart: {detail}"
+        );
+        assert_eq!(
+            helper_failure_detail("Segment refused: not FEL\n"),
+            "Segment refused: not FEL"
+        );
+        assert_eq!(
+            helper_failure_detail("first\n\nsecond\n"),
+            "first | second",
+            "a log without a verdict keeps its order"
+        );
+    }
+
     #[tokio::test]
     async fn refusal_deadline_and_diagnostic_overflow_retire_owned_children() {
         let cache = tempfile::tempdir().expect("runtime cache");

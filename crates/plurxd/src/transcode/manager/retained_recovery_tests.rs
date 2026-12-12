@@ -67,6 +67,48 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
     assert!(may_start_native_fel(&resume));
     assert!(!may_prefer_prepared_native_fel(&resume));
 
+    let mut negotiated = resume;
+    negotiated
+        .candidate_context
+        .as_mut()
+        .and_then(|context| context.canonical_caps.as_mut())
+        .expect("native HLS capabilities")
+        .transports
+        .push("hls-split-av-v1".into());
+    assert!(!negotiated.split_audio);
+    assert!(!may_start_native_fel(&negotiated));
+    negotiated.start_seconds = 0.0;
+    assert!(!may_prefer_prepared_native_fel(&negotiated));
+    negotiated.split_audio = true;
+    assert!(may_prefer_prepared_native_fel(&negotiated));
+
+    use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+    let mut eac3 = negotiated.clone();
+    eac3.candidate_context
+        .as_mut()
+        .and_then(|context| context.canonical_caps.as_mut())
+        .expect("native HLS capabilities")
+        .audio
+        .push("eac3".into());
+    eac3.audio_delivery = Some(AudioDelivery {
+        action: AudioAction::Encode {
+            codec: "eac3".to_owned(),
+            channels: 6,
+            layout: Some("5.1".to_owned()),
+            bitrate_kbps: 640,
+            sample_rate: 48_000,
+        },
+        downmix: None,
+        source_index: None,
+        reason: String::new(),
+    });
+    assert!(may_start_native_fel(&eac3));
+    assert!(!may_prefer_prepared_native_fel(&eac3), "AAC warm head");
+    eac3.start_seconds = 3533.785;
+    assert!(may_start_native_fel(&eac3), "native E-AC-3 resume");
+    eac3.split_audio = false;
+    assert!(!may_start_native_fel(&eac3), "explicit muxed retry");
+
     let exclusions: [fn(&mut SessionRequest); 8] = [
         |req| req.vod_only = true,
         |req| req.passive_vod = true,
@@ -92,6 +134,65 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn unmeasured_native_resume_prefers_proof_only_after_explicit_split_negotiation() {
+    use plurx_core::transcode::dv_fel_qualification::FelVerdict;
+
+    let mut request = ready_native_fel_request();
+    request.start_seconds = 1006.468;
+    request.split_audio = true;
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        None
+    );
+
+    request
+        .candidate_context
+        .as_mut()
+        .and_then(|context| context.canonical_caps.as_mut())
+        .expect("native HLS capabilities")
+        .transports
+        .push("hls-split-av-v1".into());
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        Some(NativeFelStartPreference::ProveResume)
+    );
+    assert_eq!(native_fel_start_preference(&request, None), None);
+    let declined = FelVerdict {
+        schema: 1,
+        identity: "measured-recipe".to_owned(),
+        source_size: 1,
+        source_mtime: 1,
+        admitted: false,
+        served_mean: 2.0,
+        dropped_mean: 1.0,
+        served_p99: 2.0,
+        dropped_p99: 1.0,
+        p99_tolerance: 0.0,
+        measured_at_ms: 1,
+        windows: Vec::new(),
+        derived_from: None,
+        refused: None,
+    };
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Current(declined))),
+        None
+    );
+
+    request.split_audio = false;
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        None
+    );
+    request.split_audio = true;
+    request.start_seconds = 0.0;
+    assert_eq!(
+        native_fel_start_preference(&request, Some(VerdictState::Missing)),
+        None
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn native_fel_local_start_failure_can_try_vod_before_deadline() {
     use crate::transcode::manager_start::NATIVE_FEL_START_UNAVAILABLE;
     let error = vod_refusal_error(NATIVE_FEL_START_UNAVAILABLE, "copy producer unavailable");
@@ -103,6 +204,96 @@ fn native_fel_local_start_failure_can_try_vod_before_deadline() {
     assert!(!native_fel_can_try_vod(&error, Some(now)));
     let authority_lost = vod_refusal_error("serving_fence", "serving authority changed");
     assert!(!native_fel_can_try_vod(&authority_lost, None));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn browser_hdr10_split_prefers_only_confirmed_fel_with_compatible_hls() {
+    use plurx_core::{
+        domain::DolbyVisionFacts,
+        scan::dv_title::{DvTitleStats, TitleConstant, TitleElKind, PROBE_FIELD, SCHEMA},
+        store::{PlanningCapacity, PlaybackPlanningSnapshot},
+    };
+
+    let mut req = ready_native_fel_request();
+    req.transport = Some("hlsjs".into());
+    req.split_audio = true;
+    req.start_seconds = 3812.580;
+    req.kind = SessionKind::Copy {
+        aac: true,
+        preserve_dolby_vision: false,
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+    };
+    req.candidate_context
+        .as_mut()
+        .expect("remux context")
+        .canonical_caps = Some(
+        serde_json::from_value(serde_json::json!({
+            "v": 2, "video": [{"codec": "hevc", "profiles": ["main10"], "present": ["pq"]}],
+            "containers": ["mp4"], "transports": ["hls", "hls-split-av-v1"], "audio": ["aac"],
+            "display": {"hdr": true}, "hls_hevc_sample_entries": ["hvc1"]
+        }))
+        .expect("browser HLS caps"),
+    );
+
+    let mut file = plurx_core::testfixtures::hevc_media_file("source.mkv".into());
+    file.id = req.file_id;
+    file.dolby_vision = DolbyVisionFacts {
+        profile: Some(7),
+        el_present: Some(true),
+        ..Default::default()
+    };
+    let settings = [
+        (keys::DV_HDR_PROCESSING.to_owned(), "1".into()),
+        (keys::DV_FEL_REENCODE.to_owned(), "0".into()),
+        (keys::DV_CONVERT.to_owned(), "0".into()),
+    ]
+    .into_iter()
+    .collect();
+    let mut snapshot = PlaybackPlanningSnapshot {
+        file,
+        probe_json: None,
+        capacity: PlanningCapacity::unverified(&settings),
+        settings,
+        generation: 1,
+        item_title: None,
+    };
+    let title_probe = |el_kind| {
+        serde_json::json!({PROBE_FIELD: DvTitleStats {
+            schema: SCHEMA,
+            complete: true,
+            decoded_frames: 1,
+            valid_l1_frames: 1,
+            missing_l1_frames: 0,
+            invalid_l1_frames: 0,
+            max_l1_pq: Some(2048),
+            mastering_luminance: TitleConstant::Unknown,
+            mastering_primaries: TitleConstant::Unknown,
+            el_kind: TitleConstant::Consistent(el_kind),
+        }})
+        .to_string()
+    };
+    assert!(!may_prefer_browser_hdr10_split(&req, &snapshot));
+    snapshot.probe_json = Some(title_probe(TitleElKind::Mel));
+    assert!(!may_prefer_browser_hdr10_split(&req, &snapshot));
+    snapshot.probe_json = Some(title_probe(TitleElKind::Fel));
+    assert!(may_prefer_browser_hdr10_split(&req, &snapshot));
+    req.split_audio = false;
+    assert!(!may_prefer_browser_hdr10_split(&req, &snapshot));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unproved_native_resume_preference_returns_to_vod_before_publication() {
+    use crate::transcode::manager_start::native_cra_media_origin;
+
+    let refusal = native_cra_media_origin(None, true).expect_err("the preference requires proof");
+    assert!(native_fel_can_try_vod(
+        &refusal,
+        Some(tokio::time::Instant::now() + Duration::from_secs(1))
+    ));
+    assert_eq!(native_cra_media_origin(None, false), Ok(None));
 }
 
 #[cfg(target_os = "linux")]
@@ -498,12 +689,14 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
         continuous_media: None,
         quality_catalog: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         candidate_context: Some(Box::new(TranscodeManager::candidate_context(&candidate))),
         vod_only: false,
         passive_vod: false,
@@ -542,6 +735,7 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
             file: facts.file.clone(),
             probe_json: None,
             settings: Default::default(),
+            capacity: plurx_core::store::PlanningCapacity::unverified(&Default::default()),
             generation: 1,
             item_title: None,
         },
@@ -555,7 +749,6 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
             block_budget: Duration::from_secs(30),
             materialize_budget: Duration::from_secs(30),
             blocked_get_cap: 100,
-            index_cluster_cache: false,
             hevc_unverified_copy: false,
             live_recovery: true,
             output_preparation: crate::vodserve::OutputPreparation::CopyAndEncoded,

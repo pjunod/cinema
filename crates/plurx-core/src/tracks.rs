@@ -169,12 +169,88 @@ pub fn prefers_original_audio(audio: &[AudioStream]) -> bool {
     audio.len() > 1 && audio.iter().any(|track| lang_is(&track.language, JAPANESE))
 }
 
-/// True for image-based subtitle formats that must be burned in (can't be
-/// rendered as text by clients).
+/// How a subtitle codec's cues can reach a viewer at all.
+///
+/// The single classification every delivery decision reads — the track list,
+/// the WebVTT route, the burn plan, translation, the Jellyfin answers and the
+/// ride-along store — so no two of them can disagree about one codec.
+///
+/// The rule for membership is what ffmpeg can actually do with the stream: a
+/// codec has a deliverable kind only when ffmpeg carries a built-in decoder
+/// for it and that decoder produces text (convertible to WebVTT, burnable
+/// with libass) or bitmaps (composited with `overlay`). Everything else — a
+/// codec whose decoder is an optional external library, one ffmpeg can only
+/// mux, or a name nobody has classified — is [`SubtitleKind::Undeliverable`].
+/// The default is a refusal, never "text": the deny-list this replaced
+/// defaulted to text, and that is how DVB image subtitles came to be handed
+/// to the WebVTT encoder and to libass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleKind {
+    /// Converts to a WebVTT rendition without material loss.
+    NativeText,
+    /// Plain text whose cues extract as WebVTT but which is not published as
+    /// an HLS rendition (`mov_text` and the other built-in text decoders).
+    Text,
+    /// ASS/SSA: text whose authored positioning, typefaces and effects do not
+    /// survive WebVTT, so a session burns it with libass.
+    StyledText,
+    /// Blu-ray Presentation Graphics: a bitmap format that can also be served
+    /// through the `pgs-v1` application overlay. The only kind the bounded
+    /// SUP parser is ever given.
+    Pgs,
+    /// Every other image format (VobSub, XSUB, DVB): burn-in only.
+    Bitmap,
+    /// No route can show it: no built-in decoder, or a codec name this table
+    /// does not know. Listed, refused plainly, never offered as text or burn.
+    Undeliverable,
+}
+
+/// The [`SubtitleKind`] of a scanned codec name, case-insensitively.
+///
+/// Aliases that clients' track tables accept (`srt`, `vtt`, `pgs`, `tx3g`,
+/// `dvbsub`, `cc_dec`) are classified with the names ffprobe reports, so a
+/// client and the server never classify one track two ways.
+pub fn subtitle_kind(codec: &str) -> SubtitleKind {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "subrip" | "srt" | "webvtt" | "vtt" => SubtitleKind::NativeText,
+        "ass" | "ssa" => SubtitleKind::StyledText,
+        // `eia_608` decodes with ffmpeg's built-in `cc_dec`, which emits text
+        // cues; that is what it was treated as before this table existed. No
+        // fixture proves it, because ffmpeg has no EIA-608 encoder to author
+        // one. Live TV captions have their own path in `live_tv.rs`.
+        "mov_text" | "tx3g" | "text" | "eia_608" | "cc_dec" | "microdvd" | "jacosub" | "mpl2"
+        | "pjs" | "realtext" | "sami" | "stl" | "subviewer" | "subviewer1" | "vplayer" => {
+            SubtitleKind::Text
+        }
+        "hdmv_pgs_subtitle" | "pgssub" | "pgs" => SubtitleKind::Pgs,
+        "dvd_subtitle" | "dvdsub" | "xsub" | "dvb_subtitle" | "dvbsub" => SubtitleKind::Bitmap,
+        // Named so the decision is visible rather than inherited from the
+        // fallthrough: `dvb_teletext` and `arib_caption` decode only through
+        // optional external libraries (libzvbi, libaribcaption) and teletext
+        // also needs a page choice; `hdmv_text_subtitle` and `ttml` have no
+        // ffmpeg decoder; `eia_708` and `ivtv_vbi` are not standalone
+        // decodable subtitle streams.
+        "dvb_teletext" | "arib_caption" | "hdmv_text_subtitle" | "ttml" | "eia_708"
+        | "ivtv_vbi" => SubtitleKind::Undeliverable,
+        _ => SubtitleKind::Undeliverable,
+    }
+}
+
+/// True for image-based subtitle formats: composited into the picture, or
+/// (PGS only, when the overlay is enabled) drawn by the client.
 pub fn is_bitmap_subtitle(codec: &str) -> bool {
     matches!(
-        codec.to_lowercase().as_str(),
-        "hdmv_pgs_subtitle" | "pgssub" | "dvd_subtitle" | "dvdsub" | "xsub"
+        subtitle_kind(codec),
+        SubtitleKind::Pgs | SubtitleKind::Bitmap
+    )
+}
+
+/// True for subtitles whose cues are text this server can extract. A WebVTT
+/// sidecar, a libass burn and a translation each require this, and only this.
+pub fn is_text_subtitle(codec: &str) -> bool {
+    matches!(
+        subtitle_kind(codec),
+        SubtitleKind::NativeText | SubtitleKind::Text | SubtitleKind::StyledText
     )
 }
 
@@ -183,27 +259,25 @@ pub fn is_bitmap_subtitle(codec: &str) -> bool {
 /// only; treating every bitmap codec as PGS would hand incompatible input to
 /// the bounded SUP parser.
 pub fn is_pgs_subtitle(codec: &str) -> bool {
-    matches!(
-        codec.to_lowercase().as_str(),
-        "hdmv_pgs_subtitle" | "pgssub"
-    )
+    subtitle_kind(codec) == SubtitleKind::Pgs
 }
 
 /// True when an embedded subtitle can be converted losslessly enough to a
 /// native HLS WebVTT rendition. ASS/SSA deliberately stay out: their authored
 /// positioning, typefaces, and karaoke effects do not survive WebVTT.
 pub fn is_native_text_subtitle(codec: &str) -> bool {
-    matches!(
-        codec.to_lowercase().as_str(),
-        "subrip" | "srt" | "webvtt" | "vtt"
-    )
+    subtitle_kind(codec) == SubtitleKind::NativeText
 }
 
 /// Formats which still have to be drawn into the video for Apple HLS clients.
 /// That includes bitmap tracks and styled text formats whose presentation
-/// would be materially changed by WebVTT conversion.
+/// would be materially changed by WebVTT conversion. An undeliverable track
+/// is not one of them: there is nothing a burn could draw.
 pub fn subtitle_requires_burn(codec: &str) -> bool {
-    !is_native_text_subtitle(codec)
+    !matches!(
+        subtitle_kind(codec),
+        SubtitleKind::NativeText | SubtitleKind::Undeliverable
+    )
 }
 
 /// Whether the server may pick this subtitle **by itself**, as a default the
@@ -405,6 +479,10 @@ mod tests {
 
     fn audio(index: i64, lang: &str, default: bool) -> AudioStream {
         AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
             index,
             codec: "aac".into(),
             channels: Some(2),
@@ -544,6 +622,143 @@ mod tests {
         assert!(is_pgs_subtitle("hdmv_pgs_subtitle"));
         assert!(is_pgs_subtitle("PGSSUB"));
         assert!(!is_pgs_subtitle("dvd_subtitle"));
+    }
+
+    /// The defect this table exists to prevent: DVB is an image format, and
+    /// the deny-list it replaced called it text because it was not listed.
+    #[test]
+    fn dvb_subtitles_are_burn_only_bitmaps_and_never_pgs() {
+        for codec in ["dvb_subtitle", "DVB_SUBTITLE", "dvbsub"] {
+            assert_eq!(subtitle_kind(codec), SubtitleKind::Bitmap, "{codec}");
+            assert!(is_bitmap_subtitle(codec), "{codec}");
+            assert!(!is_text_subtitle(codec), "{codec}");
+            assert!(!is_pgs_subtitle(codec), "{codec}");
+            assert!(!is_native_text_subtitle(codec), "{codec}");
+            assert!(subtitle_requires_burn(codec), "{codec}");
+        }
+    }
+
+    /// A codec no row classifies is refused, not guessed at.
+    #[test]
+    fn unclassified_and_undecodable_codecs_are_undeliverable() {
+        for codec in [
+            "dvb_teletext",
+            "arib_caption",
+            "hdmv_text_subtitle",
+            "ttml",
+            "eia_708",
+            "ivtv_vbi",
+            "unknown",
+            "",
+            "a_codec_nobody_has_named",
+        ] {
+            assert_eq!(subtitle_kind(codec), SubtitleKind::Undeliverable, "{codec}");
+            assert!(!is_text_subtitle(codec), "{codec}");
+            assert!(!is_bitmap_subtitle(codec), "{codec}");
+            assert!(!subtitle_requires_burn(codec), "{codec}");
+            assert!(!deliverable_as_default(codec, true, true, false), "{codec}");
+        }
+    }
+
+    /// The kinds the effort promised not to move, pinned codec by codec.
+    #[test]
+    fn existing_formats_keep_their_delivery() {
+        use SubtitleKind::*;
+        for (codec, kind) in [
+            ("subrip", NativeText),
+            ("webvtt", NativeText),
+            ("ass", StyledText),
+            ("ssa", StyledText),
+            ("mov_text", Text),
+            ("hdmv_pgs_subtitle", Pgs),
+            ("pgssub", Pgs),
+            ("dvd_subtitle", Bitmap),
+            ("dvdsub", Bitmap),
+            ("xsub", Bitmap),
+        ] {
+            assert_eq!(subtitle_kind(codec), kind, "{codec}");
+        }
+    }
+
+    /// Every subtitle codec name a client's track table knows has an explicit
+    /// row here. The names are read from the clients' own sources rather than
+    /// copied, so a client learning a codec the server has not classified
+    /// fails this test instead of silently reaching the fallthrough.
+    #[test]
+    fn every_codec_the_clients_name_has_an_explicit_kind() {
+        let names = client_subtitle_codec_names();
+        for expected in ["dvb_subtitle", "subrip", "hdmv_pgs_subtitle", "eia_608"] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "{expected} not parsed"
+            );
+        }
+        let explicit = |codec: &str| {
+            // The fallthrough arm and the named undeliverable arm agree on the
+            // kind, so "explicit" is checked against the named list.
+            subtitle_kind(codec) != SubtitleKind::Undeliverable
+                || matches!(
+                    codec,
+                    "dvb_teletext"
+                        | "arib_caption"
+                        | "hdmv_text_subtitle"
+                        | "ttml"
+                        | "eia_708"
+                        | "ivtv_vbi"
+                )
+        };
+        let missing: Vec<_> = names.iter().filter(|name| !explicit(name)).collect();
+        assert!(
+            missing.is_empty(),
+            "client codecs with no explicit kind: {missing:?}"
+        );
+    }
+
+    /// The codec names in the web, Apple and Android subtitle format tables.
+    fn client_subtitle_codec_names() -> Vec<String> {
+        fn quoted(text: &str) -> Vec<String> {
+            text.split('"')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_owned)
+                .collect()
+        }
+        fn region<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+            let from = source
+                .find(start)
+                .unwrap_or_else(|| panic!("{start} moved"));
+            let rest = &source[from..];
+            &rest[..rest
+                .find(end)
+                .unwrap_or_else(|| panic!("{end} after {start}"))]
+        }
+        let mut names = Vec::new();
+        let web = include_str!("../../plurxd/src/web/detail/track-facts.js");
+        for entry in region(web, "const SUB_FORMATS={", "};")
+            .trim_start_matches("const SUB_FORMATS={")
+            .split(',')
+        {
+            if let Some((key, _)) = entry.split_once(':') {
+                names.push(key.trim().to_owned());
+            }
+        }
+        let apple = include_str!("../../../clients/apple/Sources/TrackFacts.swift");
+        for line in region(apple, "static func subtitleFormatName", "default:").lines() {
+            if let Some((cases, _)) = line.split_once(": return") {
+                names.extend(quoted(cases));
+            }
+        }
+        let android = include_str!(
+            "../../../clients/android/app/src/main/java/tv/plurx/app/ui/components/TrackFacts.kt"
+        );
+        for line in region(android, "fun subtitleFormatLabel", "else ->").lines() {
+            if let Some((cases, _)) = line.split_once("->") {
+                names.extend(quoted(cases));
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
     }
 
     #[test]

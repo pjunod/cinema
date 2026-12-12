@@ -191,6 +191,7 @@ async fn fitted_index_clock_matches_nonzero_start_b_frame_packet_pts() {
         source.to_str().expect("fixture path"),
         0,
         false,
+        None,
     ));
     let identity = testfixtures::run(&mut identity_probe);
     let origin_probe = RefitPacketOrigin {
@@ -2114,6 +2115,7 @@ async fn a_film_whose_clean_starts_disagree_is_not_vod_presentable() {
         dolby_vision: None,
         dvh1_parameter_sets: Vec::new(),
         dvh1_parameter_sets_malformed: false,
+        repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0c]],
         hdr10_sei: Vec::new(),
     };
@@ -2124,6 +2126,7 @@ async fn a_film_whose_clean_starts_disagree_is_not_vod_presentable() {
         dolby_vision: None,
         dvh1_parameter_sets: Vec::new(),
         dvh1_parameter_sets_malformed: false,
+        repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0d]],
         hdr10_sei: Vec::new(),
     };
@@ -2373,7 +2376,7 @@ mod dv_title_companion {
             "argv carries no scan"
         );
         let spawn = source
-            .find(".spawn(source, runtime_cache, budget)")
+            .find(".spawn(source, runtime_cache, budget, cancel)")
             .expect("spawn with the runtime cache");
         let finish = source
             .find("let pending = ride.finish(file.id, task, lead_built, wait).await;")
@@ -2425,7 +2428,7 @@ exec /bin/sleep 60
         let source = std::fs::File::open(source_path).expect("source descriptor");
         let (_store, _job, active) = crate::background_jobs::tests::active().await;
         let task = crate::background_jobs::budgeted(active.fence().source_budget(), async {
-            ride.spawn(&source, directory.path(), Duration::from_secs(60))
+            ride.spawn(&source, directory.path(), Duration::from_secs(60), None)
                 .expect("owned companion")
         })
         .await;
@@ -2537,11 +2540,12 @@ exec /bin/sleep 60
         let videos = video_identities(&file, None, true, false);
         let cache = crate::test_tempdir().expect("cache");
         let started = Instant::now();
-        let builds = build_riding_shared(
+        let builds = build_shared_fenced(
             &file,
             &videos,
             cache.path(),
             Duration::from_secs(7200),
+            None,
             None,
             None,
         )

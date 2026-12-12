@@ -97,6 +97,10 @@ pub const SHARING_WATCH_TABLES: &[&str] = &[
     "sharing_assignments",
 ];
 
+/// Tables that invalidate the finite trial's capture census once applied.
+#[cfg(target_os = "linux")]
+pub(super) const DVR_TRIAL_WATCH_TABLES: [&str; 2] = ["dvr_recordings", "dvr_rules"];
+
 /// Registered tables whose revision moves on a deleted row only: every
 /// active device rewrites its token each minute, and only a removed token
 /// ends a recipient's authority (its idle expiry is a time term).
@@ -110,6 +114,9 @@ pub const WORK_WATCH_TABLES: &[&str] = &["offline_source_probes", "offline_packa
 #[cfg(feature = "hiqlite-store")]
 pub const PEER_AUTH_WATCH_TABLES: &[&str] = &["cluster_node_activity_keys"];
 
+/// A durable library receipt's terminal status changes in its waiter row.
+pub const LIBRARY_RECEIPT_WATCH_TABLE: &str = "background_job_waiters";
+
 /// Every table the applied mark registers, in slot order.
 pub fn applied_mark_tables() -> impl Iterator<Item = &'static str> {
     let tables = APPLIED_VIEW_TABLES.iter().chain(SHARING_WATCH_TABLES);
@@ -118,7 +125,13 @@ pub fn applied_mark_tables() -> impl Iterator<Item = &'static str> {
     let tables = tables.chain(WORK_WATCH_TABLES);
     #[cfg(feature = "hiqlite-store")]
     let tables = tables.chain(PEER_AUTH_WATCH_TABLES);
-    tables.copied()
+    let tables = tables.copied().chain([LIBRARY_RECEIPT_WATCH_TABLE]);
+    #[cfg(feature = "hiqlite-store")]
+    let tables = tables.chain(["cluster_node_capabilities"]);
+    // Linux DVR trial watches follow every shared slot.
+    #[cfg(target_os = "linux")]
+    let tables = tables.chain(DVR_TRIAL_WATCH_TABLES);
+    tables
 }
 
 /// A table observer's wait for its next look. Armed before the
@@ -526,6 +539,8 @@ impl TableFloors {
 /// trigger's `WHEN` requires of the firing statement (`None`: any write
 /// arms). A census over every trigger definition keeps this list true.
 pub(crate) const SETTINGS_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
+    // The compatibility state trigger mirrors legacy subtitle settings.
+    ("ai_subtitle_compat_state", None),
     // `subtitle_translation_settings_saved` (subtitle_translation.sql).
     ("subtitle_translation_commands", None),
     // `subtitle_managed_config_write` (subtitle_managed_schema.sql):
@@ -1129,7 +1144,7 @@ impl AppliedView {
     }
 
     /// Arm a [`SharingWatch`] over `tables` (each from
-    /// [`SHARING_WATCH_TABLES`] or [`APPLIED_VIEW_TABLES`]).
+    /// [`applied_mark_tables`]).
     #[must_use]
     pub fn sharing_watch(&self, tables: &[&str]) -> SharingWatch {
         self.watch(tables)
@@ -1540,6 +1555,104 @@ impl AppliedView {
         }
     }
 
+    /// The adaptive ingress planning projection under the same replica proof
+    /// and floors as [`Self::planning`]. A usable replica may answer with a
+    /// capacity refusal; only an unusable replica falls back to Authority.
+    pub async fn planning_bounded(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<(super::BoundedPlaybackPlanningSnapshot, ViewSource), StoreError> {
+        let answer = self.read_planning_bounded(file_id, keys).await?;
+        if answer.1 == ViewSource::View {
+            self.counters.view(AppliedTable::Files);
+        }
+        Ok(answer)
+    }
+
+    /// Check a proven view result against the caller's binding. A rejected
+    /// replica result is uncounted and leaves the caller to choose its
+    /// Authority retry. Standalone already holds the Authority result and
+    /// returns it under [`ViewFallback::BindingMismatch`]. A proof failure
+    /// returns the bounded Authority fallback directly.
+    pub async fn planning_bounded_matching(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+        accepts: impl FnOnce(&super::BoundedPlaybackPlanningSnapshot) -> bool,
+    ) -> Result<Option<(super::BoundedPlaybackPlanningSnapshot, ViewSource)>, StoreError> {
+        let (snapshot, source) = self.read_planning_bounded(file_id, keys).await?;
+        if source == ViewSource::Authority {
+            return Ok(Some((snapshot, source)));
+        }
+        if accepts(&snapshot) {
+            self.counters.view(AppliedTable::Files);
+            return Ok(Some((snapshot, source)));
+        }
+        if matches!(&self.mode, Mode::Standalone) {
+            self.counters
+                .authority(AppliedTable::Files, ViewFallback::BindingMismatch);
+            return Ok(Some((snapshot, ViewSource::Authority)));
+        }
+        Ok(None)
+    }
+
+    async fn read_planning_bounded(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<(super::BoundedPlaybackPlanningSnapshot, ViewSource), StoreError> {
+        let local: Result<super::BoundedPlaybackPlanningSnapshot, ViewFallback> = match &self.mode {
+            Mode::Standalone => {
+                let result = self
+                    .authority
+                    .bounded_playback_planning_snapshot(file_id, keys)
+                    .await?;
+                return Ok((result, ViewSource::View));
+            }
+            Mode::RemoteAuthority => Err(ViewFallback::NoProof),
+            #[cfg(feature = "hiqlite-store")]
+            Mode::Replicated(replicated) => {
+                replicated
+                    .read_unstamped(
+                        &[
+                            self.floors.get(AppliedTable::Settings),
+                            self.floors.get(AppliedTable::Files),
+                        ],
+                        |store| async move {
+                            store
+                                .local_bounded_playback_planning_snapshot(file_id, keys)
+                                .await
+                        },
+                    )
+                    .await
+            }
+        };
+        match local {
+            Ok(result) => Ok((result, ViewSource::View)),
+            Err(reason) => {
+                self.planning_from_authority_bounded(file_id, keys, reason)
+                    .await
+            }
+        }
+    }
+
+    /// Read the adaptive ingress projection from Authority with the same
+    /// bounds as the replica. Records the reason the view was bypassed.
+    pub async fn planning_from_authority_bounded(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+        reason: ViewFallback,
+    ) -> Result<(super::BoundedPlaybackPlanningSnapshot, ViewSource), StoreError> {
+        self.counters.authority(AppliedTable::Files, reason);
+        let result = self
+            .authority
+            .bounded_playback_planning_snapshot(file_id, keys)
+            .await?;
+        Ok((result, ViewSource::Authority))
+    }
+
     /// Whether this process holds a fact about `table` its replica may not
     /// (a floor was raised: a write here, or [`Self::note_fact`]). Advisory:
     /// whether the floor is still unmet is [`Self::floor_met`]'s question.
@@ -1718,13 +1831,29 @@ mod tests {
         );
         #[cfg(feature = "hiqlite-store")]
         {
-            assert_eq!(tables.len(), 20);
+            // 22 shared slots; on Linux the finite DVR trial's two capture
+            // census watches (34eecfab4) follow every one of them.
+            let linux_trial_slots = if cfg!(target_os = "linux") { 2 } else { 0 };
+            assert_eq!(tables.len(), 22 + linux_trial_slots);
             assert_eq!(
                 &tables[17..19],
                 &["offline_source_probes", "offline_packages"]
             );
             assert_eq!(tables[19], "cluster_node_activity_keys");
+            assert_eq!(tables[20], "background_job_waiters");
+            assert_eq!(tables[21], "cluster_node_capabilities");
         }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            &tables[tables.len() - 2..],
+            &super::DVR_TRIAL_WATCH_TABLES,
+            "the DVR trial watches follow every shared slot"
+        );
+        #[cfg(not(feature = "hiqlite-store"))]
+        assert_eq!(
+            tables[tables.len() - if cfg!(target_os = "linux") { 3 } else { 1 }],
+            "background_job_waiters"
+        );
         assert!(tables.len() <= 32, "fork applied mark slot capacity");
         assert!(
             !super::TableWatch::Interval.unchanged(),
@@ -1733,6 +1862,136 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_planning_view_keeps_capacity_distinct_on_both_lanes() {
+        use crate::domain::{ItemKind, LibraryKind, NewItem, NewLibrary};
+        use crate::store::{
+            BoundedPlaybackPlanningSnapshot::{CapacityExceeded, Found, Missing},
+            LibraryStore, MediaStore, SettingsStore, SqliteStore,
+        };
+
+        let store = Arc::new(SqliteStore::open_in_memory().expect("planning store"));
+        let library = store
+            .create_library(&NewLibrary {
+                name: "bounded view".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/bounded-view".into()],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Bounded view".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let file = store
+            .upsert_file(item, "/bounded-view/media.mkv", 42, 17, &Default::default())
+            .await
+            .expect("scanner row");
+        let standalone = AppliedView::authority(store.clone());
+        let remote = AppliedView::remote_authority(store.clone());
+        let key = "playback.bounded_view_fixture";
+        store
+            .put_settings(&[(key, "accepted")])
+            .await
+            .expect("small setting");
+        assert!(matches!(
+            standalone.planning_bounded(file, &[key]).await.expect("view result"),
+            (Found(snapshot), ViewSource::View) if snapshot.settings[key] == "accepted"
+        ));
+        assert!(matches!(
+            remote
+                .planning_bounded(i64::MAX, &[key])
+                .await
+                .expect("authority result"),
+            (Missing, ViewSource::Authority)
+        ));
+
+        let oversized = "é".repeat(24 * 1024);
+        store
+            .put_settings(&[(key, &oversized)])
+            .await
+            .expect("large setting");
+        assert!(matches!(
+            standalone
+                .planning_bounded(file, &[key])
+                .await
+                .expect("view refusal"),
+            (CapacityExceeded, ViewSource::View)
+        ));
+        assert!(matches!(
+            standalone
+                .planning_from_authority_bounded(file, &[key], ViewFallback::Floor)
+                .await
+                .expect("explicit authority refusal"),
+            (CapacityExceeded, ViewSource::Authority)
+        ));
+        assert!(matches!(
+            remote
+                .planning_bounded(file, &[key])
+                .await
+                .expect("fallback refusal"),
+            (CapacityExceeded, ViewSource::Authority)
+        ));
+        assert!(matches!(
+            standalone
+                .planning_bounded_matching(file, &[key], |snapshot| {
+                    assert!(matches!(snapshot, CapacityExceeded));
+                    false
+                })
+                .await
+                .expect("standalone already holds the authoritative refusal"),
+            Some((CapacityExceeded, ViewSource::Authority))
+        ));
+        let predicate_ran = std::cell::Cell::new(false);
+        assert!(matches!(
+            remote
+                .planning_bounded_matching(file, &[key], |_| {
+                    predicate_ran.set(true);
+                    false
+                })
+                .await
+                .expect("already-authoritative refusal"),
+            Some((CapacityExceeded, ViewSource::Authority))
+        ));
+        assert!(!predicate_ran.get());
+        let view = standalone.observation();
+        assert_eq!(
+            view.last_planning_fallback,
+            Some(ViewFallback::BindingMismatch)
+        );
+        assert!(view
+            .reads
+            .contains(&(AppliedTable::Files.label(), "view", "ok", 2)));
+        for reason in [ViewFallback::Floor, ViewFallback::BindingMismatch] {
+            assert!(view.reads.contains(&(
+                AppliedTable::Files.label(),
+                "authority",
+                reason.label(),
+                1,
+            )));
+        }
+        let authority = remote.observation();
+        assert_eq!(
+            authority.last_planning_fallback,
+            Some(ViewFallback::NoProof)
+        );
+        assert!(authority.reads.contains(&(
+            AppliedTable::Files.label(),
+            "authority",
+            ViewFallback::NoProof.label(),
+            3,
+        )));
+    }
 
     #[test]
     fn the_settings_digest_is_order_free_and_tells_absent_from_empty() {
@@ -1913,8 +2172,8 @@ mod tests {
                 .collect();
         assert_eq!(
             commands.len(),
-            4,
-            "bind, FEL requalification, title publish and analysis publish"
+            3,
+            "bind, title publish and analysis publish"
         );
         for sql in commands {
             assert!(writes_files(sql), "{sql}");

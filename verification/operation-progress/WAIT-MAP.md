@@ -4,6 +4,77 @@
 
 This map supports [Operation progress](../../docs/cluster/OPERATION-PROGRESS-IMPLEMENTATION.md). It follows one `library_scan` or `metadata_refresh` job through the worker and names what must progress before a durable library request has a useful result. [Source anchors](source-anchors.json) record exact strings and whole-file hashes for load-bearing paths.
 
+## Ordinary finite collector — scoped source correspondence on 2026-11-04
+
+Codex parent `/root` compared collector candidate `9ea38401cae75fea34035560711f5a3021b35a85`
+with effort base `4bb7606d31c281f408b7ea48115930b0243eed8a`. Manager construction
+adds Linux delegates for ordinary collector startup and shutdown; the mapped
+`admit_fragment` body is unchanged. Startup initializes that collector before
+listener publication and retains its external lifecycle authority. Shutdown
+awaits the same original collector and includes actual support release in the
+clean-stop decision. A failure remains an unclean stop with ownership held.
+The mapped library-worker spawn and its arguments are unchanged.
+
+Only Tables 41 and 44 whole-file pins follow these reviewed bytes. Their exact
+anchors remain unique. The selected library-worker claim, authority, lock,
+renewal, settlement and publication paths are unchanged. The new collector is
+outside this finite library-worker model's scope. Models, configurations,
+properties, fairness premises and historical review identities are unchanged.
+This source correspondence supplies no new TLC or runtime qualification; the
+collector's native regression receipts remain separately scoped.
+
+## Effort/main integration — source correspondence on 2026-11-02
+
+Claude (claude-opus-5-5) merged main `7ea74370b` into effort `ca95fde57` on
+task branch `claude/adaptive-integrate-main`. Main replaces the inline library
+worker with the shared `plurx_worker_control::library_driver` and its
+`library_work/env.rs` environment; its re-pointed rows (`env.rs`,
+`library_driver.rs`, `publication.rs`) are kept. The effort's original
+admission ownership is ported into that environment: it holds the same
+`Arc<FragmentAdmission>`, and the work future runs inside
+`with_original_work_keeper`, so native and filesystem workers keep that
+admission until they return. The effort's `finish_original_controller` anchor
+and the `drop.admission` last-alias gap stay authoritative; main's
+move-consuming `finish(mut self)` anchor does not exist in the merged source.
+Two durable-job citation rows into the removed inline controller are dropped
+with main, because their anchors no longer exist.
+
+`bounded.rs` keeps the effort's original pipe keeper and carries main's
+selected-stderr reader through that same owner. `Cargo.lock` is main's lock
+plus the effort's plurx-core `wasmtime`/`wat` edges; plurx-core's macOS
+Wasmtime pin follows main to `=50.0.0`. The other refreshed pins are files
+changed on both sides that merged without a textual conflict (Store queue,
+Hiqlite, SQLite, conformance parent, membership, `state.rs`, `main.rs`, manager
+construction). `state.rs` also gains main's sharing log buffer in its
+test-only store projection.
+
+Only whole-file pins move. Every exact anchor is unique; models,
+configurations, properties, bounds, validators and earlier review identities
+are unchanged. Offline `check-mapping` passes for all three packages. No
+model, behavioral or qualification result is claimed.
+
+## Linux-only title helper correspondence — 2026-10-28
+
+A source-only comparison of `state.rs` at `e1d42fb2afc0` and `947b9f86d`
+finds exactly three cfg changes: `TITLE_SCAN_INDEX_WAIT` and
+`title_scan_awaits_index_pass` become Linux-only, and the test setter
+`set_local_index_pass` becomes `all(test, target_os = "linux")`. The resulting
+file is byte-identical in composed effort `9ff0fb7b6` and candidate `78a3a4e3e2f6`.
+The consumers are in the already Linux-gated `source_probe::title_work` module
+and its test child; the helper bodies themselves do not change.
+
+> Later change: the node-local index pass is deleted, so `TITLE_SCAN_INDEX_WAIT`,
+> `title_scan_awaits_index_pass` and `set_local_index_pass` named here no longer
+> exist. Analysis comes only from the durable cluster queue. This section is a
+> dated record of the 2026-10-28 comparison.
+
+The selected library scheduler/worker, authority, claim, bind, renewal,
+settlement, fenced publication and token/publication lock ordering are
+unchanged. Existing anchors remain unique. Only the affected whole-file pins
+are refreshed; earlier review identities and exclusions are retained. Models,
+configurations, bounds, fairness premises, action/check/test inventories and
+validators do not change. This correspondence audit runs no model or
+behavioral tests and grants no native closure, progress or new qualification.
 
 ## Pipeline v2 request status (T4) — scoped correspondence review on 2026-11-08
 
@@ -486,6 +557,46 @@ Models, configurations, bounds, fairness premises, toolchain and historical
 source anchors retain their identities. This is source correspondence only;
 fresh affected smoke receipts remain separate from historical qualification.
 
+## Current main and adaptive effort source binding — 2026-10-28
+
+The merge of current main `77e985827` into effort `48eccfd74` preserves both
+source audits below. The selected library controller retains its original
+heartbeat registration/join and token-state retirement mutex; failed joins and
+ambiguous settlement keep their recorded Unknown limits. Main's caption-kind
+queue predicates and independent schema extensions do not change selected
+library kinds. Speech and the queued fragment index pass remain competitors
+on the shared heavy gate, outside the model's admission fairness assumptions.
+The mapped unextended `admit_fragment` body remains try-only. Exact source
+hashes follow the merged files. Models, configurations, selected actions,
+checks, test inventories and validators are unchanged. This source-only
+reconciliation runs no model or behavioral tests and grants no native closure,
+last-alias release, global progress or new qualification.
+
+## HTTPS and adaptive effort source binding — 2026-10-26
+
+This source audit covers the resolved union of effort `8eee8a897` and Main
+`656a85540`. Its source pins read the final formatted integration files before
+the merge commit; the historical sections below keep their original source
+and evidence identities. Current wait-map companion rows bind this resolved
+source rather than transferring an old source snapshot to it.
+
+The retained heartbeat/token guards, failed-join and ambiguous-retirement gaps
+remain those recorded by the accepted adaptive source audit. Main's new
+fragment checks precede enqueue receipt reuse only when fragment/analysis
+fields are present; ordinary selected library inputs omit both fields. The
+identity-repair classifier permits zero-to-many rows only for its guarded
+annotation set-copy and retains full-vector/all-other-exact-one checks. That
+repair, managed-schema bootstrap and public TLS ownership remain excluded;
+selected publication, worker admission, wait and settlement paths retain their
+existing scope. The unextended library admission still claims `(0, threads)`.
+
+Title requalification is separate: its active-job read and later `bind` remain
+two calls, so a newly queued title job can still race them. Main's fragment
+receipt fix supplies no title-race proof. Models, configurations, action/check
+and test inventories, validators and qualification claims are unchanged. This
+metadata resolution runs no model or behavioral tests and claims no native
+closure, last-alias release, global progress or new acceptance.
+
 ## VOD index recovery — scoped refresh on 2026-10-27
 
 `construct.rs` adds `admit_fragment_queued`, a FIFO wait on the shared heavy
@@ -554,6 +665,62 @@ source-anchor snapshot and worker correspondence are unchanged. Whole-file
 pins remain deliberate and fail closed on future drift. This source review
 adds no liveness guarantee or qualification result; fresh affected smoke
 receipts are separate evidence.
+
+## Main and effort source binding — 2026-10-26
+
+Current source inspected: `2dc07bd0995f07f26281c72de80117f2c9afa9f0`,
+the resolved union of effort `647e4bb68` and Main `94da6eb93`. The accepted
+source/Unknown disclosures remain descriptive abstractions; this audit
+rechecks their actual retained guards and does not transfer a theorem to the
+merged source.
+
+Main adds FEL title-verdict/requalification methods, separate playback-handoff
+schema and queries, a handoff-pruning task and a detached startup decoder probe.
+Those application paths remain outside the selected `library_scan` and
+`metadata_refresh` model. The selected library admission never installs the
+FEL extension: its claimed resources remain `(0, threads)`, so the updated
+idle predicate is equivalent for that lane. A title requalification preflight
+read and its later `bind` are separate Store calls; they do not establish an
+atomic exclusion of a job queued between them.
+
+The source pins below bind the actual resolved files, including nested worker
+correspondence and the wait-map source-anchor companion. Models, configurations,
+validators and test inventory are unchanged. Only offline mapping checks are
+run for this audit; earlier model or behavioral results retain their original
+source and scope. No new native closure, progress or qualification is claimed.
+
+## Adaptive effort source binding and cleanup limits — 2026-10-26
+
+Source inspected: `22630e27a7bb96fb99a6bd43bdb157fcca563569`.
+All mapped source inputs are inherited unchanged from task base `647e4bb68`;
+this refresh repairs their drift in the continuing adaptive effort.
+
+The original heartbeat is now registered before entry and joined through its
+retained handle. Its mutex stays held across the original join, then releases
+before retirement. Retirement holds the token-state mutex across Store waits
+and retains the same token on ambiguous/error outcomes. Failed heartbeat join
+skips retirement. These facts differ from unconditional modeled `FinishRetire`
+claim/token removal: correspondence is restricted to acknowledged or resolved
+normal outcomes, with failed join and ambiguous settlement explicitly excluded.
+
+Worker correspondence records those guards and weakens the affected claims to
+explicit descriptive abstractions. It establishes no lock-order theorem,
+deadlock freedom, fairness, successful cleanup or native closure. Driver event
+schedules do not directly observe positive heartbeat join. Local admission
+`Arc` destruction can leave original worker/result aliases alive; last-owner
+release and persistent Unknown remain outside the modeled local-drop fact.
+
+Other inspected changes preserve selected library authority, claim/renewal and
+publication SQL predicates. Store additions concern adaptive/settings APIs;
+scanner/process changes retain original admissions; lockfile additions leave
+pinned Tokio/Hiqlite versions unchanged. The formal-publication fixture change
+relocates an import. Anchors and whole-file bindings are refreshed after that
+source review, rather than treating new hashes as semantic proof.
+
+Models, configurations, test inventory and validators are unchanged. Historical
+qualification retains its original source and scope. This source-binding audit
+runs no model or behavioral tests and grants no Fable approval. Complete
+adaptive-candidate review/fixes still precede behavioral qualification.
 
 ## Read-only readiness binding — scoped refresh on 2026-10-23
 
@@ -723,3 +890,5 @@ independent default capacity and optional explicit aggregate-domain limits.
 Dispatch and claim source-admission predicates share the same macros. This
 changes which concrete resource can admit a reader, not the modeled wait
 transitions. Root-path/configuration correctness remains outside this model.
+
+Scoped review on 2026-12-04 of `spawn_background_loops` (cluster feature visibility, #2198): one added spawn, `cluster_features::background_loop(state, background_shutdown)`, which refreshes the resource ledger's admission capacity sample every 15 s under a 500 ms budget and exits on the shutdown token. It holds no job lease, claims no work and waits on nothing the model represents. The selected `background_work_loop` spawn and its argument are unchanged. Refresh only the live Table44 correspondence. No modeled wait, scheduling, shutdown, configuration, anchor or qualification identity changes; this source review is not execution evidence.

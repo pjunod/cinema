@@ -2262,6 +2262,7 @@ async fn sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_s
                             q: String::new(),
                             cursor: None,
                             limit: 200,
+                            sort: Default::default(),
                         },
                     )
                     .await
@@ -2462,7 +2463,8 @@ async fn sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_s
                                     parent: None,
                                     q: String::new(),
                                     cursor: None,
-                                    limit: 200
+                                    limit: 200,
+                                    sort: Default::default(),
                                 }
                             )
                             .await
@@ -3275,6 +3277,25 @@ fn sharing_catalogue_http_rejects_unknown_duplicate_and_oversized_queries() {
     assert!(query(Some(&format!("q={}", "a".repeat(513)))).is_err());
     assert!(query(Some(&format!("cursor={}", "a".repeat(4097)))).is_err());
     assert!(query(Some("q=film&limit=60")).is_ok());
+    // Browse v2 and the receiver's own watch filter are closed vocabularies.
+    for raw in [
+        "browse=1",
+        "browse=3",
+        "sort=rating",
+        "show=recent",
+        "sort=year&sort=title",
+        "show=all&show=watched",
+    ] {
+        assert!(query(Some(raw)).is_err(), "{raw}");
+    }
+    for raw in [
+        "browse=2&sort=year",
+        "sort=added",
+        "show=unwatched",
+        "show=inprogress&q=a",
+    ] {
+        assert!(query(Some(raw)).is_ok(), "{raw}");
+    }
 }
 #[tokio::test]
 async fn sharing_catalogue_detail_presentation_is_opt_in_and_uses_cached_public_fields() {
@@ -3439,6 +3460,8 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
     let session = uuid::Uuid::new_v4().to_string();
     let incarnation = uuid::Uuid::new_v4().to_string();
     let info = crate::transcode::StartInfo {
+        hdr10plus_carried: false,
+        hdr10plus_generated: false,
         vod_copy_layout: None,
         rolling_hls_layout: None,
         processed_dv_profile: None,

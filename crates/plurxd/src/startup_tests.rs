@@ -9,6 +9,58 @@ use plurx_core::domain::Library;
 use plurx_core::store::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn daemon_allocator_preserves_explicit_glibc_arena_settings() {
+    use std::ffi::OsStr;
+
+    assert!(has_glibc_arena_override(true, None));
+    assert!(!has_glibc_arena_override(false, None));
+    for settings in [
+        "glibc.malloc.arena_max=8",
+        "glibc.malloc.trim_threshold=4096:glibc.malloc.arena_test=2",
+    ] {
+        assert!(has_glibc_arena_override(false, Some(OsStr::new(settings))));
+    }
+    for settings in [
+        "",
+        "glibc.malloc.trim_threshold=4096",
+        "unrelated.glibc.malloc.arena_max=8",
+    ] {
+        assert!(!has_glibc_arena_override(false, Some(OsStr::new(settings))));
+    }
+}
+
+#[test]
+fn owned_cluster_config_keeps_its_ports_bound_for_every_voter_start() {
+    // A fixture that read a port and dropped its listener lost the port to
+    // any socket bound in between, and its voter then failed with "Address
+    // already in use". The owned config's ports stay taken as long as any
+    // clone of the config lives, and every voter start is lent them.
+    let root = crate::test_tempdir().expect("fixture root");
+    let config = crate::owned_cluster_config(&root.path().join("database"));
+    let clone = config.clone();
+    drop(config);
+    let (raft, api) = (clone.cluster.raft_bind, clone.cluster.api_bind);
+    for address in [raft, api] {
+        assert!(address.ip().is_loopback());
+        assert_eq!(
+            TcpListener::bind(address)
+                .expect_err("no other socket can take an owned cluster port")
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+    }
+    let lent = clone
+        .cluster
+        .listeners
+        .lend(raft, api)
+        .expect("duplicate owned sockets")
+        .expect("a voter start on the configured ports borrows the owned sockets");
+    assert_eq!(lent.raft.local_addr().expect("lent Raft address"), raft);
+    assert_eq!(lent.api.local_addr().expect("lent API address"), api);
+}
+
 #[tokio::test]
 async fn media_runtime_record_uses_the_fragment_cache_engine_identity() {
     let record = media_runtime_identity().await;
@@ -2643,6 +2695,7 @@ fn booted_state(dir: &std::path::Path) -> AppState {
             cluster: Arc::new(logbuf::LogBuffer::new(64)),
             sharing: Arc::new(logbuf::LogBuffer::new(64)),
         },
+        None,
     )
 }
 
@@ -2670,6 +2723,7 @@ async fn https_prepared_socket_is_released_when_later_http_boot_binding_fails() 
         config,
         Boot {
             source_activation_at_boot: None,
+            resource_runtime: None,
             store: handle.store,
             catalogue,
             applied,
@@ -2984,6 +3038,50 @@ async fn the_server_answers_until_it_is_asked_to_stop_and_then_drains() {
     );
 }
 
+/// Starting the daemon does not measure library storage. The measurement
+/// reads media from every library root with no source lease; run at every
+/// start, it read a slow mount through the whole of a viewer's first segment
+/// on 2026-11-28. Only an admin's Measure now may run it.
+#[tokio::test]
+async fn starting_the_daemon_does_not_measure_library_storage() {
+    use plurx_core::domain::{LibraryKind, NewLibrary};
+
+    let tmp = crate::test_tempdir().expect("tempdir");
+    let state = booted_state(tmp.path());
+    let media = tmp.path().join("media");
+    std::fs::create_dir_all(&media).expect("media dir");
+    std::fs::write(media.join("title.mkv"), vec![0_u8; 1 << 20]).expect("media file");
+    state
+        .store
+        .create_library(&NewLibrary {
+            name: "Films".to_owned(),
+            kind: LibraryKind::Movies,
+            paths: vec![media.clone()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    state
+        .transcode
+        .initialize_rate_control()
+        .await
+        .expect("rate control");
+    let background_loops = BackgroundLoopGuard::new();
+    spawn_background_loops(&state, background_loops.token());
+
+    // The same root, measured here after the loops were spawned, completes:
+    // a measurement started with the loops has had as long and would have
+    // recorded its report by now.
+    let measured = crate::storeprobe::probe(vec![media], 0.0).await;
+    assert!(measured.ran, "the library's root can be measured");
+    tokio::task::yield_now().await;
+    let report = state.storage.read().await;
+    assert!(
+        !report.ran && report.mounts.is_empty() && report.measured_at.is_none(),
+        "nothing but an admin's request may measure library storage"
+    );
+}
+
 /// A served request carries its socket peer, because the network-priors
 /// handlers read one.
 ///
@@ -3147,16 +3245,27 @@ fn split_children_log_under_their_parent_target() {
                     // These files also emit explicitly routed diagnostic events.
                     // Native FEL qualification uses the DV channel. Segment
                     // publication and confirmed presentation use the HLS channel.
+                    // HDR10+ scan reads and peak measurements use dedicated channels.
                     let relative = path.strip_prefix(&src).expect("split child under src");
                     let dedicated = [
                         ("plurxd::retained_reuse", "transcode/manager/create.rs"),
                         ("plurxd::retained_reuse", "vod/retained.rs"),
                         ("plurxd::dv", "transcode/manager/create.rs"),
                         ("plurxd::dv", "transcode/manager/native_fel.rs"),
+                        ("plurxd::enhanced_hdr10_peak", "transcode/manager/create.rs"),
+                        ("plurxd::hdr10plus", "transcode/manager/start.rs"),
+                        ("plurxd::hdr10plus", "transcode/source_actor/growing.rs"),
                         ("plurxd::http::hls", "transcode/manager/describe.rs"),
                         ("plurxd::http::hls", "transcode/manager/publication.rs"),
                         ("plurxd::auto_prepare", "http/hls/create.rs"),
                         ("plurxd::auto_prepare", "http/hls/preparation.rs"),
+                        // Finite trial startup, kept under the VOD-serve
+                        // filter prefix that the two-node trial enables.
+                        (
+                            "plurxd::vodserve::finite_startup",
+                            "transcode/adaptive_attempts.rs",
+                        ),
+                        ("plurxd::vodserve::finite_startup", "vod/finite_software.rs"),
                     ]
                     .iter()
                     .any(|(channel, owner)| {
@@ -3554,6 +3663,7 @@ async fn boot_serve_and_drain_in_runtime(
         config.clone(),
         Boot {
             source_activation_at_boot: None,
+            resource_runtime: None,
             store: handle.store,
             catalogue,
             applied,
@@ -3726,6 +3836,136 @@ async fn an_unconfigured_node_does_not_claim_the_conversion_key() {
              and on a cluster lets a node that was never configured answer first"
     );
     std::env::remove_var("PLURX_DV_CONVERT");
+}
+
+async fn retirement_store(
+    switch: Option<&str>,
+    cadence: Option<&str>,
+    library: bool,
+) -> Arc<dyn plurx_core::store::Store> {
+    let store: Arc<dyn plurx_core::store::Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    if let Some(value) = switch {
+        store
+            .put_setting(RETIRED_INDEX_CLUSTER_CACHE, value)
+            .await
+            .expect("the old switch");
+    }
+    if let Some(value) = cadence {
+        store
+            .put_setting(keys::VOD_INDEX_MINS, value)
+            .await
+            .expect("the old cadence");
+    }
+    if library {
+        store
+            .create_library(&plurx_core::domain::NewLibrary {
+                name: "Movies".into(),
+                kind: plurx_core::domain::LibraryKind::Movies,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("library");
+    }
+    store
+}
+
+async fn analysis_pause(store: &Arc<dyn plurx_core::store::Store>) -> Option<String> {
+    store
+        .get_setting("jobs.paused.analysis")
+        .await
+        .expect("read")
+}
+
+/// An install that had analysis off (the switch off or absent on an install
+/// with media, or a discovery cadence of 0) lands with Activity's analysis
+/// pause; one that had it on, and a new install, keep analysis running.
+/// Every case leaves the old switch at `1` for older binaries, a valid
+/// cadence, and the marker.
+#[tokio::test]
+async fn retiring_the_index_cache_switch_maps_off_to_the_analysis_pause() {
+    for (switch, cadence, library, paused) in [
+        (Some("0"), None, true, true),
+        (Some("off"), None, false, true),
+        (None, None, true, true),
+        (None, Some("0"), false, true),
+        (Some("1"), Some("0"), true, true),
+        (Some("1"), None, true, false),
+        (Some("true"), Some("60"), true, false),
+        (Some("1"), Some("5"), true, false),
+        (Some("1"), Some("-1"), true, true),
+        (None, None, false, false),
+    ] {
+        let store = retirement_store(switch, cadence, library).await;
+        retire_index_cluster_cache_switch(&store)
+            .await
+            .expect("retire");
+        let case = format!("switch {switch:?}, cadence {cadence:?}, library {library}");
+        assert_eq!(
+            analysis_pause(&store).await.as_deref(),
+            paused.then_some("true"),
+            "{case}"
+        );
+        assert_eq!(
+            store
+                .get_setting(RETIRED_INDEX_CLUSTER_CACHE)
+                .await
+                .expect("read")
+                .as_deref(),
+            Some("1"),
+            "{case}"
+        );
+        assert_eq!(
+            store
+                .get_setting(keys::VOD_INDEX_MINS)
+                .await
+                .expect("read")
+                .as_deref(),
+            match cadence {
+                Some("0" | "5" | "-1") => Some("15"),
+                other => other,
+            },
+            "{case}"
+        );
+        assert!(
+            store
+                .get_setting(INDEX_CLUSTER_CACHE_RETIRED)
+                .await
+                .expect("read")
+                .is_some(),
+            "{case}"
+        );
+    }
+}
+
+/// The operator's own Activity choice outlives the inference, and the
+/// migration runs once: a later `0` from an older node's Settings page does
+/// not pause analysis on the next boot.
+#[tokio::test]
+async fn retiring_the_index_cache_switch_keeps_an_activity_choice_and_runs_once() {
+    let store = retirement_store(Some("0"), None, true).await;
+    store
+        .put_setting("jobs.paused.analysis", "false")
+        .await
+        .expect("the operator pressed Run");
+    retire_index_cluster_cache_switch(&store)
+        .await
+        .expect("retire");
+    assert_eq!(analysis_pause(&store).await.as_deref(), Some("false"));
+
+    let store = retirement_store(Some("1"), None, true).await;
+    retire_index_cluster_cache_switch(&store)
+        .await
+        .expect("retire");
+    store
+        .put_setting(RETIRED_INDEX_CLUSTER_CACHE, "0")
+        .await
+        .expect("an older node's Settings page");
+    retire_index_cluster_cache_switch(&store)
+        .await
+        .expect("again");
+    assert_eq!(analysis_pause(&store).await, None);
 }
 
 /// The always-on switches are written on once, overwriting an old `0`, so

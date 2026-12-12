@@ -131,6 +131,9 @@ pub enum BootstrapCommand {
         package: PathBuf,
         #[arg(long)]
         no_start: bool,
+        /// Start the managed daemon after upgrade even if it was stopped.
+        #[arg(long, conflicts_with = "no_start")]
+        start: bool,
         #[arg(long)]
         preflight: bool,
     },
@@ -211,13 +214,16 @@ pub fn control_entry() -> i32 {
         return emit_with_recovery(crate::source_install::run(candidate));
     }
     if let ControlCommand::Bootstrap { command } = &cli.command {
-        let (package, no_start, source, preflight) = match command {
-            BootstrapCommand::Macos { package, no_start } => (package, no_start, false, false),
+        let (package, no_start, start, source, preflight) = match command {
+            BootstrapCommand::Macos { package, no_start } => {
+                (package, no_start, false, false, false)
+            }
             BootstrapCommand::MacosSource {
                 package,
                 no_start,
+                start,
                 preflight,
-            } => (package, no_start, true, *preflight),
+            } => (package, no_start, *start, true, *preflight),
         };
         if cli.installation.is_some() {
             return emit(Err(Error::new(
@@ -236,7 +242,7 @@ pub fn control_entry() -> i32 {
             }));
         }
         let installed = if source {
-            native::bootstrap_source_package(package, *no_start)
+            native::bootstrap_source_package(package, *no_start, start)
         } else {
             native::bootstrap_package(package, *no_start)
         };
@@ -527,13 +533,38 @@ fn recovery_hint() -> Option<String> {
     let root = installation.state_dir().ok()?;
     let transactions = root.child("transactions", false).ok()?;
     let journal = transaction::read_active(&root, &transactions).ok()??;
-    if journal.terminal() || journal.installation_id != installation.installation_id {
+    if journal.installation_id != installation.installation_id || journal.terminal() {
         return None;
     }
-    Some(recovery_command(
-        &installation.paths.state.join("plurx-recovery"),
-        &journal.transaction_id,
+    if !supports_native_recovery(&installation, &journal) {
+        return Some(format!(
+            "Transaction {} at {:?} requires manual inspection before the upgrade can continue.",
+            journal.transaction_id, journal.phase
+        ));
+    }
+    Some(format!(
+        "Recovery command:\n{}",
+        recovery_command(
+            &installation.paths.state.join("plurx-recovery"),
+            &journal.transaction_id,
+        )
     ))
+}
+
+fn supports_native_recovery(
+    installation: &InstallationV1,
+    journal: &transaction::JournalV1,
+) -> bool {
+    use transaction::Phase;
+    match journal.phase {
+        Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop => true,
+        Phase::Restoring => {
+            journal.operation == Operation::Upgrade
+                && installation.last_transaction_id.as_deref() == Some(&journal.transaction_id)
+        }
+        Phase::Installing => journal.rollback == crate::update::Rollback::BinaryCompatible,
+        _ => false,
+    }
 }
 pub fn emit(result: Result<ControlResultV1>) -> i32 {
     emit_response(result, false)
@@ -564,8 +595,8 @@ fn emit_response(result: Result<ControlResultV1>, canonical_recovery: bool) -> i
             return 1;
         }
     }
-    if let Some(command) = recovery {
-        eprintln!("Recovery command:\n{command}");
+    if let Some(recovery) = recovery {
+        eprintln!("{recovery}");
     }
     if ok {
         0
@@ -654,7 +685,22 @@ pub fn service_launch_entry() -> i32 {
             if i.method == InstallMethod::MacosNative {
                 controller::boot_reconcile(&i)?;
             }
-            let _launch = crate::launch_lock::acquire(&i, false)?;
+            // Sweep only while no daemon can be alive: a live one holds the
+            // shared lock, and its journal lists children it is still using.
+            let journal = if i.method == InstallMethod::MacosNative {
+                match crate::launch_lock::acquire(&i, true) {
+                    Ok(exclusive) => {
+                        let journal = sweep_previous_children(&i);
+                        drop(exclusive);
+                        Some(journal)
+                    }
+                    Err(error) if error.code == ErrorCode::Busy => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            let launch = crate::launch_lock::acquire(&i, false)?;
             let path = native::daemon_path(&i)?;
             let parent = path
                 .parent()
@@ -669,8 +715,16 @@ pub fn service_launch_entry() -> i32 {
                 .env(
                     "PLURX_DESKTOP_RECEIPT_DIR",
                     i.paths.state.join("shutdown-receipts"),
+                )
+                // The daemon confines this descriptor to itself before it spawns anything.
+                .env(
+                    crate::launch_lock::INHERITED_FD_ENV,
+                    launch.inherited_fd().to_string(),
                 );
             if i.method == InstallMethod::MacosNative {
+                if let Some(journal) = &journal {
+                    command.env(crate::descendants::JOURNAL_ENV, journal);
+                }
                 for (key, tool) in [("PLURX_FFMPEG", "ffmpeg"), ("PLURX_FFPROBE", "ffprobe")] {
                     if let Some(path) = native::packaged_media_override(
                         &i.paths.runtime,
@@ -691,6 +745,48 @@ pub fn service_launch_entry() -> i32 {
             1
         }
     }
+}
+
+/// End what the previous daemon generation left running, before the next
+/// one starts. launchd ends the daemon's own process group when it exits; a
+/// child that leads its own group or session, or one whose daemon was killed
+/// before it could reap, is found only through the journal that daemon kept.
+/// Nothing here refuses the launch: a journal that cannot be read or a
+/// process that cannot be ended is reported, and the installer's proof under
+/// the exclusive lock still stands between it and any replacement.
+fn sweep_previous_children(i: &InstallationV1) -> std::path::PathBuf {
+    let journal = i.paths.state.join(crate::descendants::JOURNAL_NAME);
+    let runtime = std::fs::canonicalize(&i.paths.runtime)
+        .map(|runtime| runtime.join("versions"))
+        .ok();
+    match crate::descendants::sweep_journal(
+        &journal,
+        runtime.as_deref(),
+        crate::descendants::ReapTimings::SHUTDOWN,
+    ) {
+        Ok(outcome) => {
+            if !outcome.ended.is_empty() {
+                eprintln!(
+                    "ended processes the previous server left running: {}",
+                    crate::descendants::describe(&outcome.ended)
+                );
+            }
+            if !outcome.survivors.is_empty() {
+                eprintln!(
+                    "could not end processes the previous server left running: {}",
+                    crate::descendants::describe(&outcome.survivors)
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "previous server's child journal discarded: {}",
+                error.message
+            );
+            let _ = std::fs::remove_file(&journal);
+        }
+    }
+    journal
 }
 
 #[cfg(test)]

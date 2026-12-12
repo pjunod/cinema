@@ -2,7 +2,7 @@
 
 > **Workflow correction, 2026-09-10, amended 2026-09-13:** Main-bound pull
 > requests use only
-> [main-fast-lane.yml](../.github/workflows/main-fast-lane.yml): open as draft,
+> [main-fast-lane.yml](../.forgejo/workflows/main-fast-lane.yml): open as draft,
 > obtain exactly one adversarial review, address it, then mark ready. Marking
 > ready starts the lane; returning the PR to draft cancels it; draft PRs
 > allocate no jobs. The `fast-lane` label is gone — it was an opt-in on top of
@@ -27,7 +27,7 @@
 > main-bound fast Rust job compiles every target and runs workspace and
 > vendored Hiqlite Clippy on the pinned FFmpeg 6 runner surface. The full
 > Rust unit and SQLite suites run in manually dispatched
-> [ci.yml](../.github/workflows/ci.yml), outside the blocking PR lane.
+> [ci.yml](../.forgejo/workflows/ci.yml), outside the blocking PR lane.
 > Run the smallest focused regression locally before pushing and record its
 > command in the PR, with each `Regression-Test:` anchor on its own line.
 > Preflight validates those anchors in the merge candidate; it does not
@@ -52,18 +52,23 @@
 > surfaces. A passing subset does not close the whole-app or physical-device
 > acceptance matrix, and no periodic schedule is introduced.
 
-> **Coverage amendment, 2026-10-29:** [coverage.yml](../.github/workflows/coverage.yml)
-> refreshes the dated unit coverage badge only by manual dispatch on `main`.
-> It uses the existing capacity-one `unit-memory-16g` host registration, sharing
-> that queue with full-unit qualification rather than general merge jobs.
-> [The coverage command](../scripts/unit-coverage) launches a standard Docker
-> child with three CPUs, 16 GiB resident/18 GiB combined memory, one Cargo job
-> and two test threads. Its fixed corpus covers default workspace tests,
-> isolated sharing and replicated contracts; it preserves the existing source
-> exclusions and records exact source/artifact identities. Only successful
-> execution creates badge publication inputs. A failed or cancelled refresh
-> retains the previous successful badge and its UTC measurement date. See
-> [the repair ledger](ci/UNIT-COVERAGE-REPAIR.md) for corpus and evidence limits.
+> **Coverage amendment, 2026-11-30:** An authenticated full promotion can
+> enroll Rust coverage with the `measure_coverage` input in
+> [ci.yml](../.forgejo/workflows/ci.yml). The coverage job supplies that run's
+> workspace unit and VOD restart results. Only the contributing Store,
+> lineage and daemon test invocations also collect profiles. After landing,
+> [coverage.yml](../.forgejo/workflows/coverage.yml)
+> publishes a matching complete artifact to the existing Forgejo badge branch.
+> See [the repair ledger](ci/UNIT-COVERAGE-REPAIR.md) for the test scope.
+>
+> When a full official Forgejo run on `main` is already planned, set
+> `measure_coverage=true` and `coverage_main_sha` to its exact commit.
+> This uses the complete instrumented Rust report as the release evidence
+> for that run's workspace tests. The ordinary partition runs stay off.
+> After it succeeds, dispatch [coverage.yml](../.forgejo/workflows/coverage.yml)
+> on `main` with that run's Forgejo API ID as `main_run_id`. This publishes
+> the landed commit's coverage with a `main` label and its short commit ID.
+> Eligible PR coverage takes precedence for the same commit.
 
 
 **Status:** accepted and implemented · **Decider:** Paul · **Written:**
@@ -132,7 +137,7 @@ gh pr create --base effort/<project>    # task branches target the effort
 git commit                              # lint/syntax hook; no tests or effort compile
 ```
 
-The [`effort-ci.yml`](../.github/workflows/effort-ci.yml) gate runs only:
+The [`effort-ci.yml`](../.forgejo/workflows/effort-ci.yml) gate runs only:
 
 | Surface | Blocking evidence | Deliberately deferred |
 |---|---|---|
@@ -270,14 +275,18 @@ the warm build, but do not preserve stale claims:
    to change if the archived tree was not already clean.
 4. In the device clone, create the task branch from the current intended base
    (`main` or the current `effort/<project>`) and apply the inspected patch.
-5. Archive that branch's `HEAD`, extract it over the cloud working tree, and run
-   the checks again. Keeping `target/` makes this exact-tree pass warm rather
-   than another cold build.
+5. If the port changed code or inputs that a check covers, archive that
+   branch's `HEAD`, extract it over the cloud working tree, and run the
+   affected checks again. Reuse the results the port did not touch. Keeping
+   `target/` makes this pass warm rather than another cold build.
 
-The second pass is mandatory. In the proving session, the first verification
-used `c9c6d18`; the port landed on `1a64fa8`, whose tree contained 20 additional
-tests. Only the post-port archive made “1,504 tests pass” a statement about the
-branch rather than an older snapshot.
+A count you quote must describe the branch you push. In the proving session,
+the first verification used `c9c6d18`. The port landed on `1a64fa8`, whose
+tree contained 20 additional tests. The port changed the test inputs, so only
+the post-port archive made “1,504 tests pass” a statement about the branch
+rather than an older snapshot. This is the pre-push loop. Once the lane has
+passed a pushed head, `main` moving does not reopen it (AGENTS.md, "Landing on
+main").
 
 ### Read failures as design feedback
 
@@ -319,7 +328,7 @@ When the project is complete:
    work.
 3. **Open `effort/<project>` into `main`, then dispatch qualification manually.**
    Full CI is manual or release-tag-only; opening the PR does not allocate its
-   runtime sweep. Dispatch [ci.yml](../.github/workflows/ci.yml) on the frozen
+   runtime sweep. Dispatch [ci.yml](../.forgejo/workflows/ci.yml) on the frozen
    promotion head branch with `promotion_pr`, `promotion_head_sha` and
    `promotion_base_sha` naming that open same-repository PR and both exact tips.
    Authenticated API metadata must agree with the dispatched checkout, and
@@ -351,6 +360,18 @@ When the project is complete:
    A moved effort head or `main` base
    leaves the completed run available for diagnosis but prevents a success
    receipt. Merge current `main` into the effort and qualify the new tree.
+   This receipt is an exact-tree proof. `scripts/land --qualification-run
+   <run>` verifies it before an effort promotion merges, and refuses an
+   `effort/` or `integration/*-into-main` head without it. Together with
+   `scripts/land --source-gate-run` and `publish-qualified-main`, which bind
+   the same kind
+   of receipt, it is one of the only paths where a moved `main` means
+   merging and qualifying again. Everywhere else the requested lane's
+   `Main promotion gate` qualifies the PR head. That head lands without
+   re-merging `main`, unless `scripts/land` reports a conflict or a reading of
+   `main`'s new commits shows a real interaction (AGENTS.md, "Landing on
+   main"). Keep the freeze-to-land window short: merge `main` once at step 2
+   and dispatch at once, rather than merging again while the effort waits.
 
 ```bash
 git fetch origin main
@@ -362,13 +383,27 @@ gh pr checks <number> --watch            # wait for Main promotion gate
 gh run download <run-id> \
   -n effort-qualification-<number>       # inspect the exact-tree record
 jq . qualification-receipt.json         # every recorded job must be success
-gh pr merge <number> --merge             # merge only the still-current candidate
+scripts/land <number> --head <sha> --qualification-run <run-id>
+                                         # merge only the still-current candidate
 ```
 
-The receipt is evidence, not access control. GitHub does not currently expose
-branch protection or rulesets for this private repository's account plan. Paul
-therefore owns the final invariant: no effort PR merges while its promotion
-gate is pending, red, or stale. If repository protections become available,
+The receipt is evidence, and `scripts/land`, the only landing path for
+`main`, enforces it: an effort promotion lands only with
+`--qualification-run` naming a run whose receipt binds the head being landed
+and the current `main` (docs/ci/REQUESTED-LANE.md, "Effort promotions").
+Afterwards it reads the landing commit back and reports (exit 3) a merge
+whose parents are not exactly those two, which only `main` moving in the
+instant before the merge can cause. The owner's `--accept-untested
+'<reason>'` is the one override, recorded in the landing commit; release
+evidence refuses such a landing. What counts as qualified is the effort's
+own `ci.yml` at the qualified head: nothing pins that workflow (unlike the
+ordinary source gate's reviewed recipe), so a promotion that edits `ci.yml`
+needs that edit reviewed as part of the promotion. The forge itself has no branch protection or rulesets on this
+account plan, so a raw merge could still bypass it; that is why every merge
+goes through `scripts/land`. Keep non-CI blockers ahead of the lane: request
+the lane and dispatch the qualification together once only CI is left.
+
+If repository protections become available,
 configure `Main promotion gate` on `main` and `Effort development gate` on the
 `effort/**` branch pattern; the conditional jobs remain implementation details
 behind those two aggregates.

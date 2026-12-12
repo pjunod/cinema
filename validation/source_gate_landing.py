@@ -19,6 +19,7 @@ from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as r
 from validation import qualification
 from validation import nextest_shard_continuation as nextest
+from validation import workspace_rust_partitions as partitions
 
 WORKFLOW_SHA256 = '33f5e34f9805e81fa788178110f0c06dc5bfafcac8b6d506a6c6bf490591dfae'
 JOB_NAMES = {
@@ -37,7 +38,7 @@ JOB_NAMES = {
 def require_manual_workflow(workflow):
     from validation import source_gate_repair as continuation
 
-    r.require(workflow is not None and hashlib.sha256(workflow).hexdigest()
+    r.require(workflow is not None and hashlib.sha256(mirror_guard.historical_recipe(workflow)).hexdigest()
               in {WORKFLOW_SHA256, continuation.WORKFLOW_SHA256},
               'Unreviewed manual source-gate workflow')
 
@@ -84,8 +85,9 @@ def require_unchanged_worker_inputs(candidate, base, prior, root):
     identities = [worker_input_identity(tree) for tree in trees]
     r.require(identities[0] == identities[1] == identities[2],
               'Worker controller proof source changed and requires actual current qualification')
-    recipes = [nextest.projected_main_workflow(mirror_guard.strip(tree.text('.github/workflows/main-fast-lane.yml')).encode())
-               for tree in trees]
+    path = '.forgejo/workflows/main-fast-lane.yml'
+    recipes = [nextest.projected_main_workflow(
+        tree.text(mirror_guard.git_workflow_path(tree.commit, path, root)).encode()) for tree in trees]
     r.require(recipes[0] == recipes[1] == recipes[2], 'Worker proof invocation recipe changed')
     return retention.digest(json.dumps(identities[0], sort_keys=True).encode())
 
@@ -146,14 +148,33 @@ def uploaded(api, artifacts, name, job, task, members):
         return values
 
 
-def require_surfaces(jobs, record, run, repository, owner, retained):
+def surface_jobs(jobs, surface, name, run, repository, owner):
+    """The jobs that make up one surface. Rust is either one whole job or,
+    when the run used the official partitions, exactly one leg per partition
+    (the gate job verified their receipts); never a mix, a subset, a
+    duplicate or an unknown partition suffix."""
+    if surface != 'rust':
+        return [one_job(jobs, name, run, repository, owner)]
+    legs = [f'{name} ({partition})' for partition in partitions.PARTITIONS]
+    found = [job for job in jobs if job['name'] == name or job['name'].startswith(name + ' (')]
+    names = sorted(job['name'] for job in found)
+    r.require(names == [name] or names == sorted(legs),
+              'Missing or ambiguous required source-gate surface: ' + name)
+    return [one_job(jobs, job_name, run, repository, owner) for job_name in names]
+
+
+def require_surfaces(jobs, record, run, repository, owner, retained, rust_retainable=False):
+    """Every required surface ran in `run` as `record` says. An ordinary source
+    gate carries its own Rust evidence, so only an effort promotion
+    (`rust_retainable`) may skip `rust` on retained unit evidence."""
     r.require(set(record['jobs']) == qualification.REQUIRED_JOBS, 'Missing required source-gate surfaces')
     for surface, name in JOB_NAMES.items():
-        job = one_job(jobs, name, run, repository, owner)
         expected = record['jobs'][surface]
-        r.require(job['status'] == expected, 'Recorded source-gate surface status differs from actual job')
+        r.require(all(job['status'] == expected
+                      for job in surface_jobs(jobs, surface, name, run, repository, owner)),
+                  'Recorded source-gate surface status differs from actual job')
         r.require(expected == 'success' or (expected == 'skipped' and retained is not None
-                  and surface in retained['lanes'] and surface != 'rust'),
+                  and surface in retained['lanes'] and (rust_retainable or surface != 'rust')),
                   'Required source-gate surface lacks applicable successful evidence')
     packages = [job for job in jobs if re.fullmatch(r'package and smoke \((amd64|arm64)\)(?: \([^\n]*\))?', job['name'])]
     r.require(len(packages) == 2 and {re.match(r'package and smoke \(([^)]+)\)', j['name'])[1]
@@ -232,6 +253,8 @@ def verify(api, number, head, main, root, run_id):
     r.require(binding['schema'] == 2, 'Release or full-workspace qualification cannot supply a PR source gate')
     jobs = api.pages(f'/actions/runs/{run_id}/jobs')
     gate = one_job(jobs, 'Main promotion gate', run_id, repository, owner)
+    # An ordinary source gate always carries workspace Rust evidence, which
+    # keeps its Rust job whole; only evidence-free promotions are partitioned.
     rust = one_job(jobs, JOB_NAMES['rust'], run_id, repository, owner)
     r.require(gate['status'] == rust['status'] == 'success', 'Actual source-gate jobs did not succeed')
     artifacts = api.pages(f'/actions/runs/{run_id}/artifacts')
@@ -262,8 +285,9 @@ def verify(api, number, head, main, root, run_id):
     paperwork_env = {**environment, 'GITHUB_RUN_ID': str(run_id)}
     r.require(paperwork == expected_paperwork(api, pull, binding, paperwork_env, root),
               'Current PR paperwork/body/title evidence differs')
+    workflow_path = mirror_guard.git_workflow_path(head, '.forgejo/workflows/ci.yml', root)
     environment.update(GITHUB_RUN_ID=str(run_id),
-        GITHUB_WORKFLOW_REF=repo['full_name'] + '/.github/workflows/ci.yml@refs/heads/' + branch,
+        GITHUB_WORKFLOW_REF=f"{repo['full_name']}/{workflow_path}@refs/heads/{branch}",
         PLURX_PROMOTION_BINDING=json.dumps(binding), PLURX_SOURCE_GATE_PAPERWORK=json.dumps(paperwork))
     tree = subprocess.check_output(['git', '-C', str(root), 'rev-parse', head + '^{tree}'], text=True).strip()
     r.require(qualification.build_receipt(environment, record['jobs'], head, tree) == record,

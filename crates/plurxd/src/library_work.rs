@@ -6,6 +6,7 @@ use plurx_core::store::background_jobs_library::{
     NewLibraryWork, MAX_LIBRARY_RESULT_BYTES,
 };
 use plurx_core::store::scan_request_v2::{ExpectedFile, PlacedReport, ScanRequestV2Seed};
+use plurx_core::store::{TableWatch, LIBRARY_RECEIPT_WATCH_TABLE};
 
 /// How a contract v2 request was admitted.
 #[derive(Debug)]
@@ -19,6 +20,34 @@ pub enum ScanAdmission {
 mod env;
 #[path = "library_work/probe_input.rs"]
 mod probe_input;
+
+#[derive(Default)]
+pub(super) struct ScanWaiters {
+    signal: Arc<tokio::sync::Notify>,
+    readers: usize,
+}
+
+struct ScanReceiptWait<'a> {
+    jobs: &'a JobManager,
+    request_id: &'a str,
+    signal: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ScanReceiptWait<'_> {
+    fn drop(&mut self) {
+        let mut waiters = self
+            .jobs
+            .scan_waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = waiters.get_mut(self.request_id) {
+            entry.readers -= 1;
+            if entry.readers == 0 {
+                waiters.remove(self.request_id);
+            }
+        }
+    }
+}
 
 impl JobManager {
     pub(super) async fn trigger(
@@ -182,9 +211,8 @@ impl JobManager {
         }
     }
 
-    /// Wait up to `wait` for a request to finish, on its local completion
-    /// signal and a bounded re-read of the durable record — the request may
-    /// be finished by another node, whose completion this one never hears.
+    /// Wait for completion on this process or on the replicated receipt
+    /// table. The wake only tells us when to read the durable result again.
     pub async fn await_scan_request(
         &self,
         request_id: &str,
@@ -192,7 +220,10 @@ impl JobManager {
     ) -> Option<ScanRequestRecord> {
         let deadline = tokio::time::Instant::now() + wait;
         let waiter = self.scan_waiter(request_id);
-        let record = loop {
+        loop {
+            // Arm both signals before reading to cover completion during the read.
+            let local = waiter.signal.notified();
+            let applied = self.applied.watch(&[LIBRARY_RECEIPT_WATCH_TABLE]);
             let record = self.scan_request(request_id).await;
             let finished = record
                 .as_ref()
@@ -201,16 +232,18 @@ impl JobManager {
             if finished || now >= deadline {
                 break record;
             }
+            let poll_only = matches!(applied, TableWatch::Interval);
+            let next_read = if poll_only {
+                deadline.min(now + Duration::from_millis(500))
+            } else {
+                deadline
+            };
             tokio::select! {
-                () = waiter.notified() => {}
-                () = tokio::time::sleep((deadline - now).min(Duration::from_millis(500))) => {}
+                () = local => {}
+                () = applied.changed(), if !poll_only => {}
+                () = tokio::time::sleep_until(next_read) => {}
             }
-        };
-        // The signal is per request id, not per waiter: a second handler
-        // waiting on the same request loses it here and falls back to the
-        // bounded re-read above, which is still correct (review #1406, 10).
-        self.forget_scan_waiter(request_id);
-        record
+        }
     }
 
     async fn admit_library(&self, input: NewLibraryWork) -> Result<bool, TargetError> {
@@ -237,6 +270,12 @@ impl JobManager {
             }) => Err(TargetError::Refused(format!(
                 "library work was not accepted: {outcome:?}"
             ))),
+            // The administrator is draining library work: new scans wait
+            // until the drain ends, like a full queue.
+            EnqueueOutcome::GroupDraining => Err(TargetError::Refused(
+                "Library work is draining: queued work continues, new requests are declined"
+                    .to_owned(),
+            )),
             outcome => Err(TargetError::Store(StoreError::Task(format!(
                 "library work was not accepted: {outcome:?}"
             )))),
@@ -682,7 +721,9 @@ impl JobManager {
         settle_library(
             fence,
             JobSettlement::Yield {
-                error_code: None,
+                // Eight rounds of new requests: let other work run and
+                // come back. Transient, so it never reads as a refusal.
+                error_code: Some("library_turn_limit".into()),
                 checkpoint: None,
                 not_before_ms: clock_ms(),
             },
@@ -743,21 +784,19 @@ impl JobManager {
 }
 
 impl JobManager {
-    /// The completion signal a waiting `POST /scan` holds for `request_id`.
-    pub(crate) fn scan_waiter(&self, request_id: &str) -> Arc<tokio::sync::Notify> {
+    /// Keep the signal registered until the last waiting HTTP request exits.
+    fn scan_waiter<'a>(&'a self, request_id: &'a str) -> ScanReceiptWait<'a> {
         let mut waiters = self
             .scan_waiters
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(waiters.entry(request_id.to_owned()).or_default())
-    }
-
-    /// The waiting handler is done with its signal.
-    pub(crate) fn forget_scan_waiter(&self, request_id: &str) {
-        self.scan_waiters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(request_id);
+        let entry = waiters.entry(request_id.to_owned()).or_default();
+        entry.readers += 1;
+        ScanReceiptWait {
+            jobs: self,
+            request_id,
+            signal: Arc::clone(&entry.signal),
+        }
     }
 
     fn notify_scan_waiter(&self, request_id: &str) {
@@ -766,10 +805,9 @@ impl JobManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(request_id)
-            .cloned();
+            .map(|entry| Arc::clone(&entry.signal));
         if let Some(waiter) = waiter {
             waiter.notify_waiters();
-            waiter.notify_one();
         }
     }
 }
@@ -1126,6 +1164,23 @@ mod tests {
     use plurx_core::store::{SqliteStore, Store};
     use plurx_core::transcode::{EncoderCaps, Pipeline};
     use tokio::sync::{mpsc, oneshot};
+
+    #[tokio::test]
+    async fn disconnecting_scan_receipt_waiter_preserves_other_waiters() {
+        use futures_util::FutureExt;
+
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let root = crate::test_tempdir().expect("root");
+        let jobs = JobManager::new(store, root.path().join("artwork"));
+        let departed = jobs.scan_waiter("receipt");
+        let remaining = jobs.scan_waiter("receipt");
+        let notification = remaining.signal.notified();
+        drop(departed);
+        jobs.notify_scan_waiter("receipt");
+        assert_eq!(notification.now_or_never(), Some(()));
+        drop(remaining);
+        assert!(jobs.scan_waiters.lock().expect("waiters").is_empty());
+    }
 
     /// A bounded ready-source schedule: every selected non-pressuring tick
     /// advances one period, so restoring tick-before-work fails after three

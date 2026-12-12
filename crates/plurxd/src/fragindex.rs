@@ -876,6 +876,7 @@ pub async fn index_stream<R: AsyncRead + Unpin>(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -973,13 +974,25 @@ impl RefitPacketOrigin {
     }
 }
 
-fn filtered_packet_hash_args(input: &str, stream: u32, retain_parameter_sets: bool) -> Vec<String> {
-    let filter = transcode::hevc_copy_bsf_for_copy_retaining(
-        Some("dolby_vision"),
-        false,
-        true,
-        true,
-        retain_parameter_sets,
+fn filtered_packet_hash_args(
+    input: &str,
+    stream: u32,
+    retain_parameter_sets: bool,
+    copy_filter: Option<&str>,
+) -> Vec<String> {
+    // The converting copy's filter, unless the identity names its own (a
+    // stripped copy carrying generated HDR10+ hashes what it strips to).
+    let filter = copy_filter.map_or_else(
+        || {
+            transcode::hevc_copy_bsf_for_copy_retaining(
+                Some("dolby_vision"),
+                false,
+                true,
+                true,
+                retain_parameter_sets,
+            )
+        },
+        str::to_owned,
     );
     [
         "-hide_banner",
@@ -1037,6 +1050,7 @@ fn filtered_packet_hash(raw: &[u8], pts: i64, time_base: (u32, u32)) -> Result<[
 
 // Erase the bounded child-probe future here: its Send proof is checked at
 // this leaf rather than expanded through every source-publication worker.
+#[allow(clippy::too_many_arguments)] // one index pass's identity and its HDR10+ rewrite
 fn held_filtered_packet_hash<'a>(
     held: (&'a std::fs::File, &'a str, &'a Path, &'a Path),
     stream: u32,
@@ -1045,6 +1059,7 @@ fn held_filtered_packet_hash<'a>(
     budget: Duration,
     cancel: Option<&'a tokio_util::sync::CancellationToken>,
     retain_parameter_sets: bool,
+    copy_filter: Option<&'a str>,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<[u8; 32], PacketIdentityError>> + Send + 'a>,
 > {
@@ -1074,6 +1089,7 @@ fn held_filtered_packet_hash<'a>(
                 input.as_ref().map_or("/dev/fd/3", |input| input.url()),
                 stream,
                 retain_parameter_sets,
+                copy_filter,
             ));
         }
         #[cfg(windows)]
@@ -1091,6 +1107,7 @@ fn held_filtered_packet_hash<'a>(
                 &input_url,
                 stream,
                 retain_parameter_sets,
+                copy_filter,
             ));
         }
         #[cfg(unix)]
@@ -1136,7 +1153,7 @@ fn held_filtered_packet_hash<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // one index pass's identity and its HDR10+ rewrite
 async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     mut src: R,
     identity: SourceIdentity,
@@ -1145,9 +1162,14 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     progress: Option<&IndexProgress>,
     refit: Option<Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
     refit_origin: Option<RefitPacketOrigin>,
+    hdr10plus: Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
     ride: Option<&dyn LeadFragments>,
 ) -> IndexOutcome {
     let convert = matches!(dolby_vision, DolbyVisionPass::Rewrite(_));
+    // Both rewrite samples by their source time, so both need the exact
+    // source origin and the raw-fragment proofs a generation lands with.
+    let fitted = refit.is_some() || hdr10plus.is_some();
+    let mut hdr10plus_clock: Option<plurx_core::transcode::dv_refit_serve::SourceClock> = None;
     // A converting identity's index has to describe the CONVERTED bytes. An
     // index is a list of the producer's own output byte counts and the landing
     // matcher compares them, so an index built from the unconverted stream
@@ -1255,9 +1277,9 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                     };
                     let mut fragment = fragment;
                     let unconverted = ride
-                        .filter(|ride| convert && ride.wants_fragments())
+                        .filter(|ride| (convert || hdr10plus.is_some()) && ride.wants_fragments())
                         .map(|_| fragment.tracks.clone());
-                    if refit.is_some() {
+                    if fitted {
                         refit_cadence.observe(&fragment, init);
                         match plurx_core::segplan::refit_proof::FittedFragmentProof::observe(
                             &fragment, init,
@@ -1344,13 +1366,64 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                             ));
                         }
                     }
+                    if let Some(generation) = &hdr10plus {
+                        if hdr10plus_clock.is_none() {
+                            let Some(origin) = refit_origin else {
+                                return IndexOutcome::Unsupported(
+                                    "generated HDR10+ has no exact source packet origin".into(),
+                                );
+                            };
+                            let origin = match origin.resolve(init, &fragment) {
+                                Ok(origin) => origin,
+                                Err(reason) => return IndexOutcome::Unsupported(reason),
+                            };
+                            if (origin.time_base_num, origin.time_base_den) != generation.time_base
+                            {
+                                return IndexOutcome::Unsupported(
+                                    "the generated HDR10+ scan is in another time base than the source".into(),
+                                );
+                            }
+                            let Some(video) = init.video() else {
+                                return IndexOutcome::Unsupported(
+                                    "generated HDR10+ has no video track".into(),
+                                );
+                            };
+                            let Some(track) = fragment.track(video.id) else {
+                                return IndexOutcome::Unsupported(
+                                    "generated HDR10+ has no first video packet".into(),
+                                );
+                            };
+                            hdr10plus_clock =
+                                Some(plurx_core::transcode::dv_refit_serve::SourceClock {
+                                    track_timescale: video.timescale,
+                                    track_ticks: i128::from(track.base_decode_time),
+                                    source_pts: origin.first_dts,
+                                    source_time_base: (origin.time_base_num, origin.time_base_den),
+                                });
+                            resolved_refit_origin = Some(origin);
+                        }
+                        let clock = hdr10plus_clock.expect("just set");
+                        if let Err(error) =
+                            fmp4::write_st2094_40_fragment(&mut fragment, init, |time| {
+                                let pts =
+                                    clock.source_pts(time.presentation()).map_err(|error| {
+                                        fmp4::Fmp4Error::Unsupported(error.to_string())
+                                    })?;
+                                Ok(crate::hdr10plus_copy_serving::payload_at(generation, pts))
+                            })
+                        {
+                            return IndexOutcome::Unsupported(format!(
+                                "writing generated HDR10+: {error}"
+                            ));
+                        }
+                    }
                     let fragment = fragment;
                     let mut row = match IndexRow::from_fragment(&fragment, init) {
                         Ok(row) => row,
                         Err(reason) => return IndexOutcome::Unsupported(reason.into()),
                     };
                     // Fitted rows already retain their own canonical clock proof.
-                    if refit.is_some() {
+                    if fitted {
                         row.first_cto = None;
                     }
                     covered_ticks = covered_ticks.saturating_add(row.duration);
@@ -1574,7 +1647,7 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     let mut built = FragmentIndex::new(timescale, rows, init_sha, identity);
     built.promotion = promotion;
     built.parameter_sets_constant = parameter_sets_constant;
-    if refit.is_some() {
+    if fitted {
         built.dv_refit_origin = resolved_refit_origin;
         built.dv_refit_proofs = Some(refit_proofs);
         built.dv_refit_cadence = refit_cadence.finish();
@@ -1635,6 +1708,10 @@ fn fitted_parameter_set_refusal(video: transcode::CopyVideoOptions) -> Option<&'
 
 pub(crate) const DV_REFIT_TRANSFORM_REVISION: &str = "dv-p7-to-p81-rpu-v4";
 
+/// The post-muxer transform that writes generated HDR10+ into a stripped
+/// copy's samples. Bound into the identity with the scan's digest.
+pub(crate) const HDR10PLUS_GENERATED_TRANSFORM_REVISION: &str = "hdr10plus-generated-sei-v1";
+
 pub(crate) fn output_transform_identity(
     file: &MediaFile,
     video: transcode::CopyVideoOptions,
@@ -1654,7 +1731,7 @@ fn identity_for_transform(
     transform: Option<&str>,
 ) -> SourceIdentity {
     let mut recipe = transcode::copy_video_args(file, video);
-    if video.dolby_vision_refit().is_none() {
+    if video.dolby_vision_refit().is_none() && video.hdr10plus_generated().is_none() {
         recipe.push(format!(
             "--plurx-copy-landing-clock={}",
             plurx_core::segplan::COPY_LANDING_CLOCK_REVISION
@@ -1685,6 +1762,15 @@ fn identity_for_transform(
             // Rebuild only fitted indexes that predate this measurement.
             recipe.push("--plurx-dv-refit-cadence=1".into());
         }
+    }
+    if let Some(digest) = video.hdr10plus_generated() {
+        recipe.push(format!(
+            "--plurx-output-transform={HDR10PLUS_GENERATED_TRANSFORM_REVISION}"
+        ));
+        recipe.push(format!(
+            "--plurx-hdr10plus-generated={}",
+            hex::encode(digest)
+        ));
     }
     SourceIdentity::new(
         file.size.max(0) as u64,
@@ -1753,6 +1839,21 @@ pub fn video_identities_with_refit(
     convert: bool,
     refit_digest: Option<[u8; 32]>,
 ) -> Vec<transcode::CopyVideoOptions> {
+    video_identities_with_transforms(file, probe_json, have_dovi, convert, refit_digest, None)
+}
+
+/// [`video_identities_with_refit`], plus a stripped copy carrying the
+/// generated HDR10+ scan named by `hdr10plus_digest`
+/// (`crate::hdr10plus_copy_serving`), beside the plain strip copy, which
+/// stays byte-identical.
+pub fn video_identities_with_transforms(
+    file: &MediaFile,
+    probe_json: Option<&str>,
+    have_dovi: bool,
+    convert: bool,
+    refit_digest: Option<[u8; 32]>,
+    hdr10plus_digest: Option<[u8; 32]>,
+) -> Vec<transcode::CopyVideoOptions> {
     let preserve_choices: &[bool] = if plurx_core::playback::is_dolby_vision(file) {
         &[false, true]
     } else {
@@ -1777,6 +1878,16 @@ pub fn video_identities_with_refit(
             if seen.insert(identity_for(file, fitted).argv_fingerprint) {
                 identities.push(fitted);
             }
+        }
+    }
+    if let Some(digest) = hdr10plus_digest.filter(|_| crate::hdr10plus_copy_serving::eligible(file))
+    {
+        let carrying = transcode::CopyVideoOptions::from_probe(file, probe_json, have_dovi, false)
+            .with_hdr10plus_generated(Some(digest));
+        if carrying.hdr10plus_generated().is_some()
+            && seen.insert(identity_for(file, carrying).argv_fingerprint)
+        {
+            identities.push(carrying);
         }
     }
     identities
@@ -1930,11 +2041,13 @@ impl DvTitleRide {
     /// Start the scanner from the pass's held source capability. A budgeted
     /// scan reads exclusively through the shared source service bridge. The
     /// caller retains and joins this task through scanner and read cleanup.
+    #[cfg(target_os = "linux")]
     fn spawn(
         &self,
         source: &std::fs::File,
         runtime_cache: &Path,
         wall_time: Duration,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> Option<DvTitleScan> {
         let held = match source.try_clone() {
             Ok(held) => held,
@@ -1943,14 +2056,26 @@ impl DvTitleRide {
                 return None;
             }
         };
+        let cancel = cancel
+            .cloned()
+            .or_else(plurx_core::process::bounded::cancellation)
+            .unwrap_or_default()
+            .child_token();
+        let source_budget = crate::background_jobs::source_budget();
+        if source_budget.is_none() {
+            return Some(DvTitleScanInput::spawn(
+                held,
+                self.tools.scanner.clone(),
+                self.stream_index.to_string(),
+                wall_time,
+                cancel,
+            ));
+        }
+        let keeper = plurx_core::process::bounded::original_keeper();
         let scanner = self.tools.scanner.clone();
         let runtime_cache = runtime_cache.to_owned();
         let index = self.stream_index.to_string();
-        let source_budget = crate::background_jobs::source_budget();
         let pause = plurx_core::process::bounded::source_pause_controller();
-        let cancel = plurx_core::process::bounded::cancellation()
-            .unwrap_or_default()
-            .child_token();
         let worker_cancel = cancel.clone();
         let task = tokio::spawn(async move {
             let work = async move {
@@ -1994,9 +2119,17 @@ impl DvTitleRide {
                     None => work.await,
                 }
             };
-            match pause {
-                Some(pause) => plurx_core::process::bounded::pausable(pause, work).await,
-                None => work.await,
+            let paced = async move {
+                match pause {
+                    Some(pause) => plurx_core::process::bounded::pausable(pause, work).await,
+                    None => work.await,
+                }
+            };
+            match keeper {
+                Some(keeper) => {
+                    plurx_core::process::bounded::with_original_work_keeper(keeper, paced).await
+                }
+                None => paced.await,
             }
         });
         Some(DvTitleScan { task, cancel })
@@ -2040,6 +2173,83 @@ impl DvTitleRide {
     }
 }
 
+// Field order closes the original held descriptor before releasing its
+// original admission, including when the spawned future was never polled.
+#[cfg(target_os = "linux")]
+struct DvTitleScanInput {
+    held: std::fs::File,
+    scanner: std::path::PathBuf,
+    index: String,
+    cancel: tokio_util::sync::CancellationToken,
+    keeper: Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
+    pause: Option<plurx_core::process::bounded::SourcePauseController>,
+}
+
+#[cfg(target_os = "linux")]
+impl DvTitleScanInput {
+    fn spawn(
+        held: std::fs::File,
+        scanner: std::path::PathBuf,
+        index: String,
+        wall_time: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> DvTitleScan {
+        let input = Self {
+            held,
+            scanner,
+            index,
+            cancel: cancel.clone(),
+            keeper: plurx_core::process::bounded::original_keeper(),
+            pause: plurx_core::process::bounded::source_pause_controller(),
+        };
+        let task = tokio::spawn(async move { input.run(wall_time).await });
+        DvTitleScan { task, cancel }
+    }
+
+    async fn run(
+        self,
+        wall_time: Duration,
+    ) -> Result<plurx_core::process::bounded::Output, String> {
+        use plurx_core::process::bounded;
+        use std::os::fd::AsRawFd;
+        let keeper = self.keeper.clone();
+        let cancel = self.cancel.clone();
+        let pause = self.pause.clone();
+        let work = async move {
+            let mut command = tokio::process::Command::new(&self.scanner);
+            command.args(["/proc/self/fd/3", &self.index]);
+            crate::ffmpeg::inherit_raw_file_descriptors_with_cwd(
+                &mut command,
+                &[(self.held.as_raw_fd(), 3)],
+                None,
+            );
+            let output = bounded::output_command_clean_env(
+                &mut command,
+                wall_time,
+                64 * 1024,
+                plurx_core::process::ChildWork::background(
+                    "complete-title Dolby Vision scan (content-analysis pass)",
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string());
+            drop(self); // Keep the whole input, not independently captured fields.
+            output
+        };
+        let work = bounded::cancellable(cancel, work);
+        let work = async {
+            match pause {
+                Some(pause) => bounded::pausable(pause, work).await,
+                None => work.await,
+            }
+        };
+        match keeper {
+            Some(keeper) => bounded::with_original_work_keeper(keeper, work).await,
+            None => work.await,
+        }
+    }
+}
+
 /// Judge the companion scan's output exactly as the title job judges its own.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn dv_title_aggregate(
@@ -2074,6 +2284,7 @@ struct IndexOutput {
     refit_origin: Option<RefitPacketOrigin>,
     dolby_vision: DolbyVisionPass,
     refit: Option<Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
+    hdr10plus: Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
 }
 
 impl IndexOutput {
@@ -2083,6 +2294,7 @@ impl IndexOutput {
             refit_origin: None,
             dolby_vision: dolby_vision_pass_for(file, video)?,
             refit: None,
+            hdr10plus: None,
         })
     }
 }
@@ -2092,9 +2304,10 @@ impl IndexOutput {
 #[cfg(target_os = "linux")]
 const DV_TITLE_SCAN_GRACE: Duration = Duration::from_secs(10 * 60);
 
-/// The most identities one pass writes. A file has at most three (stripped,
-/// preserved, converted); the bound keeps the child's fd plumbing fixed-size.
-const MAX_PASS_OUTPUTS: usize = 4;
+/// The most identities one pass writes: stripped, preserved, converted,
+/// fitted, and the stripped copy carrying generated HDR10+. The bound keeps
+/// the child's fd plumbing fixed-size (outputs past the first take fds 4–7).
+const MAX_PASS_OUTPUTS: usize = 5;
 
 fn index_pass(
     file: &MediaFile,
@@ -2184,7 +2397,7 @@ pub(crate) struct IndexBuild {
     /// the pass's first built output.
     pub(crate) dv_title: Option<PendingDvTitle>,
     /// Whether the held source was still the object the pass read when the
-    /// pass ended, as far as this function could tell: [`build_riding`]
+    /// pass ended, as far as this function could tell: [`build_shared_fenced`]
     /// reads its fence; the attested paths leave it to their caller, who
     /// holds the observation, and say `true`.
     pub(crate) source_unchanged: bool,
@@ -2687,7 +2900,7 @@ pub(crate) fn start_source_index(
             (Some(source.handle.as_raw_fd()), None)
         };
         #[cfg(windows)]
-        let (fd, handoff) = (None, Some((&source.handle, std::path::Path::new(&input))));
+        let (fd, handoff) = (None, Some((source.handle.as_ref(), Path::new(&input))));
         let mut result = if Instant::now() >= deadline
             || !source.unchanged_in_place()
             || authority
@@ -2746,9 +2959,9 @@ pub(crate) fn start_source_index(
 /// that has gone pathological should give the slot back rather than hold it
 /// until the process restarts.
 ///
-/// Never rides along: production indexes through [`build_riding`], and this
-/// is the entry point fixtures and tests use to build an index and nothing
-/// else.
+/// Never rides along: production indexes through the cluster analysis
+/// worker, and this is the entry point fixtures and tests use to build an
+/// index and nothing else.
 #[allow(dead_code)]
 pub async fn build(
     file: &MediaFile,
@@ -2756,87 +2969,17 @@ pub async fn build(
     runtime_cache: &Path,
     budget: Duration,
 ) -> IndexOutcome {
-    build_riding(file, video, runtime_cache, budget, None, None)
-        .await
+    first_build(build_shared_fenced(file, &[video], runtime_cache, budget, None, None, None).await)
         .outcome
 }
 
-/// [`build`], also keeping the file's PGS tracks when `ride_along` allows.
-///
-/// The non-cluster path's caller. `source_unchanged` reports whether the
-/// held source is still the object the pass read — the same `fstat` identity
-/// the cluster worker's `source_still_matches` compares — and the caller
-/// publishes only when it is (`JobManager::settle_ride_along`).
-pub(crate) async fn build_riding(
-    file: &MediaFile,
-    video: transcode::CopyVideoOptions,
-    runtime_cache: &Path,
-    budget: Duration,
-    ride_along: Option<&RideAlongGate>,
-    progress: Option<SharedIndexProgress>,
-) -> IndexBuild {
-    build_riding_with_store(
-        file,
-        video,
-        runtime_cache,
-        budget,
-        ride_along,
-        progress,
-        None,
-    )
-    .await
-}
-
+/// [`build`] for several identities from one read of a source this function
+/// holds and fences itself, in `videos` order, also keeping the file's PGS
+/// tracks when `ride_along` allows. Every build carries the same
+/// `source_unchanged`: one held source, one fence, the same `fstat` identity
+/// the cluster worker's `source_still_matches` compares.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn build_riding_with_store(
-    file: &MediaFile,
-    video: transcode::CopyVideoOptions,
-    runtime_cache: &Path,
-    budget: Duration,
-    ride_along: Option<&RideAlongGate>,
-    progress: Option<SharedIndexProgress>,
-    store: Option<&dyn plurx_core::store::Store>,
-) -> IndexBuild {
-    first_build(
-        build_riding_shared_with_store(
-            file,
-            &[video],
-            runtime_cache,
-            budget,
-            ride_along,
-            progress,
-            store,
-        )
-        .await,
-    )
-}
-
-/// [`build_riding`] for several identities from one read of the held source,
-/// in `videos` order. Every build carries the same `source_unchanged`: one
-/// held source, one fence.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) async fn build_riding_shared(
-    file: &MediaFile,
-    videos: &[transcode::CopyVideoOptions],
-    runtime_cache: &Path,
-    budget: Duration,
-    ride_along: Option<&RideAlongGate>,
-    progress: Option<SharedIndexProgress>,
-) -> Vec<IndexBuild> {
-    build_riding_shared_with_store(
-        file,
-        videos,
-        runtime_cache,
-        budget,
-        ride_along,
-        progress,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn build_riding_shared_with_store(
+pub(crate) async fn build_shared_fenced(
     file: &MediaFile,
     videos: &[transcode::CopyVideoOptions],
     runtime_cache: &Path,
@@ -3205,9 +3348,9 @@ async fn build_attested_pass(
         source_object_version,
         budget,
         cancel,
-        videos
-            .iter()
-            .any(|video| video.dolby_vision_refit().is_some()),
+        videos.iter().any(|video| {
+            video.dolby_vision_refit().is_some() || video.hdr10plus_generated().is_some()
+        }),
     )
     .await
     {
@@ -3247,6 +3390,7 @@ async fn build_attested_pass(
                                     budget.saturating_sub(started.elapsed()),
                                     cancel,
                                     video.retains_hevc_parameter_sets(),
+                                    None,
                                 )
                                 .await
                                 {
@@ -3275,6 +3419,68 @@ async fn build_attested_pass(
                             continue;
                         }
                     }
+                }
+                if let Some(digest) = video.hdr10plus_generated() {
+                    let Some(store) = store else {
+                        builds[slot] = Some(IndexBuild::plain(IndexOutcome::Unsupported(
+                            "a generated-HDR10+ index needs its scan store".into(),
+                        )));
+                        continue;
+                    };
+                    let generation = match crate::hdr10plus_copy_serving::current(store, file).await
+                    {
+                        Ok(Some(generation))
+                            if crate::dv_refit_serving::digest_bytes(&generation.digest)
+                                == Some(digest) =>
+                        {
+                            generation
+                        }
+                        Ok(_) => {
+                            builds[slot] = Some(IndexBuild::plain(IndexOutcome::Unsupported(
+                                "the generated-HDR10+ scan this index names is no longer current"
+                                    .into(),
+                            )));
+                            continue;
+                        }
+                        Err(error) => {
+                            builds[slot] =
+                                Some(IndexBuild::plain(IndexOutcome::Unsupported(error)));
+                            continue;
+                        }
+                    };
+                    let mut origin = probed.dv_refit_origin;
+                    if let Some(pending) =
+                        origin.as_mut().filter(|origin| origin.first_dts.is_none())
+                    {
+                        let args = transcode::copy_video_args(file, *video);
+                        let filter = args
+                            .iter()
+                            .position(|arg| arg == "-bsf:v")
+                            .and_then(|at| args.get(at + 1))
+                            .cloned();
+                        match held_filtered_packet_hash(
+                            (source, source_object_version, &file.path, runtime_cache),
+                            probed.expectation.stream_index,
+                            pending.first_pts,
+                            (pending.time_base_num, pending.time_base_den),
+                            budget.saturating_sub(started.elapsed()),
+                            cancel,
+                            video.retains_hevc_parameter_sets(),
+                            Some(filter.as_deref().unwrap_or("null")),
+                        )
+                        .await
+                        {
+                            Ok(hash) => pending.first_sample_sha256 = Some(hash),
+                            Err(error) => {
+                                builds[slot] = Some(IndexBuild::plain(IndexOutcome::Failed(
+                                    Box::new(packet_identity_failure(error)),
+                                )));
+                                continue;
+                            }
+                        }
+                    }
+                    output.refit_origin = origin;
+                    output.hdr10plus = Some(generation);
                 }
                 outputs.push(output);
                 slots.push(slot);
@@ -3327,7 +3533,7 @@ async fn build_attested_pass(
         #[cfg(target_os = "linux")]
         let dv_title = match DvTitleRide::for_file(file, probed.expectation.stream_index).await {
             Some(ride) => ride
-                .spawn(source, runtime_cache, budget)
+                .spawn(source, runtime_cache, budget, cancel)
                 .map(|task| (ride, task)),
             None => None,
         };
@@ -3490,6 +3696,17 @@ async fn build_with_args_shared(
         None,
     )
     .await
+}
+
+#[cfg(target_os = "linux")]
+async fn settle_original_index_group(pid: u32) {
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    while !plurx_core::process::bounded::source_group_quiescent(pid as i32, false)
+        .await
+        .unwrap_or(false)
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3692,6 +3909,12 @@ async fn build_with_args_owned(
         }
     }
     let source_pause = plurx_core::process::bounded::source_pause_controller();
+    // The read-rate sample below times this read alone, and only when no pause
+    // was asked for during it: an uncredited hold would count as reading.
+    let read_started = std::time::Instant::now();
+    let pause_revision_at_start = source_pause
+        .as_ref()
+        .map(|control| control.observation().revision);
     let source_cancel = cancel.cloned().unwrap_or_default();
     let source_pause_guard = match source_pause.as_ref() {
         Some(control) => match control.enlist(&source_cancel).await {
@@ -3787,6 +4010,10 @@ async fn build_with_args_owned(
                     Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = source_pause_pid {
+            settle_original_index_group(pid).await;
         }
         return all(IndexOutcome::Failed(Box::new(IndexFailure::new(
             IndexFailureCode::IndexProcessFailed,
@@ -3901,6 +4128,7 @@ async fn build_with_args_owned(
         first.dolby_vision,
         first.refit,
         first.refit_origin.or(refit_origin),
+        first.hdr10plus,
         Some(&record_progress),
         lead_ride,
         shared,
@@ -3917,6 +4145,7 @@ async fn build_with_args_owned(
             output.dolby_vision,
             output.refit,
             output.refit_origin.or(refit_origin),
+            output.hdr10plus,
             None,
             None,
             shared,
@@ -3950,6 +4179,27 @@ async fn build_with_args_owned(
         () = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } } => None,
     };
     let mut early = vec![false; identities.len()];
+    if result.is_some()
+        && source_pause
+            .as_ref()
+            .map(|control| control.observation().revision)
+            == pause_revision_at_start
+    {
+        // A finished or budget-ended pass that ran unpaused measured this
+        // node's read rate; a cancelled or held one (playback, lost claim,
+        // source pressure) says nothing about storage.
+        // Source bytes, estimated from the share of the film covered: the
+        // counted bytes are the index output, which omits every other track.
+        let (output_bytes, media_ms, _) = observed.lock().map(|value| *value).unwrap_or_default();
+        let bytes = match (file.duration_ms, u64::try_from(file.size)) {
+            (Some(duration), Ok(size)) if duration > 0 && media_ms > 0 => {
+                (u128::from(size) * u128::from(media_ms.min(duration) as u64)
+                    / u128::from(duration as u64)) as u64
+            }
+            _ => output_bytes,
+        };
+        crate::state::observe_index_read_rate(bytes, read_started.elapsed());
+    }
     let (mut outcomes, deadline_fired) = match result {
         Some(Ok(answers)) => {
             let mut outcomes = Vec::with_capacity(answers.len());
@@ -4084,13 +4334,7 @@ async fn build_with_args_owned(
     }
     #[cfg(target_os = "linux")]
     if let Some(pid) = source_pause_pid {
-        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-        while !plurx_core::process::bounded::source_group_quiescent(pid as i32, false)
-            .await
-            .unwrap_or(false)
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        settle_original_index_group(pid).await;
     }
     // `scan` is `None` unless the reader ran to the end of the stream: a
     // scan that did not finish cannot vouch that no slave failed.
@@ -4205,6 +4449,7 @@ async fn index_output<R: AsyncRead + Unpin>(
     dolby_vision: DolbyVisionPass,
     refit: Option<Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
     refit_origin: Option<RefitPacketOrigin>,
+    hdr10plus: Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
     progress: Option<&IndexProgress>,
     ride: Option<&dyn LeadFragments>,
     drain: bool,
@@ -4217,6 +4462,7 @@ async fn index_output<R: AsyncRead + Unpin>(
         progress,
         refit,
         refit_origin,
+        hdr10plus,
         ride,
     )
     .await;
@@ -4420,6 +4666,8 @@ mod equality_tests;
 /// future is dropped.
 #[cfg(test)]
 mod ride_along_tests;
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+pub(crate) use ride_along_tests::paced_index_until_reclaimed;
 
 #[cfg(test)]
 #[path = "fragindex/refit_acceptance_tests.rs"]

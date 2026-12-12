@@ -375,8 +375,34 @@
         control: crate::playback_control::RollingControlHandle,
         producer_attempt: u64,
     ) -> Arc<Session> {
-        Arc::new(Session {
+        Arc::new(watchdog_raw_session(
+            dir,
+            child,
+            cached,
+            actor_managed_prepublication,
+            control,
+            producer_attempt,
+        ))
+    }
+
+    /// An ordinary rolling Session (or, with `cached`, a cached presentation).
+    /// The selected core copy role is a start decision, so only a test that
+    /// names that role sets `selected_core_copy`.
+    fn watchdog_raw_session(
+        dir: &std::path::Path,
+        child: Option<Child>,
+        cached: bool,
+        actor_managed_prepublication: bool,
+        control: crate::playback_control::RollingControlHandle,
+        producer_attempt: u64,
+    ) -> Session {
+        Session {
+            #[cfg(target_os = "linux")]
+            playback_lane: std::sync::Mutex::new(None),
             audio_delivery: None,
+            source_audio_index: None,
+            speaker_atmos_source: std::sync::OnceLock::new(),
+            media_origin_exact: true,
             backing: if cached {
                 RollingBacking::Cached {
                     directory: dir.to_path_buf(),
@@ -385,17 +411,29 @@
                     _reader: None,
                 }
             } else {
-                RollingBacking::Writer { directory: dir.to_path_buf() }
+                RollingBacking::Writer {
+                    directory: dir.to_path_buf(),
+                }
             },
             recovery: None,
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: None,
             fallback_analysis_interest: std::sync::Mutex::new(None),
-        source_request: None,
+            source_request: None,
             rolling_provenance: None,
             rolling_collection: None,
             rolling_artifact: None,
             copy_output_measurement: std::sync::Mutex::new(None),
+            copy_reader_task: Mutex::new(CopyReaderTask::default()),
+            #[cfg(target_os = "linux")]
+            core_copy: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_close: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_quota: std::sync::Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_refresh_gate: Mutex::new(()),
+            selected_core_copy: false,
             actor_managed_response_publication: actor_managed_prepublication,
             actor_managed_prepublication_process: actor_managed_prepublication,
             actor_prepublication_producer: Arc::new(AtomicBool::new(actor_managed_prepublication)),
@@ -428,6 +466,7 @@
             native_split: None,
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id: 1,
             item_id: 1,
             item_title: "Watchdog Fixture".into(),
@@ -472,9 +511,10 @@
             suspended: AtomicBool::new(false),
             suspended_at: Mutex::new(None),
             suspend_count: AtomicU64::new(0),
+            placed_by: std::sync::OnceLock::new(),
             takeover: None,
             first_slide_logged: AtomicBool::new(false),
-        })
+        }
     }
 
     fn watchdog_session_with_publication(
@@ -483,18 +523,204 @@
         cached: bool,
         actor_managed_prepublication: bool,
     ) -> Arc<Session> {
-        watchdog_session_with_control(
+        watchdog_session_with_publication_and_pauses(dir, child, cached, actor_managed_prepublication)
+            .0
+    }
+
+    /// [`watchdog_session_with_publication`], returning the pause points its
+    /// child's supervisor runs through (none without a child).
+    fn watchdog_session_with_publication_and_pauses(
+        dir: &std::path::Path,
+        child: Option<Child>,
+        cached: bool,
+        actor_managed_prepublication: bool,
+    ) -> (Arc<Session>, Option<Arc<AttemptChildPauses>>) {
+        let control = crate::playback_control::RollingControlHandle::spawn_for_test("test-start");
+        let (child, pauses) = child
+            .map(|child| AttemptChild::new_with_pauses(0, child, control.clone(), None))
+            .unzip();
+        let mut raw = watchdog_raw_session(
             dir,
-            child,
+            None,
             cached,
             actor_managed_prepublication,
-            crate::playback_control::RollingControlHandle::spawn_for_test("test-start"),
+            control,
             0,
-        )
+        );
+        raw.child = Mutex::new(child);
+        (Arc::new(raw), pauses)
     }
 
     fn watchdog_session(dir: &std::path::Path, child: Option<Child>, cached: bool) -> Arc<Session> {
         watchdog_session_with_publication(dir, child, cached, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn browser_hdr10_split_only_falls_back_after_exact_retirement() {
+        use crate::transcode::manager_create::preferred_copy_can_try_vod;
+        use crate::transcode::manager_start::{
+            BrowserHdr10SplitStart, BROWSER_HDR10_SPLIT_UNAVAILABLE,
+        };
+        use plurx_core::store::SqliteStore;
+
+        let root = crate::test_tempdir().expect("retirement fixture");
+        let manager = TranscodeManager::new(
+            Arc::new(SqliteStore::open_in_memory().expect("store")),
+            root.path().join("work"),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        for (registered, reason) in [
+            (false, "copy pipe producer launch failed"),
+            (true, "split could not prove the Resume picture anchor"),
+        ] {
+            let dir = crate::test_tempdir().expect("copy output");
+            // Rolling copy producers are launched in their own process
+            // group. Use the same custody contract for the fixture child.
+            let session = watchdog_session(dir.path(), Some(long_running_child()), false);
+            let session_id = "preferred-browser-copy";
+            if registered {
+                manager
+                    .sessions
+                    .lock()
+                    .await
+                    .insert(session_id.to_owned(), Arc::clone(&session));
+            }
+            let mut guard = PrepublicationStartSettlement::new(dir.path().to_owned());
+            guard.attach(&session);
+            let outer = tokio::time::Instant::now() + Duration::from_secs(10);
+            let attempt = BrowserHdr10SplitStart {
+                cleanup_deadline: outer - Duration::from_secs(1),
+            };
+            let pause = session
+                .test_hooks()
+                .retirement_cleanup_handoff
+                .arm("browser split retirement");
+            let retire = attempt.settle_failure(
+                &manager,
+                session_id,
+                &session,
+                Some(guard),
+                registered,
+                reason.to_owned(),
+            );
+            tokio::pin!(retire);
+            let paused = tokio::select! {
+                _ = &mut retire => panic!("fallback was offered before physical retirement"),
+                paused = pause.reached() => paused,
+            };
+            assert!(!session.retirement_cleanup_finished.load(Acquire));
+            paused.release();
+            let classified = retire.await;
+            assert!(
+                session.retirement_cleanup_finished.load(Acquire),
+                "{reason}: retirement returned {classified}"
+            );
+            assert!(session.child.lock().await.is_none());
+            assert!(!manager.sessions.lock().await.contains_key(session_id));
+            assert_eq!(
+                vod_refusal(&classified),
+                Some((BROWSER_HDR10_SPLIT_UNAVAILABLE, reason))
+            );
+            assert!(preferred_copy_can_try_vod(
+                &classified,
+                BROWSER_HDR10_SPLIT_UNAVAILABLE,
+                Some(outer)
+            ));
+            assert!(!preferred_copy_can_try_vod(
+                &classified,
+                BROWSER_HDR10_SPLIT_UNAVAILABLE,
+                Some(tokio::time::Instant::now())
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_reader_timeout_retains_the_original_task_until_it_really_joins() {
+        let dir = crate::test_tempdir().expect("reader ownership root");
+        let session = watchdog_session(dir.path(), None, false);
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release, released_rx) = tokio::sync::oneshot::channel::<()>();
+        let original = tokio::spawn(async move {
+            let _ = entered.send(());
+            let _ = released_rx.await;
+        });
+        *session.copy_reader_task.lock().await = CopyReaderTask::Pending(original);
+        entered_rx.await.expect("original reader entered");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
+        assert!(session.join_copy_reader_owner(deadline).await.is_err());
+        assert!(matches!(
+            &*session.copy_reader_task.lock().await,
+            CopyReaderTask::Pending(_)
+        ));
+        release.send(()).expect("same reader still waits for release");
+        session
+            .join_copy_reader_owner(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("original reader joined");
+        assert!(matches!(
+            &*session.copy_reader_task.lock().await,
+            CopyReaderTask::Joined
+        ));
+    }
+
+    #[tokio::test]
+    async fn panicked_copy_reader_cannot_authorize_scratch_handoff() {
+        let dir = crate::test_tempdir().expect("failed reader root");
+        let session = watchdog_session(dir.path(), None, false);
+        let original = tokio::spawn(async { panic!("actual copy reader failed") });
+        *session.copy_reader_task.lock().await = CopyReaderTask::Pending(original);
+        assert!(session
+            .join_copy_reader_owner(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await
+            .is_err());
+        assert!(matches!(
+            &*session.copy_reader_task.lock().await,
+            CopyReaderTask::Failed
+        ));
+        assert!(session
+            .join_copy_reader_owner(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await
+            .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn selected_copy_missing_typed_selector_never_uses_raw_retention() {
+        let dir = crate::test_tempdir().expect("selected copy negative boundary");
+        let path = dir.path().join("seg00000.m4s");
+        std::fs::write(&path, b"held").expect("unowned path sentinel");
+        // A selected copy whose original owner is absent.
+        let mut raw = watchdog_raw_session(
+            dir.path(),
+            None,
+            false,
+            false,
+            crate::playback_control::RollingControlHandle::spawn_for_test("test-start"),
+            0,
+        );
+        raw.selected_core_copy = true;
+        let session = Arc::new(raw);
+        let expired = Instant::now() - Duration::from_secs(1);
+        *session.segments.lock().await = SegmentIndex {
+            segs: vec![SegmentMeta {
+                index: 0,
+                name: "seg00000.m4s".to_owned(),
+                start_ms: 0,
+                end_ms: 6000,
+                bytes: 4,
+                visibility: SegmentVisibility::Grace {
+                    removed_at: expired,
+                    serve_until: expired,
+                },
+            }],
+            revision: 1,
+        };
+        assert_eq!(session.measure_scratch_bytes().await, ScratchMeasurement::NotScratch);
+        gc_expired_segments(&session).await;
+        assert!(path.exists(), "an absent typed selector grants no raw unlink authority");
     }
 
     fn reserve_test_admissions(session: &Session, admissions: &Admissions) {
@@ -550,19 +776,18 @@
             .expect("seed published segment");
 
         let admissions = Admissions::new();
-        let session =
-            watchdog_session_with_publication(&scratch, Some(long_running_child()), false, true);
+        let (session, pauses) = watchdog_session_with_publication_and_pauses(
+            &scratch,
+            Some(long_running_child()),
+            false,
+            true,
+        );
+        let pauses = pauses.expect("attempt child pauses");
         session.actor_prepublication_producer.store(false, Release);
         session.first_media_handoff_applied.store(true, Release);
         reserve_test_admissions(&session, &admissions);
         let reap_pause = Arc::new(LifecycleTestPause::new());
-        session
-            .child
-            .lock()
-            .await
-            .as_ref()
-            .expect("attempt child")
-            .pause_terminate_before_reap(Arc::clone(&reap_pause));
+        pauses.pause_terminate_before_reap(Arc::clone(&reap_pause));
 
         let settlement = spawn_published_failure_cleanup_owner(
             &session,
@@ -1440,18 +1665,17 @@
             Pipeline::Cpu,
         );
         let admissions = Admissions::new();
-        let session =
-            watchdog_session_with_publication(&scratch, Some(long_running_child()), false, true);
+        let (session, pauses) = watchdog_session_with_publication_and_pauses(
+            &scratch,
+            Some(long_running_child()),
+            false,
+            true,
+        );
+        let pauses = pauses.expect("attempt child pauses");
         reserve_test_admissions(&session, &admissions);
         let owner_pause = session.test_hooks().first_media_owner_claim.arm("first_media_owner_claim");
         let reap_pause = Arc::new(LifecycleTestPause::new());
-        session
-            .child
-            .lock()
-            .await
-            .as_ref()
-            .expect("attempt child")
-            .pause_terminate_before_reap(Arc::clone(&reap_pause));
+        pauses.pause_terminate_before_reap(Arc::clone(&reap_pause));
         manager
             .sessions
             .lock()
@@ -1512,17 +1736,16 @@
             Pipeline::Cpu,
         );
         let admissions = Admissions::new();
-        let session =
-            watchdog_session_with_publication(&scratch, Some(long_running_child()), false, true);
+        let (session, pauses) = watchdog_session_with_publication_and_pauses(
+            &scratch,
+            Some(long_running_child()),
+            false,
+            true,
+        );
+        let pauses = pauses.expect("attempt child pauses");
         reserve_test_admissions(&session, &admissions);
         let reap_pause = Arc::new(LifecycleTestPause::new());
-        session
-            .child
-            .lock()
-            .await
-            .as_ref()
-            .expect("attempt child")
-            .pause_terminate_before_reap(Arc::clone(&reap_pause));
+        pauses.pause_terminate_before_reap(Arc::clone(&reap_pause));
         manager
             .sessions
             .lock()

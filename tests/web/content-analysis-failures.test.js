@@ -27,7 +27,7 @@ const esc = (value) => String(value)
   .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 
 test("content analysis failures retain distinct truthful operator guidance", () => {
-  const info = new Function(`${shippedFunction("analysisErrorInfo")} return analysisErrorInfo;`)();
+  const info = new Function(`${shippedFunction("analysisErrorInfo")}\nreturn analysisErrorInfo;`)();
   const timeout = info("index_budget_exceeded");
   const unverified = info("index_completion_unverified");
   const shortfall = info("index_video_shortfall");
@@ -42,58 +42,19 @@ test("content analysis failures retain distinct truthful operator guidance", () 
   assert.equal(new Set([timeout.title, unverified.title, shortfall.title, legacy.title]).size, 4);
 });
 
-test("copied diagnostics expose retry and selected-video evidence without interpreting hostile text", () => {
-  const diagnosticText = new Function(
-    `${shippedFunction("analysisStateLabel")}
-     ${shippedFunction("analysisPhase")}
-     ${shippedFunction("analysisDisposition")}
-     ${shippedFunction("analysisErrors")}
-     ${shippedFunction("analysisAttemptHistory")}
-     ${shippedFunction("analysisNodeDetail")}
-     ${shippedFunction("analysisLocalPlayback")}
-     ${shippedFunction("analysisDiagnosticText")}
-     return analysisDiagnosticText;`,
-  )();
-  const hostile = "<img src=x onerror=alert(1)>";
-  const text = diagnosticText({
-    file_id: "42",
-    title: hostile,
-    state: "failed",
-    disposition: "attention",
-    attempts: 2,
-    job_error_code: "index_completion_unverified",
-    job_attempt_errors: ["index_probe_timeout", "index_completion_unverified"],
-    index_retry_deadline_ms: Date.UTC(2026, 8, 20),
-    index_diagnostic: {
-      selected_stream: 3,
-      expectation_provenance: "stream_ticks",
-      expected_ms: 120000,
-      covered_ms: 117000,
-      stderr_tail: [hostile],
-    },
-  }, {});
-
-  assert.match(text, /Selected stream: 3/);
-  assert.match(text, /Timing provenance: stream_ticks/);
-  assert.match(text, /Attempt history: index_probe_timeout, index_completion_unverified/);
-  assert.match(text, /Retry deadline:/);
-  assert.ok(text.includes(hostile), "plain-text copy preserves evidence without executing markup");
-});
-
-test("Analysis owns the durable queue switch without a duplicate Developer control", () => {
+test("Analysis settings offer no analysis switch: Activity's pause is the one control", () => {
   const card = new Function(
     "setHead", "setCard", "cardHead", "togRow", "setCardFoot", "esc", "presetOpts", "analysisSummaryCard", "subtitleBackfillCard",
-    `${shippedFunction("analysisSettingsPanel")} return analysisSettingsPanel;`,
+    `${shippedFunction("analysisSettingsPanel")}\nreturn analysisSettingsPanel;`,
   )(
     () => "", (html) => html, () => "",
     (id, title, detail, checked) => `<input id="${id}" type="checkbox"${checked ? " checked" : ""}>`,
     (save) => `<button data-save="${save}">Save</button>`, esc, () => "", () => "", () => "",
   );
-  assert.match(card({vod_index_cluster_cache:true}), /id="an-enabled"[^>]*checked/);
-  assert.doesNotMatch(card({vod_index_cluster_cache:false}), /checked|disabled/);
+  assert.doesNotMatch(card({}), /an-enabled|type="checkbox"/);
   assert.match(card({}), /data-save="saveAnalysisSettings"/);
   assert.doesNotMatch(shippedFunction("developerPanel"), /contentAnalysisEnableCard|ca-enabled/);
   const save = shippedFunction("saveAnalysisSettings");
-  assert.match(save, /vod_index_cluster_cache:document\.getElementById\("an-enabled"\)\.checked/);
+  assert.doesNotMatch(save, /vod_index_cluster_cache|an-enabled/);
   assert.doesNotMatch(save, /readiness|requirements|compatibility_inventory/);
 });

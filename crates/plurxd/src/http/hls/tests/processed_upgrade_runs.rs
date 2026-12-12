@@ -40,6 +40,7 @@ async fn remote_owned_original_arms_on_publication_and_waits_for_its_rendering_e
             file: file.clone(),
             probe_json: None,
             settings: Default::default(),
+            capacity: plurx_core::store::PlanningCapacity::unverified(&Default::default()),
             generation: 1,
             item_title: None,
         },
@@ -307,6 +308,28 @@ async fn the_upgrade_positions_its_trial_and_stage_at_the_viewer_not_the_start()
 
 }
 
+#[tokio::test]
+async fn a_trial_without_an_eligible_stream_reports_its_decline() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("upgrade-no-stream");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, _) = upgrade_after_playing_to(&fixture, &session_id, &route, 30_000).await;
+    let outcome = super::processed_upgrade::run_upgrade_with(
+        &fixture.state,
+        &intent,
+        &run,
+        |_request, _recovery| std::future::ready(Ok(None)),
+    )
+    .await;
+    assert_eq!(outcome, "not_applicable");
+    super::processed_upgrade::finish_upgrade_run(intent, run, outcome);
+    let status = super::processed_upgrade::enhancement_status(&session_id, &route.incarnation_id)
+        .expect("the actual session receives the terminal stage");
+    assert_eq!(status.stage, "declined");
+    assert!(status.reason.is_some());
+    super::processed_upgrade::cancel_for_session(&session_id);
+}
+
 /// A worker whose one reconstruction slot is busy with another playback has
 /// not judged this session. The upgrade waits for a later rendering exchange,
 /// the way a held preparation slot does, instead of being skipped for good.
@@ -333,6 +356,37 @@ async fn a_busy_reconstruction_slot_leaves_the_upgrade_waiting() {
     assert!(
         super::processed_upgrade::processing_skip(&session_id, &route.incarnation_id).is_none()
     );
+}
+
+/// 2026-12-05: Knives Out qualified on Apple TV, then its trial's planning
+/// read missed the 2 s create-stage deadline while the cluster's replicated
+/// reads were fencing, and the play kept the ordinary stream for good with
+/// "catalog_input_unavailable: planning revalidation deadline". A store that
+/// did not answer has not judged the session: the upgrade waits for a later
+/// rendering exchange, as it does for a held slot.
+#[tokio::test]
+async fn a_planning_store_that_did_not_answer_leaves_the_upgrade_waiting() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("upgrade-store-unavailable");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, _) = upgrade_after_playing_to(&fixture, &session_id, &route, 30_000).await;
+    let outcome = super::processed_upgrade::run_upgrade_with(
+        &fixture.state,
+        &intent,
+        &run,
+        |_request, _recovery| {
+            std::future::ready(Err(crate::transcode::planning_store_deadline_error()))
+        },
+    )
+    .await;
+    assert_eq!(outcome, "store_unavailable");
+    let completed = super::processed_upgrade::finish_upgrade_run(intent, run, outcome);
+    assert_eq!(completed, "displaced");
+    assert!(super::processed_upgrade::is_waiting(&session_id));
+    assert!(
+        super::processed_upgrade::processing_skip(&session_id, &route.incarnation_id).is_none()
+    );
+    super::processed_upgrade::cancel_for_session(&session_id);
 }
 
 /// A trial that fails leaves the ordinary session exactly as it was: the same
@@ -455,6 +509,77 @@ async fn a_failed_trial_leaves_the_predecessors_route_and_actor_untouched() {
         public["processing_skip"]["reason"],
         "the renderer refused the window"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn auto_fel_refusal_reports_when_peer_selection_never_started() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("fel-peer-not-checked");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (mut intent, run, _) =
+        upgrade_after_playing_to(&fixture, &session_id, &route, 30_000).await;
+    let mut create = bare_create();
+    create.intent = Some(envelope(
+        1,
+        plurx_core::playback::DesiredQuality::Auto {
+            height: None,
+            candidate_id: None,
+        },
+    ));
+    intent.auto_policy = create.candidate_auto_policy();
+    assert!(intent.auto_policy);
+    let before = fixture
+        .state
+        .store
+        .media_session_route_by_incarnation(&route.incarnation_id)
+        .await
+        .expect("route read");
+    let local_reason = crate::transcode::TranscodeManager::reconstruction_slot_busy();
+    let refusal = crate::transcode::vod_refusal_error(
+        crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
+        &local_reason,
+    );
+    let outcome = super::processed_upgrade::run_upgrade_with(
+        &fixture.state,
+        &intent,
+        &run,
+        |_request, _recovery| {
+            let refusal = refusal.clone();
+            async move {
+                tokio::time::pause();
+                tokio::time::advance(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET).await;
+                tokio::time::resume();
+                Err(refusal)
+            }
+        },
+    )
+    .await;
+    assert_eq!(outcome, "declined");
+    let skip = super::processed_upgrade::processing_skip(&session_id, &route.incarnation_id)
+        .expect("the current ordinary generation has the viewer-safe reason");
+    assert_eq!(
+        skip.reason,
+        format!(
+            "{local_reason}. No same-quality peer was checked under the original preparation deadline."
+        )
+    );
+    assert_eq!(
+        fixture
+            .state
+            .store
+            .media_session_route_by_incarnation(&route.incarnation_id)
+            .await
+            .expect("ordinary route read after the refusal"),
+        before
+    );
+    assert!(fixture
+        .state
+        .store
+        .staged_media_session_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("prepared route read")
+        .is_none());
 }
 
 /// A pending first-frame trial leaves only a bounded continuation. A later
@@ -1161,6 +1286,10 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
                 hdr: Some("dolby_vision".into()),
                 dolby_vision: dv,
                 audio_streams: vec![plurx_core::domain::AudioStream {
+                    stream_id: None,
+                    commentary: false,
+                    descriptions: false,
+                    profile: None,
                     index: 2,
                     codec: "eac3".into(),
                     channels: Some(6),
@@ -1259,6 +1388,36 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         .remember_processed_candidate(&processed);
     let decoder = crate::playback_control::DecoderCapsSnapshot::from_device_caps(&caps, 1)
         .expect("decoder snapshot");
+    let mut request = control_request(route.incarnation_id.clone());
+    request.supported_actions = Some(vec![
+        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned(),
+    ]);
+    let capabilities = request.capabilities.as_mut().expect("dynamic capabilities");
+    capabilities.decoder_caps = Some(decoder.clone());
+    capabilities.max_height = 2160;
+    capabilities.codecs = vec![crate::playback_control::CodecPolicy::Hevc];
+    capabilities.dynamic_ranges = vec![
+        crate::playback_control::DynamicRangePolicy::Hdr10,
+        crate::playback_control::DynamicRangePolicy::DolbyVision,
+    ];
+    capabilities.dual_player_preparation = true;
+    if profile81 && verified {
+        capabilities.platform = crate::playback_control::ClientPlatform::Android;
+        let mut first = request.clone();
+        first.supported_actions = None;
+        let (status, reply) = control_body(
+            control_local_inner(
+                &fixture.state,
+                &route,
+                first,
+                unix_ms().saturating_add(4_000),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        request.sequence += 1;
+    }
     let mut predecessor = staged_predecessor_recipe(&route);
     predecessor.decoder_caps = Some(decoder.clone());
     let ids = StagedSuccessorIds::mint();
@@ -1287,7 +1446,9 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         verified.then_some(StagedProcessingDelivery {
             dolby_vision_profile: profile81.then_some(8),
             fel: Some(true),
+            may_wait_for_private_runway: false,
         }),
+        None,
     )
     .await;
     assert_eq!(outcome, PreparationStageOutcome::Staged);
@@ -1325,6 +1486,17 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
     );
     let stored: serde_json::Value =
         serde_json::from_str(&successor.response_json).expect("raw durable StartResponse");
+    if profile81 && verified {
+        assert_eq!(
+            stored[super::PREPARED_PLAYLIST_SHAPE_FIELD],
+            super::PREPARED_SINGLE_VARIANT_SHAPE,
+            "automatic processing stages the Android wrapper from the accepted predecessor platform"
+        );
+        assert!(start.playlist_url.ends_with(&format!(
+            "?native={}",
+            crate::media_sessions::PREPARED_VOD_NATIVE_MODE
+        )));
+    }
     let enhancement: plurx_core::playback::enhancement::PlaybackEnhancement =
         serde_json::from_value(stored["enhancement"].clone())
             .expect("persisted DV enhancement metadata");
@@ -1339,19 +1511,55 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         enhancement.requires_effective_processing,
         !verified || !profile81
     );
-    let mut request = control_request(route.incarnation_id.clone());
-    request.supported_actions = Some(vec![
-        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned(),
-    ]);
-    let capabilities = request.capabilities.as_mut().expect("dynamic capabilities");
-    capabilities.decoder_caps = Some(decoder);
-    capabilities.max_height = 2160;
-    capabilities.codecs = vec![crate::playback_control::CodecPolicy::Hevc];
-    capabilities.dynamic_ranges = vec![
-        crate::playback_control::DynamicRangePolicy::Hdr10,
-        crate::playback_control::DynamicRangePolicy::DolbyVision,
-    ];
-    capabilities.dual_player_preparation = true;
+    // The exact processed recipe and proof from this staging can upgrade
+    // the named ordinary Auto recipe at the same rung, but without a live
+    // FEL witness the actual offer must leave the transition absent.
+    let mut named_predecessor = serialized.clone();
+    let incumbent = &mut named_predecessor
+        .candidate_catalog
+        .as_mut()
+        .expect("staged candidate catalog")
+        .candidate;
+    incumbent.recipe_digest = [0x8b; 32];
+    incumbent.id = CandidateId::for_recipe_digest(incumbent.recipe_digest);
+    incumbent.route = CandidateRoute::Remux;
+    incumbent.processed_dv = false;
+    let incumbent_id = incumbent.id;
+    named_predecessor.candidate_id = Some(incumbent_id);
+    let effective = crate::playback_control::EffectiveSelection::from_recipe(
+        &serialized,
+        start.height,
+        start.delivered_dynamic_range.clone(),
+    );
+    let transition = super::control::processed_candidate_transition(
+        &named_predecessor,
+        &serialized,
+        &effective,
+        expected_profile,
+        Some(&enhancement),
+    );
+    if profile81 && verified {
+        let transition = transition.expect("verified same-rung processed upgrade");
+        assert_eq!(transition.predecessor_candidate_id, incumbent_id);
+        assert_eq!(Some(transition.successor_candidate.id), effective.candidate_id);
+        assert_ne!(transition.successor_candidate.id, incumbent_id);
+        let mut different_rung = named_predecessor.clone();
+        different_rung
+            .candidate_catalog
+            .as_mut()
+            .expect("same-title candidate catalogue")
+            .candidate
+            .target_height = 1080;
+        assert!(super::control::processed_candidate_transition(
+            &different_rung, &serialized, &effective, expected_profile, Some(&enhancement),
+        ).is_none());
+        assert!(super::control::processed_candidate_transition(
+            &named_predecessor, &serialized, &effective, expected_profile, None,
+        ).is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+    } else {
+        assert!(transition.is_none());
+    }
     let (status, offer) = control_body(
         control_local_inner(
             &fixture.state,
@@ -1379,6 +1587,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         offer["action"]["enhancement"].is_null(),
         "unprimed staging has no attached successor owner and cannot revive persisted enhancement metadata"
     );
+    assert!(offer["action"]["processed_transition"].is_null());
 
     // The served-window report must bind to the staged generation AND its
     // authoritative delivered carrier when public control projects the owner

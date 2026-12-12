@@ -4,10 +4,7 @@ use super::*;
 use crate::http::sharing_direct_wire::{DecodedSourceDirectStart, DirectMethod};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use serde_json::json;
-use std::{
-    sync::{atomic::Ordering, Arc},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use super::super::{
     real_source_start_fixture_with, tests::actual_resource_request, RealSourceStartFixture,
@@ -117,8 +114,8 @@ struct Peer {
     stop: tokio::sync::oneshot::Sender<()>,
     server: tokio::task::JoinHandle<anyhow::Result<crate::HttpDrain>>,
 }
-async fn peer(fixture: &RealSourceStartFixture, gate: Option<Arc<SourceReadJobGate>>) -> Peer {
-    let mut app = crate::http::sharing::peer_router((*fixture.state).clone());
+async fn peer(state: &crate::state::AppState, gate: Option<Arc<SourceReadJobGate>>) -> Peer {
+    let mut app = crate::http::sharing::peer_router(state.clone());
     if let Some(gate) = gate {
         app = app.layer(axum::Extension(gate));
     }
@@ -279,7 +276,7 @@ async fn sharing_source_direct_start_requires_actual_direct_decision() {
         session.known["session_id"].as_str().expect("session")
     );
     // A direct session has no HLS resources.
-    let peer = peer(&fixture, None).await;
+    let peer = peer(&fixture.state, None).await;
     let mut resource = session.known.clone();
     resource["resource"] = json!("index.m3u8");
     let response = actual_resource_request(
@@ -334,7 +331,7 @@ async fn sharing_source_direct_counts_grant_and_source_slots() {
 async fn sharing_source_direct_range_matches_local_serve_file_range() {
     let fixture = stable_direct_fixture().await;
     let session = started(&fixture).await;
-    let peer = peer(&fixture, None).await;
+    let peer = peer(&fixture.state, None).await;
     let len = session.length;
     let s = |values: &[&str]| values.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
     let cases = vec![
@@ -361,7 +358,7 @@ async fn sharing_source_direct_range_matches_local_serve_file_range() {
 async fn sharing_source_direct_if_range_ignores_range_like_local() {
     let fixture = stable_direct_fixture().await;
     let session = started(&fixture).await;
-    let peer = peer(&fixture, None).await;
+    let peer = peer(&fixture.state, None).await;
     let s = |values: &[&str]| values.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
     let cases = vec![
         (Method::GET, s(&["bytes=2-4"]), true),
@@ -401,7 +398,7 @@ async fn parked_body(
         .expect("direct headers");
     assert_eq!(response.status(), StatusCode::OK);
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !gate.entered.load(Ordering::SeqCst) {
+        while !gate.entered() {
             tokio::task::yield_now().await;
         }
     })
@@ -415,7 +412,7 @@ async fn sharing_source_direct_body_stops_on_revocation() {
     let fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
     let session = started(&fixture).await;
     let gate = Arc::new(SourceReadJobGate::default());
-    let peer = peer(&fixture, Some(Arc::clone(&gate))).await;
+    let peer = peer(&fixture.state, Some(Arc::clone(&gate))).await;
     let response = parked_body(&fixture, &session, &peer, &gate).await;
     let reading = tokio::spawn(async move { response.bytes().await });
     fixture
@@ -449,7 +446,7 @@ async fn sharing_source_direct_read_join_before_end_receipt() {
     let fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
     let session = started(&fixture).await;
     let gate = Arc::new(SourceReadJobGate::default());
-    let peer = peer(&fixture, Some(Arc::clone(&gate))).await;
+    let peer = peer(&fixture.state, Some(Arc::clone(&gate))).await;
     let response = parked_body(&fixture, &session, &peer, &gate).await;
     let client = reqwest::Client::builder().build().expect("End client");
     let end_url = direct_url(peer.address, &fixture, &session, "end");
@@ -475,7 +472,7 @@ async fn sharing_source_direct_read_join_before_end_receipt() {
         !ending.is_finished(),
         "dropping the response cannot release a live read job"
     );
-    assert!(!gate.complete.load(Ordering::SeqCst));
+    assert!(!gate.complete());
     gate.release();
     let receipt = tokio::time::timeout(Duration::from_secs(15), ending)
         .await
@@ -485,9 +482,114 @@ async fn sharing_source_direct_read_join_before_end_receipt() {
     assert_eq!(receipt["state"], "settled");
     assert_eq!(receipt["settled"], true);
     assert_eq!(receipt["session_id"], session.known["session_id"]);
-    assert!(gate.complete.load(Ordering::SeqCst));
-    assert!(gate.file_closed.load(Ordering::SeqCst));
+    assert!(gate.complete());
+    assert!(gate.file_closed());
     peer.stop().await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_end_settles_after_owner_restart() {
+    Box::pin(direct_end_across_restart(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_end_keeps_live_receipt_after_owner_restart() {
+    Box::pin(direct_end_across_restart(true)).await;
+}
+
+async fn direct_end_across_restart(end_before_restart: bool) {
+    let fixture = Box::pin(stable_direct_fixture()).await;
+    let session = Box::pin(started(&fixture)).await;
+    let end = |peer: &Peer| {
+        let address = peer.address;
+        let url = direct_url(address, &fixture, &session, "end");
+        let headers = fixture.headers.clone();
+        let body = serde_json::to_vec(&session.known).expect("known Source lineage");
+        async move {
+            let response = actual_resource_request(address, true, &url, headers, body).await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .expect("End body");
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            serde_json::from_slice::<Value>(&bytes).expect("End receipt")
+        }
+    };
+    let original = if end_before_restart {
+        let original = peer(&fixture.state, None).await;
+        let receipt = end(&original).await;
+        original.stop().await;
+        Some(receipt)
+    } else {
+        assert_eq!(fixture.held_source_bindings().await, 1);
+        None
+    };
+    let restarted = Box::pin(fixture.restarted_state()).await;
+    let replacement = peer(&restarted, None).await;
+    let receipt = end(&replacement).await;
+    assert_eq!(receipt["settled"], true);
+    for field in ["incarnation_id", "session_id", "control_epoch"] {
+        assert_eq!(receipt[field], session.known[field]);
+    }
+    assert_eq!(fixture.held_source_bindings().await, 0);
+    if let Some(original) = original {
+        assert_eq!(original, receipt);
+    }
+    assert_eq!(end(&replacement).await, receipt);
+    replacement.stop().await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_owner_restart_reconciles_on_applied_boot_change() {
+    Box::pin(direct_reconcile_on_boot_change()).await;
+}
+
+async fn direct_reconcile_on_boot_change() {
+    let fixture = Box::pin(stable_direct_fixture()).await;
+    let _session = Box::pin(started(&fixture)).await;
+    let restarted = Box::pin(fixture.restarted_state()).await;
+    let membership = restarted.cluster.test_membership();
+    let old_boot = fixture.state.sharing.accepted_drivers.boot_id();
+    let new_boot = restarted.sharing.accepted_drivers.boot_id();
+    // Restore the old marker while the replacement waits for its real
+    // publication. Do not manually seal the ledger or send End.
+    membership.set_ingress_custody_boot(Some(old_boot));
+    membership
+        .publish_ingress_custody_boot()
+        .await
+        .expect("old marker");
+    let watch = restarted
+        .cluster
+        .ingress_boot_watch()
+        .expect("real applied watch");
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let recovery = tokio::spawn(super::super::superseded::reconcile_loop(
+        (*restarted).clone(),
+        shutdown.clone(),
+    ));
+    assert_eq!(fixture.held_source_bindings().await, 1);
+    membership.set_ingress_custody_boot(Some(new_boot));
+    membership
+        .publish_ingress_custody_boot()
+        .await
+        .expect("replacement marker");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        watch.changed().await;
+        while fixture.held_source_bindings().await != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the applied boot event reclaims direct custody without an End");
+    shutdown.cancel();
+    recovery.await.expect("recovery owner joined");
     fixture.shutdown().await;
 }
 
@@ -497,7 +599,7 @@ async fn sharing_source_direct_read_join_before_end_receipt() {
 async fn sharing_source_direct_symlink_or_resized_file_refuses() {
     let fixture = stable_direct_fixture().await;
     let session = started(&fixture).await;
-    let peer = peer(&fixture, None).await;
+    let peer = peer(&fixture.state, None).await;
     let url = direct_url(peer.address, &fixture, &session, "direct");
     let request = || direct_body(&session, &get_all());
     let ok = actual_resource_request(
@@ -571,6 +673,243 @@ async fn sharing_source_direct_symlink_or_resized_file_refuses() {
     recipe["session"]["playback_id"] = json!("direct-after-resize");
     let (status, _) = status_code(direct_start(&fixture, &recipe).await).await;
     assert_ne!(status, StatusCode::OK);
+    peer.stop().await;
+    fixture.shutdown().await;
+}
+
+/// Native/SQL End precedes original typed ticket settlement. Cached reply
+/// cache compacts to a genuine terminal observation, while an escaped actual
+/// actor retains its full application charge until final payload destruction.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_original_restart_admission_moves_to_retained_ticket() {
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
+    let session = started(&fixture).await;
+    let manager = &fixture.state.transcode;
+    assert_eq!(manager.fixture_source_direct_restart_custody(), (1, 0, 0));
+    let runtime = fixture
+        .state
+        .resource_runtime
+        .as_ref()
+        .expect("actual Direct runtime");
+    let escaped_actor = manager
+        .fixture_source_direct_actor()
+        .expect("actual independently retained actor alias");
+    let charged = runtime.accounting().expect("original Direct R").used;
+    assert!(charged.handles > 0);
+    let gate = Arc::new(SourceReadJobGate::default());
+    let peer = peer(&fixture.state, Some(Arc::clone(&gate))).await;
+    let response = parked_body(&fixture, &session, &peer, &gate).await;
+    let fence = fixture
+        .state
+        .cluster
+        .operations()
+        .prepare_restart_fence(crate::state::clock_ms() as u64 + 60_000)
+        .await
+        .expect("actual planned-outage fence");
+    let status = fixture.state.cluster.operations().drain_status(0).await;
+    assert_eq!(status.admissions_in_flight, 1);
+    assert!(!status.drained);
+    let client = reqwest::Client::builder().build().expect("End client");
+    let end_url = direct_url(peer.address, &fixture, &session, "end");
+    let headers = fixture.headers.clone();
+    let known = serde_json::to_vec(&session.known).expect("same known lineage");
+    let mut ending = tokio::spawn(async move {
+        client
+            .post(end_url)
+            .headers(headers)
+            .body(known)
+            .send()
+            .await
+            .expect("actual End")
+            .bytes()
+            .await
+            .expect("actual End receipt")
+    });
+    drop(response);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut ending)
+            .await
+            .is_err(),
+        "cancelled body/waiter must not settle the original parked native read"
+    );
+    assert!(!gate.complete());
+    assert_eq!(
+        runtime
+            .accounting()
+            .expect("native read still owns original R")
+            .used,
+        charged
+    );
+    assert_eq!(manager.fixture_source_direct_restart_custody(), (1, 0, 0));
+    assert_eq!(
+        fixture
+            .state
+            .cluster
+            .operations()
+            .drain_status(0)
+            .await
+            .admissions_in_flight,
+        1
+    );
+    gate.release();
+    let receipt = tokio::time::timeout(Duration::from_secs(15), ending)
+        .await
+        .expect("FAILURE watchdog: original read did not join")
+        .expect("actual End owner");
+    let receipt: Value = serde_json::from_slice(&receipt).expect("terminal receipt");
+    assert_eq!(receipt["settled"], true);
+    assert_eq!(receipt["session_id"], session.known["session_id"]);
+    assert!(gate.complete() && gate.file_closed());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            // Original maintenance positively joins the SAME worker and moves
+            // its actual ticket/guard; no synthetic completion is installed.
+            manager.reconcile_source_direct_tasks();
+            let custody = manager.fixture_source_direct_restart_custody();
+            if custody.1 == 1 {
+                assert_eq!(custody.0, 0);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("FAILURE watchdog: original direct ticket handoff missing");
+    let status = fixture.state.cluster.operations().drain_status(0).await;
+    assert_eq!(status.admissions_in_flight, 1);
+    assert!(
+        !status.drained,
+        "native/SQL End alone cannot discharge original ticket custody"
+    );
+    assert_eq!(fixture.active_source_sessions().await, 0);
+    assert_eq!(
+        runtime
+            .accounting()
+            .expect("same original resource accounting")
+            .used,
+        charged
+    );
+    assert!(runtime
+        .affected_owner_inventory()
+        .snapshot()
+        .expect("original owner census snapshot")
+        .records()
+        .any(|row| matches!(
+            row.kind,
+            plurx_core::adaptive_resources::owner_inventory::OwnerKind::Reference { .. }
+        )));
+    assert_eq!(escaped_actor.settlement_status(), Some(Ok(())));
+    // Terminal HTTP cache compaction drops only its own alias. This separately
+    // retained actual actor still owns charged rich allocations and the census.
+    let duplicate = reqwest::Client::new()
+        .post(direct_url(peer.address, &fixture, &session, "end"))
+        .headers(fixture.headers.clone())
+        .json(&session.known)
+        .send()
+        .await
+        .expect("actual terminal HTTP response");
+    assert_eq!(duplicate.status(), reqwest::StatusCode::OK);
+    let duplicate: Value = duplicate.json().await.expect("duplicate exact End receipt");
+    assert_eq!(duplicate["confirmation_id"], receipt["confirmation_id"]);
+    let status = reqwest::Client::new()
+        .post(direct_url(peer.address, &fixture, &session, "status"))
+        .headers(fixture.headers.clone())
+        .json(&session.known)
+        .send()
+        .await
+        .expect("actual terminal HTTP response");
+    assert_eq!(status.status(), reqwest::StatusCode::OK);
+    let terminal: Value = status
+        .json()
+        .await
+        .expect("actual terminal status projection");
+    assert_eq!(terminal["state"], "settled");
+    assert_eq!(terminal["session_id"], session.known["session_id"]);
+    assert_eq!(
+        runtime
+            .accounting()
+            .expect("same original resource accounting")
+            .used,
+        charged
+    );
+    let late_bytes = actual_resource_request(
+        peer.address,
+        false,
+        &direct_url(peer.address, &fixture, &session, "direct"),
+        fixture.headers.clone(),
+        direct_body(&session, &get_all()),
+    )
+    .await;
+    assert!(
+        !late_bytes.status().is_success(),
+        "terminal cache cannot reopen a direct body"
+    );
+    drop(late_bytes);
+    let recipe: Value =
+        serde_json::from_slice(&fixture.request).expect("original complete direct recipe");
+    if let Ok(replayed) = direct_start(&fixture, &recipe).await {
+        assert!(
+            !replayed.status().is_success(),
+            "terminal Start retry cannot admit a new original owner"
+        );
+    }
+    assert_eq!(
+        runtime
+            .accounting()
+            .expect("same original resource accounting")
+            .used,
+        charged
+    );
+    drop(escaped_actor);
+    // This exclusive fixture runs original maintenance explicitly. Even if
+    // the actual finalizer returned, no completion counter can disarm before
+    // maintenance positively joins that SAME handle's successful result.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let custody = manager.fixture_source_direct_restart_custody();
+            assert_eq!(custody.0, 0);
+            assert_eq!(custody.1, 1);
+            if custody.2 == 1 {
+                assert_eq!(
+                    fixture
+                        .state
+                        .cluster
+                        .operations()
+                        .drain_status(0)
+                        .await
+                        .admissions_in_flight,
+                    1
+                );
+                manager.reconcile_source_direct_tasks();
+                assert_eq!(
+                    manager.fixture_source_direct_restart_custody(),
+                    (0, 0, 0),
+                    "only original finalizer joined Ok may remove guarded ticket"
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("FAILURE watchdog: genuine original ticket/app settlement did not finish");
+    assert_eq!(
+        runtime
+            .accounting()
+            .expect("actual joined typed refund")
+            .used,
+        plurx_core::adaptive_resources::ResourceVector::default()
+    );
+    let settled = fixture.state.cluster.operations().drain_status(0).await;
+    assert_eq!(settled.admissions_in_flight, 0);
+    assert!(settled.drained);
+    fixture
+        .state
+        .cluster
+        .operations()
+        .cancel_outage_fence(fence, 0)
+        .await;
     peer.stop().await;
     fixture.shutdown().await;
 }

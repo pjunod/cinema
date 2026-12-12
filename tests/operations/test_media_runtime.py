@@ -182,7 +182,7 @@ class MediaRuntimeTests(unittest.TestCase):
                 self.assertEqual(dockerfile.read_text(), source)
 
     def test_publication_workflow_is_manual_and_pins_published_native_platforms(self):
-        workflow = (ROOT / ".github/workflows/media-runtime.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/media-runtime.yml").read_text()
         self.assertIn("workflow_dispatch:", workflow)
         self.assertNotIn("\n  push:", workflow)
         self.assertNotIn("\n  pull_request:", workflow)
@@ -201,7 +201,7 @@ class MediaRuntimeTests(unittest.TestCase):
         self.assertNotIn("imagetools", workflow)
 
     def test_maintenance_workflow_builds_audited_amd64_by_default(self):
-        workflow = (ROOT / ".github/workflows/media-runtime.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/media-runtime.yml").read_text()
         self.assertIn("audited_amd64:", workflow)
         self.assertIn("default: true", workflow)
         self.assertEqual(workflow.count("if: matrix.arch == 'amd64' && inputs.audited_amd64"), 2)
@@ -218,7 +218,7 @@ class MediaRuntimeTests(unittest.TestCase):
         self.assertEqual(workflow.count("file: Dockerfile.media-runtime"), 3)
 
     def test_maintenance_workflow_publishes_dependencies_and_qualifies_the_application_bundle(self):
-        workflow = (ROOT / ".github/workflows/media-runtime.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/media-runtime.yml").read_text()
         self.assertIn("target: dv-processing-dependencies", workflow)
         # The helper bundle is never built by the maintenance recipe: the
         # application Dockerfile builds it against both candidates.
@@ -422,8 +422,18 @@ class MediaRuntimeTests(unittest.TestCase):
             (root / "tools/dv_processing/second.patch").write_text("another patch")
             added = media_runtime.dv_dependency_inputs(root)
             self.assertNotEqual(before, added)
-            (root / "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock").write_text("moved pin")
-            self.assertNotEqual(added, media_runtime.dv_dependency_inputs(root))
+            (root / "tools/dv_processing/dovi_tool.Cargo.lock").write_text("moved pin")
+            moved = media_runtime.dv_dependency_inputs(root)
+            self.assertNotEqual(added, moved)
+            # Every file of a vendored parser crate counts, nested ones included,
+            # but Markdown, which is documentation.
+            nested = root / "vendor/dolby_vision/src/rpu/extension_metadata/mod.rs"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("patched")
+            patched = media_runtime.dv_dependency_inputs(root)
+            self.assertNotEqual(moved, patched)
+            (root / "vendor/dolby_vision/PLURX-PATCH.md").write_text("notes")
+            self.assertEqual(patched, media_runtime.dv_dependency_inputs(root))
             (root / "tools/dv_processing/build-requirements.txt").unlink()
             with self.assertRaisesRegex(ValueError, "is missing"):
                 media_runtime.dv_dependency_inputs(root)

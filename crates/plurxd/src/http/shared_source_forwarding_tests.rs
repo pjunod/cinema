@@ -24,6 +24,21 @@ impl FixtureServer {
             task,
         }
     }
+    fn restart(listener: tokio::net::TcpListener, router: axum::Router) -> Self {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(crate::serve_http(
+            listener,
+            router,
+            async move {
+                let _ = stopped.await;
+            },
+            crate::HTTP_TIMEOUTS,
+        ));
+        Self {
+            stop: Some(stop),
+            task,
+        }
+    }
     async fn finish(mut self) {
         let _ = self.stop.take().expect("owned accept stop").send(());
         let drained = tokio::time::timeout(Duration::from_secs(10), &mut self.task)
@@ -49,17 +64,135 @@ impl Drop for ClientDriver {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForwardingScenario {
+    Ordinary,
+    Clocked,
+    OwnerRestart,
+    OwnerRestartNaturalAck,
+    OwnerRestartSameDriverEnd,
+    /// The owner's activation commits but its answer is lost, as a leader
+    /// stall past the per-attempt Store bound delivers it.
+    ActivationAnswerLost,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_nonowner_http_cold_probe_and_same_driver_end_require_actual_closure() {
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
     Box::pin(tokio::time::timeout(
         Duration::from_secs(120),
-        actual_nonowner_forwarding(fixture_body_budget, false, SourceFixtureMode::Copy),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::Ordinary,
+            SourceFixtureMode::Copy,
+        ),
     ))
     .await
     .expect("finite real-member forwarding fixture");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_end_and_cleanup_status_survive_owner_restart() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(tokio::time::timeout(
+        Duration::from_secs(120),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::OwnerRestart,
+            SourceFixtureMode::Copy,
+        ),
+    ))
+    .await
+    .expect("finite real-member restart fixture");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_direct_end_drains_live_ingress_after_owner_restart() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(tokio::time::timeout(
+        Duration::from_secs(120),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::OwnerRestart,
+            SourceFixtureMode::Direct,
+        ),
+    ))
+    .await
+    .expect("finite real-member direct restart fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_direct_ack_finishes_after_owner_restart() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(tokio::time::timeout(
+        Duration::from_secs(120),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::OwnerRestartNaturalAck,
+            SourceFixtureMode::Direct,
+        ),
+    ))
+    .await
+    .expect("finite real-member direct ACK fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_direct_end_on_registered_driver_retries_without_waiting_after_owner_restart(
+) {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(tokio::time::timeout(
+        Duration::from_secs(120),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::OwnerRestartSameDriverEnd,
+            SourceFixtureMode::Direct,
+        ),
+    ))
+    .await
+    .expect("finite real-member same-driver restart fixture");
+}
+
+/// A leader stall loses the answer of the owner's committed activation (the
+/// lane failures of 2026-12-10: "replicated store operation timed out" at
+/// activation_write, then 503 sharing_start_unresolved). The outcome is
+/// unknown, not refused: the owner resolves it exactly and the Start answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_start_resolves_a_lost_activation_answer() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(tokio::time::timeout(
+        Duration::from_secs(120),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::ActivationAnswerLost,
+            SourceFixtureMode::Copy,
+        ),
+    ))
+    .await
+    .expect("finite real-member lost-answer fixture");
+}
+
+/// The same through the growing range copy's own activation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_range_start_resolves_a_lost_activation_answer() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(tokio::time::timeout(
+        Duration::from_secs(120),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::ActivationAnswerLost,
+            SourceFixtureMode::RangeCopy,
+        ),
+    ))
+    .await
+    .expect("finite real-member range lost-answer fixture");
+}
+
 /// S6/S7 across the Source cluster (ingress is not the owner, the incident
 /// topology): a clocked Start is answered `startup_timeout` with
 /// `Retry-After` on the viewer's clock by the ingress while the owner cannot
@@ -70,7 +203,11 @@ async fn sharing_source_nonowner_clocked_start_answers_not_yet_and_rejoins_the_o
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
     Box::pin(tokio::time::timeout(
         Duration::from_secs(120),
-        actual_nonowner_forwarding(fixture_body_budget, true, SourceFixtureMode::Copy),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::Clocked,
+            SourceFixtureMode::Copy,
+        ),
     ))
     .await
     .expect("finite real-member forwarding fixture");
@@ -86,7 +223,11 @@ async fn sharing_source_nonowner_range_copy_start_status_playlist_and_end() {
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
     Box::pin(tokio::time::timeout(
         Duration::from_secs(120),
-        actual_nonowner_forwarding(fixture_body_budget, false, SourceFixtureMode::RangeCopy),
+        actual_nonowner_forwarding(
+            fixture_body_budget,
+            ForwardingScenario::Ordinary,
+            SourceFixtureMode::RangeCopy,
+        ),
     ))
     .await
     .expect("finite real-member range forwarding fixture");
@@ -101,7 +242,7 @@ async fn sharing_source_nonowner_range_native_copy_start_status_playlist_and_end
         Duration::from_secs(120),
         actual_nonowner_forwarding(
             fixture_body_budget,
-            false,
+            ForwardingScenario::Ordinary,
             SourceFixtureMode::RangeNativeCopy,
         ),
     ))
@@ -120,7 +261,7 @@ async fn sharing_source_nonowner_dolby_vision_start_is_preserved_and_not_marked_
         Duration::from_secs(120),
         actual_nonowner_forwarding(
             fixture_body_budget,
-            false,
+            ForwardingScenario::Ordinary,
             SourceFixtureMode::DolbyVisionPreserved,
         ),
     ))
@@ -129,9 +270,10 @@ async fn sharing_source_nonowner_dolby_vision_start_is_preserved_and_not_marked_
 }
 async fn actual_nonowner_forwarding(
     fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
-    clocked: bool,
+    scenario: ForwardingScenario,
     mode: SourceFixtureMode,
 ) {
+    let clocked = scenario == ForwardingScenario::Clocked;
     let range = matches!(
         mode,
         SourceFixtureMode::RangeCopy | SourceFixtureMode::RangeNativeCopy
@@ -152,7 +294,7 @@ async fn actual_nonowner_forwarding(
     let worker_router = super::super::router((*worker.state).clone())
         .reset_fallback()
         .merge(super::super::sharing::peer_router((*worker.state).clone()));
-    let worker_server = FixtureServer::spawn(
+    let mut worker_server = FixtureServer::spawn(
         Arc::clone(
             worker
                 .startup_clock
@@ -298,18 +440,28 @@ async fn actual_nonowner_forwarding(
     assert!(!ingress.cluster.test_fence().accepting_new_media().await);
     let ingress_server = FixtureServer::spawn(
         Arc::clone(&observation),
-        super::super::sharing::peer_router(ingress.clone()).merge(
-            axum::Router::new()
-                .route(
-                    crate::http::internal_clock::PATH,
-                    axum::routing::get(crate::http::internal_clock::observation_snapshot),
-                )
-                .with_state(crate::http::internal_clock::ObservationContext {
-                    clock: ingress.cluster.operations().clock(),
-                    node_id: ingress.node_id.clone(),
-                    observer: ingress.clock_observer.clone(),
-                }),
-        ),
+        super::super::sharing::peer_router(ingress.clone())
+            .merge(
+                axum::Router::new()
+                    .route(
+                        crate::http::internal_clock::PATH,
+                        axum::routing::get(crate::http::internal_clock::observation_snapshot),
+                    )
+                    .with_state(crate::http::internal_clock::ObservationContext {
+                        clock: ingress.cluster.operations().clock(),
+                        node_id: ingress.node_id.clone(),
+                        observer: ingress.clock_observer.clone(),
+                    }),
+            )
+            .merge(
+                axum::Router::new()
+                    .route(
+                        crate::sharing_connection_custody::CLOSE_PATH,
+                        axum::routing::post(crate::sharing_connection_custody::close_http)
+                            .layer(axum::extract::DefaultBodyLimit::max(2048)),
+                    )
+                    .with_state(ingress.clone()),
+            ),
     );
     let socket = tokio::net::TcpStream::connect(ingress_address)
         .await
@@ -373,6 +525,15 @@ async fn actual_nonowner_forwarding(
         );
         drop(hold);
     }
+    let lost_answer = (scenario == ForwardingScenario::ActivationAnswerLost).then(|| {
+        let recipe: Value = serde_json::from_slice(&worker.request).expect("canonical recipe");
+        let request_id = recipe["session"]["request_id"]
+            .as_str()
+            .expect("request ID")
+            .to_owned();
+        plurx_core::store::HiqliteAuthStore::validation_lose_source_activation_answer(&request_id);
+        request_id
+    });
     let request = axum::http::Request::builder()
         .method("POST")
         .uri(&path)
@@ -394,23 +555,51 @@ async fn actual_nonowner_forwarding(
         "actual forwarded Source Start response: {}",
         String::from_utf8_lossy(&bytes)
     );
-    let decoded = super::super::decode_source_start_response(&bytes, &worker.reference)
-        .expect("strict Source envelope");
+    if let Some(request_id) = &lost_answer {
+        assert!(
+            !plurx_core::store::HiqliteAuthStore::validation_source_activation_answer_loss_pending(
+                request_id
+            ),
+            "the owner's committed activation answer was lost and resolved"
+        );
+    }
+    let direct = matches!(mode, SourceFixtureMode::Direct);
+    let (hls, incarnation, session_id, epoch) = if direct {
+        let start = crate::http::sharing_direct_wire::DecodedSourceDirectStart::parse(
+            &bytes,
+            &worker.reference,
+        )
+        .expect("strict forwarded direct Start");
+        (
+            None,
+            start.incarnation_id(),
+            start.direct().session_id.clone(),
+            start.direct().control_epoch,
+        )
+    } else {
+        let start = super::super::decode_source_start_response(&bytes, &worker.reference)
+            .expect("strict Source envelope");
+        let incarnation = start.incarnation_id();
+        let session_id = start.response().session_id.clone();
+        let epoch = i64::try_from(
+            start
+                .response()
+                .control
+                .as_ref()
+                .expect("Source control")
+                .control_epoch,
+        )
+        .expect("bounded Source epoch");
+        (Some(start), incarnation, session_id, epoch)
+    };
     let mut recipe: Value = serde_json::from_slice(&worker.request).expect("canonical recipe");
     let request_id = recipe["session"]["request_id"]
         .as_str()
         .expect("request ID")
         .to_owned();
-    recipe["incarnation_id"] = json!(decoded.incarnation_id());
-    recipe["session_id"] = json!(decoded.response().session_id);
-    recipe["control_epoch"] = json!(
-        decoded
-            .response()
-            .control
-            .as_ref()
-            .expect("control")
-            .control_epoch
-    );
+    recipe["incarnation_id"] = json!(incarnation);
+    recipe["session_id"] = json!(session_id);
+    recipe["control_epoch"] = json!(epoch);
     let entry = worker
         .state
         .transcode
@@ -449,99 +638,320 @@ async fn actual_nonowner_forwarding(
         "routing metadata cannot adopt an actor"
     );
     let operation = format!("{path}/{request_id}");
-    // The session's own playlist: the media playlist for an SDR copy, the
-    // master for native subtitles or an HDR or Dolby Vision range.
-    let resource = decoded
-        .response()
-        .playlist_url
-        .strip_prefix(&format!("/api/v1/hls/{}/", decoded.response().session_id))
-        .expect("session playlist")
-        .to_owned();
-    if matches!(mode, SourceFixtureMode::DolbyVisionPreserved) {
-        assert_eq!(
-            decoded.response().delivered_dynamic_range.as_deref(),
-            Some("dolby_vision")
-        );
-        assert!(
-            !decoded
-                .response()
-                .plan_notes
-                .iter()
-                .any(|note| note == super::receiver_presentation::DOLBY_VISION_WITHHELD_NOTE),
-            "an affirming receiver's forwarded Start is not marked withheld: {:?}",
-            decoded.response().plan_notes
-        );
-        assert!(
-            decoded.response().enhancement.is_some(),
-            "the affirming receiver is sent the enhancement rows"
-        );
-    }
-    if range {
-        // The growing copy is a bounded view, presentable only to a client
-        // and receiver that both affirmed ranges, as these did.
-        assert!(!decoded.response().vod);
-        assert!(
-            super::receiver_presentation::response_presentable(decoded.response(), true, true),
-            "a receiver that affirmed ranges accepts the Start"
-        );
-        // A receiver confirms every Start with a Status before it answers its
-        // viewer; it must read the same published session back.
+    if let Some(decoded) = hls.as_ref() {
+        // The session's own playlist: the media playlist for an SDR copy, the
+        // master for native subtitles or an HDR or Dolby Vision range.
+        let resource = decoded
+            .response()
+            .playlist_url
+            .strip_prefix(&format!("/api/v1/hls/{}/", decoded.response().session_id))
+            .expect("session playlist")
+            .to_owned();
+        if matches!(mode, SourceFixtureMode::DolbyVisionPreserved) {
+            assert_eq!(
+                decoded.response().delivered_dynamic_range.as_deref(),
+                Some("dolby_vision")
+            );
+            assert!(
+                !decoded
+                    .response()
+                    .plan_notes
+                    .iter()
+                    .any(|note| note == super::receiver_presentation::DOLBY_VISION_WITHHELD_NOTE),
+                "an affirming receiver's forwarded Start is not marked withheld: {:?}",
+                decoded.response().plan_notes
+            );
+            assert!(
+                decoded.response().enhancement.is_some(),
+                "the affirming receiver is sent the enhancement rows"
+            );
+        }
+        if range {
+            // The growing copy is a bounded view, presentable only to a client
+            // and receiver that both affirmed ranges, as these did.
+            assert!(!decoded.response().vod);
+            assert!(
+                super::receiver_presentation::response_presentable(decoded.response(), true, true),
+                "a receiver that affirmed ranges accepts the Start"
+            );
+            // A receiver confirms every Start with a Status before it answers its
+            // viewer; it must read the same published session back.
+            let mut request = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("{operation}/status"))
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&recipe).expect("status body"),
+                ))
+                .expect("status request");
+            *request.headers_mut() = worker.headers.clone();
+            let response = sender
+                .send_request(request)
+                .await
+                .expect("forwarded status");
+            let status = response.status();
+            let bytes =
+                axum::body::to_bytes(axum::body::Body::new(response.into_body()), 4 * 1024 * 1024)
+                    .await
+                    .expect("status envelope");
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "forwarded Source Status after Start: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let confirmed = super::super::decode_source_start_response(&bytes, &worker.reference)
+                .expect("strict Source status envelope");
+            assert_eq!(confirmed.incarnation_id(), decoded.incarnation_id());
+            assert_eq!(
+                confirmed.response().session_id,
+                decoded.response().session_id
+            );
+        }
+        recipe["resource"] = json!(resource);
         let mut request = axum::http::Request::builder()
             .method("POST")
-            .uri(format!("{operation}/status"))
+            .uri(format!("{operation}/resources"))
             .body(axum::body::Body::from(
-                serde_json::to_vec(&recipe).expect("status body"),
+                serde_json::to_vec(&recipe).expect("resource body"),
             ))
-            .expect("status request");
+            .expect("resource request");
         *request.headers_mut() = worker.headers.clone();
         let response = sender
             .send_request(request)
             .await
-            .expect("forwarded status");
-        let status = response.status();
-        let bytes =
-            axum::body::to_bytes(axum::body::Body::new(response.into_body()), 4 * 1024 * 1024)
+            .expect("forwarded resource");
+        let resource_status = response.status();
+        let playlist =
+            axum::body::to_bytes(axum::body::Body::new(response.into_body()), 1024 * 1024)
                 .await
-                .expect("status envelope");
+                .expect("protected playlist bytes");
         assert_eq!(
-            status,
+            resource_status,
             StatusCode::OK,
-            "forwarded Source Status after Start: {}",
-            String::from_utf8_lossy(&bytes)
+            "forwarded playlist: {}",
+            String::from_utf8_lossy(&playlist)
         );
-        let confirmed = super::super::decode_source_start_response(&bytes, &worker.reference)
-            .expect("strict Source status envelope");
-        assert_eq!(confirmed.incarnation_id(), decoded.incarnation_id());
-        assert_eq!(
-            confirmed.response().session_id,
-            decoded.response().session_id
-        );
+        assert!(playlist.starts_with(b"#EXTM3U"));
+        recipe.as_object_mut().expect("object").remove("resource");
     }
-    recipe["resource"] = json!(resource);
-    let mut request = axum::http::Request::builder()
-        .method("POST")
-        .uri(format!("{operation}/resources"))
-        .body(axum::body::Body::from(
-            serde_json::to_vec(&recipe).expect("resource body"),
-        ))
-        .expect("resource request");
-    *request.headers_mut() = worker.headers.clone();
-    let response = sender
-        .send_request(request)
-        .await
-        .expect("forwarded resource");
-    let resource_status = response.status();
-    let playlist = axum::body::to_bytes(axum::body::Body::new(response.into_body()), 1024 * 1024)
-        .await
-        .expect("protected playlist bytes");
-    assert_eq!(
-        resource_status,
-        StatusCode::OK,
-        "forwarded playlist: {}",
-        String::from_utf8_lossy(&playlist)
-    );
-    assert!(playlist.starts_with(b"#EXTM3U"));
-    recipe.as_object_mut().expect("object").remove("resource");
+    let natural_ack = scenario == ForwardingScenario::OwnerRestartNaturalAck;
+    let same_driver_end = scenario == ForwardingScenario::OwnerRestartSameDriverEnd;
+    if scenario == ForwardingScenario::OwnerRestart || natural_ack || same_driver_end {
+        let known_body = serde_json::to_vec(&recipe).expect("exact cleanup body");
+        worker_server.finish().await;
+        let restarted = Box::pin(worker.restarted_state()).await;
+        let listener = tokio::net::TcpListener::bind(worker_address)
+            .await
+            .expect("restart at the member's advertised address");
+        let router = super::super::router((*restarted).clone())
+            .reset_fallback()
+            .merge(super::super::sharing::peer_router((*restarted).clone()));
+        worker_server = FixtureServer::restart(listener, router);
+
+        let request_with_body = |action, body: Vec<u8>| {
+            let url = format!("{operation}/{action}");
+            let headers = worker.headers.clone();
+            async move {
+                tests::actual_resource_request(ingress_address, false, &url, headers, body).await
+            }
+        };
+        let request = |action| request_with_body(action, known_body.clone());
+        assert_eq!(
+            request("status").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ordinary Status cannot revive the old owner"
+        );
+        assert_eq!(
+            worker.held_source_bindings().await,
+            1,
+            "the ordinary status refusal leaves the old binding held"
+        );
+        let initial = restarted
+            .store
+            .source_ingress_custody(&owned.assignment)
+            .await
+            .expect("exact initial ledger")
+            .expect("registered ingress");
+        assert!(!initial.state.is_sealed());
+        assert!(
+            !driver.0.is_finished(),
+            "the ingress connection is still live"
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ack = forwarding::test_monitored_ack(&ingress, incarnation);
+        let can_settle = direct || cfg!(any(target_os = "linux", windows));
+        if natural_ack {
+            // Closing the actual viewer socket delivers a signed ACK. This
+            // scenario never sends End or starts the recovery watcher.
+            driver.0.abort();
+        } else if same_driver_end {
+            let mut end = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("{operation}/end"))
+                .body(axum::body::Body::from(known_body.clone()))
+                .expect("End on the original registered connection");
+            *end.headers_mut() = worker.headers.clone();
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let response = sender
+                    .send_request(end)
+                    .await
+                    .expect("same-driver End response");
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let bytes =
+                    axum::body::to_bytes(axum::body::Body::new(response.into_body()), 128 * 1024)
+                        .await
+                        .expect("same-driver End body");
+                let refusal: Value = serde_json::from_slice(&bytes).expect("signed End refusal");
+                assert_eq!(refusal["code"], "sharing_start_unresolved");
+            })
+            .await
+            .expect("same-driver End replies before its own drain deadline");
+        } else if can_settle {
+            let mut receipt = None;
+            for _ in 0..2 {
+                let end = tokio::time::timeout(Duration::from_secs(25), async {
+                    loop {
+                        let response = request("end").await;
+                        if response.status() == StatusCode::OK {
+                            return response;
+                        }
+                        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("forwarded End reaches terminal settlement after owner restart");
+                let bytes = axum::body::to_bytes(end.into_body(), 128 * 1024)
+                    .await
+                    .expect("signed End through the ingress");
+                let settled: Value = serde_json::from_slice(&bytes).expect("exact End receipt");
+                assert_eq!(settled["incarnation_id"], json!(incarnation));
+                assert_eq!(settled["state"], "settled");
+                assert_eq!(settled["settled"], true);
+                if let Some(first) = receipt.as_ref() {
+                    assert_eq!(first, &settled, "forwarded End replay keeps its receipt");
+                }
+                receipt = Some(settled);
+            }
+            assert_eq!(worker.held_source_bindings().await, 0);
+        } else {
+            assert_eq!(
+                request("end").await.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(worker.held_source_bindings().await, 1);
+            let refused = restarted
+                .store
+                .source_ingress_custody(&owned.assignment)
+                .await
+                .expect("exact refused ledger")
+                .expect("registered ingress");
+            assert!(
+                !refused.state.is_sealed(),
+                "ineligible recovery cannot seal custody"
+            );
+            assert!(
+                !driver.0.is_finished(),
+                "ineligible recovery cannot drain the ingress"
+            );
+            // Qualify authenticated close and ACK independently of HLS writer
+            // lifetime on macOS. Linux exercises the unsealed End path above.
+            super::ingress::retire_custody(&restarted, &owned.assignment, deadline)
+                .await
+                .expect("Ops peer closes the fenced but live ingress");
+        }
+        let (receipt, acked) =
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ack)
+                .await
+                .expect("driver joins and its production ACK is accepted");
+        let acknowledged = restarted
+            .store
+            .source_ingress_custody(&owned.assignment)
+            .await
+            .expect("exact acknowledged ledger")
+            .expect("registered ingress");
+        let registration = super::ingress::registration(&acked).expect("registered driver");
+        if acknowledged.state.contains_driver(&registration) {
+            assert_eq!(
+                acknowledged
+                    .state
+                    .clone()
+                    .acknowledge(&registration, receipt.confirmation()),
+                plurx_core::sharing_ingress_custody::CustodyMutation::Replay,
+                "the replacement owner recorded the driver's own closure receipt"
+            );
+        } else {
+            // A later registration compacts closed slots; the highwater
+            // still fences the closed driver.
+            assert!(
+                acknowledged
+                    .state
+                    .registration_fenced_after_closure(&registration),
+                "the replacement owner fences the closed driver"
+            );
+        }
+        if natural_ack {
+            assert_eq!(
+                worker.held_source_bindings().await,
+                0,
+                "the final signed ACK releases the binding without End or a boot scan"
+            );
+        }
+        if same_driver_end {
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+                while worker.held_source_bindings().await != 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the same-driver End drains and releases without another End");
+        }
+        let mut other = recipe.clone();
+        other["control_epoch"] = json!(epoch + 1);
+        assert_eq!(
+            request_with_body("status", serde_json::to_vec(&other).expect("other lineage"))
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+        );
+        let status = request("status").await;
+        assert_eq!(status.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(status.into_body(), 128 * 1024)
+            .await
+            .expect("signed cleanup Status through the ingress");
+        let status: Value = serde_json::from_slice(&bytes).expect("cleanup Status body");
+        assert_eq!(
+            status["state"],
+            if can_settle { "settled" } else { "unresolved" }
+        );
+        assert_eq!(status["session_id"], json!(session_id));
+        assert_eq!(status["control_epoch"], json!(epoch));
+
+        // The joined driver and settled ledger prove transport closure.
+        let joined = tokio::time::timeout(Duration::from_secs(4), &mut driver.0)
+            .await
+            .expect("the remote ingress driver joins");
+        if natural_ack {
+            assert!(joined
+                .expect_err("the viewer driver was deliberately closed")
+                .is_cancelled());
+        } else {
+            let _ = joined.expect("ingress client join");
+        }
+        let ledger = restarted
+            .store
+            .source_ingress_custody(&owned.assignment)
+            .await
+            .expect("read the exact ledger")
+            .expect("ingress ledger");
+        assert!(ledger.state.settled());
+        drop(sender);
+        ingress_server.finish().await;
+        worker_server.finish().await;
+        selected.shutdown().await.expect("second voter shutdown");
+        worker.shutdown().await;
+        return;
+    }
     let known_body = serde_json::to_vec(&recipe).expect("exact cleanup body");
     let mut request = axum::http::Request::builder()
         .method("POST")
@@ -588,7 +998,7 @@ async fn actual_nonowner_forwarding(
         .await
         .expect("confirmed receipt");
     let receipt: Value = serde_json::from_slice(&bytes).expect("actual exact End receipt");
-    assert_eq!(receipt["incarnation_id"], json!(decoded.incarnation_id()));
+    assert_eq!(receipt["incarnation_id"], json!(incarnation));
     assert_eq!(receipt["reference"], json!(worker.reference));
     assert_eq!(receipt["settled"], json!(true));
     ingress_server.finish().await;

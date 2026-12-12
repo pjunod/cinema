@@ -8,8 +8,10 @@ pinned image, sized from its own container.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
@@ -23,9 +25,10 @@ from unittest import mock
 from test_contracts import workflow_job_blocks, workflow_step_blocks, workflow_step_scalar
 
 ROOT = Path(__file__).resolve().parents[2]
-LANE = ROOT / ".github" / "workflows" / "main-fast-lane.yml"
-EFFORT = ROOT / ".github" / "workflows" / "effort-ci.yml"
-PAPERWORK_PR = ROOT / ".github" / "workflows" / "paperwork.yml"
+LANE = ROOT / ".forgejo" / "workflows" / "main-fast-lane.yml"
+CI = ROOT / ".forgejo" / "workflows" / "ci.yml"
+EFFORT = ROOT / ".forgejo" / "workflows" / "effort-ci.yml"
+PAPERWORK_PR = ROOT / ".forgejo" / "workflows" / "paperwork.yml"
 # Fixture documents, spelled so the repository-wide docs/ reference sweep
 # (test_docs_index) does not read them as links to real documents.
 FIXTURE_DOCS = "docs" + "/ci"
@@ -36,6 +39,9 @@ def load_script(name: str):
     loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
+    # Registered before it runs: a dataclass in it looks its module up in
+    # sys.modules (Python 3.12 fails on an unregistered one).
+    sys.modules[spec.name] = module
     loader.exec_module(module)
     return module
 
@@ -68,11 +74,32 @@ class SupersededRunTests(unittest.TestCase):
         )
 
 
+class DevelopmentCheckAdoptionTests(unittest.TestCase):
+    """CI-THROUGHPUT.md §1b: a development check's passes count at merge, on an exact key only."""
+
+    def test_the_lane_adopts_compile_service_receipts_under_its_own_names(self):
+        sys.path.insert(0, str(ROOT))
+        try:
+            from validation import rust_units
+        finally:
+            sys.path.remove(str(ROOT))
+        compile_flow = (ROOT / rust_units.COMPILE_PATH).read_text(encoding="utf-8")
+        self.assertIn("name: rust-units-plurxd-${{ steps.units.outputs.key_plurxd }}", compile_flow)
+        self.assertEqual(rust_units.ARTIFACT_RECEIPT, "rust-units-{crate}-{key}")
+        self.assertEqual(rust_units.COMPILE_WORKFLOW, "compile.yml")
+        doc = (ROOT / "docs/ci/CI-THROUGHPUT.md").read_text(encoding="utf-8")
+        section = doc.split("### 1b. ", 1)[1].split("\n### ", 1)[0]
+        for claim in ("ci-fleet compile submit --units", "content key", "cancelled check publishes nothing",
+                      "command request never counts", "RUST-UNIT-DEV-CHECKS.md"):
+            self.assertIn(claim, section)
+        # A cancelled check publishes nothing: the receipts follow only a finished run step.
+        self.assertIn("steps.units-run.outcome == 'success'", compile_flow)
+
 class RustGateTests(unittest.TestCase):
     def test_every_rust_gate_lane_pins_one_published_image(self):
         image = load_script("rust-gate-image")
         self.assertEqual(image.check(), [])
-        for path in (LANE, EFFORT):
+        for path in (LANE, EFFORT, CI):
             with self.subTest(workflow=path.name):
                 head = header(path, "rust_compile")
                 image_line = re.findall(r"(?m)^      image: (.+)$", head)
@@ -97,7 +124,7 @@ class RustGateTests(unittest.TestCase):
                 self.assertEqual(image.check(), [])
                 (root / image.PINNED[0]).write_text("image: r/noirr/plurx-rust-gate@sha256:" + "b" * 64 + "\n")
                 self.assertTrue(image.check())
-                self.assertEqual(image.pin("sha256:" + "c" * 64), [image.PINNED[0], image.PINNED[1]])
+                self.assertEqual(image.pin("sha256:" + "c" * 64), list(image.PINNED))
                 self.assertEqual(image.check(), [])
                 with self.assertRaises(SystemExit):
                     image.pin("latest")
@@ -122,6 +149,64 @@ class RustGateTests(unittest.TestCase):
             (root / "cpu.max").write_text("max 100000\n")
             (root / "memory.max").write_text("max\n")
             self.assertEqual(jobs.jobs(root)[0], len(os.sched_getaffinity(0)))
+        # The archive profile knows two measured points and does not interpolate: every CPU up to
+        # 16 in the measured 56 GiB or more, and one job in anything smaller. The default rule's
+        # two jobs in 24 GiB are not for this build: two were OOM-killed in 20 GiB.
+        archive_cases = [
+            ("1600000 100000", str(56 * gib), 16, 4),  # the archive VM's container
+            ("1600000 100000", str(56 * gib - 1), 1, 4),
+            ("1600000 100000", str(40 * gib), 1, 3),
+            ("3200000 100000", str(120 * gib), 16, 10),  # no more jobs than were measured
+            ("800000 100000", str(56 * gib), 8, 4),
+            ("400000 100000", str(20 * gib), 1, 1),    # the compile pool route
+            ("400000 100000", str(24 * gib), 1, 2),
+            ("1600000 100000", "max", 16, 16),
+        ]
+        for cpu, memory, expected, default in archive_cases:
+            with self.subTest(profile="archive", cpu=cpu, memory=memory), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "cpu.max").write_text(cpu + "\n")
+                (root / "memory.max").write_text(memory + "\n")
+                self.assertEqual(jobs.archive_jobs(root)[0], expected)
+                # The profile is the command line's, and every other caller's rule is untouched.
+                for argv, said in ((["--profile", "archive"], expected), ([], default)):
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        self.assertEqual(jobs.main(["--cgroup", str(root), *argv]), 0)
+                    self.assertEqual(out.getvalue(), f"CARGO_BUILD_JOBS={said}\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "cpu.max").write_text("1600000 100000\n")
+            (root / "memory.max").write_text(str(56 * gib) + "\n")
+            with mock.patch.dict(os.environ, {"CARGO_BUILD_JOBS": "16"}):
+                self.assertEqual(jobs.report(root, 640),
+                                 "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
+                                 "container memory peak unknown of 56.0 GiB")
+                (root / "memory.peak").write_text(str(38 * gib + gib // 2) + "\n")
+                self.assertEqual(jobs.report(root, 640),
+                                 "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
+                                 "container memory peak 38.5 GiB of 56.0 GiB")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(jobs.main(["--cgroup", str(root), "--report", "640"]), 0)
+                self.assertEqual(out.getvalue(), jobs.report(root, 640) + "\n")
+                # It is the last command of a finished build: what it cannot read is "unknown",
+                # never a failure.
+                (root / "memory.max").unlink()
+                (root / "memory.peak").write_text("not a number\n")
+                for missing in (root, root / "absent", None):
+                    self.assertEqual(jobs.report(missing, 640),
+                                     "ci-cargo-jobs: build took 640 s with CARGO_BUILD_JOBS=16; "
+                                     "container memory peak unknown of unknown")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(jobs.main(["--cgroup", str(root / "absent"), "--report", "640"]), 0)
+                self.assertIn("peak unknown of unknown", out.getvalue())
+        archive = steps(ROOT / ".forgejo/workflows/rust-units.yml", "rust_units_archive")
+        self.assertEqual(run_text(archive["Size Cargo parallelism from the container's limits"]),
+                         'python3 scripts/ci-cargo-jobs --profile archive >> "$GITHUB_ENV"')
+        self.assertIn('python3 scripts/ci-cargo-jobs --report "$(( $(date +%s) - started ))"',
+                      archive["Build the due crates' tests into one nextest archive"])
         for path in (LANE, EFFORT):
             with self.subTest(workflow=path.name):
                 self.assertNotIn("CARGO_BUILD_JOBS", header(path, "rust_compile").split("    runs-on:", 1)[1])
@@ -159,7 +244,7 @@ class PullRequestEventTests(unittest.TestCase):
                 self.assertEqual(pr_event.body(), "explicit")
 
     def test_no_workflow_passes_the_description_through_the_environment(self):
-        for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        for path in sorted((ROOT / ".forgejo" / "workflows").glob("*.yml")):
             with self.subTest(workflow=path.name):
                 self.assertNotIn("github.event.pull_request.body", path.read_text(encoding="utf-8"))
 
@@ -348,6 +433,105 @@ class PaperworkFixCommitAndPushTests(unittest.TestCase):
         values = [environment[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(environment["GIT_CONFIG_COUNT"]))]
         self.assertIn(f"AUTHORIZATION: basic {encoded}", values)
         self.assertIn(os.devnull, values, "repository hooks must not run with the token")
+
+
+
+class PaperworkHistoryTests(unittest.TestCase):
+    """Paperwork runs the corrective-history audit on every push, on the merge with main.
+
+    It was the lane preflight's `make history-check`: seven minutes on a
+    high-cpu runner, only on a requested lane, and attributing errors by the
+    files a change touched, so a pull request that edited
+    tests/client-fixes.toml failed for main's missing anchor rows (six lane
+    runs, 2026-12-03..05). Paperwork now asks it in about fifteen seconds,
+    beside its other checks, of the commit landing would make.
+    """
+
+    def setUp(self):
+        self.paperwork = load_script("paperwork")
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        patch = mock.patch.object(self.paperwork, "ROOT", self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.root,
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, path, text, subject):
+        (self.root / path).write_text(text, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", subject)
+        return self.git("rev-parse", "HEAD")
+
+    def started(self, merge_target="main"):
+        launched = []
+        real = subprocess.Popen
+
+        def popen(argv, *args, **kwargs):
+            if "validation.history" in argv:
+                launched.append(argv)
+                return mock.Mock()
+            return real(argv, *args, **kwargs)
+
+        with mock.patch.object(self.paperwork.subprocess, "Popen", side_effect=popen):
+            _process, how = self.paperwork.start_history(merge_target)
+        [argv] = launched
+        return argv[argv.index("--merge-target") + 1], argv[argv.index("--candidate") + 1], how
+
+    def test_the_audit_is_of_the_merge_with_the_targets_tip_against_that_tip(self):
+        self.git("init", "-q", "-b", "main")
+        self.commit("a.txt", "a\n", "base")
+        self.git("checkout", "-q", "-b", "topic")
+        head = self.commit("b.txt", "b\n", "feat: b")
+        self.git("checkout", "-q", "main")
+        tip = self.commit("c.txt", "c\n", "feat: c")
+        self.git("checkout", "-q", "topic")
+        against, candidate, how = self.started()
+        self.assertEqual(against, tip)
+        self.assertEqual(self.git("rev-parse", f"{candidate}^1", f"{candidate}^2").split(), [tip, head])
+        self.assertEqual(sorted(self.git("ls-tree", "--name-only", candidate).split()), ["a.txt", "b.txt", "c.txt"])
+        self.assertIn("merged with main", how)
+
+    def test_a_branch_that_conflicts_with_main_is_judged_against_its_fork_point(self):
+        self.git("init", "-q", "-b", "main")
+        fork = self.commit("a.txt", "a\n", "base")
+        self.git("checkout", "-q", "-b", "topic")
+        head = self.commit("a.txt", "topic\n", "feat: topic")
+        self.git("checkout", "-q", "main")
+        self.commit("a.txt", "main\n", "feat: main")
+        self.git("checkout", "-q", "topic")
+        self.assertEqual(self.started()[:2], (fork, head))
+
+    def result(self, returncode, output):
+        process = mock.Mock(returncode=returncode)
+        process.communicate.return_value = (output, None)
+        return self.paperwork.check_history((process, "merged with origin/main"), 0.0)
+
+    def test_only_the_changes_own_errors_fail_and_mains_are_a_note(self):
+        standing = ("history errors already on abc -- reported, NOT failing this change; the landing "
+                    "check on abc owns them:\n  - [on abc] corrective client commit 1234abcd needs a "
+                    "tests/client-fixes.toml anchor row: fix(client): x\n")
+        own = "historical regression coverage is incomplete:\n  - client fix commit 99 is anchored more than once\n"
+        self.assertTrue(self.result(0, "history ok: 1 corrective commits\n").ok)
+        noted = self.result(0, standing + "history ok: 1 corrective commits\n")
+        self.assertTrue(noted.ok)
+        self.assertTrue(noted.warn)
+        self.assertIn("1234abcd", noted.detail)
+        failed = self.result(1, standing + own)
+        self.assertFalse(failed.ok)
+        self.assertIn("anchored more than once", failed.detail)
+        self.assertNotIn("1234abcd", failed.detail)
+
+    def test_paperwork_starts_the_audit_before_its_other_checks_and_reports_it(self):
+        source = (ROOT / "scripts/paperwork").read_text(encoding="utf-8")
+        main = source.split("def main(", 1)[1]
+        self.assertLess(main.index("history = start_history(args.merge_target)"), main.index("check_catalog()"))
+        self.assertIn("results.append(check_history(history, started))", main)
+        preflight = job(LANE, "preflight")
+        self.assertNotIn("history-check", preflight)
 
 
 if __name__ == "__main__":

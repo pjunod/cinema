@@ -221,11 +221,148 @@ fn clock_measurement(state: &AppState, enforced: bool) -> DeveloperEnableItem {
                      two consecutive rounds above {CLOCK_OFFSET_REFUSAL_MS} ms make /readyz \
                      answer 503. Startup is never refused. Now: {current}; \
                      plurx_cluster_clock_advisory_refusals_total counts what it would have \
-                     refused while off"
+                     refused while off. Independently of this switch, a cross-node adaptive \
+                     preparation grant always needs this same evidence when it is issued and \
+                     accepted; once accepted, only the local clock can close it. \
+                     plurx_cluster_clock_continuous_refusals_total counts both seams"
                 ),
             },
         ],
     }
+}
+
+/// Cross-node adaptive placement has no switch: a fresh peer quote is used
+/// whenever the create can prove its grant and the worker can admit it.
+/// Facts only, never a gate.
+async fn adaptive_remote_placement(state: &AppState) -> DeveloperEnableItem {
+    use crate::cluster_features::{count, count_window, Feature, Reason};
+    let policy = state.cluster.clock().check_evidence();
+    let mut admissions = vec![(
+        state.node_id.clone(),
+        crate::cluster_features::local_admission(state),
+    )];
+    admissions.extend(state.media_pool.peer_admissions().await);
+    let (resources_status, resources_evidence) = worker_resources_evidence(&admissions);
+    let reasons = Feature::RemotePlacement.reasons();
+    let window = reasons
+        .iter()
+        .map(|reason| (*reason, count_window(Feature::RemotePlacement, *reason)))
+        .collect::<Vec<_>>();
+    let placed_window = count_window(Feature::RemotePlacement, Reason::Placed);
+    let refused_window = window
+        .iter()
+        .filter(|(reason, _)| *reason != Reason::Placed)
+        .map(|(_, count)| count)
+        .sum::<u64>();
+    let describe = |counts: &[(Reason, u64)]| {
+        counts
+            .iter()
+            .map(|(reason, count)| format!("{} {count}", reason.label()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let since_start = reasons
+        .iter()
+        .map(|reason| (*reason, count(Feature::RemotePlacement, *reason)))
+        .collect::<Vec<_>>();
+    DeveloperEnableItem {
+        id: "adaptive_remote_placement",
+        title: "Cross-node adaptive placement",
+        enabled: None,
+        setting: None,
+        requirements: vec![
+            DeveloperRequirement {
+                id: "remote_grant_policy",
+                title: "Cluster clock admits a cross-node grant",
+                status: if policy.is_ok() {
+                    RequirementStatus::Met
+                } else {
+                    RequirementStatus::Unmet
+                },
+                evidence: match policy {
+                    Ok(()) => "Current evidence admits a grant: an adaptive create may be \
+                               prepared on a peer whose quote is fresh"
+                        .to_owned(),
+                    Err(cause) => format!(
+                        "Current evidence refuses a grant ({cause}): adaptive creates pass \
+                         over peer workers before Claim and place on this node or the next \
+                         candidate"
+                    ),
+                },
+            },
+            DeveloperRequirement {
+                id: "worker_resources",
+                title: "Worker resources",
+                status: resources_status,
+                evidence: resources_evidence,
+            },
+            DeveloperRequirement {
+                id: "remote_placements",
+                title: "Peer placement activity",
+                status: if placed_window == 0 && refused_window > 0 {
+                    RequirementStatus::Unmet
+                } else {
+                    RequirementStatus::Met
+                },
+                evidence: format!(
+                    "As coordinator, last hour: {}. Since this process started: {}. \
+                     plurx_adaptive_remote_placements_total and \
+                     plurx_cluster_feature_outcomes_total{{feature=\"remote_placement\"}} carry \
+                     these counts; the Cluster Features table lists each refusal's peer and \
+                     reason",
+                    describe(&window),
+                    describe(&since_start),
+                ),
+            },
+        ],
+    }
+}
+
+/// Met when every node that reports admission can admit; Unmet names each
+/// node that cannot and the ceilings it could not read.
+fn worker_resources_evidence(
+    admissions: &[(String, Option<crate::cluster_features::NodeAdmission>)],
+) -> (RequirementStatus, String) {
+    let mut cannot = Vec::new();
+    let mut can = Vec::new();
+    let mut silent = Vec::new();
+    for (node_id, admission) in admissions {
+        match admission {
+            Some(admission) if admission.can_admit => can.push(node_id.clone()),
+            Some(admission) if admission.unknown_dimensions.is_empty() => {
+                cannot.push(format!("{node_id} (resource ledger unreadable)"));
+            }
+            Some(admission) => cannot.push(format!(
+                "{node_id} ({} capacity unknown)",
+                admission.unknown_dimensions.join(", ")
+            )),
+            None => silent.push(node_id.clone()),
+        }
+    }
+    let mut evidence = Vec::new();
+    if !cannot.is_empty() {
+        evidence.push(format!(
+            "Cannot admit work, so placement passes them over: {}",
+            cannot.join("; ")
+        ));
+    }
+    if !can.is_empty() {
+        evidence.push(format!("Can admit: {}", can.join(", ")));
+    }
+    if !silent.is_empty() {
+        evidence.push(format!(
+            "No admission reported (older build or no resource ledger): {}",
+            silent.join(", ")
+        ));
+    }
+    let status = if !cannot.is_empty() {
+        RequirementStatus::Unmet
+    } else if can.is_empty() {
+        RequirementStatus::Unobservable
+    } else {
+        RequirementStatus::Met
+    };
+    (status, evidence.join(". "))
 }
 
 /// `POST /api/v1/developer/macos-video-processing/reprobe` — admin, bounded,
@@ -472,16 +609,6 @@ pub(crate) async fn readiness(
             .map(String::as_str),
         true,
     );
-    // Missing is off: the key's own contract, and what the queue worker and
-    // the serving path read. A `true` default here showed this card enabled
-    // on a node whose creates answered "shared preparation is disabled".
-    let content_analysis_on = plurx_core::store::stored_switch(
-        settings
-            .get(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE)
-            .map(String::as_str),
-        false,
-    );
-
     // Parsed exactly the way the engine parses it. That was the point when all
     // three sites compared the raw value — a row that trimmed on its own would
     // report the switch off while the engine kept falling back — and it is
@@ -602,6 +729,7 @@ pub(crate) async fn readiness(
                     jellyfin_standard_port(&state)],
             },
             clock_measurement(&state, clock_guard_enforced),
+            adaptive_remote_placement(&state).await,
             durable_cluster_work(&state).await,
             indexing_while_serving(&state).await,
             processed_dv_upgrade(&state).await,
@@ -644,16 +772,10 @@ pub(crate) async fn readiness(
             cluster_transport_recovery(&state).await,
             playback_control_protocol(control_advertised),
             prepared_quality_handoff(prepared_handoff_on),
-            content_analysis_repair(&state, content_analysis_on).await,
             live_hls_recovery(live_recovery_on),
             pgs_overlay(overlay_on),
             subtitle_stored_sources(stored_sources_on, &state.runtime_cache_dir),
-            subtitle_cluster_sources(
-                &state,
-                cluster_sources_on,
-                state.jobs.analysis_queue_enabled().await,
-            )
-            .await,
+            subtitle_cluster_sources(&state, cluster_sources_on).await,
             subtitle_backfill(&state, subtitle_backfill_on).await,
             chapter_thumbnails(&state).await,
             dolby_vision_convert(convert_on),
@@ -735,7 +857,7 @@ async fn output_preparation(
         Some(error) => format!("The job list could not be read: {error}"),
         None => format!(
             "Copy: {} queued, {} running. Encoded: {} queued, {} running. \
-              Settings → Jobs filtered by kind lists them; turning a kind off cancels its \
+              Activity › Work, filtered by kind, lists them; turning a kind off cancels its \
               queued rows within a minute (plurx_output_preparation_drained_total)",
             count_of(JobKind::CopyOutputPrepare, JobState::Queued),
             count_of(JobKind::CopyOutputPrepare, JobState::Running),
@@ -1406,11 +1528,7 @@ async fn indexing_while_serving(state: &AppState) -> DeveloperEnableItem {
 
 /// Readiness is a report about this node and the peers it can currently see.
 /// Saving either switch goes through Settings without consulting these rows.
-async fn subtitle_cluster_sources(
-    state: &AppState,
-    enabled: bool,
-    queue_enabled: bool,
-) -> DeveloperEnableItem {
+async fn subtitle_cluster_sources(state: &AppState, enabled: bool) -> DeveloperEnableItem {
     use crate::subtitle_ride_along::{free_space, local_filesystem};
 
     let root = crate::subtitle_source::store_root(&state.runtime_cache_dir);
@@ -1466,12 +1584,6 @@ async fn subtitle_cluster_sources(
         enabled: Some(enabled),
         setting: Some("subtitle_cluster_sources"),
         requirements: vec![
-            DeveloperRequirement {
-                id: "analysis_queue",
-                title: "Cluster analysis queue is enabled",
-                status: if queue_enabled { RequirementStatus::Met } else { RequirementStatus::Unmet },
-                evidence: format!("The cluster analysis scheduler currently reports {}.", if queue_enabled { "available" } else { "unavailable" }),
-            },
             DeveloperRequirement {
                 id: "schema_v47",
                 title: "Every voter runs schema 47",
@@ -1641,64 +1753,6 @@ fn android_display_mode_match(enabled: bool, events: &[PlaybackEvent]) -> Develo
                 |detail| format!("Latest bounded playback_display_mode detail: {detail}. This observation is advisory and never blocks enablement."),
             ),
         }],
-    }
-}
-
-async fn content_analysis_repair(state: &AppState, enabled: bool) -> DeveloperEnableItem {
-    let tools_ready =
-        state.system.ffmpeg_version.is_some() && state.system.ffprobe_build_digest.is_some();
-    let queue = state.store.analysis_status_summary().await;
-    let queue_status = if queue.is_ok() {
-        RequirementStatus::Met
-    } else {
-        RequirementStatus::Unmet
-    };
-    let queue_evidence = match queue {
-        Ok(summary) => format!(
-            "The durable analysis store responded: {} running, {} queued, {} recent failures.",
-            summary.running, summary.queued, summary.attention
-        ),
-        Err(error) => format!("The durable analysis store could not be read: {error}"),
-    };
-    DeveloperEnableItem {
-        id: "content_analysis_repair",
-        title: "Enable durable selected-video analysis",
-        enabled: Some(enabled),
-        setting: Some("vod_index_cluster_cache"),
-        requirements: vec![
-            DeveloperRequirement {
-                id: "media_tools",
-                title: "Measured FFmpeg and FFprobe",
-                status: if tools_ready {
-                    RequirementStatus::Met
-                } else {
-                    RequirementStatus::Unmet
-                },
-                evidence: if tools_ready {
-                    "This node measured both media executables at startup; selected-stream probes and index passes can use the recorded binaries.".to_owned()
-                } else {
-                    "This node did not record both an FFmpeg version and an FFprobe build digest at startup.".to_owned()
-                },
-            },
-            DeveloperRequirement {
-                id: "durable_queue",
-                title: "Durable analysis authority",
-                status: queue_status,
-                evidence: queue_evidence,
-            },
-            DeveloperRequirement {
-                id: "source_fencing",
-                title: "Held-source fencing and bounded diagnostics",
-                status: RequirementStatus::Met,
-                evidence: "This build binds the metadata probe and index pass to one held source, stores typed diagnostics with the fenced transition, and uses a fixed retry deadline.".to_owned(),
-            },
-            DeveloperRequirement {
-                id: "compatibility_inventory",
-                title: "Successful-file timing sample",
-                status: RequirementStatus::Unobservable,
-                evidence: "The bounded successful-index timing inventory is an operator rollout receipt; the daemon does not receive that artifact. Enabling remains available without it.".to_owned(),
-            },
-        ],
     }
 }
 
@@ -2000,7 +2054,11 @@ async fn dolby_vision_fel_reencode(
             .map_err(|error| error.to_string());
         let facts = state.transcode.live_reconstruction_facts().await;
         let counts = match &tools {
-            Ok(Some(tools)) => match state.transcode.fel_identity(&tools.backend_digest()).await {
+            Ok(Some(tools)) => match state
+                .transcode
+                .fel_identity(&tools.fel_reconstruction_identity())
+                .await
+            {
                 Ok(identity) => state
                     .store
                     .dv_fel_verdict_counts(&identity)
@@ -2210,6 +2268,7 @@ fn dolby_vision_refit_items(
 }
 
 /// What this node knows about the per-title FEL qualification.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone)]
 #[cfg(any(target_os = "linux", test))]
 struct FelQualityFacts {

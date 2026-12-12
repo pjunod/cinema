@@ -21,7 +21,16 @@ Deploy the store guard with the existing scanner first. Verify that every
 eligible title worker runs the guard before deploying a scanner change.
 Advance `TITLE_SCANNER_GENERATION` when changing scanner releases and verify
 that the eligible workers for that release report the same title scanner
-digest. Existing jobs can drain against their exact bound revisions.
+digest. A source change that keeps the generation strands every title still
+bound to the old digest: no worker may rebind it and its queued scan waits for
+an executable no node has (66 titles after #2024). `TITLE_SCANNER_SOURCE_HISTORY`
+holds one reviewed source hash per generation, so a re-pin must append and
+advance together. List the old digest in `TITLE_SCANNER_PREDECESSORS` when its
+complete results still hold, so they carry forward instead of being read again.
+Existing jobs can drain against their exact bound revisions. Upgrade every
+node that serves playback with the advance: once a title is bound at the new
+generation, a viewer or FEL requalification on an older node is refused, so
+that node's viewers lose title-scan priority until it upgrades.
 Workers from before the guard skip fresh reads with a retained aggregate
 because their reuse logic cannot distinguish it from a current result.
 
@@ -79,9 +88,13 @@ It runs two ways, with one aggregate:
   - a demand another scanner's job is working on is left to that job.
 
   The demand stays open; the title job finds that generation's aggregate
-  stored and settles without reading the file (and qualifies a FEL title). A
-  fresh title's job waits up to an hour for the node-local pass that reads it
-  anyway.
+  stored and settles without reading the file (and qualifies a FEL title).
+  While a fragment-index pass for the same source is due or running, the
+  maintenance walk does not start a standalone scan of that title: the pass
+  reads the file anyway, and a second whole read from shared storage would
+  only compete with it. A pass in retry backoff, one whose owner's lease
+  lapsed, a submitted pass and a pass queued for a day do not hold the scan
+  back. A viewer's demand never waits for the pass.
 
 A standalone scan reads through the budgeted source bridge, and a failed read
 there means the scanner saw truncated input, so no aggregate from that run is
@@ -135,10 +148,43 @@ foreground sharing permission, physical pause and freshness fences. Expired
 playback interest returns the task to maintenance. Ordinary complete-title
 scans retain their idle-node admission and index-read reuse.
 
+## Viewer demand parks a running scan
+
+A complete-title scan keeps its whole aggregate inside the scanner, so it cannot
+checkpoint, and a cancelled attempt starts again from byte 0. Foreground demand
+for the CPU therefore parks a running scan instead of cancelling it. That demand
+is a waiting live start or other capacity in use.
+
+When parked:
+- The owner SIGSTOPs the scanner's process group. Once the stop is verified it
+  gives its CPU permit back to the viewer, and then the source slot.
+- It keeps the heavy lane, its restart admission, job fence and lease. Holding
+  the lane means no other background job starts into the capacity lent to the
+  viewer, so the parked scan resumes first and at most one stopped scanner
+  stays resident.
+- Parked time earns active-time credit, so a long evening of playback does not
+  spend the scan's wall budget.
+
+The owner resumes the same process once the node is idle. It reacquires its CPU
+bundle first, then validates the source and reacquires the slot. If the CPU is
+taken again first, it stays stopped without touching the Store or the source.
+
+These still cancel and reap as before:
+- an upgrade's background pause;
+- a viewer's pending qualification or caption speech, which need the heavy lane
+  the scan holds;
+- shutdown;
+- an exhausted pause budget;
+- a stop that is not verified within 5 s (a thread blocked in an NFS read).
+
+A scan whose title-lane turn is preempted (a probe, another title's viewer, or
+its own promotion to a playback turn) also still yields through cancellation.
+Its distinct yield code says which.
+
 A pending qualification posts a distinct bounded heavy-lane request. Ordinary
-indexing and maintenance yield through their existing cancellation paths even
-when native/copy playback holds no encoder permit. This signal does not preempt
-a running qualification or speech task. Cancellation removes the request, and
+indexing and maintenance title scans yield through their existing cancellation
+paths even when native/copy playback holds no encoder permit.
+This signal does not preempt a running qualification or speech task. Cancellation removes the request, and
 dispatch revalidates the exact viewer interest after the handoff before claiming
 work. No CPU, GPU or source capacity is discounted while the prior owner exits.
 

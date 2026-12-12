@@ -58,30 +58,15 @@ impl crate::cluster::migration::StartupClockObserver for SingletonObserver {
     }
 }
 
-fn addresses() -> Vec<std::net::SocketAddr> {
-    let held: Vec<_> = (0..3)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("reserve owned fixture port"))
-        .collect();
-    held.iter()
-        .map(|listener| listener.local_addr().expect("owned port"))
-        .collect()
-}
-
 #[allow(clippy::too_many_lines)]
 async fn directory_invalidation_fixture() {
     use crate::cluster::migration::select_daemon_store_observing;
-    use crate::config::Config;
 
     let root = tempfile::tempdir().expect("leader root");
-    let ports = addresses();
-    let mut config = Config::default();
-    config.storage.data_dir = root.path().into();
-    config.server.bind = ports[0];
-    config.cluster.raft_bind = ports[1];
-    config.cluster.api_bind = ports[2];
-    config.cluster.advertise_host = "localhost".into();
-    config.cluster.join_url = format!("http://{}", ports[0]);
-    config.cluster.artwork_url = config.cluster.join_url.clone();
+    // The leader's voter serves on sockets the config already owns, so no
+    // other socket can take its ports before it binds them.
+    let (config, _http_origin) =
+        crate::cluster::membership::tests::owned_singleton_config(root.path());
     drop(crate::store::SqliteStore::open(&root.path().join("plurx.db")).expect("source schema"));
     let selected = Box::pin(select_daemon_store_observing(
         &config,
@@ -219,7 +204,16 @@ async fn directory_invalidation_fixture() {
         .await
         .expect("owned join token");
     let learner_root = tempfile::tempdir().expect("learner root");
-    let learner_ports = addresses();
+    // The learner starts directly on sockets this test already holds, so no
+    // other socket can take its ports before it serves.
+    let learner_http = std::net::TcpListener::bind("127.0.0.1:0").expect("learner HTTP origin");
+    let learner_raft = std::net::TcpListener::bind("127.0.0.1:0").expect("learner Raft port");
+    let learner_api = std::net::TcpListener::bind("127.0.0.1:0").expect("learner API port");
+    let learner_ports = [
+        learner_http.local_addr().expect("learner HTTP address"),
+        learner_raft.local_addr().expect("learner Raft address"),
+        learner_api.local_addr().expect("learner API address"),
+    ];
     let learner_id = uuid::Uuid::new_v4().to_string();
     let (protocol_min, protocol_max) = manager.active_protocol_range().await.expect("range");
     manager
@@ -259,6 +253,71 @@ async fn directory_invalidation_fixture() {
         raft_address: learner_ports[1].to_string(),
         api_address: learner_ports[2].to_string(),
     };
+    #[cfg(target_os = "linux")]
+    {
+        let original = selected
+            .store
+            .local_dvr_trial_exclusion(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+            .expect("leader-consistent capture census")
+            .expect("the original singleton trial owns the membership exclusion");
+        let invalidation = original.invalidation();
+        let before = leader.local_metrics.membership_snapshot();
+        assert!(before.running && before.committed && original.is_current());
+        assert_eq!(before.members, BTreeSet::from([leader.local.raft_id]));
+        assert_eq!(before.members, before.voters);
+
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true) // The isolated fixture uses its own auto certificate.
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("fixture membership client")
+            .post(format!(
+                "https://{}/cluster/add_learner/sqlite",
+                leader.local.api_address
+            ))
+            .header("X-API-SECRET", &leader.secrets.api)
+            .json(&serde_json::json!({
+                "node_id": local.raft_id,
+                "addr_api": local.api_address,
+                "addr_raft": local.raft_address
+            }))
+            .send()
+            .await
+            .expect("actual authenticated learner request");
+        let status = response.status();
+        let error: hiqlite::Error = response.json().await.expect("typed Hiqlite response");
+        assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{error}");
+        assert!(
+            matches!(&error, hiqlite::Error::RequestNotDispatched(reason)
+                if reason.as_ref() == "local playback still owns membership exclusion"),
+            "{error}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), invalidation.changed())
+            .await
+            .expect("the refused proposal signals the original trial");
+        assert!(!original.is_current());
+
+        let key = crate::store::keys::DVR_ENABLED;
+        selected
+            .store
+            .put_settings(&[(key, "true")])
+            .await
+            .expect("ordinary quorum write while the original still holds exclusion");
+        assert_eq!(
+            selected
+                .store
+                .get_setting(key)
+                .await
+                .expect("read quorum write"),
+            Some("true".to_owned())
+        );
+        assert_eq!(leader.local_metrics.membership_snapshot(), before);
+        drop(original);
+    }
+    // Startup retries the same real learner admission after the original
+    // exclusion is released, with the staged raft id and both exact endpoints.
     let learner_client = Box::pin(tokio::time::timeout(
         Duration::from_secs(45),
         Box::pin(hiqlite::start_node_for_clock_observation(
@@ -267,6 +326,10 @@ async fn directory_invalidation_fixture() {
                 nodes: vec![Node::from(&leader.local), Node::from(&local)],
                 listen_addr_api: Cow::Borrowed("127.0.0.1"),
                 listen_addr_raft: Cow::Borrowed("127.0.0.1"),
+                listeners: Some(hiqlite::NodeListeners {
+                    raft: learner_raft,
+                    api: learner_api,
+                }),
                 data_dir: Cow::Owned(learner_root.path().to_string_lossy().into_owned()),
                 filename_db: Cow::Borrowed("directory-test.db"),
                 secret_raft: leader.secrets.raft.clone(),

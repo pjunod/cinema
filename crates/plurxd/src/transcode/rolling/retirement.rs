@@ -46,12 +46,12 @@ async fn settle_exact_published_child(
     }
     tokio::time::timeout(
         PREPUBLICATION_REAP_ATTEMPT_TIMEOUT,
-        child.wait_for_terminal(),
+        child.wait_for_settlement(),
     )
     .await
     .map_err(|_| {
         format!(
-            "producer attempt {producer_attempt} reap exceeded {:?}",
+            "producer attempt {producer_attempt} task settlement exceeded {:?}",
             PREPUBLICATION_REAP_ATTEMPT_TIMEOUT
         )
     })?
@@ -81,7 +81,9 @@ async fn settle_exact_published_child(
 /// must not publish `Session::fail`, clear the compatibility catalog or scratch
 /// directory, or send actor/session End: playlist/init/segment objects already
 /// admitted from this generation remain legitimate. Admission capacity is
-/// released only after this task confirms the exact supervised child reaped.
+/// released only after this task confirms the exact supervised child reaped
+/// AND joins its actual supervisor/diagnostic drain. Neither fact proves a
+/// descendant containment boundary for the adaptive physical ledger.
 async fn own_published_attempt_cleanup(
     session: Arc<Session>,
     producer_attempt: u64,
@@ -361,15 +363,223 @@ pub(super) struct RetiredPresentation {
     pub(super) serve_until: Instant,
 }
 
-pub(super) type RetiredPresentations = Arc<Mutex<HashMap<String, RetiredPresentation>>>;
+pub(super) type RetiredPresentations =
+    Arc<Mutex<std::collections::BTreeMap<String, RetiredPresentation>>>;
+
+/// A terminal selector keeps the original native operation and the original
+/// control task join together after every rich Session alias has gone away.
+#[cfg(target_os = "linux")]
+pub(super) struct SelectedCopyTerminalTicket {
+    pub(super) playback_lane: Option<crate::admission::ProtectedPlaybackLane>,
+    pub(super) quota: Option<crate::playback_cache::FiniteCacheReservation>,
+    pub(super) native: plurx_core::adaptive_resources::runtime::copy_vod::CopyCloseTicket,
+    pub(super) actor: Option<crate::playback_control::RollingControlActorJoin>,
+}
+
+#[cfg(target_os = "linux")]
+struct SelectedRetiredCloseAttempt(Arc<Session>);
+
+#[cfg(target_os = "linux")]
+impl Drop for SelectedRetiredCloseAttempt {
+    fn drop(&mut self) {
+        self.0.scratch_cleanup_started.store(false, Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn close_expired_selected_presentation(
+    presentations: &RetiredPresentations,
+    session_id: &str,
+    retired: &RetiredPresentation,
+) -> Result<bool, String> {
+    if retired
+        .session
+        .scratch_cleanup_started
+        .compare_exchange(false, true, AcqRel, Acquire)
+        .is_err()
+    {
+        return Ok(false);
+    }
+    // This guard also restores retry eligibility when the original grace
+    // waiter or the reap pass is cancelled during an uncertain native close.
+    let _attempt = SelectedRetiredCloseAttempt(Arc::clone(&retired.session));
+    prepare_selected_copy_close(&retired.session).await?;
+    park_selected_copy_ticket(&retired.session).await?;
+    let mut entries = presentations.lock().await;
+    if entries.get(session_id).is_some_and(|current| {
+        current.producer_attempt == retired.producer_attempt
+            && Arc::ptr_eq(&current.session, &retired.session)
+    }) {
+        entries.remove(session_id);
+    }
+    Ok(true)
+}
+
+/// The ordinary reap pass resumes one expired original retirement entry.
+/// It creates no new cleanup task and retains the same native owner on every
+/// uncertain result.
+#[cfg(target_os = "linux")]
+pub(super) async fn reconcile_expired_selected_copy_presentation(
+    presentations: &RetiredPresentations,
+) {
+    let candidate = {
+        let entries = presentations.lock().await;
+        entries
+            .iter()
+            .find(|(_, retired)| {
+                retired.session.selected_core_copy
+                    && Instant::now()
+                        >= retired
+                            .session
+                            .retired_release
+                            .deadline()
+                            .unwrap_or(retired.serve_until)
+                    && !retired.session.scratch_cleanup_started.load(Acquire)
+            })
+            .map(|(id, retired)| (id.clone(), retired.clone()))
+    };
+    let Some((session_id, retired)) = candidate else {
+        return;
+    };
+    if let Err(error) =
+        close_expired_selected_presentation(presentations, &session_id, &retired).await
+    {
+        tracing::debug!(target: "plurxd::transcode", %error,
+            "selected copy original retirement remains held for the next reap pass");
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct RollingRetirementContext {
     pub(super) sessions: Weak<Mutex<HashMap<String, Arc<Session>>>>,
-    pub(super) retired_presentations: Weak<Mutex<HashMap<String, RetiredPresentation>>>,
+    pub(super) retired_presentations:
+        Weak<Mutex<std::collections::BTreeMap<String, RetiredPresentation>>>,
+    #[cfg(target_os = "linux")]
+    pub(super) retired_copy_tickets:
+        Weak<std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, SelectedCopyTerminalTicket>>>,
     pub(super) active_session_count: Arc<AtomicUsize>,
     pub(super) store: Arc<dyn Store>,
     pub(super) recent_marker_ambiguities: RecentMarkerAmbiguities,
+    pub(super) terminal_producer_failures: Arc<TerminalProducerFailures>,
+    /// A verdict is only taken while this node holds serving authority: a
+    /// producer that died with it is the node loss a takeover exists for.
+    pub(super) serving_authority: crate::serving_fence::ServingAuthority,
+}
+
+/// How long a terminal producer verdict waits for the owner's lease loop
+/// once its worker has retired. The lease loop refreshes a verdict while the
+/// worker is still renewable (it keeps renewing the route meanwhile, and the
+/// retirement after a failure can take a slow close), so the clock starts,
+/// within one lease interval, at retirement: the route's last renewal. Its
+/// lease runs out within one `LEASE_TTL` of that, after which the verdict can
+/// no longer act and is only memory.
+const TERMINAL_PRODUCER_FAILURE_TTL: Duration = Duration::from_secs(60);
+const MAX_TERMINAL_PRODUCER_FAILURES: usize = 4_096;
+
+/// Rolling generations whose producer failed for good while this owner was
+/// alive and serving, keyed by the durable route generation (incarnation and
+/// owner epoch) they served.
+///
+/// The durable route outlives its worker on purpose. When a worker vanishes
+/// (a restart, a lease that went ambiguous, a serving fence), the lease loop
+/// leaves a takeover-eligible route active until its lease runs out, so a
+/// surviving node can adopt the immutable recipe. That is the right answer
+/// for node loss, and the wrong one here: this owner is alive and has failed
+/// the generation itself. The owner never takes over its own route, and a
+/// peer claims one only when the media pool picks it, so the route sat in
+/// owner transition and every request answered a retryable 503 (Hisense U7,
+/// 2026-12-08). Ending the route instead answers a clean 410, and the
+/// client's fresh create is placed again from scratch, which is also what
+/// gives a node-local failure (a startup deadline, a lost hardware slot,
+/// short capacity) a chance on another node. This ledger is the fact the
+/// lease loop was missing: why the worker is gone. It is process-local, so
+/// a restart forgets it and the route goes back to the node-loss path, which
+/// is what a restart is; for the same reason it stops taking and answering
+/// verdicts once the process begins to drain ([`Self::begin_drain`]).
+#[derive(Default)]
+pub(crate) struct TerminalProducerFailures {
+    entries: std::sync::Mutex<HashMap<String, (i64, Instant)>>,
+    draining: AtomicBool,
+}
+
+impl TerminalProducerFailures {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, (i64, Instant)>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn record(&self, incarnation_id: &str, owner_epoch: i64) {
+        let mut entries = self.entries();
+        // Checked under the lock `begin_drain` clears through, so a verdict
+        // is either refused here or cleared there.
+        if self.draining.load(Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        entries.retain(|_, (_, at)| now.duration_since(*at) < TERMINAL_PRODUCER_FAILURE_TTL);
+        if entries.len() >= MAX_TERMINAL_PRODUCER_FAILURES && !entries.contains_key(incarnation_id)
+        {
+            // Forgetting a verdict only returns that route to the node-loss
+            // path it had before this ledger existed.
+            return;
+        }
+        entries.insert(incarnation_id.to_owned(), (owner_epoch, now));
+    }
+
+    /// Every unexpired verdict, as incarnation to owner epoch.
+    pub(crate) fn snapshot(&self) -> HashMap<String, i64> {
+        let entries = self.entries();
+        if self.draining.load(Acquire) {
+            return HashMap::new();
+        }
+        let now = Instant::now();
+        entries
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) < TERMINAL_PRODUCER_FAILURE_TTL)
+            .map(|(incarnation_id, (owner_epoch, _))| (incarnation_id.clone(), *owner_epoch))
+            .collect()
+    }
+
+    pub(crate) fn matches(&self, incarnation_id: &str, owner_epoch: i64) -> bool {
+        let entries = self.entries();
+        !self.draining.load(Acquire)
+            && entries.get(incarnation_id).is_some_and(|(epoch, at)| {
+                *epoch == owner_epoch && at.elapsed() < TERMINAL_PRODUCER_FAILURE_TTL
+            })
+    }
+
+    /// The worker behind this verdict is still renewable, so the route is
+    /// still being renewed and the verdict's clock has not started.
+    pub(crate) fn refresh(&self, incarnation_id: &str, owner_epoch: i64) {
+        let mut entries = self.entries();
+        if let Some((epoch, at)) = entries.get_mut(incarnation_id) {
+            if *epoch == owner_epoch && at.elapsed() < TERMINAL_PRODUCER_FAILURE_TTL {
+                *at = Instant::now();
+            }
+        }
+    }
+
+    /// The process has begun to drain. Its producers die with it, and every
+    /// route it owns is now the node loss a takeover exists for: forget the
+    /// verdicts already taken and refuse new ones.
+    pub(crate) fn begin_drain(&self) {
+        let mut entries = self.entries();
+        self.draining.store(true, Release);
+        entries.clear();
+    }
+
+    /// The route this verdict names is settled (ended, gone, or owned by a
+    /// newer epoch); nothing is left for the verdict to do.
+    pub(crate) fn settle(&self, incarnation_id: &str, owner_epoch: i64) {
+        let mut entries = self.entries();
+        if entries
+            .get(incarnation_id)
+            .is_some_and(|(epoch, _)| *epoch == owner_epoch)
+        {
+            entries.remove(incarnation_id);
+        }
+    }
 }
 
 impl RollingRetirementTicket {
@@ -387,10 +597,13 @@ pub(super) fn spawn_rolling_scratch_cleanup_owner(session_id: String, session: &
     let Some(directory) = session.backing.writer_directory() else {
         return;
     };
-    if session
-        .scratch_cleanup_started
-        .compare_exchange(false, true, AcqRel, Acquire)
-        .is_err()
+    // The selected core copy's output is its owner's charged inventory; a
+    // pathname sweep here would bypass that owner.
+    if session.selected_core_copy
+        || session
+            .scratch_cleanup_started
+            .compare_exchange(false, true, AcqRel, Acquire)
+            .is_err()
     {
         return;
     }
@@ -415,6 +628,8 @@ pub(super) fn spawn_rolling_scratch_cleanup_owner(session_id: String, session: &
                     owned.live_bytes.store(0, Release);
                     owned.retention_garbage_bytes.store(0, Release);
                     settle_rolling_scratch_release(&owned);
+                    #[cfg(target_os = "linux")]
+                    owned.settle_playback_lane();
                     tracing::debug!(
                         target: "plurxd::transcode",
                         session = %session_log_id(&session_id),
@@ -461,104 +676,137 @@ pub(super) fn spawn_retired_presentation_cleanup_owner(
     session_id: String,
     retired: RetiredPresentation,
 ) {
-    let Some(directory) = retired
-        .session
-        .backing
-        .writer_directory()
-        .map(std::path::Path::to_path_buf)
-    else {
+    tokio::spawn(run_retired_presentation_cleanup_owner(
+        retired_presentations,
+        session_id,
+        retired,
+    ));
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn retired_presentation_cleanup_frame_bytes() -> usize {
+    fn future_bytes<F: std::future::Future<Output = ()>>(
+        _: impl Fn(RetiredPresentations, String, RetiredPresentation) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+    future_bytes(run_retired_presentation_cleanup_owner)
+}
+
+async fn run_retired_presentation_cleanup_owner(
+    retired_presentations: RetiredPresentations,
+    session_id: String,
+    retired: RetiredPresentation,
+) {
+    // Sleep on the shared promise, not on a value captured at spawn: an
+    // exact same-viewer release can pull it in while this task waits, and
+    // a deadline nobody can wake is a deadline that never moves. The
+    // promise can only shorten, so re-reading it is monotone and the loop
+    // terminates.
+    loop {
+        let until = retired
+            .session
+            .retired_release
+            .deadline()
+            .unwrap_or(retired.serve_until);
+        // Register before the re-read, or a shorten between them is a
+        // lost wakeup.
+        let woken = retired.session.retired_release.wake.notified();
+        if Instant::now() >= until {
+            break;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(until)) => {}
+            () = woken => {}
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if retired.session.selected_core_copy {
+        loop {
+            match close_expired_selected_presentation(&retired_presentations, &session_id, &retired)
+                .await
+            {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => tracing::warn!(target: "plurxd::transcode", %error,
+                        "selected copy original retirement remains held for retry"),
+            }
+            // This is the original promise owner, which must keep the
+            // rich Session reachable even if its session-id row is later
+            // superseded. The reap pass shares this exact close phase;
+            // the CAS guard prevents simultaneous native work.
+            tokio::time::sleep(PREPUBLICATION_REAP_RETRY).await;
+        }
+    }
+    let Some(directory) = retired.session.backing.writer_directory() else {
         return;
     };
-    tokio::spawn(async move {
-        // Sleep on the shared promise, not on a value captured at spawn: an
-        // exact same-viewer release can pull it in while this task waits, and
-        // a deadline nobody can wake is a deadline that never moves. The
-        // promise can only shorten, so re-reading it is monotone and the loop
-        // terminates.
-        loop {
-            let until = retired
-                .session
-                .retired_release
-                .deadline()
-                .unwrap_or(retired.serve_until);
-            // Register before the re-read, or a shorten between them is a
-            // lost wakeup.
-            let woken = retired.session.retired_release.wake.notified();
-            if Instant::now() >= until {
-                break;
+    if retired
+        .session
+        .scratch_cleanup_started
+        .compare_exchange(false, true, AcqRel, Acquire)
+        .is_err()
+    {
+        return;
+    }
+    begin_rolling_scratch_release(&retired.session);
+    retired.session.hooks.get().before_scratch_cleanup().await;
+    let mut attempt = 0_u64;
+    loop {
+        attempt = attempt.saturating_add(1);
+        // Exactness governs the *map entry*, not the directory: `dir` is
+        // this incarnation's own `w-{uuid}` and is shared with nothing.
+        // A session id can be reused, so the map row can be overwritten
+        // by a successor while this owner is still retrying a failing
+        // unlink -- and returning here would abandon a charged ledger
+        // entry whose last `Arc<Session>` is about to drop, leaving bytes
+        // charged for the life of the process with nobody able to
+        // release them. Clean our own directory either way.
+        let exact = retired_presentations
+            .lock()
+            .await
+            .get(&session_id)
+            .is_some_and(|current| {
+                current.producer_attempt == retired.producer_attempt
+                    && Arc::ptr_eq(&current.session, &retired.session)
+            });
+        let cleanup = tokio::time::timeout(ROLLING_SCRATCH_CLEANUP_ATTEMPT, async {
+            clear_session_dir(directory).await?;
+            match tokio::fs::remove_dir_all(directory).await {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
             }
-            tokio::select! {
-                () = tokio::time::sleep_until(tokio::time::Instant::from_std(until)) => {}
-                () = woken => {}
+        })
+        .await;
+        if matches!(cleanup, Ok(Ok(()))) {
+            let mut presentations = retired_presentations.lock().await;
+            if presentations.get(&session_id).is_some_and(|current| {
+                current.producer_attempt == retired.producer_attempt
+                    && Arc::ptr_eq(&current.session, &retired.session)
+            }) {
+                presentations.remove(&session_id);
             }
-        }
-        if retired
-            .session
-            .scratch_cleanup_started
-            .compare_exchange(false, true, AcqRel, Acquire)
-            .is_err()
-        {
+            retired.session.live_bytes.store(0, Release);
+            retired.session.retention_garbage_bytes.store(0, Release);
+            drop(presentations);
+            // The names are gone. Anything an accepted read still holds
+            // open keeps its own charge; the rest is released once, and
+            // a duplicate completion finds nothing left to subtract.
+            settle_rolling_scratch_release(&retired.session);
             return;
         }
-        begin_rolling_scratch_release(&retired.session);
-        retired.session.hooks.get().before_scratch_cleanup().await;
-        let mut attempt = 0_u64;
-        loop {
-            attempt = attempt.saturating_add(1);
-            // Exactness governs the *map entry*, not the directory: `dir` is
-            // this incarnation's own `w-{uuid}` and is shared with nothing.
-            // A session id can be reused, so the map row can be overwritten
-            // by a successor while this owner is still retrying a failing
-            // unlink -- and returning here would abandon a charged ledger
-            // entry whose last `Arc<Session>` is about to drop, leaving bytes
-            // charged for the life of the process with nobody able to
-            // release them. Clean our own directory either way.
-            let exact = retired_presentations
-                .lock()
-                .await
-                .get(&session_id)
-                .is_some_and(|current| {
-                    current.producer_attempt == retired.producer_attempt
-                        && Arc::ptr_eq(&current.session, &retired.session)
-                });
-            let cleanup = tokio::time::timeout(ROLLING_SCRATCH_CLEANUP_ATTEMPT, async {
-                clear_session_dir(&directory).await?;
-                match tokio::fs::remove_dir_all(&directory).await {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(error),
-                }
-            })
-            .await;
-            if matches!(cleanup, Ok(Ok(()))) {
-                let mut presentations = retired_presentations.lock().await;
-                if presentations.get(&session_id).is_some_and(|current| {
-                    current.producer_attempt == retired.producer_attempt
-                        && Arc::ptr_eq(&current.session, &retired.session)
-                }) {
-                    presentations.remove(&session_id);
-                }
-                retired.session.live_bytes.store(0, Release);
-                retired.session.retention_garbage_bytes.store(0, Release);
-                drop(presentations);
-                // The names are gone. Anything an accepted read still holds
-                // open keeps its own charge; the rest is released once, and
-                // a duplicate completion finds nothing left to subtract.
-                settle_rolling_scratch_release(&retired.session);
-                return;
-            }
-            hold_rolling_scratch_charge(&retired.session, "unlink_failed");
-            tracing::warn!(
-                target: "plurxd::transcode",
-                session = %session_log_id(&session_id),
-                path = %directory.display(),
-                attempt,
-                superseded = !exact,
-                "retired rolling object cleanup failed; promises remain charged for retry"
-            );
-            tokio::time::sleep(ROLLING_SCRATCH_CLEANUP_RETRY).await;
-        }
-    });
+        hold_rolling_scratch_charge(&retired.session, "unlink_failed");
+        tracing::warn!(
+            target: "plurxd::transcode",
+            session = %session_log_id(&session_id),
+            path = %directory.display(),
+            attempt,
+            superseded = !exact,
+            "retired rolling object cleanup failed; promises remain charged for retry"
+        );
+        tokio::time::sleep(ROLLING_SCRATCH_CLEANUP_RETRY).await;
+    }
 }
 
 /// Convert this incarnation's producer reservation into its measured retained
@@ -706,14 +954,128 @@ async fn finish_rolling_retirement_after_reap(session: &Session) {
     session.prepublication_cleanup_active.store(false, Release);
 }
 
-async fn finish_prepublication_cleanup_after_reap(session: &Arc<Session>) {
+#[cfg(target_os = "linux")]
+async fn prepare_selected_copy_close(session: &Session) -> Result<(), String> {
+    if session.core_copy_close.lock().await.is_some() {
+        return Ok(());
+    }
+    let mut selected = session.core_copy.lock().await;
+    let owner = selected
+        .as_mut()
+        .ok_or("selected copy original owner is absent")?;
+    let deadline = std::time::Instant::now() + ROLLING_SCRATCH_WRITER_SETTLE;
+    let ticket = owner
+        .prepare_retirement(true, deadline)
+        .await
+        .map_err(|error| format!("closing selected copy native graph: {error}"))?;
+    *session.core_copy_close.lock().await = Some(ticket);
+    // The original native graph is closed, but this rich owner and the
+    // Session's application lease remain charged until actual Arc drain.
+    drop(selected.take());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn stop_selected_copy_producer(session: &Session) -> Result<(), String> {
+    let mut selected = session.core_copy.lock().await;
+    let owner = selected
+        .as_mut()
+        .ok_or("selected copy original owner is absent")?;
+    owner
+        .stop_producer(true)
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("joining selected copy producer: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+async fn park_selected_copy_ticket(session: &Session) -> Result<(), String> {
+    let tickets = session
+        .retirement_context
+        .as_ref()
+        .and_then(|context| context.retired_copy_tickets.upgrade())
+        .ok_or("selected copy compact retirement registry is unavailable")?;
+    {
+        let book = tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if book.contains_key(&session.response_incarnation) {
+            return Ok(());
+        }
+        if book.len() >= 1024 {
+            return Err("selected copy compact retirement registry is full".into());
+        }
+    }
+    // Keep the SAME original close slot through the synchronous book decision.
+    // Rejection restores both selectors before any subsequent await; a dropped
+    // waiter cannot lose the native ticket while retaining only a quota pin.
+    let mut held = session.core_copy_close.lock().await;
+    let native = held
+        .take()
+        .ok_or("selected copy native close ticket is absent")?;
+    let quota = session
+        .core_copy_quota
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let original = SelectedCopyTerminalTicket {
+        playback_lane: session
+            .playback_lane
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+        native,
+        quota,
+        actor: Some(session.control.original_actor_join()),
+    };
+    let rejected = {
+        let mut book = tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if book.len() >= 1024 || book.contains_key(&session.response_incarnation) {
+            Some(original)
+        } else {
+            book.insert(session.response_incarnation, original);
+            None
+        }
+    };
+    if let Some(SelectedCopyTerminalTicket {
+        playback_lane,
+        native,
+        quota,
+        actor: _,
+    }) = rejected
+    {
+        *held = Some(native);
+        *session
+            .playback_lane
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = playback_lane;
+        *session
+            .core_copy_quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = quota;
+        return Err("selected copy compact retirement registry cannot accept this ticket".into());
+    }
+    Ok(())
+}
+
+async fn finish_prepublication_cleanup_after_reap(session: &Arc<Session>) -> Result<(), String> {
     finish_rolling_retirement_after_reap(session).await;
+    #[cfg(target_os = "linux")]
+    if session.selected_core_copy {
+        // A full compact book is an uncertain handoff, not completed cleanup.
+        // The original prepublication owner keeps this same Session and ticket
+        // alive, then retries on its existing cadence.
+        park_selected_copy_ticket(session).await?;
+    }
     if !session.is_cached() {
         spawn_rolling_scratch_cleanup_owner("unregistered-prepublication".to_owned(), session);
     }
     if session.control.end().await.is_err() {
         session.control.fence_unavailable();
     }
+    Ok(())
 }
 
 /// One detached cleanup owner survives cancellation of whichever request,
@@ -735,11 +1097,31 @@ async fn own_prepublication_cleanup(
         // this lock would block the global reaper and every explicit stop.
         let cleanup = {
             let _transition = session.child_transition.lock().await;
-            let cleanup = terminate_current_prepublication_child(&session).await;
-            if cleanup.is_ok() {
-                finish_prepublication_cleanup_after_reap(&session).await;
-                session.prepublication_cleanup_active.store(false, Release);
+            #[cfg(target_os = "linux")]
+            if session.selected_core_copy {
+                prepare_selected_copy_close(&session).await
+            } else {
+                terminate_current_prepublication_child(&session).await
             }
+            #[cfg(not(target_os = "linux"))]
+            {
+                terminate_current_prepublication_child(&session).await
+            }
+        };
+        let cleanup = if cleanup.is_ok() {
+            let deadline = tokio::time::Instant::now() + ROLLING_SCRATCH_WRITER_SETTLE;
+            match session.join_copy_reader_owner(deadline).await {
+                Ok(()) => {
+                    let _transition = session.child_transition.lock().await;
+                    let result = finish_prepublication_cleanup_after_reap(&session).await;
+                    if result.is_ok() {
+                        session.prepublication_cleanup_active.store(false, Release);
+                    }
+                    result
+                }
+                Err(error) => Err(error),
+            }
+        } else {
             cleanup
         };
         match cleanup {
@@ -935,23 +1317,43 @@ async fn own_rolling_retirement(
                 // The range's owner retains the reservation when its join is unconfirmed.
                 return Err(error);
             }
-            Some(result) => {
-                if result.is_ok() {
-                    finish_rolling_retirement_after_reap(&session).await;
-                }
-                result
-            }
+            Some(result) => result,
             None => {
                 let _transition = session.child_transition.lock().await;
-                let cleanup = terminate_current_prepublication_child(&session).await;
-                if cleanup.is_ok() {
-                    finish_rolling_retirement_after_reap(&session).await;
+                #[cfg(target_os = "linux")]
+                if session.selected_core_copy {
+                    if session.core_copy_close.lock().await.is_some() {
+                        // The original graph has already closed. Retry its compact ticket.
+                        Ok(())
+                    } else {
+                        stop_selected_copy_producer(&session).await
+                    }
+                } else {
+                    terminate_current_prepublication_child(&session).await
                 }
-                cleanup
+                #[cfg(not(target_os = "linux"))]
+                {
+                    terminate_current_prepublication_child(&session).await
+                }
             }
         };
         match cleanup {
             Ok(()) => {
+                // The scratch writer barrier covers writes, while this joins
+                // the actual outer stdout owner and its retained pipe. A
+                // timeout leaves the same JoinHandle registered for retry.
+                let reader_deadline = tokio::time::Instant::now() + ROLLING_SCRATCH_WRITER_SETTLE;
+                if let Err(error) = session.join_copy_reader_owner(reader_deadline).await {
+                    tracing::warn!(
+                        target: "plurxd::transcode",
+                        session = %session_log_id(&session_id),
+                        %error,
+                        "copy reader remains held during retirement"
+                    );
+                    tokio::time::sleep(PREPUBLICATION_REAP_RETRY).await;
+                    continue;
+                }
+                finish_rolling_retirement_after_reap(&session).await;
                 if let Err(error) = session
                     .restore_fallback_analysis_interest(store.as_ref())
                     .await
@@ -968,10 +1370,30 @@ async fn own_rolling_retirement(
                 // all of it before this session enters the retired registry
                 // carrying a charge it no longer needs.
                 settle_rolling_scratch_charge(&session_id, &session).await;
+                #[cfg(target_os = "linux")]
+                if session.selected_core_copy && registered_key.is_none() {
+                    // A cancelled start never published a serving Session, so
+                    // it has no grace promise that could drive later close.
+                    // Keep this original detached retirement owner until the
+                    // same native operation is parked in the compact book.
+                    let close = async {
+                        prepare_selected_copy_close(&session).await?;
+                        park_selected_copy_ticket(&session).await
+                    }
+                    .await;
+                    if let Err(error) = close {
+                        tracing::warn!(target: "plurxd::transcode", %error,
+                            "unpublished selected copy original close remains held for retry");
+                        tokio::time::sleep(PREPUBLICATION_REAP_RETRY).await;
+                        continue;
+                    }
+                }
                 // Keep the exact retired Arc discoverable until process death
                 // and admission release are both facts. Adoption may rename it
                 // during actor settlement, so remove by pointer at the end.
-                let retired_promise = if session.backing.writer_directory().is_none() {
+                let retired_promise = if session.backing.writer_directory().is_none()
+                    || (session.selected_core_copy && registered_key.is_none())
+                {
                     None
                 } else {
                     Some(RetiredPresentation {

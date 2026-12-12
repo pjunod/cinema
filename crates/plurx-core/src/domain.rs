@@ -423,17 +423,88 @@ pub struct AudioStream {
     /// Never inferred from channel count; `5.1` and `5.1(side)` are distinct.
     #[serde(
         default,
-        deserialize_with = "deserialize_source_channel_layout",
+        deserialize_with = "deserialize_source_spelling",
         skip_serializing_if = "Option::is_none"
     )]
     pub channel_layout: Option<String>,
+    /// Bounded, opaque ffprobe `profile` spelling for this audio stream, such
+    /// as `Dolby TrueHD + Dolby Atmos` or `DTS-HD MA + DTS:X`. It is a stream
+    /// fact from the decoder's parse of the bitstream, never from the title.
+    /// Older catalog rows and ffprobe builds that do not report it omit it;
+    /// absence is unknown, not proof that the stream carries no objects.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_source_spelling",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile: Option<String>,
     pub language: Option<String>,
     pub title: Option<String>,
     pub default: bool,
+    /// The container's stream identifier as ffprobe reports it (`id`, such
+    /// as a Blu-ray PID `0x1100`). Two audio streams share one only when the
+    /// demuxer split one elementary stream in two, as it does with an HDMV
+    /// TrueHD stream and the AC-3 interleaved with it: then they carry the
+    /// same program with the same timing. Absent on containers without ids
+    /// and on rows probed before the fact was kept.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_source_spelling",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stream_id: Option<String>,
+    /// The container's `comment` disposition: a commentary track, a different
+    /// program from the film's soundtrack whatever its language.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commentary: bool,
+    /// The container's `visual_impaired` or `descriptions` disposition: an
+    /// audio-description mix, a different program from the soundtrack.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub descriptions: bool,
+}
+
+/// Object audio carried by a source stream, as its probed profile states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectAudio {
+    /// The stream carries no object audio.
+    None,
+    /// Dolby Atmos in a TrueHD stream.
+    TruehdAtmos,
+    /// Dolby Atmos as E-AC-3 Joint Object Coding.
+    Eac3Joc,
+    /// DTS:X (including IMAX Enhanced) in a DTS-HD MA stream.
+    DtsX,
+}
+
+impl AudioStream {
+    /// Object audio as the probe reported it. `None` means unknown: the
+    /// catalog row predates the fact, or the codec has a profile this
+    /// classification does not know. Track titles are never consulted.
+    pub fn object_audio(&self) -> Option<ObjectAudio> {
+        let profile = self.profile.as_deref().map(str::to_ascii_lowercase);
+        match self.codec.as_str() {
+            "truehd" => Some(match profile?.contains("atmos") {
+                true => ObjectAudio::TruehdAtmos,
+                false => ObjectAudio::None,
+            }),
+            "eac3" => Some(match profile?.contains("atmos") {
+                true => ObjectAudio::Eac3Joc,
+                false => ObjectAudio::None,
+            }),
+            "dts" => Some(match profile?.contains("dts:x") {
+                true => ObjectAudio::DtsX,
+                false => ObjectAudio::None,
+            }),
+            "" => None,
+            // No other codec in a Cinema source carries object audio.
+            _ => Some(ObjectAudio::None),
+        }
+    }
 }
 
 /// Retain a source fact without interpreting positions or inventing support.
-pub(crate) fn normalize_source_channel_layout(value: &str) -> Option<String> {
+pub(crate) fn normalize_source_spelling(value: &str) -> Option<String> {
     if value.chars().any(char::is_control) {
         return None;
     }
@@ -449,12 +520,12 @@ pub(crate) fn normalize_source_channel_layout(value: &str) -> Option<String> {
     }
 }
 
-fn deserialize_source_channel_layout<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+fn deserialize_source_spelling<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(value.as_str().and_then(normalize_source_channel_layout))
+    Ok(value.as_str().and_then(normalize_source_spelling))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -670,6 +741,10 @@ pub struct SubtitleTextTranslation {
 }
 
 impl DownloadedSubtitle {
+    pub fn is_ai(&self) -> bool {
+        self.transcription.is_some() || self.text_translation.is_some()
+    }
+
     /// Stable within a source revision; unlike its current display ordinal,
     /// this identity survives other downloaded tracks being added or removed.
     pub fn stable_id(&self) -> String {
@@ -694,6 +769,10 @@ pub struct SubtitleTranscription {
     pub pipeline_digest: String,
     pub adapter: String,
     pub generated_at_ms: i64,
+    /// Completed progressive assets can serve their segments as a stored
+    /// track when the rendered WebVTT exceeds the replicated row's cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progressive_asset_id: Option<String>,
     /// Exact qualified engine used for this managed caption. Historical and
     /// Advanced captions retain their original JSON without this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -708,6 +787,72 @@ pub struct SubtitleExecution {
 }
 
 impl MediaFile {
+    /// Requested heap capacity retained by this catalog row, excluding the
+    /// inline `MediaFile` value. This is an allocation-accounting input, not
+    /// a process-RSS estimate.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self.path.capacity();
+        for value in [
+            self.container.as_ref(),
+            self.video_codec.as_ref(),
+            self.video_codec_tag.as_ref(),
+            self.field_order.as_ref(),
+            self.video_profile.as_ref(),
+            self.hdr.as_ref(),
+            self.hdr_format.as_ref(),
+            self.luminance_source.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            bytes = bytes.checked_add(value.capacity())?;
+        }
+        bytes = bytes
+            .checked_add(allocated_vec_bytes::<AudioStream>(
+                self.audio_streams.capacity(),
+            )?)?
+            .checked_add(allocated_vec_bytes::<SubtitleStream>(
+                self.subtitle_streams.capacity(),
+            )?)?
+            .checked_add(allocated_vec_bytes::<DownloadedSubtitle>(
+                self.downloaded_subtitles.capacity(),
+            )?)?;
+        for stream in &self.audio_streams {
+            bytes = bytes
+                .checked_add(stream.codec.capacity())?
+                .checked_add(option_string_capacity(stream.channel_layout.as_ref()))?
+                .checked_add(option_string_capacity(stream.language.as_ref()))?
+                .checked_add(option_string_capacity(stream.title.as_ref()))?
+                .checked_add(option_string_capacity(stream.profile.as_ref()))?
+                .checked_add(option_string_capacity(stream.stream_id.as_ref()))?;
+        }
+        for stream in &self.subtitle_streams {
+            bytes = bytes
+                .checked_add(stream.codec.capacity())?
+                .checked_add(option_string_capacity(stream.language.as_ref()))?
+                .checked_add(option_string_capacity(stream.title.as_ref()))?;
+        }
+        for subtitle in &self.downloaded_subtitles {
+            bytes = bytes
+                .checked_add(subtitle.language.capacity())?
+                .checked_add(subtitle.title.capacity())?
+                .checked_add(subtitle.vtt.capacity())?;
+            if let Some(transcription) = &subtitle.transcription {
+                bytes = bytes
+                    .checked_add(transcription.artifact_key.capacity())?
+                    .checked_add(transcription.model_sha256.capacity())?
+                    .checked_add(transcription.pipeline_digest.capacity())?
+                    .checked_add(transcription.adapter.capacity())?;
+                if let Some(execution) = &transcription.execution {
+                    bytes = bytes
+                        .checked_add(execution.engine_sha256.capacity())?
+                        .checked_add(execution.platform.capacity())?;
+                }
+            }
+        }
+        Some(bytes)
+    }
+
     /// Called once by storage decoders. Embedded ordinals remain unchanged.
     pub(crate) fn with_downloaded_subtitles(
         mut self,
@@ -740,6 +885,14 @@ impl MediaFile {
             .checked_sub(self.downloaded_subtitles.len())?;
         self.downloaded_subtitles.get(index.checked_sub(embedded)?)
     }
+}
+
+fn option_string_capacity(value: Option<&String>) -> usize {
+    value.map_or(0, String::capacity)
+}
+
+fn allocated_vec_bytes<T>(capacity: usize) -> Option<usize> {
+    capacity.checked_mul(std::mem::size_of::<T>())
 }
 
 /// Everything the prober learned about one file.
@@ -1710,6 +1863,8 @@ impl PretranscodeWorkerCapabilities {
     }
 }
 
+pub const EMBEDDED_SUBTITLE_CACHE_IDENTITY: &str = "embedded";
+
 /// A durable request for an app-managed offline HLS package.
 ///
 /// This is storage-domain state, not an HTTP DTO. In particular, errors stay
@@ -1754,6 +1909,9 @@ pub struct OfflinePackage {
     /// Snapshotted container language for the one native HLS rendition. The
     /// capability route cannot depend on a file row surviving a later rescan.
     pub subtitle_language: Option<String>,
+    /// Identifies the downloaded bytes, or records that the selected stream is embedded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_cache_identity: Option<String>,
     pub subtitle_mode: String,
     pub state: String,
     pub phase: String,
@@ -1860,6 +2018,7 @@ pub struct NewOfflinePackage {
     pub audio_offset_ms: i64,
     pub subtitle_index: Option<i64>,
     pub subtitle_language: Option<String>,
+    pub subtitle_cache_identity: Option<String>,
     pub subtitle_mode: String,
     pub estimated_bytes: i64,
     pub reserved_bytes: i64,
@@ -2481,6 +2640,18 @@ mod tests {
         assert_eq!(sort_title_for("Heat"), "heat");
         // Degenerate: the whole title is an article-ish word.
         assert_eq!(sort_title_for("The "), "the ");
+    }
+
+    /// Memory budgets size a file by its counted heap, so every probed audio
+    /// string fact must be counted, including the profile and container id.
+    #[test]
+    fn audio_profile_and_stream_id_count_toward_the_file_heap() {
+        let mut file = crate::testfixtures::hevc_media_file("/x.mkv".into());
+        file.audio_streams = vec![AudioStream::default()];
+        let base = file.requested_heap_bytes().expect("bounded");
+        file.audio_streams[0].profile = Some(String::with_capacity(40));
+        file.audio_streams[0].stream_id = Some(String::with_capacity(24));
+        assert_eq!(file.requested_heap_bytes(), Some(base + 64));
     }
 }
 

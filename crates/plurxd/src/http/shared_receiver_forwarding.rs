@@ -565,6 +565,12 @@ pub(super) async fn relay_public(
     }
 }
 
+/// Relay one receiver operation to the owner, counted as the
+/// `receiver_forward` outcome: refused before anything was sent to the owner
+/// (no read authority, no time left, custody not admitted), failed once it
+/// was sent, started when the owner answered. A malformed or self-addressed
+/// operation is not a forward and is not counted; neither is End, which is
+/// cleanup, not work.
 pub(super) async fn relay_operation(
     state: AppState,
     route: plurx_core::domain::MediaSessionRoute,
@@ -574,6 +580,39 @@ pub(super) async fn relay_operation(
     if !operation.valid() || route.owner_node_id == state.node_id {
         return Err(unavailable());
     }
+    let counted = !matches!(operation, ReceiverForwardOperation::End);
+    let owner = route.owner_node_id.clone();
+    let mut dispatched = false;
+    let result =
+        relay_operation_to_owner(state, route, operation, connection, &mut dispatched).await;
+    if counted {
+        use crate::cluster_features::{record_peer, Feature, Reason};
+        match (&result, dispatched) {
+            (Ok(_), _) => record_peer(Feature::ReceiverForward, Reason::Started, "", &owner),
+            (Err(_), false) => record_peer(
+                Feature::ReceiverForward,
+                Reason::Refused,
+                "relay not admitted before reaching the owner",
+                &owner,
+            ),
+            (Err(_), true) => record_peer(
+                Feature::ReceiverForward,
+                Reason::Failed,
+                "owner did not answer the relayed operation",
+                &owner,
+            ),
+        }
+    }
+    result
+}
+
+async fn relay_operation_to_owner(
+    state: AppState,
+    route: plurx_core::domain::MediaSessionRoute,
+    operation: ReceiverForwardOperation,
+    connection: Option<crate::SharingConnectionCancellation>,
+    dispatched: &mut bool,
+) -> Result<axum::response::Response, super::super::error::ApiError> {
     let began = Instant::now();
     let mut deadline = began + operation.budget();
     let state = Arc::new(state);
@@ -641,6 +680,7 @@ pub(super) async fn relay_operation(
     if body.len() > MAX_REQUEST {
         return Err(unavailable());
     }
+    *dispatched = true;
     if media {
         let response = state
             .media_sessions

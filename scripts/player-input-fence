@@ -103,12 +103,6 @@ WEB_REGIONS = (
         "Trusted Enter/Space on focused companion direction buttons starts/releases bounded repeat; no receiver/player key policy.",
     ),
     (
-        WEB / "pages/activity.js",
-        "function activityTabsHtml(){",
-        "function durableTypeBreakdownHtml(){",
-        "Activity tabs own Left/Right only on their focused buttons outside playback.",
-    ),
-    (
         WEB / "core/theme-menu.js",
         "// Capture Escape before layout-specific sheet handlers",
         # The listener's own closing line. It is the last thing in the file, so
@@ -147,6 +141,12 @@ WEB_REGIONS = (
         "function catalogWireOnce(){",
         "// ---- phone: the library sheet and the search tab",
         "Catalog owns Escape for its phone library sheet.",
+    ),
+    (
+        WEB / "layouts/marquee.js",
+        "// marquee-sheet-key-adapter:begin",
+        "// marquee-sheet-key-adapter:end",
+        "Marquee owns Escape for its phone Libraries sheet; no playback or remote keys.",
     ),
     (
         WEB / "layouts/theater.js",

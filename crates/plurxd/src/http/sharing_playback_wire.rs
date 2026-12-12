@@ -507,6 +507,7 @@ mod tests {
                 reasons: vec!["fixture reason".into()],
                 transcode_audio: true,
                 delivered_audio: AudioDelivery {
+                    source_index: None,
                     action: AudioAction::Copy {
                         codec: "aac".into(),
                         channels: 2,
@@ -553,6 +554,7 @@ mod tests {
             subtitles: vec![super::super::stream::SubTrackDto {
                 source: "embedded",
                 downloaded_subtitle_id: None,
+                ai: false,
                 index: 3,
                 codec: "hdmv_pgs_subtitle".into(),
                 language: Some("eng".into()),

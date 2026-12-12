@@ -233,8 +233,8 @@ service path. A site-specific dedicated-account LaunchDaemon is possible, but
 no turnkey one is shipped because its media ACLs and hardware-session policy
 are operator-specific.
 
-The release image contains checksum-pinned `dovi_tool` 2.3.3 and Debian's
-exact `mkvmerge` 74.0.0 build. A bare-metal install needs both commands on
+The release image contains `dovi_tool` 2.3.3 built with plurx's patched RPU
+parser and Debian's exact `mkvmerge` 74.0.0 build. A bare-metal install needs both commands on
 `PATH`, or explicit `PLURX_DOVI_TOOL` and `PLURX_MKVMERGE` paths. Startup probes
 both. If either is missing, too old, or does not return a version, Settings →
 Maintenance names the dependency and disables only on-disk conversion; scanning
@@ -2812,6 +2812,8 @@ clients will spend a failover attempt on an address they cannot resolve. It is
 never given to an unauthenticated caller: `/api/v1/server`, which clients probe
 without a credential to identify an unknown server, does not carry it.
 
+Cluster features: [CLUSTER-FEATURE-VISIBILITY.md](cluster/CLUSTER-FEATURE-VISIBILITY.md).
+
 Inspect the media plane directly on each backend before and during a rollout:
 
 ```bash
@@ -3374,6 +3376,16 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
+- 2026-12-09: protocol 23 adds SessionRequest `speaker_atmos_source`.
+- 2026-12-07: protocol 22 names a delivery's companion audio; 21 adds `route` reopens.
+- 2026-12-06: protocol 20 — bounded planning: `bounded_planning` offers,
+  signed `whole_planner_quote`, Prepare purpose `whole_planner_create`.
+- 2026-12-03: protocol 19 keeps the HDR10+ peak decision on remote starts
+  and recovery; a conflict retries with a new request ID.
+- 2026-12-01: protocol 18 carries muxed fMP4 audio claim and delivery
+  for qualified TrueHD.
+- 2026-11-30: protocol 17 lets the split VOD soundtrack identity bind a
+  prepared TrueHD proof.
 - 2026-11-28: protocol 16 — rolling HLS layout, child IDs and takeover
   sequence epochs. Drain by cohort.
 - 2026-11-28: protocol 15 — sealed encoded VOD layout and projected child IDs.
@@ -3382,18 +3394,14 @@ here. Newest first:
 - 2026-11-27: protocol 13 — the `hls-split-fmp4-v1` copy offer omits its
   soundtrack so languages reuse video. [Detail](streaming/SPLIT-HLS-RENDITION-CONTRACT.md#4-the-offer-names-its-artifact-protocol-13).
 - 2026-11-22: protocol 12 — `split_audio` on the strict `SessionRequest`
-  (one shared video, soundtracks as alternates); protocol 11 refuses it, so
-  drain by cohort. [Detail](streaming/SHARED-VIDEO-MULTILINGUAL-VOD.md).
+  (one shared video, alternate soundtracks); 11 refuses it, so drain
+  by cohort. [Detail](streaming/SHARED-VIDEO-MULTILINGUAL-VOD.md).
 - 2026-11-13: protocol 11 — a server-selected F+ curve digest on the strict
-  `SessionRequest`, with protocol 10 catalog provenance; drain by cohort.
+  `SessionRequest`, with 10's catalog provenance; drain by cohort.
   [Detail](streaming/FEL-RPU-REFIT-BUILD.md).
-
-- 2026-11-13: protocol 10 — retain validated source, track and full-capability
-  catalog-query provenance in `CandidateCatalogContext` so processed commits
-  preserve Copy discovery after Encode normalization. This descriptive query
-  grants no execution authority. Follow the cohort/drain sequence above.
-  Old processed rows without provenance cannot commit; retain or reopen
-  ordinary playback instead.
+- 2026-11-13: protocol 10 — validated source, track and catalog-query
+  provenance in `CandidateCatalogContext` (no execution authority). Old
+  processed rows without it cannot commit; retain or reopen ordinary playback.
 - 2026-11-07 (recorded): protocol 9 — resolved audio claim and delivery on
   `SessionRequest`, `QualityCatalogRequest` and `RemoteStartResponse`.
 
@@ -4010,9 +4018,8 @@ full sweep walk measured it, is in `plurx_subtitle_source_store_bytes` and
 product, not only from metrics:
 
 - **Content analysis → live progress.** Every fragment-index pass has a
-  progress row: the queue worker's (`playback.vod_index_cluster_cache` on) and,
-  since #463's review, the local background loop's as well — the default on a
-  single-node install — keyed `local-index:<file>:<pipeline>` on this node. A
+  progress row: the analysis queue's worker builds every index, on one node
+  as on a cluster (the node-local pass was retired 2026-12-06). A
   row whose pass is also keeping PGS tracks says *Also keeping N PGS tracks · X
   written*, with a link that lands on the switch in Settings → Maintenance. The byte count is
   the stage's size, re-measured at most once a second (the muxer writes a track
@@ -4985,12 +4992,13 @@ renditions, subtitle caches and live playback scratch: an absent row means
 its own eligibility threshold; it never grants additional physical capacity.
 
 **Turning a kind off.** Every node, on every pre-transcode loop tick, cancels
-up to 32 queued rows of each disabled kind without claiming them. Each one is
+up to 32 queued rows of each disabled kind without claiming them. Each is
 counted in `plurx_output_preparation_drained_total{kind}` and logged
-(`output preparation disabled; cancelled queued row`) with its job id. A row a
-node claimed in the same moment goes to `cancelling` and is settled by its
-executor's heartbeat, or by store upkeep at lease expiry if that executor is
-gone. Activity shows the rows as cancelled.
+(`output preparation disabled; cancelled queued row`) with its job id. A row
+claimed meanwhile goes to `cancelling` and is settled by its executor's
+heartbeat, or by store upkeep at lease expiry. Activity shows them cancelled.
+Copies whose footprint is over `cache.max_gb` go too, as do rows on the old 2×
+cap (`plurx_output_preparation_{oversized,superseded}_copy_drained_total`).
 
 **Stop.** A running preparation publishes itself as the producer in Activity.
 Stop there cancels the job on the node that answers the request. It does not
@@ -5109,69 +5117,7 @@ and ordinary rescans; replacing the media invalidates its old associations.
 
 ## Generate subtitles offline
 
-Offline generation is optional and runs locally on CPU. In
-**Settings → Maintenance → Generate subtitles**, open **Configure transcription**
-and choose Managed mode. The service package supplies the recognizer; choose
-**Base English** (`base.en`) for English speech or **Base multilingual**
-(`base`) for its listed spoken languages. Save the enable choice and sweep interval. Saving is allowed
-before any model is installed; readiness explains what work must wait for.
-
-Choose named workers, then **Install**. Each accepted worker gets its own
-Activity job. The job downloads the server-pinned model, checks its bytes and
-runs a speech diagnostic automatically. Wait for **Verified** on a current
-worker; a missing or stale observation means unknown readiness, not confirmed
-absence. **Test** requests verification again. Restart retains model bytes but
-requires automatic verification for the new boot before ready. There is no
-model-removal control in this release.
-
-Stop cancels the durable operation and prevents its success/readiness receipt.
-Complete checksum-valid bytes may remain as unverified download cache after
-Stop converges; this is not an installed/Verified model. Use a fresh explicit
-Install or Test to finish setup. Restart may reverify an unchanged model that
-already has a successful receipt; it cannot complete a cancelled first install
-or replacement merely because its cache file exists. Stop does not uninstall
-an unchanged model that was already accepted before the stopped operation.
-
-In the web player, on a local title or while it is playing, choose **Generate subtitles**, select
-the exact audio track and its spoken language, then submit. An untagged track
-needs an explicit language; an English-only model cannot recognize another
-language. The accepted request keeps this source/audio/language/model identity
-even if Settings later changes. Activity shows the exact durable job and Stop.
-Queued work explains missing model, media access, worker readiness or playback
-capacity rather than inventing a progress percentage.
-
-Web completion adds the matching track to the subtitle picker without reloading
-the page or changing the current Off/track selection. Choose **Use** to enable
-it. The video element and playback position remain owned by the current player.
-Source replacement, a stale worker lease or Stop cannot publish for a different
-source. Captions and provenance persist in the acquired-caption store; source
-media stays unchanged. Android direct playback cannot yet attach an acquired or
-newly generated external caption without rebuilding playback; native playback
-qualification remains open in the [usability ledger](features/SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md#qualification-ledger--integration-snapshot-2026-10-15).
-
-Interval zero permits manual requests only; a positive interval scans bounded
-pages for captions missing in the configured known language. Disabling or
-switching modes prevents new admission; an already-owned attempt can finish
-unless Stop, shutdown or foreground resource pressure interrupts it. Shared
-playback admission gives foreground work priority.
-
-Advanced mode preserves the command and absolute model path for an operator's
-existing installation. Saving it explicitly activates that mode and pauses
-Managed admission. Managed activation preserves the Advanced values and
-atomically pauses the legacy configuration. Older servers or stale legacy
-settings pages are competing administrative writers: a conflicting legacy
-write is visible and blocks new Managed work until Settings is reviewed and
-saved. Do not assume universal mixed-version atomicity.
-
-The admission ceiling is four hours of finite, probed audio/video. This is a
-safety bound, not a qualified four-hour workload or throughput promise. Recognition
-uses two CPU threads and no GPU. Managed processing rejects exact digital
-silence and bounds cue times to decoded media; it does not remove every
-hallucination or guarantee accuracy. A silence refusal means choose another
-audio track. Recognition language is the speech language, not a translation
-target. See the [implementation and qualification ledger](features/SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md)
-for the current platform, workload and client evidence; incomplete acceptance
-is not a reason to overwrite the saved enable choice.
+Optional local CPU transcription (Settings → Maintenance → Generate subtitles): setup, install, verification, Stop and troubleshooting are in [Generate subtitles offline — operations](server/SUBTITLE-GENERATION-OPERATIONS.md).
 
 ## Sharing Cinema addresses — set up before creating invitations
 
@@ -6229,10 +6175,12 @@ types. A typed cycle survives the six-hour unstarted-queue cleanup; playback
 priority cannot pull it forward. `index_retry_window_expired` is terminal until
 an explicit administrator generation.
 
-**Settings → Analysis → Index analysis** (*Durable analysis queue and shared
-index cache*) is the authoritative enable switch.
-Its media-tool, durable-store, held-source, and compatibility-inventory rows are
-advisory evidence only. An unmet or unavailable row never disables the switch.
+The shared index cache is always on; analysis has one control, **Activity →
+Work → Analysis** Run, Drain or Pause (`jobs.paused.analysis` or
+`jobs.paused.all`). Paused claims nothing in the background; a waiting viewer
+is still served. The first start of this build maps the retired
+`playback.vod_index_cluster_cache` switch, or a cadence of `0`, being off to
+the analysis pause.
 
 ## Hardware transcode & recent Intel GPUs
 

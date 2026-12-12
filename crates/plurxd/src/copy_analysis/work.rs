@@ -2032,26 +2032,31 @@ async fn claim_publisher(
     ));
     let now = crate::state::clock_ms();
     let id = uuid::Uuid::new_v4().to_string();
+    // Publishing finishes the copy index this claim already built: a
+    // continuation, which a drain of Analysis never declines.
     let job_id = match context
         .store
-        .enqueue_job(EnqueueJob {
-            id,
-            payload,
-            dedupe_key: dedupe.clone(),
-            priority: 1,
-            not_before_ms: now,
-            now_ms: now,
-            request: JobRequest {
-                scope: "copy-index-v3".into(),
-                request_id: dedupe.clone(),
-                request_digest: dedupe,
-                consumer_kind: "copy_index_v3".into(),
-                consumer_ref: claim.request_id.clone(),
-                target_node_id: None,
-                deadline_ms: Some(now.saturating_add(context.lease_ms)),
-                retain_identity: false,
+        .enqueue_continuation(
+            EnqueueJob {
+                id,
+                payload,
+                dedupe_key: dedupe.clone(),
+                priority: 1,
+                not_before_ms: now,
+                now_ms: now,
+                request: JobRequest {
+                    scope: "copy-index-v3".into(),
+                    request_id: dedupe.clone(),
+                    request_digest: dedupe,
+                    consumer_kind: "copy_index_v3".into(),
+                    consumer_ref: claim.request_id.clone(),
+                    target_node_id: None,
+                    deadline_ms: Some(now.saturating_add(context.lease_ms)),
+                    retain_identity: false,
+                },
             },
-        })
+            &claim.request_id,
+        )
         .await
         .map_err(|error| Attempt::Retry(error.to_string()))?
     {

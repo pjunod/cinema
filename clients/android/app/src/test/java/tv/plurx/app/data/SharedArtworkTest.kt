@@ -44,10 +44,10 @@ class SharedArtworkTest {
         assertFalse(SharedArtworkBudget.Lease(budget, 19).validFor(budget, 19))
         replacement.close(); leases.drop(1).forEach { it.close() }; assertEquals(0L, budget.retainedBytes())
     }
-    private fun detail(): JsonObject = buildJsonObject {
+    private fun detail(artUrl: String = url, cacheKey: String? = null): JsonObject = buildJsonObject {
         put("item", buildJsonObject {
             put("source", "shared"); put("reference", Json.encodeToJsonElement(reference)); put("title", "Source A"); put("kind", "movie"); put("genres", buildJsonArray {})
-            put("art", buildJsonArray { add(buildJsonObject { put("kind", "poster"); put("variant", "w300"); put("url", url) }) }); put("poster_url", url)
+            put("art", buildJsonArray { add(buildJsonObject { put("kind", "poster"); put("variant", "w300"); put("url", artUrl); cacheKey?.let { put("cache_key", it) } }) }); put("poster_url", artUrl)
         }); put("files", buildJsonArray {}); put("delivery_status", "unavailable")
     }
     @Test fun authenticatedMetadataAloneCreatesBOnlyArtworkAndRetiresOldAccounts(): Unit = runBlocking {
@@ -68,6 +68,29 @@ class SharedArtworkTest {
         assertNotNull(runCatching { subject.read(descriptor.copy(url = url.dropLast(1) + "B")) }.exceptionOrNull())
         Session.token = "replacement"
         assertNotNull(runCatching { subject.read(descriptor) }.exceptionOrNull()); assertEquals(1, artReads)
+    }
+
+    @Test fun currentMetadataKeepsPosterKeyAcrossLocatorRotation(): Unit = runBlocking {
+        val revision = "a".repeat(64)
+        var artUrl = url
+        val transport = OkHttpClient.Builder().addInterceptor { chain ->
+            val art = chain.request().url.encodedPath == artUrl
+            val body = if (art) byteArrayOf(1, 2, 3).toResponseBody() else detail(artUrl, revision).toString().toResponseBody()
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("fixture")
+                .header("Content-Type", if (art) "image/png" else "application/json")
+                .header("X-Plurx-Art-Cache-Key", revision).body(body).build()
+        }.build()
+        val client = SharedLibraryClient.forTest(transport)
+        val first = requireNotNull(client.detail(reference).item.artworkSubject)
+        val original = requireNotNull(first.descriptor(false))
+        val key = requireNotNull(first.posterCacheKey(original))
+        first.read(original).use { assertEquals(original.posterRevision, it.cacheKey) }
+
+        artUrl = url.dropLast(1) + "B"
+        val rotated = requireNotNull(client.detail(reference).item.artworkSubject)
+        assertEquals(key, rotated.posterCacheKey(requireNotNull(rotated.descriptor(false))))
+        Session.token = "replacement"
+        assertNotNull(runCatching { rotated.posterCacheKey(original) }.exceptionOrNull())
     }
 
     @Test fun actualInFlightCancellationCancelsTransportAndReturnsAdmission(): Unit = runBlocking {

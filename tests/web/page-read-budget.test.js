@@ -228,6 +228,23 @@ test("Activity suppresses duplicate and overlapping cluster polls", async () => 
   assert.equal(requests.length, 2, "hidden pages do not poll");
 });
 
+// The detail page paints the header pill from its own read (the global poll
+// stands down on #/activity), so the two must say the same things.
+function activityPillHarness(detail, extra = {}) {
+  return new Function(
+    "ACTIVITY_DATA", "ACTIVITY_DVR", "liveTvNowSeconds", "PlurxLiveTv", "activityWatchers",
+    `${shippedSource("activityNodeFailures")};
+     ${shippedSource("activityLocalNode")};
+     ${shippedSource("activityNodeWork")};
+     ${shippedSource("activityPillSummary")};
+     return activityPillSummary;`,
+  )(
+    { detail, overview: extra.overview || null }, { rows: extra.recording || [] }, () => 100,
+    { dvrRecordingDetail: () => "until 9 PM", dvrCaptureProgress: () => 0.5 },
+    (d) => d.deliveries || [],
+  );
+}
+
 test("Activity detail response keeps the shared header indicator current", () => {
   const activity = { style: {}, innerHTML: "" };
   const working = [];
@@ -235,47 +252,42 @@ test("Activity detail response keeps the shared header indicator current", () =>
     getElementById: () => activity,
     documentElement: { classList: { toggle: (_, value) => working.push(value) } },
   };
-  const harness = new Function(
-    "document", "esc",
-    `${shippedSource("paintActivity")};
-     ${shippedSource("activityNodeFailures")};
-     ${shippedSource("detailActivitySummary")};
-     return {paintActivity,detailActivitySummary};`,
-  )(document, (value) => String(value));
+  const paintActivity = new Function("document", "esc", `${shippedSource("paintActivity")}; return paintActivity;`)(
+    document, (value) => String(value),
+  );
   const detail = {
     scans: [{ library: "Films", status: { running: true } }],
     producing: null,
     offline: [{ id: "one" }],
     trakt: { syncing: false },
+    deliveries: [{ id: "stream" }],
   };
-  harness.paintActivity(harness.detailActivitySummary(detail, [{ id: "stream" }]));
+  const overview = { groups: [{ id: "analysis", running: 2 }, { id: "library", running: 1 }] };
+  // The painter shows the first row and a count, so check the rows themselves.
+  const labels = activityPillHarness(detail, { overview, recording: [{ title: "News" }] })().map((row) => row.label);
+  assert.deepEqual(labels, [
+    "Recording News", "Scanning library", "1 active stream", "3 background jobs running", "1 offline download",
+  ]);
+  const pill = activityPillHarness(detail, { overview });
+  paintActivity(pill());
   assert.equal(working.at(-1), true);
   assert.equal(activity.style.display, "flex");
   assert.match(activity.innerHTML, /Scanning library/);
-  detail.scans[0].status.phase="queued";
-  harness.paintActivity(harness.detailActivitySummary(detail, []));
+  detail.scans[0].status.phase = "queued";
+  paintActivity(pill());
   assert.match(activity.innerHTML, /Library work queued/);
   assert.doesNotMatch(activity.innerHTML, /Scanning library/);
-  detail.scans[0].status.phase="enriching";
-  harness.paintActivity(harness.detailActivitySummary(detail, []));
+  detail.scans[0].status.phase = "enriching";
+  paintActivity(pill());
   assert.match(activity.innerHTML, /Fetching metadata/);
-  assert.doesNotMatch(activity.innerHTML, /Scanning library/);
-  assert.match(shippedSource("paintActivityBody"), /paintActivity\(detailActivitySummary\(d,watching,recording\)\)/);
+  assert.match(shippedSource("activityLoadDetail"), /paintActivity\(activityPillSummary\(\)\)/);
 
-  harness.paintActivity([]);
+  paintActivity([]);
   assert.equal(working.at(-1), false);
   assert.equal(activity.style.display, "none");
 });
 
-test("Activity names missing cluster nodes and attributes delivered rows", () => {
-  const harness = new Function(
-    `${shippedSource("activityNodeFailures")};
-     ${shippedSource("activityNodeStatusText")};
-     ${shippedSource("nodeLabel")};
-     ${shippedSource("activityNodeFailureText")};
-     ${shippedSource("detailActivitySummary")};
-     return {activityNodeFailures,activityNodeFailureText,detailActivitySummary};`,
-  )();
+test("Activity names missing cluster nodes in the header pill", () => {
   const detail = {
     activity_nodes: [
       { node_id: "node-a", status: "answered" },
@@ -287,177 +299,99 @@ test("Activity names missing cluster nodes and attributes delivered rows", () =>
     ],
     scans: [], producing: null, offline: [], trakt: { syncing: false },
   };
-  const missing = harness.activityNodeFailures(detail);
-  assert.deepEqual(missing.map((node) => node.node_id), [
+  const failures = new Function(`${shippedSource("activityNodeFailures")}; return activityNodeFailures;`)();
+  assert.deepEqual(failures(detail).map((node) => node.node_id), [
     "node-b", "node-c", "node-d", "node-e", "node-f",
   ]);
-  assert.equal(
-    harness.activityNodeFailureText(missing[0], {}),
-    "Node node-b · timed out",
-  );
-  // Named when the roster could name it. tests/web/activity-node-names.test.js
-  // owns the rest of this contract; this is the budget page's own call site.
-  assert.equal(
-    harness.activityNodeFailureText(missing[0], { "node-b": "lab6" }),
-    "Node lab6 · timed out",
-  );
-  assert.equal(
-    harness.activityNodeFailureText(missing[2], {}),
-    "Node node-d · refused the activity request",
-  );
-  assert.equal(
-    harness.activityNodeFailureText(missing[3], {}),
-    "Node node-e · returned an HTTP error",
-  );
-  assert.equal(
-    harness.activityNodeFailureText(missing[4], {}),
-    "Node node-f · does not publish Activity HTTP",
-  );
-  assert.deepEqual(harness.detailActivitySummary(detail, []), [{
+  assert.deepEqual(activityPillHarness(detail)(), [{
     label: "Activity incomplete",
     detail: "5 cluster nodes did not answer",
   }]);
-
-  const painter = shippedSource("paintActivityBody");
-  assert.match(painter, /role="status" aria-live="polite"/);
-  assert.match(shippedSource("activityWatchingHtml"), /de\.node_id/);
-  assert.match(shippedSource("activityWatchingHtml"), /Serving node/);
-  assert.match(painter, /Streams on those nodes may be missing/);
 });
+
+// The detail loader with its collaborators stubbed: what it reads, when it
+// stores, and what it leaves alone.
+function activityDetailHarness(api, location, document) {
+  const state = { repaints: 0, pills: 0, generation: 1 };
+  const harness = new Function(
+    "api", "location", "document", "state",
+    `const ACTIVITY_DATA={detail:null,detailAt:0,detailError:null,detailBusy:false};
+     let ACTIVITY_SNAPSHOT=null,ACTIVITY_DETAIL_BUSY=0,ACTIVITY_EPOCH=0;
+     const ACTIVITY_DVR={rows:[],loaded:false,error:null};
+     function dvrSetOverview(){} function loadDvrRecent(){}
+     function activityPillSummary(){return [];} function paintActivity(){state.pills++;}
+     function activityRepaint(){state.repaints++;}
+     function activityCurrent(generation){return generation===state.generation&&location.hash==="#/activity";}
+     ${shippedSource("activityLoadDetail")};
+     return {load:activityLoadDetail,data:ACTIVITY_DATA,busy:()=>ACTIVITY_DETAIL_BUSY};`,
+  )(api, location, document, state);
+  return { ...harness, state };
+}
 
 test("Activity detail request guard executes one current request and releases", async () => {
   const location = { hash: "#/activity" };
-  const main = { innerHTML: "" };
-  const document = { visibilityState: "visible", getElementById: () => main };
+  const document = { visibilityState: "visible" };
   const requests = [];
-  const painted = [];
-  const phases = [];
   const api = (url) => new Promise((resolve, reject) => requests.push({ url, resolve, reject }));
-  const harness = new Function(
-    "document", "location", "api", "paintActivityBody", "esc", "setPagePhase", "setPageFailure",
-    `let PAGE_RENDER_GENERATION=1,ACTIVITY_DETAIL_BUSY=0,ACTIVITY_SNAPSHOT=null;
-     const ACTIVITY_DVR={rows:[],next:null,loaded:false,error:null};
-     const DVR_PAGE={pendingId:null,selectedId:null,closedByUser:false};
-     function dvrSetOverview(){} function loadDvrRecent(){} function selectDvrDetail(){}
-     function refreshDurableActivity(){}
-     // Activity -> Starts (playback start G1): an admin on the Starts tab
-     // refreshes the fleet read alongside the detail.
-     const ME={is_admin:true}; const ACTIVITY_VIEW={tab:"starts"}; let STARTS_REFRESHES=0;
-     function refreshActivityStarts(){STARTS_REFRESHES++;}
-     const matchMedia=()=>({matches:false});
-     ${shippedSource("renderActivityBody")};
-     return {renderActivityBody,busy:()=>ACTIVITY_DETAIL_BUSY,startsRefreshes:()=>STARTS_REFRESHES,
-       navigate:(hash)=>{location.hash=hash;PAGE_RENDER_GENERATION++;},generation:()=>PAGE_RENDER_GENERATION};`,
-  )(
-    document, location, api, (detail) => painted.push(detail),
-    (value) => String(value), (_, generation, phase) => phases.push({ generation, phase }),
-    () => {},
-  );
+  const h = activityDetailHarness(api, location, document);
 
-  const first = harness.renderActivityBody();
-  const overlap = harness.renderActivityBody();
-  // One authoritative read: `/activity/detail` carries the bounded DVR
-  // projection the page needs, including the recording ids used by Stop.
+  const first = h.load(1);
+  const overlap = h.load(1);
   assert.deepEqual(requests.map((request) => request.url), ["/activity/detail"]);
-  assert.equal(harness.busy(), 1);
-  assert.deepEqual(phases, [], "Activity content waits for its delayed detail response");
+  assert.equal(h.busy(), 1);
   requests[0].resolve({ marker: "current" });
   await Promise.all([first, overlap]);
-  assert.deepEqual(painted, [{ marker: "current" }]);
-  assert.equal(harness.startsRefreshes(), 1, "the Starts tab refreshes once per current detail");
-  assert.deepEqual(phases, [
-    { generation: 1, phase: "content" },
-    { generation: 1, phase: "settled" },
-  ]);
-  assert.equal(harness.busy(), 0);
+  assert.deepEqual(h.data.detail, { marker: "current" });
+  assert.equal(h.state.pills, 1);
+  assert.equal(h.busy(), 0);
 
-  const stale = harness.renderActivityBody();
+  const stale = h.load(1);
   assert.equal(requests.length, 2);
-  harness.navigate("#/settings");
+  location.hash = "#/settings"; h.state.generation = 2;
   requests[1].resolve({ marker: "stale" });
   await stale;
-  assert.deepEqual(painted, [{ marker: "current" }]);
-  assert.equal(harness.busy(), 0);
+  assert.deepEqual(h.data.detail, { marker: "current" }, "a response for a page that is gone is dropped");
+  assert.equal(h.busy(), 0);
 
-  harness.navigate("#/activity");
+  location.hash = "#/activity";
   document.visibilityState = "hidden";
-  await harness.renderActivityBody(harness.generation());
-  assert.equal(requests.length, 2);
+  await h.load(2);
+  assert.equal(requests.length, 2, "a hidden page does not poll");
 });
 
 test("Activity keeps its last successful body on poll failures and never paints a 401", async () => {
   const location = { hash: "#/activity" };
-  let stale = null;
-  const main = {
-    innerHTML: "last successful body",
-    prepend(node) { stale = node; },
-  };
-  const document = {
-    visibilityState: "visible",
-    getElementById: (id) => id === "main" ? main : id === "activity-stale" ? stale : null,
-    createElement: () => ({ id: "", className: "", textContent: "" }),
-  };
   const requests = [];
-  const phases = [];
   const api = () => new Promise((resolve, reject) => requests.push({ resolve, reject }));
-  const harness = new Function(
-    "document", "location", "api", "paintActivityBody", "esc", "setPagePhase", "setPageFailure",
-    `let PAGE_RENDER_GENERATION=1,ACTIVITY_DETAIL_BUSY=0,ACTIVITY_SNAPSHOT={marker:"old"};
-     const DVR_SHARED={error:null}; const ACTIVITY_DVR={rows:[],next:null,loaded:false,error:null};
-     const DVR_PAGE={pendingId:null,selectedId:null,closedByUser:false};
-     function dvrPaintGlobal(){} function paintDvrHost(){} function dvrSetOverview(){}
-     function loadDvrRecent(){} function selectDvrDetail(){}
-     const matchMedia=()=>({matches:false});
-     ${shippedSource("renderActivityBody")};
-     return {renderActivityBody,clearSnapshot:()=>{ACTIVITY_SNAPSHOT=null;}};`,
-  )(
-    document, location, api, () => { throw new Error("failure must not repaint"); },
-    String, (_, generation, phase) => phases.push({ generation, phase }), () => {},
-  );
-  const failed = harness.renderActivityBody();
-  // The consolidated detail read fails as one page snapshot, so the previous
-  // successful body remains visible while the next poll can recover it.
-  requests[0].reject(new Error("cluster timeout"));
+  const h = activityDetailHarness(api, location, { visibilityState: "visible" });
+  const ok = h.load(1);
+  requests[0].resolve({ marker: "good" });
+  await ok;
+  const failed = h.load(1);
+  requests[1].reject(new Error("cluster timeout"));
   await failed;
-  assert.equal(main.innerHTML, "last successful body");
-  assert.match(stale.textContent, /Showing the last update/);
-  assert.deepEqual(phases.map((entry) => entry.phase), ["content", "settled"]);
+  assert.deepEqual(h.data.detail, { marker: "good" }, "a failed read keeps the last observation");
+  assert.equal(h.data.detailError, "cluster timeout");
+  assert.match(shippedSource("activityPageHtml"), /Refresh failed: \$\{esc\(ACTIVITY_DATA\.detailError\)\} · showing/);
 
-  phases.length = 0; stale = null; harness.clearSnapshot();
-  const unauthorized = harness.renderActivityBody();
+  h.data.detailError = null;
+  const unauthorized = h.load(1);
   const error = new Error("unauthorized"); error.status = 401;
-  requests[1].reject(error);
+  requests[2].reject(error);
   await unauthorized;
-  assert.equal(stale, null);
-  assert.deepEqual(phases, [], "logout owns the 401 transition; Activity commits nothing");
+  assert.equal(h.data.detailError, null, "logout owns the 401 transition; Activity commits nothing");
 });
 
 test("Activity keeps polling its detail body after the route settles", () => {
   // The structural golden stops this timer at the settled boundary, because
   // letting its second read land changes the captured DOM as well as the
-  // request count. That makes the poll invisible to the golden, so it is
-  // asserted here instead: the route arms it, at the interval it ships with,
-  // through the generation-guarded timer that a route change cancels.
+  // request count. Pin the behaviour here instead: the route arms one poll, at
+  // the interval it ships with, through the generation-guarded timer a route
+  // change cancels, and the poll reads the detail.
   const view = shippedSource("viewActivity");
-  assert.match(view, /setPageTimer\(\(\)=>renderActivityBody\(generation\),\s*3000,\s*generation\)/);
-  assert.match(shippedSource("renderActivityBody"), /api\("\/activity\/detail"\)/);
-  assert.match(
-    shippedSource("setPageTimer"),
-    /if\(generation!==PAGE_RENDER_GENERATION\)\{ clearInterval\(timer\)/,
-  );
-});
-
-test("Activity's detail poll survives what the golden cannot capture", () => {
-  // The structural golden cannot assert this. Activity's captured request
-  // inventory alternates between two and three /activity/detail calls
-  // depending on how loaded the runner is, and the second read is not merely
-  // an extra request — the fixture's session table arrives with it, so the
-  // same golden key captures two different pages. Pin the behaviour where it
-  // is deterministic instead: the route arms the poll, at the interval it
-  // ships with, through the generation-guarded timer a route change cancels.
-  const view = shippedSource("viewActivity");
-  assert.match(view, /setPageTimer\(\(\)=>renderActivityBody\(generation\),\s*3000,\s*generation\)/);
-  assert.match(shippedSource("renderActivityBody"), /api\("\/activity\/detail"\)/);
+  assert.match(view, /setPageTimer\(\(\)=>\{if\(!ACTIVITY_UI\.paused\)activityPoll\(generation,false\);\},3000,generation\)/);
+  assert.match(shippedSource("activityPoll"), /activityLoadDetail\(generation\)/);
+  assert.match(shippedSource("activityLoadDetail"), /api\("\/activity\/detail"\)/);
   assert.match(
     shippedSource("setPageTimer"),
     /if\(generation!==PAGE_RENDER_GENERATION\)\{ clearInterval\(timer\)/,
@@ -528,11 +462,13 @@ test("cockpit Settings makes the active tab and long System values distinct", as
   );
 
   // System's values are prose and paths, not cockpit labels. Keep the label
-  // treatment on dt, restore natural case/wrapping on dd, and give storage's
-  // potentially huge root list the shrinking column rather than max-content.
+  // treatment on dt, restore natural case/wrapping on dd, and let storage's
+  // potentially huge root list wrap in its own column rather than push the
+  // rates off the card.
   assert.match(SHIPPED_UI, /\.kvgrid dd\{[\s\S]*?text-transform:none;word-break:normal/);
-  assert.match(SHIPPED_UI, /\.storage-table\{grid-template-columns:minmax\(0,1fr\) max-content/);
-  assert.match(shippedSource("storageHtml"), /class="stgtable storage-table"/);
+  assert.match(SHIPPED_UI, /\.system-storage-body td:first-child\{overflow-wrap:anywhere\}/);
+  assert.match(SHIPPED_UI, /\.system-performance th:first-child,\.system-performance td:first-child\{[^}]*white-space:normal/);
+  assert.match(shippedSource("systemStorageCard"), /class="card system-card system-compact system-performance" id="system-storage-card"/);
   assert.match(shippedSource("systemVersionsCard"), /system-kv/);
   assert.match(SHIPPED_UI, /\.system-kv>\*\{min-width:0\}/);
   // Watch-state durability is reported once, on the Cluster tab, and nowhere
@@ -864,63 +800,49 @@ test("picture-in-picture keeps the lease alive that hiding would have dropped", 
   assert.equal(isPip(), true, "Safari reports PiP on the element, not the document");
 });
 
-test("Activity stale loads cannot install the page timer", async () => {
-  const activityLocation = { hash: "#/activity" };
-  const activityLoads = [];
-  const activityPhases = [];
-  const timers = [];
-  const activityHarness = new Function(
-    "location", "layoutChrome", "renderActivityBody", "setPageTimer", "setPagePhase", "paintActivityBody",
-    `let PAGE_RENDER_GENERATION=0,ACTIVITY_SNAPSHOT=null;
-     const ACTIVITY_DVR={rows:[]};
-     const ACTIVITY_VIEW={pendingJob:null},history={state:null};
-     const DVR_PAGE={selectedId:null,detailBusy:false,selected:null};
-     function selectDvrDetail(){} function scheduleDvrHistoryRefresh(){}
+function activityViewHarness(location, poll, timers, phases, cached) {
+  return new Function(
+    "location", "layoutChrome", "activityPoll", "setPageTimer", "setPagePhase", "activityRepaint",
+    `let PAGE_RENDER_GENERATION=0;
+     const ACTIVITY_UI={paused:false}, ACTIVITY_DATA={detail:${cached ? "{marker:\"cached\"}" : "null"}};
      ${shippedTopLevelSource("viewActivity")};
-     return {viewActivity,navigate:(hash)=>{location.hash=hash;PAGE_RENDER_GENERATION++;}};`,
+     return {viewActivity,navigate:(hash)=>{location.hash=hash;PAGE_RENDER_GENERATION++;},setGeneration:(g)=>{PAGE_RENDER_GENERATION=g;}};`,
   )(
-    activityLocation, () => {},
-    (generation) => new Promise((resolve) => activityLoads.push({ generation, resolve })),
+    location, () => {}, poll,
     (_, __, generation) => timers.push(generation),
-    (_, generation, phase) => activityPhases.push({ generation, phase }),
+    (_, generation, phase) => phases.push({ generation, phase }),
     () => {},
   );
-  const oldActivity = activityHarness.viewActivity();
-  assert.deepEqual(activityPhases, [{ generation: 1, phase: "shell" }],
+}
+
+test("Activity stale loads cannot install the page timer", async () => {
+  const location = { hash: "#/activity" };
+  const loads = [], phases = [], timers = [];
+  const h = activityViewHarness(location, (generation) => new Promise((resolve) => loads.push({ generation, resolve })), timers, phases, false);
+  const old = h.viewActivity();
+  assert.deepEqual(phases, [{ generation: 1, phase: "shell" }],
     "Activity shell commits before its delayed detail body");
-  activityHarness.navigate("#/settings");
-  activityLoads[0].resolve();
-  await oldActivity;
+  h.navigate("#/settings");
+  loads[0].resolve();
+  await old;
   assert.deepEqual(timers, []);
-  activityHarness.navigate("#/activity");
-  const currentActivity = activityHarness.viewActivity();
-  activityLoads[1].resolve();
-  await currentActivity;
+  h.navigate("#/activity");
+  const current = h.viewActivity();
+  loads[1].resolve();
+  await current;
   assert.equal(timers.length, 1);
 });
 
 test("Activity paints its cached body before a slow current refresh", async () => {
-  const location={hash:"#/activity"}, phases=[], painted=[], timers=[];
+  const location = { hash: "#/activity" }, phases = [], timers = [];
   let release;
-  const harness=new Function(
-    "location","layoutChrome","renderActivityBody","setPageTimer","setPagePhase","paintActivityBody",
-    `let PAGE_RENDER_GENERATION=1,ACTIVITY_SNAPSHOT={marker:"cached"};
-     const ACTIVITY_DVR={rows:[]};
-     const ACTIVITY_VIEW={pendingJob:null},history={state:null};
-     const DVR_PAGE={selectedId:null,detailBusy:false,selected:null};
-     function selectDvrDetail(){} function scheduleDvrHistoryRefresh(){}
-     ${shippedTopLevelSource("viewActivity")}; return {viewActivity};`,
-  )(
-    location,()=>{},()=>new Promise(resolve=>{release=resolve;}),
-    (_,__,generation)=>timers.push(generation),(_,__,phase)=>phases.push(phase),
-    (value)=>painted.push(value.marker),
-  );
-  const pending=harness.viewActivity(1);
-  assert.deepEqual(painted,["cached"]);
-  assert.deepEqual(phases,["shell","content"]);
-  assert.deepEqual(timers,[]);
+  const h = activityViewHarness(location, () => new Promise((resolve) => { release = resolve; }), timers, phases, true);
+  h.setGeneration(1);
+  const pending = h.viewActivity(1);
+  assert.deepEqual(phases.map((p) => p.phase), ["shell", "content"]);
+  assert.deepEqual(timers, []);
   release(); await pending;
-  assert.deepEqual(timers,[1]);
+  assert.deepEqual(timers, [1]);
 });
 
 test("Settings loads only the active tab manifest", () => {
@@ -931,13 +853,17 @@ test("Settings loads only the active tab manifest", () => {
     libraries: { required: ["settings", "libs", "status", "dvConversions"], secondary: [] },
     metadata: { required: ["settings"], secondary: ["libs", "developerReadiness"] },
     playback: { required: ["settings"], secondary: ["developerReadiness"] },
+    subtitles: { required: ["subtitlePreferences", "aiSubtitles"], secondary: [] },
     livetv: { required: ["settings"], secondary: ["developerReadiness"] },
     analysis: { required: ["settings", "analysis"], secondary: ["developerReadiness"] },
-    maintenance: { required: ["settings", "dvConversions"], secondary: ["developerReadiness"] },
+    maintenance: { required: ["settings", "dvConversions", "maintenance"], secondary: ["developerReadiness"] },
     users: { required: ["settings", "users"], secondary: [] },
-    system: { required: ["sys"], secondary: ["https", "sourceLaunch"] },
-    cluster: { required: ["cluster"], secondary: ["clusterOps", "developerReadiness", "settings"] },
-    sharing: { required: ["settings", "sharingStatus", "sharingImports", "sharingExports"], secondary: ["developerReadiness"] },
+    // Resource limits (saved capacity choices) come only from /settings.
+    system: { required: ["sys"], secondary: ["https", "settings"] },
+    // The feature report fans out like the status, so it never holds the board.
+    cluster: { required: ["cluster"], secondary: ["clusterOps", "clusterFeatures", "developerReadiness", "settings"] },
+    // Settings → Sharing lists pending invitations (approved redesign, 2026-11-28).
+    sharing: { required: ["settings", "sharingStatus", "sharingImports", "sharingExports", "sharingInvitations"], secondary: ["developerReadiness"] },
     integrations: { required: ["settings", "trakt"], secondary: ["developerReadiness"] },
     remotes: { required: ["settings"], secondary: ["developerReadiness"] },
     developer: { required: ["settings"], secondary: ["developerReadiness"] },
@@ -1311,9 +1237,12 @@ test("Dolby Vision settings controls have accessible names", () => {
     "the mode select no longer carries its own Save — the drawer's Save owns it");
   assert.match(shippedSource("saveLibDrawer"), /libraries\/\$\{id\}\/dv-conversion/,
     "the drawer Save writes the Dolby Vision mode");
-  const panel = shippedSource("dvDiskPanel");
-  assert.match(panel, /<label class="schedpair" for="dv-parallel">Parallel files/);
-  assert.match(panel, /aria-label="Save Dolby Vision conversion settings"/);
+  // Maintenance names its Dolby Vision controls; each saves when changed.
+  const panel = shippedSource("maintenanceBody");
+  assert.match(panel, /maintSelect\("dv_disk_convert_parallel",[^\n]*?settings\.dv_disk_convert_parallel\|\|1,"Files converted at once"\)/);
+  assert.match(panel, /maintSwitch\("dv_disk_keep_original",!!settings\.dv_disk_keep_original,"Keep the Profile 7 original"\)/);
+  assert.match(shippedSource("maintSelect"), /aria-label="\$\{esc\(label\)\}"/);
+  assert.match(shippedSource("maintSwitch"), /aria-label="\$\{esc\(label\)\}"/);
 
   const escapeHtml = (value) => String(value)
     .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -1403,7 +1332,10 @@ test("Dolby Vision settings controls have accessible names", () => {
 
   const renderRecovery = new Function(
     "esc",
-    `${shippedSource("dvRecoveryGuardsHtml")}; return dvRecoveryGuardsHtml;`,
+    `${shippedSource("maintPlural")}
+     ${shippedSource("dvRecoveryGuardsHtml")}
+     ${shippedSource("dvOrphanRowsHtml")}
+     return dv=>dvRecoveryGuardsHtml(dv)+"|ROWS|"+dvOrphanRowsHtml(dv);`,
   )(escapeHtml);
   const recovery = renderRecovery(
     {
@@ -1420,9 +1352,9 @@ test("Dolby Vision settings controls have accessible names", () => {
       },
     }
   );
-  assert.match(recovery, /<b>2<\/b> active guards · <b>4<\/b> transitions pending · 1 recording · 3 awaiting scratch cleanup · 4 ready for ledger retirement/);
-  assert.match(recovery, /Review orphaned recovery records \(9\)/);
-  assert.match(recovery, /Showing 1 of 9 orphaned records in this bounded snapshot/);
+  assert.match(recovery, /title="2 active · 4 transitions pending · 1 recording · 3 awaiting scratch cleanup · 4 ready for ledger retirement">2 recovery guards active · 4 transitions pending · <span class="warn">9 orphaned<\/span>/);
+  assert.match(recovery, /<b>Orphaned recovery records<\/b>/);
+  assert.match(recovery, /Showing 1 of 9 orphaned records\./);
   for (const escaped of ["guard-&lt;1&gt;", "/media/&lt;former&gt;.mkv", "/media/.&lt;guard&gt;.mkv"])
     assert.match(recovery, new RegExp(escaped));
   assert.doesNotMatch(recovery, /<former>|<guard>/,
@@ -1433,288 +1365,19 @@ test("Dolby Vision settings controls have accessible names", () => {
       orphans: [{ guard_id: "visible", state: "active", source_path: "/former" }],
     },
   });
-  assert.match(failVisibleRecovery, /Review orphaned recovery records \(1\)/,
+  assert.match(failVisibleRecovery, /<span class="warn">1 orphaned<\/span>/,
     "a concrete orphan row remains visible even if a future projection regresses its count");
-  assert.doesNotMatch(failVisibleRecovery, /No orphaned recovery records/);
-  assert.match(panel, /id="dv-recovery-guards"/);
+  assert.match(failVisibleRecovery, /<code>visible<\/code>/);
+  const countOnly = renderRecovery({ recovery_guards: { summary: { orphaned: 2 }, orphans: [] } });
+  assert.match(countOnly, /2 orphaned, but this bounded snapshot returned no records/,
+    "a count with no list says so rather than showing nothing");
+  const clean = renderRecovery({ recovery_guards: { summary: { active: 3 }, orphans: [] } });
+  assert.match(clean, /3 recovery guards active · none orphaned<\/span>\|ROWS\|$/, "with none orphaned there is nothing to list");
+  assert.match(panel, /statusId:"dv-recovery-guards",status:dvRecoveryGuardsHtml\(dv\)/);
+  assert.match(panel, /dvOrphanRowsHtml\(dv\)/);
   const paint = shippedSource("paintDvConversionProgress");
-  assert.match(paint, /recovery\.innerHTML=dvRecoveryGuardsHtml\(snapshot\)/,
+  assert.match(paint, /paintMaintenanceDv\(snapshot\)/,
     "an already-bounded active conversion refresh also repaints its guard lifecycle");
-});
-
-test("Analysis workspace uses server pages and separates expected outcomes", () => {
-  const main={innerHTML:"",querySelectorAll:()=>[]};
-  const document={activeElement:null,body:{contains:()=>true},getElementById:(id)=>id==="main"?main:null};
-  const harness=new Function(
-    "document","esc","fmtAgo","fmtBytes",
-    `let ANALYSIS_SNAPSHOT=null,ANALYSIS_ROW_LOOKUP=new Map();
-     let ANALYSIS_VIEW={filter:"all",query:"",page:1,pageSize:25,auto:true,cursors:[""]};
-     ${shippedSource("analysisStateLabel")}
-     ${shippedSource("analysisPhase")}
-     ${shippedSource("analysisErrorInfo")}
-     ${shippedSource("analysisErrorHtml")}
-     ${shippedSource("analysisRows")}
-     ${shippedSource("analysisCounts")}
-     ${shippedSource("nodeLabel")}
-     ${shippedSource("analysisNodeCell")}
-     ${shippedSource("analysisNodeDetail")}
-     ${shippedSource("analysisRowKey")}
-     ${shippedSource("analysisLocalPlayback")}
-     ${shippedSource("analysisDisposition")}
-     ${shippedSource("analysisErrors")}
-     ${shippedSource("analysisAttemptHistory")}
-     ${shippedSource("analysisAttemptHistoryHtml")}
-     ${shippedSource("analysisAction")}
-     ${shippedSource("analysisCanRetry")}
-     ${shippedSource("analysisPageUrl")}
-     ${shippedSource("analysisAttentionGroups")}
-     const ANALYSIS_RECONCILE={open:false}, ANALYSIS_COVERAGE={open:false};
-     ${shippedSource("analysisReconcileHtml")}
-     ${shippedSource("analysisCoverageHtml")}
-     ${shippedSource("paintAnalysis")}
-     return {
-       paint:(snapshot)=>{ANALYSIS_SNAPSHOT=snapshot;paintAnalysis(snapshot);},
-       page:(page,snapshot)=>{ANALYSIS_VIEW.page=page;paintAnalysis(snapshot);},
-       url:(view)=>{Object.assign(ANALYSIS_VIEW,view);return analysisPageUrl();},
-       disposition:analysisDisposition,retry:analysisCanRetry,
-       error:analysisErrorInfo,html:()=>document.getElementById("main").innerHTML,
-     };`,
-  )(document,(value)=>String(value??""),()=>"just now",(value)=>`${value} B`);
-  const rows=Array.from({length:25},(_,index)=>({
-    row_key:`job:job-${index}`,request_id:"",job_id:`job-${index}`,
-    file_id:String(index+1),item_id:String(index+100),title:`Movie ${index}`,
-    state:"ready",request_state:"",job_state:"ready",disposition:"ready",
-    updated_at_ms:100-index,attempts:1,owner_node_id:"node-a",
-    target_node_id:"",pipeline_version:"0123456789ab",source_size:123,
-    request_error_code:"",job_error_code:"",action:"rebuild",
-  }));
-  const summary={available:true,enabled:true,scope:"active_and_recent_terminal",terminal_window:8192,total:26,active:0,attention:0,expected:0,ready:26};
-  harness.paint({enabled:true,now_ms:200,filtered_total:26,next_cursor:"5|76|job:job-24",rows,summary});
-  assert.match(harness.html(),/Showing 1–25 of 26/);
-  assert.match(harness.html(),/Page 1 of 2/);
-  assert.match(harness.html(),/Summary window/);
-  assert.match(harness.html(),/All <b>26<\/b>/);
-  assert.match(harness.html(),/<th scope="col">Actions<\/th>/);
-  assert.doesNotMatch(harness.html(),/Attention <b>/,
-    "sampled summary values are never presented as exact full-history filter counts");
-  assert.doesNotMatch(SHIPPED_UI,/Analysis is caught up/);
-  harness.page(2,{enabled:true,now_ms:200,filtered_total:26,next_cursor:null,rows:[rows[0]],summary});
-  assert.match(harness.html(),/Showing 26–26 of 26/);
-  assert.match(harness.html(),/Page 2 of 2/);
-  assert.equal(
-    harness.url({filter:"attention",query:"mount offline",page:2,pageSize:50,cursors:["","3|20|request:r1"]}),
-    "/analysis/jobs?limit=50&filter=attention&q=mount+offline&cursor=3%7C20%7Crequest%3Ar1",
-  );
-  const unsupported={state:"failed",request_error_code:"unsupported",job_error_code:"",action:"none"};
-  const deleted={state:"cancelled",request_error_code:"source_deleted",job_error_code:"",action:"none"};
-  const failed={state:"failed",request_error_code:"source_unavailable",job_error_code:"",action:"retry"};
-  const superseded={state:"cancelled",request_error_code:"source_superseded",job_error_code:"",action:"analyze_current"};
-  assert.equal(harness.disposition(unsupported),"unsupported");
-  assert.equal(harness.disposition(deleted),"expected");
-  assert.equal(harness.retry(unsupported),false);
-  assert.equal(harness.retry(deleted),false);
-  assert.equal(harness.retry(failed),true);
-  assert.equal(harness.retry(superseded),true);
-  harness.page(1,{enabled:true,now_ms:200,filtered_total:0,next_cursor:null,rows:[],summary:{...summary,total:0,ready:0}});
-  assert.match(harness.html(),/Showing 0–0 of 0/);
-  assert.doesNotMatch(harness.html(),/Showing 0–-1/);
-  const sourceFailure=harness.error("source_unavailable");
-  assert.equal(sourceFailure.title,"Source file is unavailable");
-  assert.match(sourceFailure.next,/mount is online/);
-  const unknown=harness.error("future_failure_code");
-  assert.match(unknown.detail,/unrecognized error code/);
-  assert.match(unknown.next,/Copy the diagnostics/);
-});
-
-test("Analysis row Retry targets the exact durable request", () => {
-  const action=shippedSource("actOnAnalysisRow");
-  assert.match(action,/action==="retry"&&row\.request_id/);
-  assert.match(action,/`\/analysis\/jobs\/\$\{row\.request_id\}\/retry`/);
-  assert.match(action,/components:\[row\.component\|\|"fragment_index"\]/,
-    "non-retry row actions stay scoped to the row component");
-  const paint=shippedSource("paintAnalysis");
-  assert.match(paint,/onclick='actOnAnalysisRow\(/);
-  assert.doesNotMatch(paint,/onclick='requestAnalysis\(/,
-    "row Retry never falls through to a broad forced file request");
-});
-
-test("Analysis refresh preserves stale data, focus, and accessible state", () => {
-  const refresh=shippedSource("renderAnalysis");
-  assert.match(refresh,/if\(main&&ANALYSIS_SNAPSHOT\)/);
-  assert.match(refresh,/Showing the last update — refresh failed/);
-  assert.match(refresh,/aria-live","polite"/);
-  const paint=shippedSource("paintAnalysis");
-  assert.match(paint,/dataset\.analysisFocus/);
-  assert.match(paint,/target\.focus\(\)/);
-  assert.match(paint,/setSelectionRange/);
-  assert.match(paint,/aria-pressed=/);
-  assert.match(paint,/role="status" aria-live="polite"/);
-  const view=shippedSource("viewAnalysis");
-  assert.match(view,/setPageTimer\(\(\)=>\{ if\(ANALYSIS_VIEW\.auto\) renderAnalysisSummary\(generation\)/,
-    "the workspace polls only the compact summary, never the full history query");
-  assert.doesNotMatch(view,/setPageTimer\([^\n]*renderAnalysis\(generation\)/);
-});
-
-test("Analysis summary polling refreshes queue state and countdown time", async () => {
-  const api=async()=>({available:true,enabled:false,now_ms:42_000,active:0,total:0});
-  const document={visibilityState:"visible"};
-  const harness=new Function(
-    "api","document","location",
-    `let PAGE_RENDER_GENERATION=1,ANALYSIS_SUMMARY_BUSY=null;
-     let ANALYSIS_SUMMARY=null;
-     let ANALYSIS_SNAPSHOT={enabled:true,now_ms:1_000,rows:[],summary:{enabled:true,now_ms:1_000}};
-     const painted=[];
-     const paintAnalysis=(snapshot)=>painted.push({...snapshot});
-     ${shippedSource("renderAnalysisSummary")}
-     return {run:()=>renderAnalysisSummary(1),painted,snapshot:()=>ANALYSIS_SNAPSHOT};`,
-  )(api,document,{hash:"#/analysis"});
-
-  await harness.run();
-  assert.equal(harness.snapshot().enabled,false,"the paused banner follows the compact summary");
-  assert.equal(harness.snapshot().now_ms,42_000,"lease and retry countdowns advance with the summary clock");
-  assert.equal(harness.painted.length,1);
-});
-
-test("Analysis refresh queues changed views and never paints an obsolete response", async () => {
-  const jobReads=[];
-  const api=(url)=>{
-    if(url==="/analysis/summary") return Promise.resolve({available:true,enabled:true});
-    return new Promise(resolve=>jobReads.push({url,resolve}));
-  };
-  const main={innerHTML:"",prepend:()=>{}};
-  const document={
-    visibilityState:"visible",activeElement:null,body:{contains:()=>true},
-    getElementById:(id)=>id==="main"?main:null,createElement:()=>({setAttribute:()=>{}}),
-  };
-  const harness=new Function(
-    "api","document","location",
-    `let PAGE_RENDER_GENERATION=1,ANALYSIS_BUSY=null,ANALYSIS_PENDING=null;
-     let ANALYSIS_SNAPSHOT=null,ANALYSIS_SUMMARY=null;
-     let ANALYSIS_VIEW={filter:"all",query:"",page:1,pageSize:25,auto:false,cursors:[""]};
-     const painted=[];
-     const paintAnalysis=(snapshot)=>painted.push(snapshot.marker);
-     const setPageFailure=()=>{},setPagePhase=()=>{},esc=String;
-     ${shippedSource("analysisPageUrl")}
-     ${shippedSource("renderAnalysis")}
-     return {
-       start:()=>renderAnalysis(1),
-       change:()=>{ANALYSIS_VIEW.filter="attention";return renderAnalysis(1,true);},
-       painted,
-     };`,
-  )(api,document,{hash:"#/analysis"});
-
-  const first=harness.start();
-  assert.match(jobReads[0].url,/filter=all/);
-  await harness.change();
-  jobReads[0].resolve({marker:"obsolete",rows:[],filtered_total:0,next_cursor:null});
-  await first;
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(jobReads.length,2,"the changed filter is fetched after the active read settles");
-  assert.match(jobReads[1].url,/filter=attention/);
-  assert.deepEqual(harness.painted,[],"the old filter response is never painted");
-  jobReads[1].resolve({marker:"current",rows:[],filtered_total:0,next_cursor:null});
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.deepEqual(harness.painted,["current"]);
-});
-
-test("Analysis re-entry aborts an older generation and immediately loads the current one", async () => {
-  const reads=[];
-  const api=(url,{signal}={})=>new Promise((resolve,reject)=>{
-    const read={url,resolve,reject,signal}; reads.push(read);
-    if(signal) signal.addEventListener("abort",()=>{
-      const error=new Error("aborted"); error.name="AbortError"; reject(error);
-    },{once:true});
-  });
-  const document={visibilityState:"visible",getElementById:()=>null};
-  const harness=new Function(
-    "api","document","location",
-    `let PAGE_RENDER_GENERATION=1,ANALYSIS_BUSY=null,ANALYSIS_PENDING=null;
-     let ANALYSIS_SNAPSHOT=null,ANALYSIS_SUMMARY=null;
-     let ANALYSIS_VIEW={filter:"all",query:"",page:1,pageSize:25,auto:false,cursors:[""]};
-     const paintAnalysis=()=>{},setPageFailure=()=>{},setPagePhase=()=>{},esc=String;
-     ${shippedSource("analysisPageUrl")}
-     ${shippedSource("renderAnalysis")}
-     return {
-       start:()=>renderAnalysis(1),
-       reenter:()=>{PAGE_RENDER_GENERATION=2;return renderAnalysis(2);},
-     };`,
-  )(api,document,{hash:"#/analysis"});
-
-  const old=harness.start();
-  assert.equal(reads.length,2,"history and compact summary start together");
-  await harness.reenter();
-  await old;
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(reads[0].signal.aborted,true);
-  assert.equal(reads[1].signal.aborted,true);
-  assert.equal(reads.length,4,"the current generation starts without waiting for a timer");
-  reads[2].resolve({rows:[],filtered_total:0,next_cursor:null});
-  reads[3].resolve({available:true,enabled:true});
-  await Promise.resolve();
-  await Promise.resolve();
-});
-
-test("Analysis repaint restores row-link and disclosure focus with stable keys", () => {
-  let focusKey="item:job:one",focused=[];
-  const target={dataset:{analysisFocus:focusKey},focus:()=>focused.push(focusKey)};
-  const openDetail={dataset:{analysisKey:"job:one"}};
-  const main={
-    innerHTML:"",
-    querySelectorAll:(selector)=>selector.startsWith("details")?[openDetail]:[target],
-  };
-  const active={dataset:{analysisFocus:focusKey}};
-  const document={activeElement:active,body:{contains:()=>true},getElementById:(id)=>id==="main"?main:null};
-  const harness=new Function(
-    "document","esc","fmtAgo","fmtBytes",
-    `let ANALYSIS_SNAPSHOT=null,ANALYSIS_ROW_LOOKUP=new Map();
-     let ANALYSIS_VIEW={filter:"all",query:"",page:1,pageSize:25,auto:false,cursors:[""]};
-     ${shippedSource("analysisStateLabel")}
-     ${shippedSource("analysisPhase")}
-     ${shippedSource("analysisErrorInfo")}
-     ${shippedSource("analysisErrorHtml")}
-     ${shippedSource("analysisRows")}
-     ${shippedSource("analysisCounts")}
-     ${shippedSource("nodeLabel")}
-     ${shippedSource("analysisNodeCell")}
-     ${shippedSource("analysisNodeDetail")}
-     ${shippedSource("analysisRowKey")}
-     ${shippedSource("analysisLocalPlayback")}
-     ${shippedSource("analysisDisposition")}
-     ${shippedSource("analysisErrors")}
-     ${shippedSource("analysisAttemptHistory")}
-     ${shippedSource("analysisAttemptHistoryHtml")}
-     ${shippedSource("analysisAction")}
-     ${shippedSource("analysisCanRetry")}
-     ${shippedSource("analysisAttentionGroups")}
-     const ANALYSIS_RECONCILE={open:false}, ANALYSIS_COVERAGE={open:false};
-     ${shippedSource("analysisReconcileHtml")}
-     ${shippedSource("analysisCoverageHtml")}
-     ${shippedSource("paintAnalysis")}
-     return (snapshot)=>{ANALYSIS_SNAPSHOT=snapshot;paintAnalysis(snapshot);};`,
-  )(document,String,()=>"just now",value=>`${value} B`);
-  const row={
-    row_key:"job:one",request_id:"",job_id:"one",file_id:"1",item_id:"2",title:"Movie",
-    state:"ready",request_state:"",job_state:"ready",disposition:"ready",action:"rebuild",
-    updated_at_ms:100,attempts:1,owner_node_id:"node-a",target_node_id:"",
-    pipeline_version:"0123456789ab",source_size:123,request_error_code:"",job_error_code:"",
-  };
-  const snapshot={enabled:false,now_ms:200,filtered_total:1,next_cursor:null,rows:[row],summary:{available:true,total:1,ready:1}};
-  harness(snapshot);
-  assert.deepEqual(focused,["item:job:one"]);
-  assert.match(main.innerHTML,/data-analysis-focus="item:job:one"/);
-  assert.match(main.innerHTML,/data-analysis-focus="details:job:one"/);
-  assert.match(main.innerHTML,/data-analysis-focus="paused-settings"/);
-  assert.match(main.innerHTML,/data-analysis-key="job:one" open/);
-
-
-  focusKey="details:job:one";
-  active.dataset.analysisFocus=focusKey;
-  target.dataset.analysisFocus=focusKey;
-  harness(snapshot);
-  assert.deepEqual(focused,["item:job:one","details:job:one"]);
 });
 
 test("Settings drops a node-local scan error superseded by replicated success", () => {
@@ -1760,13 +1423,15 @@ test("Settings executes exact required and secondary waves for every tab", async
     metadata:{required:["/settings"],secondary:["/libraries","/developer/readiness"]},
     playback:{required:["/settings"],secondary:["/developer/readiness"]},
     livetv:{required:["/settings"],secondary:["/developer/readiness"]},
-    analysis:{required:["/settings","/analysis/summary"],secondary:["/developer/readiness"]},
-    maintenance:{required:["/settings","/dv-conversions"],secondary:["/developer/readiness"]},
+    analysis:{required:["/settings","/analysis/summary","/cluster/jobs/overview"],secondary:["/developer/readiness"]},
+    maintenance:{required:["/settings","/dv-conversions","/maintenance"],secondary:["/developer/readiness"]},
     users:{required:["/settings","/users"],secondary:[]},
-    system:{required:["/system"],secondary:["/system/https","/developer/source-launch"]},
+    // The Resources card's limits paint from the saved capacity choices, which only
+    // /settings carries; they fill their own mount, so the System page never waits for it.
+    system:{required:["/system"],secondary:["/system/https","/settings"]},
     // The cluster settings cards fill their own mount when /settings lands; the
     // health board never waits for it.
-    cluster:{required:["/cluster/nodes"],secondary:["/cluster/status","/developer/readiness","/settings","cluster-log"]},
+    cluster:{required:["/cluster/nodes"],secondary:["/cluster/status","/cluster/features","/developer/readiness","/settings","cluster-log"]},
     integrations:{required:["/settings","/trakt/status"],secondary:["/developer/readiness"]},
     remotes:{required:["/settings"],secondary:["/developer/readiness"]},
     // The switches paint from the settings snapshot; the advisory prerequisite
@@ -1786,9 +1451,9 @@ test("Settings executes exact required and secondary waves for every tab", async
     const harness=new Function(
       "location","SETTINGS_ENDPOINTS","SETTINGS_MANIFEST","settingsTab","renderSettings",
       "patchSettingsSecondary","patchSettingsSecondaryError","refreshLogs","refreshClusterLogs",
-      "setPageFailure","setPagePhase","document","applySourceLaunch",
+      "setPageFailure","setPagePhase","document",
       `let PAGE_RENDER_GENERATION=1,SETTINGS=null,TRAKT=null,CLUSTER_LOADED=false,
-         SETTINGS_HTTPS_EPOCH=0,SETTINGS_SOURCE_LAUNCH_EPOCH=0,SETTINGS_DATA={},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map(),
+         SETTINGS_HTTPS_EPOCH=0,SETTINGS_DATA={},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map(),
          DV_SETTINGS_POLL_AT=0; const DV_PROGRESS_POLL_MS=10000;
        const SERVER={cluster_enabled:${expected.legacy?"undefined":expected.clustered!==false}};
        ${shippedSource("settingsClusterEnabled")};
@@ -1798,7 +1463,6 @@ test("Settings executes exact required and secondary waves for every tab", async
        ${shippedSource("cacheSettings")};
        ${shippedSource("cacheTrakt")};
        ${shippedSource("loadSettingsKey")};
-       ${shippedSource("loadSourceLaunchCard")};
        ${shippedSource("loadSettingsTab")};
        return {load:()=>loadSettingsTab(1,${JSON.stringify(tab)})};`,
     )(
@@ -1806,7 +1470,7 @@ test("Settings executes exact required and secondary waves for every tab", async
       ()=>phases.push("secondary-patch"),()=>phases.push("secondary-error"),
       ()=>new Promise(resolve=>logReleases.push({kind:"system-log",resolve})),
       ()=>new Promise(resolve=>logReleases.push({kind:"cluster-log",resolve})),
-      ()=>{},(_,__,phase)=>phases.push(phase),{getElementById:()=>null},()=>phases.push("secondary-patch"),
+      ()=>{},(_,__,phase)=>phases.push(phase),{getElementById:()=>null},
     );
     const load=harness.load(); await nextTurn();
     assert.deepEqual(requests.map(request=>request.url),expected.required,`${tab} required wave`);
@@ -2082,7 +1746,7 @@ test("Page phases are generation-fenced, ordered, and wired to measured routes",
   const settingsLoad = shippedSource("loadSettingsTab");
   assert.match(settingsLoad, /setPagePhase\(route,generation,"content"\)/);
   assert.match(settingsLoad, /setPagePhase\(route,generation,"settled"\)/);
-  const activity = shippedSource("renderActivityBody");
+  const activity = shippedSource("viewActivity");
   assert.match(activity, /setPagePhase\("#\/activity",generation,"content"\)/);
   assert.match(activity, /setPagePhase\("#\/activity",generation,"settled"\)/);
 });
@@ -2112,7 +1776,9 @@ test("a healthy Cluster tab reads the roster and the status once per 15 s gate, 
   // roster read was added on the status gate (2026-11-18) so "Nodes
   // reachable", the strip's verdict and the heartbeats follow a voter that
   // stops answering without a Refresh. That is the whole budget: one extra
-  // cheap read per gate, no new timer, no new endpoint.
+  // cheap read per gate, no new timer, no new endpoint. The cluster feature
+  // report (CLUSTER-FEATURE-VISIBILITY.md) rides the same gate: one more
+  // fan-out per fifteen seconds, never between.
   const PANEL = require("../../crates/plurxd/src/web/cluster-panel.js");
   const nodes = ["lab1", "lab2", "lab3"].map((host, index) => ({
     node_id: `node-${index + 1}`, hostname: host, raft_id: index + 1, role: "voter", is_voter: true,
@@ -2135,6 +1801,8 @@ test("a healthy Cluster tab reads the roster and the status once per 15 s gate, 
      const location={hash:"#/settings/cluster"};
      const settingsTab=()=>"cluster",settingsCurrent=()=>true,refreshLogs=async()=>{},refreshClusterLogs=async()=>{};
      const renderSettings=()=>{},cacheTrakt=(value)=>value,paintTrakt=()=>{};
+     const SETTINGS_ENDPOINTS={clusterFeatures:()=>api("/cluster/features")};
+     const patchClusterFeatures=()=>{};
      ${shippedSource("settingsClusterEnabled")}
      ${shippedSource("isSettingsRoute")}
      ${shippedSource("clusterOpsReceived")}
@@ -2155,7 +1823,8 @@ test("a healthy Cluster tab reads the roster and the status once per 15 s gate, 
   )(
     (url) => {
       reads.push(url);
-      return Promise.resolve(JSON.parse(JSON.stringify(url === "/cluster/nodes" ? cluster : ops)));
+      return Promise.resolve(JSON.parse(JSON.stringify(url === "/cluster/nodes" ? cluster
+        : url === "/cluster/features" ? { generated_unix: clock.now, nodes: [], features: [] } : ops)));
     },
     PANEL,
     clock,
@@ -2170,7 +1839,8 @@ test("a healthy Cluster tab reads the roster and the status once per 15 s gate, 
   const count = (url) => reads.filter((read) => read === url).length;
   assert.equal(count("/cluster/status"), 4, "one fan-out per fifteen seconds");
   assert.equal(count("/cluster/nodes"), 4, "one roster read per gate on a healthy cluster, none between");
-  assert.equal(reads.length, 8, `no other read: ${reads.join(", ")}`);
+  assert.equal(count("/cluster/features"), 4, "one feature report per gate");
+  assert.equal(reads.length, 12, `no other read: ${reads.join(", ")}`);
 });
 
 main().catch((error) => {
@@ -2189,68 +1859,53 @@ process.on("beforeExit", () => {
   if (failures) process.exitCode = 1;
 });
 
-test("A failed row lists the code every charged attempt ended with", () => {
-  // `job_error_code` on an exhausted budget is always `attempt_limit`, which
-  // names no cause. The row now carries the history the operator text has
-  // always promised.
-  const main={innerHTML:"",querySelectorAll:()=>[]};
-  const document={activeElement:null,body:{contains:()=>true},getElementById:(id)=>id==="main"?main:null};
-  const harness=new Function(
-    "document","esc","fmtAgo","fmtBytes",
-    `let ANALYSIS_SNAPSHOT=null,ANALYSIS_ROW_LOOKUP=new Map();
-     let ANALYSIS_VIEW={filter:"all",query:"",page:1,pageSize:25,auto:false,cursors:[""]};
-     ${shippedSource("analysisStateLabel")}
-     ${shippedSource("analysisPhase")}
-     ${shippedSource("analysisErrorInfo")}
-     ${shippedSource("analysisErrorHtml")}
-     ${shippedSource("analysisRows")}
-     ${shippedSource("analysisCounts")}
-     ${shippedSource("nodeLabel")}
-     ${shippedSource("analysisNodeCell")}
-     ${shippedSource("analysisNodeDetail")}
-     ${shippedSource("analysisRowKey")}
-     ${shippedSource("analysisLocalPlayback")}
-     ${shippedSource("analysisDisposition")}
-     ${shippedSource("analysisErrors")}
-     ${shippedSource("analysisAttemptHistory")}
-     ${shippedSource("analysisAttemptHistoryHtml")}
-     ${shippedSource("analysisAction")}
-     ${shippedSource("analysisCanRetry")}
-     ${shippedSource("analysisAttentionGroups")}
-     const ANALYSIS_RECONCILE={open:false}, ANALYSIS_COVERAGE={open:false};
-     ${shippedSource("analysisReconcileHtml")}
-     ${shippedSource("analysisCoverageHtml")}
-     ${shippedSource("paintAnalysis")}
-     return (snapshot)=>{ANALYSIS_SNAPSHOT=snapshot;paintAnalysis(snapshot);};`,
-  )(document,String,()=>"just now",value=>`${value} B`);
-  const base={
-    row_key:"job:one",request_id:"",job_id:"one",file_id:"1",item_id:"2",title:"Movie",
-    state:"failed",request_state:"",job_state:"failed",disposition:"attention",action:"retry",
-    updated_at_ms:100,attempts:5,owner_node_id:"node-a",target_node_id:"",
-    pipeline_version:"0123456789ab",source_size:123,request_error_code:"",
-    job_error_code:"attempt_limit",
-    job_attempt_errors:["source_unavailable","lease_expired","source_attestation_failed"],
-  };
-  const snapshot={enabled:false,now_ms:200,filtered_total:1,next_cursor:null,rows:[base],
-    summary:{available:true,total:1,ready:0}};
-  harness(snapshot);
-  assert.match(main.innerHTML,/analysis-attempts/);
-  assert.match(main.innerHTML,/source_unavailable/);
-  assert.match(main.innerHTML,/lease_expired/);
-  assert.match(main.innerHTML,/source_attestation_failed/);
-  // The terminal code alone is still shown, and still says nothing on its own.
-  assert.match(main.innerHTML,/attempt_limit/);
-
-  // A row that has charged nothing renders no list at all.
-  harness({...snapshot,rows:[{...base,job_attempt_errors:[]}]});
-  assert.ok(!/analysis-attempts/.test(main.innerHTML));
+test("A failed job lists the code every charged attempt ended with", () => {
+  // `error_code` on an exhausted budget is `attempt_limit`, which names no
+  // cause, so the job's detail lists what each attempt ended with.
+  const detailHtml = new Function(
+    "esc", "ACTIVITY_DATA",
+    `${["actFacts", "actSection", "actFoot", "actBox", "actPlural", "actNum", "actSpan", "actClock", "analysisErrorInfo"]
+      // The last helper of a file runs on into the next file's preamble; keep
+      // only the declaration itself.
+      .map((name) => shippedSource(name).split(/\n(?=const |let |"use strict")/)[0]).join("\n")}
+     function activityNodeName(id){return id;} function activityRequestedBy(){return "Library scan";}
+     function activityJobProgressRow(){return null;} function activityJobWaitText(){return "";}
+     function activityJobActions(){return "";} function fmtBytes(v){return String(v);}
+     const ACTIVITY_REFUSAL_CODES=new Set(["node_local_refusal"]),ACTIVITY_YIELD_REASONS={};
+     ${shippedSource("activityAttemptRefused")}
+     ${shippedSource("activityAttemptWords")}
+     ${["activityRetryOf", "activityRetryCovered", "activityJobNote", "activityProgressExtras", "activityIndexDiagnosticHtml"].map(shippedSource).join("\n")}
+     function activityIsOpen(){return false;} function clockFromSec(v){return String(v);}
+     ${shippedSource("activityJobDetailHtml")}
+     return activityJobDetailHtml;`,
+  )((value) => String(value), {
+    jobDetail: new Map([["one", { at: 1, detail: {
+      job: { id: "one", state: "failed", error_code: "attempt_limit", failed_attempts: 3, priority: 0, created_at_ms: 0, age_ms: 1000 },
+      attempts: [
+        { node_id: "node-a", outcome: "failed", error_code: "source_unavailable", started_at_ms: 1, finished_at_ms: 2 },
+        { node_id: "node-a", outcome: "lease_expired", error_code: "lease_expired", started_at_ms: 3, finished_at_ms: 4 },
+        { node_id: "node-b", outcome: "failed", error_code: "source_attestation_failed", started_at_ms: 5, finished_at_ms: 6 },
+      ],
+    } }]]),
+  });
+  const html = detailHtml({ id: "one", state: "failed" });
+  for (const code of ["source_unavailable", "lease_expired", "source_attestation_failed"]) {
+    assert.match(html, new RegExp(code), `attempt ending ${code} is listed`);
+  }
+  assert.match(html, /3 attempts/);
 });
+
+// The verdict as one sentence (title and detail), "" before the queue sampled.
+function verdictLine(){
+  const said=new Function("fmtAgo",
+    `${shippedSource("analysisVerdictSaid")}\nreturn analysisVerdictSaid;`)(()=>"2 days ago");
+  return value=>{const s=said(value);return s?`${s[1]}. ${s[2]}`:"";};
+}
 
 test("Each queue verdict gets its own sentence before the counts", () => {
   // A verdict that renders the same sentence for two states is a verdict
   // nobody can act on, so each one is pinned by wording, not by tone alone.
-  const line=new Function("esc","fmtAgo",
-    `${shippedSource("analysisVerdictLine")}\nreturn analysisVerdictLine;`)(String,()=>"2 days ago");
+  const line=verdictLine();
   const base={ready_24h:0,attempt_limit_24h:0,claimed_24h:0,claimable:0,
     running_past_lease:0,last_ready_at_ms:0,
     claims_since_start:0,lease_losses_since_start:0};
@@ -2279,8 +1934,7 @@ test("A dead queue says which half of the outage it is in", () => {
   // Jobs picked up and none finished sends you to the worker; a backlog
   // nobody touched sends you to whether a worker is running at all. One
   // sentence for both would send everyone to the wrong place half the time.
-  const line=new Function("esc","fmtAgo",
-    `${shippedSource("analysisVerdictLine")}\nreturn analysisVerdictLine;`)(String,()=>"2 days ago");
+  const line=verdictLine();
   const base={verdict:"dead",ready_24h:0,attempt_limit_24h:0,claimed_24h:0,claimable:0,
     running_past_lease:0,last_ready_at_ms:1,claims_since_start:0,lease_losses_since_start:0};
   const untouched=line({health:{...base,claimable:1118}});
@@ -2294,30 +1948,23 @@ test("A dead queue says which half of the outage it is in", () => {
   assert.match(line({health:{...base,claimed_24h:1}}),/1 job picked up/);
 });
 
-test("A stranded cohort under a retired engine is named, and the queue is split", () => {
+test("A stranded cohort under a retired engine is named", () => {
   // 3,878 requests under engine digests no node ran read `idle` on the fleet:
   // the verdict only counted the jobs table. The dead line has to say it is
-  // the engine, not a missing worker, and the breakdown has to show the split.
-  const line=new Function("esc","fmtAgo",
-    `${shippedSource("analysisVerdictLine")}\nreturn analysisVerdictLine;`)(String,()=>"2 days ago");
+  // the engine, not a missing worker. (The split is one line on Work ›
+  // Analysis; activity-analysis-diagnostics.test.js pins it.)
+  const line=verdictLine();
   const base={verdict:"dead",ready_24h:0,attempt_limit_24h:0,claimed_24h:0,claimable:0,
     running_past_lease:0,last_ready_at_ms:1,claims_since_start:0,lease_losses_since_start:0,
     eligible:0,waiting:0,incompatible:3878,oldest_queued_at_ms:1};
   assert.match(line({health:base}),/3878 requests queued under an index engine no node runs/);
-  const breakdown=new Function("esc","fmtAgo",
-    `${shippedSource("analysisErrorInfo")}\n${shippedSource("analysisQueueBreakdown")}\nreturn analysisQueueBreakdown;`)(String,()=>"3 days ago");
-  const html=breakdown({...base,eligible:2,waiting:5,failed_by_code:[
-    {code:"attempt_limit",count:7},{code:"pipeline_version_unavailable",count:150},{code:"other",count:1}]});
-  assert.match(html,/Eligible 2 · waiting 5 · incompatible engine 3878 · oldest queued 3 days ago/);
-  assert.ok(html.indexOf("Indexing engine retired")<html.indexOf("Retry limit reached"),"largest code first");
-  assert.equal(breakdown({verdict:"idle"}),"");
 });
 
 test("No queue verdict claims to describe one node", () => {
   // The jobs table is replicated and records no observer, so every node
   // renders the same sentence. Saying "this node" would send an operator to
   // restart whichever machine they happened to open.
-  const source=shippedSource("analysisVerdictLine");
+  const source=shippedSource("analysisVerdictSaid");
   const sentences=source.split("\n").filter(row=>!row.trim().startsWith("//"));
   assert.ok(!/this node/.test(sentences.join("\n")),
     "a verdict sentence attributes the fleet's queue to one node");

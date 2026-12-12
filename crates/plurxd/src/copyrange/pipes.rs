@@ -1,8 +1,9 @@
 //! One owned FFmpeg input, AV stdout, canonical MP4 and source packet clock.
 //! Every pipe task is bounded and joined before the registered writer ack.
 //! The generation's owner is typed: Source playback, a local user's own
-//! playback or an Analysis phase.
+//! playback, an Analysis phase or a managed background job.
 use crate::{
+    background_jobs::JobFence,
     copy_analysis::LocalPlaybackOwner,
     prodrun::{ProducerRegistration, ProducerSlot, ProducerWriters},
     source_generation::{SourceGenerationDispatch, SourceRenditionOwners},
@@ -14,7 +15,7 @@ use std::{path::Path, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Who owns one copy generation's physical work. The recipe, pipes, parsers
-/// and reap are the same code for all three; only admission and custody
+/// and reap are the same code for each owner; only admission and custody
 /// differ. Whatever admission an owner holds is handed to the producer slot
 /// with the child and its Input, and the slot releases them only after the
 /// registered reap, which follows every pipe task's join.
@@ -37,19 +38,29 @@ pub(crate) enum CopyGenerationOwner<'a> {
     /// through reap. A local copy takes no encoder worker. Its Input reads
     /// under the playback's foreground source request, and the viewer
     /// proves who owns that playback.
-    // Constructed by tests until a local VOD session attaches a range.
     Local {
         owners: &'a SourceRenditionOwners,
         dispatch: SourceGenerationDispatch,
         viewer: &'a LocalPlaybackOwner,
         memory: &'a Arc<crate::admission::CopyMemoryPermit>,
     },
+    /// The common JobManager owns source custody. The held input must carry
+    /// the byte budget of the exact job fence that owns this generation.
+    BackgroundJob { fence: &'a JobFence },
 }
 impl CopyGenerationOwner<'_> {
     /// Refusals that need no child. The Input is the caller's to close.
     fn validate_before_spawn(&self, input: &SourceInput) -> Result<(), String> {
         match self {
             Self::Source { authority, .. } => authority.validate_before_spawn(),
+            Self::BackgroundJob { fence } => {
+                if input.foreground_observer().is_some()
+                    || !input.has_background_budget(fence.source_budget())
+                {
+                    return Err("copy_job_owner_invalid".into());
+                }
+                Ok(())
+            }
             Self::Analysis { phase } => {
                 // A foreground Input carries a viewer's custody and observer;
                 // an Analysis phase may only read under its own budget.
@@ -283,7 +294,7 @@ pub(crate) async fn spawn_source_generation_at(
                 return Err("copy_source_admission_missing".into());
             }
         },
-        CopyGenerationOwner::Analysis { .. } => (
+        CopyGenerationOwner::Analysis { .. } | CopyGenerationOwner::BackgroundJob { .. } => (
             None,
             crate::process_control::ChildWork::background("Analysis observed copy"),
         ),
@@ -355,7 +366,7 @@ pub(crate) async fn spawn_source_generation_at(
                 "local observed copy generation registered"
             );
         }
-        CopyGenerationOwner::Analysis { .. } => {}
+        CopyGenerationOwner::Analysis { .. } | CopyGenerationOwner::BackgroundJob { .. } => {}
     }
     let (sender, receiver) = tokio::sync::mpsc::channel(PIPE_CHANNEL);
     let tasks = vec![

@@ -1,6 +1,32 @@
 use super::*;
 
 impl TranscodeManager {
+    /// Speaker-sidecar facts for one session this node serves: a muxed VOD
+    /// session, else a live muxed rolling one. A split rendition, a failed
+    /// rolling producer, an origin not known exactly, an unknown soundtrack
+    /// and an unpinned session have none.
+    pub(crate) async fn speaker_atmos_facts(
+        &self,
+        session_id: &str,
+    ) -> Option<super::SpeakerAtmosSessionFacts> {
+        if let Some(facts) = self.vod.speaker_atmos_facts(session_id).await {
+            return Some(facts);
+        }
+        let session = self.sessions.lock().await.get(session_id).cloned()?;
+        if session.native_split.is_some()
+            || !session.media_origin_exact
+            || session.failed.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        Some(super::SpeakerAtmosSessionFacts {
+            file_id: session.file_id,
+            source_version: session.speaker_atmos_source.get()?.clone(),
+            audio_index: session.source_audio_index?,
+            media_origin_seconds: session.media_origin_seconds,
+        })
+    }
+
     /// Facts from the exact primed attachment, fenced for their caller's
     /// synchronous projection. A durable response is not fresh processing
     /// authority; the guard keeps these owner-local facts bound to the
@@ -96,6 +122,10 @@ impl TranscodeManager {
             let facts = self.vod.hls_facts(&recovered.start.session_id).await?;
             let encoding = facts.encoding.as_ref();
             return Some(StartInfo {
+                hdr10plus_carried: facts.hdr10plus_generated_copy
+                    || encoding.is_some_and(|encoding| encoding.hdr10plus.is_some()),
+                hdr10plus_generated: facts.hdr10plus_generated_copy
+                    || encoding.is_some_and(|encoding| encoding.hdr10plus_generated.is_some()),
                 vod_copy_layout: recovered.start.vod_copy_layout,
                 rolling_hls_layout: None,
                 processed_dv_profile: encoding
@@ -145,7 +175,12 @@ impl TranscodeManager {
             .native_split
             .as_ref()
             .and_then(|split| split.sealed_layout());
+        // What the session's HDR10+ writer reports now, not at its start.
+        let (hdr10plus_carried, hdr10plus_generated) =
+            crate::hdr10plus_rolling::current(session_id);
         Some(StartInfo {
+            hdr10plus_carried,
+            hdr10plus_generated,
             vod_copy_layout: None,
             rolling_hls_layout: rolling_hls_layout.clone(),
             processed_dv_profile: None,
@@ -704,6 +739,14 @@ impl TranscodeManager {
     pub(crate) fn test_manifests_published(&self) -> usize {
         self.test_hooks()
             .manifests_published
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many VOD rebuilds from a durable recipe public requests began.
+    #[cfg(test)]
+    pub(crate) fn test_vod_recipe_resurrections(&self) -> usize {
+        self.test_hooks()
+            .vod_recipe_resurrections
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -1340,21 +1383,16 @@ impl TranscodeManager {
 
     /// The settings item detail needs, read once through
     /// [`plurx_core::store::CatalogueReader::display_settings`].
-    pub(crate) const DETAIL_DISPLAY_SETTING_KEYS: [&'static str; 6] = [
+    pub(crate) const DETAIL_DISPLAY_SETTING_KEYS: [&'static str; 4] = [
         keys::AUDIO_LANG,
         keys::SUB_LANG,
         keys::SUB_MODE,
         keys::DV_CONVERT,
-        keys::HWACCEL,
-        keys::DV_HDR_PROCESSING,
     ];
 
-    /// Item detail's track-language defaults, Dolby Vision conversion choice
-    /// and the rest of what Play's verdict reads from settings (the encoder
-    /// preference behind the HDR10 ceiling, the Developer HDR switch), from
-    /// that one read, degrading exactly as [`Self::lang_prefs`],
-    /// [`Self::dv_convert_enabled`] and [`Self::hdr10_ceiling`] do when it
-    /// fails.
+    /// Item detail's track-language defaults and Dolby Vision conversion
+    /// choice from that one read, degrading exactly as [`Self::lang_prefs`]
+    /// and [`Self::dv_convert_enabled`] do when it fails.
     pub(crate) fn detail_display_from(
         &self,
         settings: Result<std::collections::BTreeMap<String, String>, plurx_core::error::StoreError>,
@@ -1366,22 +1404,10 @@ impl TranscodeManager {
                     settings.get(keys::DV_CONVERT).map(String::as_str),
                     true,
                 ),
-                hdr10_max_height: self.hdr10_ceiling_with_preference(
-                    settings
-                        .get(keys::HWACCEL)
-                        .map(String::as_str)
-                        .unwrap_or_default(),
-                ),
-                dv_hdr_processing: plurx_core::store::stored_switch(
-                    settings.get(keys::DV_HDR_PROCESSING).map(String::as_str),
-                    false,
-                ),
             },
             Err(_) => DetailDisplay {
                 prefs: plurx_core::tracks::LangPrefs::default(),
                 dv_convert: self.dv_convertible,
-                hdr10_max_height: self.hdr10_ceiling_with_preference(""),
-                dv_hdr_processing: false,
             },
         }
     }
@@ -1514,7 +1540,4 @@ impl TranscodeManager {
 pub(crate) struct DetailDisplay {
     pub prefs: plurx_core::tracks::LangPrefs,
     pub dv_convert: bool,
-    /// [`TranscodeManager::hdr10_ceiling`] for the stored encoder preference.
-    pub hdr10_max_height: i64,
-    pub dv_hdr_processing: bool,
 }

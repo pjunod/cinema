@@ -193,6 +193,9 @@ async fn cached_wait_watcher_fixture(watcher_revocation: Option<&str>) {
         ),
         preparation,
         purpose: PreparationPurpose::SelectionChange,
+        deferred_fel: false,
+        verified_fel_upgrade: false,
+        owner_epoch: 1,
         cached_recovery_owner: None,
         cached_accepted_wait: None,
         planning_registration: Some(Arc::clone(&pending.registered)),
@@ -773,6 +776,9 @@ async fn released_incumbent_retires_only_the_successor_staged_to_replace_it() {
         planning_registration: Some(Arc::clone(&pending.registered)),
         quality_intent: QualityIntentIdentity::from_control(&request),
         cancelled: pending.cancellation_token(),
+        deferred_fel: false,
+        verified_fel_upgrade: false,
+        owner_epoch: route.owner_epoch,
     };
     let _ = &owner;
     register_active_preparation(active.clone());

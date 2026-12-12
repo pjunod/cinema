@@ -328,13 +328,27 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
         # that has not reached its switch; it draws no surface.
         self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing", "starting", "statusSummary"])
         self.assertEqual(published, [
-            "currentMs", "decision", "deliveredDolbyVisionProfile", "deliveredRange",
+            "currentMs", "decision",
+            # Not a surface: the server's delivered-audio answer (copy or
+            # encode, codec, channels, reason) behind the Playback info
+            # "Delivered audio" row (E-7C1CCB6AAD). No fault prose; a stop or a
+            # new session clears it.
+            "deliveredAudio",
+            "deliveredDolbyVisionProfile", "deliveredRange",
             # Not surfaces: the accepted processing report behind the HDR10-E
             # media badge and the playback generation it belongs to (#968).
             # They feed media facts only, carry no fault prose, and recovery
             # only ever clears them.
             "effectiveProcessing", "effectiveProcessingGeneration",
-            "encoder", "finished", "isChangingStream", "isPlaying", "isVOD",
+            "encoder",
+            # The pending processed upgrade's stage feeds the enhancement
+            # chip. A new session or a current report clears it.
+            "enhancementStatus", "finished",
+            # Not a surface: the server's HDR10+ metadata row (E-3EDECE2CA6)
+            # behind the Playback info sub-rows. It carries no fault prose and
+            # a stop clears it, like `playbackEnhancement`.
+            "hdr10PlusRows",
+            "isChangingStream", "isPlaying", "isVOD",
             "knownDurationMs", "lastTTFFMs", "pgsOverlayStatus", "pgsOverlayWindow",
             "playbackControlSummary",
             # Not a surface: the server's FEL / RPU / DYN enhancement answer

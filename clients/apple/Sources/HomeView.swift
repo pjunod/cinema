@@ -118,6 +118,11 @@ struct HomeView: View {
             header: AnyView(ViewerNavigationHeader(search: { select(.search) }, settings: { select(.settings) }))
         )
         .id(model.diagnosticNamespace)
+        #if os(tvOS)
+        // Marquee's TV rules for shared components (type floor, white focus);
+        // false, the default, for every other layout.
+        .environment(\.marqueeTV, model.layout == .marquee)
+        #endif
         .background(Palette.bg.ignoresSafeArea())
         .task(id: dvrObservationIdentity) {
             guard scenePhase == .active, model.phase == .ready else { return }
@@ -297,7 +302,11 @@ private struct HomeDashboard: View {
 
     private var theaterFeature: TvTheaterFeature? {
         #if os(tvOS)
-        let activeLayout = model.layout == .meridian ? TvHomeLayout.theater : (TvHomeLayout(rawValue: tvHomeLayoutRaw) ?? .classic)
+        // Marquee composes its own Home (Continue Watching first), so the
+        // Standard Home choice stays stored and unused while it is selected.
+        let activeLayout = model.layout == .meridian ? TvHomeLayout.theater
+            : model.layout == .marquee ? TvHomeLayout.classic
+            : (TvHomeLayout(rawValue: tvHomeLayoutRaw) ?? .classic)
         #else
         let activeLayout = model.layout == .meridian ? TvHomeLayout.theater : .classic
         #endif
@@ -386,15 +395,23 @@ private struct HomeDashboard: View {
             }
             .padding(.bottom, 36)
         }
+        #if os(tvOS)
+        // Marquee rows run past the safe area to the screen edge.
+        .scrollClipDisabled(model.layout == .marquee)
+        #endif
         .background(Palette.bg.ignoresSafeArea())
         .task(id: featurePresentation.requestedItemID) {
-            guard let id = featurePresentation.requestedItemID else { return }
-            defer { featurePresentation.requestedItemID = nil }
+            guard let request = featurePresentation.request else { return }
+            defer { featurePresentation.finishRequest() }
             do {
-                let detail = try await model.itemDetail(id)
+                let detail = try await model.itemDetail(request.itemID)
                 guard !Task.isCancelled else { return }
-                if let context = TvHomeLayoutPolicy.playbackContext(detail) { featurePresentation.play = context }
-                else { featurePresentation.error = "This title has no playable video file." }
+                if var context = TvHomeLayoutPolicy.playbackContext(detail) {
+                    context.initialCapabilities = request.capabilities
+                    featurePresentation.play = context
+                } else {
+                    featurePresentation.error = "This title has no playable video file."
+                }
             } catch {
                 if !Task.isCancelled { featurePresentation.error = error.localizedDescription }
             }
@@ -410,6 +427,7 @@ private struct HomeDashboard: View {
                 itemId: context.itemId, fileId: context.fileId, startMs: context.startMs,
                 durationMs: context.durationMs, title: context.title, subtitle: context.subtitle,
                 year: context.year, airDate: context.airDate, overview: context.overview,
+                initialCapabilities: context.initialCapabilities,
                 onPlayNext: { featurePresentation.play = $0 }
             ).id(context.id).environmentObject(model)
         }
@@ -496,9 +514,22 @@ private struct HomeDashboard: View {
                 .padding(.bottom, 12)
         }
 
+        #if os(tvOS)
+        if model.layout == .marquee {
+            MarqueeTVHomeRows(sections: HomeSectionOrder.sections(rows: model.homeRows),
+                              continueWatching: continueWatchingItems) { section in
+                homeSection(section)
+            }
+        } else {
+            ForEach(HomeSectionOrder.sections(rows: model.homeRows), id: \.self) { section in
+                homeSection(section)
+            }
+        }
+        #else
         ForEach(HomeSectionOrder.sections(rows: model.homeRows), id: \.self) { section in
             homeSection(section)
         }
+        #endif
 
         if featured == nil,
            (model.hubs.nextUp ?? []).isEmpty,
@@ -558,6 +589,88 @@ private struct HomeDashboard: View {
         #endif
     }
 }
+
+#if os(tvOS)
+/*
+ Focus map — Marquee tvOS Home (Main.html)
+   Top bar (shell)                                   ↑ from the first row
+   Continue Watching  [card]* [card] [card] …        ← default focus: first card (*)
+   Next Up / Watchlist / Favorites / Recently Added  ← each row one focus section
+   Coming Soon, custom rows (existing components)
+ • Up / Down move between rows; a row re-entered restores the card last focused
+   in it (`defaultFocus` with user-initiated priority), else its first card.
+ • Left / Right walk a row; the row scrolls to the screen edge while the row
+   title and the focused card stay inside the safe area.
+ • Select opens the item; Back from it returns to the same card.
+ • The first card claims focus once, when Home first has content; later
+   refreshes never move the viewer's focus.
+ */
+private struct MarqueeTVHomeRows<Fallback: View>: View {
+    @EnvironmentObject private var model: AppModel
+    let sections: [HomeSection]
+    let continueWatching: [Item]
+    @ViewBuilder let fallback: (HomeSection) -> Fallback
+    @FocusState private var focus: MarqueeCardFocus?
+    @State private var remembered: [String: Int] = [:]
+    @State private var claimedFocus = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MarqueeTVMetrics.rowSpacing) {
+            ForEach(sections, id: \.self) { section in
+                switch section {
+                case .continueWatching:
+                    shelf("Continue Watching", "shelf:0", continueWatching, landscape: true)
+                case .nextUp:
+                    shelf("Next Up", "shelf:1", model.hubs.nextUp ?? [], landscape: true)
+                case .watchlist:
+                    shelf("Watchlist", "shelf:4", model.watchlist)
+                case .favorites:
+                    shelf("Favorites", "shelf:5", model.favorites)
+                case .recentlyAdded:
+                    shelf("Recently Added", "shelf:2", model.hubs.recentlyAdded ?? [])
+                default:
+                    fallback(section)
+                }
+            }
+        }
+        .padding(.top, 8)
+        .onChange(of: focus) { _, value in
+            if let value { remembered[value.shelf] = value.item }
+        }
+        .task(id: firstCard) {
+            guard !claimedFocus, let firstCard else { return }
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            if focus == nil { focus = firstCard }
+            claimedFocus = true
+        }
+    }
+
+    private var firstCard: MarqueeCardFocus? {
+        for section in sections {
+            let row: (String, [Item])?
+            switch section {
+            case .continueWatching: row = ("shelf:0", continueWatching)
+            case .nextUp: row = ("shelf:1", model.hubs.nextUp ?? [])
+            case .watchlist: row = ("shelf:4", model.watchlist)
+            case .favorites: row = ("shelf:5", model.favorites)
+            case .recentlyAdded: row = ("shelf:2", model.hubs.recentlyAdded ?? [])
+            default: row = nil
+            }
+            if let (shelf, items) = row, let first = items.first {
+                return MarqueeCardFocus(shelf: shelf, item: first.id)
+            }
+        }
+        return nil
+    }
+
+    private func shelf(_ title: String, _ key: String, _ items: [Item], landscape: Bool = false) -> some View {
+        MarqueeTVShelf(title: title, shelf: key, items: items, landscape: landscape,
+                       focus: $focus, remembered: remembered[key].flatMap { id in items.contains { $0.id == id } ? id : nil })
+            .id(key)
+    }
+}
+#endif
 
 enum HomeLayoutPolicy {
     static let continueWatchingCopyStyle: LandscapeCardCopyStyle = .accentPanel

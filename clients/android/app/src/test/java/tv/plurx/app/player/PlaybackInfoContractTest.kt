@@ -16,6 +16,8 @@ import tv.plurx.app.ui.components.DisplayTargetSubRowLabels
 import tv.plurx.app.ui.components.DvInfoRow
 import tv.plurx.app.ui.components.DvInfoRows
 import tv.plurx.app.ui.components.DvMetadataSubRowLabels
+import tv.plurx.app.ui.components.Hdr10PlusSubRowLabels
+import tv.plurx.app.ui.components.hdr10plusInfoRow
 import tv.plurx.app.ui.components.dvInfoRows
 
 class PlaybackInfoContractTest {
@@ -50,6 +52,8 @@ class PlaybackInfoContractTest {
             metadata = DvInfoRow("L1 and L2", "In the file: L1, L2\nApplied by Cinema: L1, L2\nLeft for the display: none"),
             target = DvInfoRow("1000 nits", "Reported peak: 1000 nits\nMapped for: 1000 nits\nTitle peak: 4000 nits"),
         ),
+        hdr10plusRow = DvInfoRow("Copied from the file, unchanged",
+            "Delivered: Copied from the file, unchanged\nFor the display: This display reports HDR10+ support and can use it"),
         subtitles = "English · native",
         decoder = "c2.android.hevc.decoder",
         stalls = "2 (1 supply · 1 decode)",
@@ -222,6 +226,20 @@ class PlaybackInfoContractTest {
     private fun contractSubRows(id: String) = fixture.getValue("fields").jsonArray.map { it.jsonObject }
         .single { it.getValue("id").jsonPrimitive.content == id }
         .getValue("sub_rows").jsonArray.map { it.jsonPrimitive.content }
+
+    @Test
+    fun theHdr10PlusRowTakesItsLabelsFromTheContractAndRefusesWhatItCannotShow() {
+        assertEquals(contractSubRows("hdr10plus_metadata"), Hdr10PlusSubRowLabels)
+        val texts = tv.plurx.app.data.Hdr10PlusTexts(
+            "Copied from the file, unchanged", "This display reports HDR10+ support and can use it")
+        val row = hdr10plusInfoRow(texts)!!
+        assertEquals("Copied from the file, unchanged", row.value)
+        assertEquals(listOf("Delivered: Copied from the file, unchanged",
+            "For the display: This display reports HDR10+ support and can use it"), row.note.split("\n"))
+        assertEquals(null, hdr10plusInfoRow(texts.copy(forDisplay = "bad\u0007")))
+        val rows = playbackInfoRows(details.copy(hdr10plusRow = row), emptyList())
+        assertEquals("HDR10+ metadata", rows.single { it.id == "hdr10plus_metadata" }.label)
+    }
 
     @Test
     fun theDolbyVisionRowsTakeTheirLabelsAndSubRowOrderFromTheContract() {

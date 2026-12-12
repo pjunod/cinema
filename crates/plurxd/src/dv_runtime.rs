@@ -27,6 +27,37 @@ pub(crate) enum WindowOutcome<T> {
     Cancelled,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) enum WindowDeadline {
+    Preparation(Option<tokio::time::Instant>),
+    Rolling(tokio::time::Instant),
+}
+
+#[cfg(target_os = "linux")]
+impl WindowDeadline {
+    fn resolve(self, preparation_budget: std::time::Duration) -> tokio::time::Instant {
+        match self {
+            Self::Preparation(absolute) => {
+                let deadline = crate::media_pool::create_stage_deadline(preparation_budget);
+                absolute.map_or(deadline, |absolute| deadline.min(absolute))
+            }
+            Self::Rolling(deadline) => deadline,
+        }
+    }
+
+    fn rolling_cutoff(
+        started_at: tokio::time::Instant,
+        preparation_budget: std::time::Duration,
+        materialize_budget: std::time::Duration,
+        windows: usize,
+    ) -> tokio::time::Instant {
+        let count = u32::try_from(windows).unwrap_or(u32::MAX);
+        let budget = materialize_budget.min(preparation_budget.saturating_mul(count));
+        (started_at + budget).min(crate::media_pool::create_stage_deadline(budget))
+    }
+}
+
 /// Capture retirement before our own cleanup retires this same registration.
 /// A deliberate stop/restart is not evidence that this backend failed.
 fn private_window_result<T>(
@@ -177,19 +208,11 @@ impl VerifiedWindow {
 
 #[cfg(target_os = "linux")]
 impl NativeFelWindow {
-    fn package_splice_window(
+    fn video_for_splice(
         &self,
-        format: &plurx_core::fmp4::video_splice::SpliceVideoFormat,
-        copy_static: &plurx_core::fmp4::video_splice::CopyStaticMetadata,
-        times: &[plurx_core::fmp4::video_splice::CopyPictureTime],
-        copy_timescale: u32,
-        decode_start: u64,
         sequence: u32,
-    ) -> Result<plurx_core::fmp4::Fragment, String> {
-        use plurx_core::fmp4::{
-            track_projection::CopyTrackProjection, video_splice::SpliceBoundary, FragmentReader,
-            Unit,
-        };
+    ) -> Result<(plurx_core::fmp4::Init, plurx_core::fmp4::Fragment), String> {
+        use plurx_core::fmp4::{track_projection::CopyTrackProjection, FragmentReader, Unit};
         let media_error = |error: plurx_core::fmp4::Fmp4Error| error.to_string();
         let mut reader = FragmentReader::new();
         reader.reject_reinitialization();
@@ -207,16 +230,30 @@ impl NativeFelWindow {
         {
             return Err("FEL splice window contains unexpected objects".into());
         }
-        let (video_init, video) = if init.tracks.len() == 1 {
-            (init, fragment)
+        if init.tracks.len() == 1 {
+            Ok((init, fragment))
         } else {
             let split = CopyTrackProjection::new(init).map_err(media_error)?;
             let video = split
                 .segment(&fragment.bytes, sequence)
                 .map_err(media_error)?
                 .video;
-            (split.video_init().clone(), video)
-        };
+            Ok((split.video_init().clone(), video))
+        }
+    }
+
+    fn package_splice_window(
+        &self,
+        format: &plurx_core::fmp4::video_splice::SpliceVideoFormat,
+        copy_static: &plurx_core::fmp4::video_splice::CopyStaticMetadata,
+        times: &[plurx_core::fmp4::video_splice::CopyPictureTime],
+        copy_timescale: u32,
+        decode_start: u64,
+        sequence: u32,
+    ) -> Result<plurx_core::fmp4::Fragment, String> {
+        use plurx_core::fmp4::video_splice::SpliceBoundary;
+        let media_error = |error: plurx_core::fmp4::Fmp4Error| error.to_string();
+        let (video_init, video) = self.video_for_splice(sequence)?;
         format
             .admit(&video_init)
             .map_err(media_error)?
@@ -231,6 +268,34 @@ impl NativeFelWindow {
             )
             .map_err(media_error)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn matched_fel_picture_times(
+    windows: &[NativeFelWindow],
+    ordinary: &plurx_core::fmp4::Fragment,
+    ordinary_video: &plurx_core::fmp4::Track,
+    sample_count: usize,
+) -> Result<Vec<plurx_core::fmp4::video_splice::CopyPictureTime>, String> {
+    let mut digests = Vec::new();
+    let mut previous: Option<&plurx_core::transcode::dv_processing::DvFrameKey> = None;
+    for (key, witness) in windows.iter().flat_map(|window| &window.pictures) {
+        if let Some(old) = previous {
+            if old.absolute_video_index != key.absolute_video_index
+                || old.continuity_epoch != key.continuity_epoch
+                || old.display_ordinal.checked_add(1) != Some(key.display_ordinal)
+            {
+                return Err("FEL splice windows do not cover consecutive source pictures".into());
+            }
+        }
+        previous = Some(key);
+        digests.push(*witness);
+    }
+    if digests.len() != sample_count {
+        return Err("FEL windows do not cover the whole ordinary video segment".into());
+    }
+    plurx_core::fmp4::video_splice::match_splice_pictures(ordinary, ordinary_video, &digests)
+        .map_err(|error| error.to_string())
 }
 
 /// Author a replacement for one entire unpublished rolling segment. The
@@ -253,26 +318,12 @@ pub(crate) fn package_fel_segment(
         .track(output.id)
         .ok_or("FEL splice has no corresponding ordinary video extent")?;
     let mut decode_start = copy_extent.base_decode_time;
-    let mut digests = Vec::new();
-    let mut previous: Option<&plurx_core::transcode::dv_processing::DvFrameKey> = None;
-    for (key, witness) in windows.iter().flat_map(|window| &window.pictures) {
-        if let Some(old) = previous {
-            if old.absolute_video_index != key.absolute_video_index
-                || old.continuity_epoch != key.continuity_epoch
-                || old.display_ordinal.checked_add(1) != Some(key.display_ordinal)
-            {
-                return Err("FEL splice windows do not cover consecutive source pictures".into());
-            }
-        }
-        previous = Some(key);
-        digests.push(*witness);
-    }
-    if digests.len() != copy_extent.sample_count() {
-        return Err("FEL windows do not cover the whole ordinary video segment".into());
-    }
-    let times =
-        plurx_core::fmp4::video_splice::match_splice_pictures(ordinary, ordinary_video, &digests)
-            .map_err(|error| error.to_string())?;
+    let times = matched_fel_picture_times(
+        windows,
+        ordinary,
+        ordinary_video,
+        copy_extent.sample_count(),
+    )?;
     let copy_static =
         plurx_core::fmp4::video_splice::CopyStaticMetadata::of(ordinary, ordinary_video)
             .map_err(|error| error.to_string())?;
@@ -311,6 +362,66 @@ pub(crate) fn package_fel_segment(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn package_hdr10_fel_segment(
+    windows: &[NativeFelWindow],
+    ordinary_init: &plurx_core::fmp4::Init,
+    ordinary: &plurx_core::fmp4::Fragment,
+    sequence: u32,
+) -> Result<(plurx_core::fmp4::Init, Vec<u8>), String> {
+    use plurx_core::fmp4::video_splice::Hdr10SpliceFormat;
+
+    let ordinary_video = ordinary_init
+        .video()
+        .ok_or("HDR10 copy has no video track")?;
+    let extent = ordinary
+        .track(ordinary_video.id)
+        .ok_or("HDR10 splice has no ordinary video extent")?;
+    let times =
+        matched_fel_picture_times(windows, ordinary, ordinary_video, extent.sample_count())?;
+    let mut decode_start = extent.base_decode_time;
+    let mut consumed = 0;
+    let mut bytes = Vec::new();
+    let mut format = None;
+    for (ordinal, window) in windows.iter().enumerate() {
+        let sequence = u32::try_from(ordinal)
+            .ok()
+            .and_then(|ordinal| sequence.checked_add(ordinal))
+            .ok_or("HDR10 splice fragment sequence overflows")?;
+        let (producer, video) = window.video_for_splice(sequence)?;
+        if format.is_none() {
+            format = Some(
+                Hdr10SpliceFormat::new(ordinary_init, &producer)
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        let format = format
+            .as_ref()
+            .expect("first HDR10 fragment establishes the format");
+        let end = consumed + window.pictures.len();
+        let fragment = format
+            .fragment_at_copy_times(
+                &producer,
+                &video,
+                &times[consumed..end],
+                ordinary_video.timescale,
+                decode_start,
+                sequence,
+            )
+            .map_err(|error| error.to_string())?;
+        decode_start = decode_start
+            .checked_add(fragment.tracks[0].duration())
+            .ok_or("HDR10 splice decode clock overflows")?;
+        bytes.extend_from_slice(&fragment.bytes);
+        consumed = end;
+    }
+    if extent.base_decode_time.checked_add(extent.duration()) != Some(decode_start) {
+        return Err("HDR10 splice moved the ordinary decode end".into());
+    }
+    let format = format.ok_or("HDR10 splice has no verified media")?;
+    Ok((format.init().clone(), bytes))
+}
+
+#[cfg(target_os = "linux")]
 impl PrivateWindow {
     /// The encoder maps original source pictures to the generation-local
     /// AAC preroll lattice. Original keys and the global grid remain in
@@ -328,6 +439,7 @@ impl PrivateWindow {
         raster: (u32, u32),
         destination: plurx_core::transcode::dv_processing::DvDestination,
         envelope: Option<plurx_core::transcode::EnhancementRateEnvelope>,
+        hdr10_splice_video: bool,
         runtime_cache: &Path,
         audio_channels: Option<u32>,
     ) -> Result<VerifiedWindow, String> {
@@ -350,43 +462,50 @@ impl PrivateWindow {
         let origin =
             plurx_core::transcode::vod_reconstructed_video_origin(grid, first_global_frame)
                 .map_err(str::to_owned)?;
-        if let Some(envelope) = envelope {
-            let signalled_hrd = plurx_core::transcode::validate_encoded_enhancement_envelope(
-                &self.encoded,
-                envelope,
-            )
-            .map_err(str::to_owned)?;
-            tracing::debug!(target: "plurxd::dv", signalled_hrd, envelope = %envelope.identity(), "observed completed enhancement coded envelope");
+        let verify_enhancement = |encoded: &[u8]| -> Result<(), String> {
+            if let Some(envelope) = envelope {
+                let signalled_hrd =
+                    plurx_core::transcode::validate_encoded_enhancement_envelope(encoded, envelope)
+                        .map_err(str::to_owned)?;
+                tracing::debug!(target: "plurxd::dv", signalled_hrd, envelope = %envelope.identity(), "observed completed enhancement coded envelope");
+            }
+            Ok(())
+        };
+        if !hdr10_splice_video {
+            verify_enhancement(&self.encoded)?;
         }
         let bytes = match destination {
             DvDestination::Sdr => {
                 plurx_core::transcode::dv_processing::dv_author_sdr_window(&self.encoded)
                     .map_err(|error| error.to_string())?
             }
-            DvDestination::Hdr10 => match self.display_target {
-                Some(target) => {
-                    let metadata = target
-                        .output_metadata()
-                        .map_err(|error| error.to_string())?;
+            DvDestination::Hdr10 => {
+                // A master-grade window re-declares the source's own static
+                // metadata; a source that states none stays undeclared.
+                let metadata = match self.display_target {
+                    Some(target) => Some(target.output_metadata()),
+                    None => self
+                        .master_metadata
+                        .map(|metadata| metadata.output_metadata()),
+                }
+                .transpose()
+                .map_err(|error| error.to_string())?;
+                if hdr10_splice_video {
+                    plurx_core::transcode::dv_processing::dv_author_hdr10_splice_window(
+                        &self.encoded,
+                        metadata,
+                    )
+                    .map_err(|error| error.to_string())?
+                } else if let Some(metadata) = metadata {
                     plurx_core::transcode::dv_processing::dv_author_hdr10_window(
                         &self.encoded,
                         metadata,
                     )
                     .map_err(|error| error.to_string())?
+                } else {
+                    self.encoded
                 }
-                // A master-grade window re-declares the source's own static
-                // metadata; a source that states none stays undeclared.
-                None => match self.master_metadata {
-                    Some(metadata) => plurx_core::transcode::dv_processing::dv_author_hdr10_window(
-                        &self.encoded,
-                        metadata
-                            .output_metadata()
-                            .map_err(|error| error.to_string())?,
-                    )
-                    .map_err(|error| error.to_string())?,
-                    None => self.encoded,
-                },
-            },
+            }
             DvDestination::Profile81 => dv_author_profile81_window_with_envelope(
                 &self.encoded,
                 raster,
@@ -398,6 +517,9 @@ impl PrivateWindow {
             )
             .map_err(|e| e.to_string())?,
         };
+        if hdr10_splice_video {
+            verify_enhancement(&bytes)?;
+        }
         let encoded_payloads = dv_validate_encoded_window(
             &bytes,
             raster,
@@ -535,55 +657,12 @@ pub(crate) fn completed_window_encoder(
     }
 }
 
-pub(crate) use crate::decode_facts::mastering::{
-    source_mastering_from_frames, source_mastering_minimum_from_frames,
-};
+pub(crate) use plurx_core::transcode::dv_processing::{held_source_mastering, held_source_minimum};
 #[cfg(test)]
-use crate::decode_facts::mastering::{source_mastering_metadata, source_mastering_minimum};
-
-#[cfg(target_os = "linux")]
-pub(crate) async fn held_source_minimum(
-    stream: Result<Option<u32>, String>,
-    probe: Option<&crate::decode_facts::SourceFrameProbe>,
-    cancelled: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<Option<u32>, String> {
-    match stream? {
-        Some(minimum) => Ok(Some(minimum)),
-        None => match probe {
-            Some(probe) => source_mastering_minimum_from_frames(
-                &serde_json::Value::Null,
-                probe.document(cancelled).await.map_err(|error| {
-                    format!("targeted SDR held source frame probe failed: {error}")
-                })?,
-                probe.absolute_stream(),
-            ),
-            None => Ok(None),
-        },
-    }
-}
-
-/// Resolve absent stream MDCV through the lazy source-bound frame projection.
-/// A malformed stream record refuses rather than being overwritten by a frame.
-#[cfg(target_os = "linux")]
-pub(crate) async fn held_source_mastering(
-    stream: Result<Option<plurx_core::transcode::dv_processing::DvSourceMastering>, String>,
-    probe: Option<&crate::decode_facts::SourceFrameProbe>,
-    cancelled: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<Option<plurx_core::transcode::dv_processing::DvSourceMastering>, String> {
-    match stream? {
-        Some(source) => Ok(Some(source)),
-        None => match probe {
-            Some(probe) => source_mastering_from_frames(
-                &serde_json::Value::Null,
-                probe.document(cancelled).await.map_err(|error| {
-                    format!("targeted HDR10 held source frame probe failed: {error}")
-                })?,
-                probe.absolute_stream(),
-            ),
-            None => Ok(None),
-        },
-    }
-}
+use plurx_core::transcode::dv_processing::{
+    source_mastering_from_frames, source_mastering_metadata, source_mastering_minimum,
+    source_mastering_minimum_from_frames,
+};
 
 #[cfg(target_os = "linux")]
 pub(crate) struct RuntimeRecipe {
@@ -616,6 +695,7 @@ pub(crate) struct RuntimeRecipe {
     /// display-target policy from the same probe snapshot. Observation only.
     pub(crate) dv_row_facts: Option<plurx_core::playback::dv_provenance::DvRowFacts>,
     pub(crate) destination: plurx_core::transcode::dv_processing::DvDestination,
+    pub(crate) hdr10_splice_video: bool,
     pub(crate) mode: plurx_core::transcode::dv_processing::DvProcessingMode,
     /// Where the renderer was admitted to decode; it sized the graph's CPU debit.
     pub(crate) decode: crate::dv_segment::RendererDecode,
@@ -634,10 +714,14 @@ pub(crate) struct RuntimeRecipe {
     pub(crate) runtime_cache: PathBuf,
     pub(crate) shader_cache: Arc<tempfile::TempDir>,
     pub(crate) prepared: std::sync::Mutex<Option<(u32, VerifiedWindow)>>,
+    /// The exact output grid proved by the private encoded window. It
+    /// survives consumption of that one-shot window by the VOD producer.
+    pub(crate) verified_output_grid: Option<plurx_core::transcode::VodFrameGrid>,
     /// The live window run whose helper renders this session's next windows.
     pub(crate) window_run: crate::dv_segment::WindowRunSlot,
     pub(crate) failure_episode: DvDigest,
     pub(crate) preparation_budget: std::time::Duration,
+    pub(crate) materialize_budget: std::time::Duration,
     pub(crate) report_revision: std::sync::atomic::AtomicU64,
     pub(crate) published_receipt: std::sync::Mutex<
         Option<(
@@ -646,10 +730,28 @@ pub(crate) struct RuntimeRecipe {
             crate::vodencode::dv_report_lifetime::PublicationOwners,
         )>,
     >,
+    /// Last field. The source capability, reconstruction permit and verified
+    /// output are destroyed before this owner reports release.
+    pub(crate) adaptive_terminal: std::sync::OnceLock<crate::vodserve::ProcessedOwnerRelease>,
 }
 
 #[cfg(target_os = "linux")]
 impl RuntimeRecipe {
+    /// One producer budget for the whole unpublished candidate. Its worker
+    /// commitment cannot exceed the sum of the former individual budgets.
+    pub(crate) fn rolling_candidate_deadline(
+        &self,
+        started_at: tokio::time::Instant,
+        windows: usize,
+    ) -> tokio::time::Instant {
+        WindowDeadline::rolling_cutoff(
+            started_at,
+            self.preparation_budget,
+            self.materialize_budget,
+            windows,
+        )
+    }
+
     /// Render exact source intervals under an already owned admission. The
     /// first accepted decision freezes the output for an unpublished prefix.
     #[allow(clippy::too_many_arguments)]
@@ -664,6 +766,8 @@ impl RuntimeRecipe {
         permit: &crate::vodencode::EncodePermit,
         cancellation: &tokio_util::sync::CancellationToken,
         required: Option<&plurx_core::transcode::dv_processing::DvProcessingPlan>,
+        reuse_helper: bool,
+        deadline: WindowDeadline,
     ) -> Result<
         (
             Vec<NativeFelWindow>,
@@ -671,59 +775,95 @@ impl RuntimeRecipe {
         ),
         String,
     > {
-        let mut selected = required.cloned();
-        let mut windows = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if cancellation.is_cancelled() || !self.source.unchanged().await {
-                return Err("native splice lost its source or owner".into());
+        struct EndRun<'a>(&'a crate::dv_segment::WindowRunSlot);
+        impl Drop for EndRun<'_> {
+            fn drop(&mut self) {
+                self.0.end();
             }
-            let worker = permit
-                .clone()
-                .try_claim_worker()
-                .ok_or("FEL worker is occupied")?;
-            let input = crate::source_input::SourceInput::open_current_held(
-                &self.source.handle,
-                "native-fel",
-            )
-            .await?
-            .ok_or("native splice has no original source custody")?;
-            let outcome = self
-                .execute_with_source_input(
-                    file,
-                    plan,
-                    options,
-                    grid,
-                    entry,
-                    executable,
-                    crate::dv_segment::SegmentAdmission::Retained(worker),
-                    Arc::new(crate::prodrun::ProducerSlot::new()),
-                    cancellation.child_token(),
-                    None,
-                    input,
-                    None,
-                    None,
-                    &[],
-                )
-                .await?;
-            let WindowOutcome::Completed((window, decision)) = outcome else {
-                return Err("native splice render cancelled".into());
-            };
-            if let Some(frozen) = &selected {
-                if decision.semantic_digest() != frozen.semantic_digest() {
-                    return Err("native splice changed the qualified rendering recipe".into());
+        }
+
+        // A private helper can serve adjacent picture windows within one
+        // proved rolling segment. It cannot outlive that candidate.
+        let end_run = reuse_helper.then(|| EndRun(&self.window_run));
+        let result = async {
+            let mut selected = required.cloned();
+            let mut windows = Vec::with_capacity(entries.len());
+            for (position, entry) in entries.iter().enumerate() {
+                if cancellation.is_cancelled() || !self.source.unchanged().await {
+                    return Err("native splice lost its source or owner".into());
                 }
-            } else {
-                selected = Some(decision);
+                use crate::dv_segment::SegmentAdmission;
+                let admission = match permit.clone().try_claim_worker() {
+                    Some(worker) => SegmentAdmission::Retained(worker),
+                    None if reuse_helper => {
+                        match self.window_run.claim_for(entry.index, permit).await {
+                            Some(claim) => SegmentAdmission::RunShared(claim),
+                            None => SegmentAdmission::Retained(
+                                permit
+                                    .clone()
+                                    .try_claim_worker()
+                                    .ok_or("FEL worker is occupied")?,
+                            ),
+                        }
+                    }
+                    None => return Err("FEL worker is occupied".into()),
+                };
+                let input = crate::source_input::SourceInput::open_current_held(
+                    &self.source.handle,
+                    "native-fel",
+                )
+                .await?
+                .ok_or("native splice has no original source custody")?;
+                let following = if reuse_helper {
+                    &entries[position + 1..]
+                } else {
+                    &[]
+                };
+                let outcome = self
+                    .execute_with_source_input(
+                        file,
+                        plan,
+                        options,
+                        grid,
+                        entry,
+                        executable,
+                        admission,
+                        Arc::new(crate::prodrun::ProducerSlot::new()),
+                        cancellation.child_token(),
+                        None,
+                        input,
+                        deadline,
+                        None,
+                        None,
+                        following,
+                    )
+                    .await?;
+                let WindowOutcome::Completed((window, decision)) = outcome else {
+                    return Err("native splice render cancelled".into());
+                };
+                if let Some(frozen) = &selected {
+                    if decision.semantic_digest() != frozen.semantic_digest() {
+                        return Err("native splice changed the qualified rendering recipe".into());
+                    }
+                } else {
+                    selected = Some(decision);
+                }
+                windows.push(window.into_native_fel_window()?);
             }
-            windows.push(window.into_native_fel_window()?);
+            if windows.is_empty() {
+                return Err("native splice produced no windows".into());
+            }
+            Ok((
+                windows,
+                selected.ok_or("native splice has no verified processing plan")?,
+            ))
         }
-        if windows.is_empty() {
-            return Err("native splice produced no windows".into());
+        .await;
+        drop(end_run);
+        if reuse_helper {
+            self.window_run.settle_pending().await;
         }
-        Ok((
-            windows,
-            selected.ok_or("native splice has no verified processing plan")?,
-        ))
+        result
     }
 
     /// The cache key and the window encoder must use the same destination and driver policy.
@@ -937,8 +1077,9 @@ impl RuntimeRecipe {
         cancel: tokio_util::sync::CancellationToken,
         registration_hook: Option<RegistrationHook>,
         source_input: crate::source_input::SourceInput,
-        absolute_deadline: Option<tokio::time::Instant>,
+        deadline: WindowDeadline,
         source_open: Option<std::time::Duration>,
+        original_pending: Option<&std::sync::atomic::AtomicBool>,
         following: &[plurx_core::segplan::PlanEntry],
     ) -> Result<
         WindowOutcome<(
@@ -949,6 +1090,7 @@ impl RuntimeRecipe {
     > {
         let source_input =
             crate::dv_segment::SourceInputLease::new(source_input.without_prefetch());
+        let mut graph_closed = false;
         let result = self
             .execute_policy_until_with_source(
                 file,
@@ -961,10 +1103,11 @@ impl RuntimeRecipe {
                 producer,
                 cancel,
                 registration_hook,
-                absolute_deadline,
+                deadline,
                 self.display_target,
                 Arc::clone(&source_input),
                 source_open,
+                original_pending.map(|pending| (pending, &mut graph_closed)),
                 following,
             )
             .await;
@@ -972,12 +1115,20 @@ impl RuntimeRecipe {
         // this same join. Physical Resources retain their input use through
         // helper and encoder reap; no caller can release it by returning early.
         // A window run that started from this input owns it from here on and
-        // closes it when its helper is reaped.
+        // closes it when its helper is reaped. An original preparation never
+        // starts one (render_window), so its settlement is decided here.
         if !self.window_run.owns_input(&source_input).await {
-            source_input
-                .close_and_wait()
-                .await
-                .map_err(|error| format!("DV original source cleanup: {error}"))?;
+            if let Err(error) = source_input.close_and_wait().await {
+                if let Some(pending) = original_pending {
+                    pending.store(true, std::sync::atomic::Ordering::Release);
+                }
+                return Err(format!("DV original source cleanup: {error}"));
+            }
+            if graph_closed {
+                if let Some(pending) = original_pending {
+                    pending.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
         }
         result
     }
@@ -1025,9 +1176,10 @@ impl RuntimeRecipe {
                 producer,
                 cancel,
                 registration_hook,
-                absolute_deadline,
+                WindowDeadline::Preparation(absolute_deadline),
                 display_target,
                 Arc::clone(&source_input),
+                None,
                 None,
                 &[],
             )
@@ -1052,10 +1204,11 @@ impl RuntimeRecipe {
         producer: Arc<crate::prodrun::ProducerSlot>,
         cancel: tokio_util::sync::CancellationToken,
         registration_hook: Option<RegistrationHook>,
-        absolute_deadline: Option<tokio::time::Instant>,
+        deadline: WindowDeadline,
         display_target: Option<plurx_core::transcode::dv_processing::DvDisplayTarget>,
         source_input: Arc<crate::dv_segment::SourceInputLease>,
         source_open: Option<std::time::Duration>,
+        original_settlement: Option<(&std::sync::atomic::AtomicBool, &mut bool)>,
         following: &[plurx_core::segplan::PlanEntry],
     ) -> Result<
         WindowOutcome<(
@@ -1164,8 +1317,14 @@ impl RuntimeRecipe {
                     .ok()
                     .map(|args| (next.index, args))
             });
-            let deadline = crate::media_pool::create_stage_deadline(self.preparation_budget);
-            let deadline = absolute_deadline.map_or(deadline, |absolute| deadline.min(absolute));
+            let rolling_deadline = match deadline {
+                WindowDeadline::Preparation(_) => None,
+                WindowDeadline::Rolling(deadline) => Some(deadline),
+            };
+            let deadline = deadline.resolve(self.preparation_budget);
+            let acquisition_deadline = rolling_deadline.map_or(deadline, |cutoff| {
+                crate::media_pool::create_stage_deadline(self.preparation_budget).min(cutoff)
+            });
             stages.deadline(deadline);
             let mut renderer_env = self.tools.renderer_env.clone();
             renderer_env.extend([
@@ -1208,10 +1367,11 @@ impl RuntimeRecipe {
                     admission,
                     producer,
                     at: entry.index,
-                    preparation_deadline: deadline,
+                    preparation_deadline: acquisition_deadline,
                     cancel,
                 },
                 renderer_deadline: deadline,
+                rolling_deadline,
                 window: Some(window),
                 stages: Arc::clone(&stages),
             };
@@ -1223,6 +1383,7 @@ impl RuntimeRecipe {
                 entry,
                 following,
                 grid,
+                original_settlement,
                 next_encoder,
             ))
             .await?
@@ -1367,6 +1528,7 @@ impl RuntimeRecipe {
                         raster,
                         self.destination,
                         plan.enhancement_rate_envelope(),
+                        self.hdr10_splice_video,
                         &self.runtime_cache,
                         plan.options()
                             .input_has_audio
@@ -1467,6 +1629,7 @@ async fn run_private_window(
     mut request: crate::dv_segment::StreamingSegmentRequest,
     registration_hook: Option<RegistrationHook>,
     launch: window_run::Launch<'_>,
+    original_settlement: Option<(&std::sync::atomic::AtomicBool, &mut bool)>,
 ) -> Result<
     (
         WindowOutcome<PrivateWindow>,
@@ -1482,6 +1645,9 @@ async fn run_private_window(
     let stages = Arc::clone(&request.stages);
     let display_target = request.display_target;
     let master_metadata = request.master_metadata;
+    if let Some((pending, _)) = original_settlement.as_ref() {
+        pending.store(true, std::sync::atomic::Ordering::Release);
+    }
     let (mut producer, started) = match launch {
         window_run::Launch::Single => (crate::dv_segment::spawn_streaming(request).await?, None),
         window_run::Launch::Start(launch) => {
@@ -1491,6 +1657,7 @@ async fn run_private_window(
         window_run::Launch::Continue(run) => (run.attach(request).await?, None),
     };
     let source_settlement = producer.take_source_settlement();
+    let mut reaped = false;
     let result = async {
         let evidence = producer
             .take_evidence()
@@ -1521,9 +1688,10 @@ async fn run_private_window(
             &cancel,
             deadline,
             &stages,
+            &mut reaped,
         )
         .await;
-        // Both children are reaped here, so the helper's rows are final.
+        // Both children are reaped after a successful capture.
         stages.helper_reported(evidence.helper_stages());
         match captured? {
             WindowOutcome::Completed(encoded) => Ok(WindowOutcome::Completed(PrivateWindow {
@@ -1539,6 +1707,9 @@ async fn run_private_window(
     .await;
     if let Some(source) = source_settlement {
         source.settle().await?;
+    }
+    if let Some((_, closed)) = original_settlement {
+        *closed = reaped;
     }
     result.map(|outcome| (outcome, started))
 }
@@ -1560,6 +1731,7 @@ async fn capture_private_output(
     cancel: &tokio_util::sync::CancellationToken,
     deadline: tokio::time::Instant,
     stages: &crate::dv_segment::WindowStageClock,
+    reaped: &mut bool,
 ) -> Result<WindowOutcome<Vec<u8>>, String> {
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
@@ -1677,7 +1849,10 @@ async fn capture_private_output(
     if let Some(drained) = drained {
         drained.join().await;
     }
-    let _ = observed_helper.wait().await;
+    let _ = observed_helper.clone().wait().await;
+    // wait reports a lost supervisor as an ordinary error to callers. Only
+    // a real receipt from that helper can prove original native settlement.
+    *reaped = observed_helper.outcome().is_some();
     result
 }
 
@@ -2631,6 +2806,117 @@ mod helper_decoder_tests {
 mod private_window_outcome_tests {
     use super::encoder_diagnostic_tail;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn rolling_fel_windows_share_the_producer_deadline() {
+        use super::WindowDeadline;
+        use std::time::Duration;
+
+        let started_at = tokio::time::Instant::now();
+        let block_budget = Duration::from_secs(8);
+        let materialize_budget = Duration::from_secs(30);
+        let cutoff = |start, count| {
+            WindowDeadline::rolling_cutoff(start, block_budget, materialize_budget, count)
+        };
+        let producer_deadline = cutoff(started_at, 4);
+        assert_eq!(producer_deadline, started_at + materialize_budget);
+        assert_eq!(cutoff(started_at, 3), started_at + block_budget * 3);
+        let rolling = WindowDeadline::Rolling(producer_deadline);
+        assert_eq!(
+            WindowDeadline::Preparation(None).resolve(block_budget),
+            started_at + block_budget,
+        );
+        assert_eq!(rolling.resolve(block_budget), producer_deadline);
+
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert_eq!(cutoff(started_at, 4), producer_deadline);
+        let next_candidate = tokio::time::Instant::now();
+        assert_eq!(
+            cutoff(next_candidate, 4),
+            next_candidate + materialize_budget
+        );
+        assert_eq!(rolling.resolve(block_budget), producer_deadline);
+        assert_eq!(
+            WindowDeadline::Preparation(Some(producer_deadline)).resolve(block_budget),
+            tokio::time::Instant::now() + block_budget,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn rolling_fel_capture_can_finish_after_block_budget_and_reaps_on_cancel() {
+        use super::{capture_private_output, EncoderStreams, WindowDeadline, WindowOutcome};
+        use crate::dv_segment::{supervise_streaming_helper, WindowStageClock};
+        use std::{process::Stdio, sync::Arc, time::Duration};
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::sync::CancellationToken;
+
+        for retire in [false, true] {
+            let slot = Arc::new(crate::prodrun::ProducerSlot::new());
+            let mut child = capture_fixture_encoder(Stdio::piped(), Stdio::piped());
+            let mut input = child.stdin.take().expect("controlled encoder input");
+            let stdout = child.stdout.take().expect("encoder output");
+            let stderr = child.stderr.take().expect("encoder diagnostics");
+            let job = crate::process_control::ChildJob::attach(&child).expect("encoder job");
+            let (registration, writers) =
+                slot.attach_registered_job_owned(child, job, 0, None).await;
+            let cancel = CancellationToken::new();
+            let helper = supervise_streaming_helper(
+                async { Ok(()) },
+                CancellationToken::new(),
+                cancel.clone(),
+                Arc::downgrade(&slot),
+                registration.clone(),
+            );
+            let stages = WindowStageClock::start();
+            let deadline = WindowDeadline::rolling_cutoff(
+                tokio::time::Instant::now(),
+                Duration::from_secs(8),
+                Duration::from_secs(30),
+                4,
+            );
+            let mut reaped = false;
+            let observed = {
+                let capture = capture_private_output(
+                    &slot,
+                    &registration,
+                    writers,
+                    EncoderStreams::Pipes(stdout, stderr),
+                    helper,
+                    &cancel,
+                    deadline,
+                    &stages,
+                    &mut reaped,
+                );
+                tokio::pin!(capture);
+                assert!(futures_util::poll!(capture.as_mut()).is_pending());
+                tokio::time::advance(Duration::from_secs(9)).await;
+                assert!(futures_util::poll!(capture.as_mut()).is_pending());
+                // Let the actual child and pipes finish on real time.
+                tokio::time::resume();
+                if retire {
+                    cancel.cancel();
+                    capture.await
+                } else {
+                    input
+                        .write_all(b"rendered window")
+                        .await
+                        .expect("encoder input");
+                    drop(input);
+                    capture.await
+                }
+            };
+            assert!(reaped, "the helper and exact encoder must be settled");
+            assert!(registration.confirmed_reap().is_some());
+            match observed.expect("capture should succeed or observe typed cancellation") {
+                WindowOutcome::Completed(bytes) if !retire => assert_eq!(bytes, b"rendered window"),
+                WindowOutcome::Cancelled if retire => {}
+                _ => panic!("unexpected capture outcome"),
+            }
+            tokio::time::pause();
+        }
+    }
+
     async fn capture_owned_graph(
         encoder_fails: bool,
         helper_fails: bool,
@@ -2731,6 +3017,7 @@ mod private_window_outcome_tests {
         });
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(if timeout { 30 } else { 2000 });
+        let mut reaped = false;
         let result = super::capture_private_output(
             &slot,
             &registration,
@@ -2740,8 +3027,10 @@ mod private_window_outcome_tests {
             &cancel,
             deadline,
             stages,
+            &mut reaped,
         )
         .await;
+        assert!(reaped, "capture reports both original native joins");
         if let Some(close) = close {
             close.await.expect("Close owner completes");
         }
@@ -2756,6 +3045,19 @@ mod private_window_outcome_tests {
         result
     }
 
+    fn capture_fixture_encoder(
+        output: std::process::Stdio,
+        diagnostic: std::process::Stdio,
+    ) -> tokio::process::Child {
+        tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(output)
+            .stderr(diagnostic)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("owned encoder")
+    }
+
     /// An owned encoder blocked on stdin, without using elapsed time to order
     /// the supervisor and capture boundary. Retirement kills and reaps it.
     async fn capture_boundary_encoder() -> (
@@ -2764,16 +3066,57 @@ mod private_window_outcome_tests {
         crate::prodrun::ProducerWriters,
     ) {
         let slot = std::sync::Arc::new(crate::prodrun::ProducerSlot::new());
-        let child = tokio::process::Command::new("/bin/cat")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("owned encoder");
+        let child =
+            capture_fixture_encoder(std::process::Stdio::null(), std::process::Stdio::null());
         let job = crate::process_control::ChildJob::attach(&child).expect("encoder job");
         let (registration, writers) = slot.attach_registered_job_owned(child, job, 0, None).await;
         (slot, registration, writers)
+    }
+
+    #[tokio::test]
+    async fn helper_completion_follows_the_original_future_destruction() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Capture(std::sync::Arc<AtomicBool>);
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let (slot, registration, writers) = capture_boundary_encoder().await;
+        let released = std::sync::Arc::new(AtomicBool::new(false));
+        let original = Capture(std::sync::Arc::clone(&released));
+        // poll_fn retains its captures after returning Ready until the future
+        // itself is destroyed. The supervisor is still awaiting retirement.
+        let helper = std::future::poll_fn(move |_| {
+            let _held = &original;
+            std::task::Poll::Ready(Ok(()))
+        });
+        let completion = crate::dv_segment::supervise_streaming_helper(
+            helper,
+            tokio_util::sync::CancellationToken::new(),
+            tokio_util::sync::CancellationToken::new(),
+            std::sync::Arc::downgrade(&slot),
+            registration.clone(),
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), completion.wait())
+            .await
+            .expect("the actual helper result");
+        let released_at_result = released.load(Ordering::Acquire);
+        writers.settled();
+        slot.request_registered_retirement(&registration)
+            .await
+            .expect("retire the registered encoder");
+        registration.wait_confirmed_reap().await;
+        assert!(matches!(
+            result,
+            crate::dv_segment::HelperOutcome::Completed
+        ));
+        assert!(
+            released_at_result,
+            "the result cannot precede destruction of the original future"
+        );
     }
 
     #[tokio::test]

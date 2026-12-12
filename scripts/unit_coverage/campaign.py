@@ -27,6 +27,12 @@ LLVM_COV = '0.9.1'
 FEATURES = ('plurx-core/cluster-read-cost-validation,'
             'plurx-core/cluster-validation,plurxd/cluster-integration-tests')
 EXCLUDED = 'plurx-cluster-check'
+LIBRARY_KINDS = {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib', 'proc-macro'}
+BASE_CORPUS = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
+               'augmented-full-integrations']
+QUALIFICATION_WORKSPACE = ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
+                           'augmented-remaining-integrations', 'vodencode-restart-check']
+QUALIFIED_ELSEWHERE = {'store_contract', 'schema_lineage_upgrade', 'cluster_activation', 'cluster_activity'}
 HERE = Path(__file__).resolve().parent
 AUGMENTED = (
     ('plurx-core', 'plurx_core', 'lib', 2),
@@ -416,6 +422,10 @@ class Campaign:
         self.env['PATH'] = self.env['CARGO_HOME'] + '/bin:' + self.env.get('PATH', '/usr/bin:/bin')
         self.env['LLVM_PROFILE_FILE'] = str(self.output / 'profiles/%p-%m.profraw')
 
+    @property
+    def qualification(self):
+        return getattr(self.args, 'qualification', False)
+
     def run(self, name, command, *, cwd=None, env=None, stdout=None, bound=10800, check=True):
         command = list(map(str, command))
         logpath = self.output / 'logs' / (name + '.log')
@@ -485,8 +495,19 @@ class Campaign:
             if not (self.llvm / name).is_file():
                 raise ValueError('pinned LLVM tool missing: ' + name)
         ffmpeg = self.capture('ffmpeg-version', ['ffmpeg', '-version']).splitlines()[0]
-        if not re.match(r'ffmpeg version n?6\.', ffmpeg):
-            raise ValueError('this corpus requires Ubuntu 24.04 FFmpeg major 6')
+        expected_ffmpeg = 8 if self.qualification else 6
+        if not re.match(rf'ffmpeg version n?{expected_ffmpeg}\.', ffmpeg):
+            raise ValueError(f'this corpus requires FFmpeg major {expected_ffmpeg}')
+        if self.qualification:
+            for name in ('ffmpeg', 'ffprobe'):
+                executable = Path(shutil.which(name, path=self.env['PATH']) or '/')
+                if executable.resolve() != Path('/usr/lib/jellyfin-ffmpeg') / name:
+                    raise ValueError(f'qualification requires the CI image Jellyfin {name}')
+                self.env['PLURX_' + name.upper()] = str(executable.resolve())
+            bound = Path('/usr/local/lib/plurx/ffprobe')
+            if not bound.is_file() or not os.access(bound, os.X_OK):
+                raise ValueError('qualification requires the CI image descriptor-bound ffprobe')
+            self.env['PLURX_BOUND_FFPROBE'] = str(bound)
         self.tools = {'rustc': rustc, 'cargo': cargo, 'cargo_llvm_cov': version,
                       'ffmpeg': ffmpeg, 'llvm_cov_sha256': digest(self.llvm / 'llvm-cov'),
                       'llvm_profdata_sha256': digest(self.llvm / 'llvm-profdata'),
@@ -500,21 +521,109 @@ class Campaign:
                 self.target / 'debug', sysroot / 'lib', sysroot / 'lib/rustlib' / host / 'lib']))
         write_json(self.output / 'toolchain.json', self.tools)
 
+    @staticmethod
+    def qualification_targets():
+        # The other augmented integration binaries already get built and
+        # executed by their Store and daemon qualification jobs.
+        targets = ['-p', 'plurx-core', '-p', 'plurxd', '--lib']
+        for _, target, kind, _ in AUGMENTED:
+            if kind == 'test' and target not in QUALIFIED_ELSEWHERE:
+                targets += ['--test', target]
+        return targets
+
+    @staticmethod
+    def narrow_targets(metadata):
+        """The qualification selection as the default features can build it.
+
+        A test target whose required-features the default features do not
+        enable cannot be named in a default build (Cargo refuses it), and it
+        does not exist there; it is omitted and recorded, never forced on.
+        A selected package left with no root at all (no library, no surviving
+        test) would vanish from the narrowed build, so the package's first
+        default-buildable test by name stands in for its omitted tests; the
+        feature audit pairs the two explicitly (affected_core_replay)."""
+        packages = {package['name']: package for package in metadata['packages']}
+        selected = ('plurx-core', 'plurxd')
+        def enabled(package):
+            on, pending = set(), list(package['features'].get('default', []))
+            while pending:
+                feature = pending.pop()
+                if feature in package['features'] and feature not in on:
+                    on.add(feature)
+                    pending += package['features'][feature]
+            return on
+        def buildable(package, target):
+            return all(feature in enabled(package) for feature in target.get('required-features') or [])
+        targets, omitted, arguments = [], [], iter(Campaign.qualification_targets())
+        roots = {name: False for name in selected}
+        for argument in arguments:
+            if argument != '--test':
+                targets.append(argument)
+                if argument == '--lib':
+                    for name in selected:
+                        roots[name] |= any(set(target['kind']) & LIBRARY_KINDS
+                                           for target in packages[name]['targets'])
+                continue
+            name = next(arguments)
+            owners = [(package, target) for package in (packages[n] for n in selected)
+                      for target in package['targets'] if target['name'] == name and 'test' in target['kind']]
+            if len(owners) != 1:
+                raise ValueError(f'qualification test target {name} is not exactly one test target')
+            package, target = owners[0]
+            if buildable(package, target):
+                targets += ['--test', name]
+                roots[package['name']] = True
+            else:
+                omitted.append({'package': package['name'], 'target': name,
+                                'required_features': target.get('required-features') or []})
+        substitutes = []
+        for name in selected:
+            replaced = sorted(item['target'] for item in omitted if item['package'] == name)
+            if roots[name] or not replaced:
+                continue
+            candidates = sorted(target['name'] for target in packages[name]['targets']
+                                if 'test' in target['kind'] and buildable(packages[name], target))
+            if not candidates:
+                raise ValueError(f'{name} has no default-buildable test to stand in for {replaced}')
+            targets += ['--test', candidates[0]]
+            substitutes.append({'package': name, 'target': candidates[0], 'substitute_for': replaced})
+        return targets, omitted, substitutes
+
+    def build_narrow(self, directory):
+        """The default features over the qualification selection, for the
+        feature audit only: its objects are never coverage inputs."""
+        directory.mkdir(parents=True, exist_ok=True)
+        self.run('narrowed-default-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
+                 '--format-version', '1'], stdout=directory / 'metadata.json')
+        targets, omitted, substitutes = self.narrow_targets(json.loads((directory / 'metadata.json').read_text()))
+        (directory / 'targets.json').write_text(json.dumps(
+            {'built': targets, 'omitted_for_required_features': omitted, 'substitutes': substitutes},
+            indent=2, sort_keys=True) + '\n')
+        self.run('narrowed-default-build', ['cargo', 'test', '--offline', '--locked',
+                 *targets, '--no-run', '--message-format=json'],
+                 stdout=directory / 'artifacts.jsonl')
+        return directory
+
     def build(self, directory, augmented=False):
         directory.mkdir(parents=True, exist_ok=True)
         tag = 'augmented' if augmented else 'default'
         flags = ['--features', FEATURES] if augmented else []
+        cargo_targets = ['--workspace', '--tests', '--exclude', EXCLUDED]
+        selection = []
+        if augmented and self.qualification:
+            cargo_targets = self.qualification_targets()
+            selection = ['--package', 'plurx-core', '--package', 'plurxd']
         self.run(tag + '-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
                  '--format-version', '1', *flags], stdout=directory / 'metadata.json')
-        self.run(tag + '-build', ['cargo', 'test', '--offline', '--workspace', '--tests', '--locked',
-                 '--exclude', EXCLUDED, *flags, '--no-run', '--message-format=json'],
+        self.run(tag + '-build', ['cargo', 'test', '--offline', '--locked', *cargo_targets,
+                 *flags, '--no-run', '--message-format=json'],
                  stdout=directory / 'artifacts.jsonl')
         objects = directory / ('objects' if augmented else 'objects-default')
         self.run(tag + '-objects', [sys.executable, HERE / 'exact_coverage.py', 'select',
                  '--messages', directory / 'artifacts.jsonl', '--metadata', directory / 'metadata.json',
                  '--cargo-home', self.env['CARGO_HOME'], '--rustup-home', self.env['RUSTUP_HOME'],
                  '--hash-objects', '--snapshot-normal-bins', '--source-sha256', self.args.source_sha256,
-                 '--output', objects])
+                 *selection, '--output', objects])
         return json.loads((directory / 'metadata.json').read_text()), json.loads((objects / 'objects.json').read_text())
 
     def artifact(self, receipt, package, target, kind, test=True):
@@ -587,8 +696,12 @@ class Campaign:
 
     def augmented(self):
         expanded = self.output / 'expanded'
+        # After the default phases, so overwriting target/debug/plurxd cannot
+        # reach a default object; before the augmented build it is compared to.
+        narrow = self.build_narrow(self.output / 'narrow') if self.qualification else None
         metadata, receipt = self.build(expanded, augmented=True)
-        replay = prepare_selection(self.output, expanded, metadata, self.env, HERE / 'core_scope.json')
+        replay = prepare_selection(self.output, expanded, metadata, self.env, HERE / 'core_scope.json',
+                                   narrow=narrow)
         directories = self.test_env(metadata)
         # The default Docker bridge supplies this route without extra privileges.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
@@ -599,6 +712,8 @@ class Campaign:
             raise ValueError('replicated fixtures require the ordinary RFC1918 Docker route')
         failed = False
         for package, target, kind, threads in AUGMENTED:
+            if self.qualification and target in QUALIFIED_ELSEWHERE:
+                continue
             binary = self.artifact(receipt, package, target, kind)
             command = [binary, '--test-threads=' + str(threads)]
             if target == 'plurx_core':
@@ -658,13 +773,17 @@ class Campaign:
         self.bootstrap()
         default_metadata, default_receipt = self.build(self.output)
         self.verify_normal_bins(default_receipt)
-        self.preflight(default_metadata, default_receipt)
+        if not self.qualification:
+            self.preflight(default_metadata, default_receipt)
         self.sharing(default_metadata, default_receipt)
         status = self.run('default-tests', ['cargo', 'test', '--offline', '--workspace', '--tests',
                           '--locked', '--exclude', EXCLUDED, '--no-fail-fast'], bound=21600, check=False)
         (self.output / 'test-exit-status.txt').write_text(str(status) + '\n')
         if status:
             raise RuntimeError('full default workspace suite failed')
+        if self.qualification:
+            self.run("qualification-vod-restart", ["make", "vodencode-restart-check", "CARGO=cargo"],
+                     bound=1800)
         expanded, core_scope = self.augmented()
         if self.args.native:
             self.native(default_metadata, default_receipt)
@@ -676,19 +795,25 @@ class Campaign:
                  '--objects', self.output / 'objects-default/objects.json',
                  '--objects', expanded / 'objects/objects.json',
                  '--profiles', self.output / 'profiles', '--llvm-profdata', self.llvm / 'llvm-profdata',
-                 '--llvm-cov', self.llvm / 'llvm-cov', '--output', self.output / 'report'])
+                 '--llvm-cov', self.llvm / 'llvm-cov', '--output', self.output / 'report',
+                 *(['--lcov'] if self.qualification else [])])
         report = self.output / 'report/coverage.json'
         lines = validated_lines(json.loads(report.read_text()))
         # These publication inputs appear only after every required phase passes.
         with (self.output / 'cov.json').open('xb') as destination, report.open('rb') as stream:
             shutil.copyfileobj(stream, destination)
+        lcov_fields = {}
+        if self.qualification:
+            lcov = self.output / 'coverage.lcov'
+            shutil.copyfile(self.output / 'report/coverage.lcov', lcov)
+            lcov_fields['profile_sha256'] = digest(lcov)
         write_json(self.output / 'receipt.json', {
-            'schema': 1, 'status': 'passed', **source,
+            'schema': 1, 'status': 'passed', **source, **lcov_fields,
             'measured_at_utc': datetime.now(timezone.utc).isoformat(),
             'source_epoch': self.args.source_epoch, 'toolchain': self.tools,
             'core_execution_scope': core_scope,
-            'corpus': ['default-workspace', 'ignored-cgnat-sharing', 'augmented-core',
-                       'augmented-full-integrations'] + (['native-software-12'] if self.args.native else []),
+            'corpus': QUALIFICATION_WORKSPACE if self.qualification else
+                      BASE_CORPUS + (['native-software-12'] if self.args.native else []),
             'native_tests': [name for _, name, _ in NATIVE] if self.args.native else [],
             'line_coverage': lines, 'report_sha256': digest(self.output / 'cov.json'),
             'object_manifests': ['objects-default/objects.json', 'expanded/objects/objects.json'],
@@ -706,7 +831,9 @@ def main(argv=None):
     parser.add_argument('--source-commit', required=True)
     parser.add_argument('--source-epoch', type=int, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--native', action='store_true')
+    corpus = parser.add_mutually_exclusive_group()
+    corpus.add_argument('--native', action='store_true')
+    corpus.add_argument('--qualification', action='store_true')
     args = parser.parse_args(argv)
     if not re.fullmatch('[0-9a-f]{64}', args.source_sha256) or not re.fullmatch('[0-9a-f]{40}', args.source_commit):
         parser.error('source SHA256 and commit must be full lowercase hexadecimal identities')

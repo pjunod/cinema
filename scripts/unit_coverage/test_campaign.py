@@ -183,6 +183,109 @@ class CollectorGuards(unittest.TestCase):
         self.assertFalse((collector.output / 'cov.json').exists())
         self.assertFalse((collector.output / 'receipt.json').exists())
 
+    @staticmethod
+    def qualification_metadata(plurxd_default=(), core_required=None,
+                               plurxd_siblings=('sharing_daemon_restart', 'zz_later_sibling')):
+        def test(name, required=None):
+            target = {'name': name, 'kind': ['test']}
+            if required is not None:
+                target['required-features'] = required
+            return target
+        core = [{'name': 'plurx_core', 'kind': ['lib']}] + [
+            test(name, core_required if name == 'hiqlite_tls_provider' else None)
+            for name in ('store_contract', 'schema_lineage_upgrade', 'hiqlite_encoded_bootstrap',
+                         'hiqlite_tls_provider', 'rustls_single_provider')]
+        plurxd = [{'name': 'plurxd', 'kind': ['bin']}] + [
+            test(name, ['cluster-integration-tests'])
+            for name in ('cluster_activation', 'cluster_activity', 'live_tv_two_node', 'adaptive_two_node')
+        ] + [test(name) for name in plurxd_siblings]
+        return {'packages': [
+            {'name': 'plurx-core', 'targets': core, 'features': {'default': ['tls'], 'tls': [], 'extra': []}},
+            {'name': 'plurxd', 'targets': plurxd, 'features': {
+                'default': list(plurxd_default), 'all-cluster': ['cluster-integration-tests'],
+                'cluster-integration-tests': ['plurx-core/cluster-validation']}}]}
+
+    def test_narrowed_build_omits_only_tests_the_default_features_cannot_build(self):
+        narrow = campaign.Campaign.narrow_targets
+        full = campaign.Campaign.qualification_targets()
+        core = ['-p', 'plurx-core', '-p', 'plurxd', '--lib',
+                '--test', 'hiqlite_encoded_bootstrap', '--test', 'hiqlite_tls_provider',
+                '--test', 'rustls_single_provider']
+        targets, omitted, substitutes = narrow(self.qualification_metadata())
+        # plurxd is bin-only, so with live_tv_two_node omitted it would leave the
+        # build entirely: its first default-buildable test by name stands in.
+        self.assertEqual(targets, core + ['--test', 'sharing_daemon_restart'])
+        self.assertEqual(omitted, [{'package': 'plurxd', 'target': 'live_tv_two_node',
+                                    'required_features': ['cluster-integration-tests']}])
+        self.assertEqual(substitutes, [{'package': 'plurxd', 'target': 'sharing_daemon_restart',
+                                        'substitute_for': ['live_tv_two_node']}])
+        # A stand-in is never a target that needs features the defaults lack.
+        self.assertNotIn('adaptive_two_node', targets)
+        with self.assertRaisesRegex(ValueError, 'no default-buildable test to stand in'):
+            narrow(self.qualification_metadata(plurxd_siblings=()))
+        # A default that enables the required feature, even transitively, keeps
+        # the target, so nothing is omitted or substituted.
+        for default in (['cluster-integration-tests'], ['all-cluster']):
+            with self.subTest(default=default):
+                self.assertEqual(narrow(self.qualification_metadata(plurxd_default=default)), (full, [], []))
+        # No substitution while the package keeps another root (here a library).
+        with_lib = self.qualification_metadata()
+        with_lib['packages'][1]['targets'].append({'name': 'plurxd', 'kind': ['lib']})
+        self.assertEqual(narrow(with_lib), (core, omitted, []))
+        # A required feature the default enables is satisfied; one it does not
+        # is omitted. plurx-core keeps its library root, so it gets no stand-in.
+        self.assertEqual(narrow(self.qualification_metadata(
+            plurxd_default=['all-cluster'], core_required=['tls']))[1:], ([], []))
+        self.assertEqual(narrow(self.qualification_metadata(
+            plurxd_default=['all-cluster'], core_required=['extra']))[1:],
+            ([{'package': 'plurx-core', 'target': 'hiqlite_tls_provider', 'required_features': ['extra']}], []))
+        # A selection target that is missing or ambiguous is refused, never guessed.
+        missing = self.qualification_metadata()
+        missing['packages'][0]['targets'] = [t for t in missing['packages'][0]['targets']
+                                             if t['name'] != 'rustls_single_provider']
+        with self.assertRaisesRegex(ValueError, 'rustls_single_provider'):
+            narrow(missing)
+        twice = self.qualification_metadata()
+        twice['packages'][1]['targets'].append({'name': 'rustls_single_provider', 'kind': ['test']})
+        with self.assertRaisesRegex(ValueError, 'rustls_single_provider'):
+            narrow(twice)
+
+    def test_qualification_audits_against_a_narrowed_default_build_before_augmenting(self):
+        collector = object.__new__(campaign.Campaign)
+        collector.output = self.directory / 'narrowed'
+        collector.output.mkdir()
+        collector.args = argparse.Namespace(qualification=True)
+        commands = []
+        def run(name, command, stdout=None, **_kwargs):
+            commands.append((name, command))
+            if name == 'narrowed-default-metadata':
+                Path(stdout).write_text(json.dumps(self.qualification_metadata()))
+                return 0
+            raise RuntimeError('stop after the build order is known')
+        with patch.object(collector, 'run', side_effect=run), \
+             patch.object(collector, 'build', side_effect=lambda *a, **k: commands.append(('augmented', None)) or ({}, {})), \
+             patch.object(campaign, 'prepare_selection') as prepare:
+            with self.assertRaisesRegex(RuntimeError, 'build order'):
+                collector.augmented()
+            prepare.assert_not_called()
+        self.assertEqual(commands[0][0], 'narrowed-default-metadata')
+        self.assertNotIn('--features', commands[0][1])
+        name, command = commands[1]
+        self.assertEqual(name, 'narrowed-default-build')
+        self.assertNotIn('--features', command)
+        built = command[command.index('--locked') + 1:command.index('--no-run')]
+        self.assertEqual(built, campaign.Campaign.narrow_targets(self.qualification_metadata())[0])
+        self.assertNotIn('live_tv_two_node', built)
+        self.assertIn('sharing_daemon_restart', built)
+        recorded = json.loads((collector.output / 'narrow' / 'targets.json').read_text())
+        self.assertEqual(recorded['built'], built)
+        self.assertEqual(recorded['omitted_for_required_features'], [
+            {'package': 'plurxd', 'target': 'live_tv_two_node', 'required_features': ['cluster-integration-tests']}])
+        self.assertEqual(recorded['substitutes'], [{'package': 'plurxd', 'target': 'sharing_daemon_restart',
+                                                    'substitute_for': ['live_tv_two_node']}])
+        # The narrowed build's objects never become coverage inputs.
+        self.assertNotIn('exact_coverage.py', ' '.join(map(str, command)))
+
     def test_runtime_escrow_failure_cannot_export_or_publish(self):
         collector = object.__new__(campaign.Campaign)
         collector.root = self.root

@@ -1058,25 +1058,304 @@ async fn background_retry_is_new_audited_interest_idempotent_and_source_fenced()
         let input = preparation_request(&file, &original_id, 1000);
         store.enqueue_job(input.clone()).await.expect("enqueue");
         let request_id = uuid::Uuid::new_v4().to_string();
-        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1001).await.expect("active conflict"), Some(EnqueueOutcome::Conflict)), "{backend}");
+        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1001, None).await.expect("active conflict"), Some(EnqueueOutcome::Conflict)), "{backend}");
         store.cancel_job(CancelJob { job_id: original_id.clone(), now_ms: 1002 }).await.expect("cancel");
-        let result = store.retry_background_job(&original_id, &request_id, user_id, 1003).await.expect("retry");
+        let result = store.retry_background_job(&original_id, &request_id, user_id, 1003, None).await.expect("retry");
         let Some(EnqueueOutcome::Accepted { job_id, .. }) = result else { panic!("{backend}: retry: {result:?}"); };
         assert_ne!(job_id, original_id);
         let retried = store.background_job(&job_id).await.expect("read").expect("new job");
         assert_eq!(retried.priority, 2);
         assert_eq!(retried.failed_attempts, 0);
         assert_eq!(store.background_job(&original_id).await.expect("original").expect("original").state, JobState::Cancelled);
-        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1004).await.expect("replay"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id));
+        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1004, None).await.expect("replay"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id));
         let waiters = store.job_waiters(WaiterQuery { job_id: job_id.clone(), after: None, limit: 100 }).await.expect("audit");
         assert_eq!(waiters.waiters.len(), 1);
         assert_eq!(waiters.waiters[0].consumer_ref, original_id);
         assert_eq!(waiters.waiters[0].scope, format!("user:{user_id}"));
         store.upsert_file(file.item_id, file.path.to_str().expect("path"), file.size + 1, file.mtime + 1, &Default::default()).await.expect("replace source");
-        assert!(matches!(store.retry_background_job(&original_id, &uuid::Uuid::new_v4().to_string(), user_id, 1005).await.expect("source refusal"), Some(EnqueueOutcome::SourceChanged)), "{backend}");
+        assert!(matches!(store.retry_background_job(&original_id, &uuid::Uuid::new_v4().to_string(), user_id, 1005, None).await.expect("source refusal"), Some(EnqueueOutcome::SourceChanged)), "{backend}");
         // The original retry receipt is still stable after replacement.
-        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1006).await.expect("replay after replacement"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id));
+        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1006, None).await.expect("replay after replacement"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id));
     }).await;
+}
+
+/// The Activity page's controls on every backend: a pinned retry is placed
+/// in its own enqueue's transaction, front and pin move queued work, and the
+/// list and overview read it back.
+#[tokio::test]
+async fn background_retry_pins_to_one_node_in_its_enqueue() {
+    for_each_backend(|store, backend| async move {
+        let (user_id, file_id) = seed_file(&store, "background-retry-pinned").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let original_id = uuid::Uuid::new_v4().to_string();
+        store.enqueue_job(preparation_request(&file, &original_id, 1000)).await.expect("enqueue");
+        store.cancel_job(CancelJob { job_id: original_id.clone(), now_ms: 1002 }).await.expect("cancel");
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let result = store
+            .retry_background_job(&original_id, &request_id, user_id, 1003, Some("node-b"))
+            .await
+            .expect("pinned retry");
+        let Some(EnqueueOutcome::Accepted { job_id, .. }) = result else { panic!("{backend}: retry: {result:?}"); };
+        let listed = |node: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .job_candidates(CandidateQuery {
+                        node_id: node.into(),
+                        kinds: vec![JobKind::TranscodePrepare],
+                        after: None,
+                        now_ms: 1004,
+                        limit: 10,
+                        admissible_only: false,
+                    })
+                    .await
+                    .expect("candidates")
+                    .jobs
+                    .into_iter()
+                    .map(|job| job.id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert!(listed("node-a").await.is_empty(), "{backend}: another node never sees it");
+        assert_eq!(listed("node-b").await, std::slice::from_ref(&job_id), "{backend}");
+        // A replay finds the same pinned job.
+        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1005, Some("node-b")).await.expect("replay"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id), "{backend}");
+        // Moving it: pin elsewhere and put it at the front.
+        assert!(store.pin_background_job(&job_id, Some("node-a"), 1006).await.expect("pin"), "{backend}");
+        assert_eq!(listed("node-a").await, std::slice::from_ref(&job_id), "{backend}");
+        // A replay after the move answers with the same job and never pins
+        // it back where the original request asked.
+        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1006, Some("node-b")).await.expect("replay after move"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id), "{backend}");
+        assert_eq!(listed("node-a").await, std::slice::from_ref(&job_id), "{backend}: the move stands");
+        assert!(listed("node-b").await.is_empty(), "{backend}: not re-pinned");
+        // Unpinning hands it back to every node.
+        assert!(store.pin_background_job(&job_id, None, 1006).await.expect("unpin"), "{backend}");
+        assert_eq!(listed("node-b").await, std::slice::from_ref(&job_id), "{backend}: unpinned");
+        assert!(store.pin_background_job(&job_id, Some("node-a"), 1006).await.expect("pin again"), "{backend}");
+        assert_eq!(store.front_background_job(&job_id, 1006).await.expect("front"), FrontOutcome::Fronted, "{backend}");
+        let page = store
+            .list_job_rows(JobListQuery {
+                state: Some(JobListState::Active),
+                group: Some("prep".into()),
+                limit: 10,
+                now_ms: 1007,
+                ..Default::default()
+            })
+            .await
+            .expect("list");
+        assert_eq!(page.total, 1, "{backend}");
+        let row = &page.rows[0];
+        assert_eq!((row.job.id.as_str(), row.front, row.position), (job_id.as_str(), true, Some(1)), "{backend}");
+        assert_eq!((row.group.as_str(), row.requested_by.as_str()), ("prep", "manual"), "{backend}");
+        assert_eq!(row.target_node_id.as_deref(), Some("node-a"), "{backend}");
+        assert_eq!(row.item_id, Some(file.item_id), "{backend}");
+        let overview = store.job_overview(1007).await.expect("overview");
+        assert!(overview.kinds.iter().any(|kind| kind.kind == "transcode_prepare" && kind.queued == 1), "{backend}");
+        assert_eq!(
+            overview.nodes,
+            vec![NodeJobCount { node_id: "node-a".into(), running: 0, queued_pinned: 1 }],
+            "{backend}: per-node counts"
+        );
+    }).await;
+}
+
+/// The Activity page's later-run, request-failure and continuation reads on
+/// both backends: a retry is the cancelled job's latest run, a failed
+/// analysis request that never had a job is listed for a cause retry until a
+/// later request for the same source is queued, and a draining group declines
+/// new work but admits the continuation of work already accepted.
+#[tokio::test]
+async fn activity_later_runs_request_failures_and_continuations_agree() {
+    for_each_backend(|store, backend| async move {
+        let (user_id, file_id) = seed_file(&store, "activity-later-runs").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+
+        // A cancelled job's retry is its latest run; a live job has none.
+        let original_id = uuid::Uuid::new_v4().to_string();
+        store
+            .enqueue_job(preparation_request(&file, &original_id, 1000))
+            .await
+            .expect("enqueue");
+        assert_eq!(
+            store.latest_job_run(&original_id).await.expect("live run"),
+            None,
+            "{backend}: a queued job has no later run"
+        );
+        store
+            .cancel_job(CancelJob {
+                job_id: original_id.clone(),
+                now_ms: 1002,
+            })
+            .await
+            .expect("cancel");
+        assert_eq!(
+            store
+                .latest_job_run(&original_id)
+                .await
+                .expect("no retry yet"),
+            None,
+            "{backend}"
+        );
+        let result = store
+            .retry_background_job(
+                &original_id,
+                &uuid::Uuid::new_v4().to_string(),
+                user_id,
+                1003,
+                None,
+            )
+            .await
+            .expect("retry");
+        let Some(EnqueueOutcome::Accepted { job_id, .. }) = result else {
+            panic!("{backend}: retry: {result:?}");
+        };
+        let run = store
+            .latest_job_run(&original_id)
+            .await
+            .expect("later run")
+            .expect("a later run");
+        assert_eq!(
+            (run.job_id.as_deref(), run.live()),
+            (Some(job_id.as_str()), true),
+            "{backend}: {run:?}"
+        );
+
+        // A failed request that never had a job is a cause retry's to act on.
+        let request = |id: &str, at: i64| plurx_core::store::NewAnalysisRequest {
+            request_id: id.into(),
+            file_id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "skip_markers".into(),
+            pipeline_version: "activity-contract".into(),
+            video_identity: String::new(),
+            requested_generation: format!("{id}-generation"),
+            priority: "normal".into(),
+            trigger: "admin".into(),
+            force_rebuild: false,
+            // Skip markers are cluster-owned: no target node.
+            target_node_id: String::new(),
+            not_before_ms: at,
+            created_at_ms: at,
+        };
+        store
+            .enqueue_analysis_request(&request("markers", 2000))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: request: {error}"));
+        let claimed = store
+            .claim_analysis_request("node-a", 2001, 3001)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: claim: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the request is claimable"));
+        assert_eq!(claimed.request_id, "markers", "{backend}");
+        assert!(
+            store
+                .fail_analysis_request(
+                    "markers",
+                    "node-a",
+                    claimed.fence,
+                    "source_unavailable",
+                    2002
+                )
+                .await
+                .expect("fail"),
+            "{backend}"
+        );
+        let failures = store
+            .analysis_request_failures("source_unavailable", None, None, 10)
+            .await
+            .expect("failures");
+        assert_eq!(
+            failures
+                .iter()
+                .map(|failure| failure.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["markers"],
+            "{backend}"
+        );
+        assert!(
+            store
+                .analysis_request_failures("source_unavailable", Some("node-a"), None, 10)
+                .await
+                .expect("node failures")
+                .is_empty(),
+            "{backend}: a node filter keeps only requests targeted at that node"
+        );
+        assert!(
+            store
+                .analysis_request_failures("other", None, None, 10)
+                .await
+                .expect("other code")
+                .is_empty(),
+            "{backend}"
+        );
+        assert!(
+            store
+                .analysis_request_failures(
+                    "source_unavailable",
+                    None,
+                    Some(failures[0].clone()),
+                    10
+                )
+                .await
+                .expect("after the last")
+                .is_empty(),
+            "{backend}: strictly after the cursor"
+        );
+        store
+            .enqueue_analysis_request(&request("markers-again", 2100))
+            .await
+            .expect("later request");
+        assert!(
+            store
+                .analysis_request_failures("source_unavailable", None, None, 10)
+                .await
+                .expect("retried")
+                .is_empty(),
+            "{backend}: a live later request is the retry"
+        );
+
+        // A drain declines new work and admits a continuation.
+        let scan = |generation: &str| EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::LibraryScan {
+                library_id: 1,
+                generation: generation.into(),
+            },
+            dedupe_key: format!("activity-drain:{generation}"),
+            priority: 0,
+            not_before_ms: 3000,
+            now_ms: 3000,
+            request: JobRequest {
+                scope: "activity-contract".into(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "a".repeat(64),
+                consumer_kind: "scan".into(),
+                consumer_ref: "library:1".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        };
+        store
+            .put_setting(&job_drain_key(Some("library")), "true")
+            .await
+            .expect("drain");
+        let declined = store.enqueue_job(scan("new")).await.expect("new work");
+        assert!(
+            matches!(declined, EnqueueOutcome::GroupDraining),
+            "{backend}: {declined:?}"
+        );
+        let continued = store
+            .enqueue_continuation(scan("continued"), &job_id)
+            .await
+            .expect("continuation");
+        assert!(
+            matches!(continued, EnqueueOutcome::Accepted { .. }),
+            "{backend}: {continued:?}"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -5319,6 +5598,7 @@ async fn background_jobs_transcription_publication_is_atomic_namespaced_and_stop
                         "whisper.cpp"
                     }
                     .into(),
+                    progressive_asset_id: None,
                     execution: managed.then(|| plurx_core::domain::SubtitleExecution {
                         engine_sha256: "e".repeat(64),
                         platform: "macos-arm64".into(),
@@ -5724,7 +6004,6 @@ async fn managed_subtitle_model_operations_are_node_bounded_stop_fenced_and_not_
         assert!(
             !store
                 .publish_subtitle_model(PublishSubtitleModel {
-                    translation: None,
                     token,
                     source,
                     receipt,
@@ -5754,7 +6033,6 @@ async fn managed_subtitle_model_operations_are_node_bounded_stop_fenced_and_not_
             verified_at_ms: now + 2,
         };
         let publication = PublishSubtitleModel {
-            translation: None,
             token: token.clone(),
             source,
             receipt,
@@ -5997,6 +6275,7 @@ async fn managed_caption_execution_provenance_survives_publish_reopen_and_legacy
         pipeline_digest: "b".repeat(64),
         adapter: "whisper.cpp-1.9.2-cpu-v1".into(),
         generated_at_ms: 1001,
+        progressive_asset_id: None,
         execution: Some(SubtitleExecution {
             engine_sha256: "e".repeat(64),
             platform: "macos-arm64".into(),
@@ -6142,6 +6421,10 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
             })
             .await
             .expect("save unready");
+        store
+            .put_setting("subtitles.ai.v1", r#"{"version":1,"download_match":true,"translate_text":true,"from_audio":true,"ahead_of_time":false,"who":"admins","quality":"balanced"}"#)
+            .await
+            .expect("AI subtitles from audio on");
         assert_eq!(saved["outcome"], "saved", "{backend}");
         let profile = TranslationProfile {
             task: Default::default(),
@@ -6179,6 +6462,7 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
                 position_ms: 0,
                 playback_rate: 1.0,
                 paused: false,
+                finish: false,
                 continuity_id: Some(continuity.clone()),
             },
         };
@@ -6191,6 +6475,8 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
             .as_str()
             .expect("operation")
             .to_owned();
+        assert!(store.next_translation_finish_core(&op, 1, 1100).await
+            .expect("viewer-only operation has no finish authority").is_none());
         let prep = store
             .background_job(accepted["job_id"].as_str().expect("prep"))
             .await
@@ -6225,6 +6511,9 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
                     token: job.token.expect("token"),
                     source: prep.supported_payload().expect("payload"),
                     source_sha256: "b".repeat(64),
+                    proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+                    content_sha256: None,
+                    resolved_language: None,
                     local_identity: "held-current-boot".into(),
                     now_ms: 1300
                 })
@@ -6251,6 +6540,7 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
             operation_epoch: 1,
             source,
             source_sha256: "b".repeat(64),
+            source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
             profile: profile.clone(),
             audio_index: 0,
             spoken_language: "de".into(),
@@ -7004,6 +7294,227 @@ async fn expired_lease_sweep_charges_participating_fragment_waiters() {
             assert_eq!(again.attempts, round, "{backend}");
             now += 1;
         }
+    })
+    .await;
+}
+
+/// One complete-output preparation per output. Playbacks of the same output
+/// carry different candidate catalogs (binding generation, presentation
+/// target revision); a later one joins the queued job instead of conflicting,
+/// and hands it its newer catalog while no worker has claimed it.
+#[tokio::test]
+async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog() {
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "output-catalog").await;
+        let intent = EncodedOutputIntent {
+            target_node_id: "node-a".into(),
+            target_height: 360,
+            requested_height: Some(360),
+            copy_for_burn: None,
+            audio_index: None,
+            audio_offset_ms: 0,
+            audio_claim: plurx_core::playback::audio::AudioClaim {
+                muxed_copy: None,
+                hls_truehd_sample_entry: None,
+                decoders: vec!["aac".into()],
+                sinks: vec![],
+            },
+            audio_delivery: plurx_core::playback::audio::AudioDelivery {
+                source_index: None,
+                action: plurx_core::playback::audio::AudioAction::None,
+                downmix: None,
+                reason: "no_audio".into(),
+            },
+            subtitle_burn: None,
+            subtitle_digest: None,
+            hdr10_requested: false,
+            grade: plurx_core::transcode::OutputGrade::Sdr,
+            normalized_geometry: false,
+            profile: None,
+            width: 640,
+            height: 360,
+            plan_digest: "a".repeat(64),
+            executable_digest: "b".repeat(64),
+            engine_digest: "c".repeat(64),
+            candidate_id: None,
+            candidate_digest: None,
+        };
+        let payload = |generation: i64, scratch_bytes: i64| JobPayload::EncodedOutputPrepare {
+            encoded_output_version: 1,
+            file_id,
+            source_generation: "source:1".into(),
+            source_size: 10_000,
+            source_mtime: 1,
+            source_object_version: "object:1".into(),
+            policy_generation: "policy:1".into(),
+            intent: intent.clone(),
+            candidate_catalog: Some(serde_json::json!({ "binding": { "generation": generation } })),
+            scratch_bytes,
+            reason: "recent_demand".into(),
+        };
+        let key = "output-catalog-key".to_owned();
+        let enqueue = |id: &str, playback: &str, payload: JobPayload| EnqueueJob {
+            id: id.to_owned(),
+            payload,
+            dedupe_key: key.clone(),
+            priority: 1,
+            not_before_ms: 1000,
+            now_ms: 1000,
+            request: JobRequest {
+                scope: "encoded_output_prepare".into(),
+                request_id: format!("{key}:{playback}"),
+                request_digest: "d".repeat(64),
+                consumer_kind: "encoded_output".into(),
+                consumer_ref: file_id.to_string(),
+                target_node_id: Some("node-a".into()),
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        };
+        let first = uuid::Uuid::new_v4().to_string();
+        assert!(
+            matches!(
+                store.enqueue_job(enqueue(&first, "a", payload(74, 1000))).await.expect("first"),
+                EnqueueOutcome::Accepted { ref job_id, .. } if *job_id == first
+            ),
+            "{backend}"
+        );
+        let second = uuid::Uuid::new_v4().to_string();
+        match store
+            .enqueue_job(enqueue(&second, "b", payload(76, 1000)))
+            .await
+            .expect("second")
+        {
+            EnqueueOutcome::Accepted { job_id, .. } => {
+                assert_eq!(
+                    job_id, first,
+                    "{backend}: the later playback joins the queued job"
+                );
+            }
+            other => panic!("{backend}: a catalog-only difference must join, got {other:?}"),
+        }
+        assert!(
+            store
+                .background_job(&second)
+                .await
+                .expect("lookup")
+                .is_none(),
+            "{backend}"
+        );
+        assert!(
+            matches!(
+                store
+                    .enqueue_job(enqueue(
+                        &uuid::Uuid::new_v4().to_string(),
+                        "c",
+                        payload(76, 2000)
+                    ))
+                    .await
+                    .expect("other output"),
+                EnqueueOutcome::Conflict
+            ),
+            "{backend}: a different output under the same key still conflicts"
+        );
+
+        let before = store
+            .background_job(&first)
+            .await
+            .expect("job")
+            .expect("row");
+        let refresh = |payload: JobPayload, now_ms: i64| RefreshOutputJobCatalog {
+            job_id: first.clone(),
+            dedupe_key: key.clone(),
+            payload,
+            now_ms,
+        };
+        assert!(
+            !store
+                .refresh_output_job_catalog(refresh(payload(76, 2000), 1001))
+                .await
+                .expect("refresh"),
+            "{backend}: a different output is never swapped in"
+        );
+        assert!(
+            store
+                .refresh_output_job_catalog(refresh(payload(76, 1000), 1001))
+                .await
+                .expect("refresh"),
+            "{backend}"
+        );
+        let refreshed = store
+            .background_job(&first)
+            .await
+            .expect("job")
+            .expect("row");
+        assert_eq!(refreshed.revision, before.revision + 1, "{backend}");
+        assert_eq!(refreshed.state, JobState::Queued, "{backend}");
+        match &refreshed.supported_payload().expect("payload") {
+            JobPayload::EncodedOutputPrepare {
+                candidate_catalog, ..
+            } => assert_eq!(
+                candidate_catalog,
+                &Some(serde_json::json!({ "binding": { "generation": 76 } })),
+                "{backend}"
+            ),
+            other => panic!("{backend}: {other:?}"),
+        }
+        assert!(
+            !store
+                .refresh_output_job_catalog(refresh(payload(76, 1000), 1002))
+                .await
+                .expect("same"),
+            "{backend}: an unchanged catalog writes nothing"
+        );
+
+        let stale = store
+            .claim_job(ClaimJob {
+                job_id: first.clone(),
+                expected_revision: before.revision,
+                node_id: "node-a".into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::EncodedOutputPrepare,
+                payload_version: 1,
+                now_ms: 1003,
+                dispatched_at_ms: 1003,
+            })
+            .await
+            .expect("stale claim");
+        assert!(
+            !matches!(stale, ClaimOutcome::Claimed { .. }),
+            "{backend}: a claim read against the old payload must lose"
+        );
+        let claimed = match store
+            .claim_job(ClaimJob {
+                job_id: first.clone(),
+                expected_revision: refreshed.revision,
+                node_id: "node-a".into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::EncodedOutputPrepare,
+                payload_version: 1,
+                now_ms: 1004,
+                dispatched_at_ms: 1004,
+            })
+            .await
+            .expect("claim")
+        {
+            ClaimOutcome::Claimed { job } => job,
+            other => panic!("{backend}: claim {other:?}"),
+        };
+        assert!(
+            !store
+                .refresh_output_job_catalog(refresh(payload(80, 1000), 1005))
+                .await
+                .expect("running"),
+            "{backend}: a claimed job keeps the catalog it restores from"
+        );
+        let running = store
+            .background_job(&first)
+            .await
+            .expect("job")
+            .expect("row");
+        assert_eq!(running.revision, claimed.revision, "{backend}");
     })
     .await;
 }

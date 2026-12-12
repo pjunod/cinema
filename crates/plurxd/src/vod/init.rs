@@ -15,6 +15,12 @@ pub(super) async fn regenerate_init_head(
     slots: &Arc<Semaphore>,
     runtime_cache: &Path,
 ) -> Result<Init, HeadRegenerationError> {
+    #[cfg(unix)]
+    if let Some(prepared) = recipe.prepared_truehd() {
+        return identity
+            .served_init_for(prepared.reader.init())
+            .map_err(|refused| HeadRegenerationError::Failed(refused.to_string()));
+    }
     let muxer = probe_init_head(recipe, source, slots, runtime_cache, None).await?;
     identity
         .served_init_for(&muxer)
@@ -27,6 +33,30 @@ pub(super) async fn prepare_init_head(
     shared: &Shared,
     rendition: &Arc<Rendition>,
 ) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(prepared) = rendition.recipe.prepared_truehd() {
+        if rendition.dir.has_init().await {
+            // A retained finite init already belongs to its existing writer.
+            // Match the stored identity to the witness before the split
+            // reader verifies the cached bytes against that identity.
+            let state = rendition.identity.lock().await;
+            return state
+                .identity
+                .as_ref()
+                .ok_or_else(|| "cached TrueHD init has no stored identity".to_owned())?
+                .served_init_for(prepared.reader.init())
+                .map(drop)
+                .map_err(|error| error.to_string());
+        }
+        return super::generation::establish_or_verify(
+            shared,
+            rendition,
+            prepared.reader.init(),
+            rendition.gen_epoch.load(Relaxed),
+        )
+        .await
+        .map_err(|error| format!("establishing prepared TrueHD init: {error:?}"));
+    }
     if rendition.dir.has_init().await {
         if let Some(encoding) = rendition
             .recipe
@@ -131,8 +161,8 @@ async fn probe_init_head(
         .map_err(HeadRegenerationError::Failed)?;
     #[cfg(unix)]
     let descriptors = crate::producer_spawn::Descriptors::from_files(
-        Some(&source.handle),
-        audio_source.as_ref().map(|audio| &audio.handle),
+        Some(source.handle.as_ref()),
+        audio_source.as_ref().map(|audio| audio.handle.as_ref()),
         recipe
             .encoding
             .as_ref()
@@ -255,7 +285,7 @@ async fn read_regenerated_head(
     Ok(muxer)
 }
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(super) async fn read_muxer_init_bounded<R: AsyncRead + Unpin>(
     src: &mut R,
     max_bytes: usize,
@@ -291,6 +321,17 @@ async fn read_muxer_head_bounded<R: AsyncRead + Unpin>(
                 io::ErrorKind::UnexpectedEof,
                 "the pipe ended before its moov arrived",
             ));
+        }
+        let needed = consumed.len() + n;
+        if needed > consumed.capacity() {
+            let capacity = consumed
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(max_bytes);
+            consumed
+                .try_reserve_exact(capacity - consumed.len())
+                .map_err(io::Error::other)?;
         }
         consumed.extend_from_slice(&buf[..n]);
         reader.push(&buf[..n]);
@@ -338,36 +379,9 @@ async fn read_muxer_head_bounded<R: AsyncRead + Unpin>(
 pub(super) async fn read_muxer_init<R: AsyncRead + Unpin>(
     src: &mut R,
 ) -> io::Result<(Vec<u8>, Init)> {
-    let mut consumed = Vec::new();
-    let mut reader = FragmentReader::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = src.read(&mut buf).await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the pipe ended before its moov arrived",
-            ));
-        }
-        consumed.extend_from_slice(&buf[..n]);
-        reader.push(&buf[..n]);
-        loop {
-            match reader.next_unit() {
-                Ok(Some(Unit::Init(mut init))) => {
-                    sanitize_stale_dolby_brand(&mut init);
-                    return Ok((consumed, init));
-                }
-                Ok(Some(_)) => continue,
-                Ok(None) => break,
-                Err(error) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("parsing the generation's pipe: {error}"),
-                    ));
-                }
-            }
-        }
-    }
+    // Both writers must accept the same muxer head. Bound the retained
+    // prefix as well as the read so an absent init cannot grow the replay.
+    read_muxer_head_bounded(src, HEAD_REGENERATION_MAX_BYTES, None).await
 }
 
 /// The persisted form of [`InitIdentity`] — a serde mirror, because the type
@@ -381,7 +395,13 @@ struct StoredIdentity {
 
 pub(super) async fn load_identity(path: &Path) -> Option<InitIdentity> {
     let bytes = tokio::fs::read(path).await.ok()?;
-    let stored: StoredIdentity = serde_json::from_slice(&bytes).ok()?;
+    decode_identity(&bytes)
+}
+
+/// Parse an already owned, bounded metadata payload. Finite recovery obtains
+/// these bytes through its counted retained reader, never a pathname reopen.
+pub(super) fn decode_identity(bytes: &[u8]) -> Option<InitIdentity> {
+    let stored: StoredIdentity = serde_json::from_slice(bytes).ok()?;
     Some(InitIdentity {
         muxer_init: stored.muxer_init,
         served_init: stored.served_init,
@@ -393,13 +413,14 @@ pub(super) async fn load_identity(path: &Path) -> Option<InitIdentity> {
 /// absent or complete, never partial.
 #[cfg(test)]
 pub(super) async fn store_identity(path: &Path, identity: &InitIdentity) -> io::Result<()> {
-    store_identity_observed(path, identity, None, None).await
+    store_identity_observed(path, identity, None, None, None).await
 }
 
 pub(super) async fn store_identity_observed(
     path: &Path,
     identity: &InitIdentity,
     allowance: Option<&Arc<super::copy_preparation::PreparationAllowance>>,
+    directory: Option<&RenditionDir>,
     resume_work: Option<&super::resume_preparation::ResumePreparation>,
 ) -> io::Result<()> {
     let stored = StoredIdentity {
@@ -412,6 +433,14 @@ pub(super) async fn store_identity_observed(
     if resume_work.is_some_and(|work| !work.charge(bytes.len() as u64)) {
         return Err(io::ErrorKind::OutOfMemory.into());
     }
+    #[cfg(unix)]
+    if let Some(directory) = directory.filter(|d| d.is_finite()) {
+        return directory
+            .write_finite_metadata("identity.json", bytes)
+            .await;
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
     let pending = allowance
         .map(|allowance| {
             allowance

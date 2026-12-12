@@ -56,11 +56,14 @@ use std::{
 };
 
 use tokio::process::Child;
-#[cfg(unix)]
 use tokio::sync::OwnedMutexGuard;
 use tokio::sync::{Mutex, Notify};
 
 use crate::prodexec::{after, Producer, Step, Termination};
+
+mod owned;
+mod physical;
+use physical::ProducerChild;
 
 /// Identity minted only while attaching an actual job-owned producer.
 /// It has no wire representation and cannot be constructed from an epoch.
@@ -70,7 +73,7 @@ pub(crate) struct ProducerRegistration(Arc<GenerationLifetime>);
 struct GenerationLifetime {
     source_input: StdMutex<Option<crate::source_input::SourceInput>>,
     identity: Arc<()>,
-    writers: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    writers: Mutex<Option<RegisteredWriters>>,
     receipt: StdMutex<Option<ConfirmedProducerReap>>,
     exit_status: StdMutex<Option<std::process::ExitStatus>>,
     child_exited: Notify,
@@ -89,14 +92,33 @@ impl ProducerWriters {
     }
 }
 
+enum RegisteredWriters {
+    Barrier(tokio::sync::oneshot::Receiver<()>),
+    Task(tokio::task::JoinHandle<()>),
+}
+
+impl RegisteredWriters {
+    async fn join(self) -> WriterSettlement {
+        let abandoned = match self {
+            Self::Barrier(receiver) => receiver.await.is_err(),
+            Self::Task(task) => task.await.is_err(),
+        };
+        if abandoned {
+            WriterSettlement::Abandoned
+        } else {
+            WriterSettlement::Settled
+        }
+    }
+}
+
 /// How a registered generation's writer barrier ended. Either way the writer
 /// is gone; the difference is a failure of that writer, never a reason to keep
 /// holding the child's job or admission for an owner that no longer exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriterSettlement {
-    /// The writer task called [`ProducerWriters::settled`].
+    /// The actual owned task returned, or a legacy writer settled its barrier.
     Settled,
-    /// The writer task dropped its barrier without settling.
+    /// The actual owned task failed, or a legacy writer dropped its barrier.
     Abandoned,
 }
 
@@ -199,7 +221,7 @@ impl ProducerReapHooks for ActualProducerWait {
 
 #[allow(clippy::too_many_arguments)]
 fn owned_reap(
-    mut child: Child,
+    mut child: ProducerChild,
     child_job: Option<crate::process_control::ChildJob>,
     resources: Option<Box<dyn Send>>,
     generation: Option<ProducerRegistration>,
@@ -217,30 +239,30 @@ fn owned_reap(
         if let Some(generation) = generation.as_ref() {
             generation.0.retirement.cancel();
         }
-        let _ = child.start_kill();
     }
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(async move{
             // One owned task retains admission and descendant ownership across
             // retries and cancellation. Errors never mint a reap receipt.
             let mut failures=0u64;
+            if kill_first { let _ = child.start_kill().await; }
             let mut force_kill=kill_first;
             let exit_status=loop {
                 let outcome=if !force_kill {
                     if let Some(generation)=generation.as_ref() {
                         tokio::select! { biased;
-                            ()=generation.0.retirement.cancelled()=>{force_kill=true;let _=child.start_kill();continue;},
-                            outcome=hooks.wait(&mut child)=>outcome,
+                            ()=generation.0.retirement.cancelled()=>{force_kill=true;let _=child.start_kill().await;continue;},
+                            outcome=child.wait(hooks.as_ref())=>outcome,
                         }
-                    } else { hooks.wait(&mut child).await }
-                } else { hooks.wait(&mut child).await };
+                    } else { child.wait(hooks.as_ref()).await }
+                } else { child.wait(hooks.as_ref()).await };
                 match outcome {
                     Ok(status)=>break status,
                     Err(error)=>{
                         if failures==0 {tracing::warn!(target:"plurxd::prodrun",%error,"producer wait failed; admission retained");}
                         failures=failures.saturating_add(1);
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        let _=child.start_kill();
+                        let _=child.start_kill().await;
                     }
                 }
             };
@@ -250,16 +272,32 @@ fn owned_reap(
             }
             let mut writers=WriterSettlement::Settled;
             if let Some(generation)=generation.as_ref(){
-                let receiver=generation.0.writers.lock().await.take();
-                if let Some(receiver)=receiver {
-                    // A closed barrier is the writer task ending without
-                    // settling. Its sender went down with the task, so the
-                    // writer is as finished as a settled one; parking here
-                    // would hold the job, the admission and the slot for the
-                    // life of the process on behalf of nothing.
-                    if receiver.await.is_err(){
+                let registered=generation.0.writers.lock().await.take();
+                if let Some(registered)=registered {
+                    writers=registered.join().await;
+                    if writers==WriterSettlement::Abandoned {
                         tracing::error!(target:"plurxd::prodrun","producer writer task ended without confirming settlement; releasing its reaped generation");
-                        writers=WriterSettlement::Abandoned;
+                    }
+                }
+            }
+            // Graph-backed generations require the ACTUAL registered task joins,
+            // independently of any sender's settlement/drop. Physical capacity
+            // remains core-owned UnknownHeld even after this narrow event.
+            let mut join_failures = 0u64;
+            loop {
+                match child.join_graph_writers().await {
+                    Ok(settlement) => {
+                        if settlement == WriterSettlement::Abandoned {
+                            writers = settlement;
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        if join_failures == 0 {
+                            tracing::warn!(target:"plurxd::prodrun",%error,"producer graph joins unfinished; custody retained");
+                        }
+                        join_failures = join_failures.saturating_add(1);
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
                 }
             }
@@ -292,6 +330,9 @@ fn owned_reap(
     } else {
         // Runtime shutdown cannot confirm a wait. Retain the bounded owner's
         // resources until process exit; never advertise an unproven release.
+        if let ProducerChild::Legacy(child) = &mut child {
+            let _ = child.start_kill();
+        }
         std::mem::forget((child, child_job, resources, generation));
     }
     operation
@@ -309,7 +350,6 @@ pub struct ProducerSlot {
 /// Exclusive custody of a genuinely empty producer slot, acquired before spawn.
 /// Keeping the guard through preparation prevents another start from racing
 /// attachment. It never waits for an existing child's writer/reaper barrier.
-#[cfg(unix)]
 pub(crate) struct EmptyProducerSlot(OwnedMutexGuard<Inner>);
 
 #[cfg(unix)]
@@ -322,7 +362,7 @@ impl EmptyProducerSlot {
         resources: Box<dyn Send>,
     ) -> (ProducerRegistration, ProducerWriters) {
         let (registration, writers) = registered_generation();
-        self.0.child = Some(child);
+        self.0.child = Some(ProducerChild::Legacy(child));
         self.0.child_job = Some(child_job);
         self.0.resources = Some(resources);
         self.0.registration = Some(registration.clone());
@@ -344,21 +384,30 @@ fn registered_generation_with_source(
     source_input: Option<crate::source_input::SourceInput>,
 ) -> (ProducerRegistration, ProducerWriters) {
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    let registration = ProducerRegistration(Arc::new(GenerationLifetime {
+    (
+        new_registration(Some(RegisteredWriters::Barrier(receiver)), source_input),
+        ProducerWriters(sender),
+    )
+}
+
+fn new_registration(
+    writers: Option<RegisteredWriters>,
+    source_input: Option<crate::source_input::SourceInput>,
+) -> ProducerRegistration {
+    ProducerRegistration(Arc::new(GenerationLifetime {
         source_input: StdMutex::new(source_input),
         identity: Arc::new(()),
-        writers: Mutex::new(Some(receiver)),
+        writers: Mutex::new(writers),
         receipt: StdMutex::new(None),
         exit_status: StdMutex::new(None),
         child_exited: Notify::new(),
         settled: Notify::new(),
         retirement: tokio_util::sync::CancellationToken::new(),
-    }));
-    (registration, ProducerWriters(sender))
+    }))
 }
 
 struct Inner {
-    child: Option<Child>,
+    child: Option<ProducerChild>,
     /// Windows descendant ownership follows the exact child through reap.
     /// On Unix this is a zero-sized proof that the shared spawn path was used.
     child_job: Option<crate::process_control::ChildJob>,
@@ -399,6 +448,15 @@ pub enum Performed {
     NeedsSpawn { at: u32 },
 }
 
+/// Outcome of this exact slot-locked execution, separate from the unchanged
+/// caller acknowledgment. Replayed Stop/Resume do not send a signal or create
+/// a fresh resource-observation event. This is not native closure authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepEffect {
+    Performed,
+    Unchanged,
+}
+
 impl ProducerSlot {
     /// An empty slot: no child, and the belief [`prodexec`](crate::prodexec)
     /// starts from — absent, having produced nothing.
@@ -420,7 +478,6 @@ impl ProducerSlot {
 
     /// Reserve a ready slot before starting any new child. Busy/reaping slots
     /// refuse immediately; cancellation never has to await predecessor writers.
-    #[cfg(unix)]
     pub(crate) fn try_reserve_empty(&self) -> io::Result<EmptyProducerSlot> {
         let state = Arc::clone(&self.inner)
             .try_lock_owned()
@@ -447,6 +504,16 @@ impl ProducerSlot {
     #[cfg(test)]
     async fn owns_child_job(&self) -> bool {
         self.inner.lock().await.child_job.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn owns_registered_writer_task(&self) -> bool {
+        let state = self.inner.lock().await;
+        let Some(registration) = state.registration.as_ref() else {
+            return false;
+        };
+        let writers = registration.0.writers.lock().await;
+        matches!(writers.as_ref(), Some(RegisteredWriters::Task(_)))
     }
 
     /// Attach a freshly spawned child positioned at `at` — the caller's half
@@ -554,7 +621,7 @@ impl ProducerSlot {
                 inner.child.is_none(),
                 "attach expects the empty slot NeedsSpawn left behind"
             );
-            inner.child = Some(child);
+            inner.child = Some(ProducerChild::Legacy(child));
             inner.child_job = child_job;
             inner.resources = resources;
             inner.registration = registration;
@@ -594,7 +661,20 @@ impl ProducerSlot {
     /// belief exactly as it was: the belief and the slot disagreeing is the
     /// caller's bug, and recording an operation that did not happen would
     /// paper over it in the worst possible way.
+    #[cfg(test)]
     pub async fn perform(&self, step: Step, touch: impl FnOnce()) -> io::Result<Performed> {
+        self.perform_with_effect(step, touch)
+            .await
+            .map(|(ack, _)| ack)
+    }
+
+    /// Report the actual effect selected under the same owned slot lock.
+    /// Existing test callers keep the same acknowledgment through perform().
+    pub(crate) async fn perform_with_effect(
+        &self,
+        step: Step,
+        touch: impl FnOnce(),
+    ) -> io::Result<(Performed, StepEffect)> {
         self.perform_for_generation(None, step, touch).await
     }
     /// Observe only this registered child without transferring its ownership.
@@ -614,7 +694,7 @@ impl ProducerSlot {
         {
             return Err(no_child());
         }
-        state.child.as_mut().ok_or_else(no_child)?.try_wait()
+        state.child.as_mut().ok_or_else(no_child)?.try_wait().await
     }
     /// Storage deletion needs a settled child and every registered writer.
     /// An empty slot is accepted only when no registration or reap is pending.
@@ -740,7 +820,7 @@ impl ProducerSlot {
         generation: Option<&ProducerRegistration>,
         step: Step,
         touch: impl FnOnce(),
-    ) -> io::Result<Performed> {
+    ) -> io::Result<(Performed, StepEffect)> {
         let mut inner = loop {
             let state = self.inner.lock().await;
             if let Some(generation) = generation {
@@ -764,7 +844,7 @@ impl ProducerSlot {
             // goes through `after` so this file decides nothing.
             Step::Nothing | Step::MakeRoom { .. } | Step::Report { .. } => {
                 inner.belief = after(inner.belief, step);
-                Ok(Performed::Done)
+                Ok((Performed::Done, StepEffect::Unchanged))
             }
 
             Step::Start { at } => {
@@ -775,7 +855,7 @@ impl ProducerSlot {
                     ));
                 }
                 // The belief stays absent until `attach` records the spawn.
-                Ok(Performed::NeedsSpawn { at })
+                Ok((Performed::NeedsSpawn { at }, StepEffect::Performed))
             }
 
             Step::Stop => {
@@ -785,33 +865,37 @@ impl ProducerSlot {
                 // touch — a repeat must not reset a watchdog's motion clock.
                 if matches!(inner.belief, Producer::Stopped { .. }) {
                     inner.belief = after(inner.belief, step);
-                    return Ok(Performed::Done);
+                    return Ok((Performed::Done, StepEffect::Unchanged));
                 }
-                crate::source_custody::signal_group(
-                    attached_pid(&inner)?,
-                    crate::process_control::ProcessSignal::Suspend,
-                )?;
+                inner
+                    .child
+                    .as_ref()
+                    .ok_or_else(no_child)?
+                    .signal(crate::process_control::ProcessSignal::Suspend)
+                    .await?;
                 touch();
                 inner.belief = after(inner.belief, step);
-                Ok(Performed::Done)
+                Ok((Performed::Done, StepEffect::Performed))
             }
 
             Step::Resume => {
                 // Symmetric with `Stop`: already running means no signal.
                 if matches!(inner.belief, Producer::Running { .. }) {
                     inner.belief = after(inner.belief, step);
-                    return Ok(Performed::Done);
+                    return Ok((Performed::Done, StepEffect::Unchanged));
                 }
-                crate::source_custody::signal_group(
-                    attached_pid(&inner)?,
-                    crate::process_control::ProcessSignal::Resume,
-                )?;
+                inner
+                    .child
+                    .as_ref()
+                    .ok_or_else(no_child)?
+                    .signal(crate::process_control::ProcessSignal::Resume)
+                    .await?;
                 // Clock first, belief second, exactly as `apply_ahead_window`
                 // resumes: the watchdog must never observe "running" beside a
                 // motion clock that still spans the suspension.
                 touch();
                 inner.belief = after(inner.belief, step);
-                Ok(Performed::Done)
+                Ok((Performed::Done, StepEffect::Performed))
             }
 
             Step::Terminate { .. } | Step::Restart { .. } => {
@@ -826,7 +910,9 @@ impl ProducerSlot {
                 };
                 let Some(child) = inner.child.take() else {
                     return match step {
-                        Step::Restart { at } => Ok(Performed::NeedsSpawn { at }),
+                        Step::Restart { at } => {
+                            Ok((Performed::NeedsSpawn { at }, StepEffect::Performed))
+                        }
                         _ => Err(no_child()),
                     };
                 };
@@ -843,10 +929,13 @@ impl ProducerSlot {
                 inner.reaping = Some(Arc::clone(&operation));
                 drop(inner);
                 operation.wait().await;
-                Ok(match step {
-                    Step::Restart { at } => Performed::NeedsSpawn { at },
-                    _ => Performed::Done,
-                })
+                Ok((
+                    match step {
+                        Step::Restart { at } => Performed::NeedsSpawn { at },
+                        _ => Performed::Done,
+                    },
+                    StepEffect::Performed,
+                ))
             }
         }
     }
@@ -856,17 +945,6 @@ impl Default for ProducerSlot {
     fn default() -> ProducerSlot {
         ProducerSlot::new()
     }
-}
-
-/// The pid of the attached child, or the error every signalling step answers
-/// when the slot is empty. `Child::id` is `None` once the child has been
-/// waited, which for this slot means the same thing: nothing to signal.
-fn attached_pid(inner: &Inner) -> io::Result<u32> {
-    inner
-        .child
-        .as_ref()
-        .and_then(|child| child.id())
-        .ok_or_else(no_child)
 }
 
 fn no_child() -> io::Error {

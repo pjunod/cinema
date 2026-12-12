@@ -16,7 +16,7 @@ import zipfile
 
 from validation import mirror_guard
 from validation.main_preflight_adoption import (
-    UNADOPTABLE, api_context, bind_event, commit_available, git, journal_key,
+    UNADOPTABLE, read_workflow, api_context, bind_event, commit_available, git, journal_key,
     reason, terminal_status,
 )
 from validation.python_unit_receipts import IntegrityError, atomic_json, bounded_json, positive, require
@@ -31,10 +31,25 @@ COMMANDS = {
 }
 LEGACY_JOB_SHA256 = '438b7d51e99d364e7f7ba1c2ea287d1872b9f18d2b0732d1e9eba04a7071f793'
 WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa8722194f3'
-# Reviewed Main ff74993e3 web inventory and requested-lane producer. The
-# full shared-workflow and original-execution checks still bind receipt reuse.
+# Reviewed Main ff74993e3 requested-lane producer. The full shared-workflow
+# and original-execution checks still bind receipt reuse.
 CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
-MAKEFILE_SHA256 = '1d14c5e0154a310699dfad422cc04f1d3c0070df9237ec59cda47b3855b43ec1'
+# The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
+# PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
+# PR #2179 changes only the android and android-release recipes.
+# PR #2195 adds only the cluster features test to web-unit-check.
+# PR #2203 adds the Activity cluster-path Node test to web-unit-check.
+# PR #2259 adds the Activity controls and Settings Maintenance Node tests to
+# web-unit-check, and the separate activity-browser-check target.
+# The Library channel stage fix adds only the separate
+# library-channel-stage-browser-check target.
+# PR #2318 adds the Marquee registry and contrast Node tests to
+# web-unit-check and the Marquee browser journey to the browser recipe.
+# The Store query-efficiency change adds only a cluster-wal-check run.
+# plurx#1988 renames the docker-up image helper to scripts/shared-image and
+# rewords its comment; no web command changes.
+# PR #2328 adds the Activity gap-fix Node test to web-unit-check.
+MAKEFILE_SHA256 = '65a940267964bc7652db4141370dc5e97061b72830a509cacc28e240cfc00275'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
@@ -72,8 +87,8 @@ def job_block(workflow, name):
 
 
 def producer(commit, current):
-    old = mirror_guard.strip(git('show', commit + ':' + WORKFLOW))
-    now = mirror_guard.strip(git('show', current + ':' + WORKFLOW))
+    old = mirror_guard.strip(read_workflow(commit, WORKFLOW, git))
+    now = mirror_guard.strip(read_workflow(current, WORKFLOW, git))
     block = job_block(old, 'web_compile')
     digest = hashlib.sha256(block.encode()).hexdigest()
     require(digest in (LEGACY_JOB_SHA256, WRAPPED_JOB_SHA256, CURRENT_JOB_SHA256), 'Unknown web command producer')

@@ -14,12 +14,13 @@ use super::offload::MARK_KEPT_PREDICATE;
 use super::{
     directory_matches_movie_path, directory_matches_show_path, directory_path_bounds,
     item_sort_order_by, normalized_directory, show_directory_identity, show_directory_path_bounds,
-    ArtworkInventoryItem, ArtworkRepairFence, IdentityRepairBlocker, IdentityRepairFile,
-    IdentityRepairItem, IdentityRepairSnapshot, IdentityRepairWatch, MediaStore, MissingFieldOrder,
-    MissingVideoCodecTag, ProgressRails, ReconcileOutcome, RootFingerprintStatus,
-    RootRemovalOutcome, SeriesHintOutcome, WatchStore, WatchSummary, IDENTITY_REPAIR_EPISODES_MAX,
-    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
-    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    ArtworkInventoryItem, ArtworkRepairFence, BoundedPlaybackPlanningSnapshot,
+    IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
+    IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ProgressRails,
+    ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, WatchStore,
+    WatchSummary, IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX,
+    IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN,
+    IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 use crate::domain::DolbyVisionFacts;
 use crate::domain::{
@@ -457,58 +458,71 @@ struct IdRow {
     id: i64,
 }
 
-const FILE_COLS: &str = "id, item_id, path, size, mtime, duration_ms, container, video_codec, \
+const FILE_COLS: &str = concat!(
+    "id, item_id, path, size, mtime, duration_ms, container, video_codec, \
      video_profile, width, height, bit_depth, hdr, bitrate, audio_streams, \
      subtitle_streams, scanned_at, hdr_format, audio_offset_ms, \
      dv_profile, dv_level, dv_bl_compat_id, dv_el_present, dv_rpu_present, \
      (probe_json IS NOT NULL) AS probed, video_codec_tag, field_order, \
-     max_cll, max_fall, mastering_max_luminance, luminance_source, downloaded_subtitles";
-
-/// The planning snapshot's one statement: the file row, its probe, the
-/// selected settings, `playback_input_generation` and the item title. The
-/// quorum read and the replica read run exactly this text.
-fn planning_snapshot_sql() -> String {
-    format!("WITH input AS (SELECT $1 AS file_id, $2 AS keys) SELECT {FILE_COLS}, probe_json AS planning_probe, \
-        (SELECT generation FROM playback_input_generation WHERE singleton = 1) AS planning_generation, \
-        (SELECT json_group_object(key, value) FROM settings WHERE key IN (SELECT value FROM json_each((SELECT keys FROM input)))) AS planning_settings, \
-        (SELECT title FROM items WHERE items.id = files.item_id) AS planning_item_title \
-        FROM files WHERE id = (SELECT file_id FROM input)")
-}
+     max_cll, max_fall, mastering_max_luminance, luminance_source, ",
+    super::downloaded_subtitles::file_track_projection!()
+);
 
 fn planning_snapshot_from_rows(
     rows: Vec<PlanningSnapshotRow>,
-) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
-    rows.into_iter()
-        .next()
-        .map(|row| {
-            Ok(super::PlaybackPlanningSnapshot {
-                file: row.file.try_into()?,
-                probe_json: row.probe_json,
-                generation: row.generation,
-                settings: serde_json::from_str(&row.settings)
-                    .map_err(|error| StoreError::Database(error.to_string()))?,
-                item_title: row.item_title,
-            })
-        })
-        .transpose()
+) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+    let row = match rows.into_iter().next() {
+        Some(PlanningSnapshotRow(Some(row))) => row,
+        Some(PlanningSnapshotRow(None)) => {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded)
+        }
+        None => return Ok(BoundedPlaybackPlanningSnapshot::Missing),
+    };
+    let settings = serde_json::from_str(&row.settings)
+        .map_err(|error| StoreError::Database(error.to_string()))?;
+    let capacity = super::PlanningCapacity::from_statement(
+        &settings,
+        &row.capacity_catalog,
+        row.capacity_marker.as_deref(),
+    );
+    Ok(BoundedPlaybackPlanningSnapshot::Found(Box::new(
+        super::PlaybackPlanningSnapshot {
+            file: row.file.try_into()?,
+            probe_json: row.probe_json,
+            generation: row.generation,
+            settings,
+            capacity,
+            item_title: row.item_title,
+        },
+    )))
 }
 
-struct PlanningSnapshotRow {
+struct PlanningSnapshotFields {
     file: FileRow,
     probe_json: Option<String>,
     generation: i64,
     settings: String,
     item_title: Option<String>,
+    capacity_catalog: String,
+    capacity_marker: Option<String>,
 }
+
+struct PlanningSnapshotRow(Option<PlanningSnapshotFields>);
+
 impl From<&mut Row<'_>> for PlanningSnapshotRow {
     fn from(row: &mut Row<'_>) -> Self {
-        Self {
+        if row.get::<i64>("planning_capacity_ok") == 0 {
+            return Self(None);
+        }
+        Self(Some(PlanningSnapshotFields {
             file: FileRow::from(&mut *row),
             probe_json: row.get("planning_probe"),
             generation: row.get("planning_generation"),
             settings: row.get("planning_settings"),
             item_title: row.get("planning_item_title"),
-        }
+            capacity_catalog: row.get("planning_capacity_catalog"),
+            capacity_marker: row.get("planning_capacity_marker"),
+        }))
     }
 }
 
@@ -1503,24 +1517,103 @@ impl HiqliteAuthStore {
             .collect())
     }
 
+    async fn read_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+        bounded: bool,
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        use super::planning_capacity as capacity;
+        if bounded && !capacity::bounded_key_sizes_fit(keys) {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded);
+        }
+        let keys = capacity::selected_keys(keys)?;
+        let method = if bounded {
+            "bounded_playback_planning_snapshot"
+        } else {
+            "playback_planning_snapshot"
+        };
+        let statement = if bounded {
+            capacity::bounded_statement
+        } else {
+            capacity::statement
+        };
+        let rows = match self
+            .client()
+            .query_planning_map::<PlanningSnapshotRow>(
+                method,
+                statement(FILE_COLS, false),
+                params!(file_id, keys.clone()),
+            )
+            .await?
+        {
+            Some(rows) => rows,
+            // Discard the entire failed optional-schema read. Never combine
+            // any setting or source data with the baseline statement.
+            None => {
+                self.client()
+                    // authority: make one fresh baseline snapshot after the optional shape was unavailable.
+                    .query_consistent_map::<PlanningSnapshotRow, _>(
+                        method,
+                        statement(FILE_COLS, true),
+                        params!(file_id, keys),
+                    )
+                    .await?
+            }
+        };
+        planning_snapshot_from_rows(rows)
+    }
+
     /// [`super::MediaStore::playback_planning_snapshot`] from this node's
-    /// replica: the same one statement, for the applied view's planning read
-    /// (D3b) under its proof and floors only.
+    /// replica, under the applied view's proof and floors.
     pub(super) async fn local_playback_planning_snapshot(
         &self,
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
-        let keys = super::selected_planning_keys_json(keys)?;
+        self.read_local_playback_planning_snapshot(file_id, keys, false)
+            .await?
+            .into_unbounded()
+    }
+
+    /// The same replica read with the adaptive planning projection limits.
+    pub(super) async fn local_bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        self.read_local_playback_planning_snapshot(file_id, keys, true)
+            .await
+    }
+
+    async fn read_local_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+        bounded: bool,
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        use super::planning_capacity as capacity;
+        if bounded && !capacity::bounded_key_sizes_fit(keys) {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded);
+        }
+        let keys = capacity::selected_keys(keys)?;
+        let (method, statement): (&str, fn(&str, bool) -> String) = if bounded {
+            (
+                "local_bounded_playback_planning_snapshot",
+                capacity::bounded_statement,
+            )
+        } else {
+            ("local_playback_planning_snapshot", capacity::statement)
+        };
         let rows = self
             .client()
-            .query_map::<PlanningSnapshotRow, _>(
-                "local_playback_planning_snapshot",
-                planning_snapshot_sql(),
+            .query_local_planning_map::<PlanningSnapshotRow>(
+                method,
+                statement(FILE_COLS, false),
+                statement(FILE_COLS, true),
                 params!(file_id, keys),
             )
-            .await
-            .map_err(database_error)?;
+            .await?;
         planning_snapshot_from_rows(rows)
     }
 
@@ -3390,18 +3483,18 @@ impl MediaStore for HiqliteAuthStore {
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
-        let keys = super::selected_planning_keys_json(keys)?;
-        let rows = self
-            .client()
-            // authority: all planning inputs and generation share one committed read.
-            .query_consistent_map::<PlanningSnapshotRow, _>(
-                "playback_planning_snapshot",
-                planning_snapshot_sql(),
-                params!(file_id, keys),
-            )
+        self.read_playback_planning_snapshot(file_id, keys, false)
+            .await?
+            .into_unbounded()
+    }
+
+    async fn bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        self.read_playback_planning_snapshot(file_id, keys, true)
             .await
-            .map_err(database_error)?;
-        planning_snapshot_from_rows(rows)
     }
 
     async fn get_file(&self, id: i64) -> Result<Option<MediaFile>, StoreError> {
@@ -3976,6 +4069,212 @@ impl MediaStore for HiqliteAuthStore {
         Ok(changed == 1)
     }
 
+    async fn files_with_plain_hdr10(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError> {
+        #[derive(Debug)]
+        struct CandidateRow {
+            id: i64,
+            path: String,
+            size: i64,
+            mtime: i64,
+            probe_json: String,
+        }
+        impl From<&mut Row<'_>> for CandidateRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    id: row.get("id"),
+                    path: row.get("path"),
+                    size: row.get("size"),
+                    mtime: row.get("mtime"),
+                    probe_json: row.get("probe_json"),
+                }
+            }
+        }
+        // The walk's cursor passes ids for good, so a page read from a
+        // lagging replica could skip a committed HDR10 row forever.
+        Ok(self
+            .client()
+            // authority: the cursor never revisits an id it has passed.
+            .query_consistent_map::<CandidateRow, _>(
+                "files_with_plain_hdr10",
+                "SELECT id, path, size, mtime, probe_json FROM files \
+                  WHERE hdr = 'hdr10' AND hdr_format = 'HDR10' \
+                    AND video_codec IN ('hevc', 'av1') \
+                    AND probe_json IS NOT NULL AND id > $1 \
+                  ORDER BY id LIMIT $2",
+                params!(after_id, limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| MissingVideoCodecTag {
+                id: row.id,
+                path: row.path,
+                size: row.size,
+                mtime: row.mtime,
+                probe_json: row.probe_json,
+            })
+            .collect())
+    }
+
+    async fn set_file_hdr10plus(
+        &self,
+        candidate: &MissingVideoCodecTag,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .client()
+            .execute(
+                "set_file_hdr10plus",
+                "UPDATE files SET hdr_format = 'HDR10+' \
+                  WHERE id = $1 AND path = $2 AND size = $3 AND mtime = $4 \
+                    AND probe_json = $5 AND hdr = 'hdr10' AND hdr_format = 'HDR10'",
+                params!(
+                    candidate.id,
+                    candidate.path.as_str(),
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.probe_json.as_str()
+                ),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
+    }
+
+    async fn hdr10plus_generation_candidates(
+        &self,
+        after_id: i64,
+        version: &str,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError> {
+        #[derive(Debug)]
+        struct CandidateRow {
+            id: i64,
+            path: String,
+            size: i64,
+            mtime: i64,
+            probe_json: String,
+        }
+        impl From<&mut Row<'_>> for CandidateRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    id: row.get("id"),
+                    path: row.get("path"),
+                    size: row.get("size"),
+                    mtime: row.get("mtime"),
+                    probe_json: row.get("probe_json"),
+                }
+            }
+        }
+        Ok(self
+            .client()
+            // authority: the cursor never revisits an id it has passed.
+            .query_consistent_map::<CandidateRow, _>(
+                "hdr10plus_generation_candidates",
+                crate::store::hdr10plus_generated::CANDIDATES,
+                params!(after_id, version.to_owned(), limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| MissingVideoCodecTag {
+                id: row.id,
+                path: row.path,
+                size: row.size,
+                mtime: row.mtime,
+                probe_json: row.probe_json,
+            })
+            .collect())
+    }
+
+    async fn put_hdr10plus_generation(
+        &self,
+        generation: &crate::store::hdr10plus_generated::Hdr10PlusGeneration,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let shots = generation.shots_text()?;
+        let changed = self
+            .client()
+            .execute(
+                "put_hdr10plus_generation",
+                crate::store::hdr10plus_generated::UPSERT,
+                params!(
+                    generation.version.clone(),
+                    generation.digest.clone(),
+                    generation.time_base_text(),
+                    shots,
+                    generation.failure.clone(),
+                    now,
+                    generation.file_id,
+                    generation.size,
+                    generation.mtime
+                ),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
+    }
+
+    async fn hdr10plus_generation(
+        &self,
+        file_id: i64,
+        version: &str,
+    ) -> Result<Option<crate::store::hdr10plus_generated::Hdr10PlusGeneration>, StoreError> {
+        #[derive(Debug)]
+        struct GenerationRow {
+            file_id: i64,
+            size: i64,
+            mtime: i64,
+            version: String,
+            digest: String,
+            time_base: String,
+            shots: String,
+            failure: Option<String>,
+        }
+        impl From<&mut Row<'_>> for GenerationRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    file_id: row.get("file_id"),
+                    size: row.get("size"),
+                    mtime: row.get("mtime"),
+                    version: row.get("version"),
+                    digest: row.get("digest"),
+                    time_base: row.get("time_base"),
+                    shots: row.get("shots"),
+                    failure: row.get("failure"),
+                }
+            }
+        }
+        let rows = self
+            .client()
+            // authority: a session pins the scan it starts with, so it reads the committed row.
+            .query_consistent_map::<GenerationRow, _>(
+                "hdr10plus_generation",
+                crate::store::hdr10plus_generated::CURRENT,
+                params!(file_id, version.to_owned()),
+            )
+            .await
+            .map_err(database_error)?;
+        rows.into_iter()
+            .next()
+            .map(|row| {
+                crate::store::hdr10plus_generated::Hdr10PlusGeneration::from_row(
+                    row.file_id,
+                    row.size,
+                    row.mtime,
+                    row.version,
+                    row.digest,
+                    &row.time_base,
+                    &row.shots,
+                    row.failure,
+                )
+            })
+            .transpose()
+    }
+
     async fn set_file_frame_luminance(
         &self,
         candidate: &MissingVideoCodecTag,
@@ -4125,7 +4424,16 @@ impl MediaStore for HiqliteAuthStore {
                 "merge_file_probe_hevc_parameter_sets",
                 "UPDATE files \
                     SET probe_json = json_set(probe_json, '$.plurx_hevc_parameter_sets', json($1)) \
-                  WHERE id = $2 AND size = $3 AND mtime = $4 AND probe_json IS NOT NULL",
+                  WHERE id = $2 AND size = $3 AND mtime = $4 AND probe_json IS NOT NULL \
+                    AND NOT ( \
+                        json_extract($1, '$.verdict') IS 'inconclusive' \
+                        AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.revision') IS json_extract($1, '$.revision') \
+                        AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.size') IS json_extract($1, '$.size') \
+                        AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.mtime') IS json_extract($1, '$.mtime') \
+                        AND (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict'), '') IN ('constant', 'varying') \
+                             OR (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict'), '') = 'inconclusive' \
+                                 AND COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.index_attempts'), 0) \
+                                    >= COALESCE(json_extract($1, '$.index_attempts'), 0))))",
                 params!(census_json, file_id, size, mtime),
             )
             .await
@@ -4204,7 +4512,7 @@ impl MediaStore for HiqliteAuthStore {
         limit: i64,
     ) -> Result<Vec<MediaFile>, StoreError> {
         // A local replica read (`query_map`): this only picks candidates. The
-        // graft that follows is fenced on size and mtime and fills the field
+        // graft that follows is fenced on size and mtime and fills the field (or replaces a stale one, `needs_read_sql`)
         // only while it is absent, so a lagging page costs nothing.
         files(
             self.client()
@@ -4215,9 +4523,10 @@ impl MediaStore for HiqliteAuthStore {
                           WHERE video_codec = 'hevc' AND dv_profile IN (5,7,8) \
                             AND dv_rpu_present = 1 \
                             AND probe_json IS NOT NULL \
-                            AND json_type(probe_json, '$.plurx_dv_levels_v1') IS NULL \
+                            AND {needs_read} \
                             AND id > $1 \
-                          ORDER BY id LIMIT $2"
+                          ORDER BY id LIMIT $2",
+                        needs_read = crate::scan::dv_levels::needs_read_sql!("probe_json"),
                     ),
                     params!(after_id, limit.max(0)),
                 )

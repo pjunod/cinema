@@ -12,6 +12,10 @@ pub type SourceAdmissionError = crate::error::StoreError;
 pub enum SourceAdmissionMembers {}
 #[cfg(not(feature = "hiqlite-store"))]
 impl SourceAdmissionMembers {
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        match *self {}
+    }
+
     pub fn write_guard(
         &self,
         _now_ms: i64,
@@ -153,6 +157,22 @@ pub struct SourceBindingHandle {
     pub(crate) released: bool,
 }
 impl SourceBindingHandle {
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self.principal.requested_heap_bytes()?;
+        for capacity in [
+            self.request_id.capacity(),
+            self.request_fingerprint.capacity(),
+            self.playback_id.capacity(),
+            self.library_id.requested_heap_bytes()?,
+            self.item_id.requested_heap_bytes()?,
+            self.file_id.requested_heap_bytes()?,
+            self.file_revision.requested_heap_bytes()?,
+        ] {
+            bytes = bytes.checked_add(capacity)?;
+        }
+        Some(bytes)
+    }
+
     pub fn incarnation_id(&self) -> Uuid {
         self.incarnation_id
     }
@@ -251,6 +271,15 @@ pub struct SourceDispatchAssignment {
     pub(crate) members: SourceAdmissionMembers,
 }
 impl SourceDispatchAssignment {
+    /// Dynamic heap capacities owned by this assignment and its nested
+    /// membership snapshot. The caller counts inline layout and shared Arcs.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        self.binding
+            .requested_heap_bytes()?
+            .checked_add(self.owner_node_id.capacity())?
+            .checked_add(self.members.requested_heap_bytes()?)
+    }
+
     pub fn binding(&self) -> &SourceBindingHandle {
         &self.binding
     }
@@ -332,6 +361,15 @@ pub struct SourceIngressAdmissionPermission {
     pub(crate) members: SourceAdmissionMembers,
 }
 impl SourceIngressAdmissionPermission {
+    /// Dynamic heap capacities retained by this ingress capability, including
+    /// its independently cloned membership snapshot. The caller counts inline
+    /// layout and shared owners separately.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        self.assignment
+            .requested_heap_bytes()?
+            .checked_add(self.members.requested_heap_bytes()?)
+    }
+
     pub fn assignment(&self) -> &SourceDispatchAssignment {
         &self.assignment
     }
@@ -340,6 +378,49 @@ impl SourceIngressAdmissionPermission {
     }
     pub fn validate_observation_freshness(&self, now_ms: i64) -> Result<(), SourceAdmissionError> {
         self.members.write_guard(now_ms, 1, 2, 3).map(|_| ())
+    }
+}
+
+/// A dispatched Source incarnation this node owned under a driver registry
+/// boot it has since superseded: the binding's request names this node, the
+/// custody ledger routes to this node under `dead_boot`, and this node's live
+/// membership now publishes a different boot. Only the Store constructs it.
+/// It authorizes settling what that dead process left behind (seal, boot
+/// supersession, the guarded release), never Start, media or Register.
+#[derive(Clone)]
+pub struct SupersededSourceIncarnation {
+    pub(crate) assignment: SourceDispatchAssignment,
+    pub(crate) dead_boot: Uuid,
+    pub(crate) initial_credential_hash: String,
+    pub(crate) grant_token_hash: Option<String>,
+    pub(crate) published: Option<(Uuid, i64)>,
+}
+impl SupersededSourceIncarnation {
+    pub fn assignment(&self) -> &SourceDispatchAssignment {
+        &self.assignment
+    }
+    /// The registry boot the dead process routed this incarnation under.
+    pub fn dead_boot(&self) -> Uuid {
+        self.dead_boot
+    }
+    /// Whether the binding was already released, by this path or another.
+    pub fn released(&self) -> bool {
+        self.assignment.binding.released
+    }
+    pub fn initial_credential_hash(&self) -> &str {
+        &self.initial_credential_hash
+    }
+    /// The same credential test the ingress route lookup applies: the
+    /// invocation's initial credential, or the grant's current one.
+    pub fn credential_matches(&self, hash: &str) -> bool {
+        is_hash(hash)
+            && (self.initial_credential_hash == hash
+                || self.grant_token_hash.as_deref() == Some(hash))
+    }
+    /// The session id and control epoch the dead process published, when
+    /// its Start resolved.
+    pub fn published(&self) -> Option<(Uuid, i64)> {
+        self.published
     }
 }
 

@@ -1,14 +1,28 @@
 //! Versioned progressive translation identities and immutable cue encoding.
 //!
-//! A preparation recipe is not proof of source byte equality. Only a verified
-//! complete source digest can enter an asset identity; operation epochs fence
-//! work without changing already accepted immutable segment bytes.
+//! A preparation recipe is not proof of source byte equality. An asset identity
+//! carries either a verified complete source digest or, for a provisional
+//! proof, a node-local revision key that a later complete digest promotes
+//! without re-keying. Operation epochs fence work without changing already
+//! accepted immutable segment bytes.
 
 use crate::error::StoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+
+pub fn recipe_key(
+    source: &SourceRevision,
+    profile: &TranslationProfile,
+    audio_index: i64,
+    spoken_language: &str,
+    duration_ms: i64,
+) -> Result<String, StoreError> {
+    digest(
+        &json!({"source":source,"profile":profile,"audio_index":audio_index,"spoken_language":spoken_language,"duration_ms":duration_ms}),
+    )
+}
 
 pub const TRANSLATION_VERSION: u8 = 1;
 pub const MAX_TRANSLATION_DURATION_MS: i64 = 14_400_000;
@@ -130,7 +144,10 @@ impl TranslationProfile {
             || !identifier(&self.model_id)
             || !valid_digest(&self.model_sha256)
             || self.adapter_contract != "whisper.cpp-1.9.2-cpu-v1"
-            || self.pipeline_revision != "translation-window-v1"
+            || !matches!(
+                self.pipeline_revision.as_str(),
+                "translation-window-v1" | "translation-window-v2" | "translation-window-v2-fast"
+            )
             || self.timeline_contract != "source-audio-clock-v1"
             || !(1_000..=30_000).contains(&self.core_ms)
             || self.left_context_ms > 5_000
@@ -147,6 +164,29 @@ impl TranslationProfile {
     }
 }
 
+/// How an asset's revision key was proved. `Sha256` keys the asset by the
+/// complete content digest. `Local` keys it by a node-local revision key that
+/// holds only on the attesting node and boot until promotion records the
+/// complete digest beside it. The default keeps existing serialized recipes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceProofKind {
+    #[default]
+    Sha256,
+    Local,
+}
+impl SourceProofKind {
+    pub fn is_sha256(&self) -> bool {
+        *self == Self::Sha256
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+            Self::Local => "local",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RangeRecipe {
@@ -154,7 +194,10 @@ pub struct RangeRecipe {
     pub operation_id: String,
     pub operation_epoch: i64,
     pub source: SourceRevision,
+    /// The complete content digest, or the revision key of a local proof.
     pub source_sha256: String,
+    #[serde(default, skip_serializing_if = "SourceProofKind::is_sha256")]
+    pub source_proof: SourceProofKind,
     pub profile: TranslationProfile,
     /// Audio ordinal, passed to FFmpeg as 0:a:{audio_index}.
     pub audio_index: i64,
@@ -222,7 +265,7 @@ impl RangeRecipe {
     }
 
     pub fn expected_asset_id(&self) -> Result<String, StoreError> {
-        digest(&json!({
+        let mut identity = json!({
             "version": TRANSLATION_VERSION,
             "task": self.profile.task.name(),
             "source": self.source,
@@ -232,7 +275,22 @@ impl RangeRecipe {
             "output_language": self.profile.task.output_language(&self.spoken_language),
             "profile_id": self.profile.id()?,
             "duration_ms": self.duration_ms,
-        }))
+        });
+        // A provisional key can never name the same asset as a content digest.
+        if self.source_proof == SourceProofKind::Local {
+            identity["source_proof"] = json!({"kind": "local", "key": self.source_sha256});
+        }
+        // The VAD profiles can resolve an automatic recipe to the same
+        // language as a separate explicit recipe. Each producer owns its
+        // own publication and read snapshot. Retrying changes only the epoch.
+        if matches!(
+            self.profile.pipeline_revision.as_str(),
+            "translation-window-v2" | "translation-window-v2-fast"
+        ) {
+            identity["asset_identity_version"] = 2.into();
+            identity["operation_id"] = self.operation_id.clone().into();
+        }
+        digest(&identity)
     }
 }
 

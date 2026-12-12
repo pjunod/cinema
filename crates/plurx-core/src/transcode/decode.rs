@@ -22,7 +22,13 @@ use crate::domain::{
     ContinuationDecodeRestriction, DecodeRestrictionError, DolbyVisionFacts, MediaFile, ScanType,
 };
 
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+mod resolved_worker_wire;
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+mod worker_wire;
+
 const MAX_FACT_TOKEN_BYTES: usize = 128;
+const MAX_METADATA_TEXT_BYTES: usize = 512;
 const MAX_DECODER_NAME_BYTES: usize = 128;
 
 /// Stable revision of the explicit legacy-preference extraction.
@@ -408,6 +414,22 @@ pub struct DecodeSurfaceContract {
 }
 
 impl DecodeSurfaceContract {
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = 0usize;
+        for value in [
+            self.decoder_download_format.as_ref(),
+            self.renderer_upload_format.as_ref(),
+            self.renderer_download_format.as_ref(),
+            self.encoder_upload_format.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            bytes = bytes.checked_add(value.capacity())?;
+        }
+        Some(bytes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         decode_domain: FrameDomain,
@@ -610,6 +632,10 @@ impl DecodeSourceIdentity {
 pub struct DecodeCacheIdentity(String);
 
 impl DecodeCacheIdentity {
+    pub fn requested_heap_bytes(&self) -> usize {
+        self.0.capacity()
+    }
+
     /// The catalog row's identity. Length-prefixed so that adjacent values
     /// cannot run together into another row's bytes.
     pub fn from_media_file(file: &MediaFile) -> Self {
@@ -665,6 +691,13 @@ pub struct DecodeCatalogMetadata {
 }
 
 impl DecodeCatalogMetadata {
+    /// Requested backing capacities; inline facts are part of the owning frame.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        self.digest
+            .capacity()
+            .checked_add(self.hdr_format.as_ref().map_or(0, String::capacity))
+    }
+
     pub fn from_media_file(file: &MediaFile) -> Result<Self, PlanError> {
         Self::new_with_luminance(
             file.hdr.as_deref(),
@@ -778,7 +811,6 @@ fn validated_optional_text(
     value: Option<&str>,
     field: &'static str,
 ) -> Result<Option<String>, PlanError> {
-    const MAX_METADATA_TEXT_BYTES: usize = 512;
     let Some(value) = value else {
         return Ok(None);
     };
@@ -859,6 +891,32 @@ struct FactsDigest<'a> {
 }
 
 impl DecodeFacts {
+    /// Dynamic String capacities retained by this immutable facts value.
+    /// Inline fields and Arc/task/allocator overhead are counted separately by
+    /// their actual owner; this is not a measured process-memory upper bound.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .source_identity
+            .0
+            .capacity()
+            .checked_add(self.facts_digest.capacity())?;
+        for value in [
+            &self.codec,
+            &self.profile,
+            &self.pixel_format,
+            &self.chroma_sampling,
+            &self.field_order,
+            &self.color_range,
+            &self.color_space,
+            &self.color_transfer,
+            &self.color_primaries,
+            &self.hdr_format,
+        ] {
+            bytes = bytes.checked_add(value.as_ref().map_or(0, String::capacity))?;
+        }
+        Some(bytes)
+    }
+
     /// Parse the first non-attached video stream, preserving its absolute
     /// FFprobe index. Callers that selected a different stream pass its index
     /// to [`Self::from_ffprobe_json_at`].
@@ -969,31 +1027,7 @@ impl DecodeFacts {
             catalog.and_then(|metadata| metadata.mastering_max_luminance),
             "mastering luminance",
         )?;
-        let digest_input = FactsDigest {
-            input_video_stream,
-            codec: &codec,
-            profile: &profile,
-            pixel_format: &pixel_format,
-            chroma_sampling: &chroma_sampling,
-            width,
-            height,
-            frame_rate,
-            field_order: &field_order,
-            bit_depth,
-            color_range: &color_range,
-            color_space: &color_space,
-            color_transfer: &color_transfer,
-            color_primaries: &color_primaries,
-            dynamic_range,
-            hdr_format: &hdr_format,
-            dolby_vision,
-            max_cll,
-            mastering_max_luminance,
-        };
-        let encoded = serde_json::to_vec(&digest_input)
-            .map_err(|_| PlanError::InvalidFact("serialization"))?;
-        let facts_digest = hex::encode(Sha256::digest(encoded));
-        Ok(Self {
+        let mut facts = Self {
             input_video_stream,
             selection_provenance,
             codec,
@@ -1021,8 +1055,37 @@ impl DecodeFacts {
             mastering_max_luminance,
             source_identity,
             binding: PlanSourceBinding::CatalogRow,
-            facts_digest,
-        })
+            facts_digest: String::new(),
+        };
+        facts.facts_digest = facts.base_digest()?;
+        Ok(facts)
+    }
+
+    fn base_digest(&self) -> Result<String, PlanError> {
+        let digest_input = FactsDigest {
+            input_video_stream: self.input_video_stream,
+            codec: &self.codec,
+            profile: &self.profile,
+            pixel_format: &self.pixel_format,
+            chroma_sampling: &self.chroma_sampling,
+            width: self.width,
+            height: self.height,
+            frame_rate: self.frame_rate,
+            field_order: &self.field_order,
+            bit_depth: self.bit_depth,
+            color_range: &self.color_range,
+            color_space: &self.color_space,
+            color_transfer: &self.color_transfer,
+            color_primaries: &self.color_primaries,
+            dynamic_range: self.dynamic_range,
+            hdr_format: &self.hdr_format,
+            dolby_vision: self.dolby_vision,
+            max_cll: self.max_cll,
+            mastering_max_luminance: self.mastering_max_luminance,
+        };
+        let encoded = serde_json::to_vec(&digest_input)
+            .map_err(|_| PlanError::InvalidFact("serialization"))?;
+        Ok(hex::encode(Sha256::digest(encoded)))
     }
 
     pub fn input_video_stream(&self) -> u32 {
@@ -1112,20 +1175,36 @@ impl DecodeFacts {
         {
             return self;
         }
+        if Self::hevc_configuration_is_progressive(document, self.input_video_stream) {
+            return self.mark_hevc_progressive();
+        }
+        self
+    }
+
+    pub(crate) fn hevc_configuration_is_progressive(document: &Value, absolute: u32) -> bool {
         let Some(streams) = document.get("streams").and_then(Value::as_array) else {
-            return self;
+            return false;
         };
         let mut selected = streams.iter().filter(|stream| {
-            stream_index(stream) == Some(self.input_video_stream)
+            stream_index(stream) == Some(absolute)
                 && stream.get("codec_type").and_then(Value::as_str) == Some("video")
         });
         let Some(stream) = selected.next() else {
-            return self;
+            return false;
         };
-        if selected.next().is_some() || !super::hevc_scan::progressive_configuration(stream) {
-            return self;
+        selected.next().is_none() && super::hevc_scan::progressive_configuration(stream)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn with_verified_hevc_configuration(self, absolute: u32) -> Self {
+        if absolute == self.input_video_stream
+            && self.codec() == Some("hevc")
+            && self.scan_type() == ScanType::Unknown
+            && self.field_order().is_none_or(|order| order == "unknown")
+        {
+            return self.mark_hevc_progressive();
         }
-        self.mark_hevc_progressive()
+        self
     }
 
     /// Apply a verdict that [`Self::with_hevc_scan_metadata`] reached on an
@@ -1169,10 +1248,7 @@ impl DecodeFacts {
 
     fn mark_hevc_progressive(mut self) -> Self {
         self.hevc_progressive_constraint = true;
-        let encoded =
-            serde_json::to_vec(&(self.facts_digest.as_str(), "hevc_progressive_frame_only_v1"))
-                .expect("HEVC scan evidence serialization is infallible");
-        self.facts_digest = hex::encode(Sha256::digest(encoded));
+        self.facts_digest = hevc_progressive_digest(&self.facts_digest);
         self
     }
 
@@ -1186,9 +1262,7 @@ impl DecodeFacts {
     /// that verdict as the final digest member without reserializing facts.
     pub fn with_interlace_verdict(mut self, verdict: InterlaceVerdict) -> Self {
         self.interlace_verdict = verdict;
-        let encoded = serde_json::to_vec(&(self.facts_digest.as_str(), verdict))
-            .expect("interlace verdict serialization is infallible");
-        self.facts_digest = hex::encode(Sha256::digest(encoded));
+        self.facts_digest = interlace_digest(&self.facts_digest, verdict);
         self
     }
 
@@ -1297,6 +1371,18 @@ impl DecodeFacts {
     pub fn facts_digest(&self) -> &str {
         &self.facts_digest
     }
+}
+
+fn hevc_progressive_digest(digest: &str) -> String {
+    let encoded = serde_json::to_vec(&(digest, "hevc_progressive_frame_only_v1"))
+        .expect("HEVC scan evidence serialization is infallible");
+    hex::encode(Sha256::digest(encoded))
+}
+
+fn interlace_digest(digest: &str, verdict: InterlaceVerdict) -> String {
+    let encoded = serde_json::to_vec(&(digest, verdict))
+        .expect("interlace verdict serialization is infallible");
+    hex::encode(Sha256::digest(encoded))
 }
 
 fn parse_luminance(stream: &Value) -> (Option<u32>, Option<u32>) {
@@ -2252,6 +2338,17 @@ pub struct TranscodeMediaOptions {
 }
 
 impl TranscodeMediaOptions {
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self.cache_identity.requested_heap_bytes();
+        if let Some(audio) = &self.audio {
+            bytes = bytes.checked_add(audio.requested_heap_bytes()?)?;
+        }
+        if let Some(policy) = &self.strict_dolby {
+            bytes = bytes.checked_add(policy.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+
     /// Copy only media semantics from the legacy aggregate. Attempt-local
     /// paths, positions, pacing, and resource caps stay in execution state.
     pub fn from_options(source: &MediaFile, options: &TranscodeOptions) -> Self {
@@ -2498,6 +2595,28 @@ pub struct PresentationContract {
 }
 
 impl PresentationContract {
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = 0usize;
+        for value in [
+            &self.output_codec,
+            &self.output_encoder,
+            &self.output_pixel_format,
+            &self.output_dynamic_range,
+            &self.output_transfer,
+            &self.output_matrix,
+            &self.output_primaries,
+        ] {
+            bytes = bytes.checked_add(value.capacity())?;
+        }
+        if let Some(value) = &self.output_profile {
+            bytes = bytes.checked_add(value.capacity())?;
+        }
+        if let Some(audio) = &self.audio {
+            bytes = bytes.checked_add(audio.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+
     pub fn output_grade(&self) -> OutputGrade {
         self.output_grade
     }
@@ -2615,6 +2734,16 @@ pub struct ResolvedDecode {
 }
 
 impl ResolvedDecode {
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .software_decoder
+            .as_ref()
+            .map_or(0, String::capacity)
+            .checked_add(self.input_codec.as_ref().map_or(0, String::capacity))?;
+        bytes = bytes.checked_add(self.surface.requested_heap_bytes()?)?;
+        Some(bytes)
+    }
+
     pub fn backend(&self) -> DecodeBackend {
         self.backend
     }
@@ -2739,6 +2868,42 @@ impl<'a> CompletedReconstructedOutputPlan<'a> {
 }
 
 impl ResolvedTranscode {
+    /// The private HDR10 picture splice uses the same proved decode and
+    /// rendition parameters. The incumbent produces its own soundtrack.
+    pub fn into_hdr10_splice_video(mut self) -> Option<Self> {
+        if self.output_contract.output_grade() != OutputGrade::Hdr10
+            || self.output_contract.output_codec() != "hevc"
+            || self.options.subtitle_burn.is_some()
+        {
+            return None;
+        }
+        self.options.input_has_audio = false;
+        self.options.audio = None;
+        self.options.audio_index = None;
+        self.options.audio_offset_ms = 0;
+        self.output_contract.audio_present = Some(false);
+        Some(self)
+    }
+
+    /// Requested heap capacity retained by the immutable semantic plan,
+    /// excluding the inline `ResolvedTranscode` value.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .decode
+            .requested_heap_bytes()?
+            .checked_add(self.options.requested_heap_bytes()?)?
+            .checked_add(self.source_facts_digest.capacity())?
+            .checked_add(self.source_identity.0.capacity())?
+            .checked_add(self.output_contract.requested_heap_bytes()?)?;
+        if let Some(value) = &self.routing_dynamic_range {
+            bytes = bytes.checked_add(value.capacity())?;
+        }
+        if let Some(identity) = &self.macos_processing_identity {
+            bytes = bytes.checked_add(identity.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+
     pub fn enhancement_rate_envelope(&self) -> Option<super::EnhancementRateEnvelope> {
         self.enhancement_rate
     }

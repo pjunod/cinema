@@ -203,7 +203,20 @@ pub(super) enum BackingFlow {
     RefillDeferred,
 }
 
+#[derive(Default)]
+pub(super) enum CopyReaderTask {
+    #[default]
+    Empty,
+    Pending(tokio::task::JoinHandle<()>),
+    Joined,
+    Failed,
+}
+
 pub(super) struct Session {
+    /// Held across exact initial launch, forced recovery and original cleanup.
+    /// Cached sessions carry no producer entitlement here.
+    #[cfg(target_os = "linux")]
+    pub(super) playback_lane: std::sync::Mutex<Option<crate::admission::ProtectedPlaybackLane>>,
     pub(super) fallback_analysis_interest: std::sync::Mutex<
         Option<plurx_core::store::background_jobs_resources::PlaybackAnalysisSuspension>,
     >,
@@ -222,6 +235,30 @@ pub(super) struct Session {
     pub(super) copy_output_measurement: std::sync::Mutex<
         Option<Arc<std::sync::Mutex<crate::rolling_output::RollingOutputMeasurement>>>,
     >,
+    /// The original copy stdout owner is installed before its task can poll.
+    /// Retirement joins this task, not just the scratch writer barrier.
+    pub(super) copy_reader_task: Mutex<CopyReaderTask>,
+    #[cfg(target_os = "linux")]
+    pub(super) core_copy:
+        Mutex<Option<plurx_core::adaptive_resources::runtime::copy_vod::CopyVodOwner>>,
+    #[cfg(target_os = "linux")]
+    pub(super) core_copy_close:
+        Mutex<Option<plurx_core::adaptive_resources::runtime::copy_vod::CopyCloseTicket>>,
+    /// Same pre-R operator quota grant. Unexpected Session destruction holds
+    /// its original pending grant; only the original terminal ticket settles it.
+    #[cfg(target_os = "linux")]
+    pub(super) core_copy_quota:
+        std::sync::Mutex<Option<crate::playback_cache::FiniteCacheReservation>>,
+    /// Bound selected-copy playlist parses and complete index snapshots to
+    /// one original session operation at a time, including publication.
+    #[cfg(target_os = "linux")]
+    pub(super) core_copy_refresh_gate: Mutex<()>,
+    /// The start chose the selected core copy role for this Session: its
+    /// original output owner is `core_copy` and it holds no rolling scratch.
+    /// Fixed at construction from the start's own decision. It is never
+    /// inferred from an absent scratch permit, which a cached presentation
+    /// also has.
+    pub(super) selected_core_copy: bool,
     /// True for every rolling generation whose response publication is
     /// admitted by the actor. Producer recovery may still remain compatibility
     /// owned; response ownership does not imply prepublication retry policy.
@@ -332,6 +369,10 @@ pub(super) struct Session {
     pub(super) item_id: i64,
     pub(super) item_title: String,
     pub(super) user_name: String,
+    /// The creating request's [`crate::delivery::client_label`], for the
+    /// Activity row. Process-local: set once the HTTP create answers, never
+    /// persisted, replicated or carried into a remote start.
+    pub(super) client: std::sync::OnceLock<&'static str>,
     /// Namespaced immutable user id for clustered sessions, or the legacy
     /// username scope for process-local callers.
     pub(super) supersession_user: String,
@@ -351,6 +392,20 @@ pub(super) struct Session {
     /// turning an Original/copy delivery into a transcode.
     pub(super) kind: SessionKind,
     pub(super) audio_delivery: Option<plurx_core::playback::audio::AudioDelivery>,
+    /// The source soundtrack (0-based among the file's audio streams) this
+    /// session's producer resolved, default included; `None` means it is not
+    /// known, and the speaker sidecar is then unavailable. Speaker-sidecar
+    /// eligibility reads it; delivery does not.
+    pub(super) source_audio_index: Option<i64>,
+    /// Whether `media_origin_seconds` is known exactly: a measured keyframe
+    /// (copy), the requested start of an accurate transcode, or zero. A probe
+    /// fallback to the requested start is not, and a sample-exact consumer
+    /// (the speaker sidecar) refuses it.
+    pub(super) media_origin_exact: bool,
+    /// The create's pinned source object version
+    /// (`SessionRequest::speaker_atmos_source`), bound once after start by
+    /// the request that owns this session. Unset means no speaker sidecar.
+    pub(super) speaker_atmos_source: std::sync::OnceLock<String>,
     /// Re-encoding the picture, or only repackaging it. Immutable, unlike
     /// `encoder_label`: what this session *is* does not change when the
     /// encoder behind it does, and the activity page must not relabel a copy
@@ -515,6 +570,9 @@ pub(super) struct Session {
     pub(super) suspend_count: AtomicU64,
     /// Fenced successor coordinates for URI and playlist continuity.
     pub(super) takeover: Option<SessionTakeoverStart>,
+    /// The peer whose remote START created this session, set once when the
+    /// START handler creates it (never by a replayed START).
+    pub(super) placed_by: std::sync::OnceLock<String>,
     /// The first retained-prefix advance gets one operational log line. A
     /// playlist reload may observe that state hundreds of times; only the
     /// transition records retention starting to advance the visible window.
@@ -715,6 +773,51 @@ impl SessionHooks for SessionTestHooks {
 
     fn after_retention_batch(&self) -> crate::seam_hooks::HookFuture<'static> {
         self.retention_batch.hold()
+    }
+}
+
+impl Session {
+    #[cfg(target_os = "linux")]
+    pub(super) fn arm_playback_lane(&self) {
+        if let Ok(mut lane) = self.playback_lane.lock() {
+            if let Some(lane) = lane.as_mut() {
+                lane.arm_physical();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn settle_playback_lane(&self) {
+        if let Ok(mut lane) = self.playback_lane.lock() {
+            if let Some(lane) = lane.take() {
+                lane.known_finished();
+            }
+        }
+    }
+
+    /// Join the original registered copy stdout owner. A timed-out waiter
+    /// leaves its JoinHandle in this session for the same retirement owner to
+    /// retry; it never turns a writer counter into task-completion proof.
+    pub(super) async fn join_copy_reader_owner(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), String> {
+        let mut registered = self.copy_reader_task.lock().await;
+        match &mut *registered {
+            CopyReaderTask::Empty | CopyReaderTask::Joined => Ok(()),
+            CopyReaderTask::Failed => Err("copy reader task failed".to_owned()),
+            CopyReaderTask::Pending(task) => match tokio::time::timeout_at(deadline, task).await {
+                Ok(Ok(())) => {
+                    *registered = CopyReaderTask::Joined;
+                    Ok(())
+                }
+                Ok(Err(error)) => {
+                    *registered = CopyReaderTask::Failed;
+                    Err(format!("copy reader task join failed: {error}"))
+                }
+                Err(_) => Err("copy reader task join timed out".to_owned()),
+            },
+        }
     }
 }
 
@@ -1025,6 +1128,13 @@ impl Session {
     /// which happened: retirement may only collapse a reservation onto a
     /// `Complete` inventory.
     pub(super) async fn measure_scratch_bytes(&self) -> ScratchMeasurement {
+        #[cfg(target_os = "linux")]
+        if self.selected_core_copy {
+            // The core copy role journals its scratch inventory and charge.
+            // A second, path-based daemon scan would neither own those files
+            // nor be allowed to collapse the reservation on a missing path.
+            return ScratchMeasurement::NotScratch;
+        }
         let Some(directory) = self.backing.writer_directory() else {
             return ScratchMeasurement::NotScratch;
         };
@@ -1109,7 +1219,18 @@ impl Session {
                         %reason,
                         "rolling publication clock retired an invalid presentation"
                     );
-                    session.fail(if reason.starts_with("rolling_insufficient_capacity:") {
+                    let insufficient_capacity =
+                        reason.starts_with("rolling_insufficient_capacity:");
+                    // Short capacity is this node's own verdict on the
+                    // generation, and a fresh create may be placed where
+                    // there is room. The clock's other errors (an output
+                    // that is closing, a playlist read under a removed
+                    // directory) can be a close racing it, so they leave the
+                    // route to the ordinary settlement.
+                    if insufficient_capacity {
+                        session.record_terminal_producer_failure();
+                    }
+                    session.fail(if insufficient_capacity {
                         PlaylistError::InsufficientCapacity(reason)
                     } else {
                         PlaylistError::SessionFailed(reason)
@@ -1136,6 +1257,12 @@ impl Session {
         session_id: &str,
         now: Instant,
     ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        let _selected_publication = if self.core_copy.lock().await.is_some() {
+            Some(self.core_copy_refresh_gate.lock().await)
+        } else {
+            None
+        };
         // A write the muxer's upload needed failed. FFmpeg does not read the
         // reply, so it would keep producing objects no playlist can name.
         if let Some(reason) = self
@@ -1151,7 +1278,7 @@ impl Session {
         // reporting no inventory to clients deciding whether to keep waiting.
         // This refresh retains the normal attempt/revision fences and does
         // not authorize publication before its cushion is ready.
-        self.refresh_segments().await;
+        self.refresh_segments_inner().await;
         if self.replacing_child.load(Acquire) {
             return Ok(());
         }
@@ -1159,24 +1286,67 @@ impl Session {
         if self.compatibility_producer_attempt() != producer_attempt {
             return Ok(());
         }
-        let Some(raw) =
+        #[cfg(target_os = "linux")]
+        let copy_output = self
+            .core_copy
+            .lock()
+            .await
+            .as_ref()
+            .map(|owner| owner.output());
+        #[cfg(target_os = "linux")]
+        if self.selected_core_copy && copy_output.is_none() {
+            return Err("selected copy output is closing".to_owned());
+        }
+        #[cfg(target_os = "linux")]
+        let charged_playlist = if let Some(output) = copy_output.as_ref() {
+            output
+                .produced_playlist_buffer(now + Duration::from_secs(5))
+                .await
+                .map_err(|error| format!("reading admitted copy playlist: {error}"))?
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let legacy_playlist = if copy_output.is_none() {
             plurx_core::transcode::manifest::read_bounded_playlist(self.directory(), "index.m3u8")
                 .await
                 .map_err(|error| format!("reading rolling writer playlist: {error}"))?
-        else {
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let raw = charged_playlist.as_deref().or(legacy_playlist.as_deref());
+        #[cfg(not(target_os = "linux"))]
+        let legacy_playlist =
+            plurx_core::transcode::manifest::read_bounded_playlist(self.directory(), "index.m3u8")
+                .await
+                .map_err(|error| format!("reading rolling writer playlist: {error}"))?;
+        #[cfg(not(target_os = "linux"))]
+        let raw = legacy_playlist.as_deref();
+        let Some(raw) = raw else {
             return Ok(());
         };
         if raw.is_empty() {
             return Ok(());
         }
-        let text = std::str::from_utf8(&raw)
+        let text = std::str::from_utf8(raw)
             .map_err(|_| "rolling writer playlist was not UTF-8".to_owned())?;
         if !text.lines().any(|line| line.trim().starts_with("#EXTINF:")) {
             return Ok(());
         }
-        validate_rolling_target(&raw)?;
+        validate_rolling_target(raw)?;
+        #[cfg(target_os = "linux")]
+        let parsed = if copy_output.is_some() {
+            parse_selected_copy_playlist(text,
+                plurx_core::adaptive_resources::runtime::copy_vod::CopyVodRequest::maximum_segment_names())
+                .map_err(str::to_owned)?
+        } else {
+            parse_playlist(text)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let parsed = parse_playlist(text);
         let index = SegmentIndex {
-            segs: parse_playlist(text),
+            segs: parsed,
             revision: 0,
         };
         let Some(last_segment) = index.segs.last().map(|segment| segment.index) else {
@@ -1281,30 +1451,45 @@ impl Session {
                     clock.hard_deadline.is_some_and(|deadline| now >= deadline)
                         && end_ms <= served.end_ms
                 });
-            // Keep the original repeated pre-publication assessment. A short
-            // MPV snapshot additionally carries its unpaid initial assessment
-            // to the fixed bank; native/unknown admission already paid its
-            // media bank and retains the old post-publication deadline rules.
+            // The first snapshot and a short MPV snapshot's unpaid runway
+            // both retain the established initial capacity assessment.
             let initial_capacity_due = !end_list
                 && (clock.served.is_none() || clock.initial_capacity_pending_after_short_admission)
                 && !held_for_scratch
                 && end_ms >= rolling_initial_runway_ms(playback_rate);
-            let initial_insufficient = initial_capacity_due
-                && rolling_insufficient_capacity(playback_rate, producer_speed);
+            let raw_deficit = producer_speed.filter(|speed| {
+                !end_list && rolling_insufficient_capacity(playback_rate, Some(*speed))
+            });
             if initial_capacity_due
-                && !initial_insufficient
+                && raw_deficit.is_none()
                 && producer_speed.is_some_and(|speed| speed.is_finite())
             {
                 clock.initial_capacity_checked = true;
                 clock.initial_capacity_pending_after_short_admission = false;
             }
-            let insufficient = initial_insufficient
-                || (!end_list
-                    && rolling_insufficient_capacity(playback_rate, producer_speed)
-                    && clock.served.as_ref().is_some_and(|served| {
-                        clock.hard_deadline.is_some_and(|deadline| now >= deadline)
-                            && end_ms <= served.end_ms
-                    }));
+            let initial_insufficient =
+                raw_deficit
+                    .filter(|_| initial_capacity_due)
+                    .and_then(|speed| {
+                        // Before the first committed snapshot, unpaced encoders
+                        // also owe fresh evidence from the original paid media.
+                        if clock.served.is_none()
+                            && self.readrate == 0.0
+                            && self.observes_rolling_encoder()
+                        {
+                            self.verified_unpaced_startup_speed(
+                                producer_attempt,
+                                lease.as_ref(),
+                                now,
+                            )
+                            .filter(|speed| {
+                                rolling_insufficient_capacity(playback_rate, Some(*speed))
+                            })
+                        } else {
+                            Some(speed)
+                        }
+                    });
+            let insufficient = initial_insufficient.or(raw_deficit.filter(|_| expired));
             (
                 publish,
                 expired,
@@ -1313,10 +1498,9 @@ impl Session {
                 budget,
             )
         };
-        if insufficient {
+        if let Some(speed) = insufficient {
             return Err(format!(
-                "rolling_insufficient_capacity: playback rate {playback_rate:.2}x requires at least {playback_rate:.2}x production; measured {}x",
-                producer_speed.unwrap_or(0.0)
+                "rolling_insufficient_capacity: playback rate {playback_rate:.2}x requires at least {playback_rate:.2}x production; measured {speed}x"
             ));
         }
         if expired {
@@ -1572,15 +1756,51 @@ impl Session {
                 .find(|segment| segment.index <= first_segment && segment.start_ms <= max_start)
                 .map_or(old_first, |segment| segment.index.max(old_first));
         }
+        #[cfg(target_os = "linux")]
+        let (served_raw, copy_revision) = if let Some(output) = copy_output.as_ref() {
+            let first = u32::try_from(first_segment)
+                .map_err(|_| "rolling copy selected an invalid first segment".to_owned())?;
+            let last = u32::try_from(selected_last)
+                .map_err(|_| "rolling copy selected an invalid last segment".to_owned())?;
+            let revision = output
+                .commit_served_playlist(first, last, Instant::now() + Duration::from_secs(5))
+                .await
+                .map_err(|error| format!("committing admitted copy playlist: {error}"))?;
+            (revision.as_ref().to_vec(), Some(revision))
+        } else {
+            let served = served_live_playlist(
+                raw.to_vec(),
+                Some(first_segment),
+                (selected_last < last_segment).then_some(selected_last),
+                self.takeover.as_ref(),
+            )
+            .ok_or_else(|| {
+                "rolling snapshot could not retain a complete media window".to_owned()
+            })?;
+            (served, None)
+        };
+        #[cfg(not(target_os = "linux"))]
         let served_raw = served_live_playlist(
-            raw,
+            raw.to_vec(),
             Some(first_segment),
             (selected_last < last_segment).then_some(selected_last),
             self.takeover.as_ref(),
         )
         .ok_or_else(|| "rolling snapshot could not retain a complete media window".to_owned())?;
+        #[cfg(target_os = "linux")]
+        let served_segments = if copy_output.is_some() {
+            let text = std::str::from_utf8(&served_raw)
+                .map_err(|_| "admitted copy playlist is not UTF-8".to_owned())?;
+            parse_selected_copy_playlist(text,
+                plurx_core::adaptive_resources::runtime::copy_vod::CopyVodRequest::maximum_segment_names())
+                .map_err(str::to_owned)?
+        } else {
+            parse_playlist(&String::from_utf8_lossy(&served_raw))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let served_segments = parse_playlist(&String::from_utf8_lossy(&served_raw));
         let served_index = SegmentIndex {
-            segs: parse_playlist(&String::from_utf8_lossy(&served_raw)),
+            segs: served_segments,
             revision: 0,
         };
         let served_first = served_index
@@ -1649,6 +1869,12 @@ impl Session {
             || clock.budget_anchor_sequence != budget.demand_sequence
         {
             return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(output), Some(revision)) = (copy_output.as_ref(), copy_revision) {
+            output
+                .activate_served_playlist(revision)
+                .map_err(|error| format!("activating admitted copy playlist: {error}"))?;
         }
         if clock.served.is_none() {
             clock.initial_capacity_pending_after_short_admission = initial_admission_policy
@@ -1732,6 +1958,9 @@ impl Session {
             available_at,
         });
         if let Some(split) = &self.native_split {
+            if let Ok(first) = u64::try_from(served_first) {
+                split.advance_hdr10_discontinuities(first);
+            }
             split.changed.notify_waiters();
         }
         // The newly committed prefix can establish steady reserve even when
@@ -1840,6 +2069,30 @@ impl Session {
             .as_ref()
             .filter(|snapshot| snapshot.producer_attempt == producer_attempt)
             .map(|snapshot| Arc::clone(&snapshot.raw))
+    }
+
+    pub(super) async fn needs_native_fel_return(&self, producer_attempt: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(successor) = self
+            .native_split
+            .as_ref()
+            .and_then(|split| split.unstaged_fel_return(producer_attempt))
+        {
+            return self
+                .publication
+                .lock()
+                .await
+                .served
+                .as_ref()
+                .is_some_and(|snapshot| {
+                    snapshot.producer_attempt == producer_attempt
+                        && !snapshot.end_list
+                        && u64::try_from(snapshot.last_segment)
+                            .is_ok_and(|last| last < successor.saturating_sub(1))
+                });
+        }
+        let _ = producer_attempt;
+        false
     }
 
     pub(super) async fn staged_publication_seconds(&self, producer_attempt: u64) -> Option<i64> {
@@ -1989,6 +2242,43 @@ impl Session {
                 && !recovery.incarnation_id.is_empty()
                 && !recovery.recovery_epoch.is_empty()
         })
+    }
+
+    /// The durable route generation this worker serves: a takeover's
+    /// claimed epoch, otherwise the original owner's, which is always the
+    /// first (`rolling_session_for_owner` relies on the same fact). `None`
+    /// when no durable route names this worker.
+    fn durable_route_generation(&self) -> Option<(&str, i64)> {
+        match &self.takeover {
+            Some(takeover) => Some((takeover.incarnation_id.as_str(), takeover.owner_epoch)),
+            None => self
+                .recovery
+                .as_ref()
+                .filter(|recovery| !recovery.incarnation_id.is_empty())
+                .map(|recovery| (recovery.incarnation_id.as_str(), 1)),
+        }
+    }
+
+    /// The one sink for a producer failure that is final for this
+    /// generation: the owner's lease loop then ends the durable route rather
+    /// than holding it for a takeover ([`TerminalProducerFailures`]).
+    ///
+    /// Only this node's own verdict counts. A failure while serving authority
+    /// is lost, or once the process drains (the ledger refuses it then), is
+    /// the node loss a takeover exists for, and is not recorded.
+    pub(super) fn record_terminal_producer_failure(&self) {
+        let (Some(context), Some((incarnation_id, owner_epoch))) = (
+            self.retirement_context.as_ref(),
+            self.durable_route_generation(),
+        ) else {
+            return;
+        };
+        if context.serving_authority.admit().is_none() {
+            return;
+        }
+        context
+            .terminal_producer_failures
+            .record(incarnation_id, owner_epoch);
     }
 
     pub(super) fn compatibility_producer_attempt(&self) -> u64 {
@@ -2249,34 +2539,23 @@ impl Session {
         >,
     ) -> Option<
         Result<
-            (
-                crate::playback_control::ControlDisposition,
-                u64,
-                crate::playback_control::ControlAction,
-                bool,
-                Option<crate::playback_control::PreparationDirective>,
-                crate::playback_control::ClientPlatform,
-                // What the viewer changed and what the device can do about
-                // it. A distinct type rather than a bare `bool`, which also
-                // removes any chance of transposing it with
-                // `acknowledged_end` at the tail of this tuple.
-                crate::playback_control::SelectionObservation,
-                i64,
-                u32,
-                u64,
-                &'static str,
-                bool,
-            ),
+            (crate::playback_control::RollingControlOutcome, bool),
             crate::playback_control::ControlStateError,
         >,
     > {
+        let metadata_bytes = request
+            .session_id
+            .len()
+            .checked_add(self.item_title.capacity())
+            .and_then(|bytes| bytes.checked_add(self.user_name.capacity()));
         let outcome = match self
             .control
-            .control_before(
+            .control_before_with_consumer(
                 request,
                 deadline_unix_ms,
                 terminal_admission,
                 preparation_admission,
+                metadata_bytes,
             )
             .await
         {
@@ -2288,24 +2567,9 @@ impl Session {
             && outcome.lease.demand.as_ref().is_some_and(|demand| {
                 demand.demand == crate::playback_control::PlaybackDemand::End
             });
-        let lease_state = outcome.lease.terminal.map_or(
-            "active",
-            crate::playback_control::RollingTerminalCause::status,
-        );
-        Some(Ok((
-            outcome.disposition,
-            outcome.accepted_sequence,
-            outcome.action,
-            outcome.action_suppressed,
-            outcome.preparation_directive,
-            outcome.platform,
-            outcome.selection,
-            outcome.lease.expires_at_unix_ms(),
-            outcome.lease.timeout_ms(),
-            outcome.flow_ticket,
-            lease_state,
-            acknowledged_end,
-        )))
+        // Move the WHOLE payload owner across this await boundary. A bare
+        // tuple of heap fields and a separately dropped guard loses ordering.
+        Some(Ok((outcome, acknowledged_end)))
     }
 
     /// Where this generation's session-relative zero sits on the durable
@@ -2852,6 +3116,68 @@ impl Session {
     /// so slow storage cannot block stop/replacement/control while an old
     /// playlist still cannot enter its successor's compatibility index.
     pub(super) async fn refresh_segments(&self) {
+        #[cfg(target_os = "linux")]
+        let _selected_refresh = if self.core_copy.lock().await.is_some() {
+            Some(self.core_copy_refresh_gate.lock().await)
+        } else {
+            None
+        };
+        self.refresh_segments_inner().await;
+    }
+
+    pub(super) fn observes_rolling_encoder(&self) -> bool {
+        self.method == crate::delivery::Method::Transcode
+            && !self.is_cached()
+            && self.upload.is_some()
+    }
+
+    fn verified_unpaced_startup_speed(
+        &self,
+        producer_attempt: u64,
+        lease: Option<&crate::playback_control::RollingLeaseSnapshot>,
+        now: Instant,
+    ) -> Option<f64> {
+        use plurx_core::process::observation::Metric;
+        use plurx_core::resource_observation::{ServiceUnit, WorkPhase};
+
+        let lease = lease?;
+        if lease.retired
+            || lease.terminal.is_some()
+            || lease.delivery.producer_attempt != producer_attempt
+            || lease.delivery.producer_exit.is_some()
+            || lease.delivery.published_segment.is_some()
+            || lease.delivery.first_media_committed_at.is_some()
+            || lease.producer_control.producer_media_published
+        {
+            return None;
+        }
+
+        // The publication clock is already held. Do not wait behind the
+        // inverse lock order used by replacement and response publication.
+        let _transition = self.child_transition.try_lock().ok()?;
+        if self.control.is_retired()
+            || self.replacing_child.load(Acquire)
+            || self.suspended.load(Acquire)
+            || self.playlist_published.load(Acquire)
+            || self.control.current_producer_attempt() != producer_attempt
+            || self.compatibility_producer_attempt() != producer_attempt
+        {
+            return None;
+        }
+
+        // The refresh can have committed a sample after the cycle began.
+        let service = self
+            .progress
+            .rolling_resource_service(producer_attempt, now.max(Instant::now()))?;
+        match (service.phase, service.unit, service.units_per_second) {
+            (WorkPhase::Producing, ServiceUnit::MediaMilliseconds, Metric::Known(rate)) => {
+                Some(rate as f64 / 1_000.0)
+            }
+            _ => None,
+        }
+    }
+
+    async fn refresh_segments_inner(&self) {
         let _ = self.refresh_scratch_bytes().await;
         // Actor admission deliberately precedes predecessor teardown. During
         // that interval the current attempt already names the successor while
@@ -2861,51 +3187,150 @@ impl Session {
         let Some(producer_attempt) = self.coherent_path_producer_attempt().await else {
             return;
         };
+        let service_flow_revision = self
+            .observes_rolling_encoder()
+            .then(|| self.progress.rolling_flow_revision(producer_attempt))
+            .flatten();
         // Capture the catalog generation before starting any storage work.
         // Capturing it after the playlist read gives an old read a new token
         // when another refresh lands during that read, allowing stale bytes
         // to overwrite the newer observation.
-        let previous = self.segments.lock().await.clone();
-        let base_revision = previous.revision;
+        #[cfg(target_os = "linux")]
+        let copy_output = self
+            .core_copy
+            .lock()
+            .await
+            .as_ref()
+            .map(|owner| owner.output());
+        #[cfg(target_os = "linux")]
+        if self.selected_core_copy && copy_output.is_none() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        let (base_revision, previous) = {
+            let current = self.segments.lock().await;
+            (
+                current.revision,
+                copy_output.is_none().then(|| current.clone()),
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (base_revision, previous) = {
+            let current = self.segments.lock().await;
+            (current.revision, Some(current.clone()))
+        };
         let pending_fetched_segment = self
             .control
             .snapshot()
             .await
             .and_then(|snapshot| snapshot.delivery.pending_fetched_segment);
-        let Ok(raw) = tokio::fs::read(self.directory().join("index.m3u8")).await else {
+        #[cfg(target_os = "linux")]
+        let charged_playlist = if let Some(output) = copy_output.as_ref() {
+            match output
+                .produced_playlist_buffer(Instant::now() + Duration::from_secs(5))
+                .await
+            {
+                Ok(value) => value,
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let legacy_playlist = if copy_output.is_none() {
+            tokio::fs::read(self.directory().join("index.m3u8"))
+                .await
+                .ok()
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let raw = charged_playlist.as_deref().or(legacy_playlist.as_deref());
+        #[cfg(not(target_os = "linux"))]
+        let legacy_playlist = tokio::fs::read(self.directory().join("index.m3u8"))
+            .await
+            .ok();
+        #[cfg(not(target_os = "linux"))]
+        let raw = legacy_playlist.as_deref();
+        let Some(raw) = raw else {
             return;
         };
         self.hooks.get().after_refresh_playlist_read().await;
+        #[cfg(target_os = "linux")]
+        let parsed = if copy_output.is_some() {
+            let text = match std::str::from_utf8(raw) {
+                Ok(text) => text,
+                Err(_) => return,
+            };
+            match parse_selected_copy_playlist(text,
+                plurx_core::adaptive_resources::runtime::copy_vod::CopyVodRequest::maximum_segment_names()) {
+                Ok(parsed) => parsed,
+                Err(_) => return,
+            }
+        } else {
+            parse_playlist(&String::from_utf8_lossy(raw))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let parsed = parse_playlist(&String::from_utf8_lossy(raw));
         let mut observed = SegmentIndex {
-            segs: parse_playlist(&String::from_utf8_lossy(&raw)),
+            segs: parsed,
             revision: 0,
         };
         // Preserve known sizes and visibility promises only when this observation agrees
         // with the snapshot it extends. A rewrite describes different files
         // even when it reused their names, so all of those sizes are measured
         // again.
-        let compatible_prefix =
-            previous
-                .segs
-                .iter()
-                .zip(&observed.segs)
-                .all(|(current, observed)| {
-                    current.index == observed.index
-                        && current.name == observed.name
-                        && current.start_ms == observed.start_ms
-                        && current.end_ms == observed.end_ms
-                });
-        if compatible_prefix {
-            for (observed, previous) in observed.segs.iter_mut().zip(&previous.segs) {
-                observed.bytes = previous.bytes;
-                observed.visibility = previous.visibility;
+        if let Some(previous) = previous.as_ref() {
+            let compatible_prefix =
+                previous
+                    .segs
+                    .iter()
+                    .zip(&observed.segs)
+                    .all(|(current, observed)| {
+                        current.index == observed.index
+                            && current.name == observed.name
+                            && current.start_ms == observed.start_ms
+                            && current.end_ms == observed.end_ms
+                    });
+            if compatible_prefix {
+                for (observed, previous) in observed.segs.iter_mut().zip(&previous.segs) {
+                    observed.bytes = previous.bytes;
+                    observed.visibility = previous.visibility;
+                }
             }
         }
+        #[cfg(target_os = "linux")]
+        let produced_lengths = if let Some(output) = copy_output.as_ref() {
+            match output.produced_segment_lengths().await {
+                Ok(lengths) => Some(lengths),
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
         for segment in observed
             .segs
             .iter_mut()
             .filter(|segment| segment.bytes == 0 && segment.visibility.is_advertised())
         {
+            #[cfg(target_os = "linux")]
+            if let Some(lengths) = produced_lengths.as_ref() {
+                if let Some(plurx_core::adaptive_resources::runtime::copy_vod::CopyFile::Segment(
+                    wanted,
+                )) =
+                    plurx_core::adaptive_resources::runtime::copy_vod::CopyFile::from_canonical_name(
+                        &segment.name,
+                    )
+                {
+                    if let Ok(found) = lengths.binary_search_by_key(&wanted, |(index, _)| *index) {
+                        segment.bytes = i64::try_from(lengths[found].1).unwrap_or(i64::MAX);
+                    }
+                }
+            } else if let Ok(meta) = tokio::fs::metadata(self.directory().join(&segment.name)).await
+            {
+                segment.bytes = meta.len() as i64;
+            }
+            #[cfg(not(target_os = "linux"))]
             if let Ok(meta) = tokio::fs::metadata(self.directory().join(&segment.name)).await {
                 segment.bytes = meta.len() as i64;
             }
@@ -2940,6 +3365,19 @@ impl Session {
                 // discarded read still has to add.
                 return;
             };
+            // The encoder's PutSink only exposes a playlist after its named
+            // objects commit. The measured prefix also needs positive file
+            // lengths under this same attempt and index revision.
+            if let Some(flow_revision) = service_flow_revision {
+                self.progress.note_rolling_segments(
+                    producer_attempt,
+                    flow_revision,
+                    &index,
+                    rebuilt,
+                    self.readrate > 0.0,
+                    Instant::now(),
+                );
+            }
             if rebuilt {
                 tracing::debug!(
                     target: "plurxd::transcode",
@@ -3083,6 +3521,21 @@ pub(super) async fn delivery_wedge_signature(session: &Session) -> bool {
     )
 }
 
+impl Session {
+    /// How this session reached this node. A takeover outranks the remote
+    /// START that created it: the successor exists because the original
+    /// owner stopped answering, which is the fact the page must say.
+    pub(super) fn placement(&self) -> SessionPlacement {
+        SessionPlacement {
+            placed_by_node_id: self.placed_by.get().cloned(),
+            taken_over_from: self
+                .takeover
+                .as_ref()
+                .map(|takeover| takeover.predecessor_node_id.clone()),
+        }
+    }
+}
+
 /// One live session as the activity page and the stats overlay see it.
 pub(super) async fn session_info(
     id: &str,
@@ -3091,9 +3544,51 @@ pub(super) async fn session_info(
     global_live_bytes: i64,
     global_ahead_bytes: i64,
 ) -> SessionInfo {
+    let owned = session_info_owned(
+        id,
+        s,
+        limits,
+        global_live_bytes,
+        global_ahead_bytes,
+        None,
+        None,
+        0,
+    )
+    .await
+    .expect("legacy status construction has no finite reservation to refuse");
+    debug_assert!(
+        owned.allocation.is_none(),
+        "legacy status must not discard a finite allocation"
+    );
+    owned.status
+}
+
+/// The status and its original role reservation move together. The slot is
+/// last so all owned strings are destroyed before its quota is returned.
+pub(super) struct OwnedSessionInfo {
+    pub(super) status: SessionInfo,
+    pub(super) allocation: Option<crate::playback_control::ActorPayloadAllocation>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn session_info_owned(
+    id: &str,
+    s: &Session,
+    limits: AheadLimits,
+    global_live_bytes: i64,
+    global_ahead_bytes: i64,
+    lease_source: Option<&crate::playback_control::RollingLeaseSnapshot>,
+    allocation: Option<crate::playback_control::ActorPayloadAllocation>,
+    moved_result_bytes: usize,
+) -> Result<OwnedSessionInfo, crate::playback_control::ControlStateError> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = moved_result_bytes;
     let observed_at = Instant::now();
-    let lease = s.control.snapshot().await;
-    let demand = lease.as_ref().and_then(|lease| lease.demand.as_ref());
+    let lease = match lease_source {
+        Some(lease) => Some(std::borrow::Cow::Borrowed(lease)),
+        None => s.control.snapshot().await.map(std::borrow::Cow::Owned),
+    };
+    let demand = lease.as_deref().and_then(|lease| lease.demand.as_ref());
     let media_origin_ms = (s.media_origin_seconds * 1_000.0).round() as i64;
     let ready_anchor_ms =
         demand.map(crate::playback_control::PlaybackDemandSnapshot::buffer_anchor_ms);
@@ -3104,7 +3599,7 @@ pub(super) async fn session_info(
         Some(range) => i64::try_from(range.payload_bytes().await).unwrap_or(i64::MAX),
         None => live_bytes,
     };
-    let (fetched_end_ms, published_end_ms) = delivery_frontier(s, lease.as_ref()).await;
+    let (fetched_end_ms, published_end_ms) = delivery_frontier(s, lease.as_deref()).await;
     let (
         ahead,
         first_retained_segment,
@@ -3112,7 +3607,6 @@ pub(super) async fn session_info(
         produced_end_ms,
         advertised_bytes,
         grace_bytes,
-        produced_segments,
     ) = {
         let index = s.segments.lock().await;
         (
@@ -3124,11 +3618,6 @@ pub(super) async fn session_info(
             index.produced_playable_end_ms(),
             index.advertised_bytes(),
             index.grace_bytes(),
-            index
-                .segs
-                .iter()
-                .map(|segment| (segment.start_ms, segment.bytes))
-                .collect::<Vec<_>>(),
         )
     };
     let (
@@ -3137,7 +3626,6 @@ pub(super) async fn session_info(
         last_segment_advanced_idle_ms,
         next_publication_in_ms,
         publication_deadline_remaining_ms,
-        staged_bytes,
         budget_anchor_sequence,
         allowed_end_ms,
         carried_surplus_ms,
@@ -3145,11 +3633,6 @@ pub(super) async fn session_info(
     ) = {
         let publication = s.publication.lock().await;
         let served_end_ms = publication.served.as_ref().map(|served| served.end_ms);
-        let staged_bytes = produced_segments
-            .iter()
-            .filter(|(start_ms, _)| *start_ms >= served_end_ms.unwrap_or(0))
-            .map(|(_, bytes)| *bytes)
-            .sum();
         (
             served_end_ms,
             publication.served.as_ref().map(|served| served.revision),
@@ -3169,7 +3652,6 @@ pub(super) async fn session_info(
                 i64::try_from(deadline.saturating_duration_since(observed_at).as_millis())
                     .unwrap_or(i64::MAX)
             }),
-            staged_bytes,
             publication.budget_anchor_sequence,
             publication.allowed_end_ms,
             publication
@@ -3179,22 +3661,35 @@ pub(super) async fn session_info(
             publication.demand_observation_age_ms,
         )
     };
+    // Both served boundary and revision above came from one publication
+    // borrow. Segment statistics were always an independent observation;
+    // summing their current scalar values avoids owning a heap snapshot or
+    // holding either lock while waiting for the other.
+    let staged_bytes = {
+        let index = s.segments.lock().await;
+        index
+            .segs
+            .iter()
+            .filter(|segment| segment.start_ms >= served_end_ms.unwrap_or(0))
+            .map(|segment| segment.bytes)
+            .sum()
+    };
     let idle_seconds = lease
-        .as_ref()
+        .as_deref()
         .map_or(SESSION_IDLE_SECS, |lease| lease.idle_for.as_secs());
     let last_request_kind = lease
-        .as_ref()
+        .as_deref()
         .map_or("control-unavailable", |lease| lease.last_renewal_kind);
-    let lease_mode = match lease.as_ref().map(|lease| lease.mode) {
+    let lease_mode = match lease.as_deref().map(|lease| lease.mode) {
         Some(crate::playback_control::RollingLeaseMode::Explicit) => "explicit",
         Some(crate::playback_control::RollingLeaseMode::Legacy) => "legacy",
         None => "unavailable",
     };
-    let lease_state = match lease.as_ref() {
+    let lease_state = match lease.as_deref() {
         Some(lease) => lease.terminal.map_or("active", |cause| cause.status()),
         None => "unavailable",
     };
-    let delivery = lease.as_ref().map(|lease| &lease.delivery);
+    let delivery = lease.as_deref().map(|lease| &lease.delivery);
     let control_demand = demand.map(|demand| match demand.demand {
         crate::playback_control::PlaybackDemand::Active => "active",
         crate::playback_control::PlaybackDemand::Hold => "hold",
@@ -3213,11 +3708,15 @@ pub(super) async fn session_info(
     let staged_publication_seconds = s
         .staged_publication_seconds(s.control.current_producer_attempt())
         .await;
-    let flow = lease.as_ref().map(|lease| {
+    let needs_native_fel_return = s
+        .needs_native_fel_return(s.control.current_producer_attempt())
+        .await;
+    let flow = lease.as_deref().map(|lease| {
         evaluate_flow(FlowInputs {
             physical_ahead: ahead,
             produced_end_ms,
             staged_publication_seconds,
+            needs_native_fel_return,
             startup_protected: lease.startup.protects_from_time_hold(),
             media_origin_ms,
             lease_mode: lease.mode,
@@ -3272,7 +3771,7 @@ pub(super) async fn session_info(
     } else {
         "unavailable"
     };
-    let actor_producer = lease.as_ref().map(|lease| &lease.producer_control);
+    let actor_producer = lease.as_deref().map(|lease| &lease.producer_control);
     let http_waits = s.http_waits.snapshot();
     let producer_state = if s.failed.load(Relaxed) {
         "failed"
@@ -3302,7 +3801,24 @@ pub(super) async fn session_info(
         }
     )
     .then(|| "Live copy uses the v1 identity converter".to_owned());
-    SessionInfo {
+    #[cfg(target_os = "linux")]
+    if let Some(allocation) = allocation.as_ref() {
+        let bytes = std::mem::size_of::<SessionInfo>()
+            .checked_add(moved_result_bytes)
+            .and_then(|value| value.checked_add(id.len()))
+            .and_then(|value| value.checked_add(s.item_title.capacity()))
+            .and_then(|value| value.checked_add(s.user_name.capacity()))
+            .and_then(|value| {
+                value.checked_add(lease.as_deref().map_or(Some(0), |lease| {
+                    lease.producer_control.requested_heap_bytes()
+                })?)
+            })
+            .expect("immutable preflight status layout");
+        allocation
+            .validate_actual(bytes)
+            .expect("accepted snapshot status exceeded pre-adoption consumer credit");
+    }
+    let status = SessionInfo {
         dolby_vision_refit: dv_refit_identity_reason
             .clone()
             .map(crate::transcode::RefitPlaybackReport::identity),
@@ -3324,16 +3840,16 @@ pub(super) async fn session_info(
         last_request: last_request_kind,
         lease_mode,
         lease_state,
-        lease_timeout_ms: lease.as_ref().map(|lease| lease.timeout_ms()),
-        startup_state: lease.as_ref().map(|lease| lease.startup.status()),
-        startup_remaining_ms: lease.as_ref().and_then(|lease| {
+        lease_timeout_ms: lease.as_deref().map(|lease| lease.timeout_ms()),
+        startup_state: lease.as_deref().map(|lease| lease.startup.status()),
+        startup_remaining_ms: lease.as_deref().and_then(|lease| {
             lease
                 .startup
                 .remaining
                 .map(|remaining| i64::try_from(remaining.as_millis()).unwrap_or(i64::MAX))
         }),
         presentation_progress_seen: lease
-            .as_ref()
+            .as_deref()
             .map(|lease| lease.startup.presentation_progress_seen),
         produced_end_ms,
         served_end_ms,
@@ -3358,13 +3874,13 @@ pub(super) async fn session_info(
         },
         rate_estimate_source,
         estimate_active_speed: recent_speed.or(cumulative_speed),
-        pause_grace_remaining_ms: lease.as_ref().and_then(|lease| {
+        pause_grace_remaining_ms: lease.as_deref().and_then(|lease| {
             lease
                 .pause_remaining
                 .map(|remaining| i64::try_from(remaining.as_millis()).unwrap_or(i64::MAX))
         }),
         retirement_reason: lease
-            .as_ref()
+            .as_deref()
             .and_then(|lease| lease.terminal.map(|cause| cause.status())),
         advertised_bytes,
         grace_bytes,
@@ -3387,7 +3903,7 @@ pub(super) async fn session_info(
         production_policy: flow.map_or("unavailable", |flow| flow.policy),
         production_ahead_seconds: flow.and_then(|flow| flow.production_ahead_seconds),
         production_target_seconds: flow.and_then(|flow| flow.production_target_seconds),
-        producer_control: lease.as_ref().map(|lease| lease.producer_control.clone()),
+        producer_control: lease.as_deref().map(|lease| lease.producer_control.clone()),
         producer_state,
         producer_attempt: Some(status_owner_attempt),
         playlist_ready: delivery.map(|delivery| delivery.playlist_ready),
@@ -3396,6 +3912,15 @@ pub(super) async fn session_info(
         pending_fetched_segment: delivery.and_then(|delivery| delivery.pending_fetched_segment),
         speed: cumulative_speed,
         recent_speed,
+        resource_service: (child_is_running
+            && lease
+                .as_deref()
+                .is_some_and(|lease| !lease.retired && lease.terminal.is_none()))
+        .then(|| {
+            s.progress
+                .rolling_resource_service(status_owner_attempt, Instant::now())
+        })
+        .flatten(),
         out_time_ms: delivery.and_then(|delivery| delivery.producer_out_time_ms),
         progress_idle_ms: delivery.map_or(-1, |delivery| delivery.producer_progress_idle_ms),
         producer_exit_success: producer_exit.as_ref().map(|exit| exit.success),
@@ -3404,7 +3929,7 @@ pub(super) async fn session_info(
         producer_exit_idle_ms: producer_exit.as_ref().map(|exit| exit.observed_idle_ms),
         published_end_ms,
         fetched_end_ms,
-        fetched_segment: lease.as_ref().map_or_else(
+        fetched_segment: lease.as_deref().map_or_else(
             || Some(s.high_segment.load(Relaxed)).filter(|index| *index >= 0),
             |lease| lease.delivery.fetched_segment,
         ),
@@ -3434,7 +3959,18 @@ pub(super) async fn session_info(
         readrate: s.readrate,
         suspended,
         suspend_count: s.suspend_count.load(Relaxed),
+        placement: s.placement(),
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(allocation) = allocation.as_ref() {
+        let actual = std::mem::size_of::<SessionInfo>()
+            .checked_add(moved_result_bytes)
+            .and_then(|value| value.checked_add(status.requested_heap_bytes()?));
+        allocation
+            .validate_actual(actual.ok_or(crate::playback_control::ControlStateError::Unavailable)?)
+            .expect("constructed Live status exceeded its exact source projection");
     }
+    Ok(OwnedSessionInfo { status, allocation })
 }
 
 pub(super) fn vod_delivery_session_info(info: crate::vodserve::VodDeliveryInfo) -> SessionInfo {
@@ -3508,6 +4044,7 @@ pub(super) fn vod_delivery_session_info(info: crate::vodserve::VodDeliveryInfo) 
         pending_fetched_segment: None,
         speed: None,
         recent_speed: None,
+        resource_service: None,
         out_time_ms: None,
         progress_idle_ms: 0,
         producer_exit_success: None,
@@ -3537,6 +4074,10 @@ pub(super) fn vod_delivery_session_info(info: crate::vodserve::VodDeliveryInfo) 
         readrate: 0.0,
         suspended: observation.is_some_and(|o| o.producer() == "held"),
         suspend_count: 0,
+        placement: SessionPlacement {
+            placed_by_node_id: info.placed_by_node_id,
+            taken_over_from: None,
+        },
     }
 }
 
@@ -3556,6 +4097,7 @@ mod activity_vod_tests {
                 render_state: Some("rendering".into()),
                 position_ms: Some(12000),
                 client_runway_ms: Some(3000),
+                policy_runway_ms: None,
                 control_age_ms: Some(99),
                 producer_state: Some("held".into()),
                 producer_hold: Some("ahead".into()),
@@ -3566,12 +4108,14 @@ mod activity_vod_tests {
             item_id: 2,
             item_title: "fixture".into(),
             user_name: "viewer".into(),
+            client: None,
             target_height: 720,
             started_unix: 1,
             idle_seconds: 0,
             delivered_bytes: 0,
             delivered_bps: None,
             delivered_idle_ms: 100,
+            placed_by_node_id: None,
         };
         let projected = vod_delivery_session_info(info);
         assert_eq!(projected.control_demand, Some("hold"));

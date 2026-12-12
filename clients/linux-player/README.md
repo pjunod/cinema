@@ -14,13 +14,27 @@ Install the package (see [Packaging](#packaging)), or run it from a checkout wit
 clients/linux-player/plurx-player 'plurx-player://play?server=http%3A%2F%2Fmedia1%3A8096&code=CODE'
 ```
 
-`man plurx-player` covers the options, the URL and the files below. `--mpv PATH` picks the mpv binary; otherwise it uses `/usr/bin/mpv` when executable, then `mpv` on `PATH`. `PLURX_PLAYER_MPV` selects an override when `--mpv` is absent. An old `/usr/lib/plurx-player/bin/mpv` is never selected implicitly. `--ca FILE` adds a CA for a server with a private certificate, because Python uses the system CA store rather than Chrome's; the path is remembered for that server.
+`man plurx-player` covers the options, the URL and the files below. `--mpv PATH` picks the mpv binary, followed by the `PLURX_PLAYER_MPV` environment override. By default the player uses the installed Cinema Jellyfin wrapper at `/usr/lib/plurx/cinema-jellyfin/mpv` when system mpv can load Cinema's FFmpeg libraries. If the wrapper is missing or incompatible, it tries `/usr/bin/mpv`, then `mpv` on `PATH`. `--ca FILE` adds a CA for a server with a private certificate. Python uses the system CA store, and the path is remembered for that server.
 
 The package (`debian/`, see below) installs the code under `/usr/lib/plurx-player`, the launcher as `/usr/bin/plurx-player`, and `plurx-player.desktop` with `MimeType=x-scheme-handler/plurx-player;`. dpkg's `update-desktop-database` trigger registers the scheme. There is deliberately no `xdg-mime` call in `postinst`: that runs as root and would edit root's associations, not the user's.
 
 ## mpv configuration
 
 The launcher runs mpv with `--config-dir=$XDG_CONFIG_HOME/plurx-player/mpv` (by default `~/.config/plurx-player/mpv`), so plurx Player has its own optional mpv configuration and never reads the general `~/.config/mpv`: a stray `vo=` or `tone-mapping=` there would silently defeat the closed-form mapping. The directory does not exist by default; an `mpv.conf`, `input.conf` or script placed there applies to plurx Player only. For a qualified renderer that implements them, Dolby Vision options belong there: `dv-brightness=absolute` maps for the panel's real luminance (Dolby's absolute rendering) instead of the default `relative`, which follows the desktop's HDR brightness setting; `dv-cm4-trims=no` / `dv-cm29-trims=no` turn off each family's creative trims. Cinema's bundled on-screen controls work without it (the launcher does not pass `--no-config`). The options the player depends on (`--vo=gpu-next --gpu-api=vulkan --hwdec=auto-safe --target-colorspace-hint=yes`, the IPC socket, `--idle=yes --keep-open=yes`) are on the command line, which mpv applies over any config file. `--ytdl=no` is always passed: the player only opens plurx URLs from an allowed server, and mpv's ytdl hook would otherwise run `yt-dlp` on anything else. mpv also starts without `LD_LIBRARY_PATH`, `LD_PRELOAD` or `LD_AUDIT`, which would otherwise override system library selection or inject code into it (see [Packaging](#packaging)).
+
+## Atmos on the ROG’s built-in speakers
+
+For direct playback, Cinema checks for a prepared object render of the selected
+E-AC-3 JOC or TrueHD Atmos track. The server binds the render to the exact
+source generation. Cinema selects it automatically when PipeWire reports the
+ROG's built-in speaker port and the tuned speaker sink is available. It can
+pin the tuned sink for this player while preserving the system default.
+
+The original track remains available. Cinema restores it when the speaker
+route changes. Missing or stale assets and playback through other devices
+use ordinary audio selection. The server expects completed stereo WAVE
+assets from the rog_audio `prepare-cinema-atmos` command in its runtime cache.
+This path uses direct playback with a matching zero-origin source timeline.
 
 ## Renderer qualification
 

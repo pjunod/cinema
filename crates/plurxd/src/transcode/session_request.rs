@@ -154,6 +154,8 @@ pub struct SessionInfo {
     /// behind a fast start, which is exactly the shape a session takes when
     /// its burst has ended and the encoder can't hold realtime.
     pub recent_speed: Option<f64>,
+    /// Attempt-bound progress from an actual producer's completed media.
+    pub resource_service: Option<plurx_core::resource_observation::ServiceObservation>,
     /// Content produced so far, in ms from this session's start offset.
     pub out_time_ms: Option<i64>,
     /// Wall time since ffmpeg's output timestamp last advanced. Unlike
@@ -223,6 +225,35 @@ pub struct SessionInfo {
     /// after resume so a flapping session cannot look healthy merely because
     /// the activity poll landed between transitions.
     pub suspend_count: u64,
+    /// How this session reached this node, for the Activity page's cluster
+    /// path. Process-private: the public `sessions` array never carries it.
+    #[serde(skip)]
+    pub placement: SessionPlacement,
+}
+
+/// How a session came to run on this node (CLUSTER-FEATURE-VISIBILITY.md,
+/// "Activity roles"). Neither field is set for a session this node accepted
+/// from a viewer and runs itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionPlacement {
+    /// The peer whose authenticated remote START created this session: the
+    /// node that placed the work here, which relays it to the viewer.
+    pub placed_by_node_id: Option<String>,
+    /// Set when this session continues an expired incarnation. The inner
+    /// value names the previous owner when the takeover recorded it.
+    pub taken_over_from: Option<Option<String>>,
+}
+
+impl SessionPlacement {
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn requested_heap_bytes(&self) -> usize {
+        self.placed_by_node_id.as_ref().map_or(0, String::capacity)
+            + self
+                .taken_over_from
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map_or(0, String::capacity)
+    }
 }
 
 /// The two honest shapes returned by `/hls/{session}/status`. Kept untagged so
@@ -266,6 +297,9 @@ pub(crate) struct SessionTakeoverStart {
     pub media_sequence: i64,
     pub discontinuity_sequence: i64,
     pub owner_epoch: i64,
+    /// The owner whose lease expired, when known. Observation only: the
+    /// Activity page says "taken over from" it; nothing fences on it.
+    pub predecessor_node_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -476,6 +510,9 @@ pub(crate) fn is_init_object(name: &str) -> bool {
 pub struct DeliveryCandidate {
     pub id: String,
     pub started_unix: i64,
+    /// The session's [`crate::delivery::client_label`], when its create
+    /// named one.
+    pub client: Option<&'static str>,
 }
 
 /// The durable identity a session reserves its recovery budget against.
@@ -506,6 +543,22 @@ pub struct SessionRecoveryIdentity {
     pub incarnation_id: String,
     /// The server-owned budget identity. Empty means no budget.
     pub recovery_epoch: String,
+}
+
+impl SessionRecoveryIdentity {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        self.principal
+            .requested_heap_bytes()?
+            .checked_add(self.incarnation_id.capacity())?
+            .checked_add(self.recovery_epoch.capacity())
+    }
 }
 
 pub(crate) fn principal_supersession_scope(
@@ -731,6 +784,11 @@ pub struct SessionRequest {
     /// Process-private, like the candidate context it stands in for.
     #[serde(skip)]
     pub(crate) accepted_processed_ask: Option<Box<super::ProcessedUpgradeAsk>>,
+    /// The accepted display has a targetable peak for a source that could
+    /// otherwise acquire generated HDR10+. The same decision follows the
+    /// session across worker dispatch and recovery. Older recipes omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hdr10plus_known_peak: bool,
     /// The viewer's per-playback output-retention choice from the HTTP
     /// create (`CreateOverrides::retain_output`). `Some(false)` means this
     /// playback queues no complete-output preparation and does no rolling
@@ -856,6 +914,33 @@ pub struct SessionRequest {
     pub transport: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_telemetry: Option<SourceTelemetry>,
+    /// The source object version (`fragment_index_cluster::inspect_source`)
+    /// this session's create fenced, pinned for speaker-sidecar eligibility
+    /// only: `/api/v1/hls/{session}/speaker-atmos` serves a render solely
+    /// while the current source still equals it. Absence never fails
+    /// playback; it only means the session has no speaker sidecar. Carried in
+    /// the durable recipe so a successor or remote owner binds the same pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) speaker_atmos_source: Option<String>,
+}
+
+/// The longest source object version a request may pin. Real versions are
+/// short `device:inode:generation`-style strings; the bound lets a rolling
+/// session reserve the pin's heap before the pin is bound.
+pub(crate) const SPEAKER_ATMOS_SOURCE_MAX_BYTES: usize = 256;
+
+/// What a speaker sidecar for one HLS session is bound to: the session's own
+/// file, its pinned source version, its selected source soundtrack and the
+/// achieved media origin its responses report as `media_origin_ms`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SpeakerAtmosSessionFacts {
+    pub(crate) file_id: i64,
+    pub(crate) source_version: String,
+    /// The soundtrack the session's producer resolved (0-based among the
+    /// file's audio streams). A session whose soundtrack is unknown has no
+    /// facts at all.
+    pub(crate) audio_index: i64,
+    pub(crate) media_origin_seconds: f64,
 }
 
 /// How long a retired presentation is kept readable after the exact viewer
@@ -928,6 +1013,27 @@ pub(crate) fn session_transport_is_valid(transport: &str) -> bool {
         && transport
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+}
+
+/// Whether a Dolby Vision conversion copy may start as native FEL split
+/// output. Planning, the worker and intent identity all ask this one question
+/// before the audio carrier is chosen, so a muxed soundtrack claim admitted
+/// at planning matches the route the worker takes.
+///
+/// `split_audio` is the normalized request value: HTTP reads omission as the
+/// client's split capability, and an explicit false is a split-capable
+/// client's muxed retry. Tokenless `hev1` clients keep the legacy admission
+/// rule, which does not consult the split flag.
+pub(crate) fn native_fel_eligible(
+    caps: &plurx_core::playback::DeviceCaps,
+    transport: Option<&str>,
+    automatic: bool,
+    split_audio: bool,
+) -> bool {
+    transport.filter(|value| session_transport_is_valid(value)) == Some("native")
+        && automatic
+        && (split_audio || !caps.plays_split_av())
+        && caps.accepts_in_band_hevc_hls()
 }
 
 /// The retired object promise, shared between the session and its cleanup
@@ -1078,6 +1184,12 @@ pub enum ReopenReason {
     Decode,
     Hold,
     Authority,
+    /// The client's audio output route changed and its canonical audio claim
+    /// no longer matches the incumbent's. Not a failure: the successor carries
+    /// the new claim, keeps position and track, and the incumbent retires only
+    /// after it starts. Staleness is fenced by the predecessor CAS every
+    /// activation and every prepared commit already performs.
+    Route,
 }
 
 impl ReopenReason {
@@ -1089,6 +1201,7 @@ impl ReopenReason {
             Self::Decode => "decode",
             Self::Hold => "hold",
             Self::Authority => "authority",
+            Self::Route => "route",
         }
     }
 }
@@ -1102,6 +1215,11 @@ pub(super) struct CopySessionOptions {
     pub(super) convert_dolby_vision: bool,
     /// See `SessionKind::Copy::dual_layer_as_copied`.
     pub(super) dual_layer_as_copied: bool,
+    /// The stripped copy should carry the title's generated HDR10+: the
+    /// request's display reported no peak to target
+    /// (`hdr10plus_copy_serving::wants_generated`). The start still needs a
+    /// current scan and a proved clock before it carries it.
+    pub(super) hdr10plus_generated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1127,6 +1245,52 @@ impl SessionKind {
 }
 
 impl SessionRequest {
+    pub(crate) fn native_fel_split_requested(&self) -> bool {
+        self.candidate_context
+            .as_deref()
+            .and_then(|context| context.canonical_caps.as_ref())
+            .is_some_and(|caps| {
+                native_fel_eligible(
+                    caps,
+                    self.transport.as_deref(),
+                    self.automatic,
+                    self.split_audio,
+                )
+            })
+    }
+
+    /// The browser's HLS decoder and display capabilities for a PQ video
+    /// replacement. The caller checks the requested or issued split layout.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hlsjs_hdr10_split_capable(&self) -> bool {
+        use plurx_core::playback::Transfer;
+
+        let caps = self
+            .candidate_context
+            .as_ref()
+            .and_then(|context| context.canonical_caps.as_ref())
+            .or_else(|| {
+                self.accepted_processed_ask
+                    .as_ref()
+                    .and_then(|ask| ask.canonical_caps.as_ref())
+            });
+        self.transport.as_deref() == Some("hlsjs")
+            && caps.is_some_and(|caps| {
+                caps.plays_split_av()
+                    && caps.display.as_ref().is_some_and(|display| display.hdr)
+                    && caps.audio.iter().any(|codec| codec == "aac")
+                    && caps
+                        .hls_hevc_sample_entries
+                        .as_ref()
+                        .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+                    && caps.video.iter().any(|video| {
+                        video.codec == "hevc"
+                            && video.profiles.iter().any(|profile| profile == "main10")
+                            && video.present.contains(&Transfer::Pq)
+                    })
+            })
+    }
+
     /// Negotiate a private split attempt for a fresh finite VOD request.
     pub(crate) fn prepare_vod_copy_layout(&mut self) {
         self.vod_copy_layout = if self.split_audio
@@ -1145,6 +1309,51 @@ impl SessionRequest {
         } else {
             None
         };
+    }
+
+    /// Freeze the rolling worker's actual layout, route, and audio for recovery.
+    pub(crate) fn seal_rolling_delivery(
+        &mut self,
+        layout: RollingHlsLayout,
+        kind: SessionKind,
+        audio: Option<plurx_core::playback::audio::AudioDelivery>,
+    ) {
+        self.rolling_hls_layout = Some(layout);
+        self.vod_only = false;
+        self.kind = kind;
+        self.audio_delivery = audio;
+        if matches!(kind, SessionKind::Transcode { .. }) {
+            self.discard_muxed_audio();
+        }
+    }
+
+    /// The presentation this session actually delivers.
+    ///
+    /// A VOD request whose prerequisite was refused falls back to the rolling
+    /// engine and keeps `presentation = Vod`; `seal_rolling_delivery` marks it
+    /// with its `rolling_hls_layout`. Anything that must keep a session on the
+    /// engine it is playing from (a prepared successor, a takeover) reads the
+    /// delivery here, where a sealed layout is rolling, not the request.
+    pub(crate) fn delivery_presentation(&self) -> Presentation {
+        if self.rolling_hls_layout.is_some() {
+            Presentation::Live
+        } else {
+            self.presentation
+        }
+    }
+
+    pub(crate) fn discard_muxed_audio(&mut self) {
+        self.audio_claim = self
+            .audio_claim
+            .take()
+            .and_then(plurx_core::playback::audio::AudioClaim::without_muxed_copy);
+        if self
+            .audio_delivery
+            .as_ref()
+            .is_some_and(|audio| audio.muxed_fmp4_copy_codec().is_some())
+        {
+            self.audio_delivery = None;
+        }
     }
 
     pub(crate) fn vod_copy_layout_valid(&self) -> bool {
@@ -1284,7 +1493,11 @@ impl SessionRequest {
     /// For an Auto transcode the numeric height is excluded on purpose: a
     /// network-prior refresh between transport attempts may recompute it, but
     /// the same `request_id` must still recover the first persisted answer.
-    pub(super) fn intent_fingerprint_with_user_scope(&self, user_name: Option<&str>) -> String {
+    fn intent_fingerprint_with_user_scope(
+        &self,
+        user_name: Option<&str>,
+        audio_index: Option<i64>,
+    ) -> String {
         let kind = match self.kind {
             SessionKind::Transcode { height: _ }
                 if self.automatic && self.continuous_media.is_none() =>
@@ -1321,6 +1534,11 @@ impl SessionRequest {
         // did — a replay in flight across a deploy still recovers its session.
         let kind = if self.hdr10 {
             format!("{kind}+hdr10")
+        } else {
+            kind
+        };
+        let kind = if self.hdr10plus_known_peak {
+            format!("{kind}+hdr10plus-known-peak-v1")
         } else {
             kind
         };
@@ -1393,7 +1611,7 @@ impl SessionRequest {
             u8::from(self.automatic),
             kind,
             format!("{:.3}", self.start_seconds),
-            self.audio_index,
+            audio_index,
             self.subtitle_burn,
             self.audio_offset_ms,
             self.previous_session_id,
@@ -1407,7 +1625,7 @@ impl SessionRequest {
     }
 
     pub(super) fn intent_fingerprint(&self, user_name: &str) -> String {
-        self.intent_fingerprint_with_user_scope(Some(user_name))
+        self.intent_fingerprint_with_user_scope(Some(user_name), self.audio_index)
     }
 
     /// Fixed-width durable identity used by the replicated session claim.
@@ -1420,7 +1638,30 @@ impl SessionRequest {
         &self,
         principal: &plurx_core::playback_principal::PlaybackPrincipal,
     ) -> String {
-        let intent = self.intent_fingerprint_with_user_scope(None);
+        self.hash_durable_intent(
+            principal,
+            self.intent_fingerprint_with_user_scope(None, self.audio_index),
+        )
+    }
+
+    pub(crate) fn durable_intent_fingerprint_with_muxed_audio(
+        &self,
+        principal: &plurx_core::playback_principal::PlaybackPrincipal,
+        requested_audio: Option<i64>,
+        authority: &serde_json::Value,
+    ) -> String {
+        let intent = self.intent_fingerprint_with_user_scope(None, requested_audio);
+        self.hash_durable_intent(
+            principal,
+            serde_json::json!([intent, "muxed-hls-audio-v1", authority]).to_string(),
+        )
+    }
+
+    fn hash_durable_intent(
+        &self,
+        principal: &plurx_core::playback_principal::PlaybackPrincipal,
+        intent: String,
+    ) -> String {
         // Keep local hashes byte-for-byte stable across the ownership upgrade.
         let durable = match principal {
             plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id } => {
@@ -1495,6 +1736,13 @@ pub struct StartInfo {
     /// (`Some(true)`) or only the base reshaping (`Some(false)`); `None` when
     /// no processing plan was selected or this node does not hold it.
     pub(crate) processed_fel: Option<bool>,
+    /// The delivered encoding writes the source's HDR10+ messages into its
+    /// pictures (`vodencode::Encoding::hdr10plus`). False for every copy and
+    /// every encoding that does not.
+    pub(crate) hdr10plus_carried: bool,
+    /// The delivered encoding writes HDR10+ plurx generated from the title's
+    /// Dolby Vision scan (`vodencode::Encoding::hdr10plus_generated`).
+    pub(crate) hdr10plus_generated: bool,
     /// The request was dispatched with a processed Auto candidate that could
     /// not be consumed, and this session serves the ordinary request it
     /// enhanced instead; the reason, for the create's plan notes.
@@ -1537,6 +1785,622 @@ pub struct StartInfo {
     /// session. A finished transcode-cache hit is seekable VOD to the client
     /// but still belongs to the 60-second rolling registry.
     pub control_lease_timeout_ms: u32,
+}
+
+/// Requested-capacity projection of one retained request. Every struct is
+/// destructured without `..`, so adding an owned field fails to compile until
+/// it is measured here. Boxed payloads count the boxed value and its own
+/// heap. An `Arc` pointee is counted whole, inline value plus the two Arc
+/// counters, as the finite session counts its media file and a selected
+/// candidate counts its planning snapshot: the holder may be the pointee's
+/// only owner, so a shared alias is charged conservatively rather than
+/// assumed paid elsewhere.
+///
+/// Pinned Rust 1.97.1 `ArcInner` is two pointer-sized counters followed by
+/// `T`, padded to its alignment, as `playback_control::arc_requested_layout`
+/// computes on Linux; this every-platform copy keeps the projection portable.
+fn requested_arc_bytes<T>() -> Option<usize> {
+    std::alloc::Layout::new::<[std::sync::atomic::AtomicUsize; 2]>()
+        .extend(std::alloc::Layout::new::<T>())
+        .ok()
+        .map(|(layout, _)| layout.pad_to_align().size())
+}
+
+/// The same pinned Rust 1.97.1 BTreeMap (B=6) node bound the planning
+/// snapshot projection uses: entries+1 maximally sized nodes of 11 slots and
+/// 12 child pointers. An empty set has no node allocation.
+fn requested_btree_set_bytes<T>(values: &std::collections::BTreeSet<T>) -> Option<usize> {
+    if values.is_empty() {
+        return Some(0);
+    }
+    let node = std::mem::size_of::<T>()
+        .checked_mul(11)?
+        .checked_add(16 * std::mem::size_of::<usize>())?;
+    values.len().checked_add(1)?.checked_mul(node)
+}
+
+fn requested_vec_capacity_bytes<T>(values: &Vec<T>) -> Option<usize> {
+    values.capacity().checked_mul(std::mem::size_of::<T>())
+}
+
+fn requested_optional_string_bytes(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::capacity)
+}
+
+fn quality_candidate_heap_bytes(
+    candidate: &plurx_core::playback::candidate::QualityCandidate,
+) -> usize {
+    let plurx_core::playback::candidate::QualityCandidate {
+        id: _,
+        recipe_digest: _,
+        route: _,
+        planned_codec,
+        processed_dv: _,
+        normalized_geometry: _,
+        width: _,
+        height: _,
+        target_height: _,
+        average_bps: _,
+        peak_bps: _,
+        grade: _,
+        decoder_compatible: _,
+        complete_cache: _,
+        sustainable: _,
+    } = candidate;
+    requested_optional_string_bytes(planned_codec)
+}
+
+fn planning_binding_heap_bytes(binding: &crate::media_pool::PlanningBinding) -> usize {
+    let crate::media_pool::PlanningBinding {
+        generation: _,
+        source_digest,
+    } = binding;
+    source_digest.capacity()
+}
+
+fn pending_fel_qualification_heap_bytes(pending: &super::PendingFelQualification) -> Option<usize> {
+    let super::PendingFelQualification {
+        file_id: _,
+        settings_generation: _,
+        source_object_version,
+        request,
+    } = pending;
+    let plurx_core::transcode::dv_fel_qualification::FelRecipeRequest {
+        identity,
+        backend_identity,
+        source_size: _,
+        source_mtime: _,
+        envelope: _,
+        output: _,
+        recipe_version: _,
+    } = request;
+    source_object_version
+        .capacity()
+        .checked_add(identity.capacity())?
+        .checked_add(backend_identity.capacity())
+}
+
+fn dv_row_facts_heap_bytes(
+    facts: &plurx_core::playback::dv_provenance::DvRowFacts,
+) -> Option<usize> {
+    let plurx_core::playback::dv_provenance::DvRowFacts {
+        levels,
+        title_peak_nits: _,
+        title_fits_nits: _,
+    } = facts;
+    match levels {
+        Some(plurx_core::scan::dv_levels::DvTitleLevels {
+            levels,
+            untyped,
+            cm_v40: _,
+        }) => requested_btree_set_bytes(levels)?.checked_add(requested_btree_set_bytes(untyped)?),
+        None => Some(0),
+    }
+}
+
+/// `DvDisplayTarget` keeps private fields, so it cannot be destructured
+/// here; it is `Copy` and therefore owns no heap. This fails to compile if it
+/// ever stops being `Copy`.
+const _: fn() = || {
+    fn copy<T: Copy>() {}
+    copy::<plurx_core::transcode::dv_processing::DvDisplayTarget>();
+};
+
+fn continuous_family_heap_bytes(
+    family: &plurx_core::store::ContinuousFamilyDescription,
+) -> Option<usize> {
+    let plurx_core::store::ContinuousFamilyDescription {
+        version: _,
+        family_revision: _,
+        family_id,
+        mode,
+        master,
+        video,
+        audio,
+    } = family;
+    let mut bytes = family_id
+        .capacity()
+        .checked_add(mode.capacity())?
+        .checked_add(master.capacity())?
+        .checked_add(requested_vec_capacity_bytes(video)?)?;
+    for row in video {
+        let plurx_core::store::ContinuousVideoDescription {
+            candidate_id: _,
+            rendition_id,
+            init_id,
+            width: _,
+            height: _,
+            codec,
+            timescale: _,
+            frame_ticks: _,
+            segment_ticks: _,
+            peak_bps: _,
+            playlist,
+        } = row;
+        bytes = bytes
+            .checked_add(rendition_id.capacity())?
+            .checked_add(init_id.capacity())?
+            .checked_add(codec.capacity())?
+            .checked_add(playlist.capacity())?;
+    }
+    if let Some(plurx_core::store::ContinuousAudioDescription {
+        rendition_id,
+        init_id,
+        codec,
+        channels: _,
+        timescale: _,
+        peak_bps: _,
+        playlist,
+    }) = audio
+    {
+        bytes = bytes
+            .checked_add(rendition_id.capacity())?
+            .checked_add(init_id.capacity())?
+            .checked_add(codec.capacity())?
+            .checked_add(playlist.capacity())?;
+    }
+    Some(bytes)
+}
+
+pub(crate) fn vod_copy_layout_heap_bytes(layout: &VodCopyLayout) -> Option<usize> {
+    fn soundtrack_heap_bytes(
+        soundtrack: &plurx_core::transcode::VodSoundtrackIdentity,
+    ) -> Option<usize> {
+        let plurx_core::transcode::VodSoundtrackIdentity {
+            source_index: _,
+            rendition_id,
+            init_id,
+            source_copy: _,
+            prepared_truehd,
+        } = soundtrack;
+        rendition_id
+            .capacity()
+            .checked_add(init_id.capacity())?
+            .checked_add(prepared_truehd.as_ref().map_or(0, String::capacity))
+    }
+
+    match layout {
+        VodCopyLayout::PendingV1
+        | VodCopyLayout::Muxed
+        | VodCopyLayout::PendingEncodedV1
+        | VodCopyLayout::EncodedMuxed => Some(0),
+        VodCopyLayout::EncodedSplitV1 {
+            producer_id,
+            video_rendition_id,
+            video_init_id,
+            soundtrack,
+        } => producer_id
+            .capacity()
+            .checked_add(video_rendition_id.capacity())?
+            .checked_add(video_init_id.capacity())?
+            .checked_add(soundtrack_heap_bytes(soundtrack)?),
+        VodCopyLayout::SplitV1 { video, soundtracks } => {
+            let plurx_core::transcode::VodSplitVideoIdentity {
+                rendition_id,
+                index_key,
+            } = video;
+            let mut bytes = rendition_id
+                .capacity()
+                .checked_add(requested_optional_string_bytes(index_key))?
+                .checked_add(requested_vec_capacity_bytes(soundtracks)?)?;
+            for soundtrack in soundtracks {
+                bytes = bytes.checked_add(soundtrack_heap_bytes(soundtrack)?)?;
+            }
+            Some(bytes)
+        }
+    }
+}
+
+pub(crate) fn rolling_hls_layout_heap_bytes(layout: &RollingHlsLayout) -> Option<usize> {
+    match layout {
+        RollingHlsLayout::FragmentedMuxedV1 => Some(0),
+        RollingHlsLayout::SplitV1 {
+            video,
+            audio,
+            audio_index: _,
+        } => video.capacity().checked_add(audio.capacity()),
+    }
+}
+
+fn measured_output_heap_bytes(
+    output: &crate::vodserve::retained::MeasuredCandidateOutput,
+) -> Option<usize> {
+    let crate::vodserve::retained::MeasuredCandidateOutput {
+        candidate_id: _,
+        recipe_digest: _,
+        route: _,
+        artifact_id,
+        output_identity,
+        qualification: _,
+        average_bps: _,
+        peak_bps: _,
+    } = output;
+    artifact_id
+        .capacity()
+        .checked_add(output_identity.capacity())
+}
+
+fn quality_catalog_result_heap_bytes(
+    catalog: &crate::media_pool::QualityCatalogResult,
+) -> Option<usize> {
+    let crate::media_pool::QualityCatalogResult {
+        candidates,
+        authority_refused: _,
+        complete: _,
+        causes,
+        local_measurements,
+    } = catalog;
+    let mut bytes = requested_vec_capacity_bytes(candidates)?
+        .checked_add(requested_vec_capacity_bytes(causes)?)?;
+    for row in candidates {
+        let crate::media_pool::WorkerQualityCandidate {
+            node_id,
+            candidate,
+            binding,
+            partial: _,
+            dispatch_supported: _,
+        } = row;
+        bytes = bytes
+            .checked_add(node_id.capacity())?
+            .checked_add(quality_candidate_heap_bytes(candidate))?
+            .checked_add(binding.as_ref().map_or(0, planning_binding_heap_bytes))?;
+    }
+    for cause in causes {
+        if let crate::media_pool::CatalogCause::RequestInvalid(
+            crate::media_pool::CatalogValidationError {
+                clause,
+                observed: _,
+                limit: _,
+            },
+        ) = cause
+        {
+            bytes = bytes.checked_add(clause.capacity())?;
+        }
+    }
+    if let Some(crate::media_pool::LocalCatalogMeasurements {
+        binding,
+        outputs,
+        create_receipts,
+    }) = local_measurements
+    {
+        bytes = bytes
+            .checked_add(planning_binding_heap_bytes(binding))?
+            .checked_add(requested_vec_capacity_bytes(outputs)?)?;
+        for output in outputs {
+            bytes = bytes.checked_add(measured_output_heap_bytes(output)?)?;
+        }
+        if let Some(crate::media_pool::CreateReceiptMeasurements {
+            audio_index: _,
+            audio_offset_ms: _,
+            subtitle_burn: _,
+            copy_contract: _,
+            copy_matches_default: _,
+            outputs,
+        }) = create_receipts
+        {
+            bytes = bytes.checked_add(requested_vec_capacity_bytes(outputs)?)?;
+            for row in outputs {
+                let crate::vodserve::retained::CatalogMeasuredOutput {
+                    audio_identity,
+                    canonical_audio: _,
+                    output,
+                } = row;
+                bytes = bytes
+                    .checked_add(audio_identity.capacity())?
+                    .checked_add(measured_output_heap_bytes(output)?)?;
+            }
+        }
+    }
+    Some(bytes)
+}
+
+/// The retained planning snapshot's own projection lives in the Linux-only
+/// adaptive attempt module, as do this request projection's only consumers.
+fn planning_snapshot_heap_bytes(
+    snapshot: &std::sync::Arc<plurx_core::store::PlaybackPlanningSnapshot>,
+) -> Option<usize> {
+    let inline = requested_arc_bytes::<plurx_core::store::PlaybackPlanningSnapshot>()?;
+    #[cfg(target_os = "linux")]
+    {
+        inline.checked_add(
+            crate::transcode::TranscodeManager::selected_planning_snapshot_heap_bytes(snapshot)?,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (inline, snapshot);
+        None
+    }
+}
+
+fn audio_heap_bytes(
+    claim: &Option<plurx_core::playback::audio::AudioClaim>,
+    delivery: &Option<plurx_core::playback::audio::AudioDelivery>,
+) -> Option<usize> {
+    let claim = match claim {
+        Some(claim) => claim.requested_heap_bytes()?,
+        None => 0,
+    };
+    let delivery = match delivery {
+        Some(delivery) => delivery.requested_heap_bytes()?,
+        None => 0,
+    };
+    claim.checked_add(delivery)
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The finite session record that charges a parked child's request is Linux-only; keep this portable projection compiled and tested on every platform."
+    )
+)]
+impl SessionRequest {
+    /// Requested heap capacity this request owns beyond its inline value:
+    /// strings, vectors, boxed payloads and the Arc-shared catalog, walked
+    /// recursively. `None` is an overflow or an unmeasurable nested value;
+    /// a caller charging it must refuse rather than undercount.
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        // No `..`: adding any field forces this inventory to be reviewed.
+        let SessionRequest {
+            continuous_media,
+            quality_catalog,
+            candidate_context,
+            accepted_processed_ask,
+            hdr10plus_known_peak: _,
+            retain_output: _,
+            dv_refit_digest,
+            vod_only: _,
+            passive_vod: _,
+            finite_bitrate_limit_bps: _,
+            file_id: _,
+            playback_id,
+            request_id,
+            control_sequence: _,
+            automatic: _,
+            previous_session_id,
+            reopen_reason: _,
+            kind: _,
+            start_seconds: _,
+            audio_index: _,
+            audio_delivery,
+            audio_claim,
+            subtitle_burn: _,
+            audio_offset_ms: _,
+            split_audio: _,
+            vod_copy_layout,
+            rolling_hls_layout,
+            hdr10: _,
+            dv_processing_destination: _,
+            presentation: _,
+            block_budget_secs: _,
+            transport,
+            source_telemetry: _,
+            speaker_atmos_source,
+        } = self;
+        let mut bytes = playback_id
+            .capacity()
+            .checked_add(requested_optional_string_bytes(dv_refit_digest))?
+            .checked_add(requested_optional_string_bytes(request_id))?
+            .checked_add(requested_optional_string_bytes(previous_session_id))?
+            .checked_add(requested_optional_string_bytes(transport))?
+            .checked_add(requested_optional_string_bytes(speaker_atmos_source))?
+            .checked_add(audio_heap_bytes(audio_claim, audio_delivery)?)?;
+        if let Some(layout) = vod_copy_layout {
+            bytes = bytes.checked_add(vod_copy_layout_heap_bytes(layout)?)?;
+        }
+        if let Some(layout) = rolling_hls_layout {
+            bytes = bytes.checked_add(rolling_hls_layout_heap_bytes(layout)?)?;
+        }
+        if let Some(media) = continuous_media {
+            bytes = bytes
+                .checked_add(std::mem::size_of::<ContinuousMediaRequest>())?
+                .checked_add(media.requested_heap_bytes()?)?;
+        }
+        if let Some(catalog) = quality_catalog {
+            bytes = bytes
+                .checked_add(requested_arc_bytes::<
+                    crate::media_pool::QualityCatalogResult,
+                >()?)?
+                .checked_add(quality_catalog_result_heap_bytes(catalog)?)?;
+        }
+        if let Some(context) = candidate_context {
+            bytes = bytes
+                .checked_add(std::mem::size_of::<CandidateExecutionContext>())?
+                .checked_add(context.requested_heap_bytes()?)?;
+        }
+        if let Some(ask) = accepted_processed_ask {
+            bytes = bytes
+                .checked_add(std::mem::size_of::<super::ProcessedUpgradeAsk>())?
+                .checked_add(ask.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The finite session record that charges a parked child's request is Linux-only; keep this portable projection compiled and tested on every platform."
+    )
+)]
+impl ContinuousMediaRequest {
+    /// Requested heap capacity beyond the inline value; see
+    /// [`SessionRequest::requested_heap_bytes`].
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let ContinuousMediaRequest {
+            version: _,
+            controlled: _,
+            family_generation,
+            role: _,
+            autonomous_companion: _,
+            companion_catalog,
+            family_descriptor,
+            companion_context,
+        } = self;
+        let mut bytes = family_generation.capacity();
+        if let Some(candidate) = companion_catalog {
+            bytes = bytes
+                .checked_add(std::mem::size_of::<
+                    plurx_core::playback::candidate::QualityCandidate,
+                >())?
+                .checked_add(quality_candidate_heap_bytes(candidate))?;
+        }
+        if let Some(family) = family_descriptor {
+            bytes = bytes.checked_add(continuous_family_heap_bytes(family)?)?;
+        }
+        if let Some(companion) = companion_context {
+            let ContinuousCompanionContext {
+                height: _,
+                candidate,
+            } = &**companion;
+            bytes = bytes
+                .checked_add(std::mem::size_of::<ContinuousCompanionContext>())?
+                .checked_add(candidate.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The finite session record that charges a parked child's request is Linux-only; keep this portable projection compiled and tested on every platform."
+    )
+)]
+impl CandidateExecutionContext {
+    /// Requested heap capacity beyond the inline value; see
+    /// [`SessionRequest::requested_heap_bytes`].
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let CandidateExecutionContext {
+            required_fel_qualification,
+            catalog_query,
+            ordinary_request,
+            retained_output,
+            display_target: _,
+            display_target_note,
+            dv_row_facts,
+            canonical_caps,
+            selected_candidate,
+            planning_binding,
+            planning_snapshot,
+            owner_node_id,
+            candidate_id: _,
+            recipe_digest: _,
+            normalized_geometry: _,
+            grade: _,
+            profile: _,
+        } = self;
+        let mut bytes = requested_optional_string_bytes(display_target_note)
+            .checked_add(requested_optional_string_bytes(owner_node_id))?
+            .checked_add(quality_candidate_heap_bytes(selected_candidate))?
+            .checked_add(
+                planning_binding
+                    .as_ref()
+                    .map_or(0, planning_binding_heap_bytes),
+            )?;
+        if let Some(pending) = required_fel_qualification {
+            bytes = bytes.checked_add(pending_fel_qualification_heap_bytes(pending)?)?;
+        }
+        if let Some(query) = catalog_query {
+            bytes = bytes.checked_add(query.requested_heap_bytes()?)?;
+        }
+        if let Some(request) = ordinary_request {
+            bytes = bytes
+                .checked_add(std::mem::size_of::<SessionRequest>())?
+                .checked_add(request.requested_heap_bytes()?)?;
+        }
+        if let Some(super::RetainedOutputFacts {
+            artifact_id,
+            output_identity,
+            average_bps: _,
+            peak_bps: _,
+        }) = retained_output
+        {
+            bytes = bytes
+                .checked_add(artifact_id.capacity())?
+                .checked_add(output_identity.capacity())?;
+        }
+        if let Some(facts) = dv_row_facts {
+            bytes = bytes.checked_add(dv_row_facts_heap_bytes(facts)?)?;
+        }
+        if let Some(caps) = canonical_caps {
+            bytes = bytes.checked_add(
+                crate::media_sessions::selected_finite_device_caps_heap_bytes(caps)?,
+            )?;
+        }
+        if let Some(snapshot) = planning_snapshot {
+            bytes = bytes.checked_add(planning_snapshot_heap_bytes(snapshot)?)?;
+        }
+        Some(bytes)
+    }
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The finite session record that charges a parked child's request is Linux-only; keep this portable projection compiled and tested on every platform."
+    )
+)]
+impl super::ProcessedUpgradeAsk {
+    /// Requested heap capacity beyond the inline value; see
+    /// [`SessionRequest::requested_heap_bytes`].
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let super::ProcessedUpgradeAsk {
+            canonical_caps,
+            target_height: _,
+            grade: _,
+            names_processed: _,
+            route: _,
+            average_bps: _,
+            peak_bps: _,
+            recipe_digest: _,
+            required_fel_qualification,
+            catalog_query,
+            display_target: _,
+            display_target_note,
+            dv_row_facts,
+        } = self;
+        let mut bytes = requested_optional_string_bytes(display_target_note);
+        if let Some(caps) = canonical_caps {
+            bytes = bytes.checked_add(
+                crate::media_sessions::selected_finite_device_caps_heap_bytes(caps)?,
+            )?;
+        }
+        if let Some(pending) = required_fel_qualification {
+            bytes = bytes.checked_add(pending_fel_qualification_heap_bytes(pending)?)?;
+        }
+        if let Some(query) = catalog_query {
+            bytes = bytes.checked_add(query.requested_heap_bytes()?)?;
+        }
+        if let Some(facts) = dv_row_facts {
+            bytes = bytes.checked_add(dv_row_facts_heap_bytes(facts)?)?;
+        }
+        Some(bytes)
+    }
 }
 
 #[cfg(test)]
@@ -1736,5 +2600,178 @@ mod prepared_candidate_tests {
             "{error}"
         );
         assert!(manager.active_session_ids().await.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod requested_heap_tests {
+    use super::*;
+
+    fn bare_request() -> SessionRequest {
+        let mut request: SessionRequest = serde_json::from_value(serde_json::json!({
+            "file_id":1,"playback_id":"parked","automatic":true,
+            "kind":{"kind":"transcode","height":72},"start_seconds":0.0,
+            "audio_offset_ms":0,"hdr10":false,"presentation":"vod"
+        }))
+        .expect("bare request");
+        request.playback_id.shrink_to_fit();
+        request
+    }
+
+    /// A parked child's retained request is charged for every boxed and
+    /// shared payload it owns, not only its own strings.
+    #[test]
+    fn session_request_heap_counts_boxed_and_shared_payloads() {
+        let mut request = bare_request();
+        assert_eq!(
+            request.requested_heap_bytes(),
+            Some(request.playback_id.capacity())
+        );
+        let base = request.requested_heap_bytes().expect("bare bytes");
+
+        request.speaker_atmos_source = Some(String::with_capacity(40));
+        assert_eq!(request.requested_heap_bytes(), Some(base + 40));
+        request.speaker_atmos_source = None;
+
+        let mut soundtracks = Vec::with_capacity(2);
+        soundtracks.push(VodSoundtrackIdentity {
+            source_index: 0,
+            rendition_id: String::with_capacity(16),
+            init_id: String::with_capacity(24),
+            source_copy: false,
+            prepared_truehd: None,
+        });
+        request.vod_copy_layout = Some(VodCopyLayout::SplitV1 {
+            video: VodSplitVideoIdentity {
+                rendition_id: String::with_capacity(32),
+                index_key: Some(String::with_capacity(40)),
+            },
+            soundtracks,
+        });
+        request.rolling_hls_layout = Some(RollingHlsLayout::SplitV1 {
+            video: String::with_capacity(48),
+            audio: String::with_capacity(56),
+            audio_index: 0,
+        });
+        assert_eq!(
+            request.requested_heap_bytes(),
+            Some(
+                base + 16
+                    + 24
+                    + 32
+                    + 40
+                    + 48
+                    + 56
+                    + 2 * std::mem::size_of::<VodSoundtrackIdentity>()
+            )
+        );
+        request.vod_copy_layout = None;
+        request.rolling_hls_layout = None;
+
+        let generation = String::with_capacity(64);
+        request.continuous_media = Some(Box::new(ContinuousMediaRequest {
+            version: 2,
+            controlled: true,
+            family_generation: generation,
+            role: ContinuousMediaRole::Video,
+            autonomous_companion: None,
+            companion_catalog: None,
+            companion_context: None,
+            family_descriptor: None,
+        }));
+        let with_media = request.requested_heap_bytes().expect("media bytes");
+        assert_eq!(
+            with_media,
+            base + std::mem::size_of::<ContinuousMediaRequest>() + 64
+        );
+
+        let id = plurx_core::playback::candidate::CandidateId([9; 16]);
+        let mut context = continuous_test_candidate_context(id, [10; 32], 72);
+        context.owner_node_id = Some(String::with_capacity(32));
+        request.candidate_context = Some(Box::new(context));
+        let with_context = request.requested_heap_bytes().expect("context bytes");
+        assert_eq!(
+            with_context,
+            with_media + std::mem::size_of::<CandidateExecutionContext>() + 32
+        );
+
+        // A nested ordinary request is a boxed SessionRequest with its heap.
+        let ordinary = bare_request();
+        let ordinary_heap = ordinary.requested_heap_bytes().expect("ordinary bytes");
+        request
+            .candidate_context
+            .as_mut()
+            .expect("context")
+            .ordinary_request = Some(Box::new(ordinary));
+        assert_eq!(
+            request.requested_heap_bytes(),
+            Some(with_context + std::mem::size_of::<SessionRequest>() + ordinary_heap)
+        );
+        let with_ordinary = request.requested_heap_bytes().expect("ordinary total");
+
+        // An Arc-shared catalog is charged whole: counters, value and rows.
+        request.quality_catalog = Some(std::sync::Arc::new(
+            crate::media_pool::QualityCatalogResult {
+                candidates: Vec::with_capacity(2),
+                authority_refused: false,
+                complete: true,
+                causes: Vec::new(),
+                local_measurements: Some(crate::media_pool::LocalCatalogMeasurements {
+                    binding: crate::media_pool::PlanningBinding {
+                        generation: 1,
+                        source_digest: String::with_capacity(40),
+                    },
+                    outputs: Vec::with_capacity(3),
+                    create_receipts: Some(crate::media_pool::CreateReceiptMeasurements {
+                        audio_index: None,
+                        audio_offset_ms: 0,
+                        subtitle_burn: None,
+                        copy_contract: None,
+                        copy_matches_default: false,
+                        outputs: Vec::with_capacity(4),
+                    }),
+                }),
+            },
+        ));
+        assert_eq!(
+            request.requested_heap_bytes(),
+            Some(
+                with_ordinary
+                    + 40
+                    + 3 * std::mem::size_of::<crate::vodserve::retained::MeasuredCandidateOutput>()
+                    + 4 * std::mem::size_of::<crate::vodserve::retained::CatalogMeasuredOutput>()
+                    + requested_arc_bytes::<crate::media_pool::QualityCatalogResult>()
+                        .expect("arc layout")
+                    + 2 * std::mem::size_of::<crate::media_pool::WorkerQualityCandidate>()
+            )
+        );
+    }
+
+    #[test]
+    fn viewer_demand_heap_counts_its_playback_id() {
+        let viewer = crate::state::PlaybackViewerDemand {
+            principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 1 },
+            playback_id: String::with_capacity(40),
+        };
+        assert_eq!(viewer.requested_heap_bytes(), Some(40));
+    }
+}
+
+#[cfg(test)]
+mod reopen_reason_tests {
+    use super::ReopenReason;
+
+    /// A route change is its own typed reopen on the wire, spelled the way
+    /// clients send it, and unknown causes are still refused.
+    #[test]
+    fn a_route_reopen_is_a_closed_typed_cause() {
+        let route: ReopenReason = serde_json::from_str("\"route\"").expect("route is a cause");
+        assert_eq!(route, ReopenReason::Route);
+        assert_eq!(route.as_str(), "route");
+        assert_eq!(
+            serde_json::to_string(&route).expect("serialize"),
+            "\"route\""
+        );
+        assert!(serde_json::from_str::<ReopenReason>("\"hdmi\"").is_err());
     }
 }

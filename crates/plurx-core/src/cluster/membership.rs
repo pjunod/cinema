@@ -1135,6 +1135,49 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
 ];
 
 const ACTIVITY_AUTH_WINDOW_MS: i64 = crate::cluster::timing::proofs::ACTIVITY_AUTH_WINDOW_MS;
+/// Exact existing membership objects needed by the adaptive outage boundary.
+/// Reuse their owning definitions; do not infer this capability from a table
+/// name, session principal layout, clock comparison or membership generation.
+pub(crate) fn adaptive_outage_schema_guard() -> String {
+    const NAMES: &[&str] = &[
+        "cluster_node_maintenance",
+        "cluster_operation_leases",
+        "cluster_operation_lease_releases",
+        "cluster_operation_lease_intents",
+        "cluster_operation_lease_insert_intent_guard",
+        "cluster_operation_lease_update_intent_guard",
+        "cluster_operation_lease_delete_intent_guard",
+        "cluster_operation_lease_heartbeat_expiry",
+    ];
+    let guards = MEMBERSHIP_SCHEMA
+        .iter()
+        .chain(
+            [
+                REQUIRE_OPERATION_LEASE_INSERT_INTENT_SQL,
+                REQUIRE_OPERATION_LEASE_UPDATE_INTENT_SQL,
+                REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL,
+            ]
+            .iter(),
+        )
+        .filter_map(|sql| {
+            let canonical = sql.replace(" IF NOT EXISTS", "");
+            let words = canonical.split_whitespace().collect::<Vec<_>>();
+            let kind = *words.get(1)?;
+            let name = words.get(2)?.split('(').next()?;
+            NAMES.contains(&name).then(|| {
+                format!(
+            "EXISTS(SELECT 1 FROM sqlite_master WHERE type='{}' AND name='{}' AND sql='{}')",
+            kind.to_ascii_lowercase(), name, canonical.replace('\'', "''")
+        )
+            })
+        })
+        .collect::<Vec<_>>();
+    if guards.len() != NAMES.len() {
+        return "0".into();
+    }
+    guards.join(" AND ")
+}
+
 const ACTIVITY_AUTH_CONTEXT: &[u8] = b"plurx-internal-activity-v1";
 const INTERNAL_PEER_AUTH_CONTEXT: &[u8] = b"plurx-internal-peer-request-v1";
 /// A committed roster larger than this is not a bounded operations surface.
@@ -3774,6 +3817,19 @@ pub struct SourceAdmissionMembers {
 }
 
 impl SourceAdmissionMembers {
+    /// Dynamic heap capacities retained by this concrete membership snapshot.
+    /// Callers count inline layout and any shared owner separately.
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .members_json
+            .capacity()
+            .checked_add(self.membership_log_json.capacity())?;
+        if let Some(fingerprint) = &self.purpose_master_fingerprint {
+            bytes = bytes.checked_add(fingerprint.capacity())?;
+        }
+        Some(bytes)
+    }
+
     /// Actual identity captured by the production membership observation.
     /// Source assignment still correlates this identity in its committing SQL.
     pub(crate) fn actual_local_raft_id(&self) -> u64 {
@@ -5362,6 +5418,29 @@ pub enum CacheAdminRevocationCleanupOutcome {
 }
 
 impl ClusterOperationLease {
+    /// Trusted Store projection only. The value can be merely prepared: a
+    /// Store snapshot must still prove the exact committed, unreleased row.
+    /// This identity never proves native closure or grants restart permission.
+    pub(crate) fn adaptive_outage_identity(&self) -> (&str, &str, &str, i64) {
+        (
+            &self.node_id,
+            self.operation,
+            &self.claim_id,
+            self.expires_at_unix_ms,
+        )
+    }
+
+    /// Necessary freshness check for a fenced inventory snapshot. This is not
+    /// commit proof: the Store must still compare the exact durable row and
+    /// the daemon must retain/recheck its original local drain token.
+    pub(crate) fn adaptive_inventory_unix_ms(&self) -> Result<i64, MembershipError> {
+        let now = unix_ms()?;
+        if now <= 0 || now >= self.expires_at_unix_ms {
+            return Err(MembershipError::ClusterOperationPending);
+        }
+        Ok(now)
+    }
+
     /// Bound a process-local admission fence by both the requested operator
     /// window and the already-committed replicated expiry. Time spent waiting
     /// for consensus consumes the lease instead of moving this deadline.
@@ -6765,6 +6844,65 @@ impl MembershipManager {
         ttl: Duration,
     ) -> Result<IssuedJoinToken, MembershipError> {
         self.issue_token_for_role(ttl, ClusterRole::Learner).await
+    }
+
+    /// Issued join tokens that are neither used nor past their end, newest
+    /// first, for the settings list. Never the token or its full digest: the
+    /// fingerprint is the digest's first eight hex characters.
+    pub async fn outstanding_join_tokens(
+        &self,
+    ) -> Result<Vec<OutstandingJoinToken>, MembershipError> {
+        let inner = self.replicated_inner()?;
+        let now = unix_ms()?;
+        Ok(inner
+            .client
+            // authority: an outstanding token is listed only while committed state says it can still admit a node.
+            .query_consistent_map::<OutstandingJoinTokenRow, _>(
+                "outstanding_join_tokens",
+                "SELECT substr(token_hash, 1, 8) AS fingerprint, raft_id, created_at, \
+                        expires_at, role \
+                 FROM cluster_join_tokens \
+                 WHERE state = 'issued' AND expires_at > $1 \
+                 ORDER BY created_at DESC LIMIT 100",
+                params!(now),
+            )
+            .await?
+            .into_iter()
+            .map(|row| OutstandingJoinToken {
+                fingerprint: row.fingerprint,
+                raft_id: row.raft_id,
+                role: ClusterRole::from_stored(row.role.as_deref())
+                    .map(|role| role.as_str().to_owned())
+                    // A role this build cannot read is not shown as a guess.
+                    .unwrap_or_else(|_| "unknown".to_owned()),
+                created_at: row.created_at,
+                expires_at: row.expires_at,
+            })
+            .collect())
+    }
+
+    /// Withdraw one issued, unused join token by fingerprint. A token that a
+    /// node is already redeeming, or that has been used, is not touched: a
+    /// node already joining is removed from the cluster, not by its token.
+    /// `Ok(false)` when no single issued token carries the fingerprint.
+    pub async fn revoke_join_token(&self, fingerprint: &str) -> Result<bool, MembershipError> {
+        if fingerprint.len() != 8 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        let inner = self.replicated_inner()?;
+        let fingerprint = fingerprint.to_ascii_lowercase();
+        let deleted = inner
+            .client
+            .execute(
+                "revoke_join_token",
+                "DELETE FROM cluster_join_tokens \
+                 WHERE substr(token_hash, 1, 8) = $1 AND state = 'issued' \
+                   AND (SELECT count(*) FROM cluster_join_tokens \
+                        WHERE substr(token_hash, 1, 8) = $1) = 1",
+                params!(fingerprint),
+            )
+            .await?;
+        Ok(deleted == 1)
     }
 
     /// Mint a join token bound to `role`.
@@ -12726,6 +12864,49 @@ impl MembershipManager {
         Ok(())
     }
 
+    /// Local advisory signal for Source recovery. A boot-set change only
+    /// schedules work; the existing quorum observations and exact Store
+    /// writes still prove the owner boot and every superseded ingress slot.
+    pub async fn observed_local_ingress_boots(
+        &self,
+    ) -> Result<Vec<(String, String)>, MembershipError> {
+        use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+        struct BootRow {
+            node_id: String,
+            capability: String,
+        }
+        impl From<&mut Row<'_>> for BootRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    node_id: row.get("node_id"),
+                    capability: row.get("capability"),
+                }
+            }
+        }
+
+        let inner = self.replicated_inner()?;
+        let now = unix_ms()?;
+        let cutoff = now.saturating_sub(NODE_REACHABLE_WINDOW_MS);
+        let rows: Vec<BootRow> = inner
+            .client
+            .query_map(
+                "observed_local_ingress_boots",
+                "SELECT n.node_id,c.capability
+             FROM cluster_nodes n JOIN cluster_node_capabilities c
+               ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at
+             WHERE n.removed_at IS NULL AND n.last_seen_at>0
+               AND n.last_seen_at BETWEEN $1 AND $2
+               AND c.capability GLOB 'sharing_ingress_boot_v1:*'
+             ORDER BY n.node_id,c.capability",
+                params!(cutoff, now),
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.node_id, row.capability))
+            .collect())
+    }
+
     pub async fn sharing_member_floor_ready(
         &self,
         required: SharingMemberFloor,
@@ -14847,6 +15028,37 @@ impl From<&mut Row<'_>> for MaxRaftIdRow {
     fn from(row: &mut Row<'_>) -> Self {
         Self {
             max_raft_id: row.get("max_raft_id"),
+        }
+    }
+}
+
+/// One issued, unused join token as the settings list shows it. Times are
+/// Unix milliseconds, as everywhere in cluster membership.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OutstandingJoinToken {
+    pub fingerprint: String,
+    pub raft_id: i64,
+    pub role: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+struct OutstandingJoinTokenRow {
+    fingerprint: String,
+    raft_id: i64,
+    created_at: i64,
+    expires_at: i64,
+    role: Option<String>,
+}
+
+impl From<&mut Row<'_>> for OutstandingJoinTokenRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            fingerprint: row.get("fingerprint"),
+            raft_id: row.get("raft_id"),
+            created_at: row.get("created_at"),
+            expires_at: row.get("expires_at"),
+            role: row.get("role"),
         }
     }
 }

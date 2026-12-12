@@ -315,6 +315,11 @@ impl SourceLinkIdentity {
         Ok(identity)
     }
 
+    /// The exact source object version this request fenced.
+    pub(crate) fn source_object_version(&self) -> &str {
+        &self.source_object_version
+    }
+
     fn describes(&self, network: &NetworkIdentity, file: &MediaFile) -> bool {
         Some(self.user_id) == network.user_id
             && network
@@ -1684,6 +1689,7 @@ mod tests {
         .expect("create request")
         .into_request(1, 720);
         let audio = |codec: &str| AudioDelivery {
+            source_index: None,
             action: AudioAction::Copy {
                 codec: codec.into(),
                 channels: 2,
@@ -2139,6 +2145,7 @@ mod tests {
             vod_copy_layout: None,
             rolling_hls_layout: None,
             source_telemetry: None,
+            speaker_atmos_source: None,
             dv_processing_destination: None,
             retain_output: None,
             dv_refit_digest: None,
@@ -2149,6 +2156,7 @@ mod tests {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             file_id: file.id,
             playback_id: "typed-player".into(),
             request_id: None,
@@ -2603,6 +2611,29 @@ mod tests {
         assert!(row.negative_claimed);
     }
 
+    /// Establish the process-wide FFmpeg identities a serving daemon already
+    /// holds before any viewer asks for a Decision.
+    ///
+    /// The catalog lists the Remux row only once the source, the executable
+    /// and the engine are attested, all inside its 2 s interactive deadline.
+    /// Boot captures the executable and probes the Dolby Vision bitstream
+    /// filter, and the analysis worker attests the engine (`ffmpeg -version`,
+    /// the dependency report and a hash of every loaded object) long before a
+    /// viewer arrives. nextest runs each test in a fresh process, so without
+    /// this the fixture's first Decision paid all of that one-time work
+    /// against the catalog deadline; on a loaded CI container it ran out
+    /// before the Remux row existed and no candidate was selected.
+    async fn attest_process_media_engine() {
+        plurx_core::testfixtures::require_ffmpeg();
+        crate::ffmpeg::has_dovi_rpu().await;
+        crate::ffmpeg::EncodedExecutable::capture()
+            .await
+            .expect("fixture FFmpeg executable attests");
+        crate::ffmpeg::EncodedEngine::capture(None)
+            .await
+            .expect("fixture FFmpeg engine attests");
+    }
+
     async fn actual_intake_state() -> (
         AppState,
         plurx_core::domain::User,
@@ -2610,6 +2641,7 @@ mod tests {
         tempfile::TempDir,
     ) {
         use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+        attest_process_media_engine().await;
         let root = crate::test_tempdir().expect("private fixture");
         let path = root.path().join("source.mp4");
         std::fs::write(&path, vec![0_u8; 4096]).expect("physical source identity");
@@ -3558,6 +3590,59 @@ mod tests {
             .await;
         assert_eq!(spent, Duration::from_millis(2_000));
         assert!(tokio::time::Instant::now() + Duration::from_millis(2_000) <= budget.deadline);
+    }
+
+    /// The speaker pin create stores is the fence's object version, which
+    /// the sidecar compares with `inspect_source`: the two must be one format.
+    /// `pin_speaker_atmos_source` pins only a source with an object soundtrack.
+    #[tokio::test]
+    async fn the_create_speaker_pin_is_the_inspected_source_version() {
+        let (_state, user, mut file, _root) = actual_intake_state().await;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("user-agent", "Mozilla/5.0".parse().expect("UA"));
+        let remote = "10.42.4.9:1234".parse().expect("peer");
+        let mut network = crate::http::network::identity(&headers, Some(remote)).expect("network");
+        network.user_id = Some(user.id);
+        network.credential_generation = Some(plurx_core::domain::CredentialGeneration::derive(
+            user.id,
+            user.created_at,
+            &user.password_hash,
+        ));
+        let identity = SourceLinkIdentity::capture(&network, &file)
+            .await
+            .expect("fenced identity");
+        let inspected = crate::fragment_index_cluster::inspect_source(&file)
+            .await
+            .expect("inspected source");
+        assert_eq!(identity.source_object_version(), inspected);
+
+        let request = || {
+            serde_json::from_value::<crate::transcode::SessionRequest>(serde_json::json!({
+                "file_id": file.id, "playback_id": "pin", "automatic": true,
+                "kind": {"kind": "transcode", "height": 720}, "start_seconds": 0.0,
+                "audio_offset_ms": 0, "hdr10": false, "presentation": "vod"
+            }))
+            .expect("request")
+        };
+        file.audio_streams = vec![plurx_core::domain::AudioStream {
+            index: 0,
+            codec: "aac".into(),
+            ..Default::default()
+        }];
+        let mut unpinned = request();
+        super::super::create::pin_speaker_atmos_source(&mut unpinned, Some(&network), Some(&file))
+            .await;
+        assert_eq!(unpinned.speaker_atmos_source, None);
+        file.audio_streams[0].codec = "truehd".into();
+        let mut pinned = request();
+        super::super::create::pin_speaker_atmos_source(&mut pinned, None, Some(&file)).await;
+        assert_eq!(pinned.speaker_atmos_source, None, "no identity, no fence");
+        super::super::create::pin_speaker_atmos_source(&mut pinned, Some(&network), Some(&file))
+            .await;
+        assert_eq!(
+            pinned.speaker_atmos_source.as_deref(),
+            Some(inspected.as_str())
+        );
     }
 
     /// Inside a create the pre-start reads reuse the create's one source

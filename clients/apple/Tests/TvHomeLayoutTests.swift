@@ -148,13 +148,24 @@ final class TvHomeLayoutTests: XCTestCase {
         )
         let presentation = HomeFeaturePresentation()
         XCTAssertFalse(presentation.startsPlayback, "an idle hero may prepare its Resume")
-        presentation.requestedItemID = 7
+        let capabilities = CapabilitySnapshot(
+            document: Caps.capsDocument(hevc: true, av1: false, displayHDR: true, dolbyVision: true),
+            legacyQuery: [URLQueryItem(name: "dvprofile", value: "5,8")]
+        )
+        presentation.requestPlay(7, capabilities: capabilities)
         XCTAssertTrue(presentation.startsPlayback, "Resume's detail fetch ends preparation")
-        presentation.requestedItemID = nil
+        XCTAssertEqual(presentation.requestedItemID, 7)
+        XCTAssertEqual(presentation.request?.capabilities, capabilities)
+        presentation.requestPlay(8, capabilities: nil)
+        XCTAssertEqual(presentation.requestedItemID, 7)
+        XCTAssertEqual(presentation.request?.capabilities, capabilities)
+        presentation.finishRequest()
         presentation.play = context
         XCTAssertTrue(presentation.startsPlayback, "the presented player ends preparation")
         presentation.play = nil
         XCTAssertFalse(presentation.startsPlayback, "dismissal lets the hero prepare again")
+        presentation.requestPlay(8, capabilities: nil)
+        XCTAssertNil(presentation.request?.capabilities, "a new play must not reuse an earlier output route")
     }
 
     @MainActor

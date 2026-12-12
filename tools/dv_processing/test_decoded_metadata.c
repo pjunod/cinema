@@ -154,6 +154,19 @@ static void malformed_metadata_refuses(void) {
   REFUSE(m->curves[1].mmr_coef[0][0][0] = INT64_MIN);
   REFUSE(m->num_x_partitions = 2);
   REFUSE(m->nlq[0].vdr_in_max = 16384);
+  // pq-ccm001-* clamps at vdr_in_max, so a limit that binds is admitted
+  // there; the field bounds still hold for it.
+  p7_mapping_fixture(data);
+  m->nlq[0].vdr_in_max = 16384;
+  assert(dv_map_metadata(data, size, 7, DV_FEL_CLAMPED, &out) &&
+         out.dovi.nlq_active);
+  m->nlq[0].vdr_in_max = UINT64_C(2) << 23;
+  assert(!dv_map_metadata(data, size, 7, DV_FEL_CLAMPED, &out));
+  p7_mapping_fixture(data);
+  m->nlq[0].nlq_offset = 1024;
+  assert(!dv_map_metadata(data, size, 7, DV_FEL_CLAMPED, &out));
+  p7_mapping_fixture(data);
+  assert(!dv_map_metadata(data, size, 7, 3, &out));
   REFUSE(m->nlq[0].linear_deadzone_slope = UINT64_MAX);
   REFUSE(m->nlq_method_idc = AV_DOVI_NLQ_NONE);
   REFUSE(h->disable_residual_flag = 1);
@@ -177,8 +190,36 @@ static void malformed_metadata_refuses(void) {
   assert(!dv_map_decoded_metadata(NULL, 7, true, &out));
   av_free(data);
 }
+// ext_mapping_idc_5_7 is reserved (libavutil/dovi_meta.h): encoders set it
+// (The Man with the Bag's Profile 8 RPU carries 7) and it selects no
+// mapping, so every lane admits it; ext_mapping_idc_0_4, the extended
+// base-layer mapping indicator, stays refused on every lane.
+static void reserved_ext_mapping_admits(void) {
+  size_t size;
+  AVDOVIMetadata *data = av_dovi_metadata_alloc(&size);
+  assert(data);
+  struct dv_decoded_mapping out;
+  AVDOVIRpuDataHeader *h = av_dovi_get_header(data);
+  const struct { int profile, fel; } lanes[] = {
+    {7, DV_FEL_UNCLAMPED}, {7, DV_FEL_CLAMPED}, {7, DV_BL_ONLY}, {8, DV_BL_ONLY}};
+  for (size_t lane = 0; lane < sizeof(lanes) / sizeof(lanes[0]); lane++) {
+    const int profile = lanes[lane].profile, fel = lanes[lane].fel;
+    p7_mapping_fixture(data);
+    // Profile 8 carries no residual: the HDR10 base is the whole picture.
+    if (profile == 8)
+      h->disable_residual_flag = 1;
+    assert(dv_map_metadata(data, size, profile, fel, &out));
+    h->ext_mapping_idc_5_7 = 7;
+    assert(dv_map_metadata(data, size, profile, fel, &out));
+    h->ext_mapping_idc_0_4 = 1;
+    assert(!dv_map_metadata(data, size, profile, fel, &out));
+  }
+  av_free(data);
+}
+
 int main(void) {
   public_piecewise_fel_mapping();
   malformed_metadata_refuses();
+  reserved_ext_mapping_admits();
   return 0;
 }

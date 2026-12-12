@@ -12,7 +12,7 @@ use plurx_core::cluster::membership::{
 use serde::Deserialize;
 
 use super::cluster_operations::{
-    acquire_planned_outage_preflight, local_owned_media_sessions,
+    acquire_planned_outage_preflight, local_media_drain_snapshot,
     run_serialized_planned_outage_task, PlannedOutageOperation,
 };
 use super::error::ApiError;
@@ -41,9 +41,12 @@ pub struct LeaveRequest {
 
 pub async fn issue_join_token(
     _admin: AdminUser,
+    super::extract::RawToken(presented): super::extract::RawToken,
     State(state): State<AppState>,
     Json(request): Json<IssueJoinTokenRequest>,
 ) -> Result<Json<IssuedJoinToken>, ApiError> {
+    // Admitting a node is minting a credential: a person does it.
+    super::access_tokens::require_interactive(&presented)?;
     let seconds = request.expires_in_seconds.unwrap_or(600).clamp(60, 3_600);
     state
         .cluster
@@ -56,9 +59,12 @@ pub async fn issue_join_token(
 
 pub async fn issue_learner_join_token(
     _admin: AdminUser,
+    super::extract::RawToken(presented): super::extract::RawToken,
     State(state): State<AppState>,
     Json(request): Json<IssueJoinTokenRequest>,
 ) -> Result<Json<IssuedJoinToken>, ApiError> {
+    // Admitting a node is minting a credential: a person does it.
+    super::access_tokens::require_interactive(&presented)?;
     let seconds = request.expires_in_seconds.unwrap_or(600).clamp(60, 3_600);
     state
         .cluster
@@ -187,6 +193,17 @@ pub async fn enter_maintenance(
     State(state): State<AppState>,
     Path(node_id): Path<String>,
 ) -> Result<Json<MembershipStatus>, ApiError> {
+    enter_maintenance_here(state, node_id).await
+}
+
+/// Enter maintenance on this process. The caller is either this node's own
+/// admin route or the signed intake request another node forwarded here on
+/// an admin's behalf (`activity_controls`): either way the process being
+/// fenced is the one preparing its fence.
+pub(crate) async fn enter_maintenance_here(
+    state: AppState,
+    node_id: String,
+) -> Result<Json<MembershipStatus>, ApiError> {
     if node_id != state.node_id {
         // Preserve the unclustered API contract: SQLite has no maintenance
         // target at all, which is more fundamental than a route-id mismatch.
@@ -264,8 +281,7 @@ pub async fn enter_maintenance(
                 "maintenance preparation expired before pre-existing admissions settled; run preflight again",
             ));
         }
-        let active_sessions = local_owned_media_sessions(&state).await;
-        let drain = state.cluster.operations().drain_status(active_sessions).await;
+        let (_active_sessions, _owned_work, drain) = local_media_drain_snapshot(&state).await;
         if !drain.new_admissions_blocked {
             lease.release().await;
             return Err(ApiError::typed(
@@ -329,6 +345,14 @@ pub async fn exit_maintenance(
     State(state): State<AppState>,
     Path(node_id): Path<String>,
 ) -> Result<Json<MembershipStatus>, ApiError> {
+    exit_maintenance_here(state, node_id).await
+}
+
+/// Leave maintenance on this process; see [`enter_maintenance_here`].
+pub(crate) async fn exit_maintenance_here(
+    state: AppState,
+    node_id: String,
+) -> Result<Json<MembershipStatus>, ApiError> {
     if node_id != state.node_id {
         state.cluster.membership_status().await.map_err(api_error)?;
         return Err(ApiError::typed(
@@ -354,12 +378,7 @@ pub async fn exit_maintenance(
             }
             return Ok(Json(status));
         }
-        let active_sessions = local_owned_media_sessions(&state).await;
-        let drain = state
-            .cluster
-            .operations()
-            .drain_status(active_sessions)
-            .await;
+        let (active_sessions, _owned_work, drain) = local_media_drain_snapshot(&state).await;
         if !drain.drained {
             return Err(ApiError::typed(
                 StatusCode::CONFLICT,
@@ -754,7 +773,7 @@ mod tests {
             .0;
         assert!(exit.contains("if !state.cluster.maintenance_active()"));
         assert!(
-            exit.find("local_owned_media_sessions")
+            exit.find("local_media_drain_snapshot")
                 .expect("local inventory")
                 < exit
                     .find(".resume_member(&node_id)")
@@ -804,7 +823,7 @@ mod tests {
         }
 
         let inventory = include_str!("cluster_operations.rs")
-            .split_once("pub(crate) async fn local_owned_media_sessions")
+            .split_once("async fn local_media_sessions")
             .expect("local work inventory")
             .1
             .split_once("fn media_drain_status")

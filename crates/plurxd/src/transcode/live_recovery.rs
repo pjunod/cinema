@@ -164,10 +164,22 @@ pub(crate) const VOD_REFUSAL_CODES: &[(&str, VodRefusalClass)] = {
         ("vod_continuous_audio_invalid", Refuse),
         ("vod_family_invalid", Refuse),
         ("vod_family_capacity", Refuse),
+        // A processed (FEL) preparation found no admitted worker here: the
+        // slot is held or adaptive admission refused. The processed upgrade
+        // retries it on an eligible peer; a rolling fallback would serve a
+        // different picture than the trial was asked to qualify.
+        ("processed_worker_capacity", Refuse),
+        // The DV helper could not pair the base and enhancement layers frame
+        // for frame (`EL_PAIRING_REFUSAL_CODE`). The same source refuses the
+        // same way again, and the processed upgrade declines with this code
+        // while the stream it upgrades keeps playing.
+        ("dv_el_pairing_refused", Refuse),
         ("vod_family_catalog_missing", Refuse),
         // The selected track does not exist in the source.
         ("vod_audio_track_missing", Refuse),
         ("vod_subtitle_track_missing", Refuse),
+        // The selected track exists but no decoder can read it.
+        ("vod_subtitle_undeliverable", Refuse),
         // The source no longer matches its scan; every engine plans from the
         // scan, so it must be rescanned first.
         ("vod_source_rescan_required", Refuse),

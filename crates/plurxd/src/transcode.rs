@@ -113,7 +113,27 @@ static PROBE_CHANGED_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
 /// wait: a viewer is watching a stall while this runs.
 const MIXED_RECOVERY_CAPACITY_WAIT: Duration = Duration::from_secs(5);
 
+/// An initial hardware owner can defer to a compatible peer after a Busy
+/// result. Give an incumbent background worker a bounded chance to yield
+/// before returning Busy, within the start's existing placement deadline.
+pub(crate) const INITIAL_HARDWARE_BACKGROUND_YIELD: Duration = Duration::from_secs(5);
+
 // split: begin planning
+#[cfg(target_os = "linux")]
+#[path = "transcode/adaptive_attempts.rs"]
+pub(crate) mod adaptive_attempts;
+#[cfg(target_os = "linux")]
+#[path = "transcode/adaptive_planning.rs"]
+mod adaptive_planning;
+#[cfg(target_os = "linux")]
+#[path = "transcode/background_static.rs"]
+mod background_static;
+#[cfg(target_os = "linux")]
+#[path = "transcode/fel_requalification.rs"]
+pub(crate) mod fel_requalification;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "transcode/planner_worker.rs"]
+pub(crate) mod planner_worker;
 #[path = "transcode/planning.rs"]
 mod planning;
 #[cfg(test)]
@@ -517,6 +537,9 @@ mod hls_codecs;
 use hls_codecs::*;
 // split: end hls-codecs
 
+#[cfg(target_os = "linux")]
+#[path = "transcode/local_direct.rs"]
+pub(crate) mod local_direct;
 #[allow(dead_code)] // Finite owned actor API; ordinary Shared ingress remains closed.
 #[path = "transcode/source_actor.rs"]
 pub(crate) mod source_actor;
@@ -573,6 +596,7 @@ pub use rate_control::*;
 pub(crate) const LIVE_RECONSTRUCTION_SLOTS: usize = 1;
 
 /// What the reconstructed 8.1 route does for one title on one node.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg(target_os = "linux")]
 pub(crate) enum FelGate {
@@ -584,10 +608,14 @@ pub(crate) enum FelGate {
     Measure,
 }
 
-/// How often one node may ask for the same title's FEL qualification.
+/// How often one node runs its stale-FEL pass (retire pre-v4 rows, then
+/// list the stale titles its title loop dispatches) from title maintenance.
+/// The pass runs whatever the title-scan backlog, so it is time-bounded
+/// instead of waiting for an empty maintenance page that a rebuilt backlog
+/// never yields.
 #[cfg(target_os = "linux")]
-pub(crate) const FEL_REQUALIFICATION_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(6 * 60 * 60);
+pub(crate) const FEL_STALE_PASS_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(10 * 60);
 
 /// How long a live reconstructed 8.1 waits for a FEL qualification it has
 /// asked to yield the worker's reconstruction slot. The qualification kills
@@ -771,11 +799,23 @@ impl Drop for ProcessedUpgradeRootLease {
 }
 
 pub struct TranscodeManager {
+    #[cfg(target_os = "linux")]
+    resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+    #[cfg(target_os = "linux")]
+    adaptive_attempts: adaptive_attempts::AdaptiveAttemptRegistry,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    finite_planner_decode_policy: DecodePolicySnapshot,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    finite_planner_software_threads: usize,
+    #[cfg(target_os = "linux")]
+    static_artifact_runs: background_static::StaticArtifactRuns,
     source_identity: Option<crate::source_custody::SourceIdentity>,
     #[cfg(unix)]
     copy_observation_dir: Option<PathBuf>,
     #[allow(dead_code)] // The private Source HTTP actor consumer is being integrated.
     source_workers: source_actor::SourceWorkerRegistry,
+    #[cfg(target_os = "linux")]
+    local_direct_owners: local_direct::LocalDirectOwners,
     pub(crate) source_http_starts: crate::http::shared_source_playback::SourceStartRegistry,
     store: Arc<dyn Store>,
     work_dir: PathBuf,
@@ -858,10 +898,12 @@ pub struct TranscodeManager {
     #[cfg(target_os = "linux")]
     pub(crate) reconstruction_qualification:
         Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
-    /// Titles this node asked to have FEL-qualified, and when.
+    /// This node's stale-FEL titles, dispatched one targeted turn at a time.
     #[cfg(target_os = "linux")]
-    fel_requalification_requests:
-        std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>,
+    fel_requalification: std::sync::Mutex<fel_requalification::FelRequalification>,
+    /// When this node last ran its stale-FEL pass.
+    #[cfg(target_os = "linux")]
+    fel_stale_pass_at: std::sync::Mutex<Option<std::time::Instant>>,
     /// Validated hot rate-control state. Published only after every usable
     /// family has completed its production-argument probe.
     rate_control: std::sync::RwLock<RateControlSnapshot>,
@@ -934,9 +976,21 @@ pub struct TranscodeManager {
     /// authorize only already-promised segment/init bytes and disappear at
     /// the finite RFC removal deadline; no control or flow path reads them.
     retired_presentations: RetiredPresentations,
+    /// Compact selected-copy close selectors survive rich Session removal and
+    /// retry their original journal operation on the existing reap cadence.
+    #[cfg(target_os = "linux")]
+    retired_copy_tickets:
+        Arc<std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, SelectedCopyTerminalTicket>>>,
+    #[cfg(target_os = "linux")]
+    retired_copy_cursor: std::sync::Mutex<Option<uuid::Uuid>>,
     /// Recently retired rolling presentations remain ambiguous for delayed
     /// fire-and-forget marker beacons after their live registry row is gone.
     recent_marker_ambiguities: RecentMarkerAmbiguities,
+    /// Rolling generations whose producer failed for good before first
+    /// publication. The lease loop reads it to end their durable routes
+    /// instead of holding them open for a takeover that would rerun the
+    /// same recipe.
+    terminal_producer_failures: Arc<TerminalProducerFailures>,
     /// Bounded terminal operations outlive rolling-session cleanup so an
     /// exact End can retry the original immutable durable acknowledgement
     /// after one Store-attempt window expires.
@@ -1006,6 +1060,10 @@ pub struct TranscodeManager {
     /// Playback qualification demand waiting for the heavy lane. This reclaims
     /// maintenance work without pretending a foreground encoder is waiting.
     playback_qualification_waiters: tokio::sync::watch::Sender<usize>,
+    /// A viewer's caption speech waiting for the heavy lane, which it shares
+    /// with background work. A parked scan holding that lane cancels for it
+    /// ([`Self::background_park_refused`]).
+    progressive_speech_waiters: tokio::sync::watch::Sender<usize>,
     offline_waiting: AtomicBool,
     /// Whether this daemon's ffmpeg can strip a Dolby Vision configuration —
     /// probed at boot ([`crate::ffmpeg::has_dovi_rpu`]).
@@ -1324,6 +1382,9 @@ mod manager_local_range_start;
 pub(crate) use manager_local_range_start::attach_test_local_rolling_range;
 #[path = "transcode/manager/maintenance.rs"]
 mod manager_maintenance;
+#[cfg(target_os = "linux")]
+#[path = "transcode/manager/native_cra_resume.rs"]
+mod manager_native_cra_resume;
 #[cfg(target_os = "linux")]
 #[path = "transcode/manager/native_fel.rs"]
 mod manager_native_fel;

@@ -669,7 +669,7 @@ impl CanonicalObserver {
     }
 
     /// One fragment the lead reader has measured. `unconverted` is its
-    /// sample tables before a Dolby Vision conversion, when there was one.
+    /// sample tables before a Dolby Vision or HDR10+ rewrite, if any.
     fn fragment(
         &mut self,
         unconverted: Option<Vec<TrackFragment>>,

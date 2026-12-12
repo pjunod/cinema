@@ -197,6 +197,13 @@ private fun dvInfoRow(labels: List<String>, texts: List<String?>, value: String?
     return DvInfoRow(value ?: return null, labels.zip(texts).joinToString("\n") { (label, text) -> "$label: $text" })
 }
 
+internal val Hdr10PlusSubRowLabels = listOf("Delivered", "For the display")
+
+/** The HDR10+ metadata row: the delivered text, with both sub-rows as its note. */
+internal fun hdr10plusInfoRow(texts: tv.plurx.app.data.Hdr10PlusTexts?): DvInfoRow? = texts?.let {
+    dvInfoRow(Hdr10PlusSubRowLabels, listOf(it.delivered, it.forDisplay), dvRowText(it.delivered))
+}
+
 /**
  * The Dolby Vision metadata and display target rows. A processed delivery's come
  * only from its current, generation-matching report; any other delivery's
@@ -470,20 +477,4 @@ private fun videoCodecLabel(codec: String): String = when (codec.lowercase()) {
     "vc1" -> "VC-1"
     "mpeg2video" -> "MPEG-2"
     else -> codec.uppercase()
-}
-
-/**
- * One device's line under a version: who it is and how the version plays
- * there, both as the server judged and worded them. [caution] marks a
- * fallback or a dropped enhancement layer, matching the web's
- * `plays-caution` rows.
- */
-internal data class PlaysOnLine(val device: String, val outcome: String, val caution: Boolean)
-
-internal fun playsOnLines(file: MediaFileDto): List<PlaysOnLine> = file.plays_on.map {
-    PlaysOnLine(
-        device = it.device ?: it.client ?: "Device",
-        outcome = it.label,
-        caution = !it.full_quality || it.el_dropped,
-    )
 }

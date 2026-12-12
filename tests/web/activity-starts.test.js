@@ -1,78 +1,28 @@
 "use strict";
 
-// Activity → Starts, against the shipped scripts.
+// Activity › Starts, against the shipped scripts.
 //
 // What this file protects: a start is one row per media-session create, and
 // two devices starting one title through two different ingresses are two
 // rows. The page is also the only place a missing observation can show up —
 // a node that did not answer, a client that never reported — so those are
-// asserted as rendered text, not as fields in a response.
+// asserted as rendered text, not as fields in a response. And "Index now" only
+// ever sends the request the server itself offered for that row.
 //
-// The painter under test is the shipped pages/activity-starts.js, evaluated
-// whole; its neighbours (esc, nodeLabel, api, the tab bar) are the shipped
-// functions too, so a rename fails here instead of testing nothing.
+// The redesign dropped the old observation summary paragraph (its counts live
+// in the tiles and the missing-nodes banner), the keyboard arrow navigation of
+// the tab bar and the old pager's 25-row page size (100 now); everything else
+// the old file protected is asserted below.
 
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
+const {test} = require("node:test");
 
-const {shellSource, WEB} = require("./shell-source.js");
-const SHIPPED_UI = shellSource().bodyScript;
-
-const DECLARATIONS = ["\nfunction ", "\nasync function "];
-function shippedSource(name) {
-  const start = DECLARATIONS.map((kind) => SHIPPED_UI.indexOf(`${kind}${name}(`)).find((at) => at !== -1);
-  assert.notEqual(start, undefined, `the shell no longer declares ${name}`);
-  const rest = SHIPPED_UI.slice(start + 1);
-  const ends = DECLARATIONS.map((kind) => rest.indexOf(kind, 1)).filter((at) => at !== -1);
-  return (ends.length ? rest.slice(0, Math.min(...ends)) : rest).trimEnd();
-}
-
-const STARTS_SOURCE = fs.readFileSync(path.join(WEB, "pages/activity-starts.js"), "utf8");
-// The tab names live beside the tab functions in activity.js; read them from
-// there rather than restating them, so a fourth tab added without its pane
-// fails here.
-const TAB_CONSTANTS = ["ACTIVITY_TABS", "ACTIVITY_TAB_LABELS"].map((name) => {
-  const line = fs.readFileSync(path.join(WEB, "pages/activity.js"), "utf8").split("\n").find((text) => text.startsWith(`const ${name}=`));
-  assert.ok(line, `activity.js no longer declares ${name}`);
-  return line;
-}).join("\n");
-const TAB_SOURCE = ["activityTabNeighbor", "activityTabsHtml", "setActivityTab"].map(shippedSource).join("\n");
-
-function harness(overrides = {}) {
-  const calls = [];
-  const elements = new Map();
-  const document = {
-    getElementById: (id) => {
-      if (!elements.has(id)) elements.set(id, {innerHTML: "", hidden: false, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }});
-      return elements.get(id);
-    },
-  };
-  const context = {
-    ME: {is_admin: true},
-    refreshDurableActivity() {},
-    location: {hash: "#/activity"},
-    document,
-    calls,
-    api: async (route, options) => {
-      calls.push({route, options});
-      return context.nextPage || {rows: [], nodes: []};
-    },
-    nextPage: null,
-    ...overrides,
-  };
-  const names = Object.keys(context);
-  const body = "\"use strict\";" +
-    "const ACTIVITY_VIEW={tab:'status'};" +
-    ["esc", "nodeLabel"].map(shippedSource).join("\n") + "\n" +
-    TAB_CONSTANTS + "\n" + TAB_SOURCE + "\n" + STARTS_SOURCE +
-    "\nreturn {ACTIVITY_STARTS, ACTIVITY_VIEW, activityStartsHtml, activityStartsPaneHtml, refreshActivityStarts, runActivityStartsAction, pageActivityStarts, previousActivityStarts, activityTabsHtml, setActivityTab, activityTabNeighbor};";
-  return {api: new Function(...names, body)(...names.map((name) => context[name])), context, document};
-}
+const {loadActivity} = require("./activity-harness.js");
 
 const NODE_A = "5deeeebc-8f39-4cb5-8e4a-aa5f912f327f";
 const NODE_B = "9a1c77e2-0000-4000-8000-aa5f912f327f";
 const NODE_C = "c0ffee00-0000-4000-8000-aa5f912f327f";
+const HOSTNAMES = {[NODE_A]: "lab1", [NODE_B]: "lab2", [NODE_C]: "lab3"};
 
 function row(overrides) {
   return {
@@ -86,167 +36,192 @@ function row(overrides) {
   };
 }
 
-let failures = 0;
-async function test(name, run) {
-  try {
-    await run();
-    process.stdout.write(`PASS ${name}\n`);
-  } catch (error) {
-    failures += 1;
-    process.stdout.write(`FAIL ${name}\n${error && error.stack}\n`);
+// A page of starts on a clustered install; every row opened unless told not to.
+function page(rows, extra = {}, options = {}) {
+  const h = loadActivity(options.load);
+  h.run(`ACTIVITY_DATA.detail = ${JSON.stringify({clustered: true, node_hostnames: HOSTNAMES, local_node_id: NODE_A, deliveries: [], live_tv: []})}`);
+  h.run(`ACTIVITY_DATA.starts = ${JSON.stringify({rows, nodes: [], node_hostnames: HOSTNAMES, ...extra})}`);
+  if (options.open !== false) {
+    for (const r of rows) h.run(`ACTIVITY_UI.open.add(${JSON.stringify("start:" + r.attempt)})`);
   }
+  return {h, html: () => h.run("activityStartsTabHtml()")};
 }
 
-(async () => {
-  await test("two devices on one title through different ingresses are two rows", () => {
-    const {api} = harness();
-    api.ACTIVITY_STARTS.rows = [
-      row({attempt: "claim-b", node_id: NODE_B, client_build: "apple/86", ttff_ms: 4200, at_unix_ms: 1_700_000_005_000}),
-      row({attempt: "claim-a", node_id: NODE_A}),
-    ];
-    api.ACTIVITY_STARTS.observed = 1;
-    const html = api.activityStartsHtml(api.ACTIVITY_STARTS, {[NODE_A]: "lab1", [NODE_B]: "lab2"});
-    assert.equal((html.match(/data-starts-attempt=/g) || []).length, 2);
-    assert.match(html, /data-starts-attempt="claim-a"/);
-    assert.match(html, /data-starts-attempt="claim-b"/);
-    assert.match(html, /web\/Chrome/);
-    assert.match(html, /apple\/86/);
-    assert.match(html, /via lab1/, "the ingress that handled the create is named");
-    assert.match(html, /via lab2/);
-    assert.match(html, /1\.5 s/);
-    assert.match(html, /4\.2 s/);
-    assert.doesNotMatch(html, /undefined|\[object/);
-  });
+const rowCount = (html) => (html.match(/<tr class="nrow"/g) || []).length;
 
-  await test("a slow, a failed and a cross-node start are each explained on the page", () => {
-    const {api} = harness();
-    api.ACTIVITY_STARTS.rows = [
-      row({attempt: "slow", ttff_ms: 31_000, elapsed_ms: 9200, phases: [{name: "plan", ms: 12, authority_reads: 1, local_reads: 2, mutations: 0}, {name: "worker", ms: 9100, authority_reads: 4, local_reads: 0, mutations: 3}], index: {status: "pending", refusal: null, identities: 2, present: 0, action: {kind: "enqueue", method: "POST", path: "/api/v1/files/9/analysis", body: {components: ["fragment_index"]}}}}),
-      row({attempt: "failed", outcome: "failed", failure: "hls_fatal", ttff_ms: null, index: {status: "refused", refusal: "unsupported_codec: no keyframes", identities: 2, present: 0, action: {kind: "retry", request_id: "req-7", state: "failed", method: "POST", path: "/api/v1/analysis/jobs/req-7/retry"}}}),
-      row({attempt: "cross", node_id: NODE_B, owner_node: NODE_C, outcome: "refused", refusal: "transcode_capacity_pending", refusal_message: "all encoders busy", retryable: true, ttff_ms: null, index: {status: "pending", action: {kind: "joining", request_id: "req-8", state: "running"}}}),
-    ];
-    api.ACTIVITY_STARTS.observed = 1;
-    const html = api.activityStartsHtml(api.ACTIVITY_STARTS, {[NODE_A]: "lab1", [NODE_B]: "lab2", [NODE_C]: "lab3"});
-    assert.match(html, /31 s/, "time to first frame");
-    assert.match(html, /worker<\/b> 9\.1 s/, "the phase the time went in");
-    assert.match(html, /Where the time went · 9\.2 s/);
-    assert.match(html, /hls_fatal/, "the failure the client reported");
-    assert.match(html, /transcode_capacity_pending[\s\S]*retried by the client[\s\S]*all encoders busy/);
-    assert.match(html, /lab3/, "the owner node of the cross-node start");
-    assert.match(html, /via lab2/, "and the node that took the request");
-    // The three index states, each with the one action that fits.
-    assert.match(html, /data-starts-action="0"[^>]*>Index now</);
-    assert.match(html, /data-starts-action="1"[^>]*>Index now \(retry the failed job\)</);
-    assert.match(html, /Indexing already in progress/);
-    assert.doesNotMatch(html, /data-starts-action="2"/, "joining an active job offers no second one");
-    assert.match(html, /unsupported_codec: no keyframes/);
-  });
+test("two devices on one title through different ingresses are two rows", () => {
+  const {html} = page([
+    row({attempt: "claim-b", node_id: NODE_B, owner_node: NODE_C, client_build: "apple/86", ttff_ms: 4200, at_unix_ms: 1_700_000_005_000}),
+    row({attempt: "claim-a", node_id: NODE_A}),
+  ], {}, {open: false});
+  const out = html();
+  assert.equal(rowCount(out), 2);
+  assert.match(out, /data-open-key="start:claim-a"/);
+  assert.match(out, /data-open-key="start:claim-b"/);
+  assert.match(out, /web\/Chrome/);
+  assert.match(out, /apple\/86/);
+  assert.match(out, /lab2 <span class="muted">via lab1<\/span>/, "the node that handled the create is named beside the owner");
+  assert.match(out, /lab3 <span class="muted">via lab2<\/span>/);
+  assert.match(out, /1\.5 s/);
+  assert.match(out, /4\.2 s/);
+  assert.doesNotMatch(out, /undefined|\[object/);
+});
 
-  await test("a node that did not answer, and a start with no client report, are said out loud", () => {
-    const {api} = harness();
-    api.ACTIVITY_STARTS.rows = [row({outcome: "unobserved", ttff_ms: null}), row({attempt: "w", outcome: "pending", ttff_ms: null})];
-    api.ACTIVITY_STARTS.nodes = [
-      {node_id: NODE_A, status: "answered", rows: 2},
-      {node_id: NODE_C, status: "unavailable", reason: "timed_out"},
-    ];
-    api.ACTIVITY_STARTS.observation = {attempts: 2, presented: 0, failed: 0, refused: 0, pending: 1, unobserved: 1, unavailable_nodes: 1};
-    api.ACTIVITY_STARTS.observed = 1;
-    const html = api.activityStartsHtml(api.ACTIVITY_STARTS, {[NODE_C]: "lab3"});
-    assert.match(html, /Starts are incomplete[\s\S]*lab3 timed out/);
-    assert.match(html, /1<\/b> nodes did not answer/);
-    assert.match(html, /1<\/b> with no client report/);
-    assert.match(html, /missing observation/);
-    // The row itself says why: the report and the create landed on different nodes.
-    assert.match(html, /data-starts-attempt="claim-a"[\s\S]*No client report[\s\S]*different node than the create/);
-    assert.doesNotMatch(html.split('data-starts-attempt="w"')[1], /different node than the create/, "a pending start is not explained as unobserved");
-    api.ACTIVITY_STARTS.directoryUnavailable = true;
-    assert.match(api.activityStartsHtml(api.ACTIVITY_STARTS, {}), /cluster directory could not be read/);
-  });
+test("a retried refusal folds under the start that followed it, and only that", () => {
+  const {html} = page([
+    row({attempt: "ok", at_unix_ms: 1_700_000_010_000}),
+    row({attempt: "no", outcome: "refused", refusal: "transcode_capacity_pending", refusal_message: "all encoders busy", retryable: true, ttff_ms: null, at_unix_ms: 1_700_000_005_000}),
+    row({attempt: "other-title", file_id: 77, outcome: "refused", refusal: "x", ttff_ms: null, at_unix_ms: 1_700_000_004_000}),
+  ], {}, {open: false});
+  const out = html();
+  assert.equal(rowCount(out), 2, "the retry and its refusal are one start; another title is another");
+  assert.match(out, /2nd try/);
+  assert.doesNotMatch(out, /data-open-key="start:no"/);
+});
 
-  await test("a direct or progressive start shows its route and no empty breakdown", () => {
-    const {api} = harness();
-    api.ACTIVITY_STARTS.rows = [row({attempt: "remux", route: "progressive", phases: [], elapsed_ms: 0, authority_reads: 0, local_reads: 0, mutations: 0, store_ms: 0})];
-    api.ACTIVITY_STARTS.observed = 1;
-    const html = api.activityStartsHtml(api.ACTIVITY_STARTS, {});
-    assert.match(html, /<td>progressive<\/td>/);
-    assert.doesNotMatch(html, /Where the time went/);
-  });
+test("a slow, a failed and a cross-node start are each explained on the page", () => {
+  const {html} = page([
+    row({attempt: "slow", file_id: 1, ttff_ms: 31_000, elapsed_ms: 9200, phases: [{name: "plan", ms: 12, authority_reads: 1, local_reads: 2, mutations: 0}, {name: "worker", ms: 9100, authority_reads: 4, local_reads: 0, mutations: 3}], index: {status: "pending", refusal: null, identities: 2, present: 0, action: {kind: "enqueue", method: "POST", path: "/api/v1/files/1/analysis", body: {components: ["fragment_index"]}}}}),
+    row({attempt: "failed", file_id: 2, outcome: "failed", failure: "hls_fatal", ttff_ms: null, index: {status: "refused", refusal: "unsupported_codec: no keyframes", identities: 2, present: 0, action: {kind: "retry", request_id: "req-7", state: "failed", method: "POST", path: "/api/v1/analysis/jobs/req-7/retry"}}}),
+    row({attempt: "cross", file_id: 3, node_id: NODE_B, owner_node: NODE_C, outcome: "refused", refusal: "transcode_capacity_pending", refusal_message: "all encoders busy", retryable: true, ttff_ms: null, index: {status: "pending", action: {kind: "joining", request_id: "req-8", state: "running"}}}),
+  ]);
+  const out = html();
+  assert.match(out, /31 s/, "time to first frame");
+  assert.match(out, /Slow<\/span>/, "a slow start is marked");
+  assert.match(out, /worker <span class="muted">· Producer start<\/span><\/td><td[^>]*>9\.1 s/, "the phase the time went in");
+  assert.match(out, /Where the time went<\/b><span>31 s/);
+  assert.match(out, /hls_fatal/, "the failure the client reported");
+  assert.match(out, /transcode_capacity_pending/);
+  assert.match(out, /all encoders busy/, "the refusal's own explanation");
+  assert.match(out, /lab3 <span class="muted">via lab2<\/span>/, "the owner of the cross-node start and the node that took the request");
+  // The three index states, each with the one action that fits.
+  assert.match(out, /activityStartsIndex\(&quot;slow&quot;\)[^>]*>Index now</);
+  assert.match(out, /activityStartsIndex\(&quot;failed&quot;\)[^>]*>Index now \(retry the failed job\)</);
+  assert.match(out, /Indexing · <a[^>]*>job →<\/a>/, "an index already being built is a link to its job");
+  assert.match(out, /activityStartsJob\(&quot;req-8&quot;\)[^>]*>Indexing job →/);
+  assert.equal((out.match(/activityStartsIndex\(/g) || []).length, 2, "joining an active job offers no second one");
+  assert.match(out, /unsupported_codec: no keyframes/);
+});
 
-  await test("everything from the wire is escaped", () => {
-    const {api} = harness();
-    api.ACTIVITY_STARTS.rows = [row({title: "<img src=x onerror=alert(1)>", client_build: "<b>web</b>", user: "\"><script>", refusal: "<x>", outcome: "refused", refusal_message: "<y>"})];
-    api.ACTIVITY_STARTS.observed = 1;
-    const html = api.activityStartsHtml(api.ACTIVITY_STARTS, {});
-    assert.doesNotMatch(html, /<img |<script>|<b>web|<x>|<y>/);
-    assert.match(html, /&lt;img src=x/);
-  });
+test("a node that did not answer, and a start with no client report, are said out loud", () => {
+  const {html, h} = page(
+    [row({outcome: "unobserved", ttff_ms: null}), row({attempt: "w", file_id: 5, outcome: "pending", ttff_ms: null})],
+    {nodes: [{node_id: NODE_A, status: "answered", rows: 2}, {node_id: NODE_C, status: "unavailable", reason: "timed_out"}]},
+  );
+  const out = html();
+  assert.match(out, /Starts are incomplete\.<\/b> lab3 timed out\. Starts handled by those nodes are missing/);
+  assert.match(out, /1 of 2 nodes answered/);
+  assert.match(out, /No client report<\/div><div class="v ">1<\/div><div class="s">unknown, not a failure/);
+  // The row itself says why: the report and the create landed on different nodes.
+  const unobserved = out.split('data-key="det:start:claim-a"')[1].split('<tr class="nrow"')[0];
+  assert.match(unobserved, /No first-frame report reached the node that handled this start[\s\S]*another node[\s\S]*Unknown, not a failure/);
+  const pending = out.split('data-key="det:start:w"')[1].split('<tr class="nrow"')[0];
+  assert.doesNotMatch(pending, /No first-frame report/, "a pending start is not explained as unobserved");
+  h.run("ACTIVITY_DATA.starts.directory_unavailable = true");
+  assert.match(h.run("activityStartsTabHtml()"), /cluster directory could not be read/);
+});
 
-  await test("the Starts tab is in the bar, admin-only, and reachable by arrow keys", () => {
-    const {api} = harness();
-    const html = api.activityTabsHtml();
-    assert.match(html, /id="activity-tab-starts"[^>]*aria-controls="activity-starts"[^>]*>Starts</);
-    assert.equal(api.activityTabNeighbor("starts", 1), "status");
-    assert.equal(api.activityTabNeighbor("status", -1), "starts");
-    // A non-admin gets no bar and no pane.
-    const guest = harness({ME: {is_admin: false}});
-    assert.equal(guest.api.activityTabsHtml(), "");
-    assert.equal(guest.api.activityStartsPaneHtml({}), "");
-  });
+test("a page where every other node was unreachable never reads as 'no starts happened'", () => {
+  const {html} = page([], {nodes: [{node_id: NODE_B, status: "unavailable", reason: "unreachable"}]});
+  const out = html();
+  assert.match(out, /Starts are incomplete\.<\/b> lab2 unreachable/);
+  assert.match(out, /No starts recorded on the nodes that answered\./);
+});
 
-  await test("selecting the tab shows its pane and reads the page", async () => {
-    const h = harness();
-    h.context.nextPage = {rows: [row({})], nodes: [{node_id: NODE_A, status: "answered", rows: 1}], next_before: null, node_hostnames: {[NODE_A]: "lab1"}, observation: {attempts: 1}};
-    h.api.setActivityTab("starts");
-    assert.equal(h.api.ACTIVITY_VIEW.tab, "starts");
-    assert.equal(h.document.getElementById("activity-starts").hidden, false);
-    assert.equal(h.document.getElementById("activity-status").hidden, true);
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(h.context.calls.length, 1);
-    assert.equal(h.context.calls[0].route, "/activity/starts?limit=25");
-    assert.match(h.document.getElementById("activity-starts-body").innerHTML, /data-starts-attempt="claim-a"/);
-    assert.match(h.document.getElementById("activity-starts-body").innerHTML, /via lab1/);
-  });
+test("a direct or progressive start shows its route and no invented breakdown", () => {
+  const {html} = page([row({attempt: "remux", route: "progressive", phases: [], elapsed_ms: 0, authority_reads: 0, local_reads: 0, mutations: 0, store_ms: 0, ttff_ms: null, outcome: "presented"})]);
+  const out = html();
+  assert.match(out, /<td>progressive<\/td>/);
+  assert.match(out, /This start has no create to break down/);
+  assert.doesNotMatch(out, /class="act-dtab"[^>]*>(?:(?!<\/table>)[\s\S])*Authorize/);
+});
 
-  await test("paging asks for strictly older starts and Newer returns", async () => {
-    const h = harness();
-    h.context.nextPage = {rows: [row({})], nodes: [], next_before: 1_699_999_000_000};
-    await h.api.refreshActivityStarts(true);
-    assert.equal(h.api.ACTIVITY_STARTS.next, 1_699_999_000_000);
-    await h.api.pageActivityStarts(h.api.ACTIVITY_STARTS.next);
-    assert.equal(h.context.calls[1].route, "/activity/starts?limit=25&before=1699999000000");
-    assert.deepEqual(h.api.ACTIVITY_STARTS.history, [null]);
-    await h.api.previousActivityStarts();
-    assert.equal(h.context.calls[2].route, "/activity/starts?limit=25");
-  });
+test("everything from the wire is escaped", () => {
+  const {html} = page([row({title: "<img src=x onerror=alert(1)>", client_build: "<b>web</b>", user: "\"><script>", refusal: "<x>", outcome: "refused", refusal_message: "<y>", ttff_ms: null})]);
+  const out = html();
+  assert.doesNotMatch(out, /<img |<script>|<b>web|<x>|<y>/);
+  assert.match(out, /&lt;img src=x/);
+});
 
-  await test("Index now sends the server's own offered request, and only that", async () => {
-    const h = harness();
-    const offered = [
-      row({index: {status: "pending", action: {kind: "enqueue", method: "POST", path: "/api/v1/files/9/analysis", body: {components: ["fragment_index"]}}}}),
-      row({attempt: "b", index: {status: "refused", action: {kind: "retry", method: "POST", path: "/api/v1/analysis/jobs/req-7/retry"}}}),
-      row({attempt: "c", index: {status: "pending", action: {kind: "enqueue", method: "POST", path: "https://elsewhere.example/steal", body: {}}}}),
-    ];
-    // Each action refreshes the page afterwards; the page is offered afresh.
-    h.context.nextPage = {rows: [], nodes: []};
-    for (let i = 0; i < offered.length; i += 1) {
-      h.api.ACTIVITY_STARTS.rows = offered;
-      await h.api.runActivityStartsAction(i);
-    }
-    const posts = h.context.calls.filter((call) => call.options && call.options.method === "POST");
-    assert.deepEqual(posts.map((call) => call.route), ["/files/9/analysis", "/analysis/jobs/req-7/retry"]);
-    assert.deepEqual(posts[0].options.body, {components: ["fragment_index"]});
-  });
+test("Starts is a tab for administrators only", () => {
+  const detail = {clustered: true, node_hostnames: HOSTNAMES, local_node_id: NODE_A, deliveries: [], live_tv: []};
+  const admin = loadActivity();
+  admin.run(`ACTIVITY_DATA.detail = ${JSON.stringify(detail)}`);
+  assert.match(admin.run("activityPageHtml()"), /role="tab" data-key="tab:starts"[^>]*onclick="activitySetTab\('starts'\)">Starts</);
+  const guest = loadActivity({me: {is_admin: false}});
+  guest.run(`ACTIVITY_DATA.detail = ${JSON.stringify(detail)}`);
+  guest.run("ACTIVITY_UI.tab = 'starts'");
+  const html = guest.run("activityPageHtml()");
+  assert.doesNotMatch(html, /act-tabs|tab:starts/);
+  assert.doesNotMatch(html, /Starts are incomplete|act-starts/, "a non-admin never gets the pane even if the view state says starts");
+});
 
-  await test("a refused request is shown, not swallowed", async () => {
-    const h = harness({api: async () => { throw new Error("analysis queue is disabled"); }});
-    h.api.ACTIVITY_STARTS.rows = [row({index: {status: "pending", action: {kind: "enqueue", method: "POST", path: "/api/v1/files/9/analysis", body: {}}}})];
-    await h.api.runActivityStartsAction(0);
-    assert.match(h.api.activityStartsHtml(h.api.ACTIVITY_STARTS, {}), /Could not request indexing: analysis queue is disabled/);
+test("selecting the tab shows its pane and reads the page", async () => {
+  const h = loadActivity({
+    hash: "#/activity",
+    api: async (url) => (url.startsWith("/activity/starts")
+      ? {rows: [row({})], nodes: [{node_id: NODE_A, status: "answered", rows: 1}], next_before: null, node_hostnames: HOSTNAMES}
+      : {}),
   });
+  h.run("activitySetTab('starts')");
+  await h.settle(); await h.settle();
+  assert.equal(h.run("ACTIVITY_UI.tab"), "starts");
+  const reads = h.calls.filter((c) => c.url.startsWith("/activity/starts"));
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].url, "/activity/starts?limit=100");
+  h.run(`ACTIVITY_DATA.detail = ${JSON.stringify({clustered: true, node_hostnames: HOSTNAMES, deliveries: [], live_tv: []})}`);
+  assert.match(h.run("activityStartsTabHtml()"), /data-open-key="start:claim-a"/);
+});
 
-  if (failures) {
-    process.stdout.write(`${failures} failed\n`);
-    process.exit(1);
+test("paging asks for strictly older starts and Newer returns", async () => {
+  const h = loadActivity({hash: "#/activity", api: async () => ({rows: [row({})], nodes: [], next_before: 1_699_999_000_000})});
+  await h.run("activityStartsPage(null)");
+  assert.equal(h.run("ACTIVITY_DATA.starts.next_before"), 1_699_999_000_000);
+  await h.run("activityStartsPage(ACTIVITY_DATA.starts.next_before)");
+  const urls = h.calls.map((c) => c.url);
+  assert.equal(urls[1], "/activity/starts?limit=100&before=1699999000000");
+  assert.deepEqual(JSON.parse(h.run("JSON.stringify(ACTIVITY_STARTS.history)")), [null]);
+  await h.run("activityStartsNewer()");
+  assert.equal(h.calls[2].url, "/activity/starts?limit=100");
+});
+
+test("Index now sends the server's own offered request, and only that", async () => {
+  const offered = [
+    row({attempt: "a", index: {status: "pending", action: {kind: "enqueue", method: "POST", path: "/api/v1/files/9/analysis", body: {components: ["fragment_index"]}}}}),
+    row({attempt: "b", index: {status: "refused", action: {kind: "retry", method: "POST", path: "/api/v1/analysis/jobs/req-7/retry"}}}),
+    row({attempt: "c", index: {status: "pending", action: {kind: "enqueue", method: "POST", path: "https://elsewhere.example/steal", body: {}}}}),
+    row({attempt: "d", index: {status: "pending", action: {kind: "enqueue", method: "POST", path: "/other/route", body: {}}}}),
+    row({attempt: "e", index: {status: "pending", action: {kind: "none"}}}),
+  ];
+  const h = loadActivity({api: async () => ({rows: [], nodes: []})});
+  h.run(`ACTIVITY_DATA.starts = ${JSON.stringify({rows: offered, nodes: []})}`);
+  for (const attempt of ["a", "b", "c", "d", "e", "unknown"]) {
+    await h.run(`activityStartsIndex(${JSON.stringify(attempt)})`);
   }
-  process.stdout.write("PASS activity-starts\n");
-})();
+  const posts = h.calls.filter((c) => c.options && c.options.method === "POST");
+  assert.deepEqual(posts.map((c) => c.url), ["/files/9/analysis", "/analysis/jobs/req-7/retry"]);
+  assert.deepEqual(posts[0].options.body, {components: ["fragment_index"]});
+});
+
+test("a non-admin cannot send an index request even from a stale button", async () => {
+  const h = loadActivity({me: {is_admin: false}});
+  h.run(`ACTIVITY_DATA.starts = ${JSON.stringify({rows: [row({index: {status: "pending", action: {kind: "enqueue", method: "POST", path: "/api/v1/files/9/analysis", body: {}}}})], nodes: []})}`);
+  await h.run("activityStartsIndex('claim-a')");
+  assert.equal(h.calls.length, 0);
+});
+
+test("a refused request is shown, not swallowed", async () => {
+  const h = loadActivity({api: async (url) => { if (url.startsWith("/files/")) throw new Error("analysis queue is disabled"); return {}; }});
+  h.run(`ACTIVITY_DATA.starts = ${JSON.stringify({rows: [row({index: {status: "pending", action: {kind: "enqueue", method: "POST", path: "/api/v1/files/9/analysis", body: {}}}})], nodes: []})}`);
+  await h.run("activityStartsIndex('claim-a')");
+  assert.ok(h.toasts.some((t) => /analysis queue is disabled/.test(t)), `toasts: ${h.toasts}`);
+});
+
+test("a failed read keeps the last page and says the refresh failed", async () => {
+  const h = loadActivity({hash: "#/activity", api: async () => { throw new Error("boom"); }});
+  h.run(`ACTIVITY_DATA.starts = ${JSON.stringify({rows: [row({})], nodes: []})}`);
+  await h.run("activityLoadStarts(PAGE_RENDER_GENERATION)");
+  const out = h.run("activityStartsTabHtml()");
+  assert.match(out, /Could not refresh: boom · showing what was last read/);
+  assert.match(out, /data-open-key="start:claim-a"/);
+});

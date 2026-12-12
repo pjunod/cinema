@@ -1,5 +1,67 @@
 use super::*;
 
+/// Activity's Stop on a progressive remux: the owner kills ffmpeg and ends
+/// the response body at once, without waiting for any serving grace.
+#[tokio::test]
+async fn remux_owner_ends_the_stream_on_an_admin_stop() {
+    let mut command = tokio::process::Command::new("sleep");
+    command.args(["60"]).kill_on_drop(true);
+    let child = command.spawn().expect("spawn remux stand-in");
+    let child_job = crate::process_control::ChildJob::attach(&child).expect("attach child job");
+    let (_serving_tx, serving_rx) =
+        tokio::sync::watch::channel(crate::serving_fence::ServingState {
+            ready: true,
+            loss_generation: 0,
+        });
+    let streams = crate::progressive::Streams::new();
+    let (_stream, registry_guard) = streams.register("player", 7, ("paul", None), 42, 5, 1.0);
+    let (_guard, fenced, owner) = spawn_remux_process_owner_with_source(
+        child,
+        child_job,
+        serving_rx,
+        0,
+        Some(registry_guard),
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    );
+    let stop_id = streams.list()[0].stop_id.clone();
+    assert!(streams.stop(&stop_id));
+    tokio::time::timeout(std::time::Duration::from_secs(10), owner)
+        .await
+        .expect("an admin stop ends the owner promptly")
+        .expect("owner task must not panic");
+    assert!(fenced.is_cancelled(), "the response body ends with it");
+    assert!(streams.list().is_empty(), "the row leaves Activity");
+}
+
+/// Activity's Stop on a direct play ends the range body that is streaming
+/// the file, short of its length, so the player sees the stream end.
+#[tokio::test]
+async fn a_direct_play_body_ends_on_an_admin_stop() {
+    use http_body_util::BodyExt;
+    let plays = crate::delivery::DirectPlays::new();
+    let player = crate::delivery::Key::new(7, 42, Some("pb-1"));
+    plays.record(player.clone(), "paul", None, 42, 5);
+    let stop = plays.body_stop(&player).expect("served");
+    let endless = futures_util::stream::repeat_with(|| {
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"frame"))
+    });
+    let response = end_body_on_stop(Response::new(Body::from_stream(endless)), stop);
+    let mut body = response.into_body();
+    assert!(body.frame().await.is_some(), "bytes flow before the stop");
+    assert!(plays.stop(&player.stop_id()));
+    let drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while body.frame().await.is_some() {}
+    })
+    .await;
+    assert!(drained.is_ok(), "the body ends after the stop");
+    assert!(
+        plays.body_stop(&player).is_none(),
+        "and its retry is refused"
+    );
+}
+
 #[test]
 fn a05_candidate_catalog_never_promotes_legacy_prior_provenance() {
     let prior = plurx_core::domain::NetworkPrior {
@@ -329,12 +391,14 @@ fn ambiguous_audio_sink_claims_are_refused_before_they_can_steer_playback() {
     let caps = playback::DeviceCaps {
         audio_sinks: vec![
             playback::AudioSink {
+                evidence: None,
                 codec: "eac3".into(),
                 max_channels: 6,
                 passthrough: true,
                 sample_rates_hz: vec![48_000],
             },
             playback::AudioSink {
+                evidence: None,
                 codec: "EAC3".into(),
                 max_channels: 2,
                 passthrough: false,
@@ -675,6 +739,7 @@ fn android_dv_caps(transports: &[&str]) -> playback::DeviceCaps {
         containers: vec!["mp4".into()],
         transports: transports.iter().map(|value| (*value).to_owned()).collect(),
         display: Some(playback::caps::DisplayCaps {
+            hdr10plus: None,
             hdr: true,
             dolby_vision: true,
             max_nits: None,
@@ -1167,6 +1232,10 @@ fn remux_omission_uses_the_preferred_audio_instead_of_stream_zero() {
     use plurx_core::domain::AudioStream;
 
     let track = |index: i64, language: &str, default: bool| AudioStream {
+        stream_id: None,
+        commentary: false,
+        descriptions: false,
+        profile: None,
         index,
         codec: "eac3".into(),
         channels: Some(6),
@@ -1223,6 +1292,10 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
         // not converted — see `file_can_convert_to_p81`.
         audio_streams: vec![
             AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
+                profile: None,
                 index: 0,
                 codec: "eac3".into(),
                 channels: Some(8),
@@ -1233,6 +1306,10 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
                 default: true,
             },
             AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
+                profile: None,
                 index: 3,
                 codec: "truehd".into(),
                 channels: Some(8),
@@ -3313,5 +3390,192 @@ fn one_burn_guard_judges_the_delivery_without_the_burn() {
             !plurx_core::playback::burn_would_discard_hdr(base, false),
             "{base}: a track that needs no burn is never refused"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn queued_media_frame_keeps_original_protection_after_body_drop() {
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+
+    let protection = Arc::new(
+        crate::admission::Admissions::new()
+            .try_acquire_protected_playback_lane()
+            .expect("no competing trial"),
+    );
+    let original = Arc::downgrade(&protection);
+    let mut body = protect_body(Response::new(Body::from("queued media")), protection).into_body();
+    let queued = body
+        .frame()
+        .await
+        .expect("data frame")
+        .expect("valid frame");
+    let bytes = queued.into_data().expect("response data");
+    drop(body);
+
+    assert_eq!(bytes.as_ref(), b"queued media");
+    assert!(
+        original.upgrade().is_some(),
+        "buffered egress retains its exact lane"
+    );
+    drop(bytes);
+    assert!(
+        original.upgrade().is_none(),
+        "all original egress aliases have closed"
+    );
+}
+
+/// Direct play, ranged the way a player fetches: the file as reassembled from
+/// its byte ranges carries every source RPU's extension blocks — the
+/// SYNTHETIC vector's L15, L18, extended L11 and level 200 included —
+/// identical and in order.
+#[tokio::test]
+async fn direct_play_ranges_keep_every_extension_block() {
+    let source = plurx_core::testfixtures::synthetic_dv_vector("p81");
+    let directory = crate::test_tempdir().expect("temporary raw files");
+    let path = directory.path().join("SYNTHETIC-cm4plus-p81.mp4");
+    tokio::fs::write(&path, &source).await.expect("fixture");
+    let len = source.len();
+    let get = |range: Option<String>| {
+        let path = path.clone();
+        async move {
+            let headers = range.as_deref().map(headers_with_range).unwrap_or_default();
+            let response = serve_file_range(&path, &headers, &Method::GET, None)
+                .await
+                .expect("range response");
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("read response")
+                .to_vec()
+        }
+    };
+
+    let whole = get(None).await;
+    // A start, a middle window that cuts through boxes, and an open tail.
+    let (a, b) = (len / 3, 2 * len / 3);
+    let mut ranged = get(Some(format!("bytes=0-{}", a - 1))).await;
+    ranged.extend(get(Some(format!("bytes={a}-{}", b - 1))).await);
+    ranged.extend(get(Some(format!("bytes={b}-"))).await);
+    for (route, delivered) in [("direct play", &whole), ("direct play, ranged", &ranged)] {
+        assert_eq!(delivered.as_slice(), source.as_slice(), "{route}");
+        plurx_core::testfixtures::assert_dv_blocks_kept(
+            route,
+            &source,
+            delivered,
+            Some(0),
+            plurx_core::testfixtures::BlockKeeping::Every,
+        );
+    }
+}
+
+/// Progressive remux (ffmpeg stream copy with Dolby Vision preserved), from
+/// the start and from a seek: every delivered RPU carries its source frame's
+/// extension blocks — the SYNTHETIC vector's L15, L18, extended L11 and
+/// level 200 included — identical and in order.
+#[test]
+fn progressive_remux_keeps_every_extension_block_from_start_and_seek() {
+    use plurx_core::fmp4::{FragmentReader, Unit};
+    use std::process::Command;
+
+    plurx_core::testfixtures::require_ffmpeg();
+    let timescale_of = |stream: &[u8]| {
+        let mut reader = FragmentReader::new();
+        reader.push(stream);
+        let Some(Unit::Init(init)) = reader.next_unit().expect("source init") else {
+            panic!("the vector begins with an init");
+        };
+        init.video().expect("video").timescale
+    };
+    // The P8.1 vector has one keyframe, so it proves the remux from the
+    // start. A seek needs keyframes to land on: the clean-CRA film (one every
+    // 42 frames, 12 s) with the same synthetic blocks in every sample.
+    let vector = plurx_core::testfixtures::synthetic_dv_vector("p81");
+    let film = {
+        let mut command = Command::new(plurx_core::testfixtures::ffmpeg());
+        command
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(plurx_core::testfixtures::source("clean-cra"))
+            .args([
+                "-map", "0:v:0", "-an", "-sn", "-c:v", "copy", "-tag:v", "hvc1",
+            ])
+            .args([
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ]);
+        plurx_core::testfixtures::with_synthetic_cm4plus_rpus(&plurx_core::testfixtures::run(
+            &mut command,
+        ))
+    };
+
+    let base = crate::test_tempdir().expect("progressive scratch");
+    for (route, source, start) in [
+        ("progressive remux", &vector, 0.0),
+        ("progressive remux, seek", &film, 5.0),
+    ] {
+        let timescale = timescale_of(source);
+        let frames = plurx_core::transcode::dv_ext_blocks::fmp4_frame_blocks(source)
+            .expect("source blocks")
+            .len();
+        let input = base.path().join(format!("SYNTHETIC-cm4plus-{start}.mp4"));
+        std::fs::write(&input, source).expect("write vector");
+        let mut media = hevc_file(Some("dolby_vision"));
+        media.path = input.clone();
+        media.dolby_vision.profile = Some(8);
+        media.dolby_vision.level = Some(6);
+        media.dolby_vision.bl_compat_id = Some(1);
+        media.dolby_vision.el_present = Some(false);
+        media.dolby_vision.rpu_present = Some(true);
+
+        let output = base.path().join(format!("progressive-{start}.mp4"));
+        let mut command = Command::new(crate::ffmpeg::ffmpeg_bin());
+        command
+            .args(["-y", "-hide_banner", "-loglevel", "error"])
+            .args(plurx_core::transcode::copy_input_seek_args(start))
+            .arg("-i")
+            .arg(&input)
+            .args(["-map", "0:V:0?", "-an", "-sn", "-c:v", "copy"])
+            .args(progressive_hevc_copy_args(&media, false, true, false))
+            .args([
+                "-avoid_negative_ts",
+                "make_zero",
+                "-video_track_timescale",
+                &timescale.to_string(),
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+                "-f",
+                "mp4",
+            ])
+            .arg(&output);
+        let result = command.output().expect("run progressive mux");
+        assert!(
+            result.status.success(),
+            "{route}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let delivered = std::fs::read(&output).expect("progressive output");
+        // The offset is derived from the first delivered frame's blocks, which
+        // carry its source frame index, and every later frame is held to it.
+        let compared = plurx_core::testfixtures::assert_dv_blocks_kept(
+            route,
+            source,
+            &delivered,
+            None,
+            plurx_core::testfixtures::BlockKeeping::Every,
+        );
+        if start == 0.0 {
+            assert_eq!(compared, frames, "{route}: every frame");
+        } else {
+            // A copy seek lands on the keyframe at or before 5 s (frame 84,
+            // 3.5 s) and runs to the end.
+            assert!(
+                compared < frames && compared > 0,
+                "{route}: {compared} of {frames}"
+            );
+            assert_eq!(compared, frames - 84, "{route}: from the keyframe at 3.5 s");
+        }
     }
 }

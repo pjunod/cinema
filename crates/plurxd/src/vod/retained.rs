@@ -262,7 +262,6 @@ pub(crate) async fn test_assert_sealed_cached_delivery(
     id: &str,
     expected: &crate::transcode::RetainedOutputFacts,
 ) {
-    use tokio::io::AsyncReadExt;
     let publication = serve
         .segment_before(
             id,
@@ -275,10 +274,9 @@ pub(crate) async fn test_assert_sealed_cached_delivery(
         .result
         .expect("cached delivery")
         .expect("member");
-    let mut bytes = Vec::new();
-    member
+    let bytes = member
         .file
-        .read_to_end(&mut bytes)
+        .read_all_bounded(member.len, Instant::now() + Duration::from_secs(1))
         .await
         .expect("real body");
     assert_eq!(bytes, vec![0; 1000]);
@@ -292,7 +290,11 @@ pub(crate) async fn test_assert_sealed_cached_delivery(
         serve
             .shared
             .retained_artifacts
-            .acquire_expected_for_request(expected, rendition, &rendition.recipe.retained_logical)
+            .acquire_expected_for_request(
+                expected,
+                &rendition.retained_probe(),
+                &rendition.recipe.retained_logical,
+            )
             .is_some(),
         "sealed receipt is strict restore authority"
     );
@@ -301,7 +303,11 @@ pub(crate) async fn test_assert_sealed_cached_delivery(
     assert!(serve
         .shared
         .retained_artifacts
-        .acquire_expected_for_request(&changed, rendition, &rendition.recipe.retained_logical)
+        .acquire_expected_for_request(
+            &changed,
+            &rendition.retained_probe(),
+            &rendition.recipe.retained_logical,
+        )
         .is_none());
     let readers = rendition.readers.lock().await;
     let manifest = rendition.manifest.lock().await;
@@ -331,6 +337,7 @@ pub(crate) async fn test_reorder_candidate_cost_isolation(
         .await
         .expect("source fence");
     let audio = plurx_core::playback::audio::AudioDelivery {
+        source_index: None,
         action: plurx_core::playback::audio::AudioAction::None,
         downmix: None,
         reason: "synthetic producer has no audio".to_owned(),
@@ -375,6 +382,7 @@ pub(crate) async fn test_reorder_candidate_cost_isolation(
         vod_copy_layout: None,
         rolling_hls_layout: None,
         source_telemetry: None,
+        speaker_atmos_source: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
@@ -384,6 +392,7 @@ pub(crate) async fn test_reorder_candidate_cost_isolation(
         finite_bitrate_limit_bps: None,
         quality_catalog: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         candidate_context: Some(Box::new(context)),
         file_id: file.id,
         playback_id: "reorder-cost".to_owned(),
@@ -453,12 +462,18 @@ pub(crate) async fn test_reorder_candidate_cost_isolation(
     (descriptor.recipe_digest, other)
 }
 
-#[derive(Debug)]
 pub(crate) struct RetainedVodArtifact {
     pub(super) private_preparation_origin: std::sync::OnceLock<PreparedOrigin>,
     pub(super) id: uuid::Uuid,
     pub(super) observation: CompleteOutputObservation,
     pub(super) directory: PathBuf,
+    /// The first typed static artifact reads from the SAME retained S. Its
+    /// directory path remains display/identity data, never read authority.
+    #[cfg(target_os = "linux")]
+    pub(super) finite_output:
+        Option<plurx_core::adaptive_resources::runtime::finite_vod::FiniteOutput>,
+    #[cfg(target_os = "linux")]
+    pub(super) static_policy: Option<super::background_artifact::StaticArtifactPolicy>,
     pub(super) charge: u64,
     pub(super) init_bytes: u64,
     pub(super) repair: Mutex<()>,
@@ -472,6 +487,18 @@ pub(crate) struct RetainedVodArtifact {
     pub(super) sealed_identity: std::sync::OnceLock<[u8; 32]>,
 }
 
+impl std::fmt::Debug for RetainedVodArtifact {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut item = formatter.debug_struct("RetainedVodArtifact");
+        item.field("id", &self.id)
+            .field("directory", &self.directory)
+            .field("durable", &self.durable);
+        #[cfg(target_os = "linux")]
+        item.field("finite_output", &self.finite_output.is_some());
+        item.finish_non_exhaustive()
+    }
+}
+
 /// Process-private provenance minted only by post-settlement exposure. It is
 /// absent from manifests, facts and every public/worker envelope.
 #[derive(Debug)]
@@ -481,6 +508,26 @@ pub(super) struct PreparedOrigin {
     executable: String,
     engine: String,
     source_metadata: [u8; 32],
+}
+
+impl PreparedOrigin {
+    /// Mint the origin of a settled static S from the same run that encoded
+    /// it. The run's own executable and engine digests and the admitted
+    /// source metadata are the authority; no Store row or manifest is read.
+    #[cfg(target_os = "linux")]
+    pub(super) fn settled_static(
+        reservation: uuid::Uuid,
+        artifact_id: uuid::Uuid,
+        provenance: &super::background_artifact::StaticArtifactProvenance,
+    ) -> Self {
+        Self {
+            _reservation: reservation,
+            artifact_id,
+            executable: provenance.executable.clone(),
+            engine: provenance.engine.clone(),
+            source_metadata: provenance.source_metadata,
+        }
+    }
 }
 
 /// Private versioned metadata identity complements the held physical object
@@ -503,6 +550,110 @@ pub(crate) fn manual_source_metadata(file: &MediaFile) -> Option<[u8; 32]> {
     ))
     .ok()?;
     (bytes.len() <= 64 * 1024).then(|| Sha256::digest(bytes).into())
+}
+
+/// Fixed part of a copy preparation's footprint beside its media: the init
+/// segment, playlist and identity metadata the allowance charges, and the
+/// retained manifest ([`super::retained_manifest::MAX_MANIFEST`]) publication
+/// moves out of the same reservation.
+const COPY_FOOTPRINT_SLACK: u64 = 64 * 1024 * 1024;
+
+/// The most a copy preparation of a `source_size`-byte source writes, and so
+/// the reservation it holds against the retained-output budget while it runs.
+///
+/// A copy keeps the source's video bitstream, and publication hard-links the
+/// prepared segments into the retained artifact rather than copying them
+/// (`retained_hard_link`), so the peak is one copy of the output, never two.
+/// The output is the source's bitstream re-wrapped in fragmented MP4 (a
+/// sixty-fourth of the source covers its per-sample fragment headers over
+/// the source container's own), plus `added_audio_bytes` for a soundtrack
+/// the copy encodes rather than carries ([`copy_added_audio_bytes`]), plus
+/// [`COPY_FOOTPRINT_SLACK`]. Writes past it fail the preparation, and
+/// assembly refuses wire bytes above it, so it must not under-count.
+pub(crate) fn copy_preparation_footprint(source_size: i64, added_audio_bytes: u64) -> Option<u64> {
+    let source = u64::try_from(source_size).ok()?;
+    source
+        .checked_add(source / 64)?
+        .checked_add(added_audio_bytes)?
+        .checked_add(COPY_FOOTPRINT_SLACK)
+}
+
+/// Audio bytes a copy writes beyond the source's own: a soundtrack it encodes
+/// at `bitrate_kbps` for the title's duration. A copied or absent soundtrack
+/// adds nothing (its bytes are part of the source). `None` when an encoded
+/// soundtrack's duration is unknown, so its size cannot be bounded.
+pub(crate) fn copy_added_audio_bytes(
+    audio: &plurx_core::playback::audio::AudioDelivery,
+    duration_ms: Option<i64>,
+) -> Option<u64> {
+    match &audio.action {
+        plurx_core::playback::audio::AudioAction::Encode { bitrate_kbps, .. } => {
+            let duration_ms = u64::try_from(duration_ms?).ok().filter(|ms| *ms > 0)?;
+            // kbit/s × ms = bits; ÷ 8 for bytes.
+            u64::from(*bitrate_kbps)
+                .checked_mul(duration_ms)
+                .map(|bits| bits.div_ceil(8))
+        }
+        _ => Some(0),
+    }
+}
+
+/// Whether a copy preparation reserving `footprint` bytes can ever be
+/// admitted into a retained-output budget of `budget` bytes. Enqueue refuses
+/// a copy this rejects, and the output drain cancels a queued one: no claim
+/// pass and no reservation can ever admit more than the whole budget.
+pub(crate) fn copy_fits_output_budget(footprint: Option<u64>, budget: u64) -> bool {
+    footprint.is_some_and(|bytes| bytes <= budget)
+}
+
+/// The cap a VOD start queues for a copy of a `source_size`-byte source
+/// delivering `audio`: its [`copy_preparation_footprint`]. `None` when an
+/// encoded soundtrack's duration is unknown, so it cannot be bounded.
+pub(crate) fn copy_output_cap(
+    source_size: i64,
+    duration_ms: Option<i64>,
+    audio: &plurx_core::playback::audio::AudioDelivery,
+) -> Option<u64> {
+    copy_added_audio_bytes(audio, duration_ms)
+        .and_then(|added| copy_preparation_footprint(source_size, added))
+}
+
+/// What the output drain does with a queued copy row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueuedCopyCap {
+    /// Its cap is the one a VOD start queues now, and the budget holds it.
+    Keep,
+    /// No reservation can ever admit it: its footprint, or what it asks
+    /// for, is larger than the whole budget (or cannot be bounded).
+    Unpublishable,
+    /// It asks for more than its footprint: queued under the former
+    /// twice-the-source cap, which clamped a source over half the budget to
+    /// the whole budget. The next playback queues the same output with its
+    /// footprint (the cap is part of the dedupe key), so this row only
+    /// waits beside it and holds an active-row slot.
+    Superseded,
+}
+
+/// Judge a queued copy row asking for `scratch_bytes` against `current`, the
+/// cap a VOD start would queue for it now ([`copy_output_cap`]). `exact` is
+/// false when `current` is only the floor (its encoded soundtrack's duration
+/// could not be read); a floor proves a row unpublishable, never superseded.
+pub(crate) fn queued_copy_cap(
+    scratch_bytes: i64,
+    current: Option<u64>,
+    exact: bool,
+    budget: u64,
+) -> QueuedCopyCap {
+    let Ok(asked) = u64::try_from(scratch_bytes) else {
+        return QueuedCopyCap::Unpublishable;
+    };
+    if asked > budget || !copy_fits_output_budget(current, budget) {
+        return QueuedCopyCap::Unpublishable;
+    }
+    if exact && current.is_some_and(|current| asked > current) {
+        return QueuedCopyCap::Superseded;
+    }
+    QueuedCopyCap::Keep
 }
 
 /// Closed manual intent binding; source metadata alone cannot identify a
@@ -537,6 +688,26 @@ pub(crate) fn encoded_policy_generation(
 }
 
 impl RetainedVodArtifact {
+    #[cfg(target_os = "linux")]
+    pub(super) async fn static_policy_current(
+        &self,
+        store: &dyn plurx_core::store::Store,
+    ) -> Result<bool, String> {
+        if self.finite_output.is_none() {
+            return Ok(true);
+        }
+        let policy = self
+            .static_policy
+            .ok_or("static S has no original policy binding")?;
+        let current = store
+            .playback_planning_snapshot(policy.file_id, &[])
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(current
+            .as_ref()
+            .is_some_and(|snapshot| policy.matches_snapshot(snapshot)))
+    }
+
     pub(super) fn facts(&self) -> crate::transcode::RetainedOutputFacts {
         crate::transcode::RetainedOutputFacts {
             artifact_id: self.id.to_string(),
@@ -573,8 +744,46 @@ impl RetainedVodArtifact {
             }
             None => (INIT_NAME.to_owned(), self.observation.served_init.clone()),
         };
-        let path = self.directory.join(&name);
         let etag = format!("{}-{digest}", self.id);
+        #[cfg(target_os = "linux")]
+        if let Some(output) = &self.finite_output {
+            use plurx_core::adaptive_resources::runtime::finite_vod::FiniteFile;
+            let (file, expected_len) = match index {
+                Some(index) => (
+                    FiniteFile::Segment(index),
+                    self.observation.members[index as usize].bytes,
+                ),
+                None => (FiniteFile::Init, self.init_bytes),
+            };
+            let len = output
+                .file_len(file)
+                .await
+                .map_err(|error| VodError::Io(error.into_io_error()))?
+                .filter(|len| *len == expected_len)
+                .ok_or_else(|| {
+                    VodError::ProducerFailed(
+                        "retained finite artifact length differs from its sealed manifest"
+                            .to_owned(),
+                    )
+                })?;
+            return Ok(SegmentReady {
+                observed_media_duration_ms: index
+                    .and_then(|entry| plan_media_duration_ms(rendition, entry)),
+                file: ReadyFile::Finite {
+                    output: output.clone(),
+                    file,
+                    len,
+                },
+                len,
+                etag: format!("{etag}-{len}"),
+                delivery: Arc::clone(delivery),
+                retained_lease: Some(Arc::clone(self)),
+                // The original counted S reader gates exact finite eviction.
+                cache_pin: None,
+                projection_scratch: None,
+            });
+        }
+        let path = self.directory.join(&name);
         let opened = open_ready(&path, &etag, delivery).await;
         let mut ready = match opened {
             Ok(ready) => ready,
@@ -622,7 +831,9 @@ impl RetainedVodArtifact {
             // Verified old bytes are never authority for a new producer.
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let gate = shared.rendition_build_gate(&rendition.key);
+        let gate = shared
+            .rendition_build_gate(&rendition.key)
+            .map_err(io::Error::other)?;
         let _gate = gate.lock().await;
         let init = rendition.identity.lock().await.identity.clone();
         let _manifest = rendition.manifest.lock().await;
@@ -746,6 +957,10 @@ impl Drop for AssemblyReservation {
 struct RetainedState {
     entries: HashMap<[u8; 32], RetainedEntry>,
     retired: VecDeque<Arc<RetainedVodArtifact>>,
+    #[cfg(target_os = "linux")]
+    finite_closing: VecDeque<FiniteArtifactClosing>,
+    #[cfg(target_os = "linux")]
+    static_policy_cursor: Option<[u8; 32]>,
     rolling: HashMap<[u8; 32], rolling_retained::RollingEntry>,
     rolling_retired: VecDeque<Arc<RollingArtifact>>,
     bytes: u64,
@@ -768,10 +983,28 @@ impl RetainedState {
     fn artifact_count(&self) -> usize {
         self.entries.len()
             + self.retired.len()
+            + {
+                #[cfg(target_os = "linux")]
+                {
+                    self.finite_closing.len()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    0
+                }
+            }
             + self.rolling.len()
             + self.rolling_retired.len()
             + self.preparations.len()
     }
+}
+
+#[cfg(target_os = "linux")]
+struct FiniteArtifactClosing {
+    ticket: Arc<
+        tokio::sync::Mutex<plurx_core::adaptive_resources::runtime::finite_vod::FiniteCloseTicket>,
+    >,
+    charge: u64,
 }
 
 struct PreparationAssemblyOutcome {
@@ -805,6 +1038,60 @@ pub(super) struct RetainedArtifactRegistry {
 }
 
 impl RetainedArtifactRegistry {
+    /// Install only a known-retained finite S after the exact background
+    /// Store publication committed. The caller keeps the original Arc on
+    /// refusal; no pathname link, repair or decoded Store DTO creates S.
+    #[cfg(target_os = "linux")]
+    pub(super) fn expose_finite_static(
+        &self,
+        artifact: Arc<RetainedVodArtifact>,
+        budget: u64,
+    ) -> Result<(), Arc<RetainedVodArtifact>> {
+        if artifact.finite_output.is_none()
+            || artifact.static_policy.is_none()
+            || !artifact.durable
+            || artifact.logical.is_none()
+        {
+            return Err(artifact);
+        }
+        let mut state = self.state.lock().expect("retained registry lock");
+        if state
+            .entries
+            .get(&artifact.observation.rates.identity)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.artifact, &artifact))
+        {
+            return Ok(());
+        }
+        let Some(total) = state.bytes.checked_add(artifact.charge) else {
+            return Err(artifact);
+        };
+        if !state.startup_done
+            || !state.cold_ready
+            || !state.orphans.is_empty()
+            || state.artifact_count() >= MAX_ARTIFACTS
+            || state
+                .entries
+                .contains_key(&artifact.observation.rates.identity)
+            || total
+                .checked_add(state.cold_capacity)
+                .is_none_or(|bytes| bytes > budget)
+            || state.entries.try_reserve(1).is_err()
+        {
+            return Err(artifact);
+        }
+        artifact.validated.store(true, Release);
+        state.bytes = total;
+        state.entries.insert(
+            artifact.observation.rates.identity,
+            RetainedEntry {
+                artifact,
+                used: Instant::now(),
+                idle_since: None,
+            },
+        );
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn test_has_artifact(&self, facts: &crate::transcode::RetainedOutputFacts) -> bool {
         self.state
@@ -836,6 +1123,12 @@ impl RetainedArtifactRegistry {
             state.cold_capacity,
             state.artifact_count(),
         )
+    }
+
+    /// Charge `bytes` of retained output as a published artifact would.
+    #[cfg(test)]
+    pub(super) fn test_hold_retained_bytes(&self, bytes: u64) {
+        self.state.lock().expect("retained registry lock").bytes += bytes;
     }
 
     #[cfg(test)]
@@ -1226,7 +1519,7 @@ impl RetainedArtifactRegistry {
     pub(super) fn acquire_expected_for_request(
         &self,
         facts: &crate::transcode::RetainedOutputFacts,
-        rendition: &Rendition,
+        probe: &RetainedAttachProbe<'_>,
         incoming_logical: &Option<super::retained_manifest::LogicalOutput>,
     ) -> Option<Arc<RetainedVodArtifact>> {
         if !facts.valid() {
@@ -1243,18 +1536,15 @@ impl RetainedArtifactRegistry {
         let artifact = self.acquire(&origin)?;
         (artifact.facts() == *facts
             && artifact.logical == *incoming_logical
-            && (artifact.recipe_key == rendition.key
+            && (artifact.recipe_key == probe.key
                 || ((artifact.durable
                     || artifact
                         .private_preparation_origin
                         .get()
                         .is_some_and(|origin| origin.artifact_id == artifact.id))
                     && artifact.logical.is_some()
-                    && artifact.observation.preimage.playlist.as_slice()
-                        == rendition.playlist.as_slice()))
-            && rendition.source.as_ref().is_some_and(|source| {
-                source.unchanged_in_place() && source.object_version() == artifact.source_version
-            }))
+                    && artifact.observation.preimage.playlist.as_slice() == probe.playlist))
+            && probe.attaches_under_source_version(&artifact.source_version))
         .then_some(artifact)
     }
 
@@ -1263,14 +1553,14 @@ impl RetainedArtifactRegistry {
     /// PreparedOrigin; restart discovery does not participate in this lookup.
     pub(super) async fn acquire_prepared_manual(
         &self,
-        rendition: &Rendition,
+        probe: &RetainedAttachProbe<'_>,
         incoming_logical: &Option<super::retained_manifest::LogicalOutput>,
         incoming_file: &MediaFile,
     ) -> Option<Arc<RetainedVodArtifact>> {
-        if rendition.recipe.measured_candidate.is_some() || incoming_logical.is_none() {
+        if probe.recipe.measured_candidate.is_some() || incoming_logical.is_none() {
             return None;
         }
-        self.acquire_prepared_private(rendition, incoming_logical, incoming_file, None)
+        self.acquire_prepared_private(probe, incoming_logical, incoming_file, None)
             .await
     }
 
@@ -1278,7 +1568,7 @@ impl RetainedArtifactRegistry {
     /// never a persisted job result or a discovered manifest.
     pub(super) async fn acquire_prepared_candidate(
         &self,
-        rendition: &Rendition,
+        probe: &RetainedAttachProbe<'_>,
         incoming_logical: &Option<super::retained_manifest::LogicalOutput>,
         incoming_file: &MediaFile,
         request: &SessionRequest,
@@ -1286,19 +1576,19 @@ impl RetainedArtifactRegistry {
         if tracing::enabled!(target: "plurxd::vodserve", tracing::Level::DEBUG) {
             tracing::debug!(target: "plurxd::vodserve",
                 context_present = request.candidate_context.is_some(),
-                binding_present = rendition.recipe.measured_candidate.is_some(),
+                binding_present = probe.recipe.measured_candidate.is_some(),
                 incoming_logical_present = incoming_logical.is_some(),
                 request_audio_present = request.audio_delivery.is_some(),
-                recipe_audio_present = rendition.recipe.audio_delivery.is_some(),
+                recipe_audio_present = probe.recipe.audio_delivery.is_some(),
                 request_audio_valid = request.audio_delivery.as_ref().is_some_and(|a| a.valid_snapshot()),
-                recipe_audio_valid = rendition.recipe.audio_delivery.as_ref().is_some_and(|a| a.valid_snapshot()),
-                audio_identity_matches = request.audio_delivery.as_ref().zip(rendition.recipe.audio_delivery.as_ref())
+                recipe_audio_valid = probe.recipe.audio_delivery.as_ref().is_some_and(|a| a.valid_snapshot()),
+                audio_identity_matches = request.audio_delivery.as_ref().zip(probe.recipe.audio_delivery.as_ref())
                     .is_some_and(|(r, a)| r.byte_identity() == a.byte_identity()),
                 "Prepared candidate acquisition prerequisites");
             if let Some((context, binding)) = request
                 .candidate_context
                 .as_ref()
-                .zip(rendition.recipe.measured_candidate.as_ref())
+                .zip(probe.recipe.measured_candidate.as_ref())
             {
                 let candidate = &context.selected_candidate;
                 let matches = serde_json::json!({
@@ -1328,7 +1618,7 @@ impl RetainedArtifactRegistry {
             }
         }
         let context = request.candidate_context.as_ref()?;
-        let binding = rendition.recipe.measured_candidate.as_ref()?;
+        let binding = probe.recipe.measured_candidate.as_ref()?;
         let candidate = &context.selected_candidate;
         if request.presentation != crate::transcode::Presentation::Vod
             || !candidate.identity_matches()
@@ -1363,23 +1653,19 @@ impl RetainedArtifactRegistry {
             request.audio_delivery.as_ref()?
         };
         if !audio.valid_snapshot()
-            || !rendition
-                .recipe
-                .audio_delivery
-                .as_ref()
-                .is_some_and(|actual| {
-                    actual.valid_snapshot() && actual.byte_identity() == audio.byte_identity()
-                })
+            || !probe.recipe.audio_delivery.as_ref().is_some_and(|actual| {
+                actual.valid_snapshot() && actual.byte_identity() == audio.byte_identity()
+            })
         {
             return None;
         }
-        self.acquire_prepared_private(rendition, incoming_logical, incoming_file, Some(binding))
+        self.acquire_prepared_private(probe, incoming_logical, incoming_file, Some(binding))
             .await
     }
 
     async fn acquire_prepared_private(
         &self,
-        rendition: &Rendition,
+        probe: &RetainedAttachProbe<'_>,
         incoming_logical: &Option<super::retained_manifest::LogicalOutput>,
         incoming_file: &MediaFile,
         candidate: Option<&RetainedCandidateBinding>,
@@ -1390,9 +1676,9 @@ impl RetainedArtifactRegistry {
                 "Prepared retained output acquisition unavailable");
             return None;
         }
-        let (executable_digest, engine_digest) = match &rendition.recipe.encoding {
+        let (executable_digest, engine_digest) = match &probe.recipe.encoding {
             Some(encoding) => {
-                if !recipe_engine_is_current(&rendition.recipe).await {
+                if !recipe_engine_is_current(probe.recipe).await {
                     tracing::debug!(target: "plurxd::vodserve",
                         recipe_engine_current = false,
                         "Prepared retained output acquisition unavailable");
@@ -1453,15 +1739,15 @@ impl RetainedArtifactRegistry {
                         source_metadata_matches = origin.is_some_and(|o| o.source_metadata == source_metadata),
                         candidate_matches = artifact.candidate.as_ref() == candidate,
                         actual_audio_valid = artifact.audio_delivery.as_ref().is_some_and(|a| a.valid_snapshot()),
-                        requested_audio_valid = rendition.recipe.audio_delivery.as_ref().is_some_and(|a| a.valid_snapshot()),
-                        audio_identity_matches = artifact.audio_delivery.as_ref().zip(rendition.recipe.audio_delivery.as_ref())
+                        requested_audio_valid = probe.recipe.audio_delivery.as_ref().is_some_and(|a| a.valid_snapshot()),
+                        audio_identity_matches = artifact.audio_delivery.as_ref().zip(probe.recipe.audio_delivery.as_ref())
                             .is_some_and(|(a, r)| a.byte_identity() == r.byte_identity()),
                         validated = artifact.validated.load(Acquire),
                         logical_matches = artifact.logical == *incoming_logical,
-                        playlist_matches = artifact.observation.preimage.playlist == rendition.playlist,
-                        source_present = rendition.source.is_some(),
-                        source_unchanged = rendition.source.as_ref().is_some_and(|source| source.unchanged_in_place()),
-                        source_version_matches = rendition.source.as_ref().is_some_and(|s| s.object_version() == artifact.source_version),
+                        playlist_matches = artifact.observation.preimage.playlist.as_slice() == probe.playlist,
+                        source_present = probe.source_present(),
+                        source_unchanged = probe.source_unchanged(),
+                        source_version_matches = probe.attaches_under_source_version(&artifact.source_version),
                         candidate_fields = %binding,
                         logical_fields = ?logical,
                         "Prepared retained output acquisition comparison");
@@ -1476,7 +1762,7 @@ impl RetainedArtifactRegistry {
                         artifact
                             .audio_delivery
                             .as_ref()
-                            .zip(rendition.recipe.audio_delivery.as_ref())
+                            .zip(probe.recipe.audio_delivery.as_ref())
                             .is_some_and(|(actual, requested)| {
                                 actual.valid_snapshot()
                                     && requested.valid_snapshot()
@@ -1485,12 +1771,12 @@ impl RetainedArtifactRegistry {
                     })
                     && artifact.validated.load(Acquire)
                     && artifact.logical == *incoming_logical
-                    && artifact.observation.preimage.playlist == rendition.playlist
-                    && rendition.source.as_ref().is_some_and(|source| source.unchanged_in_place() && source.object_version() == artifact.source_version))
+                    && artifact.observation.preimage.playlist.as_slice() == probe.playlist
+                    && probe.attaches_under_source_version(&artifact.source_version))
                 .then(|| artifact.facts())
             })
         }?;
-        self.acquire_expected_for_request(&facts, rendition, incoming_logical)
+        self.acquire_expected_for_request(&facts, probe, incoming_logical)
     }
 
     /// Only an exact issued proof may request lazy full-byte validation. The
@@ -1504,7 +1790,7 @@ impl RetainedArtifactRegistry {
         budget: Duration,
     ) -> Option<Arc<RetainedVodArtifact>> {
         if let Some(artifact) =
-            self.acquire_expected_for_request(facts, rendition, incoming_logical)
+            self.acquire_expected_for_request(facts, &rendition.retained_probe(), incoming_logical)
         {
             return Some(artifact);
         }
@@ -1584,7 +1870,7 @@ impl RetainedArtifactRegistry {
             return None;
         }
         artifact.validated.store(true, Release);
-        self.acquire_expected_for_request(facts, rendition, incoming_logical)
+        self.acquire_expected_for_request(facts, &rendition.retained_probe(), incoming_logical)
     }
     #[cfg(test)]
     pub(super) fn acquire_expected(
@@ -1592,7 +1878,11 @@ impl RetainedArtifactRegistry {
         facts: &crate::transcode::RetainedOutputFacts,
         rendition: &Rendition,
     ) -> Option<Arc<RetainedVodArtifact>> {
-        self.acquire_expected_for_request(facts, rendition, &rendition.recipe.retained_logical)
+        self.acquire_expected_for_request(
+            facts,
+            &rendition.retained_probe(),
+            &rendition.recipe.retained_logical,
+        )
     }
     #[cfg(test)]
     async fn reacquire_expected(
@@ -1820,6 +2110,10 @@ impl RetainedArtifactRegistry {
             id,
             observation,
             directory,
+            #[cfg(target_os = "linux")]
+            finite_output: None,
+            #[cfg(target_os = "linux")]
+            static_policy: None,
             charge,
             init_bytes,
             repair: Mutex::new(()),
@@ -1894,11 +2188,9 @@ impl RetainedArtifactRegistry {
         rendition: &Arc<Rendition>,
         preparation: &super::copy_preparation::CopyPreparation,
         artifact: &Arc<RetainedVodArtifact>,
-    ) -> bool {
-        let _gate = shared
-            .rendition_build_gate(&rendition.key)
-            .lock_owned()
-            .await;
+    ) -> Result<bool, String> {
+        let gate = shared.rendition_build_gate(&rendition.key)?;
+        let _gate = gate.lock_owned().await;
         let readers = rendition.readers.lock().await;
         if !readers.is_empty()
             || !preparation.publication_current(rendition)
@@ -1914,12 +2206,12 @@ impl RetainedArtifactRegistry {
                 .complete_observation()
                 .is_some_and(|current| current == artifact.observation)
         {
-            return false;
+            return Ok(false);
         }
         let Some(source_metadata) = manual_source_metadata(&rendition.recipe.file) else {
-            return false;
+            return Ok(false);
         };
-        preparation.publish_staged(rendition, artifact, |artifact| {
+        Ok(preparation.publish_staged(rendition, artifact, |artifact| {
             let mut state = self.state.lock().expect("retained registry lock");
             let _ = artifact.private_preparation_origin.set(PreparedOrigin {
                 _reservation: preparation.allowance.nonce,
@@ -1937,7 +2229,7 @@ impl RetainedArtifactRegistry {
                     idle_since: None,
                 },
             );
-        })
+        }))
     }
 
     async fn link_complete(
@@ -1950,7 +2242,9 @@ impl RetainedArtifactRegistry {
             tracing::debug!(target: "plurxd::vodserve", phase = "link", reason, io_kind = ?error.kind(), "complete output assembly refused");
             error
         }
-        let gate = shared.rendition_build_gate(&rendition.key);
+        let gate = shared
+            .rendition_build_gate(&rendition.key)
+            .map_err(io::Error::other)?;
         let _gate = gate.lock().await;
         let init = rendition.identity.lock().await.identity.clone();
         let _manifest = rendition.manifest.lock().await;
@@ -2080,12 +2374,84 @@ impl RetainedArtifactRegistry {
         Ok(())
     }
 
+    /// Reconcile one original finite S per existing maintenance pass. The
+    /// compact cursor prevents a Store error or a hot reader from starving
+    /// other entries; no growing selection Vec or second scheduler is needed.
+    /// A successful changed/missing snapshot removes exposure only. Original
+    /// readers and typed native/journal cleanup still precede any refund.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn reconcile_static_policy(&self, store: &dyn plurx_core::store::Store) {
+        let Ok(_collector) = self.collector.try_lock() else {
+            return;
+        };
+        let selected = {
+            let mut state = self.state.lock().expect("retained registry lock");
+            let eligible = |entry: &&RetainedEntry| {
+                entry.artifact.finite_output.is_some() && entry.artifact.static_policy.is_some()
+            };
+            let after = state
+                .entries
+                .iter()
+                .filter(|(identity, entry)| {
+                    eligible(entry)
+                        && state
+                            .static_policy_cursor
+                            .is_none_or(|cursor| **identity > cursor)
+                })
+                .min_by_key(|(identity, _)| **identity)
+                .or_else(|| {
+                    state
+                        .entries
+                        .iter()
+                        .filter(|(_, entry)| eligible(entry))
+                        .min_by_key(|(identity, _)| **identity)
+                })
+                .map(|(identity, entry)| (*identity, Arc::clone(&entry.artifact)));
+            if let Some((identity, _)) = &after {
+                state.static_policy_cursor = Some(*identity);
+            }
+            after
+        };
+        let Some((_identity, artifact)) = selected else {
+            return;
+        };
+        match artifact.static_policy_current(store).await {
+            Ok(true) => {}
+            Ok(false) => self.withdraw_static_policy(&artifact),
+            Err(error) => {
+                tracing::warn!(target: "plurxd::vodserve", %error, "static policy observation unavailable; original S remains charged");
+            }
+        }
+    }
+
+    /// Stop new lookups atomically against this exact original Arc. Current
+    /// readers retain their rich owner; retirement uses the same typed queue.
+    #[cfg(target_os = "linux")]
+    pub(super) fn withdraw_static_policy(&self, artifact: &Arc<RetainedVodArtifact>) {
+        let identity = artifact.observation.rates.identity;
+        let mut state = self.state.lock().expect("retained registry lock");
+        if artifact.finite_output.is_some()
+            && state
+                .entries
+                .get(&identity)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.artifact, artifact))
+        {
+            let entry = state
+                .entries
+                .remove(&identity)
+                .expect("same selected static entry");
+            state.retired.push_back(entry.artifact);
+        }
+    }
+
     /// The single maintenance owner keeps failed cleanup charged. An artifact
     /// cannot be reacquired once moved from the index to the deletion queue.
     pub(super) async fn collect(&self, base: &Path) {
         let Ok(_collector) = self.collector.try_lock() else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        self.collect_finite_closing().await;
         if !self.own_namespace(base).await {
             return;
         }
@@ -2133,6 +2499,11 @@ impl RetainedArtifactRegistry {
         if Arc::strong_count(&artifact) != 2 {
             return;
         }
+        #[cfg(target_os = "linux")]
+        if artifact.finite_output.is_some() {
+            self.retire_finite_artifact(artifact).await;
+            return;
+        }
         let result = remove_artifact_batch(&artifact.directory).await;
         match result {
             Ok(true) => {
@@ -2143,6 +2514,117 @@ impl RetainedArtifactRegistry {
             Ok(false) => {}
             Err(error) => {
                 tracing::warn!(target: "plurxd::vodserve", %error, artifact = %artifact.id, "retained artifact cleanup remains charged")
+            }
+        }
+    }
+
+    /// `Some` identifies an original finite S even when its aliases or
+    /// collector are busy. Such a selection must never fall through to raw
+    /// legacy namespace cleanup.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn pressure_evict_finite(&self, path: &Path) -> Option<bool> {
+        let selected = {
+            let state = self.state.lock().expect("retained registry lock");
+            state
+                .entries
+                .values()
+                .map(|entry| &entry.artifact)
+                .chain(state.retired.iter())
+                .find(|artifact| artifact.directory == path && artifact.finite_output.is_some())
+                .map(|artifact| (Arc::strong_count(artifact) == 1, Arc::clone(artifact)))
+        };
+        let (exclusive, artifact) = selected?;
+        if !exclusive {
+            return Some(false);
+        }
+        let Ok(_collector) = self.collector.try_lock() else {
+            return Some(false);
+        };
+        {
+            let mut state = self.state.lock().expect("retained registry lock");
+            let identity = state.entries.iter().find_map(|(identity, entry)| {
+                Arc::ptr_eq(&entry.artifact, &artifact).then_some(*identity)
+            });
+            if let Some(identity) = identity {
+                let entry = state
+                    .entries
+                    .remove(&identity)
+                    .expect("selected finite artifact");
+                state.retired.push_back(entry.artifact);
+            }
+        }
+        self.retire_finite_artifact(artifact).await;
+        // The budget refreshes real inventory after every callback. Only the
+        // original typed close below may alter S, never this path lookup.
+        Some(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn retire_finite_artifact(&self, artifact: Arc<RetainedVodArtifact>) {
+        if Arc::strong_count(&artifact) != 2 {
+            return;
+        }
+        let Some(output) = &artifact.finite_output else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        match output.prepare_eviction(deadline).await {
+            Ok(ticket) => {
+                let closing = FiniteArtifactClosing {
+                    ticket: Arc::new(tokio::sync::Mutex::new(ticket)),
+                    charge: artifact.charge,
+                };
+                // Install the same compact selector before dropping any rich
+                // original owner. A cancelled waiter leaves it in this book.
+                let removed = {
+                    let mut state = self.state.lock().expect("retained registry lock");
+                    let Some(index) = state
+                        .retired
+                        .iter()
+                        .position(|entry| Arc::ptr_eq(entry, &artifact))
+                    else {
+                        return;
+                    };
+                    let removed = state.retired.remove(index);
+                    state.finite_closing.push_back(closing);
+                    removed
+                };
+                drop(removed);
+                drop(artifact);
+                self.collect_finite_closing().await;
+            }
+            Err(error) => {
+                tracing::warn!(target: "plurxd::vodserve", %error, artifact = %artifact.id, "finite artifact eviction remains charged")
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn collect_finite_closing(&self) {
+        let ticket = self
+            .state
+            .lock()
+            .expect("retained registry lock")
+            .finite_closing
+            .front()
+            .map(|entry| Arc::clone(&entry.ticket));
+        let Some(ticket) = ticket else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = ticket.lock().await.finish_retirement(deadline).await;
+        match result {
+            Ok(()) => {
+                let mut state = self.state.lock().expect("retained registry lock");
+                if let Some(finished) = state
+                    .finite_closing
+                    .pop_front_if(|entry| Arc::ptr_eq(&entry.ticket, &ticket))
+                {
+                    state.bytes = state.bytes.saturating_sub(finished.charge);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(target: "plurxd::vodserve", %error, "finite artifact closure remains charged")
             }
         }
     }
@@ -2278,7 +2760,15 @@ impl RetainedArtifactRegistry {
         candidates
     }
 
-    pub(super) async fn pressure_evict(&self, path: &Path) -> io::Result<bool> {
+    pub(super) async fn pressure_evict(
+        &self,
+        path: &Path,
+        runtime: Option<&plurx_core::adaptive_resources::runtime::NodeResourceRuntime>,
+    ) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Some(result) = self.pressure_evict_finite(path).await {
+            return Ok(result);
+        }
         let Ok(_collector) = self.collector.try_lock() else {
             return Ok(false);
         };
@@ -2302,8 +2792,11 @@ impl RetainedArtifactRegistry {
                 .cloned()
         };
         let Some(artifact) = artifact else {
-            return self.pressure_evict_rolling(path).await;
+            return self.pressure_evict_rolling(path, runtime).await;
         };
+        if runtime.is_some_and(|runtime| runtime.protects_output_path(path)) {
+            return Ok(false);
+        }
         if !remove_artifact_within(path, Instant::now() + RETAINED_GC_TICK_BUDGET).await? {
             return Ok(false);
         }
@@ -2361,6 +2854,10 @@ mod tests {
         );
         if encoded_candidate {
             file.audio_streams = vec![plurx_core::domain::AudioStream {
+                stream_id: None,
+                commentary: false,
+                descriptions: false,
+                profile: None,
                 index: 0,
                 codec: "aac".into(),
                 channels: Some(2),
@@ -2376,6 +2873,7 @@ mod tests {
             vod_copy_layout: None,
             rolling_hls_layout: None,
             source_telemetry: None,
+            speaker_atmos_source: None,
             dv_processing_destination: None,
             retain_output: None,
             dv_refit_digest: None,
@@ -2385,6 +2883,7 @@ mod tests {
             finite_bitrate_limit_bps: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             file_id: file.id,
             playback_id: "durable".into(),
             quality_catalog: None,
@@ -2438,7 +2937,8 @@ mod tests {
         }
         let mut resolved_request = request.clone();
         if encoded_candidate {
-            let audio = plurx_core::playback::audio::resolve_audio(
+            let audio = plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
                 file.audio_streams.first(),
                 &request.audio_claim.as_ref().expect("typed claim").profile(),
                 plurx_core::playback::audio::AudioRoute::EncodedVod,
@@ -2556,7 +3056,12 @@ mod tests {
         let reused = serve
             .shared
             .retained_artifacts
-            .acquire_prepared_candidate(&rendition, logical, &rendition.recipe.file, &request)
+            .acquire_prepared_candidate(
+                &rendition.retained_probe(),
+                logical,
+                &rendition.recipe.file,
+                &request,
+            )
             .await
             .expect("reuse exact server-resolved encoded audio");
         assert_eq!(reused.facts(), facts);
@@ -2579,7 +3084,12 @@ mod tests {
             serve
                 .shared
                 .retained_artifacts
-                .acquire_prepared_candidate(&rendition, logical, &rendition.recipe.file, &altered)
+                .acquire_prepared_candidate(
+                    &rendition.retained_probe(),
+                    logical,
+                    &rendition.recipe.file,
+                    &altered
+                )
                 .await
                 .is_none(),
             "changed route claim refuses"
@@ -2590,13 +3100,19 @@ mod tests {
             serve
                 .shared
                 .retained_artifacts
-                .acquire_prepared_candidate(&rendition, logical, &rendition.recipe.file, &altered)
+                .acquire_prepared_candidate(
+                    &rendition.retained_probe(),
+                    logical,
+                    &rendition.recipe.file,
+                    &altered
+                )
                 .await
                 .is_none(),
             "changed source offset refuses"
         );
         altered = request.clone();
         altered.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None,
             downmix: None,
             reason: "wrong retained snapshot".into(),
@@ -2605,13 +3121,19 @@ mod tests {
             serve
                 .shared
                 .retained_artifacts
-                .acquire_prepared_candidate(&rendition, logical, &rendition.recipe.file, &altered)
+                .acquire_prepared_candidate(
+                    &rendition.retained_probe(),
+                    logical,
+                    &rendition.recipe.file,
+                    &altered
+                )
                 .await
                 .is_none(),
             "explicit mismatched audio must not fallback"
         );
         let mut invalid = request.clone();
         invalid.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::Encode {
                 codec: "aac".into(),
                 channels: 0,
@@ -2626,7 +3148,12 @@ mod tests {
             serve
                 .shared
                 .retained_artifacts
-                .acquire_prepared_candidate(&rendition, logical, &rendition.recipe.file, &invalid)
+                .acquire_prepared_candidate(
+                    &rendition.retained_probe(),
+                    logical,
+                    &rendition.recipe.file,
+                    &invalid
+                )
                 .await
                 .is_none(),
             "invalid explicit snapshot must not fallback"
@@ -2637,7 +3164,12 @@ mod tests {
             serve
                 .shared
                 .retained_artifacts
-                .acquire_prepared_candidate(&rendition, logical, &rendition.recipe.file, &claimless)
+                .acquire_prepared_candidate(
+                    &rendition.retained_probe(),
+                    logical,
+                    &rendition.recipe.file,
+                    &claimless
+                )
                 .await
                 .is_none(),
             "missing snapshot cannot borrow authority without its typed claim"
@@ -2651,7 +3183,7 @@ mod tests {
                 .shared
                 .retained_artifacts
                 .acquire_prepared_candidate(
-                    &rendition,
+                    &rendition.retained_probe(),
                     &altered_logical,
                     &rendition.recipe.file,
                     &request
@@ -2759,14 +3291,24 @@ mod tests {
             serve
                 .shared
                 .retained_artifacts
-                .acquire_expected_for_request(&facts, &fresh, &fresh.recipe.retained_logical)
+                .acquire_expected_for_request(
+                    &facts,
+                    &fresh.retained_probe(),
+                    &fresh.recipe.retained_logical,
+                )
                 .expect("verified incoming cached attachment")
         };
         let session = Session {
+            original_subtitle_catalog: true,
+            adopted_reader: None,
             requested_audio_index: None,
+            speaker_atmos_source: None,
             vod_copy_layout: None,
             encoded_projection: None,
             children: Vec::new(),
+            parked_children: Vec::new(),
+            #[cfg(target_os = "linux")]
+            succession: None,
             root_admission: None,
             processed_reuse_scope: None,
             processed_reuse_seed: None,
@@ -2776,6 +3318,7 @@ mod tests {
             rendition: Some(Arc::clone(&fresh)),
             retained_output: Some(artifact),
             rendition_key: fresh.key.clone(),
+            client: None,
             file: Arc::new(fresh.recipe.file.clone()),
             playback_id: "cached-attachment".into(),
             user_name: "fixture".into(),
@@ -2803,10 +3346,15 @@ mod tests {
             control: StdMutex::new(crate::playback_control::ControlState::default()),
             marker_destinations: Vec::new(),
             control_observed_at: None,
+            placed_by: std::sync::OnceLock::new(),
             last_control_snapshot: None,
             control_end: None,
             control_end_snapshot: None,
             prepared_incarnation: None,
+            #[cfg(target_os = "linux")]
+            finite_session_slot: None,
+            #[cfg(target_os = "linux")]
+            finite_control_slot: None,
             terminal_cleanup: None,
             tombstone: None,
         };
@@ -2995,7 +3543,7 @@ mod tests {
         assert!(!serve
             .shared
             .retained_artifacts
-            .pressure_evict(&path)
+            .pressure_evict(&path, None)
             .await
             .expect("reader protected"));
         assert!(path.join(INIT_NAME).exists());
@@ -3003,7 +3551,7 @@ mod tests {
         assert!(serve
             .shared
             .retained_artifacts
-            .pressure_evict(&path)
+            .pressure_evict(&path, None)
             .await
             .expect("idle eviction"));
         assert!(!path.exists());
@@ -3693,6 +4241,7 @@ mod tests {
         let digest = [42; 32];
         let candidate_id = CandidateId::for_recipe_digest(digest);
         let audio = plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None,
             downmix: None,
             reason: "actual fixture producer has no audio".to_owned(),
@@ -3758,6 +4307,7 @@ mod tests {
             vod_copy_layout: None,
             rolling_hls_layout: None,
             source_telemetry: None,
+            speaker_atmos_source: None,
             dv_processing_destination: None,
             retain_output: None,
             dv_refit_digest: None,
@@ -3766,6 +4316,7 @@ mod tests {
             passive_vod: false,
             finite_bitrate_limit_bps: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             candidate_context: Some(Box::new(
                 crate::transcode::TranscodeManager::candidate_context(&candidate),
             )),

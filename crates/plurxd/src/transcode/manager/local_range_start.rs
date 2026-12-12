@@ -191,8 +191,7 @@ impl TranscodeManager {
         // On rejection register_session already delegated retirement to its
         // owner. On success the registered session has that responsibility.
         pending.0 = None;
-        registration
-            .map_err(|reason| format!("local copy range registration refused: {reason:?}"))?;
+        registration.map_err(|reason| reason.start_error("local copy range"))?;
         self.emit_session_event(
             &session_id,
             &session,
@@ -201,6 +200,8 @@ impl TranscodeManager {
         )
         .await;
         Ok(Some(StartInfo {
+            hdr10plus_carried: false,
+            hdr10plus_generated: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,
             processed_dv_profile: None,

@@ -126,9 +126,6 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.core.app.PictureInPictureModeChangedInfo
 import androidx.core.util.Consumer
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
@@ -158,6 +155,7 @@ import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.PlaybackTarget
 import tv.plurx.app.ui.catchingUnlessCancelled
 import tv.plurx.app.ui.currentFormFactor
+import tv.plurx.app.ui.components.EnhancementJobRef
 import tv.plurx.app.ui.components.LoadingBox
 import tv.plurx.app.ui.components.MediaFact
 import tv.plurx.app.ui.components.MediaFactChip
@@ -176,7 +174,9 @@ import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Surface
 
-private data class Plan(
+// Each accepted load owns a new controller, even when a refreshed session's
+// decision fields match and only its newly generated HLS master has changed.
+private class Plan(
     override val title: String,
     val subtitle: String?,
     val releaseDate: String?,
@@ -556,7 +556,7 @@ fun PlayerScreen(
         PlaybackIntent(initialQuality = vm.preferences.value.playbackQuality)
     }
 
-    ImmersivePlaybackEffect()
+    tv.plurx.app.ui.ImmersiveSystemBars()
 
     LaunchedEffect(itemId, fileId, generation) {
         failed = false
@@ -651,7 +651,20 @@ fun PlayerScreen(
                 retainedSubtitle = playbackSubtitle,
                 progressiveCaptionIntent = progressiveCaptionIntent,
                 subtitleTextIntent = subtitleTextIntent,
-                onSubtitleChanged = { playbackSubtitle = SubtitleChoice(it) },
+                onSubtitleChanged = { playbackSubtitle = it },
+                onStoredPlan = refresh@{ incumbent, choice, id, embeddedIndex ->
+                    val previous = plan ?: return@refresh
+                    val refreshed = loadPlan(vm, itemId, fileId, PreplayTracks(playbackAudio, SubtitleChoice(null)),
+                        requestedQuality, presentationTarget, playbackAudioOffset, admittedDisplayPeak)
+                    if (plan !== previous || !incumbent.progressiveCaptions.ownsAI(choice)) return@refresh
+                    val stored = refreshed.subtitles.singleOrNull { it.matchesAITrack(id, embeddedIndex) } ?: return@refresh
+                    choice.storedTrack = stored
+                    resumeAt = incumbent.positionForPlaybackIntent()
+                    startReason = "ai-subtitles"
+                    attemptOpenedAtMs = monotonicNowMs()
+                    progressiveCaptionIntent.prepareOwnerTransfer()
+                    plan = refreshed
+                },
                 onReload = { position, reason, quality ->
                     progressiveCaptionIntent.prepareOwnerTransfer()
                     resumeAt = position
@@ -669,50 +682,6 @@ fun PlayerScreen(
                 onClick = onReturnToChannel,
                 modifier = Modifier.align(Alignment.TopEnd).padding(16.dp),
             ) { Text("Return to channel") }
-        }
-    }
-}
-
-@Composable
-private fun ImmersivePlaybackEffect() {
-    val activity = androidx.activity.compose.LocalActivity.current ?: return
-    val lifecycleOwner = LocalLifecycleOwner.current
-
-    DisposableEffect(activity, lifecycleOwner) {
-        val window = activity.window
-        val decorView = window.decorView
-        val insetsController = WindowCompat.getInsetsController(window, decorView)
-        var active = true
-
-        val enterImmersiveMode = Runnable {
-            if (!active) return@Runnable
-            WindowCompat.setDecorFitsSystemWindows(window, false)
-            insetsController.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            insetsController.hide(WindowInsetsCompat.Type.systemBars())
-        }
-        val focusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
-            if (hasFocus) decorView.post(enterImmersiveMode)
-        }
-        val lifecycleObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) decorView.post(enterImmersiveMode)
-        }
-
-        decorView.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
-        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
-        // Waiting for the decor view's next frame prevents the initial request from
-        // being lost while Compose and PlayerView are still taking window focus.
-        decorView.post(enterImmersiveMode)
-
-        onDispose {
-            active = false
-            decorView.removeCallbacks(enterImmersiveMode)
-            if (decorView.viewTreeObserver.isAlive) {
-                decorView.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
-            }
-            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
-            insetsController.show(WindowInsetsCompat.Type.systemBars())
-            WindowCompat.setDecorFitsSystemWindows(window, true)
         }
     }
 }
@@ -826,7 +795,8 @@ private fun PlayerContent(
     retainedSubtitle: SubtitleChoice?,
     progressiveCaptionIntent: ProgressiveCaptionIntent,
     subtitleTextIntent: SubtitleTextTranslationIntent,
-    onSubtitleChanged: (Long?) -> Unit,
+    onSubtitleChanged: (SubtitleChoice) -> Unit,
+    onStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     onReload: (Long, String, PlaybackQuality) -> Unit,
     onPlayNext: (PlaybackTarget) -> Unit,
     onExit: () -> Unit,
@@ -870,6 +840,7 @@ private fun PlayerContent(
             retainedSubtitle = retainedSubtitle,
             progressiveCaptionIntent = progressiveCaptionIntent,
             subtitleTextIntent = subtitleTextIntent,
+            refreshStoredPlan = onStoredPlan,
             replan = onReload,
         )
     }
@@ -1240,9 +1211,9 @@ private fun PlayerContent(
             }
         }
         if (plan.subtitles.isNotEmpty()) {
-            result += OwnedTrack("subtitles", "subtitles-off", "Off", controller.selectedSubtitle == null && controller.progressiveCaptions.selected == null) { if (controller.switchSubtitle(null)) { onSubtitleChanged(null); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }
+            result += OwnedTrack("subtitles", "subtitles-off", "Off", controller.selectedSubtitle == null && controller.progressiveCaptions.selected == null && !controller.progressiveCaptions.aiSelected) { if (controller.switchSubtitle(null)) { onSubtitleChanged(SubtitleChoice(null)); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }
             plan.subtitles.forEach { track -> result += OwnedTrack("subtitles", "server-subtitle:${track.index}", track.title ?: track.language ?: "Subtitle ${track.index}", controller.selectedSubtitle == track.index) {
-                if (controller.switchSubtitle(track.index)) { onSubtitleChanged(track.index); RemoteOutcome.Applied } else RemoteOutcome.Unavailable
+                if (controller.switchSubtitle(track.index)) { onSubtitleChanged(SubtitleChoice(track.index, track.downloaded_subtitle_id)); RemoteOutcome.Applied } else RemoteOutcome.Unavailable
             } }
         } else {
             val text = controller.player.currentTracks.groups.filter { it.type == androidx.media3.common.C.TRACK_TYPE_TEXT }
@@ -1375,10 +1346,14 @@ private fun PlayerContent(
         onDispose { lifecycle.removeObserver(observer) }
     }
     DisposableEffect(controller) {
+        fun saveWatchProgress() {
+            val position = controller.watchPositionAfterOpeningMs() ?: return
+            vm.postProgress(itemId, plan.globalPosition(position), plan.progressDurationMs, method = controller.deliveryMode)
+        }
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                if (!playing) vm.postProgress(itemId, plan.globalPosition(controller.realPosition()), plan.progressDurationMs, method = controller.deliveryMode)
+                if (!playing) saveWatchProgress()
             }
 
             override fun onPlaybackStateChanged(state: Int) {
@@ -1421,7 +1396,7 @@ private fun PlayerContent(
         controller.startAt(startMs, startReason, attemptOpenedAtMs)
         onDispose {
             controller.reportScreenDisposed()
-            vm.postProgress(itemId, plan.globalPosition(controller.realPosition()), plan.progressDurationMs, method = controller.deliveryMode)
+            saveWatchProgress()
             controller.removePlayerListener(listener)
             controller.removePlayerListener(screenOn)
             controller.release()
@@ -1520,6 +1495,7 @@ private fun PlayerContent(
     // else happened to recompose — in practice the 0.0 s of the wait's start.
     var waitRunwayMs by remember(controller) { mutableLongStateOf(0L) }
     LaunchedEffect(controller) {
+        controller.resumeAISubtitles(onSubtitleChanged)
         while (true) {
             if (pendingMs == null) positionMs = controller.realPosition()
             waitRunwayMs = (controller.player.bufferedPosition - controller.player.currentPosition)
@@ -1530,7 +1506,11 @@ private fun PlayerContent(
     LaunchedEffect(controller) {
         while (true) {
             delay(10_000)
-            if (isPlaying) vm.reportProgress(itemId, plan.globalPosition(controller.realPosition()), plan.progressDurationMs, method = controller.deliveryMode)
+            if (isPlaying) {
+                controller.watchPositionAfterOpeningMs()?.let { position ->
+                    vm.reportProgress(itemId, plan.globalPosition(position), plan.progressDurationMs, method = controller.deliveryMode)
+                }
+            }
         }
     }
     LaunchedEffect(lastInteraction, isPlaying, panel, pendingMs, blockingFault) {
@@ -1721,6 +1701,17 @@ private fun PlayerContent(
             ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
         }
 
+        // A job reference, never message text: the sheet reads the job itself.
+        var enhancementJob by remember { mutableStateOf<EnhancementJobRef?>(null) }
+        enhancementJob?.let { job ->
+            tv.plurx.app.ui.components.EnhancementWorkSheet(
+                jobId = job.id,
+                load = vm::enhancementWork,
+                prioritize = vm::prioritizeEnhancementWork,
+                cancel = vm::cancelEnhancementWork,
+                onDismiss = { enhancementJob = null },
+            )
+        }
         if (playbackTransportOnScreen(isInPip, controlsVisible, panel, statsMode, blockingFault != null)) {
             Controls(
                 diagnosticGeneration = controller.diagnosticAuthorizationGeneration,
@@ -1763,7 +1754,12 @@ private fun PlayerContent(
                     toneMapPeakNits = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_nits,
                     toneMapPeakSource = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_source,
                 ),
+                enhancementStatus = controller.enhancementStatus,
+                onViewJob = { enhancementJob = EnhancementJobRef(it) },
                 onTransportHeight = { transportHeightPx = it },
+                marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee,
+                playbackMethod = tv.plurx.app.ui.playbackMethod(controller.deliveryMode),
+                playbackReasons = plan.reasons,
                 // The arrow is the `close` control, not the BACK key: `Back`
                 // in `Transport` is `Hide`, so the arrow hid the chrome it was
                 // drawn in. `closeSteps` closes what is open, then exits.
@@ -1818,9 +1814,7 @@ private fun PlayerContent(
                 selectedServerAudio = controller.selectedAudio,
                 selectedServerSubtitle = controller.selectedSubtitle,
                 progressiveCaptions = controller.progressiveCaptions,
-                onGenerateCaptions = { onSubtitleChanged(null); controller.generateCaptions(it) },
-                subtitleTextTranslation = controller.subtitleTextTranslation,
-                onUseTranslatedCaption = { onSubtitleChanged(it); controller.reloadTranslatedCaption() },
+                onAISubtitles = { route, language -> onSubtitleChanged(SubtitleChoice(null)); controller.toggleAISubtitles(route, language, onSubtitleChanged) },
                 onServerAudio = {
                     onAudioChanged(it)
                     controller.switchAudio(it)
@@ -1829,7 +1823,8 @@ private fun PlayerContent(
                     focus(panelOpener)
                 },
                 onServerSubtitle = {
-                    if (controller.switchSubtitle(it)) onSubtitleChanged(it)
+                    if (controller.switchSubtitle(it)) onSubtitleChanged(SubtitleChoice(it,
+                        plan.subtitles.firstOrNull { track -> track.index == it }?.downloaded_subtitle_id))
                     panel = null
                     poke()
                     focus(panelOpener)
@@ -1999,6 +1994,9 @@ internal fun Controls(
     initialFocus: PlayerControlId = PlayerControlId.PlayPause,
     focusRequestTicket: Int = 0,
     mediaFacts: List<MediaFact> = emptyList(),
+    /** The pending upgrade's stage; its one chip sits with the facts until active or declined. */
+    enhancementStatus: tv.plurx.app.data.EnhancementStatus? = null,
+    onViewJob: ((String) -> Unit)? = null,
     markerAvailable: Boolean = false,
     focus: PlayerControlFocus? = null,
     lastFocusedControl: PlayerControlId = PlayerControlId.PlayPause,
@@ -2017,6 +2015,14 @@ internal fun Controls(
     onInfo: () -> Unit,
     onPip: (() -> Unit)?,
     onTransportHeight: (Int) -> Unit = {},
+    /**
+     * Marquee layout: title, quality pills and the playback-method badge sit
+     * top-leading on their own scrim and show and hide with these controls.
+     * Placement only — every value comes from state the player already holds.
+     */
+    marquee: Boolean = false,
+    playbackMethod: tv.plurx.app.ui.PlaybackMethod? = null,
+    playbackReasons: List<String> = emptyList(),
 ) {
     RemoteOrder(buildList {
         if (durationMs > 0) add("player:Timeline")
@@ -2089,17 +2095,30 @@ internal fun Controls(
     }
 
     Box(Modifier.fillMaxSize()) {
-        Row(
-            Modifier.align(Alignment.TopStart).fillMaxWidth().padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TvIconButton(
-                onClick = onClose,
-                modifier = Modifier.focusProperties {
-                    canFocus = formFactor != FormFactor.Television
-                },
+        if (marquee) {
+            MarqueePlayerHeading(
+                title = title,
+                subtitle = subtitle,
+                mediaFacts = mediaFacts,
+                method = playbackMethod,
+                reasons = playbackReasons,
+                television = formFactor == FormFactor.Television,
+                compact = formFactor == FormFactor.Compact,
+                onClose = onClose,
+            )
+        } else {
+            Row(
+                Modifier.align(Alignment.TopStart).fillMaxWidth().padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close", tint = Color.White)
+                TvIconButton(
+                    onClick = onClose,
+                    modifier = Modifier.focusProperties {
+                        canFocus = formFactor != FormFactor.Television
+                    },
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close", tint = Color.White)
+                }
             }
         }
 
@@ -2119,7 +2138,7 @@ internal fun Controls(
                 .padding(top = 72.dp, bottom = 22.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
+            if (!marquee) Text(
                 playerHeading(title, subtitle),
                 color = Color.White,
                 style = MaterialTheme.typography.headlineSmall,
@@ -2127,12 +2146,17 @@ internal fun Controls(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (mediaFacts.isNotEmpty()) {
+            // Under Marquee the facts move up beside the title; the pending
+            // enhancement chip (an action) stays here with the controls.
+            if (marquee && enhancementStatus != null) {
+                tv.plurx.app.ui.components.EnhancementPendingChip(enhancementStatus, onViewJob = onViewJob)
+            } else if (!marquee && (mediaFacts.isNotEmpty() || enhancementStatus != null)) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     mediaFacts.forEach { fact -> MediaFactChip(fact) }
+                    enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
                 }
             }
 
@@ -2431,7 +2455,10 @@ private fun PlayerInfo(
     // show that.
     val surfaceRevision = controller.surfaceRevision
     val surfaceHistory = remember(surfaceRevision) { controller.surfaceHistory }
-    val selectedAudio = player.audioFormat?.let(::audioLabel)
+    val selectedAudio = player.audioFormat?.let { format ->
+        val playing = audioLabel(format)
+        controller.confirmedSplitAudio?.let { "$playing · a$it" } ?: playing
+    }
         ?: plan.audio.firstOrNull { it.index == controller.selectedAudio }?.let(::serverAudioLabel)
         ?: plan.audio.firstOrNull { it.default }?.let(::serverAudioLabel)
     val selectedSubtitle = controller.progressiveCaptions.selected?.let {
@@ -2493,6 +2520,8 @@ private fun PlayerInfo(
                 ?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f }
                 ?.let { if (it == 1f) "1:1" else String.format(Locale.US, "≈%.4f:1", it) },
             playingAudio = selectedAudio,
+            deviceAudio = tv.plurx.app.data.deviceAudioSummary(plan.audioOutputRoute),
+            deliveredAudio = controller.deliveredAudio,
             dynamicRange = dynamicRangeSummary(
                 source = sourceDynamicRange(plan.source),
                 delivered = controller.deliveredRange,
@@ -2509,6 +2538,7 @@ private fun PlayerInfo(
                 controller.effectiveProcessingGeneration,
                 controller.deliveredRange,
             ),
+            hdr10plusRow = tv.plurx.app.ui.components.hdr10plusInfoRow(controller.hdr10plus),
             subtitles = selectedSubtitle,
             decoder = videoFormat?.codecs ?: videoFormat?.sampleMimeType,
             stalls = "${controller.playbackStallCount} (${controller.playbackStallCount} supply · 0 decode)",
@@ -2601,6 +2631,9 @@ internal data class PlaybackInfoDetails(
     val streamFrame: String? = null,
     val streamPixelAspect: String? = null,
     val playingAudio: String? = null,
+    /** The snapshotted output route as "HDMI · 8 ch"; null when no route is known. */
+    val deviceAudio: String? = null,
+    val deliveredAudio: tv.plurx.app.data.DeliveredAudio? = null,
     val dynamicRange: String? = null,
     /** Active enhancement badges ("FEL · RPU"), or "None active"; null hides the row. */
     val enhancementSummary: String? = null,
@@ -2608,6 +2641,8 @@ internal data class PlaybackInfoDetails(
     val enhancement: List<String>? = null,
     /** Server-written Dolby Vision metadata and display target rows; null value hides each. */
     val dvRows: tv.plurx.app.ui.components.DvInfoRows = tv.plurx.app.ui.components.DvInfoRows(),
+    /** Server-written HDR10+ metadata row; null hides it. */
+    val hdr10plusRow: tv.plurx.app.ui.components.DvInfoRow? = null,
     val subtitles: String = "Off",
     val decoder: String? = null,
     val stalls: String? = null,
@@ -2777,7 +2812,16 @@ internal fun playbackInfoRows(
         InfoRow("frame_comparison", "Frame comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Unavailable"),
         InfoRow("aspect_comparison", "Aspect comparison", "NOW DECODING", setOf(PlaybackStatsMode.Details, PlaybackStatsMode.Debug), "Not verified"),
         InfoRow("stream_format", "Stream format", "NOW DECODING", StandardAndDebug, details.playingVideo ?: "Not reported"),
-        InfoRow("device_audio", "Device audio output", "NOW DECODING", StandardAndDebug, "Not reported"),
+        InfoRow("device_audio", "Device audio output", "NOW DECODING", StandardAndDebug, details.deviceAudio ?: "Not reported"),
+        InfoRow(
+            "delivered_audio",
+            "Delivered audio",
+            "NOW DECODING",
+            StandardAndDebug,
+            details.deliveredAudio?.summary ?: "Unavailable",
+            note = details.deliveredAudio?.reason,
+            placement = "notes",
+        ),
         InfoRow(
             "dynamic_range",
             "Dynamic range",
@@ -2801,6 +2845,8 @@ internal fun playbackInfoRows(
             details.dvRows.metadata?.value, note = details.dvRows.metadata?.note, placement = "notes"),
         InfoRow("display_target", "Display target", "NOW DECODING", DetailsAndDebug,
             details.dvRows.target?.value, note = details.dvRows.target?.note, placement = "notes"),
+        InfoRow("hdr10plus_metadata", "HDR10+ metadata", "NOW DECODING", DetailsAndDebug,
+            details.hdr10plusRow?.value, note = details.hdr10plusRow?.note, placement = "notes"),
         InfoRow("decode_audio", "Stream audio track", "NOW DECODING", StandardAndDebug, details.playingAudio, placement = "notes"),
         InfoRow("frames", "Frames", "NOW DECODING", StandardAndDebug, details.frames, tone = videoHealthTone(details.videoHealth)),
         InfoRow(

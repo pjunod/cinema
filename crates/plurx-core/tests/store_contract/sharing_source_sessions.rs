@@ -943,12 +943,58 @@ async fn installed_source_lifecycle(cluster: &source_contract::SourceContractClu
         .await
         .expect("foreign proof refusal")
         .is_none());
-    let route = store
+    // A leader stall loses the answer of a committed activation: the caller
+    // must see an exact commit-unknown, never a generic database error.
+    HiqliteAuthStore::validation_lose_source_activation_answer("second");
+    let unknown = store
         .activate_source_media_session(&authority, &activation)
         .await
-        .expect("guarded first Source activation")
-        .expect("first Source start")
+        .expect_err("committed activation answered with the consensus timeout");
+    assert!(
+        unknown.is_commit_unknown(),
+        "an ambiguous activation must stay recognisably commit-unknown: {unknown}"
+    );
+    // The owner resolves it by replaying the exact identity under authority
+    // re-derived from a current observation, with its own new time and lease:
+    // the replay reads back the route the lost answer committed.
+    let SourceWriteAuthorityRead::Ready(authority) = store
+        .prepare_source_activation_authority(
+            &assignment,
+            &credential,
+            &observation(&client, &credential, local_raft_id).await,
+        )
+        .await
+        .expect("re-derived activation authority")
+    else {
+        panic!("current authority after a commit-unknown activation")
+    };
+    let committed_lease = activation.lease_expires_at_ms;
+    let mut replayed = activation.clone();
+    replayed.now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64;
+    replayed.lease_expires_at_ms = replayed.now_ms + 60000;
+    let route = store
+        .activate_source_media_session(&authority, &replayed)
+        .await
+        .expect("guarded exact replay after a commit-unknown activation")
+        .expect("the committed first Source start")
         .route;
+    assert_eq!(
+        route.lease_expires_at_ms, committed_lease,
+        "the replay reads back the committed route; it writes no second activation"
+    );
+    for table in ["media_sessions", "media_playback_pointers"] {
+        let rows = client
+            .query_consistent_map::<SchemaText, _>(
+                format!("SELECT CAST(count(*) AS TEXT) AS value FROM {table}"),
+                hiqlite::params!(),
+            )
+            .await
+            .expect("activation census");
+        assert_eq!(rows[0].value, "1", "one committed activation in {table}");
+    }
     assert_eq!(route.principal, activation.principal);
     assert_eq!(route.session_id, activation.session_id);
     assert_eq!(route.owner_node_id, owner_node_id);
@@ -1271,4 +1317,40 @@ async fn installed_source_lifecycle(cluster: &source_contract::SourceContractClu
     );
     let rows=client.query_consistent_map::<SchemaText,_>("SELECT CAST(count(*) AS TEXT) AS value FROM sharing_source_session_bindings WHERE reservation_state='held'",hiqlite::params!()).await.expect("other grants retained");
     assert_eq!(rows[0].value, "6");
+    let replacement = Uuid::new_v4();
+    cluster.publish_metadata_ingress_boot(replacement).await;
+    let proof = observation(&client, &credential, local_raft_id).await;
+    let incarnation = assignment.binding().incarnation_id();
+    let replay = store
+        .superseded_source_incarnations(
+            &owner_node_id,
+            replacement,
+            Some(incarnation),
+            None,
+            &proof,
+            1,
+        )
+        .await
+        .expect("exact released incarnation after real replicated boot change");
+    let [found] = replay.as_slice() else {
+        panic!("superseded receipt appears only for exact owner")
+    };
+    assert_eq!(found.dead_boot(), boot);
+    assert_eq!(
+        found.assignment().custody_identity(),
+        assignment.custody_identity()
+    );
+    assert!(found.credential_matches(&"f".repeat(64)));
+    assert!(found.released());
+    assert!(store
+        .superseded_source_incarnations(&owner_node_id, boot, Some(incarnation), None, &proof, 1)
+        .await
+        .expect("unpublished current boot")
+        .is_empty());
+    assert!(store
+        .superseded_source_incarnations(&owner_node_id, replacement, None, None, &proof, 64)
+        .await
+        .expect("maintenance scans only held dispatches")
+        .iter()
+        .all(|row| row.assignment().binding().incarnation_id() != incarnation));
 }

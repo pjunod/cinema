@@ -233,6 +233,7 @@ const SHARED_CONSTANT_SOURCES: &[(&str, &str)] = &[
     ("publication.rs", include_str!("publication.rs")),
     ("renditionplan.rs", include_str!("renditionplan.rs")),
     ("telemetry.rs", include_str!("telemetry.rs")),
+    ("tmdb_match.rs", include_str!("tmdb_match.rs")),
     (
         "timeline_annotations.rs",
         include_str!("timeline_annotations.rs"),
@@ -280,7 +281,11 @@ const STATEMENT_KEYWORDS: [&str; 5] = ["UPDATE", "INSERT", "SELECT", "DELETE", "
 // expand its named paths_are helper binding or the later fence replacement;
 // root_removal_composition_preserves_placeholder_order validates the actual
 // complete statements for both fenced and unfenced construction instead.
-const EXPECTED_FRAGMENTS: usize = 10;
+// The Live TV ledger's closed-hold purge appends its revision guard to
+// `trial_domain::closed_hold_purge()`, a placeholder-free helper the scanner
+// cannot expand; the guard introduces `$1` then `$2`, so the composed
+// statement binds in order.
+const EXPECTED_FRAGMENTS: usize = 11;
 
 /// One Rust string literal, with its escapes decoded.
 #[derive(Clone)]

@@ -124,6 +124,10 @@ pub async fn mint(
             "subtitle must be a stream index or -1 (off)".into(),
         ));
     }
+    // A handoff is owned by the sign-in that started it and ends with it.
+    // A personal access token is not a sign-in row, so say so plainly
+    // instead of failing the insert into a 401 that reads as "signed out".
+    super::access_tokens::require_interactive(&source_token)?;
     state
         .store
         .get_file(request.file_id)
@@ -467,6 +471,84 @@ pub async fn scoped_direct(
     .await
 }
 
+pub(super) fn speaker_atmos_source_key(version: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(version.as_bytes()))
+}
+
+/// Resolve only a published speaker render for this admitted source generation.
+/// With `expected_source`, the current source object version must also equal
+/// that pin (an HLS session's create fence); a replaced source is a 404.
+pub(super) async fn speaker_atmos_asset(
+    state: &AppState,
+    id: i64,
+    track: usize,
+    expected_source: Option<&str>,
+) -> Result<(String, std::path::PathBuf), ApiError> {
+    let missing = || ApiError::NotFound("speaker Atmos render");
+    let file = super::stream::load_file(state, id).await?;
+    if !file
+        .audio_streams
+        .get(track)
+        .is_some_and(|audio| matches!(audio.codec.as_str(), "eac3" | "truehd"))
+    {
+        return Err(missing());
+    }
+    let directory = state
+        .runtime_cache_dir
+        .join("speaker-atmos-v1")
+        .join(id.to_string())
+        .join(track.to_string());
+    if !tokio::fs::metadata(&directory)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Err(missing());
+    }
+    let source = crate::fragment_index_cluster::inspect_source(&file)
+        .await
+        .map_err(|_| missing())?;
+    if expected_source.is_some_and(|expected| expected != source) {
+        return Err(missing());
+    }
+    let source_key = speaker_atmos_source_key(&source);
+    let wave = directory.join(format!("{source_key}.wav"));
+    if !tokio::fs::symlink_metadata(&wave)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return Err(missing());
+    }
+    Ok((source_key, wave))
+}
+
+/// Discovery uses the same scope as original file playback.
+pub async fn scoped_speaker_atmos(
+    principal: PlaybackPrincipal,
+    State(state): State<AppState>,
+    AxPath((id, track)): AxPath<(i64, usize)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    principal.require_file(id)?;
+    let (version, _) = speaker_atmos_asset(&state, id, track, None).await?;
+    Ok(Json(serde_json::json!({ "version": version })))
+}
+
+/// Every byte range keeps the version selected before playback.
+pub async fn scoped_speaker_atmos_media(
+    principal: PlaybackPrincipal,
+    State(state): State<AppState>,
+    AxPath((id, track, requested)): AxPath<(i64, usize, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    principal.require_file(id)?;
+    let (current, wave) = speaker_atmos_asset(&state, id, track, None).await?;
+    if requested != current {
+        return Err(ApiError::NotFound("speaker Atmos render"));
+    }
+    super::stream::serve_file_range(&wave, &headers, &method, None).await
+}
+
 /// GET /api/v1/files/{id}/subs/{subtitle} — a text track as WebVTT.
 pub async fn scoped_subtitles_vtt(
     principal: PlaybackPrincipal,
@@ -492,7 +574,7 @@ pub async fn scoped_hls_create(
     headers: HeaderMap,
     RemoteAddress(remote): RemoteAddress,
     Json(body): Json<super::hls::CreateSession>,
-) -> Result<Json<super::hls::StartResponse>, ApiError> {
+) -> Result<super::hls::FundedStartReply, ApiError> {
     principal.require_file(id)?;
     if principal.handoff.is_some() {
         super::hls::create_native(principal.user, state, id, headers, remote, body).await

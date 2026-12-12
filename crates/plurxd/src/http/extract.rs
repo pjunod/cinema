@@ -764,6 +764,15 @@ impl ScopedKey {
             // Revoked is indistinguishable from never-existed, on purpose.
             return Err(ApiError::Unauthorized);
         }
+        // An end date set in Settings → Integrations. The date lives in its
+        // own table, so a node built before key end dates existed never
+        // reads it; the end is enforced once every node runs this build.
+        if let Some(expires_at) = state.store.api_key_expiry(key.id).await? {
+            if unix_seconds().is_none_or(|now| now >= expires_at) {
+                // Like a revoked key: an ended key looks like no key.
+                return Err(ApiError::Unauthorized);
+            }
+        }
         if !scopes.iter().any(|scope| key.allows(scope)) {
             // A real key that lacks every scope: Forbidden, because the
             // credential is valid and the answer is about permission.
@@ -823,10 +832,15 @@ pub(crate) fn token_from_parts(parts: &Parts) -> Option<String> {
         }
     }
     // ?token=<token>
+    //
+    // Never a personal access token: it is a long-lived bearer for scripts,
+    // which send headers, and a URL ends up in histories, logs and shared
+    // links. Refused here it is simply absent, so the request answers 401.
     parts
         .uri
         .query()
         .and_then(|q| url_decode_lookup(q, "token"))
+        .filter(|token| !auth::is_personal_access_token(token))
 }
 
 /// Minimal `application/x-www-form-urlencoded` lookup for a single key.
@@ -942,8 +956,10 @@ pub(crate) async fn authenticate_token_digest(
             return Err(ApiError::Unauthorized);
         }
     };
-    // Only a native bearer may stand in as a cached admin proof.
-    if native {
+    // Only a native sign-in may stand in as a cached admin proof. A personal
+    // access token is read from the Store every time, so its end date and
+    // revocation hold on the recovery reads too.
+    if native && !proof.personal_access_token {
         state
             .cache_only_admin_proofs
             .record_authenticated(ticket, hash.clone(), &user);
@@ -1080,14 +1096,29 @@ impl FromRequestParts<AppState> for CacheOnlyAdminUser {
         let ticket = state.cache_only_admin_proofs.authentication_ticket();
         let lookup = tokio::time::timeout(
             CACHE_ONLY_ADMIN_STORE_FALLBACK_TIMEOUT,
-            state.store.user_for_token(&digest),
+            state
+                .store
+                .authenticate_token_proof_for(&digest, plurx_core::store::TokenAudience::Native),
         )
-        .await;
+        .await
+        .map(|proof| {
+            proof.map(|proof| match proof.authentication {
+                TokenAuthentication::Authenticated(user) => {
+                    Some((user, proof.personal_access_token))
+                }
+                TokenAuthentication::Expired { .. } | TokenAuthentication::Unknown => None,
+            })
+        });
         match lookup {
-            Ok(Ok(Some(user))) => {
-                state
-                    .cache_only_admin_proofs
-                    .record_authenticated(ticket, digest, &user);
+            Ok(Ok(Some((user, personal_access_token)))) => {
+                // A personal access token is answered from the Store each
+                // time and never becomes a proof this cache would keep
+                // answering after its end date or revocation.
+                if !personal_access_token {
+                    state
+                        .cache_only_admin_proofs
+                        .record_authenticated(ticket, digest, &user);
+                }
                 if user.is_admin {
                     Ok(Self)
                 } else {

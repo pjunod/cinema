@@ -27,6 +27,43 @@ fn pass_over(source: &Path, file: &MediaFile, plan: Option<RideAlongPlan>) -> In
     .expect("a describable pass")
 }
 
+/// Run `build` under `admission` the way a queued index read is held to
+/// foreground demand: cancelled, joined and cleaned up, never dropped, when a
+/// viewer needs the lane. `None` is that preemption.
+async fn until_foreground<T>(
+    transcode: &crate::transcode::TranscodeManager,
+    admission: &Arc<crate::transcode::FragmentAdmission>,
+    build: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let original = crate::state::OriginalDisposableSourceRead::register(Arc::clone(admission))?;
+    let cancel = original.cancellation();
+    let build = original.run(build);
+    #[cfg(target_os = "linux")]
+    let build = plurx_core::process::bounded::pausable(
+        plurx_core::process::bounded::SourcePauseController::new(Duration::ZERO),
+        build,
+    );
+    let build = plurx_core::process::bounded::cancellable(cancel.clone(), build);
+    tokio::pin!(build);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            let _ = build.await;
+            None
+        },
+        () = async {
+            while !transcode.fragment_must_yield(admission) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        } => {
+            cancel.cancel();
+            let _ = build.await;
+            None
+        },
+        result = &mut build => Some(result),
+    }
+}
+
 /// (f) A regression for the tee's own truncation: a file already sitting
 /// where a slave will write — a stale `.sup` and a stale `.crc` whose
 /// packet count would pass for a verdict — is truncated by the slave that
@@ -248,6 +285,62 @@ async fn a_riding_pass_reports_its_tracks_and_bytes_with_its_progress() {
     drop(build);
 }
 
+#[cfg(all(target_os = "linux", feature = "cluster-integration-tests"))]
+pub(crate) async fn paced_index_until_reclaimed(
+    manager: &crate::transcode::TranscodeManager,
+    cache: &Path,
+    started: &tokio::sync::Notify,
+    closed: &crate::seam_hooks::AsyncPause,
+) {
+    let fixture = fixture(72_003, &[Sub::Pgs]);
+    let plan =
+        RideAlongPlan::standalone(cache, fixture.file.id, stamp_of(&fixture.source), vec![0])
+            .expect("partial stage");
+    let stage = plan.stage().to_owned();
+    let mut pass = pass_over(&fixture.source, &fixture.file, Some(plan));
+    let input = pass.args.iter().position(|arg| arg == "-i").expect("input");
+    pass.args.insert(input, "-re".to_owned());
+    let admission = Arc::new(
+        manager
+            .admit_fragment()
+            .await
+            .expect("original index admission"),
+    );
+    let mut build = Box::pin(until_foreground(
+        manager,
+        &admission,
+        build_with_args(
+            &fixture.file,
+            pass,
+            None,
+            None,
+            cache,
+            Duration::from_secs(60),
+            Instant::now(),
+            None,
+            None,
+        ),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !stage.join("s0.crc").exists() {
+        assert!(Instant::now() < deadline, "ffmpeg never opened its output");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut build)
+                .await
+                .is_err(),
+            "the indexer must still own the running read"
+        );
+    }
+    started.notify_one();
+    assert!(build.await.is_none(), "the active index read must yield");
+    assert!(!stage.exists(), "the original partial stage must be closed");
+    assert!(
+        closed.hold().await,
+        "foreground must observe original cleanup"
+    );
+    drop(admission);
+}
+
 /// A standalone pass must stop a running source read when a viewer
 /// arrives, remove its partial stage, and permit a later retry.
 #[tokio::test]
@@ -278,11 +371,13 @@ async fn standalone_index_yields_to_foreground_and_removes_partial_stage() {
         .position(|arg| arg == "-i")
         .expect("an input");
     pass.args.insert(input, "-re".to_owned());
-    let admission = transcode
-        .admit_fragment()
-        .await
-        .expect("the pass's heavy-lane admission");
-    let mut build = Box::pin(crate::state::local_index_until_foreground(
+    let admission = Arc::new(
+        transcode
+            .admit_fragment()
+            .await
+            .expect("the pass's heavy-lane admission"),
+    );
+    let mut build = Box::pin(until_foreground(
         &transcode,
         &admission,
         build_with_args(
@@ -319,7 +414,7 @@ async fn standalone_index_yields_to_foreground_and_removes_partial_stage() {
     assert!(outcome.is_none(), "preemption is not an index refusal");
     assert!(!stage.exists(), "the interrupted stage must be removed");
     drop(waiting);
-    let retry = crate::state::local_index_until_foreground(
+    let retry = until_foreground(
         &transcode,
         &admission,
         build_with_args(
@@ -337,4 +432,126 @@ async fn standalone_index_yields_to_foreground_and_removes_partial_stage() {
     .await
     .expect("the file may retry after the viewer leaves");
     assert!(matches!(retry.outcome, IndexOutcome::Built(_)));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unpolled_title_companion_retains_the_original_admission_until_input_drops() {
+    use plurx_core::process::bounded::{self, OriginalWorkKeeper};
+    let root = crate::test_tempdir().expect("isolated companion input");
+    let source = root.path().join("source.bin");
+    std::fs::write(&source, b"actual held source").expect("source");
+    let store: Arc<dyn plurx_core::store::Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let manager = crate::transcode::TranscodeManager::new(
+        store,
+        root.path().join("work"),
+        plurx_core::transcode::EncoderCaps::default(),
+        plurx_core::transcode::Pipeline::Cpu,
+    );
+    let admission = Arc::new(manager.admit_fragment().await.expect("original admission"));
+    let original = Arc::downgrade(&admission);
+    let keeper: Arc<dyn OriginalWorkKeeper> = admission.clone();
+    let mut task = bounded::with_original_work_keeper(keeper, async {
+        DvTitleScanInput::spawn(
+            std::fs::File::open(&source).expect("original held descriptor"),
+            root.path().join("must-not-enter"),
+            "0".into(),
+            Duration::from_secs(30),
+            tokio_util::sync::CancellationToken::new(),
+        )
+    })
+    .await;
+    drop(admission);
+    assert!(
+        original.upgrade().is_some(),
+        "the queued whole input retains its original admission"
+    );
+    // Current-thread scheduling: there has been no yield since spawn.
+    task.task.abort();
+    match (&mut task.task).await {
+        Err(error) => assert!(error.is_cancelled()),
+        Ok(_) => panic!("unpolled scanner unexpectedly entered"),
+    }
+    drop(task);
+    assert!(original.upgrade().is_none());
+    assert_eq!(manager.original_legacy_drain_counts().0.software_used, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn title_companion_inherits_original_cancellation_and_admission_through_native_join() {
+    use plurx_core::process::bounded::{self, OriginalWorkKeeper};
+    use std::os::unix::fs::PermissionsExt;
+    let root = crate::test_tempdir().expect("isolated original companion");
+    let source = root.path().join("source.bin");
+    std::fs::write(&source, b"actual held source").expect("source");
+    let scanner = root.path().join("scanner");
+    std::fs::write(
+        &scanner,
+        r#"#!/bin/sh
+cat "$1" >/dev/null
+: > "$2"
+exec sleep 30
+"#,
+    )
+    .expect("owned scanner");
+    std::fs::set_permissions(&scanner, std::fs::Permissions::from_mode(0o755))
+        .expect("executable scanner");
+    let started = root.path().join("started");
+    let store: Arc<dyn plurx_core::store::Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let manager = crate::transcode::TranscodeManager::new(
+        store,
+        root.path().join("work"),
+        plurx_core::transcode::EncoderCaps::default(),
+        plurx_core::transcode::Pipeline::Cpu,
+    );
+    let admission = Arc::new(manager.admit_fragment().await.expect("original admission"));
+    let original = Arc::downgrade(&admission);
+    let keeper: Arc<dyn OriginalWorkKeeper> = admission.clone();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut task = bounded::with_original_work_keeper(keeper, async {
+        DvTitleScanInput::spawn(
+            std::fs::File::open(&source).expect("original descriptor"),
+            scanner,
+            started.to_string_lossy().into_owned(),
+            Duration::from_secs(30),
+            cancel.child_token(),
+        )
+    })
+    .await;
+    drop(admission);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("actual scanner entered");
+    assert!(original.upgrade().is_some());
+    assert!(
+        manager.admit_fragment().await.is_none(),
+        "original work still owns the lane"
+    );
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(5), &mut task.task)
+        .await
+        .expect("same cancellation reaches companion")
+        .expect("same task joined");
+    assert!(match result {
+        Ok(output) => !output.status.success(),
+        Err(_) => true,
+    });
+    drop(task);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while original.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("original input, child, pipes and any retained reaper left");
+    assert_eq!(manager.original_legacy_drain_counts().0.software_used, 0);
+    // This verifies actual keeper lifetime, not native-group extinction,
+    // planned-restart readiness or a complete finite memory/CPU peak.
 }

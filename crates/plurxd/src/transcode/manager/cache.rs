@@ -904,6 +904,8 @@ impl TranscodeManager {
             return None;
         }
         let session = Arc::new(Session {
+            #[cfg(target_os = "linux")]
+            playback_lane: std::sync::Mutex::new(None),
             backing: RollingBacking::Cached {
                 directory: dir,
                 manifest: cache_manifest,
@@ -918,6 +920,16 @@ impl TranscodeManager {
             rolling_collection: None,
             rolling_artifact: None,
             copy_output_measurement: std::sync::Mutex::new(None),
+            copy_reader_task: Mutex::new(CopyReaderTask::default()),
+            #[cfg(target_os = "linux")]
+            core_copy: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_close: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_quota: std::sync::Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_refresh_gate: Mutex::new(()),
+            selected_core_copy: false,
             actor_managed_response_publication: true,
             actor_managed_prepublication_process: false,
             actor_prepublication_producer: Arc::new(AtomicBool::new(false)),
@@ -947,6 +959,7 @@ impl TranscodeManager {
             native_split: None,
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id: file.id,
             item_id: file.item_id,
             item_title: item_title.to_owned(),
@@ -959,6 +972,12 @@ impl TranscodeManager {
             automatic: owner.automatic,
             kind: cached_kind,
             audio_delivery: opts.audio.clone(),
+            source_audio_index: opts
+                .audio_index
+                .or_else(|| file.audio_streams.first().map(|stream| stream.index)),
+            speaker_atmos_source: std::sync::OnceLock::new(),
+            // A cached generation is served from its start.
+            media_origin_exact: true,
             // A cache hit only ever answers a transcode request (`serve_cached`
             // is reached from the transcode path alone); the encoder label goes to
             // "cached" here, which is exactly why the method is not read off it.
@@ -1004,6 +1023,7 @@ impl TranscodeManager {
             suspended: AtomicBool::new(false),
             suspended_at: Mutex::new(None),
             suspend_count: AtomicU64::new(0),
+            placed_by: std::sync::OnceLock::new(),
             takeover: None,
             first_slide_logged: AtomicBool::new(false),
         });
@@ -1035,6 +1055,8 @@ impl TranscodeManager {
         )
         .await;
         Some(StartInfo {
+            hdr10plus_carried: false,
+            hdr10plus_generated: false,
             vod_copy_layout: None,
             rolling_hls_layout: None,
             processed_dv_profile: None,

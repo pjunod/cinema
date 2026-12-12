@@ -1,3 +1,137 @@
+#[cfg(unix)]
+#[tokio::test]
+async fn brokered_packet_probe_launches_with_a_bound_descriptor_manifest() {
+    use plurx_core::process::source_lifetime;
+    use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+
+    const ROOT: &str = "PLURX_TEST_BROKERED_PACKET_PROBE_ROOT";
+    let Some(root) = std::env::var_os(ROOT) else {
+        // The process registry has immutable roots. Do not configure them
+        // in the test process shared with unrelated tests.
+        let directory = crate::test_tempdir().expect("packet probe fixture");
+        let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "ffmpeg::tests::brokered_packet_probe_launches_with_a_bound_descriptor_manifest",
+            ])
+            .env(ROOT, directory.path())
+            .current_dir(directory.path())
+            .output()
+            .expect("isolated packet probe test");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    };
+    let root = PathBuf::from(root);
+    let owned = root.join("owned");
+    let tools = root.join("tools");
+    std::fs::create_dir(&owned).expect("daemon-owned cwd");
+    std::fs::create_dir(&tools).expect("trusted tools directory");
+    let probe = tools.join("ffprobe");
+    std::fs::write(&probe, "#!/bin/sh\nprintf '%s\\n' '{\"packets\":[]}'\n")
+        .expect("synthetic packet probe");
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700))
+        .expect("executable probe");
+    let owned = owned.canonicalize().expect("canonical daemon-owned cwd");
+    source_lifetime::set_daemon_roots(std::slice::from_ref(&owned), &[tools])
+        .expect("configure daemon source verifier");
+    let url = "http://127.0.0.1:13451/packet-fixture";
+    let _broker = source_lifetime::register_broker(url).expect("exact broker URL");
+    for (program, expected_cwd) in [
+        (probe, Some(owned.as_path())),
+        (PathBuf::from("tools/ffprobe"), None),
+    ] {
+        let mut command = tokio::process::Command::new(program);
+        command.args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-select_streams",
+            "1",
+            "-show_packets",
+            "-show_entries",
+            "packet=stream_index,pts,dts,duration,size,flags,data_hash:packet_side_data=side_data_type",
+            "-show_data_hash",
+            "sha256",
+            url,
+        ]);
+        let before = source_lifetime::launch_snapshot();
+        let output =
+            super::brokered_packet_probe_output(&mut command, Duration::from_secs(5), 1024)
+                .await
+                .expect("bounded brokered packet probe");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert_eq!(output.stdout, b"{\"packets\":[]}\n");
+        assert_eq!(command.as_std().get_current_dir(), expected_cwd);
+        // A checked broker URL is still counted as unqualified for demuxer confinement.
+        assert_eq!(
+            source_lifetime::launch_snapshot().unverified,
+            before.unverified + 1
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_executable_identity_becomes_a_finite_planning_value() {
+    use super::*;
+
+    let executable = EncodedExecutable {
+        path: std::path::PathBuf::from("/usr/bin/ffmpeg"),
+        digest: "ab".repeat(32),
+        object_version: "1:2:4096:10:11:12:13".to_owned(),
+        linux_binding: None,
+    };
+
+    let plan = executable
+        .finite_software_plan()
+        .expect("valid cached finite executable");
+    assert_eq!(plan.path(), std::path::Path::new("/usr/bin/ffmpeg"));
+    assert_eq!(
+        plan.source_identity(),
+        plurx_core::source_identity::SourceIdentity::from_fields(1, 2, 4096, 10, 11, 12, 13)
+    );
+    assert_eq!(plan.sha256(), [0xab; 32]);
+}
+
+#[cfg(unix)]
+#[test]
+fn malformed_cached_executable_identity_is_refused() {
+    use super::*;
+
+    let executable = EncodedExecutable {
+        path: std::path::PathBuf::from("/usr/bin/ffmpeg"),
+        digest: "ab".repeat(32),
+        object_version: "1:2:4096:10:11:12:13:extra".to_owned(),
+        linux_binding: None,
+    };
+
+    assert!(executable.finite_software_plan().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finite_loader_environment_is_optional_and_bounded() {
+    use super::*;
+
+    assert!(finite_loader_environment(None)
+        .expect("absent loader environment")
+        .is_empty());
+    assert_eq!(
+        finite_loader_environment(Some(std::ffi::OsString::from("/opt/ffmpeg/lib")))
+            .expect("bounded loader environment"),
+        vec![("LD_LIBRARY_PATH".to_owned(), "/opt/ffmpeg/lib".to_owned())]
+    );
+    let too_long = Some(std::ffi::OsString::from("x".repeat(4097)));
+    assert!(finite_loader_environment(too_long).is_err());
+    assert!(finite_loader_environment(Some(std::ffi::OsString::from("/opt/lib\0/bad"))).is_err());
+}
+
 #[test]
 fn dovi_reshape_pairing_proof_uses_a_delivery_raster_every_encoder_accepts() {
     use super::*;
@@ -119,6 +253,7 @@ async fn held_clock_reporter_bytes_enter_existing_engine_identity_and_publicatio
     let mut engine = EncodedEngine {
         digest: "initial engine".into(),
         process_identity: encoded_process_identity().into(),
+        stable_software_digest: None,
         objects: Arc::from([]),
         font_objects: Arc::from([]),
         font_env: None,
@@ -194,6 +329,7 @@ async fn held_clock_matched_package_rejects_swapped_module_foreign_reporter_and_
     let initial = EncodedEngine {
         digest: "initial engine".into(),
         process_identity: encoded_process_identity().into(),
+        stable_software_digest: None,
         objects: Arc::from([]),
         font_objects: Arc::from([]),
         font_env: None,
@@ -1498,6 +1634,7 @@ async fn linux_clock_pair_requires_bound_reporter_origin_and_retained_capsule() 
     let engine = || EncodedEngine {
         digest: "base engine".into(),
         process_identity: encoded_process_identity().into(),
+        stable_software_digest: None,
         objects: Arc::from([]),
         font_objects: Arc::from([]),
         font_env: None,
@@ -1666,7 +1803,7 @@ async fn alternating_tool_captures_do_not_rehash_each_other() {
     let reporter = base.path().join("reporter");
     std::fs::write(&encoder, b"encoder").expect("encoder bytes");
     std::fs::write(&reporter, b"reporter").expect("reporter bytes");
-    let cache = tokio::sync::Mutex::new(ExecutableCaptureCache::default());
+    let cache = ExecutableCaptureCache::default();
     for _ in 0..3 {
         EncodedExecutable::capture_at_with_cache(reporter.clone(), &cache)
             .await
@@ -1676,10 +1813,129 @@ async fn alternating_tool_captures_do_not_rehash_each_other() {
             .expect("encoder capture");
     }
     assert_eq!(
-        cache.lock().await.hashes,
+        cache.hashes(),
         2,
         "a VOD start's reporter and encoder captures keep both attestations"
     );
+}
+
+/// The encoder every start captures is not evicted by tools that came after
+/// it: with eviction by first capture, the ninth distinct tool threw the
+/// encoder out however often it was used, and the next start re-hashed it.
+#[tokio::test]
+async fn a_tool_in_use_outlives_more_newer_tools_than_slots() {
+    let base = crate::test_tempdir().expect("tool capture cache");
+    let encoder = base.path().join("encoder");
+    std::fs::write(&encoder, b"encoder").expect("encoder bytes");
+    let cache = ExecutableCaptureCache::default();
+    EncodedExecutable::capture_at_with_cache(encoder.clone(), &cache)
+        .await
+        .expect("encoder capture");
+    for tool in 0..2 * EXECUTABLE_CAPTURE_SLOTS {
+        let other = base.path().join(format!("tool-{tool}"));
+        std::fs::write(&other, format!("tool-{tool}")).expect("tool bytes");
+        EncodedExecutable::capture_at_with_cache(other, &cache)
+            .await
+            .expect("tool capture");
+        EncodedExecutable::capture_at_with_cache(encoder.clone(), &cache)
+            .await
+            .expect("encoder capture");
+    }
+    assert_eq!(
+        cache.hashes(),
+        1 + 2 * EXECUTABLE_CAPTURE_SLOTS as u64,
+        "the encoder is hashed once; each other tool once"
+    );
+    // What goes is the least recently used, not anything but the first
+    // capture: the cache holds the newest other tools and the encoder last.
+    let tools = 2 * EXECUTABLE_CAPTURE_SLOTS;
+    let mut kept: Vec<_> = (tools + 1 - EXECUTABLE_CAPTURE_SLOTS..tools)
+        .map(|tool| base.path().join(format!("tool-{tool}")))
+        .collect();
+    kept.push(encoder);
+    assert_eq!(
+        cache.paths(),
+        kept,
+        "the least recently used tools were evicted"
+    );
+}
+
+/// A capture hashing one tool does not hold up a cached capture of another.
+/// The encoder capture runs inside a viewer's create budget, so with one lock
+/// across every hash it queued behind whatever unrelated tool was hashing.
+/// Here the slow hash is a FIFO, whose open blocks until a writer arrives.
+/// The runtime is current-thread on purpose: `yield_now` then runs the slow
+/// capture up to its first await, holding whatever lock it takes, before the
+/// cached capture starts. On several workers the old global lock could be
+/// taken second and the test would pass against the design it guards.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_capture_does_not_delay_a_cached_capture_of_another_tool() {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        time::Duration,
+    };
+
+    let base = crate::test_tempdir().expect("tool capture cache");
+    let encoder = base.path().join("encoder");
+    std::fs::write(&encoder, b"encoder").expect("encoder bytes");
+    let slow = base.path().join("slow-tool");
+    let name = CString::new(slow.as_os_str().as_bytes()).expect("fifo name");
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let cache = std::sync::Arc::new(ExecutableCaptureCache::default());
+    EncodedExecutable::capture_at_with_cache(encoder.clone(), &cache)
+        .await
+        .expect("encoder capture");
+
+    let hashing = tokio::spawn({
+        let cache = cache.clone();
+        let slow = slow.clone();
+        async move {
+            // Its result does not matter: only that it is in progress.
+            let _ = EncodedExecutable::capture_at_with_cache(slow, &cache).await;
+        }
+    });
+    // Let the slow capture take its locks and block opening the FIFO.
+    tokio::task::yield_now().await;
+    let cached = tokio::time::timeout(
+        Duration::from_secs(5),
+        EncodedExecutable::capture_at_with_cache(encoder.clone(), &cache),
+    )
+    .await;
+    let hashes = cache.hashes();
+
+    // Release the slow capture before asserting, so a failure does not
+    // leave a blocking-pool thread parked on the FIFO. A non-blocking writer
+    // open fails with ENXIO until the reader is waiting, so this retries
+    // under a deadline instead of hanging if the reader never comes.
+    let released = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&slow)
+            {
+                Ok(writer) => break drop(writer),
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("open fifo writer: {error}"),
+            }
+        }
+    })
+    .await;
+    released.expect("the slow capture reached the FIFO");
+    tokio::time::timeout(Duration::from_secs(30), hashing)
+        .await
+        .expect("slow capture finishes once released")
+        .expect("slow capture task");
+
+    let cached = cached
+        .expect("the cached encoder capture waited on another tool's hash")
+        .expect("encoder capture");
+    assert_eq!(cached.path, encoder);
+    assert_eq!(hashes, 1, "the encoder was not hashed again");
 }
 
 #[tokio::test]
@@ -1693,18 +1949,14 @@ async fn encoded_executable_capture_shares_hash_and_rechecks_replacement() {
         .expect("encoder metadata")
         .modified()
         .expect("encoder mtime");
-    let cache = tokio::sync::Mutex::new(ExecutableCaptureCache::default());
+    let cache = ExecutableCaptureCache::default();
     let (first, second) = tokio::join!(
         EncodedExecutable::capture_at_with_cache(path.clone(), &cache),
         EncodedExecutable::capture_at_with_cache(path.clone(), &cache),
     );
     let first = first.expect("first capture");
     assert_eq!(first.digest, second.expect("concurrent capture").digest);
-    assert_eq!(
-        cache.lock().await.hashes,
-        1,
-        "one actual hash for concurrent recipes"
-    );
+    assert_eq!(cache.hashes(), 1, "one actual hash for concurrent recipes");
     let replacement = base.path().join("replacement");
     std::fs::write(&replacement, b"encoder-b").expect("replacement bytes");
     std::fs::File::options()
@@ -1721,7 +1973,7 @@ async fn encoded_executable_capture_shares_hash_and_rechecks_replacement() {
         first.digest, changed.digest,
         "same size and mtime do not reuse old bytes"
     );
-    assert_eq!(cache.lock().await.hashes, 2);
+    assert_eq!(cache.hashes(), 2);
     tokio::fs::remove_file(&path).await.expect("remove encoder");
     assert!(
         EncodedExecutable::capture_at_with_cache(path, &cache)
@@ -2490,6 +2742,39 @@ async fn cancelling_bounded_extraction_transfers_exact_child_to_reaper() {
     );
 }
 
+#[test]
+fn executable_resolution_skips_unusable_path_matches_and_refuses_explicit_directories() {
+    let root = crate::test_tempdir().expect("resolver fixture");
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    std::fs::create_dir(&first).expect("first search directory");
+    std::fs::create_dir(&second).expect("second search directory");
+    let search = std::env::join_paths([&first, &second]).expect("fixture search path");
+    let lookup = |name| resolve_executable_in_path(name, Some(&search));
+    let filename = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
+    let blocked = first.join(&filename);
+    let runnable = second.join(&filename);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&blocked, b"not executable").expect("shadow file");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        crate::write_test_executable(&runnable, "#!/bin/sh\nexit 0\n", 0o700);
+    }
+    #[cfg(windows)]
+    {
+        std::fs::create_dir(&blocked).expect("directory shadowing tool");
+        let shell = std::env::var_os("COMSPEC").expect("Windows command processor");
+        std::fs::copy(shell, &runnable).expect("runnable tool");
+    }
+    assert_eq!(
+        lookup("ffmpeg"),
+        Some(runnable.canonicalize().expect("canonical tool"))
+    );
+    assert!(lookup(blocked.to_str().expect("fixture path")).is_none());
+    assert!(lookup(first.to_str().expect("fixture path")).is_none());
+}
+
 /// A Compose file with an unset variable hands the process `PLURX_FFMPEG=`,
 /// and spawning a binary named "" fails with an ENOENT that names nothing.
 #[test]
@@ -2816,6 +3101,71 @@ async fn nightly_runner_has_ffmpeg_readrate() {
     assert!(
         caps.readrate,
         "nightly arbitration coverage requires ffmpeg 5.1+ (-readrate)"
+    );
+}
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn finite_software_engine_identity_is_same_boot_and_tracks_held_reporter() {
+    use super::*;
+
+    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    std::fs::create_dir_all(&target).expect("repo-local fixture root");
+    let directory = tempfile::Builder::new()
+        .prefix("finite-engine-identity-")
+        .tempdir_in(&target)
+        .expect("repo-local fixture");
+    let media = directory.path().join("media-image");
+    let reporter = directory.path().join("clock-reporter");
+    std::fs::write(&media, b"same attested media image").expect("media image");
+    std::fs::write(&reporter, b"reporter version one").expect("reporter image");
+
+    let first = EncodedEngine::capture_test_objects(std::slice::from_ref(&media), "process one")
+        .await
+        .expect("first engine");
+    let second = EncodedEngine::capture_test_objects(&[media], "process two")
+        .await
+        .expect("second engine");
+    assert_ne!(
+        first.digest, second.digest,
+        "legacy key remains process-local"
+    );
+    assert_eq!(
+        first.stable_software_digest().expect("Linux boot identity"),
+        second
+            .stable_software_digest()
+            .expect("Linux boot identity"),
+        "same attested engine must retain the finite key across processes"
+    );
+
+    let original_reporter = EncodedExecutable::capture_at(reporter.clone())
+        .await
+        .expect("original reporter");
+    let mut original = first.clone();
+    original
+        .bind_clock_reporter(&original_reporter)
+        .await
+        .expect("bind original reporter");
+    assert_ne!(
+        original.stable_software_digest(),
+        first.stable_software_digest()
+    );
+    std::fs::write(&reporter, b"reporter version two").expect("changed reporter image");
+    assert!(
+        !original.is_current().await,
+        "the old native fence is stale"
+    );
+    let changed_reporter = EncodedExecutable::capture_at(reporter)
+        .await
+        .expect("new reporter");
+    let mut changed = second;
+    changed
+        .bind_clock_reporter(&changed_reporter)
+        .await
+        .expect("bind new reporter");
+    assert_ne!(
+        original.stable_software_digest(),
+        changed.stable_software_digest(),
+        "a changed attested reporter cannot reuse finite bytes"
     );
 }
 

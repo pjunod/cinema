@@ -1,6 +1,6 @@
 # The requested lane — how a pull request lands on `main`
 
-**Status:** built (`.github/workflows/main-fast-lane.yml`, `validation/lane_request.py`; the requesting side is `ci-fleet lane` in [noirr/ci-fleet](http://forge.lan:3000/noirr/ci-fleet)) · **Updated:** 2026-11-25 · **Owner:** Claude session for the batch-lane change
+**Status:** built (`.forgejo/workflows/main-fast-lane.yml`, `validation/lane_request.py`; the requesting side is `ci-fleet lane` in [noirr/ci-fleet](http://forge.lan:3000/noirr/ci-fleet)) · **Updated:** 2026-12-06 · **Owner:** Claude session for the batch-lane change
 
 Any agent — Claude, GPT, OpenRouter — or person can follow this page. It
 replaces the merge train, which is retired.
@@ -31,7 +31,11 @@ head you mean to land, when you ask for it.
    requested run is the receipt, even if a later cheap or label event on the
    same head posted a newer `skipped` gate. It lands with the description (its
    `Regression-Test:` lines) and `Reviewed-on:` in the landing commit and reads
-   the landing commit back.
+   the landing commit back. An `effort/` or `integration/*-into-main`
+   promotion needs more than the green lane: it lands only with
+   `--qualification-run <run>` naming the `ci.yml` qualification whose
+   `effort-qualification-<pr>` receipt binds this head and the current `main`
+   ("Effort promotions" below).
 
 **After a failure**, fix it, push, and request again on the new head. To rerun
 the same head (a flake, a runner outage), request again on that head: ci-fleet
@@ -43,8 +47,29 @@ same inputs are adopted, not repeated
 
 **Never add or remove labels in a loop.** Each label change is a run.
 
+**When `main` moves, do not merge it or request again.** The green gate
+belongs to the head, and the head lands as it is. `scripts/land` merges it
+into the current `main`, refuses only a real conflict, and prints how far
+`main` is past the head's base. Read those commits against your PR. That is
+the review of the merge result, and it costs no run. Merge `main` in, and
+then request the lane once on the new head, only in these cases:
+
+- `scripts/land` reports a conflict;
+- that reading shows a real interaction (a rename the PR uses, a changed
+  assertion);
+- the head is red from a defect, or lacks a CI change, that is already on
+  `main`;
+- you are using an exact-tree proof: the manual source gate below, an
+  effort's `ci.yml` qualification, or `publish-qualified-main`. These are the
+  only paths that a moved `main` voids.
+
+Integrate when you land, not while the PR waits: each early merge is another
+full lane, and it copies any breakage on `main` into the PR. AGENTS.md
+"Landing on main" is the rule. It also names the cost it accepts: a solo
+gate never builds the merge with later `main`.
+
 **The fold pull request does not take the lane.** `chore(fold):` pull
-requests from `.github/workflows/fold.yml` only move content already on
+requests from `.forgejo/workflows/fold.yml` only move content already on
 `main` into its folded pages. They land on `scripts/fold`'s `verify` instead
 (AGENTS.md, "Landing on main").
 
@@ -97,11 +122,23 @@ Sessions do nothing different: `ci-fleet lane request` and `ci-fleet lane
 wait` as before, then `scripts/land`. A member's verdict may come from a
 batch.
 
+A batch is where a merge result gets tested. Its run builds each member head
+merged with the `main` the batch started from, so one run covers both the head
+and its integration. It replaces the member's solo run and is never a second
+run after a green solo gate, which would be the rerun the test-once rule
+forbids. Batching is conditional. ci-fleet runs a request solo when the
+controller is off or tripped, when no batch of two forms before its queue
+limit, when the request touches one of ci-fleet's `solo_paths` (the lane's
+own code), or when it is the last member of a red batch that split
+(`cifleet/lane_batch.py` lists every case). A solo pass has no
+merge-result coverage, and sessions never merge `main` just to get it.
+
 ## Known costs
 
 - **A push cancels an in-flight requested run.** The concurrency group is one
-  run per PR, `cancel-in-progress`. That is correct: the run's head is stale,
-  and its gate would refuse the moved head anyway. Request again on the new
+  run per PR, `cancel-in-progress`. That is correct: the run's head has been
+  replaced by a newer push, and its gate would refuse it anyway. (A moved
+  `main` cancels nothing and refuses nothing.) Request again on the new
   head.
 - **Any other label change while `lane` is present re-triggers the run.**
   Forgejo cannot say which label changed, so adding or removing an unrelated
@@ -113,6 +150,27 @@ batch.
   requested run. When `lane` was the only label, Forgejo sends
   `label_cleared`, which matches no trigger and cancels nothing, so
   `ci-fleet lane leave` also cancels the requested run through the API.
+
+## Effort promotions
+
+An `effort/<project>` (or `integration/<project>-into-main`) pull request into
+`main` takes the requested lane like any other, and also needs the exact-tree
+`ci.yml` qualification ([DEVELOPMENT_PIPELINE.md §5](../DEVELOPMENT_PIPELINE.md)).
+A green lane on such a head is therefore not "merge it": `scripts/land`
+refuses the head until `--qualification-run <run>` names a successful
+first-attempt `ci.yml` promotion dispatch for this pull request, this head
+and the current `main`, whose `Main promotion gate` job uploaded a matching
+`effort-qualification-<pr>` receipt
+(`validation/effort_qualification_landing.py`).
+That receipt is one of the exact-tree proofs a moved `main` voids.
+
+Take the lane last. While the promotion still waits on anything other than
+CI (a review, the owner's sign-off, device QA), do not request the lane: the
+qualification must bind the `main` of the moment you land, so `main` moving
+during the wait means merging it into the effort, and that new head needs the
+lane again. When nothing but CI is left, freeze the effort, merge `main`,
+request the lane and dispatch the qualification on that one head, and land
+as soon as both are green.
 
 ## Manual source gate
 

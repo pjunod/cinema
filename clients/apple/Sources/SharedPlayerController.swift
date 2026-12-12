@@ -282,7 +282,18 @@ final class SharedPlayerController: ObservableObject {
     private func attach(_ plan: SharedPlaybackPlan, client: SharedDecisionClient, play: Bool,
                         predecessor: SharedStartedMedia?, permit: (() -> Bool)? = nil) async throws {
         if let permit, !permit() || closing || Task.isCancelled { throw CancellationError() }
-        let media = try await client.startMedia(context: plan.subject.context, request: plan.request)
+        // The initial Start carries the viewer's start clock and re-posts the
+        // same request on B's typed "not yet", as Local's create does. A
+        // reopen or change keeps one attempt: its predecessor still plays.
+        let media: SharedStartedMedia
+        if predecessor == nil {
+            media = try await SharedStartRetry.run {
+                if let permit, !permit() || closing || Task.isCancelled { throw CancellationError() }
+                return try await client.startMedia(context: plan.subject.context, request: plan.request)
+            }
+        } else {
+            media = try await client.startMedia(context: plan.subject.context, request: plan.request)
+        }
         let url: URL
         var nextChannel: SharedControlChannel?
         do {
@@ -536,9 +547,11 @@ final class SharedPlayerController: ObservableObject {
             let subtitle = change?.subtitleIndex ?? plan.rawSubtitleIndex
             let subject = SharedPlaybackSubject(context: plan.subject.context, title: plan.subject.title,
                                                 resumeMs: Int64(max(0, positionMs)), watchSequence: plan.subject.watchSequence)
+            // A reopen always carries the admitted display, which supplies the peak
+            // (even an unknown one), so the setting is never consulted here.
             let decided = try await client.decision(context: subject.context,
                 selection: PrePlaySelection(audioIndex: audio, subtitleIndex: subtitle ?? PrePlaySelection.subtitleOff),
-                quality: quality)
+                quality: quality, displayPeak: .auto, admittedDisplay: plan.caps.display)
             let next = try SharedPlaybackPlan.make(subject: subject, decision: decided.decision, caps: decided.caps,
                 quality: quality, audioIndex: audio, subtitleIndex: subtitle, playbackId: plan.request.playbackId)
             try await attach(next, client: client, play: play, predecessor: predecessor)

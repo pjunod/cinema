@@ -1,11 +1,12 @@
 //! Closed public translation projections. Store recipes, paths and source
 //! binding authority never cross this boundary.
-use super::config::{self, UpdateRequest};
+use super::config;
+#[cfg(test)]
+use super::config::UpdateRequest;
+#[cfg(test)]
+use crate::http::extract::AdminUser;
 use crate::{
-    http::{
-        error::ApiError,
-        extract::{AdminUser, AuthUser},
-    },
+    http::{error::ApiError, extract::AuthUser},
     state::AppState,
 };
 use axum::{
@@ -16,13 +17,13 @@ use axum::{
     Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+#[cfg(test)]
+use plurx_core::store::subtitle_translation::SourceRevision;
 use plurx_core::{
     domain::MediaFile,
     store::{
         background_jobs::{BackgroundJob, JobPayload, JobState},
-        subtitle_translation::{
-            digest, valid_digest, SourceRevision, SpeechTask, TranslationProfile,
-        },
+        subtitle_translation::{valid_digest, SourceProofKind, SpeechTask, TranslationProfile},
         subtitle_translation_mutation::{TranslationAction, TranslationMutation},
         subtitle_translation_read::{AcquireTranslationLease, TranslationQuery, TranslationRead},
     },
@@ -115,6 +116,7 @@ fn languages() -> Vec<String> {
         .expect("registered default speech profile")
         .languages
 }
+#[cfg(test)]
 fn selected_profile(model: &str, profile_id: &str) -> Result<TranslationProfile, ApiError> {
     super::profile::profiles()
         .into_iter()
@@ -122,6 +124,7 @@ fn selected_profile(model: &str, profile_id: &str) -> Result<TranslationProfile,
         .ok_or_else(invalid)
 }
 /// Saved preferences choose metadata defaults only; readiness never changes them.
+#[cfg(test)]
 fn configured_default_profile(saved: &config::Snapshot) -> Option<TranslationProfile> {
     if let Some(id) = saved.profile_id.as_deref() {
         return super::profile::profiles().into_iter().find(|profile| {
@@ -139,6 +142,7 @@ fn configured_default_profile(saved: &config::Snapshot) -> Option<TranslationPro
     }
     Some(super::profile::default_profile())
 }
+#[cfg(test)]
 fn profile_summary(
     profile: TranslationProfile,
     preferred_model: Option<&str>,
@@ -157,12 +161,14 @@ fn profile_summary(
         "activation_state":"active","activation_reason":"experimental_limited_profile"}),
     )
 }
+#[cfg(test)]
 pub async fn settings(
     _admin: AdminUser,
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
     response(config::read(state.store.as_ref(), crate::state::clock_ms()).await?)
 }
+#[cfg(test)]
 pub async fn update_settings(
     AdminUser(user): AdminUser,
     State(state): State<AppState>,
@@ -179,6 +185,7 @@ pub async fn update_settings(
         .await?,
     )
 }
+#[cfg(test)]
 pub async fn models(
     _admin: AdminUser,
     State(state): State<AppState>,
@@ -195,6 +202,7 @@ pub async fn models(
         "profiles":super::profile::profiles().into_iter().map(|profile| profile_summary(profile, preferred_model)).collect::<Result<Vec<_>,_>>()?,"workers":worker_rows(super::workers_public(&state).await?)?,"server_now_ms":crate::state::clock_ms()}),
     )
 }
+#[cfg(test)]
 fn worker_rows(rows: Vec<Value>) -> Result<Vec<Value>, ApiError> {
     if rows.len() > 32 {
         return Err(observation_error());
@@ -299,6 +307,13 @@ struct AssetSummary {
     duration_ms: i64,
     core_count: i64,
     operation_id: String,
+    /// How `content_revision` was proved. Kept off the client wire: readers
+    /// see the same stable revision key whichever proof bound it.
+    #[serde(skip_serializing)]
+    source_proof_kind: SourceProofKind,
+    /// The complete content digest; absent until a provisional key is promoted.
+    #[serde(skip_serializing)]
+    content_sha256: Option<String>,
 }
 fn asset_summary(value: Value) -> Result<AssetSummary, ApiError> {
     let row: AssetSummary = serde_json::from_value(value).map_err(|_| observation_error())?;
@@ -307,6 +322,12 @@ fn asset_summary(value: Value) -> Result<AssetSummary, ApiError> {
         || !valid_digest(&row.profile_id)
         || row.output_language != row.task.output_language(&row.spoken_language)
         || !(0..=255).contains(&row.audio_index)
+        || row
+            .content_sha256
+            .as_deref()
+            .is_some_and(|digest| !valid_digest(digest))
+        || (row.source_proof_kind.is_sha256()
+            && row.content_sha256.as_deref() != Some(row.content_revision.as_str()))
     {
         return Err(observation_error());
     }
@@ -327,6 +348,7 @@ fn asset_summary(value: Value) -> Result<AssetSummary, ApiError> {
     ms(row.duration_ms).map_err(|_| observation_error())?;
     Ok(row)
 }
+#[cfg(test)]
 pub async fn options(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -338,6 +360,7 @@ pub async fn options(
     let default_profile_id = preferred.as_ref().map(TranslationProfile::id).transpose()?;
     let preferred_model = preferred.as_ref().map(|profile| profile.model_id.as_str());
     let file = file(&state, file_id).await?;
+    let may = crate::ai_subtitles::allowed(state.store.as_ref(), &user).await?;
     let (assets, next) = asset_page(&state, user.id, file.id, None).await?;
     let mut audio = Vec::new();
     let mut any_supported = false;
@@ -359,10 +382,11 @@ pub async fn options(
         "content_revision":null,"duration_ms":file.duration_ms,"source_origin_ms":source_origin_ms,"timeline_contract":super::profile::selected_profile().timeline_contract,
         "default_profile_id":default_profile_id,"audio_tracks":audio,"subtitle_streams":file.subtitle_streams,"models":super::profile::profiles().into_iter().map(|profile| profile_summary(profile, preferred_model)).collect::<Result<Vec<_>,_>>()?,
         "capability":{"supported":any_supported,"reason":if any_supported{None}else{Some(capability_reason)}},
-        "permissions":{"read":true,"demand":user.is_admin,"stop":user.is_admin,"resume":user.is_admin},
+        "permissions":{"read":true,"demand":may,"stop":may,"resume":may},
         "assets":assets,"assets_next_cursor":next,"server_now_ms":crate::state::clock_ms()}),
     )
 }
+#[cfg(test)]
 fn normalized_language(value: Option<&str>) -> Option<String> {
     let raw = value?.trim();
     if raw.is_empty() || matches!(raw.to_ascii_lowercase().as_str(), "und" | "unknown" | "n/a") {
@@ -483,6 +507,7 @@ pub async fn assets(
     )
 }
 
+#[cfg(test)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateRequest {
@@ -592,9 +617,8 @@ fn mutation_error(outcome: &str, now: i64) -> ApiError {
         "state_conflict" | "range_conflict" | "counter_exhausted" => {
             (StatusCode::CONFLICT, "epoch_conflict")
         }
-        "receipt_quota" | "rate_limited" | "demand_quota" | "operation_quota" => {
-            (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded")
-        }
+        "receipt_quota" | "rate_limited" | "demand_quota" | "operation_quota"
+        | "retry_cooldown" => (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "network_error"),
     };
     config::failure(status, code, now)
@@ -668,20 +692,14 @@ async fn mutate(
     }
     // Exact receipt replay returned above. Producer recovery is best effort and
     // must never turn an accepted demand renewal into an ambiguous failure.
-    if reconcile_producer {
-        if let Some(operation_id) = value["operation_id"].as_str() {
-            let recovery = tokio::time::timeout(
-                std::time::Duration::from_secs(4),
-                super::manager::reconcile_producer(state, operation_id, user_id),
-            )
-            .await;
-            if !matches!(recovery, Ok(Ok(()))) {
-                tracing::debug!("caption producer reconciliation deferred");
-            }
-        }
+    if let Some(operation_id) = value["operation_id"]
+        .as_str()
+        .filter(|_| reconcile_producer)
+    {
+        super::reconcile_after_demand(state, operation_id, user_id).await;
+    } else {
+        state.subtitle_models.translation.wake.notify_one();
     }
-    // Create, demand, Stop and Retry change what the worker should do now.
-    state.subtitle_models.translation.wake.notify_one();
     response(mutation_receipt(&value, wire_outcome)?)
 }
 fn nullable_digest(value: &Value, key: &str) -> Result<Value, ApiError> {
@@ -746,12 +764,14 @@ fn mutation_receipt(value: &Value, outcome: &str) -> Result<Value, ApiError> {
     Ok(answer)
 }
 
+#[cfg(test)]
 pub async fn create(
-    AdminUser(user): AdminUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     ApiPath(file_id): ApiPath<i64>,
     Json(input): Json<CreateRequest>,
 ) -> Result<Response, ApiError> {
+    crate::ai_subtitles::may_start(&state, &user).await?;
     envelope(input.version, &input.request_id, input.intent_expires_at_ms)?;
     window(&input.playback_id, input.position_ms, input.playback_rate)?;
     let task = input.task.unwrap_or_else(|| {
@@ -820,9 +840,16 @@ pub async fn create(
     let duration = super::selected_file_capability(&state, &file, input.audio_index)
         .await
         .map_err(|code| config::failure(StatusCode::CONFLICT, code, crate::state::clock_ms()))?;
-    let recipe_key = digest(
-        &json!({"source":SourceRevision { file_id:file.id,source_size:file.size,source_mtime:file.mtime },
-        "profile":profile,"audio_index":input.audio_index,"spoken_language":input.spoken_language,"duration_ms":duration.duration_ms}),
+    let recipe_key = plurx_core::store::subtitle_translation::recipe_key(
+        &SourceRevision {
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+        },
+        &profile,
+        input.audio_index,
+        &input.spoken_language,
+        duration.duration_ms,
     )?;
     let existing = read_rows(
         &state,
@@ -830,6 +857,11 @@ pub async fn create(
         TranslationQuery::RecipeOperation { recipe_key },
     )
     .await?;
+    let joining = existing
+        .first()
+        .map(|existing| field(existing, "operation_id"))
+        .transpose()?;
+    crate::ai_subtitles::may_start_new(&state, &user, joining).await?;
     let target = if let Some(existing) = existing.first() {
         field(existing, "target_node_id")?.to_owned()
     } else {
@@ -856,6 +888,7 @@ pub async fn create(
             position_ms: input.position_ms,
             playback_rate: input.playback_rate,
             paused: input.paused,
+            finish: true,
             continuity_id: input.continuity_id,
         },
         "accepted",
@@ -863,11 +896,12 @@ pub async fn create(
     .await
 }
 pub async fn demand(
-    AdminUser(user): AdminUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     ApiPath((operation_id, demand_id)): ApiPath<(String, String)>,
     Json(input): Json<DemandRequest>,
 ) -> Result<Response, ApiError> {
+    crate::ai_subtitles::may_start(&state, &user).await?;
     envelope(input.version, &input.request_id, input.intent_expires_at_ms)?;
     id(&operation_id)?;
     id(&demand_id)?;
@@ -903,11 +937,12 @@ pub async fn demand(
     .await
 }
 pub async fn release(
-    AdminUser(user): AdminUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     ApiPath((operation_id, demand_id)): ApiPath<(String, String)>,
     Json(input): Json<ReleaseRequest>,
 ) -> Result<Response, ApiError> {
+    crate::ai_subtitles::may_start(&state, &user).await?;
     envelope(input.version, &input.request_id, input.intent_expires_at_ms)?;
     id(&operation_id)?;
     id(&demand_id)?;
@@ -939,7 +974,7 @@ pub async fn release(
     .await
 }
 pub async fn stop(
-    AdminUser(user): AdminUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     ApiPath(operation_id): ApiPath<String>,
     Json(input): Json<StopRequest>,
@@ -957,21 +992,22 @@ pub async fn stop(
         input.request_id,
         request_digest,
         input.intent_expires_at_ms,
-        TranslationAction::Stop {
+        TranslationAction::ReleaseViewer {
             operation_id,
             expected_operation_epoch: number(&input.expected_operation_epoch, true)?,
         },
-        "stopped",
+        "viewer_released",
     )
     .await
 }
 pub async fn retry(
-    AdminUser(user): AdminUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     ApiPath(operation_id): ApiPath<String>,
     Json(input): Json<RetryRequest>,
 ) -> Result<Response, ApiError> {
     id(&operation_id)?;
+    crate::ai_subtitles::may_start_new(&state, &user, None).await?;
     let request_digest = config::request_digest(
         "POST",
         &format!("/subtitle-translation/operations/{operation_id}/retry"),
@@ -1388,6 +1424,73 @@ struct Coverage {
     start_ms: i64,
     end_ms: i64,
 }
+
+/// One bounded cue read on the snapshot used by the existing progressive
+/// reader. Empty published cores still advance contiguous coverage.
+pub(crate) async fn ai_cue_window(
+    state: &AppState,
+    user_id: i64,
+    asset_id: &str,
+    core_ms: i64,
+    from: i64,
+    to: i64,
+) -> Result<
+    (
+        Vec<plurx_core::store::subtitle_translation::TranslationCue>,
+        Option<(i64, i64)>,
+    ),
+    ApiError,
+> {
+    let asset = asset_row(state, user_id, asset_id).await?;
+    let end = to.min(asset.duration_ms);
+    if end <= from || !(1_000..=30_000).contains(&core_ms) {
+        return Ok((Vec::new(), None));
+    }
+    let lease = acquire_lease(state, user_id, asset_id).await?;
+    let (coverage, _) = coverage_page(state, user_id, &asset, &lease, -1, from, end).await?;
+    let covering = coverage
+        .iter()
+        .find(|range| range.start_ms <= from && range.end_ms > from)
+        .map(|range| (range.start_ms, range.end_ms));
+    let first = from / core_ms;
+    let last = ((end - 1) / core_ms).min(asset.core_count - 1);
+    let mut cues = Vec::new();
+    let mut after = first - 1;
+    while after < last {
+        let through = (after + 8).min(last);
+        let (segments, _) =
+            segment_page(state, user_id, &asset, &lease, after, through, from, end).await?;
+        for segment in segments {
+            let rows = read_rows(
+                state,
+                user_id,
+                TranslationQuery::Segment {
+                    asset_id: asset_id.to_owned(),
+                    lease_id: lease.id.clone(),
+                    segment_id: segment.segment_id,
+                },
+            )
+            .await?;
+            let row = rows.first().ok_or_else(observation_error)?;
+            let body = field(row, "body")?;
+            if body.len() > 16_384 || hex::encode(Sha256::digest(body.as_bytes())) != segment.digest
+            {
+                return Err(observation_error());
+            }
+            let body: Value = serde_json::from_str(body).map_err(|_| observation_error())?;
+            let mut parsed: Vec<plurx_core::store::subtitle_translation::TranslationCue> =
+                serde_json::from_value(body["cues"].clone()).map_err(|_| observation_error())?;
+            parsed.retain(|cue| cue.start_ms < end && cue.end_ms > from);
+            cues.extend(parsed);
+        }
+        after = through;
+    }
+    if lease.expires <= crate::state::clock_ms() {
+        return Err(expired());
+    }
+    Ok((cues, covering))
+}
+
 #[derive(Debug, Serialize)]
 struct FailedRange {
     core_index: i64,
@@ -1962,17 +2065,18 @@ mod tests {
                 profile_summary(profile, Some("small")).expect("registered profile summary")
             })
             .collect::<Vec<_>>();
-        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles.len(), 8);
         assert_eq!(
             profiles
                 .iter()
                 .filter(|profile| profile["default"] == true)
                 .count(),
-            2
+            6
         );
         for profile in profiles {
-            assert_eq!(profile["model_id"], "small");
-            assert_eq!(profile["default"], true);
+            let model_id = profile["model_id"].as_str().expect("model");
+            assert!(matches!(model_id, "small" | "large-v3-q5_0"));
+            assert_eq!(profile["default"], model_id == "small");
             assert!(profile["label"]
                 .as_str()
                 .is_some_and(|label| !label.is_empty()));
@@ -1981,18 +2085,24 @@ mod tests {
                 .expect("input languages");
             assert_eq!(
                 input.len(),
-                if profile["task"] == "translate" {
-                    98
-                } else {
-                    99
+                match (model_id, profile["task"].as_str()) {
+                    ("small", Some("translate")) => 98,
+                    ("small", Some("transcribe")) | ("large-v3-q5_0", Some("translate")) => 99,
+                    ("large-v3-q5_0", Some("transcribe")) => 100,
+                    _ => panic!("unexpected registered speech profile: {profile}"),
                 }
             );
-            assert!(!input.iter().any(|language| language == "yue"));
-            let selected = selected_profile(
-                profile["model_id"].as_str().expect("model"),
-                profile["profile_id"].as_str().expect("profile"),
-            )
-            .expect("exact selection");
+            assert_eq!(
+                input.iter().any(|language| language == "yue"),
+                model_id == "large-v3-q5_0"
+            );
+            assert_eq!(
+                input.iter().any(|language| language == "en"),
+                profile["task"] == "transcribe"
+            );
+            let selected =
+                selected_profile(model_id, profile["profile_id"].as_str().expect("profile"))
+                    .expect("exact selection");
             assert_eq!(
                 Some(selected.model_sha256.as_str()),
                 profile["model_sha256"].as_str()
@@ -2054,7 +2164,7 @@ mod tests {
         let path = dir.path().join("store.db");
         let store = SqliteStore::open(&path).expect("real schema");
         let conn = rusqlite::Connection::open(path).expect("fixture connection");
-        conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]'); INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}'); INSERT INTO settings(key,value) VALUES('subtitles.translation.config.v1','{\"version\":1,\"enabled\":true}');").expect("real catalog setup");
+        conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]'); INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}'); INSERT INTO settings(key,value) VALUES('subtitles.translation.config.v1','{\"version\":1,\"enabled\":true}'); INSERT OR REPLACE INTO settings(key,value) VALUES('subtitles.ai.v1','{\"version\":1,\"download_match\":true,\"translate_text\":true,\"from_audio\":true,\"ahead_of_time\":false,\"who\":\"admins\",\"quality\":\"balanced\"}');").expect("real catalog setup");
         let input = create_input();
         let digest = config::request_digest("POST", "/files/1/subtitle-translation", &input)
             .expect("original wire digest");
@@ -2084,13 +2194,14 @@ mod tests {
                     position_ms: 0,
                     playback_rate: 1.0,
                     paused: false,
+                    finish: false,
                     continuity_id: None,
                 },
             })
             .await
             .expect("atomic accepted preparation");
         assert_eq!(first["outcome"], "accepted");
-        conn.execute_batch("UPDATE files SET size=101,mtime=21,probe_json=NULL WHERE id=1; UPDATE settings SET value='{\"version\":1,\"enabled\":false}' WHERE key='subtitles.translation.config.v1';").expect("source and admission change after lost response");
+        conn.execute_batch("UPDATE files SET size=101,mtime=21,probe_json=NULL WHERE id=1; UPDATE settings SET value='{\"version\":1,\"enabled\":false}' WHERE key='subtitles.translation.config.v1'; UPDATE settings SET value=json_set(value,'$.from_audio',json('false')) WHERE key='subtitles.ai.v1';").expect("source and admission change after lost response");
         let replay = config::replay(&store, 1, &input.request_id, &digest, 70_000)
             .await
             .expect("retained replay after first-use expiry")

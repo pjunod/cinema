@@ -1,0 +1,622 @@
+//! One node-local custody/accounting owner, composed before startup cleanup.
+//!
+//! Reconstruction never recreates acquisition handles or physical receipts.
+//! The journal remains separate from replicated Store and advisory telemetry.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use uuid::Uuid;
+
+use super::{
+    physical_graph, AdmissionRefusal, Entry, LedgerSnapshot, ReservationBinding, ReservationState,
+    ResourceLedger, ResourceVector, TaskClaim, MAX_RESERVATIONS,
+};
+use crate::process::observation::{Metric, ProcessObserver, UnknownReason};
+use crate::resource_custody::{
+    BootIdentity, CustodyError, CustodyJournal, OpenOptions, OwnerIdentity, Phase, PlatformDomain,
+    ProcessIdentity, RecoverySnapshot, Role,
+};
+
+pub mod application;
+mod capacity_observer;
+pub(in crate::adaptive_resources) mod finalization_support;
+#[cfg(target_os = "linux")]
+pub use finalization_support::attempt_root;
+#[cfg(unix)]
+pub use finalization_support::collector as ordinary_finite_collector;
+#[cfg(target_os = "linux")]
+mod finite_policy;
+#[cfg(not(unix))]
+#[path = "runtime/finalization_support/portable_gates.rs"]
+pub mod ordinary_finite_collector;
+#[cfg(target_os = "linux")]
+pub use finite_policy::FinitePolicyServiceDiagnostics;
+#[cfg(target_os = "linux")]
+pub mod copy_vod;
+#[cfg(target_os = "linux")]
+pub mod direct_source;
+#[cfg(unix)]
+mod finite_lifetime;
+#[cfg(target_os = "linux")]
+pub(crate) mod finite_native;
+#[cfg(unix)]
+pub mod finite_vod;
+mod operations;
+#[cfg(target_os = "linux")]
+pub(super) use operations::entry_window_closed;
+#[cfg(target_os = "linux")]
+pub mod planning_probe;
+#[cfg(target_os = "linux")]
+pub(crate) mod recovery;
+#[cfg(unix)]
+mod response_memory;
+#[cfg(unix)]
+pub(super) use operations::bootstrap::retirement::RetainedFiniteClosure;
+#[cfg(target_os = "linux")]
+pub(super) use operations::copy_close::CopyCancellationClosure;
+#[cfg(target_os = "linux")]
+pub(super) use operations::direct_source::DirectReadDomainClosure;
+#[cfg(target_os = "linux")]
+pub(super) use operations::direct_source::DirectSourceClosure;
+#[cfg(unix)]
+pub(super) use operations::finite_cancel::FiniteCancellationClosure;
+#[cfg(unix)]
+pub(super) use operations::finite_retirement::FiniteRetirementClosure;
+#[cfg(target_os = "linux")]
+pub(super) use operations::planning_settlement::PlanningNativeClosure;
+#[cfg(target_os = "linux")]
+pub(super) use operations::recovered_producer::RecoveredRClosure;
+#[cfg(unix)]
+pub use operations::source_files::RetainedSourceLease;
+
+/// Bounded, nonblocking diagnostics for original planning ownership. These
+/// counts describe live book entries, not physical closure or free capacity.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct PlanningOwnershipDiagnostics {
+    pub metadata_owners: usize,
+    pub native_roles_held: usize,
+    pub original_tasks_pending: usize,
+    pub uncertain_native_owners: usize,
+    pub cleanup_requested: usize,
+}
+
+/// Nonclone, nonserde, same-live-operation acquisition capability. Only the
+/// retained operation bridge constructs it AFTER exact durable arm commit.
+pub(super) struct DurableArm {
+    binding: ReservationBinding,
+    generation: Uuid,
+}
+impl DurableArm {
+    /// Unit fixtures exercise physical adapter bounds without claiming a journal
+    /// commit. Absent from every production build; never recovery evidence.
+    #[cfg(test)]
+    pub(super) fn adapter_fixture(binding: ReservationBinding, generation: Uuid) -> Self {
+        Self {
+            binding,
+            generation,
+        }
+    }
+
+    pub(super) fn matches(&self, binding: ReservationBinding, generation: Uuid) -> bool {
+        self.binding == binding && self.generation == generation
+    }
+}
+
+/// Runtime authority is constructed only through core startup's retained daemon
+/// lock. Callers can inspect data, but cannot extract its ledger or journal to
+/// bypass write-ahead custody. Unsupported physical/recovery backends still
+/// prohibit production migration, independently of the private operation book.
+pub struct NodeResourceRuntime {
+    // The blocking owner also retains the actual daemon lock through queue drain.
+    journal: CustodyJournal,
+    owner: OwnerIdentity,
+    recovered: RecoverySnapshot,
+    ledger: ResourceLedger,
+    // One node-local serialization boundary for affected owners, including
+    // unpublished and closing work. Unbridged families start explicitly
+    // unknown on every boot; recovery/serving-map absence cannot clear them.
+    affected_owners: super::owner_inventory::OwnerInventory,
+    /// Advisory cost summaries only. The journal and ledger never consult
+    /// these records for admission, physical closure or refund.
+    #[cfg(target_os = "linux")]
+    history: Arc<Mutex<crate::resource_history::ResourceHistory>>,
+    /// Fixed node-local monotonic evidence, separate from persisted priors.
+    #[cfg(target_os = "linux")]
+    finite_policy: Mutex<finite_policy::FinitePolicyRegistry>,
+    recovered_bindings: BTreeMap<Uuid, ReservationBinding>,
+    // Original restored census custody exists before native imports can open.
+    // Only installation of that obligation's runtime placeholder takes it.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Unsupported recovery still retains the same original selectors; only Linux has native adoption consumers."
+        )
+    )]
+    recovered_inventory: Mutex<BTreeMap<Uuid, super::owner_inventory::RuntimeInventoryOwner>>,
+    // Reopened native S owners remain under their complete restored holds.
+    // Import alone cannot authorize serving or old-owner journal settlement.
+    #[cfg(target_os = "linux")]
+    recovered_s: Mutex<BTreeMap<Uuid, Arc<recovery::ImportedRetainedS>>>,
+    #[cfg(target_os = "linux")]
+    recovered_r: Mutex<BTreeMap<Uuid, Arc<recovery::ImportedActiveR>>>,
+    #[cfg(target_os = "linux")]
+    recovered_r_domains:
+        Mutex<BTreeMap<Uuid, crate::resource_custody::recovery::PositivePreviousRootExit>>,
+    #[cfg(target_os = "linux")]
+    recovered_r_adoptions:
+        Mutex<BTreeMap<Uuid, Arc<tokio::sync::Mutex<recovery::RecoveryRAdoption>>>>,
+    #[cfg(target_os = "linux")]
+    recovered_adoptions: Mutex<BTreeMap<Uuid, Arc<tokio::sync::Mutex<recovery::RecoveryAdoption>>>>,
+    #[cfg(target_os = "linux")]
+    direct_read_domain: Mutex<Option<Arc<direct_source::DirectReadDomain>>>,
+    finalization_support: Mutex<finalization_support::SupportSlot>,
+    attempt_support: Mutex<finalization_support::SupportSlot>,
+    native_factory_support: Mutex<finalization_support::SupportSlot>,
+    #[cfg(target_os = "linux")]
+    native_root: Option<finite_native::FiniteNativeRoot>,
+    capacity_observer: tokio::sync::Mutex<capacity_observer::CapacityObserver>,
+    #[cfg(target_os = "linux")]
+    mount_namespace_inode: Option<u64>,
+    operations: Mutex<operations::Operations>,
+    // Immutable actual daemon configuration, not a path authorized by audit JSON.
+    rendition_root: Option<PathBuf>,
+}
+
+impl NodeResourceRuntime {
+    /// Blocking startup composition. There is deliberately no empty fallback on
+    /// open or reconstruction failure, and no retry as FirstInstallation.
+    pub fn open(options: OpenOptions) -> Result<Self, RuntimeOpenError> {
+        #[cfg(target_os = "linux")]
+        let history_directory = options.data_dir.clone();
+        let owner = options.owner.clone();
+        let (journal, recovered) = CustodyJournal::open(options)?;
+        #[cfg(target_os = "linux")]
+        let history = {
+            let unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+                .unwrap_or(0);
+            // The journal-restored installation identity persists across daemon
+            // restarts; a fresh daemon owner UUID would discard every prior.
+            Arc::new(Mutex::new(crate::resource_history::ResourceHistory::open(
+                &history_directory,
+                recovered.installation_id,
+                unix_ms,
+            )))
+        };
+        // Physical hard bounds have not been observed yet. Unknown is NOT an
+        // unbounded cap or zero usage; every recovered cost still counts in full.
+        let (ledger, recovered_bindings) = restore_accounting(
+            0,
+            Metric::Unknown(UnknownReason::InsufficientEvidence),
+            &recovered,
+        )?;
+        let affected_owners = super::owner_inventory::OwnerInventory::new();
+        let recovered_inventory = affected_owners
+            .with_runtime_mutation(|inventory| {
+                let mut restored = BTreeMap::new();
+                for (&obligation, &binding) in &recovered_bindings {
+                    // Recovery does not reconstruct an executable typed owner.
+                    // Keep unsupported inventories unknown, including entries
+                    // beyond the bounded census's original-owner slots.
+                    let owner = inventory.register_selected_runtime(
+                        binding,
+                        None,
+                        super::owner_inventory::OwnerPhase::UnknownHeld,
+                    )?;
+                    restored.insert(obligation, owner);
+                }
+                Ok::<_, super::owner_inventory::InventoryError>(restored)
+            })
+            .map_err(|_| AdmissionRefusal::Unavailable)?
+            .map_err(|_| AdmissionRefusal::Unavailable)?;
+        Ok(Self {
+            journal,
+            owner,
+            recovered,
+            ledger,
+            affected_owners,
+            #[cfg(target_os = "linux")]
+            history,
+            #[cfg(target_os = "linux")]
+            finite_policy: Mutex::new(finite_policy::FinitePolicyRegistry::default()),
+            recovered_bindings,
+            recovered_inventory: Mutex::new(recovered_inventory),
+            #[cfg(target_os = "linux")]
+            recovered_s: Mutex::new(BTreeMap::new()),
+            #[cfg(target_os = "linux")]
+            recovered_r: Mutex::new(BTreeMap::new()),
+            #[cfg(target_os = "linux")]
+            recovered_r_domains: Mutex::new(BTreeMap::new()),
+            #[cfg(target_os = "linux")]
+            recovered_r_adoptions: Mutex::new(BTreeMap::new()),
+            #[cfg(target_os = "linux")]
+            recovered_adoptions: Mutex::new(BTreeMap::new()),
+            #[cfg(target_os = "linux")]
+            direct_read_domain: Mutex::new(None),
+            finalization_support: Mutex::new(finalization_support::SupportSlot::new()),
+            attempt_support: Mutex::new(finalization_support::SupportSlot::new()),
+            native_factory_support: Mutex::new(finalization_support::SupportSlot::new()),
+            #[cfg(target_os = "linux")]
+            native_root: None,
+            capacity_observer: tokio::sync::Mutex::new(capacity_observer::CapacityObserver::new()),
+            #[cfg(target_os = "linux")]
+            mount_namespace_inode: {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata("/proc/self/ns/mnt")
+                    .ok()
+                    .map(|metadata| metadata.ino())
+            },
+            operations: Mutex::new(operations::Operations::default()),
+            rendition_root: None,
+        })
+    }
+
+    /// Original census shared by entry and physical/application close adapters.
+    /// No adapter coverage is inferred from an empty book or restored ledger.
+    pub fn affected_owner_inventory(&self) -> &super::owner_inventory::OwnerInventory {
+        &self.affected_owners
+    }
+
+    /// Bind the real configured output root before this runtime is shared.
+    /// This does not open/create/adopt the directory or authorize uncharged IO.
+    pub fn open_with_rendition_root(
+        options: OpenOptions,
+        root: PathBuf,
+    ) -> Result<Self, RuntimeOpenError> {
+        let mut runtime = Self::open(options)?;
+        runtime.rendition_root = Some(root);
+        #[cfg(target_os = "linux")]
+        {
+            runtime
+                .begin_recovered_s_imports(Instant::now() + std::time::Duration::from_secs(30))?;
+            runtime
+                .begin_recovered_r_imports(Instant::now() + std::time::Duration::from_secs(30))?;
+        }
+        Ok(runtime)
+    }
+
+    pub fn accounting(&self) -> Result<LedgerSnapshot, AdmissionRefusal> {
+        self.ledger.snapshot()
+    }
+
+    /// Advisory owner counts only. A busy or oversized book is unavailable,
+    /// never an empty inventory or evidence authorizing admission/refund.
+    pub fn planning_ownership_diagnostics(&self) -> Option<PlanningOwnershipDiagnostics> {
+        #[cfg(target_os = "linux")]
+        {
+            self.read_planning_ownership_diagnostics()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// A nonblocking advisory read cannot grant capacity or delay admission.
+    pub fn history_diagnostics(&self) -> Option<crate::resource_history::HistoryDiagnostics> {
+        #[cfg(target_os = "linux")]
+        {
+            self.history
+                .try_lock()
+                .ok()
+                .map(|history| history.diagnostics(Instant::now()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Complete cleanup-only diagnostic data, not launch, fencing or refund
+    /// capabilities. In particular, persisted Prepared is not live Reserved.
+    pub fn recovery(&self) -> &RecoverySnapshot {
+        &self.recovered
+    }
+
+    pub fn owner(&self) -> &OwnerIdentity {
+        &self.owner
+    }
+
+    pub fn has_recovered_obligations(&self) -> bool {
+        !self.recovered_bindings.is_empty()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn has_unreconciled_custody(&self) -> bool {
+        if self.ledger.finalization_support_present() {
+            return true;
+        }
+        self.has_recovered_obligations()
+    }
+
+    /// Complete only the supported exact recovery operations before ordinary
+    /// cleanup/serving. Unknown old domains remain fully held and refuse startup.
+    pub async fn reconcile_startup_recovery(&self) -> Result<(), RuntimeOpenError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.reconcile_recovered_s_imports(Instant::now() + std::time::Duration::from_secs(30))
+                .await?;
+            self.reconcile_recovered_r_imports(Instant::now() + std::time::Duration::from_secs(30))
+                .await?;
+            self.cleanup_recovered_r_outputs(Instant::now() + std::time::Duration::from_secs(30))
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub fn protected_paths(&self) -> impl Iterator<Item = &Path> {
+        self.recovered.protected_paths.iter().map(|p| p.as_path())
+    }
+
+    /// Blocking final-owner shutdown, not request cancellation or settlement.
+    /// Charges remain durable; joining the DB owner grants no physical refund.
+    pub fn drain(self) -> Result<(), CustodyError> {
+        if self
+            .ledger
+            .inner
+            .lock()
+            .map_or(true, |state| state.any_support())
+        {
+            return Err(CustodyError {
+                kind: crate::resource_custody::ErrorKind::Conflict,
+                operation_id: None,
+                obligations: Vec::new(),
+                certainty: crate::resource_custody::CommitCertainty::NotStarted,
+                message: "finalization support still owns original runtime custody",
+            });
+        }
+        self.journal.drain()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeOpenError {
+    #[error("{0}")]
+    Custody(#[from] CustodyError),
+    #[error("resource custody accounting reconstruction unavailable")]
+    Accounting(AdmissionRefusal),
+}
+
+impl From<AdmissionRefusal> for RuntimeOpenError {
+    fn from(refusal: AdmissionRefusal) -> Self {
+        Self::Accounting(refusal)
+    }
+}
+
+/// Actual process instance is shared with GraphIdentity. Native process and boot
+/// observations remain diagnostic: missing continuity is never replaced by a
+/// random host identity, configured node ID or sampled wall clock.
+pub(crate) fn daemon_owner(node_id: String, cluster_id: String) -> OwnerIdentity {
+    let (owner_id, boot) = physical_graph::daemon_identity();
+    #[cfg(target_os = "linux")]
+    let pid_namespace = crate::resource_custody::recovery::current_pid_namespace_token();
+    #[cfg(not(target_os = "linux"))]
+    let pid_namespace: Option<String> = None;
+    #[cfg(target_os = "linux")]
+    let continuity_provider = pid_namespace
+        .as_ref()
+        .map(|_| crate::resource_custody::recovery::PID_NAMESPACE_PROVIDER.to_owned());
+    #[cfg(not(target_os = "linux"))]
+    let continuity_provider: Option<String> = None;
+    let creation_marker = match ProcessObserver::new(std::process::id())
+        .snapshot(Instant::now())
+        .counters
+    {
+        Metric::Known(counters) => Some(counters.identity.start_marker),
+        Metric::Unknown(_) => None,
+    };
+    let os_boot = match boot {
+        Metric::Known(value) => BootIdentity::Known {
+            value,
+            provider: match std::env::consts::OS {
+                "linux" => "linux_kernel_boot_id",
+                "macos" => "macos_kernel_bootsessionuuid",
+                _ => "unsupported",
+            }
+            .into(),
+            version: 1,
+        },
+        Metric::Unknown(_) => BootIdentity::Unknown {
+            reason: "native boot observation unavailable".into(),
+        },
+    };
+    OwnerIdentity {
+        owner_id,
+        node_id,
+        cluster_id,
+        os_boot,
+        daemon_process: ProcessIdentity {
+            version: 1,
+            pid: std::process::id(),
+            creation_marker,
+            // This scopes the marker's interpretation; it is NOT a positively
+            // identified host or namespace continuity provider.
+            domain: "local_process_observation_v1".into(),
+        },
+        platform_domain: PlatformDomain {
+            version: 1,
+            platform: std::env::consts::OS.into(),
+            host_identity: None,
+            namespace: pid_namespace,
+            continuity_provider,
+        },
+    }
+}
+
+fn role_key(role: Role) -> u8 {
+    match role {
+        Role::Video => 0,
+        Role::Audio => 1,
+        Role::Companion => 2,
+    }
+}
+
+/// Runs after complete journal validation, before publishing the runtime. Fresh
+/// local bindings replace disk IDs as accounting identity. No ResourceReservation,
+/// RetainedRole, CleanupAuthority or graph acquisition capability is returned.
+fn restore_accounting(
+    epoch: u64,
+    cap: Metric<ResourceVector>,
+    recovered: &RecoverySnapshot,
+) -> Result<(ResourceLedger, BTreeMap<Uuid, ReservationBinding>), AdmissionRefusal> {
+    let invalid = AdmissionRefusal::Unavailable;
+    if recovered.journal_id.is_nil()
+        || recovered.installation_id.is_nil()
+        || recovered.obligations.len() > MAX_RESERVATIONS
+    {
+        return Err(invalid);
+    }
+    let mut total = ResourceVector::default();
+    let mut ids = BTreeSet::new();
+    let mut graphs = BTreeSet::new();
+    let mut trials = BTreeSet::new();
+    let mut edges = BTreeSet::new();
+    let mut referenced = BTreeSet::new();
+    let mut roles = BTreeMap::new();
+    for record in &recovered.obligations {
+        if !record.cleanup_only
+            || record.phase == Phase::Settled
+            || record.obligation_id.is_nil()
+            || record.graph_id.is_nil()
+            || record.owner_id.is_nil()
+            || !ids.insert(record.obligation_id)
+            || !graphs.insert(record.graph_id)
+        {
+            return Err(invalid);
+        }
+        total = total.checked_add(record.resources).ok_or(invalid)?;
+        if let Some(trial) = record.trial_group_id {
+            if trial.is_nil() {
+                return Err(invalid);
+            }
+            trials.insert(trial);
+        }
+    }
+    let declared_trials: BTreeSet<_> = recovered.trial_groups.iter().copied().collect();
+    if total != recovered.total
+        || trials != declared_trials
+        || declared_trials.len() != recovered.trial_groups.len()
+        || trials.len() > 1
+    {
+        return Err(invalid);
+    }
+    if !recovered.family_authority.matches(&recovered.families) {
+        return Err(invalid);
+    }
+    // The journal validated every family row before projecting one role per
+    // active obligation. Full family IDs remain durable in family_roles.
+    for edge in &recovered.families {
+        if edge.family_id.is_nil()
+            || !ids.contains(&edge.obligation_id)
+            || !edges.insert((edge.family_id, role_key(edge.role)))
+        {
+            return Err(invalid);
+        }
+        if roles
+            .insert(edge.obligation_id, edge.role)
+            .is_some_and(|existing| existing != edge.role)
+        {
+            return Err(invalid);
+        }
+        referenced.insert(edge.obligation_id);
+    }
+    let mut asset_ids = BTreeSet::new();
+    let mut assets = BTreeSet::new();
+    for asset in &recovered.retained_assets {
+        if !ids.contains(&asset.obligation_id)
+            || referenced.contains(&asset.obligation_id)
+            || !asset_ids.insert(asset.obligation_id)
+            || !assets.insert(asset.custody.asset_id())
+            || asset.custody.target_obligation_id().uuid() != asset.obligation_id
+        {
+            return Err(invalid);
+        }
+        let record = recovered
+            .obligations
+            .iter()
+            .find(|r| r.obligation_id == asset.obligation_id)
+            .ok_or(invalid)?;
+        let crate::resource_custody::ObligationInventory::TypedV2 { manifest, .. } =
+            &record.inventory
+        else {
+            return Err(invalid);
+        };
+        use crate::resource_custody::codec_v2::{self as v2, RetainedAssetsDocument};
+        match &asset.custody {
+            RetainedAssetsDocument::V1(custody) => {
+                v2::validate_retained_assets(manifest, custody).map_err(|_| invalid)?;
+                v2::validate_retained_resources(manifest, record.resources).map_err(|_| invalid)?;
+            }
+            RetainedAssetsDocument::V2(custody) => {
+                // CustodyJournal::open already replayed the original producer
+                // fold and matched the full inventory to this compact ref.
+                v2::validate_retained_assets_v2(manifest, custody).map_err(|_| invalid)?;
+            }
+        }
+    }
+    referenced.extend(asset_ids);
+    if referenced != ids {
+        return Err(invalid);
+    }
+
+    let ledger = ResourceLedger::new(epoch, cap)?;
+    let mut bindings = BTreeMap::new();
+    // No I/O/await or OS query occurs under this short private accounting lock.
+    // The ledger is not visible until the complete reconstruction succeeds.
+    {
+        let mut state = ledger.inner.lock().map_err(|_| invalid)?;
+        let mut trial_members = BTreeSet::new();
+        for record in &recovered.obligations {
+            let id = state.next_reservation;
+            state.next_reservation = id.checked_add(1).ok_or(invalid)?;
+            let binding = ReservationBinding {
+                ledger: ledger.id,
+                reservation: id,
+                // This is the fresh process-local ledger generation. Keep the
+                // prior allocation epoch in the durable journal record; the
+                // new ledger identity already makes old capabilities stale.
+                allocation_epoch: epoch,
+            };
+            state.entries.insert(
+                id,
+                Entry {
+                    binding,
+                    // Full multi-family edges remain in the journal; this
+                    // process only holds their validated role projection.
+                    // No single live family is allowed to adopt old custody.
+                    family_role: None,
+                    resources: record.resources,
+                    memory_claim: record.memory_claim,
+                    // Contained ceilings are not persisted, so a restored
+                    // root never proves its task bound and stays serialized.
+                    task_claim: TaskClaim::from_processes(record.resources.processes),
+                    contained: None,
+                    state: ReservationState::UnknownHeld,
+                    custody: None,
+                    durable: Some(record.obligation_id),
+                },
+            );
+            bindings.insert(record.obligation_id, binding);
+            if record.trial_group_id.is_some() {
+                trial_members.insert(id);
+            }
+        }
+        state.used = total;
+        // Conflicting restored producer claims keep complete custody and
+        // accounting, while refusing every new expansion until reconciled.
+        if state.memory_claims_fit(&[]).is_err() {
+            state.invalid = true;
+        }
+        state.trial = (!trial_members.is_empty()).then_some(trial_members);
+    }
+    Ok((ledger, bindings))
+}
+
+#[cfg(test)]
+mod tests;

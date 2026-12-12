@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 // Compatibility admission is generated from the live claim terms. The
 // fixture catalogue installs it too, without the unrelated claim effects.
 macro_rules! offline_service_admission {
-    () => {
+    ($admission:ident) => {
         concat!(
     // Older binaries still propose service grants directly. Enforce expired
     // offline re-admission at the shared writer boundary as well as in the
@@ -46,7 +46,7 @@ macro_rules! offline_service_admission {
     " OR ",
     claim_source_holders!("resource.value", "json_extract(NEW.request_json,'$.node_id')", "json_extract(NEW.request_json,'$.now_ms')"),
     " OR ",
-    claim_maintenance_reader!("resource.value", "json_extract(NEW.request_json,'$.node_id')", "json_extract(NEW.request_json,'$.now_ms')"),
+    claim_maintenance_reader!("resource.value", "json_extract(NEW.request_json,'$.node_id')", "json_extract(NEW.request_json,'$.now_ms')", $admission),
     ") THEN RAISE(IGNORE) END; END;"
         )
     };
@@ -55,7 +55,8 @@ macro_rules! offline_service_admission {
 // The dispatch eligibility view uses exactly the admission terms above,
 // rather than another hand-copied threshold expression.
 macro_rules! root_dispatch_contenders {
-    () => { concat!(
+    () => { root_dispatch_contenders!(published) };
+    ($admission:ident) => { concat!(
         "DROP VIEW IF EXISTS dispatch_turn_contenders;\n-- next statement\n",
         "CREATE VIEW dispatch_turn_contenders AS SELECT r.job_id,min(i.created_at_ms) AS queued_ms ",
         "FROM dispatch_turn_attempt a JOIN dispatch_turn_ready r ON r.expires_at_ms>a.now_ms ",
@@ -73,7 +74,7 @@ macro_rules! root_dispatch_contenders {
         "AND k.node_id=r.node_id AND k.resource_key LIKE 'source_io%' AND (",
         claim_foreground_window!("k.resource_key","a.now_ms")," OR ",
         claim_source_holders!("k.resource_key","r.node_id","a.now_ms")," OR ",
-        claim_maintenance_reader!("k.resource_key","r.node_id","a.now_ms"),
+        claim_maintenance_reader!("k.resource_key","r.node_id","a.now_ms",$admission),
         ")) GROUP BY r.job_id;"
     ) };
 }
@@ -90,7 +91,7 @@ macro_rules! legacy_root_resources {
     ) };
 }
 macro_rules! legacy_root_admission_trigger {
-    ($name:literal,$event:literal,$extra:literal) => { concat!(
+    ($name:literal,$event:literal,$extra:literal,$admission:ident) => { concat!(
         "CREATE TRIGGER ",$name," BEFORE ",$event," ON background_source_custody ",
         "WHEN NEW.owner_kind IN ('analysis','lease','offline') AND NEW.phase!='paused' ",$extra," AND NOT EXISTS(SELECT 1 FROM source_leases owned ",
         "WHERE owned.lease_id=CASE NEW.owner_kind WHEN 'analysis' THEN NEW.custody_id ELSE NEW.owner_key END ",
@@ -104,19 +105,25 @@ macro_rules! legacy_root_admission_trigger {
         "AND viewer.deadline_ms>NEW.updated_at_ms)) AND ",
         claim_maintenance_reader!("required.resource_key",
           "CASE NEW.owner_kind WHEN 'lease' THEN json_extract(NEW.owner_json,'$.lease.owner_node_id') ELSE json_extract(NEW.owner_json,'$.node_id') END",
-          "NEW.updated_at_ms"),
+        "NEW.updated_at_ms",$admission),
         ")) THEN RAISE(IGNORE) END; END;"
     ) };
 }
 macro_rules! legacy_root_admission {
-    () => {
+    ($admission:ident) => {
         concat!(
-            legacy_root_admission_trigger!("source_lease_legacy_root_insert", "INSERT", ""),
+            legacy_root_admission_trigger!(
+                "source_lease_legacy_root_insert",
+                "INSERT",
+                "",
+                $admission
+            ),
             "\n-- next statement\n",
             legacy_root_admission_trigger!(
                 "source_lease_legacy_root_update",
                 "UPDATE",
-                " AND NEW.owner_kind!='offline' AND NEW.settlement_proof IS NULL"
+                " AND NEW.owner_kind!='offline' AND NEW.settlement_proof IS NULL",
+                $admission
             )
         )
     };
@@ -126,7 +133,8 @@ macro_rules! legacy_root_admission {
 // Revalidate the current root keys under the writer, and acknowledge an
 // already-admitted active phase without charging a second admission.
 macro_rules! root_resume_admission {
-    () => { concat!(
+    () => { root_resume_admission!(published) };
+    ($admission:ident) => { concat!(
       "CREATE TRIGGER source_lease_resume_admission BEFORE INSERT ON background_job_commands ",
       "WHEN NEW.operation='source_resume' AND NEW.result_json='true' BEGIN ",
       "SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM background_jobs job JOIN background_source_pauses paused ",
@@ -146,8 +154,8 @@ macro_rules! root_resume_admission {
       claim_foreground_window!("required.resource_key","json_extract(NEW.request_json,'$.now_ms')")," OR ",
       claim_preparation_window!("required.resource_key","json_extract(NEW.request_json,'$.now_ms')")," OR ",
       claim_source_holders!("required.resource_key","job.owner_node_id","json_extract(NEW.request_json,'$.now_ms')"),
-      " OR (NOT ",live_job_interest!("job.id","job.fence","json_extract(NEW.request_json,'$.now_ms')")," AND ",
-      claim_maintenance_reader!("required.resource_key","job.owner_node_id","json_extract(NEW.request_json,'$.now_ms')"),
+      " OR (NOT ",live_job_interest!("job.id","job.fence","json_extract(NEW.request_json,'$.now_ms')",$admission)," AND ",
+      claim_maintenance_reader!("required.resource_key","job.owner_node_id","json_extract(NEW.request_json,'$.now_ms')",$admission),
       ")))))) THEN RAISE(IGNORE) END; END;"
     ) };
 }
@@ -211,11 +219,11 @@ pub(crate) const EXPAND: &str = concat!(
     "\n-- next statement\n",
     include_str!("background_job_claim_effects.sql"),
     "\n-- next statement\n",
-    offline_service_admission!(),
+    offline_service_admission!(published),
     "\n-- next statement\n",
     root_dispatch_contenders!(),
     "\n-- next statement\n",
-    legacy_root_admission!(),
+    legacy_root_admission!(published),
     "\n-- next statement\n",
     root_resume_admission!(),
     "\n-- next statement\n",
@@ -227,6 +235,94 @@ pub(crate) const CONTRACT: &str = concat!(
     "\n-- next statement\n",
     root_service_admission!()
 );
+
+macro_rules! lease_translation_authority {
+    ($admission:ident) => {
+        concat!(
+            root_dispatch_contenders!($admission),
+            "\n-- next statement\n",
+            "DROP TRIGGER IF EXISTS source_lease_resume_admission;\n-- next statement\n",
+            root_resume_admission!($admission)
+        )
+    };
+}
+
+macro_rules! expanded_lease_translation_authority {
+    ($admission:ident) => {
+        concat!(
+            lease_translation_authority!($admission),
+            "\n-- next statement\n",
+            "DROP TRIGGER IF EXISTS source_lease_offline_service_admission;\n-- next statement\n",
+            offline_service_admission!($admission),
+            "\n-- next statement\n",
+            "DROP TRIGGER IF EXISTS source_lease_legacy_root_insert;\n-- next statement\n",
+            "DROP TRIGGER IF EXISTS source_lease_legacy_root_update;\n-- next statement\n",
+            legacy_root_admission!($admission)
+        )
+    };
+}
+
+/// Lease policies whose view or trigger needs the current translation authority.
+/// The expanded variant also updates the three compatibility checks the
+/// published contract will remove.
+pub(crate) const AI_AUTHORITY_MIGRATION: &str = lease_translation_authority!(current);
+pub(crate) const EXPANDED_AI_AUTHORITY_MIGRATION: &str =
+    expanded_lease_translation_authority!(current);
+/// Per-job required resources: replaces only `background_job_required_resources`
+/// with a projection keyed on the job row, on either lease generation. A
+/// correlated `required.job_id = job.id` then searches one job instead of
+/// rebuilding the compound view for every job (`source_job_resources.sql`).
+pub(crate) const JOB_RESOURCES_MIGRATION: &str = include_str!("source_job_resources.sql");
+const JOB_RESOURCES_VIEW: &str = "background_job_required_resources";
+
+/// (predecessor, per-job) canonical text of the required-resources view.
+static JOB_RESOURCES_TEXT: LazyLock<(String, String)> = LazyLock::new(|| {
+    let predecessor = EXPANDED_CATALOGUE
+        .iter()
+        .find(|(name, _)| name == JOB_RESOURCES_VIEW)
+        .map(|(_, sql)| canonical(sql))
+        .expect("expanded required-resources view");
+    let db = rusqlite::Connection::open_in_memory().expect("per-job view fixture");
+    let create = statements(JOB_RESOURCES_MIGRATION)
+        .into_iter()
+        .find(|sql| sql.contains("CREATE VIEW"))
+        .expect("per-job view statement");
+    db.execute_batch(&create).expect("per-job view");
+    let per_job = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name=?1",
+            [JOB_RESOURCES_VIEW],
+            |row| row.get::<_, String>(0),
+        )
+        .expect("per-job view text");
+    (predecessor, canonical(&per_job))
+});
+
+/// `installed` with a per-job required-resources view read as its
+/// predecessor, and whether it was per-job. The overlay changes no other
+/// object, so every generation check applies unchanged to the rest.
+fn without_job_resources(installed: &[(String, String)]) -> (Vec<(String, String)>, bool) {
+    let (predecessor, per_job) = &*JOB_RESOURCES_TEXT;
+    let mut found = false;
+    let rows = installed
+        .iter()
+        .map(|(name, sql)| {
+            if name == JOB_RESOURCES_VIEW && canonical(sql) == *per_job {
+                found = true;
+                (name.clone(), predecessor.clone())
+            } else {
+                (name.clone(), sql.clone())
+            }
+        })
+        .collect();
+    (rows, found)
+}
+
+/// Whether an exact source lease generation carries the per-job view.
+pub(crate) fn job_resources_installed(installed: &[(String, String)]) -> Result<bool, StoreError> {
+    Ok(classify(installed)?.is_some_and(|(_, _, per_job)| per_job))
+}
+
 /// SQLite schema version before the expand and after it.
 pub(crate) const PRE_LEASE_VERSION: usize = 139;
 pub(crate) const EXPANDED_VERSION: usize = 140;
@@ -243,7 +339,7 @@ pub(crate) fn counted(now: &str) -> String {
 }
 /// Lease alias `held` serves live demand at `now`.
 pub(crate) fn live(now: &str) -> String {
-    format!(lease_live!("{now}"), now = now)
+    format!(lease_live!("{now}", current), now = now)
 }
 /// A playback window overlapping source key `key` refuses background reads.
 pub(crate) fn foreground_window(key: &str, now: &str) -> String {
@@ -284,7 +380,7 @@ pub(crate) fn maintenance_reader(key: &str, node: &str, now: &str) -> String {
 /// [`maintenance_reader`], counting only leases `held` that match `extra`.
 pub(crate) fn maintenance_reader_except(key: &str, node: &str, now: &str, extra: &str) -> String {
     format!(
-        claim_maintenance_reader!("{key}", "{node}", "{now}", "{extra}"),
+        claim_maintenance_reader!("{key}", "{node}", "{now}", current, "{extra}"),
         key = key,
         node = node,
         now = now,
@@ -368,15 +464,54 @@ static EXPANDED_CATALOGUE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
 static CONTRACTED_CATALOGUE: LazyLock<Vec<(String, String)>> =
     LazyLock::new(|| contracted_catalogue().expect("contracted catalogue"));
 
+const AUTHORITY_OBJECTS: &[&str] = &[
+    "dispatch_turn_contenders",
+    "source_lease_legacy_root_insert",
+    "source_lease_legacy_root_update",
+    "source_lease_offline_service_admission",
+    "source_lease_resume_admission",
+];
+
+fn authority_catalogue(migration: &str) -> Result<Vec<(String, String)>, StoreError> {
+    let db = rusqlite::Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE background_job_commands(id TEXT);
+         CREATE TABLE background_source_custody(custody_id TEXT);",
+    )?;
+    db.execute_batch(migration)?;
+    Ok(super::sqlite::catalogue(&db)?
+        .into_iter()
+        .filter(|(name, _)| AUTHORITY_OBJECTS.contains(&name.as_str()))
+        .collect())
+}
+
+fn with_ai_authority(catalogue: &[(String, String)], migration: &str) -> Vec<(String, String)> {
+    let authority = authority_catalogue(migration).expect("AI source lease authority catalogue");
+    catalogue
+        .iter()
+        .map(|object| {
+            authority
+                .iter()
+                .find(|(name, _)| name == &object.0)
+                .unwrap_or(object)
+                .clone()
+        })
+        .collect()
+}
+
+static EXPANDED_AI_CATALOGUE: LazyLock<Vec<(String, String)>> =
+    LazyLock::new(|| with_ai_authority(&EXPANDED_CATALOGUE, EXPANDED_AI_AUTHORITY_MIGRATION));
+static CONTRACTED_AI_CATALOGUE: LazyLock<Vec<(String, String)>> =
+    LazyLock::new(|| with_ai_authority(&CONTRACTED_CATALOGUE, AI_AUTHORITY_MIGRATION));
+
 /// Whether `installed` is another extension's objects as this binary
 /// installs them (`own`), or as the source-lease expand or contract left
-/// those same names. The four extensions the expand rewrites (source
-/// arbitration, dispatch turns, custody retention, storage-domain pending)
-/// accept exactly these three shapes and refuse anything else.
+/// those same names, including the later AI authority upgrade.
 pub(crate) fn accepts_extension_shape(
     installed: &[(String, String)],
     own: &[(String, String)],
 ) -> bool {
+    let (installed, _) = without_job_resources(installed);
     let canonical_rows = |rows: &[(String, String)]| {
         let mut rows = rows
             .iter()
@@ -385,7 +520,7 @@ pub(crate) fn accepts_extension_shape(
         rows.sort();
         rows
     };
-    let installed = canonical_rows(installed);
+    let installed = canonical_rows(&installed);
     let variant = |catalogue: &[(String, String)]| {
         canonical_rows(
             &catalogue
@@ -398,6 +533,8 @@ pub(crate) fn accepts_extension_shape(
     installed == canonical_rows(own)
         || installed == variant(&EXPANDED_CATALOGUE)
         || installed == variant(&CONTRACTED_CATALOGUE)
+        || installed == variant(&EXPANDED_AI_CATALOGUE)
+        || installed == variant(&CONTRACTED_AI_CATALOGUE)
 }
 
 static EXPANDED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
@@ -405,6 +542,10 @@ static EXPANDED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
 });
 static CONTRACTED: LazyLock<Vec<(String, String)>> =
     LazyLock::new(|| shape(&contracted_catalogue().expect("contracted catalogue")));
+static EXPANDED_AI: LazyLock<Vec<(String, String)>> =
+    LazyLock::new(|| shape(&EXPANDED_AI_CATALOGUE));
+static CONTRACTED_AI: LazyLock<Vec<(String, String)>> =
+    LazyLock::new(|| shape(&CONTRACTED_AI_CATALOGUE));
 
 /// The expanded catalogue with the contract applied.
 pub(crate) fn contracted_catalogue() -> Result<Vec<(String, String)>, StoreError> {
@@ -417,16 +558,31 @@ pub(crate) fn contracted_catalogue() -> Result<Vec<(String, String)>, StoreError
 /// contracted. An installed generation requires the exact objects written by
 /// its migration, including the views and triggers borrowed from earlier steps.
 pub(crate) fn version(installed: &[(String, String)]) -> Result<Option<i64>, StoreError> {
-    let installed = shape(installed);
+    Ok(classify(installed)?.map(|(generation, _, _)| generation))
+}
+
+/// Whether the exact installed source lease generation uses AI subtitle authority.
+pub(crate) fn ai_authority_installed(installed: &[(String, String)]) -> Result<bool, StoreError> {
+    Ok(classify(installed)?.is_some_and(|(_, ai_authority, _)| ai_authority))
+}
+
+/// (generation, AI authority, per-job required resources) of an exact layout.
+fn classify(installed: &[(String, String)]) -> Result<Option<(i64, bool, bool)>, StoreError> {
+    let (installed, per_job) = without_job_resources(installed);
+    let installed = shape(&installed);
     if !installed
         .iter()
         .any(|(name, _)| name.starts_with("source_lease"))
     {
         Ok(None)
     } else if installed == *EXPANDED {
-        Ok(Some(2))
+        Ok(Some((2, false, per_job)))
     } else if installed == *CONTRACTED {
-        Ok(Some(3))
+        Ok(Some((3, false, per_job)))
+    } else if installed == *EXPANDED_AI {
+        Ok(Some((2, true, per_job)))
+    } else if installed == *CONTRACTED_AI {
+        Ok(Some((3, true, per_job)))
     } else {
         Err(StoreError::Migration(
             "source lease schema partial or incompatible".into(),
@@ -462,7 +618,7 @@ pub(crate) fn install_for_fixture(conn: &rusqlite::Connection) {
     conn.execute_batch(ROOTS).expect("fixture source roots");
     conn.execute_batch(include_str!("source_leases_expand.sql"))
         .expect("fixture source leases");
-    conn.execute_batch(offline_service_admission!())
+    conn.execute_batch(offline_service_admission!(published))
         .expect("fixture offline service admission");
     conn.execute_batch(root_dispatch_contenders!())
         .expect("fixture root dispatch");
@@ -470,7 +626,7 @@ pub(crate) fn install_for_fixture(conn: &rusqlite::Connection) {
         .expect("fixture root service");
     conn.execute_batch(root_resume_admission!())
         .expect("fixture root resume");
-    conn.execute_batch(legacy_root_admission!())
+    conn.execute_batch(legacy_root_admission!(published))
         .expect("fixture legacy root admission");
     if !retention {
         conn.execute_batch(
@@ -506,6 +662,50 @@ mod tests {
         assert!(
             version(&partial).is_err(),
             "a missing owner trigger is refused"
+        );
+    }
+
+    #[test]
+    fn ai_translation_authority_requires_the_whole_lease_overlay() {
+        use super::super::sqlite::{catalogue, SqliteStore};
+
+        let connection =
+            SqliteStore::open_migrated_through(EXPANDED_VERSION).expect("published expand");
+        let initial = catalogue(&connection).expect("expanded catalogue");
+        assert!(!ai_authority_installed(&initial).expect("published authority"));
+
+        connection
+            .execute_batch(root_dispatch_contenders!(current))
+            .expect("apply only one overlay object");
+        let partial = catalogue(&connection).expect("partial catalogue");
+        assert!(version(&partial).is_err());
+        assert!(ai_authority_installed(&partial).is_err());
+
+        connection
+            .execute_batch(EXPANDED_AI_AUTHORITY_MIGRATION)
+            .expect("expanded AI authority");
+        let expanded = catalogue(&connection).expect("expanded AI catalogue");
+        assert_eq!(version(&expanded).expect("expanded generation"), Some(2));
+        assert!(ai_authority_installed(&expanded).expect("expanded AI authority"));
+
+        connection
+            .execute_batch(CONTRACT)
+            .expect("published contract");
+        let contracted = catalogue(&connection).expect("contracted AI catalogue");
+        assert_eq!(
+            version(&contracted).expect("contracted generation"),
+            Some(3)
+        );
+        assert!(ai_authority_installed(&contracted).expect("contracted AI authority"));
+
+        let connection =
+            SqliteStore::open_migrated_through(EXPANDED_VERSION + 1).expect("published contract");
+        connection
+            .execute_batch(AI_AUTHORITY_MIGRATION)
+            .expect("contracted AI authority");
+        assert_eq!(
+            shape(&catalogue(&connection).expect("direct contracted AI catalogue")),
+            shape(&contracted),
         );
     }
 }

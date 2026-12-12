@@ -2240,3 +2240,158 @@ fn completed_profile81_signalling_uses_authored_level_instead_of_source_geometry
     );
     // This is a retained declaration-only control, not pixel/decoder acceptance.
 }
+
+/// A settled MEL title never decodes its enhancement layer: it runs as base
+/// plus RPU. FEL, an unsettled kind and an inconsistent title keep composing.
+#[test]
+fn a_settled_mel_title_runs_as_base_plus_rpu() {
+    use crate::scan::dv_title::TitleElKind;
+    let mode = DvProcessingMode::for_source;
+    let p7 = p7_fel_catalog();
+    assert_eq!(mode(&p7, Some(TitleElKind::Mel)), DvProcessingMode::BaseRpu);
+    assert_eq!(mode(&p7, Some(TitleElKind::Fel)), DvProcessingMode::Fel);
+    assert_eq!(mode(&p7, None), DvProcessingMode::Fel);
+    let no_el = DolbyVisionFacts {
+        el_present: Some(false),
+        ..p7
+    };
+    assert_eq!(mode(&no_el, None), DvProcessingMode::BaseRpu);
+    let p8 = DolbyVisionFacts {
+        profile: Some(8),
+        el_present: None,
+        ..p7
+    };
+    assert_eq!(mode(&p8, None), DvProcessingMode::BaseRpu);
+}
+
+#[test]
+fn an_el_pairing_refusal_round_trips_its_code() {
+    let reason = el_pairing_refusal("unmatched or ambiguous BL/EL PTS/duration");
+    assert_eq!(
+        el_pairing_refusal_message(&reason),
+        Some("unmatched or ambiguous BL/EL PTS/duration")
+    );
+    assert_eq!(el_pairing_refusal_message("not FEL"), None);
+    assert_eq!(
+        el_pairing_refusal_message(&format!("{EL_PAIRING_REFUSAL_CODE}: ")),
+        None
+    );
+    assert_eq!(
+        DvFallbackReason::from_refusal_code(EL_PAIRING_REFUSAL_CODE),
+        Some(DvFallbackReason::MissingOrMisalignedEl)
+    );
+    assert_eq!(
+        DvFallbackReason::from_refusal_code("processed_worker_capacity"),
+        None
+    );
+}
+
+fn p7_fel_catalog() -> DolbyVisionFacts {
+    DolbyVisionFacts {
+        profile: Some(7),
+        level: Some(6),
+        bl_compat_id: Some(1),
+        el_present: Some(true),
+        rpu_present: Some(true),
+    }
+}
+
+fn destination_inputs(
+    catalog: &DolbyVisionFacts,
+    preferences: DvPreferences,
+) -> ProcessedDestinationInputs<'_> {
+    ProcessedDestinationInputs {
+        preferences,
+        display_target_enabled: false,
+        sdr_display: false,
+        copy_preserves_dv: false,
+        copy_converts_dv: false,
+        catalog,
+    }
+}
+
+#[test]
+fn a_processed_destination_is_admitted_or_names_the_setting_that_keeps_it_off() {
+    let catalog = p7_fel_catalog();
+    let on = DvPreferences {
+        hdr_processing: true,
+        fel_reencode: true,
+        ..DvPreferences::default()
+    };
+    assert_eq!(
+        processed_destination(&destination_inputs(&catalog, on)),
+        ProcessedDestination::Admitted(DvDestination::Hdr10)
+    );
+    assert_eq!(
+        processed_destination(&destination_inputs(&catalog, DvPreferences::default())),
+        ProcessedDestination::Disabled {
+            destination: DvDestination::Hdr10,
+            setting: crate::store::keys::DV_HDR_PROCESSING,
+        }
+    );
+    let converted = ProcessedDestinationInputs {
+        copy_preserves_dv: true,
+        copy_converts_dv: true,
+        ..destination_inputs(&catalog, DvPreferences::default())
+    };
+    assert_eq!(
+        processed_destination(&converted),
+        ProcessedDestination::Disabled {
+            destination: DvDestination::Profile81,
+            setting: crate::store::keys::DV_FEL_REENCODE,
+        }
+    );
+    assert_eq!(
+        processed_destination(&ProcessedDestinationInputs {
+            preferences: on,
+            ..converted
+        }),
+        ProcessedDestination::Admitted(DvDestination::Profile81)
+    );
+    let sdr = ProcessedDestinationInputs {
+        sdr_display: true,
+        display_target_enabled: true,
+        ..destination_inputs(&catalog, on)
+    };
+    assert_eq!(
+        processed_destination(&sdr),
+        ProcessedDestination::Admitted(DvDestination::Sdr)
+    );
+}
+
+#[test]
+fn a_native_dolby_vision_copy_or_a_plain_source_has_no_processed_destination() {
+    let catalog = p7_fel_catalog();
+    let on = DvPreferences {
+        hdr_processing: true,
+        fel_reencode: true,
+        ..DvPreferences::default()
+    };
+    let native = ProcessedDestinationInputs {
+        copy_preserves_dv: true,
+        ..destination_inputs(&catalog, on)
+    };
+    assert_eq!(processed_destination(&native), ProcessedDestination::None);
+    let plain = DolbyVisionFacts::default();
+    assert_eq!(
+        processed_destination(&destination_inputs(&plain, on)),
+        ProcessedDestination::None
+    );
+}
+
+#[test]
+fn a_source_the_processing_cannot_serve_is_not_reported_as_off_in_settings() {
+    // Profile 8 on an HLG base is unsupported whatever the switch says, so the
+    // row must not suggest that turning HDR processing on would help.
+    let hlg_base = DolbyVisionFacts {
+        profile: Some(8),
+        level: Some(6),
+        bl_compat_id: Some(4),
+        el_present: Some(false),
+        rpu_present: Some(true),
+    };
+    assert_eq!(
+        processed_destination(&destination_inputs(&hlg_base, DvPreferences::default())),
+        ProcessedDestination::None
+    );
+}

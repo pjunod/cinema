@@ -1,9 +1,11 @@
 //! Managed local subtitle artifacts over the common durable job ownership.
+pub(crate) mod admitted_work;
 pub(crate) mod api;
 pub(crate) mod artifacts;
 pub(crate) mod config;
+pub(crate) mod self_install;
 
-use crate::{http::error::ApiError, state::AppState};
+use crate::state::AppState;
 use artifacts::CatalogModel;
 use plurx_core::{
     error::StoreError,
@@ -23,7 +25,8 @@ use tokio::sync::RwLock;
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Catalog {
-    version: u8,
+    #[serde(rename = "version")]
+    _version: u8,
     pub(crate) revision: String,
     pub(crate) adapter_contract: String,
     pub(crate) models: Vec<CatalogModel>,
@@ -60,12 +63,6 @@ pub(crate) fn accepted_model_spec(
 pub(crate) fn catalog() -> &'static Catalog {
     &CATALOG
 }
-pub(crate) fn catalog_public() -> Value {
-    let data = catalog();
-    let models=data.models.iter().map(|model|json!({"id":model.id,"label":model.label,"languages":model.languages,"download_bytes":model.download_bytes,"sha256":model.sha256,"source":model.source,"license":model.license,"adapter_contract":data.adapter_contract})).collect::<Vec<_>>();
-    json!({"version":data.version,"catalog_revision":data.revision,"models":models})
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct EngineObservation {
     pub contract: String,
@@ -96,6 +93,14 @@ pub(crate) struct WorkerObservation {
     pub engine: Option<EngineObservation>,
     pub models: Vec<ModelObservation>,
     pub waits: Vec<JobWaitObservation>,
+    /// Logical CPUs this node offers; absent from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores: Option<u32>,
+    /// What the saved AI subtitles settings need on this node and how far
+    /// its self-install has got. `None` from a peer that predates
+    /// self-install; `Some(empty)` when the settings need nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<Vec<self_install::Requirement>>,
 }
 const OBSERVATION_TTL: Duration = Duration::from_secs(60);
 
@@ -108,7 +113,8 @@ pub(crate) struct Runtime {
     peers: RwLock<Option<(Instant, Vec<Value>)>>,
     waits: RwLock<BTreeMap<String, (Instant, String)>>,
     automatic_verifications: RwLock<BTreeMap<String, String>>,
-    verification_failures: RwLock<std::collections::BTreeSet<String>>,
+    pub(crate) verification_failures: RwLock<std::collections::BTreeSet<String>>,
+    pub(crate) self_install: self_install::Attempts,
     candidate_cursor: RwLock<Option<plurx_core::store::background_jobs::CandidateCursor>>,
 }
 impl Runtime {
@@ -135,6 +141,7 @@ impl Runtime {
             waits: RwLock::new(BTreeMap::new()),
             automatic_verifications: RwLock::new(Default::default()),
             verification_failures: RwLock::new(Default::default()),
+            self_install: Default::default(),
             candidate_cursor: RwLock::new(None),
         }
     }
@@ -158,6 +165,7 @@ impl Runtime {
 fn unknown_worker(node_id: &str, label: &str) -> Value {
     json!({"node_id":node_id,"label":label,"eligible":false,"observed_at_ms":null,"expires_at_ms":null,"engine":null,"models":catalog().models.iter().map(|model|json!({"model_id":model.id,"status":"unknown","verified_at_ms":null,"reason":"worker_observation_unavailable"})).collect::<Vec<_>>()})
 }
+#[cfg(test)]
 pub(crate) fn spoken_language_tag(tag: Option<&str>) -> Option<String> {
     let tag = tag?.trim();
     if tag.is_empty()
@@ -205,8 +213,12 @@ pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, Store
                         v.node_id == *node_id
                             && v.expires_at_ms > crate::state::clock_ms()
                             && v.observed_at_ms <= crate::state::clock_ms().saturating_add(5000)
-                            && v.models.len() <= 4
+                            && v.models.len() <= 5
                             && v.waits.len() <= 32
+                            && v.requirements.as_ref().is_none_or(|rows| {
+                                rows.len() <= 4
+                                    && rows.iter().all(self_install::Requirement::bounded)
+                            })
                     })
                     .map(|v| json!(v))
                     .unwrap_or_else(|| unknown_worker(node_id, "Unavailable worker")),
@@ -286,111 +298,25 @@ pub(crate) async fn job_wait_reason(
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ModelOperationRequest {
-    version: u8,
-    node_ids: Vec<String>,
+    #[serde(rename = "version")]
+    _version: u8,
+    #[serde(rename = "node_ids")]
+    _node_ids: Vec<String>,
 }
-pub(crate) async fn install(
-    _admin: crate::http::extract::AdminUser,
-    axum::extract::State(state): axum::extract::State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    axum::Json(request): axum::Json<Value>,
-) -> Result<axum::Json<Value>, ApiError> {
-    if request["version"] == 2 {
-        return crate::subtitle_translation::model_operation(
-            &state,
-            &id,
-            ModelAction::TranslationInstall,
-            request,
-        )
-        .await;
-    }
-    let request = serde_json::from_value(request)
-        .map_err(|_| ApiError::BadRequest("Invalid model installation request".into()))?;
-    model_operation(&state, &id, ModelAction::Install, request).await
-}
-pub(crate) async fn verify(
-    _admin: crate::http::extract::AdminUser,
-    axum::extract::State(state): axum::extract::State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    axum::Json(request): axum::Json<Value>,
-) -> Result<axum::Json<Value>, ApiError> {
-    if request["version"] == 2 {
-        return crate::subtitle_translation::model_operation(
-            &state,
-            &id,
-            ModelAction::TranslationVerify,
-            request,
-        )
-        .await;
-    }
-    let request = serde_json::from_value(request)
-        .map_err(|_| ApiError::BadRequest("Invalid model verification request".into()))?;
-    model_operation(&state, &id, ModelAction::Verify, request).await
-}
-async fn model_operation(
+#[cfg(test)]
+pub(crate) async fn enqueue_explicit_operation(
     state: &AppState,
-    id: &str,
+    model: &CatalogModel,
+    node_id: &str,
     action: ModelAction,
-    request: ModelOperationRequest,
-) -> Result<axum::Json<Value>, ApiError> {
-    let unique = request
-        .node_ids
-        .iter()
-        .collect::<std::collections::BTreeSet<_>>();
-    if request.version != 1
-        || request.node_ids.is_empty()
-        || request.node_ids.len() > 16
-        || unique.len() != request.node_ids.len()
-        || request
-            .node_ids
-            .iter()
-            .any(|id| id.is_empty() || id.len() > 256)
-    {
-        return Err(ApiError::BadRequest(
-            "Choose one to sixteen distinct current workers with request version 1".into(),
-        ));
-    }
-    let model = catalog()
-        .models
-        .iter()
-        .find(|model| model.id == id)
-        .ok_or(ApiError::NotFound("subtitle model"))?;
-    let mut members = state
-        .cluster
-        .voter_targets()
-        .await
-        .map_err(|_| ApiError::ServiceUnavailable("Worker membership unavailable".into()))?
-        .into_iter()
-        .map(|peer| peer.node_id)
-        .collect::<std::collections::BTreeSet<_>>();
-    members.insert(state.node_id.clone());
-    let mut outcomes = Vec::new();
-    for node_id in request.node_ids {
-        if !members.contains(&node_id) {
-            outcomes.push(json!({"node_id":node_id,"job_id":null,"outcome":"worker_not_current"}));
-            continue;
-        }
-        let outcome = enqueue_model_operation(state, model, &node_id, action, None).await?;
-        let job_id = match &outcome {
-            EnqueueOutcome::Accepted { job_id, .. } | EnqueueOutcome::Existing { job_id, .. } => {
-                Some(job_id.as_str())
-            }
-            _ => None,
-        };
-        let mut value = serde_json::to_value(&outcome)
-            .map_err(|_| ApiError::Internal("Could not encode model operation".into()))?;
-        value["node_id"] = json!(node_id);
-        value["job_id"] = json!(job_id);
-        outcomes.push(value);
-    }
-    Ok(axum::Json(
-        json!({"version":1,"model_id":id,"operations":outcomes}),
-    ))
+) -> Result<EnqueueOutcome, StoreError> {
+    enqueue_model_operation(state, model, node_id, action, None).await
 }
-async fn enqueue_model_operation(
+pub(super) async fn enqueue_model_operation(
     state: &AppState,
     model: &CatalogModel,
     node_id: &str,
@@ -433,136 +359,7 @@ async fn enqueue_model_operation(
         .await
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct GenerationRequest {
-    version: u8,
-    audio_index: i64,
-    language: String,
-    model_id: String,
-    source_size: String,
-    source_mtime: String,
-}
-pub(crate) async fn generate(
-    _admin: crate::http::extract::AdminUser,
-    axum::extract::State(state): axum::extract::State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<i64>,
-    axum::Json(body): axum::Json<Value>,
-) -> Result<axum::Json<Value>, ApiError> {
-    let settings = config::read(state.store.as_ref()).await?;
-    if !settings.effective_enabled {
-        return Err(ApiError::Conflict(if settings.mode_status==config::ModeStatus::ConfigurationConflict{"Subtitle configuration changed in another administrator or older server; review Settings"}else{"Enable subtitle generation in Settings first"}.into()));
-    }
-    if settings.mode == config::Mode::Advanced && body == json!({}) {
-        return crate::subtitle_transcription::enqueue(
-            _admin,
-            axum::extract::State(state),
-            axum::extract::Path(id),
-        )
-        .await;
-    }
-    let file = state
-        .store
-        .get_file(id)
-        .await?
-        .ok_or(ApiError::NotFound("file"))?;
-    let request = if body == json!({}) {
-        let language = crate::subtitle_transcription::normalized_language(&settings.language);
-        let audio = file
-            .audio_streams
-            .iter()
-            .find(|audio| {
-                audio.default
-                    && audio.language.as_deref().is_some_and(|tag| {
-                        crate::subtitle_transcription::normalized_language(tag) == language
-                    })
-            })
-            .or_else(|| {
-                file.audio_streams.iter().find(|audio| {
-                    audio.language.as_deref().is_some_and(|tag| {
-                        crate::subtitle_transcription::normalized_language(tag) == language
-                    })
-                })
-            })
-            .ok_or_else(|| {
-                ApiError::BadRequest(
-                    "Choose the audio track and its spoken language explicitly".into(),
-                )
-            })?;
-        GenerationRequest {
-            version: 1,
-            audio_index: audio.index,
-            language,
-            model_id: settings.model_id.clone(),
-            source_size: file.size.to_string(),
-            source_mtime: file.mtime.to_string(),
-        }
-    } else {
-        serde_json::from_value(body).map_err(|_| {
-            ApiError::BadRequest("Use the supported subtitle request version and fields".into())
-        })?
-    };
-    if request.version != 1
-        || request.source_size != file.size.to_string()
-        || request.source_mtime != file.mtime.to_string()
-    {
-        return Err(ApiError::Conflict(
-            "The source changed; refresh subtitle options".into(),
-        ));
-    }
-    if !crate::subtitle_transcription::eligible(&file) {
-        return Err(ApiError::BadRequest(
-            "Choose finite probed audio or video up to four hours".into(),
-        ));
-    }
-    let language = crate::subtitle_transcription::normalized_language(&request.language);
-    let audio = file
-        .audio_streams
-        .iter()
-        .find(|audio| audio.index == request.audio_index)
-        .ok_or_else(|| ApiError::BadRequest("Choose an existing audio track".into()))?;
-    if spoken_language_tag(audio.language.as_deref()).is_some_and(|tag| tag != language) {
-        return Err(ApiError::BadRequest(
-            "The selected language disagrees with the audio tag".into(),
-        ));
-    }
-    if settings.mode == config::Mode::Advanced {
-        if request.model_id != "advanced" {
-            return Err(ApiError::BadRequest(
-                "Choose the configured Advanced model".into(),
-            ));
-        }
-        let languages =
-            crate::subtitle_transcription::model_languages(&settings.advanced.model_path).await;
-        if !languages.contains(&language) {
-            return Err(ApiError::BadRequest(
-                "The configured Advanced model does not support that language".into(),
-            ));
-        }
-        let (outcome, key) = crate::subtitle_transcription::enqueue_advanced_selected(
-            &state,
-            &file,
-            request.audio_index,
-            &language,
-        )
-        .await?;
-        return generation_response(outcome, &key, &file);
-    }
-    let model = catalog()
-        .models
-        .iter()
-        .find(|model| model.id == request.model_id)
-        .ok_or_else(|| ApiError::BadRequest("Choose a catalog model".into()))?;
-    if !model.languages.contains(&language) {
-        return Err(ApiError::BadRequest(
-            "The selected model does not support that language".into(),
-        ));
-    }
-    let enqueue = generation_enqueue(&file, request.audio_index, &language, model)?;
-    let key = enqueue.request.consumer_ref.clone();
-    let outcome = state.store.enqueue_job(enqueue).await?;
-    generation_response(outcome, &key, &file)
-}
+#[cfg(test)]
 fn generation_enqueue(
     file: &plurx_core::domain::MediaFile,
     audio_index: i64,
@@ -590,20 +387,6 @@ fn generation_enqueue(
             retain_identity: false,
         },
     })
-}
-
-fn generation_response(
-    outcome: EnqueueOutcome,
-    key: &str,
-    file: &plurx_core::domain::MediaFile,
-) -> Result<axum::Json<Value>, ApiError> {
-    let mut value = serde_json::to_value(outcome)
-        .map_err(|_| ApiError::Internal("Could not encode subtitle request".into()))?;
-    value["file_id"] = json!(file.id.to_string());
-    value["artifact_key"] = json!(key);
-    value["source_size"] = json!(file.size.to_string());
-    value["source_mtime"] = json!(file.mtime.to_string());
-    Ok(axum::Json(value))
 }
 
 // This recipe revision binds PCM silence/EOF normalization independently of
@@ -637,6 +420,7 @@ fn managed_recipe_current(payload: &JobPayload, model: &CatalogModel) -> bool {
         _ => false,
     }
 }
+#[cfg(test)]
 fn managed_payload(
     file: &plurx_core::domain::MediaFile,
     audio_index: i64,
@@ -669,8 +453,12 @@ impl WorkerObservation {
             && self.observed_at_ms >= 0
             && self.expires_at_ms >= self.observed_at_ms
             && self.expires_at_ms.saturating_sub(self.observed_at_ms) <= 60_000
-            && self.models.len() <= 4
+            && self.models.len() <= 5
             && self.waits.len() <= 32
+            && self.cores.is_none_or(|cores| (1..=4096).contains(&cores))
+            && self.requirements.as_ref().is_none_or(|rows| {
+                rows.len() <= 4 && rows.iter().all(self_install::Requirement::bounded)
+            })
             && self.engine.as_ref().is_none_or(|engine| {
                 engine.contract.len() <= 256
                     && engine.platform.len() <= 64
@@ -711,11 +499,85 @@ impl WorkerObservation {
             })
     }
 }
+/// What a model receipt binds of the packaged engine.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EngineIdentity<'a> {
+    pub adapter_contract: &'a str,
+    pub binary_sha256: &'a str,
+    pub identity: plurx_core::fs_secure::FileIdentity,
+}
+impl<'a> EngineIdentity<'a> {
+    pub(crate) fn of(engine: &'a artifacts::Engine) -> Self {
+        Self {
+            adapter_contract: &engine.adapter_contract,
+            binary_sha256: &engine.binary_sha256,
+            identity: engine.identity,
+        }
+    }
+}
+
+/// The one verification record for a model: the receipt published by its
+/// last successful model operation on this node, in this boot, against this
+/// packaged engine and these exact model bytes. Whole-file transcription
+/// and both progressive speech profiles accept it; nothing else qualifies a
+/// speech model.
+pub(crate) fn current_receipt<'r>(
+    receipts: &'r [plurx_core::store::background_jobs_transcription::SubtitleModelReceipt],
+    node_id: &str,
+    boot_id: &str,
+    spec: &CatalogModel,
+    engine: &EngineIdentity<'_>,
+    model: plurx_core::fs_secure::FileIdentity,
+) -> Option<&'r plurx_core::store::background_jobs_transcription::SubtitleModelReceipt> {
+    receipts.iter().find(|receipt| {
+        receipt.node_id == node_id
+            && receipt.boot_id == boot_id
+            && receipt.model_id == spec.id
+            && receipt.model_sha256 == spec.sha256
+            && receipt.adapter_contract == engine.adapter_contract
+            && receipt.engine_sha256 == engine.binary_sha256
+            && receipt.model_file_identity == artifacts::identity_key(model)
+            && receipt.engine_file_identity == artifacts::identity_key(engine.identity)
+    })
+}
+
+/// Which self-test qualifies a model. A multilingual model runs the German
+/// clip translated to English, which exercises the decoder, the language
+/// path and the translate task, so its receipt also covers transcription.
+/// An English-only model keeps the packaged English clip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelfTest {
+    English,
+    GermanToEnglish,
+}
+pub(crate) fn self_test_for(spec: &CatalogModel) -> SelfTest {
+    if spec.languages.len() > 1 {
+        SelfTest::GermanToEnglish
+    } else {
+        SelfTest::English
+    }
+}
+
+/// The VAD companion has no individual self-test receipt. Check its digest
+/// through the same identity-keyed cache used by inference and installation.
+pub(crate) async fn verified_speech_vad(
+    state: &AppState,
+) -> Result<plurx_core::fs_secure::FileIdentity, String> {
+    artifacts::open_model_cancellable(
+        &state.subtitle_models.root,
+        &crate::subtitle_translation::profile::vad_spec(),
+        &state.shutdown,
+    )
+    .await
+    .map(|model| model.identity)
+}
+
 async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
     let now = crate::state::clock_ms();
     let inspected = artifacts::inspect_engine().await;
     let engine = inspected.as_ref().ok();
     let receipts = state.store.subtitle_model_receipts(&state.node_id).await?;
+    let vad_available = verified_speech_vad(state).await.is_ok();
     let mut models = Vec::new();
     for spec in &catalog().models {
         let opened = if state.subtitle_models.root.is_absolute() {
@@ -737,16 +599,26 @@ async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
         });
         let verified = accepted
             && !failed
-            && opened.as_ref().ok().zip(engine).zip(receipt).is_some_and(
-                |((model, engine), receipt)| {
-                    receipt.boot_id == state.subtitle_models.boot_id
-                        && receipt.adapter_contract == engine.adapter_contract
-                        && receipt.engine_sha256 == engine.binary_sha256
-                        && receipt.model_file_identity == artifacts::identity_key(*model)
-                        && receipt.engine_file_identity == artifacts::identity_key(engine.identity)
-                },
-            );
-        let status = if opened.is_ok() && !accepted {
+            && opened
+                .as_ref()
+                .ok()
+                .zip(engine)
+                .is_some_and(|(model, engine)| {
+                    current_receipt(
+                        &receipts,
+                        &state.node_id,
+                        &state.subtitle_models.boot_id,
+                        spec,
+                        &EngineIdentity::of(engine),
+                        *model,
+                    )
+                    .is_some()
+                });
+        let needs_vad = crate::subtitle_translation::profile::model_specs()
+            .iter()
+            .any(|progressive| progressive.id == spec.id);
+        let verified = verified && (!needs_vad || vad_available);
+        let status = if opened.is_ok() && (!accepted || (needs_vad && !vad_available)) {
             "unverified_cache"
         } else if failed {
             "verification_failed"
@@ -775,7 +647,7 @@ async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
                 None
             },
         });
-        if !verified && !failed {
+        if !verified && !failed && (!needs_vad || vad_available) {
             if let Some((model, engine)) = opened.as_ref().ok().zip(engine) {
                 requalify_accepted_model(state, spec, *model, engine.identity, receipt).await?;
             }
@@ -825,6 +697,10 @@ async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
         ),
         models,
         waits,
+        cores: std::thread::available_parallelism()
+            .ok()
+            .and_then(|cores| u32::try_from(cores.get()).ok()),
+        requirements: state.subtitle_models.self_install.observed().await,
     };
     *state.subtitle_models.local.write().await = Some((Instant::now(), observation));
     Ok(())
@@ -847,6 +723,11 @@ fn accepted_model_identity(
 #[derive(Debug, PartialEq, Eq)]
 enum ModelOperationOrigin<'a> {
     Explicit,
+    /// The node's own install of a model its saved settings need
+    /// ([`self_install`]), bound to the boot that enqueued it.
+    SelfInstall {
+        boot_id: &'a str,
+    },
     Automatic {
         boot_id: &'a str,
         identity_sha: &'a str,
@@ -865,6 +746,15 @@ fn model_operation_origin<'a>(
     let suffix = job.dedupe_key.strip_prefix(&prefix)?;
     if suffix == "request" {
         return Some(ModelOperationOrigin::Explicit);
+    }
+    if let Some(rest) = suffix.strip_prefix(self_install::KEY_PREFIX) {
+        let (boot_id, attempt) = rest.split_once(':')?;
+        return (*action == ModelAction::Install
+            && uuid::Uuid::parse_str(boot_id).is_ok()
+            && !attempt.is_empty()
+            && attempt.len() <= 4
+            && attempt.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(ModelOperationOrigin::SelfInstall { boot_id });
     }
     let (boot_id, identity_sha) = suffix.split_once(':')?;
     (*action == ModelAction::Verify
@@ -1036,7 +926,9 @@ async fn prepare_generation_source(
     })))
 }
 
+#[cfg(test)]
 const MANAGED_SCHEDULE_KEY: &str = "subtitles.transcription.managed.schedule.v1";
+#[cfg(test)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Schedule {
@@ -1045,6 +937,7 @@ struct Schedule {
     next_run_ms: i64,
     cursor: i64,
 }
+#[cfg(test)]
 impl Schedule {
     fn current(raw: Option<&str>, revision: &str) -> Self {
         raw.filter(|raw| raw.len() <= 512)
@@ -1086,6 +979,7 @@ async fn next_candidates(
     Ok(page)
 }
 
+#[cfg(test)]
 async fn automatic_page(
     state: &AppState,
     settings: &config::Snapshot,
@@ -1173,35 +1067,25 @@ pub(crate) async fn worker_pass(
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<(), StoreError> {
     refresh_local(state).await?;
+    if let Err(error) = self_install::pass(state).await {
+        tracing::debug!(%error, "AI subtitles self-install pass stopped");
+    }
     use plurx_core::store::background_jobs::{ClaimJob, JobKind, JobSettlement};
     let authority = state.jobs.execution_authority();
-    let settings = config::read_applied(&state.applied).await?;
-    if settings.mode == config::Mode::Managed
-        && settings.effective_enabled
-        && settings.interval_mins > 0
-        && authority
-            .may_execute_job(JobKind::SubtitleTranscribeManaged)
-            .await
-    {
-        if let Some(lease) = state
-            .jobs
-            .acquire_job("subtitle-transcription:sweep".into())
-            .await?
-        {
-            let result = automatic_page(state, &settings, &lease).await;
-            lease.release().await?;
-            result?;
-        }
-    }
-    let mut kinds = vec![JobKind::SubtitleModelOperation];
-    if settings.mode == config::Mode::Managed && settings.effective_enabled {
-        kinds.push(JobKind::SubtitleTranscribeManaged);
-    }
-    let candidates = next_candidates(state, kinds).await?;
+    let candidates = next_candidates(state, vec![JobKind::SubtitleModelOperation]).await?;
     for candidate in candidates.jobs {
         let payload = candidate.supported_payload()?;
         if matches!(&payload,JobPayload::SubtitleModelOperation{action,..} if action.is_translation())
         {
+            // A queued row of the removed per-profile translation path: the
+            // one model operation replaced it, so settle it unrun.
+            state
+                .store
+                .cancel_job(plurx_core::store::background_jobs::CancelJob {
+                    job_id: candidate.id.clone(),
+                    now_ms: crate::state::clock_ms(),
+                })
+                .await?;
             continue;
         }
         let kind = payload.kind();
@@ -1248,6 +1132,15 @@ pub(crate) async fn worker_pass(
         let automatic_model_identity = if !generation {
             match model_operation_origin(&candidate, &payload) {
                 Some(ModelOperationOrigin::Explicit) => None,
+                Some(ModelOperationOrigin::SelfInstall { boot_id }) => {
+                    if boot_id != state.subtitle_models.boot_id {
+                        // A previous boot's self-install; this boot decides
+                        // afresh and enqueues its own.
+                        retire_obsolete_model_operation(state, &candidate, spec).await?;
+                        continue;
+                    }
+                    None
+                }
                 Some(ModelOperationOrigin::Automatic { boot_id, .. }) => {
                     let model = artifacts::model_identity(&state.subtitle_models.root, spec)
                         .await
@@ -1316,15 +1209,15 @@ pub(crate) async fn worker_pass(
                 .read()
                 .await
                 .contains(&spec.id)
-                || !receipts.iter().any(|receipt| {
-                    receipt.model_id == spec.id
-                        && receipt.model_sha256 == spec.sha256
-                        && receipt.boot_id == state.subtitle_models.boot_id
-                        && receipt.engine_sha256 == engine.binary_sha256
-                        && receipt.adapter_contract == engine.adapter_contract
-                        && receipt.model_file_identity == artifacts::identity_key(model)
-                        && receipt.engine_file_identity == artifacts::identity_key(engine.identity)
-                })
+                || current_receipt(
+                    &receipts,
+                    &state.node_id,
+                    &state.subtitle_models.boot_id,
+                    spec,
+                    &EngineIdentity::of(&engine),
+                    model,
+                )
+                .is_none()
             {
                 state
                     .subtitle_models
@@ -1363,7 +1256,7 @@ pub(crate) async fn worker_pass(
         let admission = if generation {
             match state.transcode.admit_fragment().await {
                 Some(admission) if state.transcode.fragment_worker_idle(&admission) => {
-                    Some(admission)
+                    Some(std::sync::Arc::new(admission))
                 }
                 _ => {
                     state
@@ -1408,7 +1301,9 @@ pub(crate) async fn worker_pass(
         .await?;
         let fence = active.fence();
         let cancel = fence.loss_token().child_token();
-        let operation = async {
+        // Keep the claimed job's inference and verification futures out of the
+        // worker frame that also polls receipt reads and lease heartbeats.
+        let operation = crate::state::box_background_work(|| async {
             if let JobPayload::SubtitleModelOperation { action, .. } = &payload {
                 if !fence
                     .observe_subtitle(if *action == ModelAction::Install {
@@ -1427,6 +1322,18 @@ pub(crate) async fn worker_pass(
                 };
                 let model = match action {
                     ModelAction::Install => {
+                        if crate::subtitle_translation::profile::model_specs()
+                            .iter()
+                            .any(|progressive| progressive.id == spec.id)
+                        {
+                            artifacts::install_model(
+                                &state.subtitle_models.root,
+                                &crate::subtitle_translation::profile::vad_spec(),
+                                &cancel,
+                            )
+                            .await
+                            .map_err(StoreError::Task)?;
+                        }
                         artifacts::install_model(&state.subtitle_models.root, spec, &cancel)
                             .await
                             .map_err(StoreError::Task)?
@@ -1453,52 +1360,61 @@ pub(crate) async fn worker_pass(
                     Some(admission) => admission,
                     None => admit_model_test(state, &fence, &cancel).await?,
                 };
-                if !state.transcode.speech_capacity_available(&admission) {
-                    return Err(StoreError::Task("waiting_for_playback_capacity".into()));
-                }
-                if !fence
-                    .observe_subtitle(
-                        plurx_core::store::background_jobs_transcription::SubtitlePhase::Verifying,
-                    )
-                    .await?
-                {
-                    return Err(StoreError::Task("subtitle_operation_fenced".into()));
-                }
-                crate::subtitle_transcription::self_test_managed(
-                    state, &engine, &model, &fence, &admission, &cancel,
-                )
-                .await?;
-                if cancel.is_cancelled() {
-                    return Err(StoreError::Task("worker_interrupted".into()));
-                }
-                let named = artifacts::model_identity(&state.subtitle_models.root, spec)
-                    .await
-                    .map_err(StoreError::Task)?;
-                if named != model.identity {
-                    return Err(StoreError::Task(
-                        if automatic_model_identity.is_some() {
-                            "automatic_verification_obsolete"
-                        } else {
-                            "artifact_changed"
-                        }
-                        .into(),
-                    ));
-                }
-                let receipt =
-                    plurx_core::store::background_jobs_transcription::SubtitleModelReceipt {
-                        node_id: String::new(),
-                        boot_id: String::new(),
-                        model_id: spec.id.clone(),
-                        model_sha256: spec.sha256.clone(),
-                        adapter_contract: engine.adapter_contract.clone(),
-                        engine_sha256: engine.binary_sha256.clone(),
-                        model_file_identity: artifacts::identity_key(model.identity),
-                        engine_file_identity: artifacts::identity_key(engine.identity),
-                        job_id: String::new(),
-                        fence: 0,
-                        verified_at_ms: 0,
-                    };
-                fence.publish_subtitle_model(payload.clone(), receipt).await
+                admitted_work::scope(Some(&admission), async {
+                    if !state.transcode.speech_capacity_available(&admission) {
+                        return Err(StoreError::Task("waiting_for_playback_capacity".into()));
+                    }
+                    if !fence
+                        .observe_subtitle(
+                            plurx_core::store::background_jobs_transcription::SubtitlePhase::Verifying,
+                        )
+                        .await?
+                    {
+                        return Err(StoreError::Task("subtitle_operation_fenced".into()));
+                    }
+                    match self_test_for(spec) {
+                        SelfTest::English => crate::subtitle_transcription::self_test_managed(
+                            state, &engine, &model, &fence, &admission, &cancel,
+                        ).await?,
+                        SelfTest::GermanToEnglish => crate::subtitle_translation::runtime::self_test_translation(
+                            state, &engine, &model, spec,
+                            plurx_core::store::subtitle_translation::SpeechTask::TranslateToEnglish,
+                            &fence, &admission, &cancel,
+                        ).await?,
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(StoreError::Task("worker_interrupted".into()));
+                    }
+                    let named = artifacts::model_identity(&state.subtitle_models.root, spec)
+                        .await
+                        .map_err(StoreError::Task)?;
+                    if named != model.identity {
+                        return Err(StoreError::Task(
+                            if automatic_model_identity.is_some() {
+                                "automatic_verification_obsolete"
+                            } else {
+                                "artifact_changed"
+                            }
+                            .into(),
+                        ));
+                    }
+                    let receipt =
+                        plurx_core::store::background_jobs_transcription::SubtitleModelReceipt {
+                            node_id: String::new(),
+                            boot_id: String::new(),
+                            model_id: spec.id.clone(),
+                            model_sha256: spec.sha256.clone(),
+                            adapter_contract: engine.adapter_contract.clone(),
+                            engine_sha256: engine.binary_sha256.clone(),
+                            model_file_identity: artifacts::identity_key(model.identity),
+                            engine_file_identity: artifacts::identity_key(engine.identity),
+                            job_id: String::new(),
+                            fence: 0,
+                            verified_at_ms: 0,
+                        };
+                    fence.publish_subtitle_model(payload.clone(), receipt).await
+                })
+                .await
             } else if let JobPayload::SubtitleTranscribeManaged {
                 file_id,
                 source_size,
@@ -1561,7 +1477,8 @@ pub(crate) async fn worker_pass(
             } else {
                 Ok(false)
             }
-        };
+        });
+        let operation = admitted_work::scope(admission.as_ref(), operation);
         let operation = plurx_core::process::bounded::cancellable(cancel.clone(), operation);
         let operation = async {
             if generation {
@@ -1659,7 +1576,7 @@ async fn admit_model_test(
     state: &AppState,
     fence: &crate::background_jobs::JobFence,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<crate::transcode::FragmentAdmission, StoreError> {
+) -> Result<std::sync::Arc<crate::transcode::FragmentAdmission>, StoreError> {
     use plurx_core::store::background_jobs_transcription::SubtitlePhase;
     if !fence
         .observe_subtitle(SubtitlePhase::WaitingForCapacity)
@@ -1678,19 +1595,22 @@ async fn admit_model_test(
     if !fence.observe_subtitle(SubtitlePhase::Verifying).await? {
         return Err(StoreError::Task("subtitle_operation_fenced".into()));
     }
-    Ok(admission)
+    Ok(std::sync::Arc::new(admission))
 }
 
 async fn hash_admitted_model(
     state: &AppState,
     spec: &CatalogModel,
     cancel: &tokio_util::sync::CancellationToken,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &std::sync::Arc<crate::transcode::FragmentAdmission>,
 ) -> Result<artifacts::ManagedModel, StoreError> {
     if !state.transcode.speech_capacity_available(admission) {
         return Err(StoreError::Task("waiting_for_playback_capacity".into()));
     }
-    let operation = artifacts::open_model_cancellable(&state.subtitle_models.root, spec, cancel);
+    let operation = admitted_work::scope(
+        Some(admission),
+        artifacts::open_model_cancellable(&state.subtitle_models.root, spec, cancel),
+    );
     tokio::pin!(operation);
     loop {
         tokio::select! {
@@ -1768,6 +1688,20 @@ mod tests {
             std::sync::Arc::new(crate::logbuf::LogBuffer::new(64)),
         )
     }
+    #[tokio::test]
+    async fn managed_worker_keeps_claim_execution_off_its_poll_frame() {
+        let root = tempfile::tempdir().expect("subtitle worker fixture");
+        let state = state(root.path());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let pass = crate::state::box_background_work(|| worker_pass(&state, &shutdown));
+        let bytes = std::mem::size_of_val(pass.as_ref().get_ref());
+        eprintln!("managed worker future: {bytes} bytes");
+        assert!(
+            bytes < 64 * 1024,
+            "managed worker future holds {bytes} bytes before the first receipt read"
+        );
+    }
+
     fn persistent_state(root: &Path, database: &Path) -> AppState {
         let mut state = state(root);
         state.store = std::sync::Arc::new(SqliteStore::open(database).expect("persistent SQLite"));
@@ -1857,7 +1791,6 @@ mod tests {
             assert!(!state
                 .store
                 .publish_subtitle_model(PublishSubtitleModel {
-                    translation: None,
                     token,
                     source,
                     receipt,
@@ -1878,7 +1811,6 @@ mod tests {
             assert!(state
                 .store
                 .publish_subtitle_model(PublishSubtitleModel {
-                    translation: None,
                     token,
                     source,
                     receipt,
@@ -1936,6 +1868,9 @@ mod tests {
         .is_err());
     }
 
+    // Exercises the Unix immutable-model store (0700 directory, 0400 files
+    // and replacement of an open inode), not a portable permission fixture.
+    #[cfg(unix)]
     #[tokio::test]
     async fn cancelled_install_cache_cannot_requalify_after_restart_or_replacement() {
         use plurx_core::fs_secure::local_file_identity;
@@ -2232,6 +2167,7 @@ mod tests {
             .admit_fragment()
             .await
             .expect("idle admission");
+        let admission = std::sync::Arc::new(admission);
         let demand = state.transcode.test_mark_live_waiting();
         let cancel = tokio_util::sync::CancellationToken::new();
         // No model store exists: any metadata/content access would fail with a
@@ -2889,6 +2825,332 @@ mod tests {
         assert_eq!(replay.next_run_ms, 0);
         assert_eq!(replay.cursor, 0);
         lease.release().await.expect("release");
+        state.shutdown.cancel();
+    }
+
+    fn capable() -> self_install::Facts {
+        self_install::Facts {
+            speech_engine: true,
+            text_engine: true,
+            free_disk_bytes: Some(64 << 30),
+            memory_bytes: Some(32 << 30),
+            may_execute_speech: true,
+            may_execute_text: true,
+        }
+    }
+    fn ai_settings(from_audio: bool) -> crate::ai_subtitles::settings::Settings {
+        crate::ai_subtitles::settings::Settings {
+            version: 1,
+            download_match: false,
+            translate_text: false,
+            from_audio,
+            ahead_of_time: false,
+            who: crate::ai_subtitles::settings::Who::Admins,
+            quality: crate::ai_subtitles::settings::Quality::Balanced,
+        }
+    }
+    async fn queued_model_operations(state: &AppState) -> Vec<BackgroundJob> {
+        state
+            .store
+            .job_candidates(plurx_core::store::background_jobs::CandidateQuery {
+                node_id: state.node_id.clone(),
+                kinds: vec![plurx_core::store::background_jobs::JobKind::SubtitleModelOperation],
+                after: None,
+                now_ms: crate::state::clock_ms() + 10,
+                limit: 32,
+                admissible_only: false,
+            })
+            .await
+            .expect("model operations")
+            .jobs
+    }
+    fn small() -> &'static CatalogModel {
+        catalog()
+            .models
+            .iter()
+            .find(|model| model.id == "small")
+            .expect("small in the catalog")
+    }
+
+    /// With the audio route on and `small` missing, one worker pass enqueues
+    /// exactly one self-install for this node and a second pass none; with
+    /// the audio route off, nothing.
+    #[tokio::test]
+    async fn audio_route_self_installs_a_missing_model_once() {
+        let root = crate::test_tempdir().expect("private root");
+        let state = persistent_state(root.path(), &root.path().join("self-install.sqlite"));
+        refresh_local(&state).await.expect("observe");
+        let now = crate::state::clock_ms();
+        let off = self_install::pass_with(&state, &ai_settings(false), &capable(), now)
+            .await
+            .expect("pass with the audio route off");
+        assert!(off.is_empty());
+        assert!(queued_model_operations(&state).await.is_empty());
+
+        let rows = self_install::pass_with(&state, &ai_settings(true), &capable(), now)
+            .await
+            .expect("first pass");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model_id, "small");
+        assert_eq!(rows[0].state, "downloading");
+        let jobs = queued_model_operations(&state).await;
+        assert_eq!(jobs.len(), 1);
+        let payload = jobs[0].supported_payload().expect("typed payload");
+        assert!(matches!(
+            &payload,
+            JobPayload::SubtitleModelOperation {
+                action: ModelAction::Install,
+                model_id,
+                target_node_id,
+                translation_profile: None,
+                ..
+            } if model_id == "small" && *target_node_id == state.node_id
+        ));
+        assert_eq!(
+            model_operation_origin(&jobs[0], &payload),
+            Some(ModelOperationOrigin::SelfInstall {
+                boot_id: &state.subtitle_models.boot_id
+            })
+        );
+        let again = self_install::pass_with(&state, &ai_settings(true), &capable(), now + 1)
+            .await
+            .expect("second pass");
+        assert_eq!(again[0].state, "downloading");
+        assert_eq!(queued_model_operations(&state).await.len(), 1);
+        assert_eq!(
+            state
+                .subtitle_models
+                .local_observation()
+                .await
+                .and_then(|o| o.requirements),
+            Some(again),
+            "the outcome reaches the worker observation"
+        );
+
+        // A node that cannot hold or run the model reports why and installs nothing.
+        let other = persistent_state(root.path(), &root.path().join("small-node.sqlite"));
+        refresh_local(&other).await.expect("observe");
+        let mut tight = capable();
+        tight.memory_bytes = Some(small().download_bytes);
+        let rows = self_install::pass_with(&other, &ai_settings(true), &tight, now)
+            .await
+            .expect("unsupported pass");
+        assert_eq!(rows[0].state, "unsupported");
+        assert_eq!(rows[0].reason.as_deref(), Some("insufficient_memory"));
+        let mut no_engine = capable();
+        no_engine.speech_engine = false;
+        let rows = self_install::pass_with(&other, &ai_settings(true), &no_engine, now)
+            .await
+            .expect("engine-less pass");
+        assert_eq!(rows[0].reason.as_deref(), Some("engine_unavailable"));
+        assert!(queued_model_operations(&other).await.is_empty());
+        state.shutdown.cancel();
+        other.shutdown.cancel();
+    }
+
+    /// A cached model with no accepted receipt (a cancelled install) gets a
+    /// self-install, never an automatic verification.
+    #[tokio::test]
+    async fn unverified_cache_is_repaired_by_a_self_install_not_an_automatic_verify() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::test_tempdir().expect("private root");
+        let state = persistent_state(root.path(), &root.path().join("cache.sqlite"));
+        let model_root = root.path().join("subtitle-models");
+        std::fs::create_dir(&model_root).expect("model root");
+        std::fs::set_permissions(&model_root, std::fs::Permissions::from_mode(0o700))
+            .expect("private models");
+        // Both speech artifacts are present. Their metadata alone cannot
+        // qualify the speech model or authorize automatic verification.
+        for spec in [small(), &crate::subtitle_translation::profile::vad_spec()] {
+            let cached_path = model_root.join(format!("{}.bin", spec.sha256));
+            let cache = std::fs::File::create(&cached_path).expect("cache");
+            cache
+                .set_len(spec.download_bytes)
+                .expect("sparse metadata fixture");
+            cache
+                .set_permissions(std::fs::Permissions::from_mode(0o400))
+                .expect("model permissions");
+        }
+        assert_eq!(
+            verified_speech_vad(&state)
+                .await
+                .expect_err("same-length corrupt VAD"),
+            "artifact_digest_mismatch"
+        );
+        refresh_local(&state).await.expect("observe");
+        let observed = state
+            .subtitle_models
+            .local_observation()
+            .await
+            .expect("observation");
+        assert_eq!(
+            observed
+                .models
+                .iter()
+                .find(|model| model.model_id == "small")
+                .expect("small observed")
+                .status,
+            "unverified_cache"
+        );
+        let mut full_disk = capable();
+        full_disk.free_disk_bytes = Some(0);
+        let rows = self_install::pass_with(
+            &state,
+            &ai_settings(true),
+            &full_disk,
+            crate::state::clock_ms(),
+        )
+        .await
+        .expect("pass");
+        assert_eq!(
+            rows[0].state, "downloading",
+            "present bytes need no new disk"
+        );
+        let jobs = queued_model_operations(&state).await;
+        assert_eq!(jobs.len(), 1);
+        assert!(matches!(
+            jobs[0].supported_payload().expect("typed payload"),
+            JobPayload::SubtitleModelOperation {
+                action: ModelAction::Install,
+                ..
+            }
+        ));
+        assert!(state
+            .subtitle_models
+            .automatic_verifications
+            .read()
+            .await
+            .is_empty());
+        state.shutdown.cancel();
+    }
+
+    /// A failed self-install backs off 15 min, then 1 h, capped at 6 h, and
+    /// reports why.
+    #[tokio::test]
+    async fn failed_self_install_backs_off_and_reports_the_reason() {
+        assert_eq!(self_install::backoff_ms(1), 15 * 60_000);
+        assert_eq!(self_install::backoff_ms(2), 60 * 60_000);
+        assert_eq!(self_install::backoff_ms(3), 6 * 60 * 60_000);
+        assert_eq!(self_install::backoff_ms(40), 6 * 60 * 60_000);
+        let root = crate::test_tempdir().expect("private root");
+        let state = persistent_state(root.path(), &root.path().join("backoff.sqlite"));
+        refresh_local(&state).await.expect("observe");
+        let now = crate::state::clock_ms();
+        let settings = ai_settings(true);
+        self_install::pass_with(&state, &settings, &capable(), now)
+            .await
+            .expect("first attempt");
+        let first = queued_model_operations(&state).await;
+        assert_eq!(first.len(), 1);
+        state
+            .store
+            .cancel_job(plurx_core::store::background_jobs::CancelJob {
+                job_id: first[0].id.clone(),
+                now_ms: now + 1,
+            })
+            .await
+            .expect("stop the attempt");
+        let rows = self_install::pass_with(&state, &settings, &capable(), now + 2)
+            .await
+            .expect("backed-off pass");
+        assert_eq!(rows[0].state, "failed");
+        assert_eq!(rows[0].reason.as_deref(), Some("install_cancelled"));
+        assert_eq!(rows[0].retry_at_ms, Some(now + 2 + 15 * 60_000));
+        assert!(queued_model_operations(&state).await.is_empty());
+        let later = self_install::pass_with(&state, &settings, &capable(), now + 15 * 60_000 + 3)
+            .await
+            .expect("retry pass");
+        assert_eq!(later[0].state, "downloading");
+        let retried = queued_model_operations(&state).await;
+        assert_eq!(retried.len(), 1);
+        assert_ne!(retried[0].id, first[0].id);
+        assert!(retried[0].dedupe_key.ends_with(":1"));
+        state.shutdown.cancel();
+    }
+
+    /// A multilingual model's receipt comes from the German clip translated
+    /// to English; English-only models keep the English clip.
+    #[test]
+    fn multilingual_models_self_test_with_the_german_translate_case() {
+        for model in &catalog().models {
+            assert_eq!(
+                self_test_for(model),
+                if model.languages.len() > 1 {
+                    SelfTest::GermanToEnglish
+                } else {
+                    SelfTest::English
+                },
+                "{}",
+                model.id
+            );
+        }
+        assert_eq!(self_test_for(small()), SelfTest::GermanToEnglish);
+        let base_en = catalog()
+            .models
+            .iter()
+            .find(|m| m.id == "base.en")
+            .expect("base.en");
+        assert_eq!(self_test_for(base_en), SelfTest::English);
+        assert_eq!(
+            crate::subtitle_translation::profile::SELF_TEST_LANGUAGE,
+            "de"
+        );
+        assert_eq!(
+            small().sha256,
+            crate::subtitle_translation::profile::MODEL_SHA256
+        );
+    }
+
+    /// A queued row of the removed translation install path is settled by
+    /// the one model worker instead of running or failing to deserialize.
+    #[tokio::test]
+    async fn queued_legacy_translation_model_actions_are_cancelled() {
+        let root = crate::test_tempdir().expect("private root");
+        let state = persistent_state(root.path(), &root.path().join("legacy.sqlite"));
+        let selected = crate::subtitle_translation::profile::selected_profile();
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = crate::state::clock_ms();
+        let payload = JobPayload::SubtitleModelOperation {
+            translation_profile: Some(selected.clone()),
+            action: ModelAction::TranslationVerify,
+            model_id: selected.model_id.clone(),
+            catalog_revision: catalog().revision.clone(),
+            model_sha256: selected.model_sha256.clone(),
+            adapter_contract: selected.adapter_contract.clone(),
+            target_node_id: state.node_id.clone(),
+        };
+        state
+            .store
+            .enqueue_job(EnqueueJob {
+                id: id.clone(),
+                payload,
+                dedupe_key: format!("translation-auto:{}", "a".repeat(64)),
+                priority: 0,
+                not_before_ms: now,
+                now_ms: now,
+                request: JobRequest {
+                    scope: "translation-auto".into(),
+                    request_id: id.clone(),
+                    request_digest: "b".repeat(64),
+                    consumer_kind: "subtitle_model_operation".into(),
+                    consumer_ref: id.clone(),
+                    target_node_id: Some(state.node_id.clone()),
+                    deadline_ms: None,
+                    retain_identity: true,
+                },
+            })
+            .await
+            .expect("queued legacy row");
+        worker_pass(&state, &tokio_util::sync::CancellationToken::new())
+            .await
+            .expect("worker pass");
+        let job = state
+            .store
+            .background_job(&id)
+            .await
+            .expect("lookup")
+            .expect("retained");
+        assert_eq!(job.state, JobState::Cancelled);
         state.shutdown.cancel();
     }
 }

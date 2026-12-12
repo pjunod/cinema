@@ -29,10 +29,16 @@ use crate::error::StoreError;
 use crate::transcode::dv_refit::{QuantisedCurves, ServableCurves};
 
 pub(crate) const SCHEMA: &str = include_str!("dv_refit_jobs.sql");
+/// Version 2: publication and prune reach expired scenes from their tables
+/// by key (SQLite v156).
+pub(crate) const MIGRATION_V2: &str = include_str!("dv_refit_jobs_v2.sql");
 pub const SQLITE_INTRODUCED_SCHEMA: i64 = 134;
+/// The extension generation this binary installs.
+pub(crate) const VERSION: i64 = 2;
 pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'background_dv_refit_*' AND sql IS NOT NULL ORDER BY name";
+/// The marker's generation, which must match the shape's.
 pub(crate) const MARKER_SQL: &str =
-    "SELECT count(*) AS count FROM background_dv_refit_schema WHERE singleton=1 AND version=1";
+    "SELECT version AS count FROM background_dv_refit_schema WHERE singleton=1";
 /// The objects the extension's triggers reference.
 const DEPENDENCIES: &str = "CREATE TABLE files(id INTEGER PRIMARY KEY,path TEXT,size INTEGER,mtime INTEGER); \
      CREATE TABLE background_jobs(id TEXT,kind TEXT,state TEXT,dedupe_key TEXT,payload_json TEXT,last_error_code TEXT,claim_id TEXT,result_ref TEXT,owner_node_id TEXT,owner_boot_id TEXT,lease_expires_ms INTEGER,revision INTEGER,updated_at_ms INTEGER); \
@@ -106,8 +112,10 @@ pub enum RefitVerdict {
     /// Every scene serves identity curves, for the recorded reason.
     Identity,
     /// The helper refused the title for its content (exit 3, one stderr
-    /// line), recorded so the title is not decoded again until its identity
-    /// changes.
+    /// line), or because its layers do not pair (exit 4, a reason starting
+    /// `dv_el_pairing_refused: `), recorded so the title is not decoded again
+    /// until its identity changes. Only a content refusal lets a disk
+    /// conversion discard the enhancement layer.
     Refused,
 }
 
@@ -386,27 +394,6 @@ pub fn valid_time_base(time_base: &str) -> bool {
         .is_some_and(|(num, den)| positive(num) && positive(den))
 }
 
-/// The attempt's ownership, its payload, and the file's current source, in
-/// one snapshot: what publication requires of the writer.
-fn ownership_sql(body: &str, file: &str) -> String {
-    format!(
-        r#"job.state='running' AND job.kind='dv_refit' AND job.payload_version=1
- AND job.owner_node_id=json_extract({body},'$.token.node_id') AND job.owner_boot_id=json_extract({body},'$.token.boot_id')
- AND job.claim_id=json_extract({body},'$.token.claim_id') AND job.fence=json_extract({body},'$.token.fence')
- AND job.revision=json_extract({body},'$.token.revision') AND job.revision<9223372036854775807
- AND job.lease_expires_ms=json_extract({body},'$.token.lease_expires_ms') AND job.lease_expires_ms>json_extract({body},'$.now_ms')
- AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||job.owner_node_id)
- AND NOT EXISTS(SELECT 1 FROM background_job_required_resources r WHERE r.job_id=job.id
-  AND NOT EXISTS(SELECT 1 FROM background_job_reservations h WHERE h.job_id=job.id AND h.fence=job.fence
-   AND h.resource_key=r.resource_key AND h.expires_at_ms>=job.lease_expires_ms))
- AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=job.id AND w.state='pending'
-  AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract({body},'$.now_ms')))
- AND json_extract(job.payload_json,'$.file_id')={file}
- AND EXISTS(SELECT 1 FROM files f WHERE f.id={file}
-  AND f.size=json_extract(job.payload_json,'$.source_size') AND f.mtime=json_extract(job.payload_json,'$.source_mtime'))"#
-    )
-}
-
 static PUBLISH_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         r#"
@@ -435,7 +422,11 @@ SELECT json_extract(body,'$.token.claim_id'),'publish_dv_refit',body,
  'result_ref',reference) ELSE json_object('outcome',outcome) END
 FROM verdict RETURNING result_json
 "#,
-        owns = ownership_sql("body", "json_extract(body,'$.title.file_id')")
+        owns = super::background_jobs::file_job_ownership_sql(
+            "dv_refit",
+            "body",
+            "json_extract(body,'$.title.file_id')"
+        )
     )
 });
 
@@ -718,10 +709,17 @@ ORDER BY s.scene_index
     Ok(table)
 }
 
+/// The statements that bring a catalogue at `version` to [`VERSION`].
 #[cfg(feature = "hiqlite-store")]
-pub(crate) fn statements() -> Vec<String> {
-    SCHEMA
-        .split("-- next statement")
+pub(crate) fn migration_statements(version: Option<i64>) -> Vec<String> {
+    let migrations: &[&str] = match version {
+        None => &[SCHEMA, MIGRATION_V2],
+        Some(1) => &[MIGRATION_V2],
+        _ => unreachable!("validated F+ curve schema version"),
+    };
+    migrations
+        .iter()
+        .flat_map(|migration| migration.split("-- next statement"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -735,16 +733,22 @@ fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError
         .map_err(StoreError::from)
 }
 
-static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+fn shape_of(migrations: &[&str]) -> Vec<(String, String)> {
     let conn = rusqlite::Connection::open_in_memory().expect("F+ schema fixture");
     conn.execute_batch(DEPENDENCIES)
         .expect("F+ schema dependencies");
-    conn.execute_batch(SCHEMA).expect("F+ schema");
+    for migration in migrations {
+        conn.execute_batch(migration).expect("F+ schema");
+    }
     rows(&conn).expect("F+ schema shape")
-});
+}
 
-/// `None` when nothing of the extension exists, `Some(1)` when its exact shape
-/// does; anything in between is refused rather than repaired.
+static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[SCHEMA, MIGRATION_V2]));
+static V1_SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[SCHEMA]));
+
+/// `None` when nothing of the extension exists, `Some(n)` when the exact
+/// shape of generation `n` does; anything in between is refused rather than
+/// repaired.
 pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreError> {
     let canonical = |rows: &[(String, String)]| {
         rows.iter()
@@ -759,6 +763,8 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
     if shape.is_empty() {
         Ok(None)
     } else if canonical(shape) == canonical(&SHAPE) {
+        Ok(Some(VERSION))
+    } else if canonical(shape) == canonical(&V1_SHAPE) {
         Ok(Some(1))
     } else {
         Err(StoreError::Migration(
@@ -768,11 +774,11 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
 }
 
 pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    if version(&rows(conn)?)? != Some(1) {
+    if version(&rows(conn)?)? != Some(VERSION) {
         return Err(StoreError::Migration("F+ curve schema missing".into()));
     }
-    let count: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;
-    if count != 1 {
+    let marker: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;
+    if marker != VERSION {
         return Err(StoreError::Migration(
             "F+ curve schema marker missing".into(),
         ));

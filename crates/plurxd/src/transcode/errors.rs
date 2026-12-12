@@ -1,5 +1,18 @@
 use super::*;
 
+const INITIAL_HARDWARE_CAPACITY_PREFIX: &str =
+    "transcode capacity is temporarily unavailable: initial hardware VOD admission: ";
+
+/// Emitted only by the exact rendition builder before it can open its
+/// producer source or publish an attachment.
+pub(crate) fn initial_hardware_capacity_error() -> String {
+    format!("{INITIAL_HARDWARE_CAPACITY_PREFIX}the selected hardware recipe is busy")
+}
+
+pub(crate) fn is_initial_hardware_capacity_error(error: &str) -> bool {
+    error.starts_with(INITIAL_HARDWARE_CAPACITY_PREFIX)
+}
+
 /// A capacity refusal a retry of the same request can outlive: a hardware
 /// slot, a CPU share, a queue position or a gate that frees on its own.
 pub(super) fn capacity_error(message: impl AsRef<str>) -> String {
@@ -232,4 +245,17 @@ pub(crate) fn catalog_input_error(message: impl AsRef<str>) -> String {
 
 pub(crate) fn is_catalog_input_error(error: &str) -> bool {
     error.starts_with("catalog_input_unavailable: ")
+}
+
+const PLANNING_STORE_DEADLINE: &str = "planning store did not answer before its deadline";
+
+/// The store did not answer a planning revalidation before its deadline.
+/// Unlike a changed binding, a missing source or a failed read, this is no
+/// verdict on the source or its settings, so the owner asks again later.
+pub(crate) fn planning_store_deadline_error() -> String {
+    catalog_input_error(PLANNING_STORE_DEADLINE)
+}
+
+pub(crate) fn is_planning_store_deadline(error: &str) -> bool {
+    error.strip_prefix("catalog_input_unavailable: ") == Some(PLANNING_STORE_DEADLINE)
 }
