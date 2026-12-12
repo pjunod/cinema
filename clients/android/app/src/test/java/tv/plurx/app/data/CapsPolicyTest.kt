@@ -1,5 +1,6 @@
 package tv.plurx.app.data
 
+import android.media.MediaCodecInfo.CodecProfileLevel
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
@@ -190,9 +191,8 @@ class CapsPolicyTest {
     }
 
     /**
-     * A TCL tablet's H.264 decoder lists Constrained Baseline and Constrained
-     * High levels, which map to no profile name. Those entries used to travel
-     * with max_height=1080 and no width, so the server admitted a 2592x1080
+     * An unrecognized H.264 decoder profile still carries its measured width.
+     * A height-only entry can admit a 2592x1080
      * scope rung the decoder could not open. The measured width now travels
      * with every entry, profile or not.
      */
@@ -201,12 +201,12 @@ class CapsPolicyTest {
         val caps = videoCodecCaps(listOf(
             VideoDecoderLimit("h264", 1080, profiles = listOf("high"), maxWidth = 1920,
                 maxFrameRate = DecoderFrameRate(60, 1)),
-            // Constrained High: no mapped profile, so no measured rate.
+            // Unrecognized profile: no mapped profile, so no measured rate.
             VideoDecoderLimit("h264", 1080, profiles = emptyList(), maxWidth = 1920),
         ))
         assertEquals(listOf(1920, 1920), caps.decoderEntries.map { it.maxWidth })
-        val constrained = caps.decoderEntries.single { it.profiles.isEmpty() }
-        assertNull(constrained.maxFrameRate)
+        val unmapped = caps.decoderEntries.single { it.profiles.isEmpty() }
+        assertNull(unmapped.maxFrameRate)
         val wire = caps.videoEntries(emptyList(), emptyList())
         assertTrue(wire.all { it.max_width == 1920 && it.max_height == 1080 })
 
@@ -219,6 +219,18 @@ class CapsPolicyTest {
         assertEquals(1080, software.maxHeight)
         assertEquals(1920, software.maxWidth)
         assertNull(software.maxFrameRate)
+    }
+
+    @Test
+    fun constrainedH264ProfilesKeepTheirOwnNamesAndMeasuredWidths() {
+        val profiles = listOf(CodecProfileLevel.AVCProfileConstrainedBaseline, CodecProfileLevel.AVCProfileConstrainedHigh)
+        val limits = profiles.map { profile ->
+            VideoDecoderLimit("h264", 1080,
+                profiles = listOf(requireNotNull(Caps.videoProfileName("h264", profile))), maxWidth = 1920)
+        }
+        val wire = videoCodecCaps(limits).videoEntries(emptyList(), emptyList())
+        assertEquals(setOf("constrainedbaseline", "constrainedhigh"), wire.flatMap { it.profiles }.toSet())
+        assertTrue(wire.all { it.max_width == 1920 && it.max_height == 1080 })
     }
 
     @Test

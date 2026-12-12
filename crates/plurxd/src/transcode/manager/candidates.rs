@@ -2588,14 +2588,19 @@ fn encoded_client_compatible_for_grade(
             && caps.transports.iter().any(|transport| transport == "hls")
             && caps.containers.iter().any(|container| container == "mp4")))
         && caps.video.iter().any(|entry| {
-            entry.codec == contract.output_codec()
-                && contract.output_profile().is_none_or(|profile| {
+            let profile_fits = if entry.codec == "h264" {
+                entry.accepts_h264_profile(contract.output_profile())
+            } else {
+                contract.output_profile().is_none_or(|profile| {
                     (!explicit_hevc && entry.profiles.is_empty())
                         || entry
                             .profiles
                             .iter()
                             .any(|value| normalized_profile(value) == normalized_profile(profile))
                 })
+            };
+            entry.codec == contract.output_codec()
+                && profile_fits
                 && caps.video_geometry_admission(entry, width, height_px, rate) != Some(false)
                 && (entry.max_frame_rate.is_none() || rate.is_some())
                 && entry.max_bitrate_bps.is_none_or(|ceiling| {
@@ -2634,6 +2639,17 @@ fn copy_decoder_compatible(
         _ => plurx_core::playback::Transfer::Sdr,
     };
     caps.video.iter().any(|entry| {
+        let profile_fits = if entry.codec == "h264" {
+            entry.accepts_h264_profile(file.video_profile.as_deref())
+        } else {
+            file.video_profile.as_ref().is_none_or(|profile| {
+                entry.profiles.is_empty()
+                    || entry
+                        .profiles
+                        .iter()
+                        .any(|claim| normalized_profile(claim) == normalized_profile(profile))
+            })
+        };
         file.video_codec.as_deref() == Some(entry.codec.as_str())
             && caps.video_geometry_admission(entry, width, height, coded_rate) != Some(false)
             && (entry.max_frame_rate.is_none() || coded_rate.is_some())
@@ -2641,13 +2657,7 @@ fn copy_decoder_compatible(
                 .max_bitrate_bps
                 .is_none_or(|ceiling| file.bitrate.is_some_and(|bitrate| bitrate <= ceiling))
             && entry.present.contains(&transfer)
-            && file.video_profile.as_ref().is_none_or(|profile| {
-                entry.profiles.is_empty()
-                    || entry
-                        .profiles
-                        .iter()
-                        .any(|claim| normalized_profile(claim) == normalized_profile(profile))
-            })
+            && profile_fits
     })
 }
 

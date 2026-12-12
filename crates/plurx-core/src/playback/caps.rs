@@ -100,6 +100,34 @@ pub struct VideoCaps {
 }
 
 impl VideoCaps {
+    /// H.264 constraints narrow what a decoder proves. A broader claim
+    /// accepts its constrained subset, while a constrained-only claim needs
+    /// a known compatible output profile.
+    pub fn accepts_h264_profile(&self, output_profile: Option<&str>) -> bool {
+        let normalize = |value: &str| -> String {
+            value
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        let output = output_profile.map(normalize);
+        self.profiles.is_empty()
+            || self.profiles.iter().any(|claim| {
+                let claim = normalize(claim);
+                match output.as_deref() {
+                    Some(profile) => {
+                        claim == profile
+                            || matches!(
+                                (claim.as_str(), profile),
+                                ("baseline", "constrainedbaseline") | ("high", "constrainedhigh")
+                            )
+                    }
+                    None => !matches!(claim.as_str(), "constrainedbaseline" | "constrainedhigh"),
+                }
+            })
+    }
+
     /// Check this entry's actual coded/output dimensions and rate. A known
     /// violation always refuses; incomplete legacy claims remain unknown.
     /// The caller must separately match this entry's codec/profile/grade.

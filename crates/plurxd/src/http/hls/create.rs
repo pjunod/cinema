@@ -10460,9 +10460,23 @@ fn validate_prepared_copy_head(
         transcode::OutputGrade,
     };
     let (codec, profile) = match (facts.codec, facts.profile_idc) {
+        (VideoCodec::H264, 66)
+            if facts
+                .avc_profile_compatibility
+                .is_some_and(|flags| flags & 0x40 != 0) =>
+        {
+            ("h264", "constrainedbaseline")
+        }
         (VideoCodec::H264, 66) => ("h264", "baseline"),
         (VideoCodec::H264, 77) => ("h264", "main"),
         (VideoCodec::H264, 88) => ("h264", "extended"),
+        (VideoCodec::H264, 100)
+            if facts
+                .avc_profile_compatibility
+                .is_some_and(|flags| flags & 0x0c == 0x0c) =>
+        {
+            ("h264", "constrainedhigh")
+        }
         (VideoCodec::H264, 100) => ("h264", "high"),
         (VideoCodec::H264, 110) => ("h264", "high10"),
         (VideoCodec::Hevc, 1) => ("hevc", "main"),
@@ -10490,11 +10504,14 @@ fn validate_prepared_copy_head(
             .flat_map(char::to_lowercase)
             .collect::<String>()
     });
-    // FFprobe names constrained-baseline separately although avcC carries
-    // profile_idc 66 plus constraints. Both name the same prepared family;
-    // constraint-bit admission remains the decoder's AVC contract.
+    // FFprobe can report the broader family even when the validated AVC
+    // configuration proves its constrained subset.
     let profile_matches = normalized_profile.as_deref().is_some_and(|value| {
-        value == profile || (profile == "baseline" && value == "constrainedbaseline")
+        value == profile
+            || matches!(
+                (value, profile),
+                ("baseline", "constrainedbaseline") | ("high", "constrainedhigh")
+            )
     });
     if !profile_matches {
         return Err(CopyHeadRefusal::Profile {
@@ -10599,8 +10616,13 @@ fn validate_prepared_copy_head(
         }
     }
     if !caps.video.iter().any(|entry| {
+        let profile_fits = if codec == "h264" {
+            entry.accepts_h264_profile(Some(profile))
+        } else {
+            entry.profiles.is_empty() || entry.profiles.iter().any(|claim| claim == profile)
+        };
         entry.codec == codec
-            && (entry.profiles.is_empty() || entry.profiles.iter().any(|claim| claim == profile))
+            && profile_fits
             && caps.video_geometry_admission(
                 entry,
                 u32::from(facts.width),
@@ -11213,6 +11235,7 @@ mod source_copy_head_tests {
             width: 1920,
             height: 1080,
             profile_idc: 100,
+            avc_profile_compatibility: Some(0),
             level_idc: 40,
             bit_depth: 8,
             chroma_format_idc: 1,
@@ -11281,6 +11304,29 @@ mod source_copy_head_tests {
         assert!(validate_prepared_copy_head(&source, &caps, (false, false), &good).is_err());
     }
 
+    #[test]
+    fn prepared_copy_head_requires_avc_constraints_for_constrained_decoder_claims() {
+        for (id, flags, broad, constrained) in [
+            (66, 0x40, "Baseline", "constrainedbaseline"),
+            (100, 0x0c, "High", "constrainedhigh"),
+        ] {
+            let mut source = file();
+            source.video_profile = Some(broad.into());
+            let mut head = facts();
+            head.profile_idc = id;
+            let mut device = caps();
+            device.video[0].profiles = vec![constrained.into()];
+            assert!(matches!(
+                validate_prepared_copy_head(&source, &device, (false, false), &head),
+                Err(CopyHeadRefusal::ClientDecoder { .. })
+            ));
+            head.avc_profile_compatibility = Some(flags);
+            assert!(validate_prepared_copy_head(&source, &device, (false, false), &head).is_ok());
+            device.video[0].profiles = vec![broad.to_ascii_lowercase()];
+            assert!(validate_prepared_copy_head(&source, &device, (false, false), &head).is_ok());
+        }
+    }
+
     /// A 4K HEVC Main10 Dolby Vision source with the given profile, base
     /// compatibility id and label.
     fn dolby_vision_file(profile: i64, compat: i64, label: &str) -> MediaFile {
@@ -11314,6 +11360,7 @@ mod source_copy_head_tests {
             width: 3840,
             height: 2160,
             profile_idc: 2,
+            avc_profile_compatibility: None,
             level_idc: 153,
             bit_depth: 10,
             chroma_format_idc: 1,

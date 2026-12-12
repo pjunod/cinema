@@ -429,11 +429,13 @@ object Caps {
     }
 
     /** Unmapped profiles remain absent instead of becoming a blanket main claim. */
-    private fun videoProfileName(codec: String, profile: Int): String? = when (codec) {
+    internal fun videoProfileName(codec: String, profile: Int): String? = when (codec) {
         "h264" -> when (profile) {
             MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline -> "baseline"
+            MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline -> "constrainedbaseline"
             MediaCodecInfo.CodecProfileLevel.AVCProfileMain -> "main"
             MediaCodecInfo.CodecProfileLevel.AVCProfileHigh -> "high"
+            MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedHigh -> "constrainedhigh"
             else -> null
         }
         "hevc" -> when (profile) {

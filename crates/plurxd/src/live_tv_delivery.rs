@@ -525,13 +525,19 @@ fn device_video_supports(source: &LiveSourceFacts, caps: &DeviceCaps) -> bool {
     let Some(height) = source.height else {
         return false;
     };
+    let codec = normalized(codec);
     caps.video.iter().any(|entry| {
-        normalized(&entry.codec) == normalized(codec)
-            && (entry.profiles.is_empty()
+        let profile_fits = if codec == "h264" {
+            entry.accepts_h264_profile(Some(profile))
+        } else {
+            entry.profiles.is_empty()
                 || entry
                     .profiles
                     .iter()
-                    .any(|claimed| normalized(claimed) == normalized(profile)))
+                    .any(|claimed| normalized(claimed) == normalized(profile))
+        };
+        normalized(&entry.codec) == codec
+            && profile_fits
             && entry
                 .max_height
                 .is_none_or(|maximum| i64::from(height) <= maximum)
