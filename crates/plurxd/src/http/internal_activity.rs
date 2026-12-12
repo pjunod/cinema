@@ -2328,6 +2328,18 @@ mod tests {
         let mut workers = local_workers(&state).await;
         workers.accepting_work = true;
         workers.observed_at_ms = 123;
+        workers.subtitles = Some(crate::subtitle_models::WorkerObservation {
+            node_id: "owner".to_owned(),
+            label: "subtitle worker".to_owned(),
+            eligible: true,
+            observed_at_ms: 123,
+            expires_at_ms: 60_123,
+            engine: None,
+            models: Vec::new(),
+            waits: Vec::new(),
+            cores: Some(4),
+            requirements: None,
+        });
         let mut snapshot = empty_snapshot("owner".to_owned());
         let old = PeerActivityOutcome::Answered(Box::new(snapshot.clone()));
         assert!(old.translation_owner("owner").is_none());
