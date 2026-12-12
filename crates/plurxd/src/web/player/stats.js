@@ -938,7 +938,7 @@ function playbackStatsTelemetry(){
     speed==null?null:`${speed.toFixed(2)}×${h.recent_speed==null?" (avg)":""}`;
   if(encodeSpeed) p._lastEncodeSpeed={value:encodeSpeed,session:p.sessionId,stream:p.streamId,attachment:p.mediaAttachment};
   const lastSpeed=p._lastEncodeSpeed;
-  if(h&&(h.final||h.producer_state==="complete")&&lastSpeed&&lastSpeed.session===p.sessionId
+  if(h&&(h.final||h.producer_state==="complete"||h.producer_state==="vod")&&lastSpeed&&lastSpeed.session===p.sessionId
     &&lastSpeed.stream===p.streamId&&lastSpeed.attachment===p.mediaAttachment) encodeSpeed=`${lastSpeed.value} · final`;
   let serverAheadNote=null;
   if(h&&h.suspended){
@@ -1067,18 +1067,21 @@ function playbackInfoPlayerKind(p,sent,stream){
 // The server's job state in the suite's words, the hold folded in (§5).
 function playbackInfoServerJob(p,h){
   if(!h) return null;
-  if(p.vod){
-    switch(h.producer_state){
-      case "running": return playbackInfoJob("running");
-      case "held": return playbackInfoJob("paused",({ahead:"holding ahead of playback",working_set:"working set full",
-        no_room:"no room on the server"})[h.producer_hold]||null);
-      case "complete": return playbackInfoJob("completed");
-      case "failed": return playbackInfoJob("failed");
-      default: return playbackInfoJob("queued");
-    }
+  // The rolling producer reports completion and failure too. A finished
+  // job can keep serving the remaining movie while the player is running.
+  switch(h.producer_state){
+    case "failed": return playbackInfoJob("failed");
+    case "complete": case "vod": return playbackInfoJob("completed");
+    case "waiting": return playbackInfoJob("queued");
+    case "absent": case "unknown": case "exited": case "producer_ended_with_proposal": return null;
   }
   if(h.final) return playbackInfoJob("completed");
-  if(h.suspended) return playbackInfoJob("paused",h.hold_reason==="time"?"holding a time window":h.hold_reason?`holding · ${h.hold_reason}`:null);
+  if(h.suspended||h.producer_state==="held"){
+    const reason=({ahead:"holding ahead of playback",working_set:"working set full",
+      no_room:"no room on the server"})[h.producer_hold];
+    return playbackInfoJob("paused",reason||(h.hold_reason==="time"?"holding a time window":h.hold_reason?`holding · ${h.hold_reason}`:null));
+  }
+  if(p.vod) return h.producer_state==="running"?playbackInfoJob("running"):null;
   if(h.delivered_idle_ms!=null&&h.delivered_idle_ms>20000) return playbackInfoJob("stalled");
   return playbackInfoJob("running");
 }
@@ -1105,7 +1108,7 @@ function playbackInfoHealthAges(p,values,notices){
   const failed=p.healthPollFailed?.();
   if(failed) notices.push({label:"Server status",reason:"The last request failed"});
   const ages={},h=p.health;
-  if(!h||h.final||h.producer_state==="complete"||p.healthObservedAt==null) return ages;
+  if(!h||h.final||h.producer_state==="complete"||h.producer_state==="vod"||p.healthObservedAt==null) return ages;
   const age=Math.max(0,performance.now()-p.healthObservedAt);
   if(failed||age>PI_STALE_MS) for(const id of PI_SERVER_FIELDS) if(values[id]!=null) ages[id]=`${Math.round(age/1000)} s ago`;
   return ages;
