@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.marquee-phone-unavailable-file-notice"
-commits = ["11c08ea7ea99c349728dff147ccd57bc45744bb6"]
-source = "clients/apple/Sources/DetailView.swift"
-source_anchor = "static func marqueePhoneFile(in detail: ItemDetail"
-test = "clients/apple/Tests/MarqueePhoneDetailTests.swift"
-test_anchor = "func testMarqueePhonePageTellsTheViewerTheFileIsUnavailable()"
