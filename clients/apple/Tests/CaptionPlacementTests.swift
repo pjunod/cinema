@@ -259,8 +259,15 @@ extension CaptionPlacementTests {
     func testAccessibilityCaptionFitsWholeLabelOnShortScreenAndNeverShrinksForBar() throws {
         let safe = CGRect(x: 20, y: 10, width: 640, height: 230)
         let traits = UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge)
+        #if os(tvOS)
+        // tvOS scales this category less than iOS. Make both logical lines
+        // long enough to force the same overflow at the preferred font.
+        let text = String(repeating: "The first line must remain visible. ", count: 7) + "\n" +
+                   String(repeating: "Keep the entire second line in view. ", count: 7)
+        #else
         let text = "A long sentence needs to wrap without losing the end of the first line.\n" +
                    "Every word of the second line must stay visible on a short screen."
+        #endif
         let node = CATextLayer()
         node.isWrapped = true
         func layout(_ value: String, _ rect: CGRect) throws -> UIFont {
