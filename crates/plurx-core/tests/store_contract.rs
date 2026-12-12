@@ -6179,6 +6179,48 @@ async fn media_session_maintenance_reaps_an_abandoned_preparation() {
 }
 
 #[tokio::test]
+async fn media_session_maintenance_prunes_only_stale_session_orphan_leases() {
+    use plurx_core::cluster::coordination::LeaseClaim;
+
+    for_each_backend(|store, backend| async move {
+        const NOW: i64 = 86_410_000;
+        let cases = [
+            ("session:orphan-census", 1_000, 1),
+            ("SESSION:orphan-census", 1_000, 1),
+            ("session:fresh-orphan-census", NOW - 1_000, 2),
+            ("catalogue:unrelated-census", 1_000, 2),
+        ];
+        for (resource, started, _) in cases {
+            assert!(
+                matches!(
+                    store.acquire_lease(resource, "census-first", started, started + 100)
+                        .await.expect("seed lease"),
+                    LeaseClaim::Acquired(lease) if lease.fence == 1
+                ),
+                "{backend}: seed {resource}"
+            );
+        }
+
+        store
+            .maintain_media_sessions(NOW)
+            .await
+            .expect("maintain sessions");
+
+        for (resource, _, expected_fence) in cases {
+            let LeaseClaim::Acquired(lease) = store
+                .acquire_lease(resource, "census-second", NOW, NOW + 100)
+                .await
+                .expect("check existing lease fence")
+            else {
+                panic!("{backend}: {resource} should be available");
+            };
+            assert_eq!(lease.fence, expected_fence, "{backend}: {resource}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn media_session_activation_prepare_settle_contract_runs_through_dyn_store() {
     for_each_backend(|store, backend| async move {
         enable_session_takeover(store.as_ref(), backend).await;

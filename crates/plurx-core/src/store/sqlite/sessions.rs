@@ -5027,7 +5027,8 @@ impl MediaSessionStore for SqliteStore {
                    SELECT lease.rowid FROM job_leases lease
                     WHERE {ordinary_lease} AND lease.resource LIKE 'session:%' AND lease.updated_at_ms < ?1
                       AND NOT EXISTS (SELECT 1 FROM media_sessions session
-                        WHERE lease.resource = 'session:' || session.incarnation_id)
+                        WHERE session.incarnation_id = CAST(substr(CAST(lease.resource AS BLOB), length(CAST('session:' AS BLOB)) + 1) AS TEXT)
+                          AND lease.resource = 'session:' || session.incarnation_id)
                     ORDER BY lease.updated_at_ms, lease.rowid LIMIT ?2)"),
                 params![retained_cutoff, MAINTENANCE_BATCH],
             )?;
