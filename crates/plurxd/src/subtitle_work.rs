@@ -223,7 +223,7 @@ impl JobManager {
             yield_unadmitted_subtitle(active).await;
             return false;
         };
-        let cancellation = original.pressure.cancel.clone();
+        let cancellation = original.cancellation();
         box_background_work(|| {
             self.run_subtitle_work(
                 job,
