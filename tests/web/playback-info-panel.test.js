@@ -374,3 +374,60 @@ test("the Live TV page has no placeholder readings left", () => {
     delivery: null, presentation: null, channelObservation: null, attachmentCurrent: true, nowSeconds: 0 })).values;
   assert.ok(Object.values(values).every((value) => value == null));
 });
+
+test("failed health polls age the last sample without claiming completion and clear on recovery", async () => {
+  const p = { sessionId: "active", mediaAttachment: {} };
+  let now = 0, logs = 0, updates = 0;
+  const fail = async () => { throw Error("network"); };
+  const ctx = vm.createContext({
+    PLAYER: p, api: fail, performance: { now: () => now },
+    playbackOwnsAttachedMedia: () => true, observeDiagnosticPlayback() {},
+    playbackFileContextForPlayer: () => ({ source_ref: { kind: "local" } }),
+    statsStreamFormat: () => null, playerToneMapping: () => false,
+    playbackSurfaceGeneration: () => 1, updateStats() { updates++; },
+    raisePlaybackSurface(kind) { assert.equal(kind, "log_only"); logs++; },
+  });
+  for (const [start, end] of [
+    ["const PI_STALE_MS=", "function playbackInfoPlayerKind("],
+    ["function playbackInfoHealthAges(", "function playbackInfoPlayerReadings("],
+    ["async function pollSessionHealth(", "setInterval(()=>{ pollSessionHealth()"],
+  ]) {
+    assert.ok(stats.indexOf(start) >= 0 && stats.indexOf(end) > stats.indexOf(start));
+    vm.runInContext(stats.slice(stats.indexOf(start), stats.indexOf(end)), ctx);
+  }
+  function check(failed, age) {
+    const notices = [];
+    const ages = ctx.playbackInfoHealthAges(p, { delivered: 0, frames: 1 }, notices);
+    deepEqual(notices, failed ? [{ label: "Server status", reason: "The last request failed" }] : []);
+    deepEqual(ages, age ? { delivered: age } : {});
+  }
+  await ctx.pollSessionHealth(true);
+  check(true);
+  assert.equal(updates, 1);
+  const sample = Object.freeze({ id: "active", producer_state: "running" });
+  ctx.api = async () => sample;
+  await ctx.pollSessionHealth(true);
+  check(false);
+  now = 2000;
+  ctx.api = fail;
+  await ctx.pollSessionHealth(true);
+  await ctx.pollSessionHealth(true);
+  assert.equal(p.health, sample);
+  assert.equal(logs, 2);
+  check(true, "2 s ago");
+  ctx.api = async () => sample;
+  await ctx.pollSessionHealth(true);
+  check(false);
+  now += 7000;
+  check(false, "7 s ago");
+  ctx.api = async () => ({ id: "active", producer_state: "complete" });
+  await ctx.pollSessionHealth(true);
+  ctx.api = fail;
+  await ctx.pollSessionHealth(true);
+  check(true);
+  p.mediaAttachment = {};
+  check(false);
+  ctx.api = async () => { p.mediaAttachment = {}; throw Error("retired"); };
+  await ctx.pollSessionHealth(true);
+  check(false);
+});

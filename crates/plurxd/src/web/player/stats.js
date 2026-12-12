@@ -935,8 +935,10 @@ function playbackStatsTelemetry(){
     ?h.active_encode_milli_realtime/1000:null;
   let encodeSpeed=activeSpeed!=null?`${activeSpeed.toFixed(2)}×`:
     speed==null?null:`${speed.toFixed(2)}×${h.recent_speed==null?" (avg)":""}`;
-  if(encodeSpeed) p._lastEncodeSpeed=encodeSpeed;
-  else if(h&&(h.final||h.producer_state==="complete")&&p._lastEncodeSpeed) encodeSpeed=`${p._lastEncodeSpeed} · final`;
+  if(encodeSpeed) p._lastEncodeSpeed={value:encodeSpeed,session:p.sessionId,stream:p.streamId,attachment:p.mediaAttachment};
+  const lastSpeed=p._lastEncodeSpeed;
+  if(h&&(h.final||h.producer_state==="complete")&&lastSpeed&&lastSpeed.session===p.sessionId
+    &&lastSpeed.stream===p.streamId&&lastSpeed.attachment===p.mediaAttachment) encodeSpeed=`${lastSpeed.value} · final`;
   let serverAheadNote=null;
   if(h&&h.suspended){
     const release=h.hold_reason==="time"&&h.resume_below_seconds!=null?`time release ≤${h.resume_below_seconds} s`:
@@ -1096,6 +1098,17 @@ function playbackInfoPlayerReason(p,kind,state,elapsed,h){
     :"Playing a conversion the server finished earlier.";
   return reasons.length?`Converted on the server: ${reasons.join("; ")}.`:"Converted on the server for this browser.";
 }
+// A failed poll says nothing about whether the producer has finished.
+// Keep the previous sample and age it immediately, even within one poll.
+function playbackInfoHealthAges(p,values,notices){
+  const failed=p.healthPollFailed?.();
+  if(failed) notices.push({label:"Server status",reason:"The last request failed"});
+  const ages={},h=p.health;
+  if(!h||h.final||h.producer_state==="complete"||p.healthObservedAt==null) return ages;
+  const age=Math.max(0,performance.now()-p.healthObservedAt);
+  if(failed||age>PI_STALE_MS) for(const id of PI_SERVER_FIELDS) if(values[id]!=null) ages[id]=`${Math.round(age/1000)} s ago`;
+  return ages;
+}
 function playbackInfoPlayerReadings(){
   const p=/** @type {Player} */(PLAYER);
   if(!p) return null;
@@ -1132,11 +1145,7 @@ function playbackInfoPlayerReadings(){
   if(values.decoder==null) unsupported.decoder="This browser has made no prediction for this stream";
   const notices=[{label:"Audio route",reason:"Not reported by the browser"}];
   if(kind!=="D"&&h&&!sent) notices.push({label:"Sent",reason:"The server has not described this session"});
-  if(p.healthFailedAt!=null&&(p.healthObservedAt==null||p.healthFailedAt>p.healthObservedAt))
-    notices.push({label:"Server status",reason:"The last request failed"});
-  const ages={};
-  const age=h&&!h.final&&p.healthObservedAt!=null?performance.now()-p.healthObservedAt:0;
-  if(age>PI_STALE_MS) for(const id of PI_SERVER_FIELDS) if(values[id]!=null) ages[id]=`${Math.round(age/1000)} s ago`;
+  const ages=playbackInfoHealthAges(p,values,notices);
   return {kind,methodKind:kind,title:p.title||"",state,startingSeconds:elapsed,
     reason:playbackInfoPlayerReason(p,kind,state,elapsed,h),values,notes,ages,unsupported,notices,
     source,sent,language:langName};
@@ -1214,7 +1223,7 @@ async function pollSessionHealth(force){
   const url = p.sessionId? `/hls/${p.sessionId}/status`
             : p.streamId? `/stream/${p.streamId}/status` : null;
   if(!url){
-    if(p.health||p.healthObservedAt!=null){ p.health=null; p.healthObservedAt=null; updateStats(); }
+    if(p.health||p.healthObservedAt!=null||p.healthPollFailed){ delete p.healthPollFailed; p.health=null; p.healthObservedAt=null; updateStats(); }
     return;
   }
   try{
@@ -1228,6 +1237,7 @@ async function pollSessionHealth(force){
       p.health=fileContext.source_ref.kind==="local"? h : sharedPlaybackStatusMetrics(fileContext,h);
       if((previousRange!==statsStreamFormat(p)?.dynamic_range||previousToneMapping!==playerToneMapping(p))
         &&typeof renderPlayerInfo==="function")renderPlayerInfo();
+      delete p.healthPollFailed;
       p.healthObservedAt=performance.now();
       // No surface is raised or restated here: a fault is raised by the event
       // that caused it. A live media wait reads this sample through the
@@ -1236,22 +1246,14 @@ async function pollSessionHealth(force){
       updateStats();
     }
   }catch(e){
-    // A stream that has finished deregisters, and a short film's remux finishes
-    // long before the viewer does. Blanking the panel at that moment is exactly
-    // the vanishing-section problem this work exists to fix — so keep the last
-    // numbers, which are the real final ones, and say that is what they are.
     if(!current()) return;
-    p.healthFailedAt=performance.now();
-    // §3.3 row 18: a stats poll that could not answer is a panel, not a
-    // playback — the picture is untouched and the numbers on screen are the
-    // real final ones. Raised on the transition only, so a poll that keeps
-    // failing every two seconds does not become a ring of its own.
-    if(p.health && !p.health.final){
-      p.health.final=true;
+    // Log once per outage. Never change the playback surface or infer
+    // completion from a network error, even if the session disappeared.
+    if(!p.healthPollFailed?.()){
+      p.healthPollFailed=current;
       raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});
       updateStats();
     }
-    else if(!p.health) p.health=null;
   }
 }
 setInterval(()=>{ pollSessionHealth().catch(()=>{}); }, 2000);
