@@ -189,9 +189,7 @@ impl NativeCompletion {
         {
             return Ok(());
         }
-        let table =
-            crate::dv_refit_serving::current_table(context.state.store.as_ref(), context.file)
-                .await?;
+        let table = crate::dv_refit_serving::current_table(context.store, context.file).await?;
         if table
             .is_none_or(|current| current.digest() != hex::encode(self.binding.fit_table_sha256))
         {
@@ -199,7 +197,6 @@ impl NativeCompletion {
         }
         let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(string)?;
         if let Some(stored) = context
-            .state
             .store
             .dv_m7_receipt(&self.binding, &probe)
             .await

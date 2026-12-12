@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::AppState;
 
 /// Tools whose renderer key is synthetic; nothing here launches them.
 fn synthetic_tools() -> Arc<ToolSet> {
@@ -250,7 +251,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         requalify: false,
     };
     assert!(!task
-        .should_yield(&state)
+        .should_yield(&state.probe_deps())
         .await
         .expect("unreadable first page cannot preempt"));
     assert!(
@@ -258,7 +259,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         "nonfinal priority page must retain cursor"
     );
     assert!(task
-        .should_yield(&state)
+        .should_yield(&state.probe_deps())
         .await
         .expect("runnable next page preempts"));
     // Offline/expired coordinators are not runnable, even with readable media.
@@ -271,8 +272,14 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         .await
         .expect("scan coordinator offline");
     task.probe_after = None;
-    assert!(!task.should_yield(&state).await.expect("offline first page"));
-    assert!(!task.should_yield(&state).await.expect("offline next page"));
+    assert!(!task
+        .should_yield(&state.probe_deps())
+        .await
+        .expect("offline first page"));
+    assert!(!task
+        .should_yield(&state.probe_deps())
+        .await
+        .expect("offline next page"));
     let viewer_id = uuid::Uuid::new_v4().to_string();
     let mut viewer_request = request(&viewer_id);
     viewer_request.consumer_kind = "playback_qualification".into();
@@ -299,14 +306,14 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         EnqueueOutcome::Accepted { job_id, .. } if job_id == title_id
     ));
     assert!(!task
-        .should_yield(&state)
+        .should_yield(&state.probe_deps())
         .await
         .expect("interest without an exact pending recipe cannot preempt"));
     // A waiter alone cannot hold live admission once its exact recipe work
     // is absent. Cancellation likewise returns the lane to maintenance.
     task.playback_requested = true;
     assert!(task
-        .should_yield(&state)
+        .should_yield(&state.probe_deps())
         .await
         .expect("no exact pending recipe retains no live lane"));
     let caps = plurx_core::transcode::EncoderCaps {
@@ -335,7 +342,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
     )
     .expect("exact recipe envelope");
     let recipe = plurx_core::transcode::dv_fel_qualification::FelRecipeRequest::new(
-        super::fel_backend(&state, &task.tools)
+        super::fel_backend(&state.probe_deps(), &task.tools)
             .await
             .expect("synthetic backend identity"),
         size,
@@ -361,12 +368,12 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         .await
         .expect("renew exact interest on the already-owned title"));
     assert!(!task
-        .should_yield(&state)
+        .should_yield(&state.probe_deps())
         .await
         .expect("own renewed exact interest retains live lane"));
     task.playback_requested = false;
     assert!(task
-        .should_yield(&state)
+        .should_yield(&state.probe_deps())
         .await
         .expect("same-file live upgrade preempts maintenance"));
     task.playback_requested = true;
@@ -408,7 +415,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         .await
         .expect("peer retains a different recipe on the same file"));
     assert!(!task
-        .should_yield(&state)
+        .should_yield(&state.probe_deps())
         .await
         .expect("peer live demand does not preempt this live recipe"));
     store
@@ -420,7 +427,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         .await
         .expect("viewer leaves");
     assert!(task
-        .should_yield(&state)
+        .should_yield(&state.probe_deps())
         .await
         .expect("another recipe cannot retain the cancelled measurement"));
 }
@@ -801,7 +808,7 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
         .await
         .expect("title admission");
     let published = execute(
-        state.clone(),
+        state.probe_deps(),
         file,
         demand,
         None,

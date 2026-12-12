@@ -4196,7 +4196,7 @@ fn spawn_background_loops(
         background_shutdown.clone(),
     ));
     tokio::spawn(crate::source_probe::run(
-        state.clone(),
+        state.probe_deps(),
         background_shutdown.clone(),
     ));
     tokio::spawn(crate::library_search::semantic::worker(

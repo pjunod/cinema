@@ -178,6 +178,13 @@ pub(crate) fn spoken_language_tag(tag: Option<&str>) -> Option<String> {
     }
 }
 
+/// Signed observation of the peer that owns a translation operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnerAvailability {
+    pub(crate) accepting_work: bool,
+    pub(crate) observed_at_ms: i64,
+}
+
 pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, StoreError> {
     if let Some((when, rows)) = state.subtitle_models.peers.read().await.as_ref() {
         if when.elapsed() < Duration::from_secs(5) {
@@ -199,13 +206,7 @@ pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, Store
             if node_id == &state.node_id {
                 continue;
             }
-            let value = match outcome {
-                crate::http::internal_activity::PeerActivityOutcome::Answered(snapshot) => snapshot
-                    .workers
-                    .as_ref()
-                    .and_then(|workers| workers.subtitles.clone()),
-                _ => None,
-            };
+            let value = outcome.subtitle_worker().cloned();
             rows.push(
                 value
                     .filter(|v| {

@@ -291,7 +291,7 @@ async fn held_title(context: &TitleContext<'_>) -> Result<HeldTitle, String> {
         crate::analysis_progress::dv_title_stage::FINGERPRINTING,
     );
     let hash = super::run_source_admitted_probe(
-        context.state.transcode.as_ref(),
+        context.transcode,
         context.admission,
         context.cancel,
         context.shutdown,
@@ -374,7 +374,7 @@ async fn evaluate_title(
     if context.demand.playback_requested || context.admission.is_probe_only() {
         return Ok(Evaluated::Skipped);
     }
-    let Some(root) = context.state.m7_experiment_dir.clone() else {
+    let Some(root) = context.experiment_dir.map(std::path::Path::to_path_buf) else {
         return Ok(Evaluated::Skipped);
     };
     if !plurx_core::playback::file_can_convert_to_p81(context.file)
@@ -567,7 +567,7 @@ async fn measure_new_title(
     }
     let scratch = tempfile::Builder::new()
         .prefix("m7-title-")
-        .tempdir_in(&context.state.runtime_cache_dir)
+        .tempdir_in(context.runtime_cache)
         .map_err(string)?;
     let expected_version = title.source.object_version().to_owned();
     super::title_work::report_stage(
@@ -575,7 +575,7 @@ async fn measure_new_title(
         crate::analysis_progress::dv_title_stage::PLANNING,
     );
     let prepared = Box::pin(super::run_source_admitted_probe(
-        context.state.transcode.as_ref(),
+        context.transcode,
         context.admission,
         context.cancel,
         context.shutdown,
@@ -597,7 +597,7 @@ async fn measure_new_title(
                 .await.map_err(string)?;
             let (_, census) = dv_title::scan_with_m7_census(
                 context.file, &title.source, &context.demand.probe_json, context.tools,
-                &context.state.runtime_cache_dir, &source.windows,
+                context.runtime_cache, &source.windows,
             ).await?;
             title.whole_source_census = Some(census);
             let verified = title.whole_source_census.as_ref().ok_or("M7 title census disappeared")?;

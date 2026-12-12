@@ -2226,6 +2226,7 @@ paths = [
   "crates/plurxd/src/fragment_admission.rs",
   "crates/plurxd/src/transcode/manager/construct.rs",
   "crates/plurxd/src/ai_subtitles/**",
+  "crates/plurxd/src/http/internal_activity.rs",
   "crates/plurxd/src/http/ai_subtitles.rs",
   "crates/plurxd/src/http/ai_subtitles/**",
   "crates/plurx-core/src/store/shared_caption_read.rs",

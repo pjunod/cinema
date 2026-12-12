@@ -805,6 +805,23 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn probe_deps(&self) -> crate::source_probe::ProbeDeps {
+        crate::source_probe::ProbeDeps {
+            store: Arc::clone(&self.store),
+            node_id: self.node_id.clone(),
+            jobs: Arc::clone(&self.jobs),
+            transcode: Arc::clone(&self.transcode),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            runtime_cache_dir: self.runtime_cache_dir.clone(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            m7_experiment_dir: self.m7_experiment_dir.clone(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            ffmpeg: self.system.ffmpeg.clone(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            renditions: &m7_publication::RenditionDirs,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn source_start_compactor(&self) -> Box<dyn Fn() + Send + Sync> {
         let registry = Arc::clone(&self.source_http_starts);

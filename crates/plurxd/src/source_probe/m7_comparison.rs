@@ -16,7 +16,6 @@ use crate::{
     fragment_index_cluster::SourceFence,
     producer_spawn::{ChildStdio, ChildStdios, Descriptors},
     source_input::SourceInput,
-    state::AppState,
 };
 use plurx_core::{
     domain::MediaFile,
@@ -89,7 +88,11 @@ pub(super) enum Error {
 }
 
 pub(super) struct TitleContext<'a> {
-    pub state: &'a AppState,
+    pub store: &'a dyn plurx_core::store::Store,
+    pub transcode: &'a crate::transcode::TranscodeManager,
+    pub runtime_cache: &'a std::path::Path,
+    pub experiment_dir: Option<&'a std::path::Path>,
+    pub ffmpeg: &'a str,
     pub renditions: &'a dyn super::rendition::RenditionFactory,
     pub file: &'a MediaFile,
     pub demand: &'a TitleDemand,
@@ -210,7 +213,7 @@ pub(super) async fn execute(
         crate::analysis_progress::dv_title_stage::COMPARING,
     );
     super::run_source_admitted_probe(
-        context.state.transcode.as_ref(),
+        context.transcode,
         context.admission,
         &cancel,
         context.shutdown,
@@ -246,7 +249,6 @@ async fn admit_renderer<'a>(context: &TitleContext<'a>) -> Result<AdmissionExten
         decoder_threads: Some(1),
     };
     context
-        .state
         .transcode
         .extend_fragment_admission(context.admission, &resources, Some(1))
         .await
@@ -267,7 +269,6 @@ async fn execute_owned(
     custody.key()?;
     let source_probe = M7SourceProbe::from_probe_json(&context.demand.probe_json)?;
     if let Some(receipt) = context
-        .state
         .store
         .dv_m7_receipt(&custody, &source_probe)
         .await
@@ -295,7 +296,7 @@ async fn execute_owned(
     let _extension = admit_renderer(context).await?;
     let scratch = tempfile::Builder::new()
         .prefix("dv-m7-")
-        .tempdir_in(&context.state.runtime_cache_dir)
+        .tempdir_in(context.runtime_cache)
         .map_err(execution)?;
     let mut aggregator = Aggregator::new(scratch.path(), &shapes, input.frozen.margin, spill)?;
     let mut candidates = Vec::with_capacity(input.windows.len());
@@ -368,7 +369,6 @@ pub(super) async fn verify_authority(
     check_cancel(cancel)?;
     let token = context.fence.snapshot().await.ok_or(Error::Cancelled)?;
     let job = context
-        .state
         .store
         .background_job(&token.job_id)
         .await
@@ -384,7 +384,6 @@ pub(super) async fn verify_authority(
         return Err(Error::Authority("maintenance job claim"));
     }
     let probe = context
-        .state
         .store
         .get_file_probe_json(context.file.id)
         .await
@@ -432,7 +431,7 @@ async fn current_table(
     context: &TitleContext<'_>,
     expected: Sha256Digest,
 ) -> Result<Arc<ServedCurveTable>, Error> {
-    let table = crate::dv_refit_serving::current_table(context.state.store.as_ref(), context.file)
+    let table = crate::dv_refit_serving::current_table(context.store, context.file)
         .await
         .map_err(Error::Execution)?
         .ok_or(Error::Unsupported("current-method fitted table"))?;

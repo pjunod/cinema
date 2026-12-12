@@ -62,7 +62,6 @@ impl FittedPublication {
         observed_fit: &mut Option<String>,
     ) -> Result<Self, EvaluationError> {
         let current = context
-            .state
             .store
             .dv_refit_curves(context.file.id)
             .await
@@ -79,7 +78,7 @@ impl FittedPublication {
                 .unwrap_or_default(),
         );
         let Some(curves) = current_method else {
-            return if super::super::refit_work::enabled(context.state)
+            return if super::super::refit_work::enabled(context.store)
                 .await
                 .map_err(|error| error.to_string())?
             {
@@ -106,7 +105,6 @@ impl FittedPublication {
         .with_dolby_vision_refit(Some(digest));
         let identity = crate::fragindex::identity_for(context.file, video);
         let index = context
-            .state
             .store
             .fragment_index(context.file.id, &identity)
             .await
@@ -294,10 +292,9 @@ impl FittedPublication {
             .ok_or("M7 fitted start entry is absent")?;
         let start_seconds = entry.start_ticks as f64 / f64::from(self.plan.timescale);
         let mut args = fitted_copy_args(&file, start_seconds, self.video);
-        let executable =
-            crate::ffmpeg::EncodedExecutable::capture_program(&context.state.system.ffmpeg).await?;
+        let executable = crate::ffmpeg::EncodedExecutable::capture_program(context.ffmpeg).await?;
         let program = executable.path.clone();
-        let runtime_cache = &context.state.runtime_cache_dir;
+        let runtime_cache = context.runtime_cache;
         let landing = if start == 0 {
             None
         } else {
@@ -305,7 +302,7 @@ impl FittedPublication {
                 crate::m7_copy::m7_copy_landing_clock(
                     &args,
                     program.clone(),
-                    runtime_cache.clone(),
+                    runtime_cache.to_path_buf(),
                     self.index.timescale,
                     context.cancel.clone(),
                 )

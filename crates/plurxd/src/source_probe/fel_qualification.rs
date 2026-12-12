@@ -1203,6 +1203,22 @@ pub(super) enum MaintenanceRecipe<'a> {
     Native(Option<&'a str>),
 }
 
+/// Services borrowed from the admitted title attempt for a single measurement.
+pub(super) struct QualificationDeps<'a> {
+    pub(super) store: &'a dyn plurx_core::store::Store,
+    pub(super) transcode: &'a crate::transcode::TranscodeManager,
+    pub(super) runtime_cache: &'a Path,
+}
+
+#[cfg(test)]
+fn test_deps(state: &crate::state::AppState) -> QualificationDeps<'_> {
+    QualificationDeps {
+        store: state.store.as_ref(),
+        transcode: state.transcode.as_ref(),
+        runtime_cache: &state.runtime_cache_dir,
+    }
+}
+
 /// Measure and store the title's verdict when it is due on this node.
 #[cfg(test)]
 pub(super) async fn qualify_if_due(
@@ -1214,7 +1230,7 @@ pub(super) async fn qualify_if_due(
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Qualification, String> {
     qualify_maintenance_if_due(
-        state,
+        test_deps(state),
         file,
         document,
         tools,
@@ -1228,7 +1244,7 @@ pub(super) async fn qualify_if_due(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn qualify_maintenance_if_due(
-    state: &crate::state::AppState,
+    deps: QualificationDeps<'_>,
     file: &plurx_core::domain::MediaFile,
     document: &str,
     tools: &crate::vodencode::dv_runtime::ToolSet,
@@ -1238,7 +1254,7 @@ pub(super) async fn qualify_maintenance_if_due(
     progress: Option<&dyn crate::analysis_progress::AnalysisProgressSink>,
 ) -> Result<Qualification, String> {
     qualify_due(
-        state,
+        deps,
         file,
         document,
         tools,
@@ -1254,7 +1270,7 @@ pub(super) async fn qualify_maintenance_if_due(
 /// It must not create opportunistic maintenance work after a competing receipt.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn qualify_requested_if_due(
-    state: &crate::state::AppState,
+    deps: QualificationDeps<'_>,
     file: &plurx_core::domain::MediaFile,
     document: &str,
     tools: &crate::vodencode::dv_runtime::ToolSet,
@@ -1264,7 +1280,7 @@ pub(super) async fn qualify_requested_if_due(
     progress: Option<&dyn crate::analysis_progress::AnalysisProgressSink>,
 ) -> Result<Qualification, String> {
     qualify_due(
-        state,
+        deps,
         file,
         document,
         tools,
@@ -1278,7 +1294,7 @@ pub(super) async fn qualify_requested_if_due(
 
 #[allow(clippy::too_many_arguments)]
 async fn qualify_due(
-    state: &crate::state::AppState,
+    deps: QualificationDeps<'_>,
     file: &plurx_core::domain::MediaFile,
     document: &str,
     tools: &crate::vodencode::dv_runtime::ToolSet,
@@ -1288,8 +1304,7 @@ async fn qualify_due(
     progress: Option<&dyn crate::analysis_progress::AnalysisProgressSink>,
 ) -> Result<Qualification, String> {
     let live_recipes = if let Some(recipe) = requested_recipe {
-        state
-            .store
+        deps.store
             .dv_title_playback_demands(0, super::now_ms(), Some(file.id))
             .await
             .map_err(|error| error.to_string())?
@@ -1317,7 +1332,7 @@ async fn qualify_due(
         ),
     };
     qualify_with_mode(
-        state,
+        deps,
         file,
         document,
         &renderer,
@@ -1354,7 +1369,7 @@ pub(crate) async fn qualify_with(
     measurer: Measurer,
 ) -> Result<Qualification, String> {
     qualify_with_mode(
-        state,
+        test_deps(state),
         file,
         document,
         renderer,
@@ -1369,7 +1384,7 @@ pub(crate) async fn qualify_with(
 
 #[allow(clippy::too_many_arguments)]
 async fn qualify_with_mode(
-    state: &crate::state::AppState,
+    deps: QualificationDeps<'_>,
     file: &plurx_core::domain::MediaFile,
     document: &str,
     renderer: &Renderer<'_>,
@@ -1382,11 +1397,11 @@ async fn qualify_with_mode(
     let dv = file.dolby_vision;
     if dv.profile != Some(7)
         || dv.el_present != Some(true)
-        || !state.transcode.fel_qualification_capable()
+        || !deps.transcode.fel_qualification_capable()
     {
         return Ok(Qualification::NotDue);
     }
-    let settings = state
+    let settings = deps
         .store
         .get_settings(&[plurx_core::store::keys::DV_FEL_REENCODE])
         .await
@@ -1398,14 +1413,14 @@ async fn qualify_with_mode(
     if !on(plurx_core::store::keys::DV_FEL_REENCODE) {
         return Ok(Qualification::NotDue);
     }
-    let encoder = match state.transcode.fel_qualification_encoder().await {
+    let encoder = match deps.transcode.fel_qualification_encoder().await {
         Ok(encoder) => encoder,
         Err(reason) => {
             tracing::info!(target:"plurxd::dv",file_id=file.id,%reason,"FEL qualification has no supported encoder");
             return Ok(Qualification::NotDue);
         }
     };
-    let backend_identity = match state
+    let backend_identity = match deps
         .transcode
         .fel_identity_for_encoder(&renderer.scanner, encoder)
         .await
@@ -1416,13 +1431,13 @@ async fn qualify_with_mode(
             return Ok(Qualification::NotDue);
         }
     };
-    let encoder_class = state
+    let encoder_class = deps
         .transcode
         .fel_encoder_class(encoder)
         .await
         .map_err(|reason| format!("FEL qualification has no encoder class: {reason}"))?;
     // Read the latest durable request set, not only the title job's enqueue snapshot.
-    let current_document = state
+    let current_document = deps
         .store
         .get_file_probe_json(file.id)
         .await
@@ -1473,8 +1488,7 @@ async fn qualify_with_mode(
         // it (its own, or a measurement on the right side of its rate);
         // consume only that request without re-running a renderer.
         if pending.iter().any(|r| r.identity == identity) {
-            state
-                .store
+            deps.store
                 .put_dv_fel_verdict(
                     file.id,
                     file.size,
@@ -1492,7 +1506,7 @@ async fn qualify_with_mode(
         return Ok(Qualification::NotDue);
     }
     if !pending.iter().any(|r| r.identity == request.identity)
-        && !state
+        && !deps
             .store
             .request_dv_fel_variant(file.id, &request)
             .await
@@ -1503,7 +1517,7 @@ async fn qualify_with_mode(
     // The slot is preemptible by a live reconstructed 8.1 (it cancels
     // `cancel`); the GPU graph is a claim on this job's own admission, so the
     // job's idle check does not read its own step as foreground pressure.
-    let (slot, decode) = match state
+    let (slot, decode) = match deps
         .transcode
         .admit_fel_qualification(admission, cancel.clone(), renderer.decode)
         .await
@@ -1542,12 +1556,12 @@ async fn qualify_with_mode(
         envelope: request.envelope,
         encoder,
         vaapi_hdr_policy: (encoder == plurx_core::transcode::Encoder::Vaapi)
-            .then_some(state.transcode.fel_qualification_vaapi_policy())
+            .then_some(deps.transcode.fel_qualification_vaapi_policy())
             .flatten(),
         renderer: renderer.path,
         renderer_env: environment,
         ffmpeg: crate::ffmpeg::ffmpeg_bin(),
-        runtime_cache: &state.runtime_cache_dir,
+        runtime_cache: deps.runtime_cache,
         decode,
         cancel: cancel.clone(),
     };
@@ -1557,7 +1571,7 @@ async fn qualify_with_mode(
         Some(tools) => tools.is_current().await,
         None => true,
     };
-    let encoder_current = state
+    let encoder_current = deps
         .transcode
         .fel_identity_for_encoder(&renderer.scanner, encoder)
         .await?
@@ -1593,7 +1607,7 @@ async fn qualify_with_mode(
     drop(source);
     drop(extension);
     drop(slot);
-    let stored = state
+    let stored = deps
         .store
         .put_dv_fel_verdict(
             file.id,
@@ -2875,7 +2889,7 @@ mod tests {
                 .is_empty()
         );
         let outcome = qualify_with_mode(
-            &state,
+            test_deps(&state),
             &file,
             &document,
             &renderer,
@@ -2964,7 +2978,7 @@ mod tests {
         }
         let allowed = vec![current.identity.clone()];
         let outcome = qualify_with_mode(
-            &state,
+            test_deps(&state),
             &file,
             &document,
             &renderer,
@@ -3277,7 +3291,7 @@ mod tests {
             .await
             .expect("other request"));
         let outcome = qualify_with_mode(
-            &state,
+            test_deps(&state),
             &file,
             &document,
             &renderer,
@@ -3371,7 +3385,7 @@ mod tests {
             .expect("durable request"));
         let cancel = tokio_util::sync::CancellationToken::new();
         let live = qualify_with_mode(
-            &state,
+            test_deps(&state),
             &file,
             &document,
             &renderer,

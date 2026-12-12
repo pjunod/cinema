@@ -9,13 +9,13 @@ mod m7_settlement_tests;
 #[path = "title_work_tests.rs"]
 mod tests;
 
+use super::ProbeDeps;
 use super::{dv_title::TitleScanError, now_ms, snapshot};
 use crate::{
     analysis_progress::{dv_title_stage, AnalysisProgressSink},
     background_jobs::ActiveBackgroundJob,
     background_work::box_background_work,
     dv_tools::ToolSet,
-    state::AppState,
 };
 use plurx_core::{
     error::StoreError,
@@ -142,7 +142,7 @@ impl TitleTask {
     /// Discovery is bounded by the existing runner tick. Durable demand survives
     /// crashes/queue pressure; the shared request identity suppresses duplicates.
     pub(super) async fn start(
-        state: &AppState,
+        state: &ProbeDeps,
         boot: &str,
         maintenance: &mut TitleMaintenanceCursor,
         #[cfg(target_os = "linux")] live_after: &mut i64,
@@ -662,7 +662,7 @@ impl TitleTask {
 
     /// Scheduler checks only locally readable, compatible, live ordinary work.
     /// Durable SQL excludes stale coordinators and other resource blockers.
-    pub(super) async fn should_yield(&mut self, state: &AppState) -> Result<bool, StoreError> {
+    pub(super) async fn should_yield(&mut self, state: &ProbeDeps) -> Result<bool, StoreError> {
         #[cfg(target_os = "linux")]
         {
             let now = now_ms();
@@ -749,7 +749,7 @@ impl TitleTask {
 /// is the running title or F+ job, whose priority the store compares; work
 /// without a job row (the DV levels pass) yields to any runnable probe.
 pub(super) async fn probe_preempts(
-    state: &AppState,
+    state: &ProbeDeps,
     job_id: Option<&str>,
     probe_pipeline: &str,
     probe_after: &mut Option<CandidateCursor>,
@@ -818,7 +818,7 @@ pub(super) async fn probe_preempts(
 // starts. Make the installed backend available to routing before waiting for
 // a new title job or for the ordinary source-probe lane to become idle.
 #[cfg(target_os = "linux")]
-pub(super) async fn initialize_native_fel_backend(state: &AppState) {
+pub(super) async fn initialize_native_fel_backend(state: &ProbeDeps) {
     if state.transcode.fel_qualification_capable() {
         let identity = match ToolSet::capture().await {
             Ok(Some(tools)) => fel_backend(state, &tools).await,
@@ -833,7 +833,7 @@ pub(super) async fn initialize_native_fel_backend(state: &AppState) {
 /// FEL verdicts measure the renderer, so its key is read only to form the FEL
 /// identity; title demand itself is keyed by the scanner alone.
 #[cfg(target_os = "linux")]
-async fn fel_backend(state: &AppState, tools: &ToolSet) -> Option<String> {
+async fn fel_backend(state: &ProbeDeps, tools: &ToolSet) -> Option<String> {
     state
         .transcode
         .fel_identity(&tools.fel_reconstruction_identity())
@@ -842,7 +842,7 @@ async fn fel_backend(state: &AppState, tools: &ToolSet) -> Option<String> {
 }
 
 async fn eligible_file(
-    state: &AppState,
+    state: &ProbeDeps,
     demand: &TitleDemand,
     fel_backend: Option<&str>,
 ) -> Result<Option<plurx_core::domain::MediaFile>, StoreError> {
@@ -905,7 +905,7 @@ async fn eligible_file(
 /// runs them from their stored aggregate, without rescanning the title. The
 /// store marks each reopen so a title reopens at most once per identity and
 /// table.
-async fn reopen_stale_m7_titles(state: &AppState, tools: &ToolSet) {
+async fn reopen_stale_m7_titles(state: &ProbeDeps, tools: &ToolSet) {
     if state.m7_experiment_dir.is_none() {
         return;
     }
@@ -937,7 +937,7 @@ async fn reopen_stale_m7_titles(state: &AppState, tools: &ToolSet) {
 /// aggregate: no rescan. With FEL re-encoding off, or no FEL backend, the
 /// listing is emptied.
 #[cfg(target_os = "linux")]
-async fn stale_fel_pass(state: &AppState, tools: &ToolSet, scanner: &str) {
+async fn stale_fel_pass(state: &ProbeDeps, tools: &ToolSet, scanner: &str) {
     const STALE_LISTING: u32 = 128;
     retire_obsolete_fel(state).await;
     let titles = stale_fel_listing(state, tools, scanner, STALE_LISTING).await;
@@ -949,7 +949,7 @@ async fn stale_fel_pass(state: &AppState, tools: &ToolSet, scanner: &str) {
 /// pass cannot read its inputs (the request would refuse them all).
 #[cfg(target_os = "linux")]
 async fn stale_fel_listing(
-    state: &AppState,
+    state: &ProbeDeps,
     tools: &ToolSet,
     scanner: &str,
     limit: u32,
@@ -997,7 +997,7 @@ async fn stale_fel_listing(
 /// title scanned as MEL) a bounded page at a time. Every node
 /// runs it; the write is idempotent, so concurrent passes only shorten it.
 #[cfg(target_os = "linux")]
-async fn retire_obsolete_fel(state: &AppState) {
+async fn retire_obsolete_fel(state: &ProbeDeps) {
     const PAGE: u32 = 64;
     const PAGES_PER_PASS: usize = 8;
     for _ in 0..PAGES_PER_PASS {
@@ -1121,7 +1121,7 @@ pub(super) fn reusable_aggregate(
     reason = "one owned title attempt retains source, tools, physical and durable admission"
 )]
 async fn execute(
-    state: AppState,
+    state: ProbeDeps,
     file: plurx_core::domain::MediaFile,
     demand: TitleDemand,
     reused: Option<plurx_core::scan::dv_title::DvTitleStats>,
@@ -1322,8 +1322,12 @@ async fn execute(
                     })
                 } else {
                     let context = super::m7_comparison::TitleContext {
-                        renditions: &state,
-                        state: &state,
+                        renditions: state.renditions,
+                        store: state.store.as_ref(),
+                        transcode: state.transcode.as_ref(),
+                        runtime_cache: &state.runtime_cache_dir,
+                        experiment_dir: state.m7_experiment_dir.as_deref(),
+                        ffmpeg: &state.ffmpeg,
                         file: &file,
                         demand: &demand,
                         tools: &tools,
@@ -1382,7 +1386,7 @@ async fn execute(
     reason = "qualification retains the title attempt's source, fence and admission"
 )]
 async fn qualify_owned(
-    state: &AppState,
+    state: &ProbeDeps,
     file: &plurx_core::domain::MediaFile,
     demand: &TitleDemand,
     tools: &ToolSet,
@@ -1393,6 +1397,11 @@ async fn qualify_owned(
     source_version: &Option<String>,
     progress: Option<&dyn AnalysisProgressSink>,
 ) {
+    let deps = super::fel_qualification::QualificationDeps {
+        store: state.store.as_ref(),
+        transcode: state.transcode.as_ref(),
+        runtime_cache: &state.runtime_cache_dir,
+    };
     let qualification = cancel.child_token();
     match super::run_source_admitted_probe(
         state.transcode.as_ref(),
@@ -1412,7 +1421,7 @@ async fn qualify_owned(
         async {
             if demand.playback_requested {
                 super::fel_qualification::qualify_requested_if_due(
-                    state,
+                    deps,
                     file,
                     &demand.probe_json,
                     tools,
@@ -1436,7 +1445,7 @@ async fn qualify_owned(
                     MaintenanceRecipe::PendingOrNative
                 };
                 let verdict = super::fel_qualification::qualify_maintenance_if_due(
-                    state,
+                    deps,
                     file,
                     &demand.probe_json,
                     tools,

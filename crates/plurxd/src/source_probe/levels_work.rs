@@ -18,8 +18,8 @@ use plurx_core::store::background_jobs::{
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use super::ProbeDeps;
 use crate::source_input::SourceInput;
-use crate::state::AppState;
 
 use super::dv_title::{selected_video_index, source_read, SourceRead, TitleScanError};
 
@@ -52,7 +52,7 @@ impl LevelsTask {
     /// Starts at most one read, after the title and F+ lanes found nothing to
     /// run. `after` walks the DV sources lacking a record across ticks.
     pub(super) async fn start(
-        state: &AppState,
+        state: &ProbeDeps,
         after: &mut i64,
         boot: &str,
     ) -> Result<Option<Self>, StoreError> {
@@ -87,7 +87,7 @@ impl LevelsTask {
         let Some(ffmpeg) = crate::ffmpeg::encoder_executable_path() else {
             return Ok(None);
         };
-        let Some(job) = candidate(state, &file).await? else {
+        let Some(job) = candidate(state.store.as_ref(), &file).await? else {
             return Ok(None);
         };
         let now = super::now_ms();
@@ -141,7 +141,8 @@ impl LevelsTask {
         .await?;
         let cancel = CancellationToken::new();
         let work = Box::pin(run(
-            state.clone(),
+            Arc::clone(&state.store),
+            state.transcode.clone(),
             LevelsRead {
                 file,
                 source,
@@ -161,7 +162,7 @@ impl LevelsTask {
     }
 
     /// An ordinary probe or loss of voter authority preempts a levels read.
-    pub(super) async fn should_yield(&mut self, state: &AppState) -> Result<bool, StoreError> {
+    pub(super) async fn should_yield(&mut self, state: &ProbeDeps) -> Result<bool, StoreError> {
         if !state
             .jobs
             .execution_authority()
@@ -182,17 +183,16 @@ impl LevelsTask {
 }
 
 async fn candidate(
-    state: &AppState,
+    store: &dyn plurx_core::store::Store,
     file: &MediaFile,
 ) -> Result<Option<BackgroundJob>, StoreError> {
     let key = plurx_core::scan::dv_levels::job_key(file.id, file.size, file.mtime);
-    if let Some(existing) = state.store.active_dv_levels_job(&key).await? {
+    if let Some(existing) = store.active_dv_levels_job(&key).await? {
         return Ok(Some(existing));
     }
     let request = uuid::Uuid::new_v4().to_string();
     let now = super::now_ms();
-    let outcome = state
-        .store
+    let outcome = store
         .enqueue_job(EnqueueJob {
             id: uuid::Uuid::new_v4().to_string(),
             payload: JobPayload::DvLevelsScan {
@@ -224,7 +224,7 @@ async fn candidate(
             job_id,
             cancelled: false,
             ..
-        } => state.store.background_job(&job_id).await,
+        } => store.background_job(&job_id).await,
         _ => Ok(None),
     }
 }
@@ -236,7 +236,8 @@ struct LevelsRead {
 }
 
 async fn run(
-    state: AppState,
+    store: Arc<dyn plurx_core::store::Store>,
+    worker: Arc<dyn crate::fragment_admission::FragmentWorker + Send>,
     input: LevelsRead,
     admission: Arc<crate::fragment_admission::FragmentAdmission>,
     shutdown: CancellationToken,
@@ -247,7 +248,7 @@ async fn run(
     let cancel = fence.loss_token().child_token();
     let file = &input.file;
     let read = super::run_source_admitted_probe(
-        state.transcode.as_ref(),
+        worker.as_ref(),
         &admission,
         &cancel,
         &shutdown,
@@ -259,7 +260,7 @@ async fn run(
                 .as_deref()
                 == Ok(input.source.object_version())
         },
-        read_levels(&state, &input, fence.source_budget()),
+        read_levels(store.as_ref(), &input, fence.source_budget()),
     )
     .await;
     let now = super::now_ms();
@@ -319,7 +320,7 @@ async fn run(
 
 #[cfg(unix)]
 async fn read_levels(
-    state: &AppState,
+    store: &dyn plurx_core::store::Store,
     input: &LevelsRead,
     budget: Arc<crate::background_jobs::SourceReadBudget>,
 ) -> Result<DvLevelsRecord, TitleScanError> {
@@ -330,8 +331,7 @@ async fn read_levels(
         source,
         ffmpeg,
     } = input;
-    let document = state
-        .store
+    let document = store
         .get_file_probe_json(file.id)
         .await
         .map_err(|error| TitleScanError::SourceInterrupted(error.to_string()))?
@@ -475,7 +475,7 @@ fn verdict(
 
 #[cfg(not(unix))]
 async fn read_levels(
-    _: &AppState,
+    _: &dyn plurx_core::store::Store,
     _: &LevelsRead,
     _: Arc<crate::background_jobs::SourceReadBudget>,
 ) -> Result<DvLevelsRecord, TitleScanError> {
@@ -507,7 +507,7 @@ mod tests {
             .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "1")
             .await
             .expect("budget");
-        let mut state = AppState::new(
+        let mut state = crate::state::AppState::new(
             "test".into(),
             Arc::clone(&store),
             crate::dirs::Dirs {
@@ -596,7 +596,7 @@ mod tests {
             .await
             .expect("the competing title admission");
         let mut after = 0;
-        assert!(LevelsTask::start(&state, &mut after, &boot)
+        assert!(LevelsTask::start(&state.probe_deps(), &mut after, &boot)
             .await
             .expect("start")
             .is_none());
@@ -608,7 +608,7 @@ mod tests {
         tokio::fs::rename(&path, &elsewhere)
             .await
             .expect("hide local source");
-        assert!(LevelsTask::start(&state, &mut after, &boot)
+        assert!(LevelsTask::start(&state.probe_deps(), &mut after, &boot)
             .await
             .expect("missing local source")
             .is_none());
@@ -625,7 +625,7 @@ mod tests {
             .expect("restore local source");
         after = 0;
 
-        let task = LevelsTask::start(&state, &mut after, &boot)
+        let task = LevelsTask::start(&state.probe_deps(), &mut after, &boot)
             .await
             .expect("start")
             .expect("an admitted levels read");
