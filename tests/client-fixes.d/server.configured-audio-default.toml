@@ -1,0 +1,7 @@
+[[fixes]]
+id = "server.configured-audio-default"
+commits = ["9fed16607d17a9775fb24c384a9fb66c4d897af7"]
+source = "crates/plurx-core/src/tracks.rs"
+source_anchor = "pub fn select_tracks_with("
+test = "crates/plurx-core/src/tracks.rs"
+test_anchor = "fn a_japanese_dub_never_overrides_the_audio_preference("
