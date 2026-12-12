@@ -20,6 +20,7 @@ class TitleControls:
         self.edition = None
         self.editions = []
         self.first_edition = None
+        self.attachments = {}
         self.edition_change = False
         self.edition_records = {}
         self.refresh = True
@@ -35,6 +36,16 @@ class TitleControls:
     def current_sink(self):
         routes = self.player.routes
         return routes.current.sink if routes else None
+
+    def current(self):
+        p = self.player
+        return (not self.edition_change and self.edition is not None
+                and self.sink == self.current_sink() and self.displays == p.mpv.get("display-names")
+                and (not self.editions or self.edition == self.read_edition()))
+
+    def read_edition(self):
+        edition = self.player.mpv.get("edition")
+        return edition if type(edition) is int and edition in self.editions else None
 
     def key(self):
         p = self.player
@@ -106,13 +117,20 @@ class TitleControls:
         self.displays = p.mpv.get("display-names")
         editions = p.mpv.get("edition-list", []) if p.mode == "direct" else []
         self.editions = list(range(len(editions))) if len(editions) > 1 else []
-        self.edition = p.mpv.get("edition", 0) if self.editions else 0
-        if first:
-            self.first_edition = self.edition
-        edition_change, self.edition_change = self.edition_change, False
-        changed = first or old_key != self.key() or old_sink != self.sink or old_displays != self.displays
+        self.edition = self.read_edition() if self.editions else 0
         if old_sink != self.sink or old_displays != self.displays:
             self.edition_records.clear()
+        if self.edition is None:
+            self.choices = TitleChoices(None, None)
+            p.chrome_error = "Waiting for the active edition"
+            p.publish_chrome()
+            return
+        if self.first_edition is None:
+            self.first_edition = self.edition
+        if p.chrome_error == "Waiting for the active edition":
+            p.chrome_error = None
+        edition_change, self.edition_change = self.edition_change, False
+        changed = first or old_key != self.key() or old_sink != self.sink or old_displays != self.displays
         if changed or edition_change:
             if self.edition not in self.edition_records:
                 self.edition_records[self.edition] = TitleChoices(p.preferences.path.parent, self.key())
@@ -166,7 +184,7 @@ class TitleControls:
     def track(self, kind, value):
         p = self.player
         selected = source_index(kind, int(value), p.mpv.get("track-list", []), p.decision,
-                                p.mode == "direct", p.split_audio_group, p.subtitle if p.sidecar else None)
+                                p.mode == "direct", p.split_audio_group, self.attachments)
         rows = p.decision.get("audio" if kind == "audio" else "subtitles") or []
         track = next((t for t in rows if t.get("index") == selected), None)
         if selected is None or (selected != -1 and not track):
@@ -191,7 +209,7 @@ class TitleControls:
             p.chrome_error = "Wait for playback to start"
             return
         p.chrome_error = None
-        if self.sink != self.current_sink() or self.displays != p.mpv.get("display-names"):
+        if not self.current():
             self.refresh = True
             p.chrome_error = "Output changed · Select again on the new output"
             return

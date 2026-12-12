@@ -139,23 +139,28 @@ def output_menu(native, tracks, default, selected):
     ] + [{"label": "HDR10+", "reason": "No independent metadata selector"}]
 
 
-def source_index(kind, mpv_id, tracks, decision, direct, split_group, sidecar):
+def embedded_ids(kind, tracks, decision):
+    """Map actual local IDs to stream indexes only for one-to-one catalogues."""
+    local = [t.get("id") for t in tracks if t.get("type") == kind and not t.get("external")]
+    sources = decision.get("audio" if kind == "audio" else "subtitles") or []
+    indexes = [t.get("index") for t in sources if t.get("source", "embedded") == "embedded"]
+    if (len(local) != len(indexes) or not all(type(n) is int for n in local + indexes)
+            or len(set(local)) != len(local) or len(set(indexes)) != len(indexes)):
+        return {}
+    return dict(zip(local, indexes))
+
+
+def source_index(kind, mpv_id, tracks, decision, direct, split_group, attachments):
     """Translate a local pick only with a known delivery-to-source mapping."""
     if kind == "sub" and mpv_id == -1:
         return -1
-    local = [t for t in tracks if t.get("type") == kind]
-    selected = next((t for t in local if t.get("id") == mpv_id), None)
+    selected = next((t for t in tracks if t.get("type") == kind and t.get("id") == mpv_id), None)
     if selected is None:
         return None
     if selected.get("external"):
-        return sidecar if kind == "sub" and selected.get("title") == "plurx" else None
+        return attachments.get(mpv_id) if kind == "sub" else None
     if kind == "audio" and split_group:
         return split_group.names.get(selected.get("title"))
-    if not direct:
-        return None
-    embedded = [t for t in local if not t.get("external")]
-    sources = decision.get("audio" if kind == "audio" else "subtitles") or []
-    sources = [t for t in sources if t.get("source", "embedded") == "embedded"]
-    if len(embedded) == len(sources):
-        return sources[embedded.index(selected)].get("index")
+    if direct:
+        return embedded_ids(kind, tracks, decision).get(mpv_id)
     return None

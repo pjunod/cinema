@@ -23,6 +23,7 @@ from .speaker_atmos import SpeakerAtmos
 from .badges import NATIVE_MAPPER, video_facts
 from .cinema import context as cinema_context, display_title
 from .title_controls import TitleControls
+from .title_choices import embedded_ids
 
 PROTOCOL = "plurx-playback-control-v1"
 # How close to the end of what a growing session has produced a seek may land
@@ -506,10 +507,11 @@ class Playback:
         self.mpv.command("observe_property", 1, "pause")
         self.mpv.command("observe_property", 2, "eof-reached")
         self.mpv.command("request_log_messages", "info")
-        try:
-            self.mpv.command("observe_property", 4, "display-names")
-        except MpvError:
-            pass  # Older renderers may not identify the active display.
+        for identifier, name in ((4, "display-names"), (5, "edition")):
+            try:
+                self.mpv.command("observe_property", identifier, name)
+            except MpvError:
+                pass  # Optional observations on older renderers.
         try:
             self.mpv.command("observe_property", 3, NATIVE_TARGET_STATE)
         except MpvError:
@@ -579,24 +581,37 @@ class Playback:
         if self.pending_quality is not None:
             self.pending_quality["loaded"] = True
         self.title.refresh = True
+        self.title.attachments.clear()
         self.select_tracks()
+
+    def select_embedded(self, kind, index):
+        mapping = embedded_ids(kind, self.mpv.get("track-list", []), self.decision)
+        local = next((key for key, source in mapping.items() if source == index), None)
+        if local is None:
+            raise MpvError("Ambiguous embedded track catalogue")
+        self.mpv.set("aid" if kind == "audio" else "sid", local)
 
     def select_tracks(self):
         try:
             if self.sidecar:
-                self.mpv.command("sub-add", self.http.url(self.sidecar), "select", "plurx")
+                # Off changes selection, not attachment. Preserve the source of
+                # each sidecar until the next file load, even across local picks.
+                attached = self.title.attachments
+                local = next((key for key, source in attached.items() if source == self.subtitle), None)
+                if local is None:
+                    self.mpv.command("sub-add", self.http.url(self.sidecar), "select", "plurx")
+                    local = self.mpv.get("sid")
+                    if type(local) is int:
+                        attached[local] = self.subtitle
+                else:
+                    self.mpv.set("sid", local)
                 self.mpv.set("sub-delay", -self.origin_ms / 1000)
             elif self.subtitle == -1:
                 self.mpv.set("sid", "no")
             elif self.mode == "direct" and self.subtitle is not None:
-                embedded = [t["index"] for t in self.decision.get("subtitles") or []
-                            if t.get("source", "embedded") == "embedded"]
-                if self.subtitle in embedded:
-                    self.mpv.set("sid", embedded.index(self.subtitle) + 1)
+                self.select_embedded("sub", self.subtitle)
             if self.mode == "direct" and self.audio is not None:
-                indices = [t.get("index") for t in self.decision.get("audio") or [] if isinstance(t, dict)]
-                if self.audio in indices:
-                    self.mpv.set("aid", indices.index(self.audio) + 1)
+                self.select_embedded("audio", self.audio)
             if self.routes is not None:
                 self.speaker_atmos.follow(self.routes.current)
             self.observe_split_audio()
@@ -604,6 +619,7 @@ class Playback:
             if self.pending_quality:
                 self.settle_quality("Could not keep the selected tracks · Restored previous playback")
                 return
+            self.chrome_error = "Could not match the selected track in this stream"
             self.log(f"track selection failed: {error}")
 
     def start_split_audio_probe(self, url, sid, path, retries=1):
@@ -768,8 +784,9 @@ class Playback:
     def change_quality(self, choice):
         if self.changing:
             return
-        if self.title.edition_change:
-            self.chrome_error = "Wait for the new edition to start"
+        if self.preferences and not self.title.current():
+            self.title.refresh = True
+            self.chrome_error = "Output or edition changed · Select again"
             self.publish_chrome()
             return
         if choice == self.quality:
@@ -913,9 +930,7 @@ class Playback:
             self.retryable = False
             self.chrome_error = None
             if self.preferences and pending.get("updates"):
-                if (self.title.sink == self.title.current_sink()
-                        and self.title.displays == self.mpv.get("display-names")
-                        and pending["scope"] == self.title.key()):
+                if self.title.current() and pending["scope"] == self.title.key():
                     self.title.save(**pending["updates"])
                 else:
                     self.chrome_error = "Output changed · Choice was not saved"
@@ -1159,7 +1174,7 @@ class Playback:
         if position is None:
             return
         if self.title.editions:
-            if self.title.edition_change:
+            if self.title.edition_change or self.title.edition is None:
                 return
             self.title.save(resume=0 if self.ended else position)
             if self.title.edition != self.title.first_edition:
@@ -1278,7 +1293,7 @@ class Playback:
             # A queued notification can predate a newer successful frame. Read
             # current authoritative state once, instead of trusting its old data.
             self.invalidate_native_target(self.read_native_target_state())
-        elif name == "property-change" and event.get("name") == "display-names":
+        elif name == "property-change" and event.get("name") in ("display-names", "edition"):
             self.title.refresh = True
         elif name == "file-loaded":
             self.on_file_loaded()

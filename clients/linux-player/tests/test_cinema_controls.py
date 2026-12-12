@@ -331,7 +331,10 @@ class CinemaControls(LauncherCase):
         self.advertise_quality()
         self.server.decision.update(method="direct_play", delivery={
             "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
-        self.mpv.props(edition_list=[{}, {}])
+        self.mpv.props(edition_list=[{}, {}], for_load=1,
+                       track_list=[{"type": "audio", "id": 3}, {"type": "audio", "id": 7}])
+        self.mpv.props(edition=0)
+        self.clock.at(5, lambda: self.mpv.props(edition=1))
         key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 1, ["panel"], "speakers")
         TitleChoices(Path(self.config), key).save(resume=147_000, zoom=0.3)
         self.intent_at(4, "cinema-title", "edition:1")
@@ -415,6 +418,60 @@ class CinemaControls(LauncherCase):
         self.assertEqual(self.run_launcher(), 0)
         query = self.server.calls("POST", pattern=r"/decision$")[-1]["query"]
         self.assertEqual((query["audio"], query["subtitle"]), (["1"], ["2"]))
+
+    def test_title_off_reselect_sidecar_then_quality_and_reset(self):
+        self.advertise_quality()
+        self.server.redeem_body.update(subtitle=2)
+        self.mpv.props(sid=14, track_list=[{"type": "sub", "id": 14, "title": "plurx", "external": True}])
+        self.intent_at(4, "cinema-title", "sub:-1")
+        self.clock.at(5, lambda: self.assertEqual(self.saved_choices().values["subtitle"], -1))
+        self.intent_at(6, "cinema-title", "sub:14")
+        self.clock.at(7, lambda: self.assertEqual(self.saved_choices().values["subtitle"]["index"], 2))
+        self.intent_at(8, "cinema-quality", "1080")
+        self.intent_at(13, "cinema-title", "reset:all")
+        self.close_at(19)
+        self.assertEqual(self.run_launcher(), 0)
+        decisions = self.server.calls("POST", pattern=r"/decision$")
+        self.assertEqual([d["query"]["subtitle"] for d in decisions], [["2"], ["2"], ["2"]])
+        self.assertEqual(len(self.playback_commands("sub-add")), 3)
+        self.assertEqual(self.saved_choices().values, {})
+
+    def test_title_direct_restores_real_audio_and_bitmap_ids(self):
+        self.advertise_quality()
+        self.server.redeem_body.update(audio=1, subtitle=3)
+        self.server.decision.update(method="direct_play", delivery={
+            "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
+        self.mpv.props(track_list=[{"type": "audio", "id": 3}, {"type": "audio", "id": 7},
+                                   {"type": "sub", "id": 5}, {"type": "sub", "id": 6}])
+        self.close_at(6)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertIn(["set_property", "aid", 7], self.mpv.commands())
+        self.assertIn(["set_property", "sid", 6], self.mpv.commands())
+
+    def test_title_unknown_edition_never_uses_zero_or_reports_progress(self):
+        self.advertise_quality()
+        self.server.decision.update(method="direct_play", delivery={
+            "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
+        self.mpv.props(edition_list=[{}, {}],
+                       track_list=[{"type": "audio", "id": 3}, {"type": "audio", "id": 7}])
+        self.saved_choices().save(zoom=0.5, resume=31_000)
+        self.close_at(14)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertIsNone(self.chrome()[-1]["edition"])
+        self.assertFalse(self.chrome()[-1]["remember"])
+        self.assertFalse(self.playback_commands("set_property", "video-zoom"))
+        self.assertFalse(self.server.calls("POST", pattern=r"/progress$"))
+        self.assertEqual(self.saved_choices().values["resume"], 31_000)
+
+    def test_title_stale_auto_intent_cannot_erase_previous_display(self):
+        self.advertise_quality()
+        self.saved_choices().save(quality="720")
+        self.clock.at(4, lambda: self.mpv.props(display_names=["projector"]))
+        self.intent_at(5, "cinema-quality", "auto")
+        self.close_at(10)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.saved_quality(), "720")
+        self.assertFalse(self.chrome()[-1]["quality"]["forget"])
 
     def delay_quality_admission(self, **incumbent_props):
         request = Http.request

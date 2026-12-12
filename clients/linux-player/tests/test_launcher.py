@@ -382,6 +382,7 @@ class Redeem(LauncherCase):
 
 class Delivery(LauncherCase):
     def test_direct_play_loads_the_file_with_the_bearer_over_ipc_only(self):
+        self.mpv.props(track_list=[{"type": "audio", "id": 1}, {"type": "audio", "id": 2}])
         self.server.decision = transcode_decision(method="direct_play", delivery={
             "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
         self.mpv.props(time_pos=70.0)
@@ -426,6 +427,7 @@ class PolicyDefaults(LauncherCase):
             "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"}, **extra)
 
     def test_default_audio_is_selected_for_direct_play(self):
+        self.mpv.props(track_list=[{"type": "audio", "id": 1}, {"type": "audio", "id": 2}])
         self.server.redeem_body.update(audio=None, subtitle=None)
         self.direct(audio=[{"index": 0, "default": False}, {"index": 1, "default": True}])
         self.close_at(4)

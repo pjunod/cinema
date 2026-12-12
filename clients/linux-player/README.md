@@ -22,6 +22,41 @@ The package (`debian/`, see below) installs the code under `/usr/lib/plurx-playe
 
 The launcher runs mpv with `--config-dir=$XDG_CONFIG_HOME/plurx-player/mpv` (by default `~/.config/plurx-player/mpv`), so plurx Player has its own optional mpv configuration and never reads the general `~/.config/mpv`: a stray `vo=` or `tone-mapping=` there would silently defeat the closed-form mapping. The directory does not exist by default; an `mpv.conf`, `input.conf` or script placed there applies to plurx Player only. For a qualified renderer that implements them, Dolby Vision options belong there: `dv-brightness=absolute` maps for the panel's real luminance (Dolby's absolute rendering) instead of the default `relative`, which follows the desktop's HDR brightness setting; `dv-cm4-trims=no` / `dv-cm29-trims=no` turn off each family's creative trims. Cinema's bundled on-screen controls work without it (the launcher does not pass `--no-config`). The options the player depends on (`--vo=gpu-next --gpu-api=vulkan --hwdec=auto-safe --target-colorspace-hint=yes`, the IPC socket, `--idle=yes --keep-open=yes`) are on the command line, which mpv applies over any config file. `--ytdl=no` is always passed: the player only opens plurx URLs from an allowed server, and mpv's ytdl hook would otherwise run `yt-dlp` on anything else. mpv also starts without `LD_LIBRARY_PATH`, `LD_PRELOAD` or `LD_AUDIT`, which would otherwise override system library selection or inject code into it (see [Packaging](#packaging)).
 
+## Choices for this title
+
+Quality shows the available encode heights and explains unavailable choices.
+On an active Dolby Vision track, a Cinema renderer exposing `dv-brightness`
+also offers desktop-relative and absolute mapping. Automatic mapping uses
+the renderer configuration. These are local brightness choices. The player
+cannot independently select genuine HDR10+ metadata or switch between
+separate video streams. It makes no claim about the signal received by a TV.
+
+Settings adjusts zoom and audio and subtitle delay. Reset title choices
+returns to automatic quality, configured mapping and delays, and the tracks
+requested at launch or the server defaults. Explicit launch selections,
+including subtitles Off, take precedence over remembered tracks. A changed
+track number can match a unique track with the same programme facts and
+full language tag, including script and region. Without an explicit or saved
+choice, a specific mpv `alang` or `slang` variant such as `pt-BR` or `zh-Hant`
+can select a unique match. Unmapped local tracks are
+session-only. A rejected caption burn during a change keeps the current stream.
+
+Direct files exposing multiple mpv editions list them in Settings. Each cut
+has local resume and track choices. Only the initial edition reports progress
+to the server, whose item progress has no edition key. Stay in direct mode
+to retain edition selection. An HLS playlist does not expose the edition list.
+
+Autoplay stays in `playback.json`. The old global quality is ignored.
+Private records under `titles/` use a hash of the server origin, viewer,
+item, file, edition, mpv display names and PipeWire sink. Rotating stream
+URLs do not change the key. If a required identity is missing, changes last
+only for this session. The key describes reported outputs and cannot detect
+a different physical receiver behind unchanged output names. The initial
+Auto picture establishes the active screen and edition. A saved quality
+or track change can then cause one provisional restart at the current
+position. An unavailable saved quality falls back to Auto. Select Auto to
+forget it.
+
 ## Atmos on the ROG’s built-in speakers
 
 For direct playback, Cinema checks for a prepared object render of the selected
@@ -124,40 +159,9 @@ expected-predecessor check; expiry and sign-out revocation stay unchanged.
 It does not grant library browsing. Autoplay advances at the known film end,
 with the web player's 15-second tolerance. Early stream EOF retains resume
 position and offers Retry instead of marking the title complete or skipping.
-### Choices for this title
-
-Quality shows the available encode heights and explains unavailable choices.
-On an active Dolby Vision track, a Cinema renderer exposing `dv-brightness`
-also offers desktop-relative and absolute mapping. Automatic mapping uses
-the renderer configuration. These are local brightness choices. The player
-cannot independently select genuine HDR10+ metadata or switch between
-separate video streams. It makes no claim about the signal received by a TV.
-
-Settings adjusts zoom and audio and subtitle delay. Reset title choices
-returns to automatic quality, configured mapping and delays, and the tracks
-requested at launch or the server defaults. Explicit launch selections,
-including subtitles Off, take precedence over remembered tracks. A changed
-track number can match a unique track with the same programme facts and
-full language tag, including script and region. Without an explicit or saved
-choice, a specific mpv `alang` or `slang` variant such as `pt-BR` or `zh-Hant`
-can select a unique match. Unmapped local tracks are
-session-only. A rejected caption burn during a change keeps the current stream.
-
-Direct files exposing multiple mpv editions list them in Settings. Each cut
-has local resume and track choices. Only the initial edition reports progress
-to the server, whose item progress has no edition key. Stay in direct mode
-to retain edition selection. An HLS playlist does not expose the edition list.
-
-Autoplay stays in `playback.json`. The old global quality is ignored.
-Private records under `titles/` use a hash of the server origin, viewer,
-item, file, edition, mpv display names and PipeWire sink. Rotating stream
-URLs do not change the key. If a required identity is missing, changes last
-only for this session. The key describes reported outputs and cannot detect
-a different physical receiver behind unchanged output names. The initial
-Auto picture establishes the active screen and edition. A saved quality
-or track change can then cause one provisional restart at the current
-position. An unavailable saved quality falls back to Auto. Select Auto to
-forget it.
+Settings saves autoplay and the selected quality in `playback.json` beside
+`servers.json` only in older releases. Current builds store quality separately
+for each viewer, edition and output. See [Choices for this title](#choices-for-this-title).
 
 Intro/credits markers, browser PiP and watch-and-browse are outside this
 native overlay. An older server can still play, but the overlay explicitly

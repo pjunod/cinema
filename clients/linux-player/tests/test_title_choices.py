@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import support
 from plurx_player.cinema import Preferences
-from plurx_player.title_choices import (TitleChoices, output_menu, quality_menu, resolve_track,
+from plurx_player.title_choices import (TitleChoices, embedded_ids, output_menu, quality_menu, resolve_track,
                                         source_index, title_key, track_ref)
 
 
@@ -60,8 +60,18 @@ class TitlePolicy(unittest.TestCase):
                   {"type": "sub", "id": 10, "external": True, "title": "plurx"}]
         self.assertEqual(source_index("audio", 9, tracks, decision, True, None, None), 1)
         self.assertIsNone(source_index("audio", 9, tracks, decision, False, None, None))
-        self.assertEqual(source_index("sub", 10, tracks, decision, False, None, 2), 2)
-        self.assertEqual(source_index("sub", -1, tracks, decision, False, None, 2), -1)
+        self.assertEqual(source_index("sub", 10, tracks, decision, False, None, {10: 2}), 2)
+        self.assertEqual(source_index("sub", -1, tracks, decision, False, None, {10: 2}), -1)
+
+    def test_ambiguous_direct_catalogue_rejects_positional_guesses(self):
+        tracks = [{"type": "audio", "id": 3}, {"type": "audio", "id": 7},
+                  {"type": "audio", "id": 9, "external": True}]
+        decision = support.transcode_decision()
+        self.assertEqual(embedded_ids("audio", tracks, decision), {3: 0, 7: 1})
+        self.assertEqual(embedded_ids("audio", tracks[:1], decision), {})
+        self.assertEqual(embedded_ids("audio", [tracks[0], tracks[0]], decision), {})
+        self.assertIsNone(source_index("sub", 10, [{"type": "sub", "id": 10, "external": True,
+                                                   "title": "plurx"}], decision, False, None, {}))
 
     def test_unavailable_routes_and_unadvertised_rungs_have_reasons(self):
         tracks = [{"type": "video", "selected": True, "dolby-vision-profile": 7}]
