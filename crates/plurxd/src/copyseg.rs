@@ -3858,6 +3858,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     .await
 }
 
+#[cfg(test)]
 pub(crate) use plurx_core::vod_generation::sanitize_stale_dolby_brand;
 
 /// The end-of-session line `scripts/perf-report` greps.
