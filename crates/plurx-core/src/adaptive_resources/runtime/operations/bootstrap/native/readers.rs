@@ -760,7 +760,7 @@ impl ReaderCell {
 
 fn open_exact(
     directory: &File,
-    name: &CString,
+    name: &std::ffi::CStr,
     expected: &v2::NativeObject,
     expected_len: u64,
 ) -> (Option<File>, io::Result<v2::NativeObject>) {
