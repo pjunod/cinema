@@ -1516,7 +1516,7 @@ test("server guidance sends disabled Live TV features to their current settings"
     assert.doesNotMatch(source, /Settings → Developer|Developer settings|use Developer recovery|Run the Developer readiness check/,
       `${file} must not send an operator to the retired destination`);
   }
-  for (const file of ["http/live_tv.rs", "live_tv.rs"]) {
+  for (const file of ["http/live_tv.rs", "../../plurxd-media-core/src/live_tv.rs"]) {
     const source = fs.readFileSync(path.join(sourceRoot, file), "utf8");
     assert.match(source, /Live TV is disabled[^"\n]*Settings → Live TV/,
       `${file} sends enablement to the Live TV section, where the switch lives`);

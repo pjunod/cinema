@@ -12,6 +12,9 @@ import subprocess
 
 PREFIXES = ('cluster::', 'store::hiqlite')
 EXPECTED_ADDITIONS = {
+    # The daemon forwards its cluster feature to these test-support libraries.
+    'plurxd-playback': {'cluster-integration-tests'},
+    'plurxd-media-core': {'cluster-integration-tests'},
     'plurx-core': {'cluster-read-cost-validation', 'cluster-validation',
                    'hiqlite-contract-tests'},
     'plurxd': {'cluster-integration-tests'},
