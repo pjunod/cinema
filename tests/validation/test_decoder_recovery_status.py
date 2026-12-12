@@ -22,7 +22,7 @@ CORE_TRANSCODE = ROOT / "crates/plurx-core/src/transcode/mod.rs"
 CORE_RECIPE = ROOT / "crates/plurx-core/src/transcode/recipe.rs"
 DAEMON_TRANSCODE = ROOT / "crates/plurxd/src/transcode.rs"
 LIVE_TV = ROOT / "crates/plurxd/src/live_tv.rs"
-DECODER_HEALTH = ROOT / "crates/plurxd/src/decoder_health.rs"
+DECODER_HEALTH = ROOT / "crates/plurxd-media/src/decoder_health.rs"
 PLAYBACK_CONTROL = ROOT / "crates/plurxd-playback/src/playback_control.rs"
 # The module's unit tests live in their own file; the contract reads both.
 PLAYBACK_CONTROL_TESTS = ROOT / "crates/plurxd-playback/src/playback_control/tests.rs"

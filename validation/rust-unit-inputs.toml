@@ -105,6 +105,7 @@ reads = [
     "crates/plurxd-cluster/src/**",
     "crates/plurxd-playback/src/**",
     "crates/plurxd-admission/src/**",
+    "crates/plurxd-media/src/**",
     "crates/plurxd-telemetry/src/**",
 ]
 tests = [
@@ -145,6 +146,7 @@ reads = [
     "crates/plurxd-cluster/src/**",
     "crates/plurxd-playback/src/**",
     "crates/plurxd-admission/src/**",
+    "crates/plurxd-media/src/**",
     "crates/plurxd-telemetry/src/**",
     "crates/plurxd-version/src/**",
     "crates/plurx-pgs/src/**",
@@ -188,6 +190,7 @@ reads = [
     "crates/plurxd-cluster/src/**",
     "crates/plurxd-playback/src/**",
     "crates/plurxd-admission/src/**",
+    "crates/plurxd-media/src/**",
     "crates/plurxd-telemetry/src/**",
     "crates/plurx-core/src/**",
 ]

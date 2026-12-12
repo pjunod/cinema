@@ -463,6 +463,7 @@ class RollingProducerOwnershipInventoryTest(unittest.TestCase):
                 "crates/plurxd-cluster/src",
                 "crates/plurxd-playback/src",
                 "crates/plurxd-admission/src",
+                "crates/plurxd-media/src",
                 "crates/plurxd-telemetry/src",
                 "crates/plurx-core/src/process",
                 "crates/plurx-core/src/scan",

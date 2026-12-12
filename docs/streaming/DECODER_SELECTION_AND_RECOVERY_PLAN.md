@@ -453,7 +453,7 @@ protections and requires an explicit operational decision.
 
 ### 7.1 Own the observer lifecycle with the child
 
-Create `crates/plurxd/src/decoder_health.rs` for the diagnostic grammar,
+Create `crates/plurxd-media/src/decoder_health.rs` for the diagnostic grammar,
 bounded accumulator, and receipt construction. Change the subprocess wrapper
 to return a proposed `ObservedFfmpeg` handle that owns the child, progress
 reader, stderr reader, health accumulator, and final diagnostic completion.

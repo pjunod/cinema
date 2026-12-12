@@ -1433,6 +1433,8 @@ class RepositoryContractTests(unittest.TestCase):
         for path, expected in [
             ("crates/plurxd-playback/src/playback_control.rs", {"plurxd-playback", "plurxd"}),
             ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd-admission", "plurxd"}),
+            ("crates/plurxd-media/src/decoder_health.rs", {"plurxd-media", "plurxd"}),
+            ("tests/playback/decoder-health/diagnostic-contracts.toml", {"plurxd-media", "plurxd"}),
             ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd"}),
             ("crates/plurxd/src/http/mod.rs", {"plurxd"}),
         ]:
