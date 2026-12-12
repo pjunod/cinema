@@ -163,7 +163,9 @@ or closing the rail retires its entire queue.
 
 Each request has 30 seconds. A network failure, a pending Shared result
 (202), a timeout, a capacity refusal or a temporary server error gets one
-retry after four seconds. The wait frees its loading slot. A permanent error
+retry after four seconds. The wait frees its loading slot. Scrolling away
+cancels the timer while preserving the deadline and retry limit for that
+tile until the rail is rebuilt. A permanent error
 such as 404 or an undecodable image leaves the numbered tile in place.
 
 ## Chapter thumbnails (`/api/v1/files/{id}/chapters/{n}/thumb`)

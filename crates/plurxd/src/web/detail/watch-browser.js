@@ -341,7 +341,8 @@ const WATCH_THUMB_LANES=2;
 function watchLoadThumbs(w,rail,file){
   const strip=rail.querySelector(".watch-chapters");
   const generation=AUTH_GENERATION;
-  const pending=new Set(),jobs=new Map();
+  // The rail owns failure history. Visibility owns only the active work.
+  const tiles=new Map(),pending=new Set(),jobs=new Map();
   const small=Reflect.get(navigator,"deviceMemory")<=2;
   let active=0;
   const current=()=>WATCH===w&&w.cancelThumbs===cancel&&generation===AUTH_GENERATION;
@@ -368,9 +369,11 @@ function watchLoadThumbs(w,rail,file){
     }
   }
   async function load(job){
-    const {art,url}=job;
+    const {art,tile}=job;
     const live=()=>current()&&art.isConnected&&jobs.get(art)===job;
     if(!live())return;
+    // A retry spends its slot on dispatch, even if the viewer then scrolls away.
+    if(tile.retryAt)tile.exhausted=true;
     const controller=job.controller=new AbortController();
     // The server can spend 10 s waiting for a permit and 15 s extracting.
     const deadline=setTimeout(()=>controller.abort(),30000);
@@ -379,7 +382,7 @@ function watchLoadThumbs(w,rail,file){
       // Video detail has no mtime. Revalidate even a fresh browser entry
       // against the server's file id, size, mtime and chapter ETag. Shared
       // uses a revision-bound locator and refuses extra query parameters.
-      const response=await fetch(url,{cache:"no-cache",signal:controller.signal,
+      const response=await fetch(tile.url,{cache:"no-cache",signal:controller.signal,
         headers:TOKEN?{authorization:"Bearer "+TOKEN}:{},credentials:"omit",redirect:"error"});
       if(response.status!==200||response.headers.get("content-type")!=="image/jpeg"){
         transient=[202,408,429,500,502,503,504].includes(response.status);
@@ -397,6 +400,8 @@ function watchLoadThumbs(w,rail,file){
         await img.decode();
         if(!live())return;
         controller.signal.throwIfAborted();
+        tile.retryAt=0;
+        tile.exhausted=false;
         job.image=img;
         art.prepend(img);
         return;
@@ -409,21 +414,28 @@ function watchLoadThumbs(w,rail,file){
       job.controller=null;
     }
     if(!live())return;
-    if(transient&&!job.retried){
-      job.retried=true;
-      job.retry=setTimeout(()=>{if(live()){pending.add(job);pump();}},4000);
+    if(transient&&!tile.exhausted){
+      tile.retryAt=performance.now()+4000;
+      schedule(job,4000);
     }else{
+      tile.exhausted=true;
       art.classList.add("watch-art-missing");
       observer?.unobserve(art);
       retire(art);
     }
   }
-  const urls=new Map();
+  function schedule(job,delay){
+    if(delay<=0){pending.add(job);return;}
+    job.retry=setTimeout(()=>{
+      if(current()&&jobs.get(job.art)===job){pending.add(job);pump();}
+    },Math.ceil(delay));
+  }
   function enqueue(art){
-    if(jobs.has(art))return;
-    const job={art,url:urls.get(art)};
+    const tile=tiles.get(art);
+    if(jobs.has(art)||tile.exhausted)return;
+    const job={art,tile};
     jobs.set(art,job);
-    pending.add(job);
+    schedule(job,tile.retryAt-performance.now());
   }
   const observer=typeof IntersectionObserver==="function"?new IntersectionObserver(entries=>{
     if(!current())return;
@@ -435,7 +447,7 @@ function watchLoadThumbs(w,rail,file){
   },{root:strip,rootMargin:small?"0px":"0px 50%"}):null;
   w.cancelThumbs=cancel;
   strip.querySelectorAll(".watch-chapter-art").forEach((art,i)=>{
-    urls.set(art,watchChapterThumbUrl(file,i));
+    tiles.set(art,{url:watchChapterThumbUrl(file,i),retryAt:0,exhausted:false});
     if(observer)observer.observe(art);else enqueue(art);
   });
   pump();

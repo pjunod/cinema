@@ -323,3 +323,34 @@ test("deadline frees a stalled chapter slot and late results cannot paint after 
   assert.equal(await page.evaluate(()=>calls.every(c=>c.signal.aborted)&&calls.length===3),true);
   assert.equal(await page.locator(".watch-chapter-art img").count(),0);
 });
+
+test("scrolling a failed chapter out and back preserves its deadline and retry limit",async t=>{
+  const page=await chapterRail(t,(_,response)=>response.end());
+  await page.clock.install({time:new Date("2026-01-01T00:00:00Z")});
+  await page.clock.pauseAt(new Date("2026-01-01T00:00:01Z"));
+  await page.evaluate(async()=>{
+    window.IntersectionObserver=class{
+      constructor(notify){this.notify=notify;}
+      observe(target){window.visible=value=>this.notify([{target,isIntersecting:value}]);}
+      disconnect(){}
+      unobserve(){}
+    };
+    window.requests=0;
+    window.fetch=async()=>{requests++;return new Response(null,{status:503});};
+    render(1);
+    visible(true);
+  });
+  const scroll=()=>page.evaluate(()=>{visible(false);visible(true);});
+  for(let i=0;i<5;i++){
+    await page.clock.fastForward(500);
+    await scroll();
+  }
+  await page.clock.fastForward(1499);
+  assert.equal(await page.evaluate(()=>requests),1);
+  await page.clock.fastForward(1);
+  assert.equal(await page.evaluate(()=>requests),2);
+  await scroll();
+  await page.clock.fastForward(8000);
+  assert.equal(await page.evaluate(()=>requests),2);
+  assert.equal(await page.locator(".watch-art-missing").count(),1);
+});
