@@ -6,6 +6,19 @@ Dated qualification entries moved out of
 [ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 to keep that ledger within the doc size budget. Append new dated entries here.
 
+## 2026-12-09 Source socket cap
+
+Each Source input now accepts at most 32 sockets, with a listen backlog of
+32. A slot is reserved before `accept` and released when the accepted socket
+drops, so excess connections wait in the kernel backlog without HTTP tasks.
+HTTP reuse is unchanged and no idle deadline was added (decision A-1CC3BBFC).
+Real FFmpeg used at most three live sockets per input (two for one input and
+three for two inputs during a seek). On the uncapped broker, FFmpeg also
+finished while a harness held 32 extra idle sockets open. Tests cover slot lifetime, a queued Range that progresses once a
+slot frees, and shutdown with idle, partial and queued peers. Mac
+qualification also covered real FFmpeg H1/H2 and split finite playback.
+Linux qualification and the aggregate legacy memory charge remain open.
+
 ## 2026-11-29 landing and remaining qualification
 
 PR #1248 landed on main as `f85911a8a9f94aafc875f4d2bc2409e383b43db9`.
