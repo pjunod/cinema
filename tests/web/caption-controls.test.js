@@ -108,3 +108,96 @@ test("auth and subtitle-selection changes fence late Use responses",async()=>{
     const h=harness(),state=useState(h);let finish;h.ctx.respond=()=>new Promise(resolve=>finish=resolve);const use=h.ctx.textTranslationUse();await settle();h.ctx.PLAYER.fileId="42";finish(response(decision()));await use;assert.deepEqual(h.selected,[]);assert.equal(h.ctx.PLAYER.curSub,-1);assert.equal(state.using,false);
   }
 });
+
+function externalTimingHarness(){
+  const {ctx}=harness(),player=ctx.PLAYER,video=ctx.document.getElementById("video");
+  const track={index:2,source:"downloaded",downloaded_subtitle_id:"provider:71",native:true};
+  player.subs=[track];player.curSub=2;player.offset=10;player.captionIntentSerial=1;
+  const vtt="WEBVTT\n\nfirst\n00:00:05.000 --> 00:00:06.000\nOpening\n\nsecond\n00:00:20.000 --> 00:00:23.000 align:start\nStay --> here\n";
+  vm.runInContext(fs.readFileSync(path.join(WEB,"core/diagnostics-hash.js"),"utf8"),ctx);
+  const vtt_sha256=require("node:crypto").createHash("sha256").update(vtt).digest("hex");
+  const fit={track_id:"provider:71",audio_index:0,vtt_sha256,rate:1.04,offset_ms:1500,confidence:0.91};
+  const notices=[];
+  ctx.api=async url=>{
+    assert.match(url,/subtitles\/2\/timing\?track_id=provider%3A71&sync_audio_index=0&original_dialogue=true$/);
+    return fit;
+  };
+  ctx.fetch=async url=>{
+    assert.match(url,/subs\/stored\.vtt\?track_id=provider%3A71/);
+    return new Response(vtt);
+  };
+  ctx.tok=x=>x;ctx.toast=message=>notices.push(message);ctx.closeMenu=()=>{};
+  ctx.nativeHlsSubtitleOrdinal=p=>p.preplay?.subtitleTrackId===track.downloaded_subtitle_id?-1:0;
+  video.textTracks=[];
+  video.addTextTrack=()=>{
+    const t={mode:"disabled",cues:[],addCue(cue){this.cues.push(cue);},removeCue(cue){this.cues.splice(this.cues.indexOf(cue),1);}};
+    video.textTracks.push(t);return t;
+  };
+  ctx.window.VTTCue=class{constructor(start,end,text){Object.assign(this,{start,end,text});}};
+  return {ctx,player,video,fit,track,notices,vtt};
+}
+
+test("external speech timing scales both endpoints before seek offset and keeps manual trim on undo",async()=>{
+  const {ctx,player,video,vtt}=externalTimingHarness();
+  assert.match(ctx.captionActionsMenu(),/Match speech/);
+  assert.match(ctx.scaleSubtitleClock(vtt,1.04),/second\n00:00:20.800 --> 00:00:23.920 align:start\nStay --> here/);
+  await ctx.changeExternalTiming("match");
+  const cues=video._vsubs.cues;
+  assert.equal(cues.length,1);
+  assert.ok(Math.abs(cues[0].start-12.3)<1e-6);
+  assert.ok(Math.abs(cues[0].end-15.42)<1e-6);
+  assert.match(ctx.externalTimingMenu(player),/91% matched/);
+  await ctx.changeExternalTiming(-250);
+  assert.ok(Math.abs(cues[0].start-12.05)<1e-6);
+  await ctx.changeExternalTiming("undo");
+  assert.equal(cues[0].start,9.75);
+  player.offset=2;
+  await ctx.attachPlaybackSubtitle(video,player,2);
+  assert.equal(cues[0].start,2.75);
+  await ctx.changeExternalTiming("reset");
+  assert.equal(cues[0].start,3);
+  assert.equal(player.preplay.subtitleTiming,undefined);
+  assert.equal(video.textTracks.length,1);
+});
+
+test("late or refused speech previews leave the current selection and manual trim untouched",async()=>{
+  for(const switchOwner of [
+    h=>h.player.curSub=-1,h=>h.player.mediaAttachment={},h=>h.player.captionIntentSerial++,
+    h=>h.ctx.AUTH_GENERATION++,h=>h.player.mediaAttachment.audioOrdinal=1,h=>h.ctx.PLAYER=null,
+    h=>h.player.subs=[],h=>h.fit.confidence=0.4,h=>h.fit.rate=Infinity,h=>h.fit.track_id="provider:88"
+  ]){
+    const h=externalTimingHarness();
+    await h.ctx.changeExternalTiming(250);
+    const prior=h.player.preplay.subtitleTiming;
+    const pending=h.ctx.changeExternalTiming("match");
+    switchOwner(h);
+    await pending;
+    assert.equal(h.player.preplay.subtitleTiming,prior);
+    assert.equal(h.video._vsubs.cues[0].start,10.25);
+  }
+});
+
+test("manual timing supersedes an outstanding match and survives a failed fetch",async()=>{
+  const {ctx,player,fit,video}=externalTimingHarness();
+  let reply;
+  ctx.api=()=>new Promise(resolve=>{reply=resolve;});
+  const pending=ctx.changeExternalTiming("match");
+  await ctx.changeExternalTiming(250);
+  reply(fit);await pending;
+  ctx.fetch=async()=>new Response("",{status:404});
+  await ctx.changeExternalTiming(-250);
+  assert.equal(video._vsubs.cues[0].start,10.25);
+  assert.equal(player.preplay.subtitleTiming.delayMs,250);
+});
+
+test("replacing the contents of a provider track invalidates its speech fit",async()=>{
+  const {ctx,player,video,vtt}=externalTimingHarness();
+  await ctx.changeExternalTiming("match");
+  assert.ok(player.preplay.subtitleTiming.match);
+  ctx.fetch=async()=>new Response(vtt.replace("Stay","Replacement"));
+  await ctx.attachPlaybackSubtitle(video,player,2);
+  assert.equal(player.preplay.subtitleTiming,undefined);
+  assert.equal(video._vsubs.cues[0].start,10);
+  await ctx.changeExternalTiming("match");
+  assert.equal(player.preplay.subtitleTiming,undefined);
+});

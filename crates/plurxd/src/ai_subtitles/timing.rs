@@ -10,11 +10,15 @@ use crate::{
     state::AppState,
 };
 
+mod external;
+
 const LIMIT_MS: i64 = 15_000;
 
 #[derive(Deserialize)]
 pub(crate) struct Track {
     track_id: String,
+    sync_audio_index: Option<i64>,
+    original_dialogue: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -61,11 +65,26 @@ pub(crate) async fn get(
     State(state): State<AppState>,
     Path((id, index)): Path<(i64, i64)>,
     Query(track): Query<Track>,
-) -> Result<Json<Timing>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Some(audio_index) = track.sync_audio_index {
+        if track.original_dialogue != Some(true) {
+            return Err(ApiError::BadRequest(
+                "Confirm original dialogue before matching".into(),
+            ));
+        }
+        let file = state
+            .store
+            .get_file(id)
+            .await?
+            .ok_or(ApiError::NotFound("file"))?;
+        return external::preview(file, index, track.track_id, audio_index)
+            .await
+            .map(Json);
+    }
     let key = validate(&state, id, index, track).await?;
-    Ok(Json(Timing {
-        offset_ms: read(&state, &key).await?,
-    }))
+    Ok(Json(
+        serde_json::json!({"offset_ms": read(&state, &key).await?}),
+    ))
 }
 
 pub(crate) async fn put(

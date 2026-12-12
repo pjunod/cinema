@@ -144,7 +144,7 @@ async function setSub(index){
 // Apply an existing subtitle choice to its current media element. A stream
 // handoff or offset change needs fresh rendition/track state without issuing
 // a viewer command that would supersede the handoff's reserved recipe.
-async function attachPlaybackSubtitle(v,me,index){
+async function attachPlaybackSubtitle(v,me,index,loadedVtt=null){
   if(!v||!me||PLAYER!==me||me.curSub!==index||document.getElementById("video")!==v) return;
   const captionSerial=me.captionIntentSerial;
   const attachment=me.mediaAttachment,auth=typeof AUTH_GENERATION==="undefined"?null:AUTH_GENERATION;
@@ -155,8 +155,11 @@ async function attachPlaybackSubtitle(v,me,index){
   me._subOff=off;                       // set before awaiting: stops pbTick re-firing
   const s=(me.subs||[]).find(x=>x.index===index);
   const timing=me.preplay?.subtitleTiming;
-  const delayMs=timing&&auth!=null&&timing.auth===auth&&String(timing.fileId)===String(me.fileId)
-    &&timing.trackId===s?.downloaded_subtitle_id?timing.delayMs:0;
+  const applies=timing&&auth!=null&&timing.auth===auth&&String(timing.fileId)===String(me.fileId)
+    &&timing.trackId===s?.downloaded_subtitle_id
+    &&(!timing.external||timing.audioIndex===translationAttachedAudioOrdinal(me));
+  const delayMs=applies?timing.delayMs:0;
+  const rate=applies&&timing.external?timing.rate:1;
   const nativeOrdinal=nativeHlsSubtitleOrdinal(me,index);
   if(me.sessionId&&nativeOrdinal>=0){
     if(me.hls){
@@ -185,7 +188,7 @@ async function attachPlaybackSubtitle(v,me,index){
     }
     return;
   }
-  if(!off&&!delayMs){
+  if(!off&&!delayMs&&rate===1){
     const tr=document.createElement("track");
     tr.kind="subtitles"; tr.dataset.idx=index; tr.label=subLabelFor(s,index); tr.srclang=(s&&s.language)||"und";
     tr.src=subUrl(index);
@@ -194,17 +197,27 @@ async function attachPlaybackSubtitle(v,me,index){
     setTimeout(()=>{ if(PLAYER===me && me.curSub===index && me.captionIntentSerial===captionSerial && me.mediaAttachment===attachment && document.getElementById("video")===v && (auth==null||auth===AUTH_GENERATION) && tr.track) tr.track.mode="showing"; },30);
     return;
   }
-  let text;
-  try{
+  let text=loadedVtt;
+  let changed=false;
+  if(text==null)try{
     const r=await fetch(subUrl(index));
     if(!r.ok) throw new Error("HTTP "+r.status);
     text=await r.text();
+    if(applies&&timing.external&&timing.match){
+      changed=await externalTimingDigest(text)!==timing.match.vtt_sha256;
+    }
   }catch(err){
     if(PLAYER===me && me.curSub===index && me.captionIntentSerial===captionSerial) toast("Couldn't load that subtitle track");
     return;
   }
   if(PLAYER!==me || document.getElementById("video")!==v || me.curSub!==index || me.captionIntentSerial!==captionSerial || me.mediaAttachment!==attachment || (auth!=null&&auth!==AUTH_GENERATION) || (me.offset||0)!==off) return;  // switched away mid-fetch
-  renderPlaybackVtt(v,text,off-delayMs/1000);
+  if(me.preplay?.subtitleTiming!==timing)return;
+  if(changed){
+    delete me.preplay.subtitleTiming;
+    toast("Subtitles changed. Original timing restored.");
+    return renderPlaybackVtt(v,text,off);
+  }
+  renderPlaybackVtt(v,rate===1?text:scaleSubtitleClock(text,rate),off-delayMs/1000);
 }
 function renderPlaybackVtt(v,text,off){
   const Cue=window.VTTCue||window.TextTrackCue;
@@ -372,3 +385,101 @@ async function switchAudio(idx){
   await reopen();
 }
 
+
+// External timing belongs to one playback. The provider ID survives a
+// catalog reorder and the attached audio ordinal scopes the speech clock.
+function externalTimingTrack(player){
+  const track=player?.subs?.find(s=>s.index===player.curSub);
+  return track&&!track.ai&&track.source==="downloaded"&&track.downloaded_subtitle_id?.startsWith("provider:")
+    &&player.burnedSub==null&&playbackFileContextForPlayer(player).source_ref.kind==="local"?track:null;
+}
+function externalTimingCurrent(player,track){
+  const state=player.preplay?.subtitleTiming;
+  return state?.external&&state.auth===AUTH_GENERATION&&state.fileId===String(player.fileId)
+    &&state.trackId===track.downloaded_subtitle_id&&state.audioIndex===translationAttachedAudioOrdinal(player)?state:null;
+}
+function externalTimingMenu(player){
+  const track=externalTimingTrack(player);
+  if(!track)return "";
+  const current=externalTimingCurrent(player,track);
+  const audio=translationAttachedAudioOrdinal(player);
+  const automatic=audio!=null&&audio>=0&&!track.forced;
+  return `<div class="amsec">Subtitle timing · this playback</div>
+    ${current?`<div class="menunote">${current.delayMs} ms · ${current.rate.toFixed(5)}×${current.match?` · ${Math.round(current.match.confidence*100)}% matched`:""}</div>`:""}
+    ${automatic?`<button type="button" onclick="changeExternalTiming('match')">Match speech<small>I’m listening to the original dialogue</small></button>`:""}
+    <button type="button" onclick="changeExternalTiming(-250)">Earlier by 250 ms</button>
+    <button type="button" onclick="changeExternalTiming(250)">Later by 250 ms</button>
+    ${current?.match?`<button type="button" onclick="changeExternalTiming('undo')">Undo speech match</button>`:""}
+    ${current?`<button type="button" onclick="changeExternalTiming('reset')">Restore original timing</button>`:""}`;
+}
+
+async function externalTimingDigest(text){
+  const hash=await cinemaDiagnosticSHA256(new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(hash),byte=>byte.toString(16).padStart(2,"0")).join("");
+}
+
+const EXTERNAL_TIMING_REQUESTS=new WeakMap();
+async function changeExternalTiming(action){
+  const player=PLAYER,track=externalTimingTrack(player),video=document.getElementById("video");
+  if(!track||!video||!player.mediaAttachment)return;
+  const audioIndex=translationAttachedAudioOrdinal(player),trackId=track.downloaded_subtitle_id;
+  const auth=AUTH_GENERATION,fileId=String(player.fileId),attachment=player.mediaAttachment,serial=player.captionIntentSerial;
+  const request={};
+  EXTERNAL_TIMING_REQUESTS.set(player,request);
+  const current=()=>PLAYER===player&&EXTERNAL_TIMING_REQUESTS.get(player)===request
+    &&auth===AUTH_GENERATION&&document.getElementById("video")===video&&String(player.fileId)===fileId
+    &&player.mediaAttachment===attachment&&player.captionIntentSerial===serial
+    &&externalTimingTrack(player)===track&&translationAttachedAudioOrdinal(player)===audioIndex;
+  closeMenu();
+  const before=externalTimingCurrent(player,track);
+  let match=before?.match,manualMs=before?.manualMs||0;
+  try{
+    if(action==="match"){
+      if(track.forced||audioIndex==null||audioIndex<0)return;
+      match=await api(playbackFileApiPath(playbackFileContextForPlayer(player),`subtitles/${track.index}/timing`,
+        {track_id:trackId,sync_audio_index:audioIndex,original_dialogue:true}));
+      if(!current())return;
+      if(match?.track_id!==trackId||match.audio_index!==audioIndex||!Number.isSafeInteger(match.offset_ms)
+        ||Math.abs(match.offset_ms)>15000||!Number.isFinite(match.rate)||match.rate<0.95||match.rate>1.05
+        ||!Number.isFinite(match.confidence)||match.confidence<0.8||match.confidence>1)
+        throw Error("No confident match for this audio.");
+    }else if(action==="undo")match=null;
+    else if(action==="reset"){match=null;manualMs=0;}
+    else if(action===250||action===-250)manualMs=Math.max(-15000,Math.min(15000,manualMs+action));
+    else return;
+    // Fetch before changing the active selection. A network failure leaves
+    // the current subtitles attached, with their former timing.
+    const response=await fetch(subUrl(track.index,track));
+    if(!response.ok)throw Error("Could not load the external subtitles.");
+    const text=await response.text();
+    if(match&&await externalTimingDigest(text)!==match.vtt_sha256)
+      throw Error("Subtitles changed. Match the current track again.");
+    if(!current())return;
+    if(!/^\uFEFF?WEBVTT(?:[ \t][^\r\n]*)?(?:\r?\n|$)/.test(text))throw Error("Invalid subtitle track.");
+    const delayMs=(match?.offset_ms||0)+manualMs,rate=match?.rate||1;
+    rememberPlaybackSelection("subtitle",track.index);
+    if(match||manualMs)player.preplay.subtitleTiming={external:true,auth,fileId,trackId,audioIndex,manualMs,match,delayMs,rate};
+    else delete player.preplay.subtitleTiming;
+    if(player.hls)player.hls.subtitleTrack=-1;
+    await attachPlaybackSubtitle(video,player,track.index,text);
+    if(current())toast(match?`Speech match ${Math.round(match.confidence*100)}% · ${delayMs} ms · ${rate.toFixed(5)}×`:`Subtitle timing ${delayMs} ms`);
+  }catch(error){if(current())toast(error.message);}
+}
+
+// Scale both cue boundaries in file time before applying the player's
+// seek origin and manual delay. Leave IDs, settings and payload untouched.
+function scaleSubtitleClock(vtt,rate){
+  const stamp=source=>{
+    const ms=Math.round(vttTime(source)*rate*1000);
+    const pad=n=>String(n).padStart(2,"0");
+    return `${pad(Math.floor(ms/3600000))}:${pad(Math.floor(ms/60000)%60)}:${pad(Math.floor(ms/1000)%60)}.${String(ms%1000).padStart(3,"0")}`;
+  };
+  return vtt.replace(/\r\n?/g,"\n").split("\n\n").map(block=>{
+    const lines=block.split("\n");
+    if(/^(WEBVTT|NOTE|STYLE|REGION)(\s|$)/.test(lines[0]))return block;
+    const i=lines[0].includes("-->")?0:1;
+    if(lines[i])lines[i]=lines[i].replace(/^((?:\d+:)?\d{2}:\d{2}\.\d{3})([ \t]+-->[ \t]+)((?:\d+:)?\d{2}:\d{2}\.\d{3})/,
+      (_,start,arrow,end)=>stamp(start)+arrow+stamp(end));
+    return lines.join("\n");
+  }).join("\n\n");
+}
