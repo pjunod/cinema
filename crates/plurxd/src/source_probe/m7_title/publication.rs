@@ -120,7 +120,7 @@ impl FittedPublication {
         {
             return Err("fitted index lacks its canonical source proof".into());
         }
-        let policy = crate::vodserve::m7_copy_policy(index.timescale);
+        let policy = crate::m7_copy::shipped_policy(index.timescale);
         let plan = segplan::plan_copy(
             &index,
             &policy,
@@ -303,7 +303,7 @@ impl FittedPublication {
             None
         } else {
             Some(
-                crate::vodserve::m7_copy_landing_clock(
+                crate::m7_copy::m7_copy_landing_clock(
                     &args,
                     program.clone(),
                     runtime_cache.clone(),
@@ -374,7 +374,7 @@ impl FittedPublication {
         let mut source = tokio::fs::File::open(&pipe)
             .await
             .map_err(|e| e.to_string())?;
-        let (consumed, init) = crate::vodserve::m7_read_muxer_init(&mut source, MAX_INIT_BYTES)
+        let (consumed, init) = crate::m7_copy::read_muxer_init_bounded(&mut source, MAX_INIT_BYTES)
             .await
             .map_err(|e| e.to_string())?;
         let identity = InitIdentity::establish(&init, self.index.promotion.clone())
@@ -872,7 +872,7 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "-an"), "{args:?}");
         assert!(!args.iter().any(|arg| arg == "-c:a"), "{args:?}");
         assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
-        assert!(crate::vodserve::m7_copy_landing_clock(
+        assert!(crate::m7_copy::m7_copy_landing_clock(
             &args,
             "/bundle/ffmpeg".into(),
             "/owned/runtime".into(),

@@ -4342,14 +4342,10 @@ async fn resolve_plan_for_principal_with_local_evidence(
             Some(previous) => state.transcode.refit_platform_for_session(previous).await,
             None => None,
         };
-        crate::dv_refit_serving::pin_for_session(
-            state.store.as_ref(),
-            file,
-            &mut request,
-            platform,
-        )
-        .await
-        .map_err(ApiError::Internal)?;
+        request
+            .pin_dv_refit(state.store.as_ref(), file, platform)
+            .await
+            .map_err(ApiError::Internal)?;
     }
     if !passive_compatibility
         && matches!(
@@ -6015,7 +6011,7 @@ async fn create_with_purpose_attempt(
                 }
                 crate::playstart::note_create_owner(&route.owner_node_id);
                 crate::playstart::note_replayed_create(
-                    &state,
+                    state.playstart_deps(),
                     &user,
                     id,
                     &request_claim_id,
@@ -6124,7 +6120,7 @@ async fn create_with_purpose_attempt(
                     }
                     crate::playstart::note_create_owner(&route.owner_node_id);
                     crate::playstart::note_replayed_create(
-                        &state,
+                        state.playstart_deps(),
                         &user,
                         id,
                         &request_claim_id,
@@ -8079,7 +8075,7 @@ async fn create_with_purpose_attempt(
             .start_attempts
             .tag_session(user.id, id, &tag, Instant::now());
         crate::playstart::note_playback_started(
-            &state,
+            state.playstart_deps(),
             user.id,
             &user.username,
             id,

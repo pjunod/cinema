@@ -278,20 +278,18 @@ pub(crate) async fn start(
                     .clone()
                     .ok_or_else(|| ApiError::Internal("Missing subtitle language".into()))?;
                 let response = crate::subtitle_text_translation::api::create(
-                    AuthUser(user.clone()),
-                    State(state.clone()),
-                    Path((file.id, intent.track_index)),
-                    Json(
-                        crate::subtitle_text_translation::api::CreateRequest::ai_start(
-                            intent.id.clone(),
-                            &file,
-                            language,
-                            intent.text_input_sha256.clone(),
-                        ),
+                    &state,
+                    &user,
+                    file.id,
+                    intent.track_index,
+                    crate::subtitle_text_translation::api::CreateRequest::ai_start(
+                        intent.id.clone(),
+                        &file,
+                        language,
+                        intent.text_input_sha256.clone(),
                     ),
                 )
-                .await?
-                .0;
+                .await?;
                 response["job_id"]
                     .as_str()
                     .ok_or_else(|| ApiError::Internal("Missing text translation job".into()))?
@@ -581,13 +579,7 @@ async fn operation(
             )
         }
         IntentRoute::Text => {
-            let row = crate::subtitle_text_translation::api::job(
-                AuthUser(user.clone()),
-                State(state.clone()),
-                Path(producer()?.to_owned()),
-            )
-            .await?
-            .0;
+            let row = crate::subtitle_text_translation::api::job(state, producer()?).await?;
             let track = row["result"]["downloaded_subtitle_id"]
                 .as_str()
                 .and_then(|id| stored_track(file, id));

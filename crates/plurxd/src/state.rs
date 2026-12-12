@@ -824,6 +824,17 @@ impl AppState {
         self.transcode.reconcile_source_direct_tasks();
     }
 
+    pub(crate) fn playstart_deps(&self) -> crate::playstart::PlaystartDeps {
+        crate::playstart::PlaystartDeps {
+            store: Arc::clone(&self.store),
+            node_id: self.node_id.clone(),
+            start_attempts: Arc::clone(&self.start_attempts),
+            starts: Arc::clone(&self.starts),
+            direct_plays: Arc::clone(&self.direct_plays),
+            trakt: Arc::clone(&self.trakt),
+        }
+    }
+
     /// Whether PGS subtitle tracks are served through the `pgs-v1` overlay.
     ///
     /// Read at the request boundary rather than latched at boot, so an

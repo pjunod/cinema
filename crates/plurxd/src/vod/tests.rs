@@ -1,3 +1,7 @@
+use crate::m7_copy::{
+    copy_landing_probe, first_packet_time, measure_landing, read_muxer_init_bounded,
+};
+
 include!("tests/chunk_01.rs");
 include!("tests/chunk_02.rs");
 include!("tests/chunk_03.rs");

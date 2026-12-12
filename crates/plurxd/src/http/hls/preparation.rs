@@ -2566,13 +2566,9 @@ pub(super) async fn process_preparation_candidate(
         successor_owner
     };
     if let Some(successor_owner) = successor_owner {
-        if let Err(reason) = crate::dv_refit_serving::pin_for_session(
-            state.store.as_ref(),
-            source,
-            &mut candidate,
-            Some(platform),
-        )
-        .await
+        if let Err(reason) = candidate
+            .pin_dv_refit(state.store.as_ref(), source, Some(platform))
+            .await
         {
             tracing::warn!(target: "plurxd::http::hls", %reason, "prepared successor could not resolve its F+ fit");
             PreparationStageOutcome::refused(

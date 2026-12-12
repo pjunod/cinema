@@ -1,4 +1,5 @@
 use super::*;
+use crate::m7_copy::read_muxer_head_bounded;
 
 /// Handoff §5's regenerate-and-verify: spawn the generation child at entry 0,
 /// read its pipe only to the muxer init, kill the child, and answer the
@@ -276,94 +277,6 @@ async fn read_regenerated_head(
             }
         })?;
     Ok(muxer)
-}
-
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
-pub(super) async fn read_muxer_init_bounded<R: AsyncRead + Unpin>(
-    src: &mut R,
-    max_bytes: usize,
-) -> io::Result<(Vec<u8>, Init)> {
-    read_muxer_head_bounded(src, max_bytes, None).await
-}
-
-async fn read_muxer_head_bounded<R: AsyncRead + Unpin>(
-    src: &mut R,
-    max_bytes: usize,
-    copied: Option<(plurx_core::transcode::VodSourceAudio, SegmentPlan)>,
-) -> io::Result<(Vec<u8>, Init)> {
-    let mut consumed = Vec::new();
-    let mut reader = FragmentReader::new();
-    if copied.is_some() {
-        reader.reject_reinitialization();
-    }
-    let mut copied = copied;
-    let mut copied_head = None;
-    let mut buf = vec![0u8; (256 * 1024).min(max_bytes.max(1))];
-    loop {
-        let remaining = max_bytes.saturating_sub(consumed.len());
-        if remaining == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                "the pipe did not emit its init within the byte limit",
-            ));
-        }
-        let take = buf.len().min(remaining);
-        let n = src.read(&mut buf[..take]).await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "the pipe ended before its moov arrived",
-            ));
-        }
-        let needed = consumed.len() + n;
-        if needed > consumed.capacity() {
-            let capacity = consumed
-                .capacity()
-                .saturating_mul(2)
-                .max(needed)
-                .min(max_bytes);
-            consumed
-                .try_reserve_exact(capacity - consumed.len())
-                .map_err(io::Error::other)?;
-        }
-        consumed.extend_from_slice(&buf[..n]);
-        reader.push(&buf[..n]);
-        loop {
-            match reader.next_unit() {
-                Ok(Some(Unit::Init(mut init))) => {
-                    sanitize_stale_dolby_brand(&mut init);
-                    if let Some((source, plan)) = copied.take() {
-                        let segmenter = plurx_core::fmp4::PlannedAudioSegmenter::with_source_copy(
-                            init.clone(),
-                            plan,
-                            0,
-                            Some(source),
-                        )
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                        copied_head = Some((init, segmenter));
-                    } else {
-                        return Ok((consumed, init));
-                    }
-                }
-                Ok(Some(Unit::Fragment(fragment))) => {
-                    if let Some((init, mut segmenter)) = copied_head.take() {
-                        segmenter
-                            .push(fragment)
-                            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                        return Ok((consumed, init));
-                    }
-                }
-                Ok(Some(_)) => continue,
-                Ok(None) => break,
-                Err(error) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("parsing the generation's pipe: {error}"),
-                    ));
-                }
-            }
-        }
-    }
 }
 
 /// Read a generation's pipe up to (and through) its muxer init, keeping every

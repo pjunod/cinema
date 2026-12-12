@@ -9,7 +9,7 @@ pub(crate) mod text;
 mod tokenizer;
 mod weights;
 
-use crate::{http::error::ApiError, state::AppState};
+use crate::{api_error::ApiError, state::AppState};
 use plurx_core::{
     domain::MediaFile,
     fs_secure::{local_file_identity, FileIdentity},

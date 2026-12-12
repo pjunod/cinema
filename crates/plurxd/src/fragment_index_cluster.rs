@@ -436,6 +436,22 @@ impl SourceFence {
     }
 }
 
+/// Close the worker's final parent descriptor before publishing a settlement.
+/// Child and pipe joins have already completed; returned evidence is data only.
+pub(crate) fn close_source_before_settlement(source: SourceFence, record: impl FnOnce(bool)) {
+    #[cfg(all(test, unix))]
+    let fd = {
+        use std::os::fd::AsRawFd;
+        source.handle.as_raw_fd()
+    };
+    drop(source);
+    #[cfg(all(test, unix))]
+    let closed = unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1;
+    #[cfg(not(all(test, unix)))]
+    let closed = true;
+    record(closed);
+}
+
 /// The awaitable source checks for a fence that may not be held, so
 /// `Option` call sites read like the `is_some_and`/`is_none_or` they replace
 /// while still awaiting [`SourceFence::unchanged`] on the media pool.

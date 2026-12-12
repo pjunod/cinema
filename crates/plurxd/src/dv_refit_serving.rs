@@ -219,22 +219,14 @@ pub(crate) async fn session_digest(
 /// Resolve the fitted table only from the predecessor's accepted typed
 /// control platform. An initial create with no such control stays on v1;
 /// the next session boundary can pin the current fit.
-pub(crate) async fn pin_for_session(
+pub(crate) async fn session_digest_for_platform(
     store: &dyn Store,
     file: &MediaFile,
-    request: &mut crate::transcode::SessionRequest,
+    converts: bool,
     platform: Option<ClientPlatform>,
-) -> Result<(), String> {
-    let converts = matches!(
-        request.kind,
-        crate::transcode::SessionKind::Copy {
-            convert_dolby_vision: true,
-            ..
-        }
-    );
+) -> Result<Option<String>, String> {
     let Some(platform) = platform.filter(|_| converts) else {
-        request.dv_refit_digest = None;
-        return Ok(());
+        return Ok(None);
     };
     let key = setting_key(platform);
     let settings = store
@@ -242,10 +234,9 @@ pub(crate) async fn pin_for_session(
         .await
         .map_err(|error| error.to_string())?;
     let enabled = enabled_in(&settings, platform);
-    request.dv_refit_digest = session_digest(store, file, converts, enabled)
+    Ok(session_digest(store, file, converts, enabled)
         .await?
-        .map(digest_hex);
-    Ok(())
+        .map(digest_hex))
 }
 
 /// The copy options and pinned table a VOD rendition serves for a session

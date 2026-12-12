@@ -1,6 +1,7 @@
 //! Actual registered producer associations retained by private Source viewers.
 //! This barrier never releases SQL capacity or certifies downstream HTTP bodies.
 use crate::prodrun::ProducerRegistration;
+use crate::source_input::{SourcePublication, SourcePublicationGuard};
 use plurx_core::sharing_source_sessions::SourceDispatchAssignment;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use tokio::sync::Notify;
@@ -57,6 +58,17 @@ impl SourceObserverPublication {
         Some(publish_into(&ledger, self.epoch, observer))
     }
 }
+impl SourcePublicationGuard for SourceObserverPublication {
+    #[cfg(target_os = "linux")]
+    fn republish(
+        &self,
+        observer: crate::source_custody::SourceObserver,
+    ) -> Option<crate::source_input::RepublishedObserver> {
+        let (publication, update) = SourceObserverPublication::republish(self, observer)?;
+        Some((Box::new(publication), Box::pin(update)))
+    }
+}
+
 impl Drop for SourceObserverPublication {
     fn drop(&mut self) {
         let Some(ledger) = self.ledger.upgrade() else {
@@ -142,6 +154,21 @@ pub(crate) struct SourceProducerAssociationsSettled {
 impl SourceProducerAssociationsSettled {
     pub(crate) fn matches(&self, assignment: &SourceDispatchAssignment) -> bool {
         self.assignment.same_identity(assignment)
+    }
+}
+
+impl SourcePublication for SourceRenditionOwners {
+    fn publish_source_observer(
+        &self,
+        epoch: u64,
+        observer: crate::source_custody::SourceObserver,
+    ) -> (
+        Box<dyn SourcePublicationGuard>,
+        impl std::future::Future<Output = Result<(), String>> + Send + 'static,
+    ) {
+        let (publication, update) =
+            SourceRenditionOwners::publish_source_observer(self, epoch, observer);
+        (Box::new(publication), update)
     }
 }
 

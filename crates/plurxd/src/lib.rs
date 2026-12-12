@@ -84,6 +84,7 @@ pub(crate) use plurxd_base::live_tv_delivery;
 mod logbuf;
 mod macos_video;
 pub(crate) use plurxd_base::manifest_cache;
+mod m7_copy;
 mod media_io;
 mod media_pool;
 mod media_sessions;

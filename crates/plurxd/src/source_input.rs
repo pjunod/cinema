@@ -195,8 +195,31 @@ impl SourceInputByteBudget for crate::background_jobs::SourceReadBudget {
     }
 }
 
+/// Publish the observer for the exact generation and return its retirement guard.
+pub(crate) trait SourcePublication: Sync {
+    fn publish_source_observer(
+        &self,
+        epoch: u64,
+        observer: SourceObserver,
+    ) -> (
+        Box<dyn SourcePublicationGuard>,
+        impl std::future::Future<Output = Result<(), String>> + Send + 'static,
+    );
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) type RepublishedObserver = (
+    Box<dyn SourcePublicationGuard>,
+    futures_util::future::BoxFuture<'static, Result<(), String>>,
+);
+
+pub(crate) trait SourcePublicationGuard: Send + Sync {
+    #[cfg(target_os = "linux")]
+    fn republish(&self, observer: SourceObserver) -> Option<RepublishedObserver>;
+}
+
 pub(crate) struct SourceInput {
-    observer_publication: Option<crate::source_generation::SourceObserverPublication>,
+    observer_publication: Option<Box<dyn SourcePublicationGuard>>,
     url: String,
     broker: Arc<std::sync::Mutex<Option<plurx_core::process::source_lifetime::BrokerRegistration>>>,
     state: Arc<InputState>,
@@ -825,7 +848,7 @@ impl SourceInput {
     /// retain telemetry intent after retirement, but cannot retain this handle.
     pub(crate) async fn publish_source_observer(
         &mut self,
-        owners: &crate::source_generation::SourceRenditionOwners,
+        owners: &impl SourcePublication,
         epoch: u64,
     ) -> Result<(), String> {
         let Some(observer) = self.foreground_observer() else {

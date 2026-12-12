@@ -46,15 +46,11 @@ use plurx_core::segplan::{
     AnnotationKind, FragmentIndex, PlanEntryKind, SegmentPlan, SourceIdentity, TrackDurations,
 };
 use plurx_core::store::Store;
-use plurx_core::transcode::{
-    CopyVideoOptions, Pacing, COPY_FIRST_SEGMENT_SECONDS, COPY_SEGMENT_MAX_BYTES,
-    COPY_SEGMENT_MAX_SECS, COPY_SEGMENT_SECONDS,
-};
+use plurx_core::transcode::{CopyVideoOptions, Pacing, COPY_SEGMENT_MAX_BYTES};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Mutex, Notify, Semaphore};
 
-use crate::copyseg::sanitize_stale_dolby_brand;
 use crate::ffmpeg::ffmpeg_bin;
 use crate::prodexec::{next_step, yield_step, Contention, Producer, Step, Termination};
 use crate::prodrun::{Performed, ProducerSlot};
@@ -1764,8 +1760,6 @@ use marker_dispatch::*;
 mod generation;
 #[cfg(test)]
 pub(crate) use generation::copy_video_pipeline;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use generation::m7_copy_landing_clock;
 use generation::*;
 #[path = "vod/stream_format.rs"]
 mod stream_format;
@@ -1802,18 +1796,7 @@ pub(crate) mod source_store;
 #[path = "vod/plan.rs"]
 mod plan;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn m7_copy_policy(timescale: u32) -> plurx_core::fmp4::CutPolicy {
-    plan::shipped_policy(timescale)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) async fn m7_read_muxer_init<R: tokio::io::AsyncRead + Unpin>(
-    source: &mut R,
-    limit: usize,
-) -> std::io::Result<(Vec<u8>, plurx_core::fmp4::Init)> {
-    init::read_muxer_init_bounded(source, limit).await
-}
+use crate::m7_copy::shipped_policy;
 use plan::*;
 // split: end vod-plan
 

@@ -984,6 +984,16 @@ pub(crate) fn presented_event(
     }
 }
 
+/// Services retained by the detached playback-start notification.
+pub(crate) struct PlaystartDeps {
+    pub(crate) store: Arc<dyn plurx_core::store::Store>,
+    pub(crate) node_id: String,
+    pub(crate) start_attempts: Arc<StartAttempts>,
+    pub(crate) starts: Arc<StartNotifier>,
+    pub(crate) direct_plays: Arc<crate::delivery::DirectPlays>,
+    pub(crate) trakt: Arc<plurxd_base::trakt::TraktManager>,
+}
+
 /// Note that a viewer has actually started receiving media for `file_id`.
 ///
 /// Fire-and-forget: the work (resolving the item, reading resume position,
@@ -997,8 +1007,8 @@ pub(crate) fn presented_event(
 /// `playback_id` is the client's own id for its player, where it sends one. It
 /// is not a capability and is trusted for nothing but grouping — the worst a
 /// guessed id does is merge two of the guesser's own rows.
-pub fn note_playback_started(
-    state: &crate::state::AppState,
+pub(crate) fn note_playback_started(
+    deps: PlaystartDeps,
     user_id: i64,
     user_name: &str,
     file_id: i64,
@@ -1007,7 +1017,7 @@ pub fn note_playback_started(
     tag: Option<AttemptTag>,
 ) {
     note_started(
-        state,
+        deps,
         (user_id, user_name),
         file_id,
         method,
@@ -1022,8 +1032,8 @@ pub fn note_playback_started(
 /// that fell back from HLS (`vod_index_pending` → progressive remux) shows
 /// as the second start it is. `client_build` is the request's own label.
 #[allow(clippy::too_many_arguments)]
-pub fn note_request_started(
-    state: &crate::state::AppState,
+pub(crate) fn note_request_started(
+    deps: PlaystartDeps,
     user_id: i64,
     user_name: &str,
     file_id: i64,
@@ -1033,7 +1043,7 @@ pub fn note_request_started(
     client: Option<&'static str>,
 ) {
     note_started(
-        state,
+        deps,
         (user_id, user_name),
         file_id,
         method,
@@ -1050,7 +1060,7 @@ pub fn note_request_started(
 /// or another. Tagged as the publishing create is, so the client's first
 /// frame, which names that session, settles this create here.
 pub(crate) fn note_replayed_create(
-    state: &crate::state::AppState,
+    deps: PlaystartDeps,
     user: &plurx_core::domain::User,
     file_id: i64,
     attempt: &str,
@@ -1064,11 +1074,10 @@ pub(crate) fn note_replayed_create(
         attempt: attempt.to_owned(),
         session_id: session_id.to_owned(),
     };
-    state
-        .start_attempts
+    deps.start_attempts
         .tag_session(user.id, file_id, &tag, Instant::now());
     note_playback_started(
-        state,
+        deps,
         user.id,
         &user.username,
         file_id,
@@ -1108,7 +1117,7 @@ enum StartIdentity {
 }
 
 fn note_started(
-    state: &crate::state::AppState,
+    deps: PlaystartDeps,
     (user_id, user_name): (i64, &str),
     file_id: i64,
     method: Method,
@@ -1133,9 +1142,8 @@ fn note_started(
         .then(|| Key::new(user_id, file_id, playback_id));
     let start_method = method.metric_label();
     let user_name = user_name.to_owned();
-    let state = state.clone();
     tokio::spawn(async move {
-        let Ok(Some(file)) = state.store.get_file(file_id).await else {
+        let Ok(Some(file)) = deps.store.get_file(file_id).await else {
             return;
         };
         // Ahead of the dedup claim, not behind it. The claim exists to
@@ -1144,13 +1152,12 @@ fn note_started(
         // viewer on the activity page. Recorded behind the claim, an entry
         // would be written once and then expire under somebody still watching.
         if let Some(key) = registry_key {
-            state
-                .direct_plays
+            deps.direct_plays
                 .record(key, &user_name, client, file_id, file.item_id);
         }
         // Every media request, like the registry above: the first opens a
         // start attempt (C-08 M5 row 4) and the rest join or refresh it.
-        let opened = state.start_attempts.opened_tagged(
+        let opened = deps.start_attempts.opened_tagged(
             user_id,
             file_id,
             Some(file.item_id),
@@ -1160,11 +1167,10 @@ fn note_started(
         );
         if let (true, Some(client_build)) = (opened, request_build) {
             let attempt = uuid::Uuid::new_v4().to_string();
-            state
-                .start_attempts
+            deps.start_attempts
                 .tag_request(user_id, file_id, &attempt, Instant::now());
             crate::telemetry::emit(
-                Arc::clone(&state.store),
+                Arc::clone(&deps.store),
                 StartAttemptRecord {
                     at_unix_ms: crate::clock::clock_ms(),
                     user_id,
@@ -1175,7 +1181,7 @@ fn note_started(
                     refusal: None,
                     refusal_message: None,
                     client_build,
-                    owner_node: Some(state.node_id.clone()),
+                    owner_node: Some(deps.node_id.clone()),
                     phases: String::new(),
                     authority_reads: 0,
                     local_reads: 0,
@@ -1186,12 +1192,12 @@ fn note_started(
                 .into_event(),
             );
         }
-        if !state.starts.claim(user_id, file.item_id) {
+        if !deps.starts.claim(user_id, file.item_id) {
             return;
         }
         // Resume position as a percentage, which is what a scrobble start
         // wants — Trakt shows "watching, 34% in" rather than restarting it.
-        let percent = state
+        let percent = deps
             .store
             .watch_state(user_id, file.item_id)
             .await
@@ -1203,7 +1209,7 @@ fn note_started(
                     .map(|d| (w.position_ms as f64 / d as f64 * 100.0).clamp(0.0, 100.0))
             })
             .unwrap_or(0.0);
-        state.trakt.on_start(user_id, file.item_id, percent);
+        deps.trakt.on_start(user_id, file.item_id, percent);
     });
 }
 

@@ -2295,7 +2295,7 @@ pub async fn direct(
                 return Err(playback_stopped_error());
             }
             crate::playstart::note_request_started(
-                &state,
+                state.playstart_deps(),
                 user.id,
                 &user.username,
                 id,
@@ -2702,7 +2702,7 @@ async fn serve_stream_mp4(
         "progressive delivery narrowed requested playback policy"
     );
     crate::playstart::note_request_started(
-        &state,
+        state.playstart_deps(),
         user.id,
         &user.username,
         id,
