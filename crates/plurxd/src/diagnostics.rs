@@ -780,6 +780,120 @@ mod tests {
     }
 }
 
+/// Keep private recorder assertions with the state they inspect. The daemon
+/// fixture owns the HTTP requests, users, and SQLite-backed store.
+#[cfg(test)]
+pub(crate) mod snapshot_support {
+    use super::*;
+
+    pub(crate) const JOB_BYTES: usize = super::JOB_BYTES;
+
+    pub(crate) fn unix_ms() -> i64 {
+        super::unix_ms()
+    }
+
+    // Keep the job alive across deletion, so Drop cannot satisfy the check.
+    pub(crate) struct RetainedJob(Arc<Job>);
+    impl RetainedJob {
+        pub(crate) fn is_cancelled(&self) -> bool {
+            self.0.cancel.is_cancelled()
+        }
+    }
+
+    pub(crate) fn assert_expiry(user: &User, other: &User) {
+        let expired = Arc::new(Job {
+            user: user.id,
+            generation: generation(user),
+            created: Instant::now() - JOB_TTL - Duration::from_secs(1),
+            cancel: CancellationToken::new(),
+            result: Mutex::new(None),
+        });
+        let token = expired.cancel.clone();
+        let mut jobs = Jobs {
+            entries: HashMap::from([("expired".into(), expired)]),
+            starts: VecDeque::from([
+                (user.id, Instant::now() - Duration::from_secs(301)),
+                (other.id, Instant::now()),
+            ]),
+        };
+        Recorder::cleanup(&mut jobs);
+        assert!(jobs.entries.is_empty());
+        assert!(token.is_cancelled());
+        assert_eq!(jobs.starts.len(), 1);
+    }
+
+    impl Recorder {
+        pub(crate) fn retain_job(&self, user: &User, id: &str) -> RetainedJob {
+            RetainedJob(owned_job(self, user, id).expect("retained exact owner"))
+        }
+        pub(crate) fn jobs_empty(&self) -> bool {
+            self.jobs.lock().expect("jobs").entries.is_empty()
+        }
+        pub(crate) fn snapshot_ids(&self) -> Vec<String> {
+            self.jobs
+                .lock()
+                .expect("jobs")
+                .entries
+                .keys()
+                .cloned()
+                .collect()
+        }
+        pub(crate) fn history_len(&self) -> usize {
+            self.history.lock().expect("history").rows.len()
+        }
+        pub(crate) fn assert_receipt_isolation(
+            &self,
+            user: &User,
+            other: &User,
+            correlation: &str,
+            route: &MediaSessionRoute,
+        ) {
+            assert_eq!(
+                self.receipt_nodes(user.id, Some(correlation))
+                    .expect_err("beacon is not ownership"),
+                StatusCode::NOT_FOUND
+            );
+            self.route(route);
+            self.route(route);
+            assert_eq!(
+                self.history.lock().expect("history").receipts.len(),
+                1,
+                "repeated durable observation is deduplicated"
+            );
+            assert!(self.receipt_nodes(other.id, Some(correlation)).is_err());
+        }
+        pub(crate) fn assert_pressure_projection(&self, user: &User) {
+            let scope = PeerScope {
+                user_id: user.id,
+                generation: generation(user),
+                since_ms: unix_ms() - 1000,
+                until_ms: unix_ms() + 1000,
+                correlation: None,
+            };
+            {
+                let h = self.history.lock().expect("history");
+                assert!(h.bytes <= HISTORY_BYTES);
+                assert!(h.rows.len() <= 8000);
+                assert!(h.rows.iter().any(|r| r.important));
+                assert!(h.losses[&user.id] > 0);
+            }
+            let projection = self.local(&scope).expect("bounded local projection");
+            assert!(projection.events.len() <= 2000);
+            assert_ne!(projection.dropped_events, "0");
+            let before = self.dropped.load(Ordering::Relaxed);
+            self.observe(&PlaybackEvent {
+                user_id: None,
+                ..Default::default()
+            });
+            assert_eq!(
+                self.dropped.load(Ordering::Relaxed),
+                before,
+                "unattributed events never enter history"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "diagnostics_snapshot_tests.rs"]
 mod snapshot_lifecycle_tests;
