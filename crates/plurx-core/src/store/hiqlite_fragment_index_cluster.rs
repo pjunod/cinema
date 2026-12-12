@@ -5,14 +5,13 @@ use hiqlite::macros::params;
 use hiqlite::Row;
 
 use super::fragment_index_cluster::{
-    analysis_request_id_is_valid, bounded_analysis_backoff_base_secs,
+    analysis_request_id_is_valid, analysis_status_summary_sql, bounded_analysis_backoff_base_secs,
     bounded_analysis_backoff_max_secs, bounded_analysis_max_attempts,
     new_analysis_request_id_is_valid, valid_subtitle_source_publication,
 };
 use super::fragment_index_cluster::{
-    ANALYSIS_CANONICAL_CTE, ANALYSIS_SUMMARY_CTE, ANALYSIS_TERMINAL_IDENTITY_INDEX_SCHEMA,
-    SUBTITLE_BACKFILL_CANDIDATES, SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_QUEUED,
-    SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS,
+    ANALYSIS_CANONICAL_CTE, ANALYSIS_TERMINAL_IDENTITY_INDEX_SCHEMA, SUBTITLE_BACKFILL_CANDIDATES,
+    SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_QUEUED, SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS,
 };
 use super::hiqlite::{database_error, validate_sql, HiqliteAuthStore};
 use super::{
@@ -3759,25 +3758,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
     }
 
     async fn analysis_status_summary(&self) -> Result<AnalysisStatusSummary, StoreError> {
-        let sql = format!(
-            "{ANALYSIS_SUMMARY_CTE}
-             SELECT COUNT(*) AS total,
-                    COALESCE(SUM(CASE WHEN disposition IN ('working', 'automatic') THEN 1 ELSE 0 END), 0) AS working,
-                    COALESCE(SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
-                    COALESCE(SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END), 0) AS running,
-                    COALESCE(SUM(CASE WHEN state = 'submitted' THEN 1 ELSE 0 END), 0) AS submitted,
-                    COALESCE(SUM(CASE WHEN disposition = 'attention' THEN 1 ELSE 0 END), 0) AS attention,
-                    COALESCE(SUM(CASE WHEN disposition IN ('expected', 'unsupported') THEN 1 ELSE 0 END), 0) AS expected,
-                    COALESCE(SUM(CASE WHEN disposition = 'ready' THEN 1 ELSE 0 END), 0) AS ready,
-                    COALESCE((SELECT COALESCE(NULLIF(job_error_code, ''), request_error_code)
-                      FROM summary_classified WHERE disposition = 'attention'
-                      ORDER BY updated_at_ms DESC, row_key LIMIT 1), '') AS latest_error_code,
-                    COALESCE((SELECT file_id FROM summary_classified WHERE disposition = 'attention'
-                      ORDER BY updated_at_ms DESC, row_key LIMIT 1), 0) AS latest_error_file_id,
-                    COALESCE((SELECT updated_at_ms FROM summary_classified WHERE disposition = 'attention'
-                      ORDER BY updated_at_ms DESC, row_key LIMIT 1), 0) AS latest_error_updated_at_ms
-               FROM summary_classified"
-        );
+        let sql = analysis_status_summary_sql();
         self.client()
             .query_consistent_map::<StatusSummaryRow, _>("analysis_status_summary", sql, params!())
             .await?
