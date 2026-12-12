@@ -50,18 +50,19 @@ struct PGSAppearance: Sendable {
 
     /// A centered image alone can be a sign. Only adjust an unambiguous
     /// recurring baseline on an ordinary track. Sample the same bounded
-    /// manifest prefix on every seek, counting each distinct image once.
+    /// manifest prefix on every seek. Reused artwork supplies independent
+    /// evidence at each authored position, regardless of encounter order.
     func layout(for track: SubtitleTrack?, cues: [PGSOverlayCue]) -> Self {
         var result = self
         result.baseline = nil
         guard size != 100 || lift != 0, let track, track.isPGSOverlay, !track.forced else { return result }
-        var seen = Set<String>()
-        var counts: [Baseline: Int] = [:]
+        var images: [Baseline: Set<String>] = [:]
         for cue in cues.prefix(256) {
-            guard let key = Baseline(cue), seen.insert(cue.objects[0].image).inserted else { continue }
-            counts[key, default: 0] += 1
+            guard let key = Baseline(cue) else { continue }
+            images[key, default: []].insert(cue.objects[0].image)
         }
-        result.baseline = counts.first { $0.value >= 3 && $0.value > seen.count / 2 }?.key
+        let total = images.values.reduce(0) { $0 + $1.count }
+        result.baseline = images.first { $0.value.count >= 3 && $0.value.count > total / 2 }?.key
         return result
     }
 

@@ -292,3 +292,34 @@ extension CaptionPlacementTests {
         XCTAssertLessThan(node.frame.minY, video.maxY)
     }
 }
+
+extension CaptionPlacementTests {
+    func testReusedImagesAtTwoBaselinesKeepBothPositionsInEitherOrder() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(125, forKey: PGSAppearance.sizeKey)
+        defaults.set(10, forKey: PGSAppearance.liftKey)
+        let preferences = PGSAppearance(defaults: defaults)
+        let track = SubtitleTrack(index: 4, codec: "hdmv_pgs_subtitle", default: false, forced: false,
+                                  text: false, overlay: PGSOverlayPolicy.protocolName)
+        let canvas = CGRect(x: 0, y: 0, width: 1000, height: 500)
+        for positions in [[400, 430], [430, 400]] {
+            var cues: [PGSOverlayCue] = []
+            for y in positions {
+                for path in ["first", "second", "third"] {
+                    let object = PGSOverlayObject(image: path, x: 300, y: y, width: 400, height: 50)
+                    let start = cues.count * 1000
+                    cues.append(PGSOverlayCue(id: "\(path)-\(y)", startMs: start, endMs: start + 900,
+                                              canvasWidth: 1000, canvasHeight: 500, objects: [object]))
+                }
+            }
+            let layout = preferences.layout(for: track, cues: cues)
+            for cue in cues {
+                let object = try XCTUnwrap(cue.objects.first)
+                XCTAssertEqual(layout.frame(for: object, in: cue, destination: canvas),
+                               CGRect(x: 300, y: object.y, width: 400, height: 50))
+            }
+        }
+    }
+}
