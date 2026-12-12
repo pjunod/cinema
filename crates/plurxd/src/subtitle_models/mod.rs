@@ -1393,7 +1393,7 @@ pub(crate) async fn worker_pass(
                     }
                     match self_test_for(spec) {
                         SelfTest::English => crate::subtitle_transcription::self_test_managed(
-                            state, &engine, &model, &fence, &admission, &cancel,
+                            crate::subtitle_translation_app::worker::managed(state), &engine, &model, &fence, &admission, &cancel,
                         ).await?,
                         SelfTest::GermanToEnglish => crate::subtitle_translation::runtime::self_test_translation(
                             crate::subtitle_translation_app::execution(state), &engine, &model, spec,
@@ -1474,7 +1474,7 @@ pub(crate) async fn worker_pass(
                     return Err(StoreError::Task("worker_interrupted".into()));
                 }
                 let caption = crate::subtitle_transcription::transcribe_managed(
-                    state,
+                    crate::subtitle_translation_app::worker::managed(state),
                     file,
                     &payload,
                     &engine,

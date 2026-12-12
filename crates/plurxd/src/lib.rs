@@ -4110,7 +4110,7 @@ fn spawn_background_loops(
         state.clone(),
         background_shutdown.clone(),
     ));
-    tokio::spawn(subtitle_transcription::run(
+    tokio::spawn(subtitle_translation_app::worker::run(
         state.clone(),
         background_shutdown.clone(),
     ));

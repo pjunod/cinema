@@ -1,5 +1,6 @@
 //! Adapt live daemon state to the translation worker and library scheduler.
 pub(crate) mod schedule;
+pub(crate) mod worker;
 
 use crate::{
     api_error::ApiError,
