@@ -837,9 +837,13 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
       AND json_extract(body, '$.payload.kind') = 'artifact_hydrate' AND NOT EXISTS (
         SELECT 1 FROM cluster_fragment_index_artifacts artifact JOIN files file ON file.id = artifact.file_id
           AND file.size = artifact.source_size AND file.mtime = artifact.source_mtime
-        WHERE 'fragment:' || artifact.cache_key = json_extract(body, '$.payload.artifact_key')
+        WHERE artifact.cache_key = CAST(substr(CAST(json_extract(body, '$.payload.artifact_key') AS BLOB),
+          length(CAST('fragment:' AS BLOB)) + 1) AS TEXT)
+          AND 'fragment:' || artifact.cache_key = json_extract(body, '$.payload.artifact_key')
       UNION ALL SELECT 1 FROM background_artwork_locations artifact
-        WHERE 'artwork:' || artifact.artifact_key = json_extract(body, '$.payload.artifact_key')
+        WHERE artifact.artifact_key = CAST(substr(CAST(json_extract(body, '$.payload.artifact_key') AS BLOB),
+          length(CAST('artwork:' AS BLOB)) + 1) AS TEXT)
+          AND 'artwork:' || artifact.artifact_key = json_extract(body, '$.payload.artifact_key')
       UNION ALL SELECT 1 FROM background_transcode_artifacts artifact JOIN files file ON file.id = artifact.file_id
           AND file.size = artifact.source_size AND file.mtime = artifact.source_mtime
         WHERE 'transcode:' || artifact.recipe_hash || ':' || artifact.manifest_digest = json_extract(body, '$.payload.artifact_key')

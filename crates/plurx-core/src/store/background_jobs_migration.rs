@@ -519,6 +519,90 @@ mod tests {
         }
     }
 
+    #[test]
+    fn artifact_hydrate_retry_seeks_keys_and_checks_full_uris() {
+        let start =
+            "AND json_extract(body, '$.payload.kind') = 'artifact_hydrate' AND NOT EXISTS (";
+        let (_, rest) = ENQUEUE_SQL.split_once(start).expect("artifact retry guard");
+        let (probe, _) = rest
+            .split_once(") THEN 'source_changed'")
+            .expect("guard verdict");
+        let sql =
+            format!("WITH input AS (SELECT json($1) AS body) SELECT EXISTS ({probe}) FROM input");
+        for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+            let connection = rusqlite::Connection::open_in_memory().expect("retry fixture");
+            connection
+                .execute_batch(&format!(
+                    "PRAGMA encoding = '{encoding}';
+                     CREATE TABLE files(id INTEGER PRIMARY KEY, size INTEGER, mtime INTEGER);
+                     CREATE TABLE cluster_fragment_index_artifacts(
+                       cache_key TEXT PRIMARY KEY, file_id INTEGER, source_size INTEGER, source_mtime INTEGER
+                     ) STRICT;
+                     CREATE TABLE background_artwork_locations(artifact_key TEXT PRIMARY KEY) STRICT;
+                     CREATE TABLE background_transcode_artifacts(
+                       recipe_hash TEXT, manifest_digest TEXT, file_id INTEGER, source_size INTEGER, source_mtime INTEGER
+                     ) STRICT;
+                     INSERT INTO files VALUES (1, 100, 100);"
+                ))
+                .expect("retry fixture schema");
+            connection
+                .execute(
+                    "INSERT INTO cluster_fragment_index_artifacts VALUES (?1, 1, 100, 100)",
+                    ["é\0fragment"],
+                )
+                .expect("fragment");
+            connection
+                .execute(
+                    "INSERT INTO background_artwork_locations VALUES (?1)",
+                    ["é\0artwork"],
+                )
+                .expect("artwork");
+            let accepts = |uri: &str| {
+                connection
+                    .query_row(
+                        &sql,
+                        [json!({"payload": {"artifact_key": uri}}).to_string()],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .expect("artifact retry verdict")
+            };
+            assert!(accepts("fragment:é\0fragment"), "{encoding}");
+            assert!(accepts("artwork:é\0artwork"), "{encoding}");
+            for mismatched in [
+                "FRAGMENT:é\0fragment",
+                "ARTWORK:é\0artwork",
+                "artwork:é",
+                "fragment:é",
+                "artwork:é\0fragment",
+            ] {
+                assert!(!accepts(mismatched), "{encoding}: {mismatched:?}");
+            }
+            connection
+                .execute("UPDATE files SET mtime = 101", [])
+                .expect("replace fragment source");
+            assert!(!accepts("fragment:é\0fragment"), "{encoding}");
+
+            let mut explain = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("artifact retry plan");
+            let plan = explain
+                .query_map(["{}"], |row| row.get::<_, String>(3))
+                .expect("plan rows")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("plan");
+            for index in [
+                "sqlite_autoindex_cluster_fragment_index_artifacts_1",
+                "sqlite_autoindex_background_artwork_locations_1",
+            ] {
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains(index) && step.contains("SEARCH artifact")),
+                    "{encoding}: {plan:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn migration_overflow_retains_all_accepted_work_until_capacity_frees() {
         let (_directory, path, connection) = legacy_database();
