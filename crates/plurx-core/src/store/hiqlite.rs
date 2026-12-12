@@ -313,6 +313,18 @@ const IDEMPOTENT_WRITE_RETRY_DELAY: Duration =
 const IDEMPOTENT_WRITE_MAX_ATTEMPTS: usize =
     crate::cluster::timing::store::IDEMPOTENT_WRITE_MAX_ATTEMPTS;
 pub(super) const REPLICATED_STORE_TIMEOUT: &str = "replicated store operation timed out";
+
+impl StoreError {
+    /// A replicated call answered [`REPLICATED_STORE_TIMEOUT`]: its bounded
+    /// per-attempt wait for consensus expired, and a write may still have
+    /// committed behind the answer. Callers holding an exact-identity,
+    /// replay-safe write resolve it by replaying under current authority;
+    /// nothing else is commit-unknown (refusals and real database faults stay
+    /// what they are).
+    pub fn is_commit_unknown(&self) -> bool {
+        matches!(self, Self::Database(message) if message == REPLICATED_STORE_TIMEOUT)
+    }
+}
 const AUTH_TOKEN_POLICY_WRITE_SQL: &str = "INSERT INTO settings (key, value, updated_at) \
      SELECT $1, $2, $3 WHERE EXISTS (\
        SELECT 1 FROM cluster_cache_admin_revocation_leases WHERE claim_id = $4) \
