@@ -162,6 +162,9 @@ class KnownRedContractTest(unittest.TestCase):
         # their parent test executes. Bind each identity to its exact reason.
         adaptive_environment_reasons = {
             "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/runtime_tests.rs::"
+            "adaptive_resources::runtime::operations::copy_vod::runtime_tests::bounded_native_copy_publishes_valid_media_and_refunds_after_leaf_close":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/runtime_tests.rs::"
             "adaptive_resources::runtime::operations::copy_vod::runtime_tests::bounded_native_copy_preclone_refusal_closes_exact_original_arm_and_refunds":
                 "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
             "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/runtime_tests.rs::"
