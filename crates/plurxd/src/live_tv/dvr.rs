@@ -35,6 +35,8 @@ use plurx_core::dvr::{
 };
 use plurx_core::process::observation::{Metric, UnknownReason};
 use plurx_core::resource_observation::{ServiceUnit, ServiceWindow, WorkPhase, WorkSample};
+use plurx_core::scan::TargetError;
+use plurx_core::store::{AppliedView, Store};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod capture_owner;
@@ -3171,7 +3173,8 @@ impl LiveTvManager {
         #[cfg(target_os = "linux")] protection: crate::admission::ProtectedPlaybackLane,
     ) {
         #[cfg(target_os = "linux")]
-        let protection = crate::http::stream::ProtectedOriginalWork::new(protection);
+        let protection =
+            plurxd_admission::admission::relay_lifetime::ProtectedOriginalWork::new(protection);
         let cell = match self.capture_owners.reserve_transport(
             transport,
             &self.registry,
@@ -4674,10 +4677,7 @@ async fn reminder_tick_at(
 /// Whether this node's applied settings view holds recording on, a root, and
 /// this node as the owner; an unreadable view answers yes, so the Store
 /// decides.
-pub(super) async fn recordings_library_viewed_ours(
-    applied: &plurx_core::store::AppliedView,
-    node_id: &str,
-) -> bool {
+pub(super) async fn recordings_library_viewed_ours(applied: &AppliedView, node_id: &str) -> bool {
     match applied.settings_snapshot().await {
         Ok(snapshot) => {
             let live_tv = LiveTvConfig::from_snapshot(&snapshot.values, node_id);
@@ -4688,37 +4688,53 @@ pub(super) async fn recordings_library_viewed_ours(
     }
 }
 
-pub(crate) async fn dvr_library_loop(state: crate::state::AppState, shutdown: CancellationToken) {
+pub(crate) async fn dvr_library_loop<ScanFuture>(
+    store: Arc<dyn Store>,
+    applied: AppliedView,
+    node_id: String,
+    queue_scan: impl Fn(i64, PathBuf) -> ScanFuture,
+    shutdown: CancellationToken,
+) where
+    ScanFuture: Future<Output = Result<(), TargetError>>,
+{
     const SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep(SWEEP) => {}
         }
-        if let Err(error) = sweep_recordings_library(&state).await {
+        if let Err(error) =
+            sweep_recordings_library(store.as_ref(), &applied, &node_id, &queue_scan).await
+        {
             tracing::warn!(%error, "could not reconcile the recordings library");
         }
     }
 }
 
-async fn sweep_recordings_library(
-    state: &crate::state::AppState,
-) -> Result<(), plurx_core::error::StoreError> {
+async fn sweep_recordings_library<ScanFuture>(
+    store: &dyn Store,
+    applied: &AppliedView,
+    node_id: &str,
+    queue_scan: &impl Fn(i64, PathBuf) -> ScanFuture,
+) -> Result<(), plurx_core::error::StoreError>
+where
+    ScanFuture: Future<Output = Result<(), TargetError>>,
+{
     // The applied view says whether recording is on with a root here (A4);
     // only then is the configuration read from the Store and acted on.
-    if !recordings_library_viewed_ours(&state.applied, &state.node_id).await {
+    if !recordings_library_viewed_ours(applied, node_id).await {
         return Ok(());
     }
-    let settings = state.store.settings_snapshot().await?;
-    let live_tv = LiveTvConfig::from_snapshot(&settings, &state.node_id);
+    let settings = store.settings_snapshot().await?;
+    let live_tv = LiveTvConfig::from_snapshot(&settings, node_id);
     let dvr = DvrConfig::from_snapshot(&settings);
     // The owner is the node that wrote the files; every other node would be
     // racing it to index the same paths.
-    if !dvr.enabled || dvr.root.is_empty() || live_tv.owner_node_id != state.node_id {
+    if !dvr.enabled || dvr.root.is_empty() || live_tv.owner_node_id != node_id {
         return Ok(());
     }
     let root = std::path::PathBuf::from(&dvr.root);
-    let library = match ensure_recordings_library(state, &root).await? {
+    let library = match ensure_recordings_library(store, &root).await? {
         Some(library) => library,
         None => return Ok(()),
     };
@@ -4727,8 +4743,7 @@ async fn sweep_recordings_library(
     // scanner about it every sixty seconds for the life of the server is a
     // load with no possible outcome.
     let now = crate::live_tv::unix_seconds();
-    let unlinked = state
-        .store
+    let unlinked = store
         .list_dvr_recordings_in(&[DvrState::Done, DvrState::Partial])
         .await?
         .into_iter()
@@ -4741,18 +4756,9 @@ async fn sweep_recordings_library(
         if tokio::fs::metadata(&path).await.is_err() {
             continue;
         }
-        let request = crate::job_manager::ScanRequest {
-            id: uuid::Uuid::new_v4().to_string(),
-            library_id: library.id,
-            path,
-            ids: None,
-            book: None,
-            correlation_id: None,
-            source: Some("dvr".to_owned()),
-        };
         // Queued rather than dropped when a scan is already running, which is
         // what makes a burst of finishes all reach the shelf.
-        if let Err(error) = state.jobs.request_scan(request).await {
+        if let Err(error) = queue_scan(library.id, path).await {
             tracing::warn!(%error, "could not ask for a scan of a finished recording");
             break;
         }
@@ -4764,12 +4770,12 @@ async fn sweep_recordings_library(
 /// none. Never creates a second: an operator who deleted it deliberately gets
 /// it back, and an operator who renamed it keeps their name.
 async fn ensure_recordings_library(
-    state: &crate::state::AppState,
+    store: &dyn Store,
     root: &std::path::Path,
 ) -> Result<Option<plurx_core::domain::Library>, plurx_core::error::StoreError> {
     use plurx_core::domain::{LibraryKind, NewLibrary};
 
-    let libraries = state.store.list_libraries().await?;
+    let libraries = store.list_libraries().await?;
     if let Some(existing) = libraries.iter().find(|library| {
         library.kind == LibraryKind::Recordings && library.paths.iter().any(|path| path == root)
     }) {
@@ -4785,8 +4791,7 @@ async fn ensure_recordings_library(
     } else {
         "Recordings".to_owned()
     };
-    let created = state
-        .store
+    let created = store
         .create_library(&NewLibrary {
             name,
             kind: LibraryKind::Recordings,

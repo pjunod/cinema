@@ -1930,6 +1930,40 @@ fn manager(store: Arc<dyn Store>, artwork: &std::path::Path) -> Arc<JobManager> 
 }
 
 #[tokio::test]
+async fn subtitle_jobs_share_capacity_and_source_identity_in_either_builder_order() {
+    for jobs_first in [true, false] {
+        let root = crate::test_tempdir().expect("work directory");
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let jobs = manager(Arc::clone(&store), root.path());
+        let transcode = TranscodeManager::new(
+            store,
+            root.path().join("work"),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        let boot_id = uuid::Uuid::new_v4();
+        let transcode = if jobs_first {
+            transcode
+                .with_subtitle_jobs(jobs.clone())
+                .with_source_identity("node-a".into(), boot_id)
+        } else {
+            transcode
+                .with_source_identity("node-a".into(), boot_id)
+                .with_subtitle_jobs(jobs.clone())
+        };
+        assert!(jobs
+            .subtitle_admissions
+            .lock()
+            .expect("subtitle admissions")
+            .shares_pool(&transcode.admissions()));
+        let identity = jobs.source_identity.read().expect("source identity");
+        let identity = identity.as_ref().expect("configured source identity");
+        assert_eq!(identity.node_id, "node-a");
+        assert_eq!(identity.boot_id, boot_id);
+    }
+}
+
+#[tokio::test]
 async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
     use plurx_core::transcode::hevc_census::{Census, Verdict, REVISION};
 

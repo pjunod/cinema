@@ -19,6 +19,7 @@ module_roots = [
   "crates/plurxd-cluster/src",
   "crates/plurxd-playback/src",
   "crates/plurxd-admission/src",
+  "crates/plurxd-catalog-http/src",
   "crates/plurxd-media/src",
   "crates/plurxd-telemetry/src",
   "crates/plurx-core/src/process",
@@ -1761,15 +1762,16 @@ pattern = "ServingAuthority"
 "crates/plurxd/src/http/hls/create.rs" = 4
 "crates/plurxd/src/http/hls/fence.rs" = 1
 "crates/plurxd/src/http/hls/tests/chunk_04.rs" = 2
+"crates/plurxd/src/http/internal_media.rs" = 1
 "crates/plurxd/src/http/internal_media_sessions.rs" = 1
 "crates/plurxd/src/live_tv.rs" = 4
 "crates/plurxd/src/live_tv/dvr/lifecycle_tests.rs" = 1
 "crates/plurxd/src/live_tv/dvr/tests.rs" = 3
 "crates/plurxd/src/live_tv/tests.rs" = 2
-# The AppState implementation of quality_serving moved to deps.rs.
+# The AppState implementation of quality_serving lives in http/internal_media.rs.
 # MediaPoolDeps projects the same cluster authority through its own impl.
 "crates/plurxd/src/media_pool.rs" = 2
-"crates/plurxd/src/media_pool/deps.rs" = 2
+"crates/plurxd/src/media_pool/deps.rs" = 1
 "crates/plurxd/src/transcode.rs" = 1
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 6
 "crates/plurxd/src/transcode/adaptive_attempts/processed.rs" = 3
@@ -5123,6 +5125,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-base/src/trakt.rs" = 12
 "crates/plurxd-cluster/src/cluster.rs" = 10
 "crates/plurxd-cluster/src/serving_fence.rs" = 12
+# The existing reporting deadline follows the production meter.
+"crates/plurxd-media/src/copyrange/meter.rs" = 1
 "crates/plurxd-media/src/decoder_health.rs" = 3
 "crates/plurxd-media/src/decoder_health/owned_drain_tests.rs" = 2
 "crates/plurxd-playback/src/playback_control.rs" = 11
@@ -5154,7 +5158,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # The worker pressure interval cancels and awaits its held-source work before returning.
 "crates/plurxd/src/copy_analysis/truehd_work.rs" = 1
 "crates/plurxd/src/copyrange/census.rs" = 1
-"crates/plurxd/src/copyrange/meter.rs" = 5
+# Paused-clock test sleeps stay with the daemon log-buffer assertions.
+"crates/plurxd/src/copyrange/meter.rs" = 4
 "crates/plurxd/src/copyrange/observed.rs" = 5
 "crates/plurxd/src/copyrange/production.rs" = 4
 "crates/plurxd/src/copyseg.rs" = 10
@@ -7212,6 +7217,8 @@ pattern = "use\\s+tokio::time"
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
 "crates/plurxd-admission/src/admission.rs" = 1
 "crates/plurxd-base/src/progress.rs" = 1
+# The production import follows the moved meter. The daemon tests keep their import.
+"crates/plurxd-media/src/copyrange/meter.rs" = 1
 "crates/plurxd/src/availability.rs" = 1
 "crates/plurxd/src/background_jobs.rs" = 1
 "crates/plurxd/src/copyrange/meter.rs" = 1
@@ -7757,6 +7764,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurx-core/src/process/rlimit.rs" = 2
 "crates/plurx-core/src/process/source_lifetime/policy.rs" = 2
 "crates/plurx-core/src/scan/probe.rs" = 4
+# Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
+"crates/plurxd-media/src/pipeprobe.rs" = 3
 "crates/plurxd/src/background_jobs.rs" = 1
 "crates/plurxd/src/chapter_markers.rs" = 1
 "crates/plurxd/src/copy_analysis/gap_fill_tests.rs" = 2
@@ -7804,7 +7813,6 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/media_pool.rs" = 3
 "crates/plurxd/src/panics.rs" = 1
 "crates/plurxd/src/pgs_overlay.rs" = 6
-"crates/plurxd/src/pipeprobe.rs" = 2
 "crates/plurxd/src/prodrun.rs" = 3
 "crates/plurxd/src/producer_spawn.rs" = 3
 "crates/plurxd/src/scratch_put.rs" = 2
@@ -7925,6 +7933,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-base/src/trakt.rs" = 7
 "crates/plurxd-cluster/src/cluster.rs" = 8
 "crates/plurxd-media/src/decoder_health.rs" = 1
+# Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
+"crates/plurxd-media/src/pipeprobe.rs" = 2
 "crates/plurxd-playback/src/playback_control.rs" = 13
 "crates/plurxd-playback/src/playback_control/tests.rs" = 12
 "crates/plurxd-telemetry/src/diagnostics_delivery.rs" = 1
@@ -8040,6 +8050,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Includes the fixture-only split HTTP client.
 "crates/plurxd/src/http/shared_source_playback/tests.rs" = 88
 "crates/plurxd/src/http/sharing.rs" = 1
+"crates/plurxd/src/http/sharing_ingress_close.rs" = 1
 "crates/plurxd/src/http/sharing_source_adapter_tests.rs" = 8
 "crates/plurxd/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
@@ -8068,7 +8079,6 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/media_sessions/tests.rs" = 11
 "crates/plurxd/src/panics.rs" = 1
 "crates/plurxd/src/pgs_overlay.rs" = 5
-"crates/plurxd/src/pipeprobe.rs" = 1
 "crates/plurxd/src/prodrun.rs" = 4
 "crates/plurxd/src/producer_spawn.rs" = 1
 "crates/plurxd/src/progressive.rs" = 7
@@ -8077,7 +8087,6 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/sharing.rs" = 15
 "crates/plurxd/src/sharing_asset_client.rs" = 3
 "crates/plurxd/src/sharing_client.rs" = 6
-"crates/plurxd/src/sharing_connection_custody.rs" = 1
 "crates/plurxd/src/sharing_diagnosis.rs" = 1
 "crates/plurxd/src/sharing_direct_client.rs" = 1
 "crates/plurxd/src/sharing_host.rs" = 9

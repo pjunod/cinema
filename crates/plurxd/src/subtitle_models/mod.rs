@@ -12,6 +12,8 @@ use plurx_core::{
     store::background_jobs::{BackgroundJob, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest},
     store::background_jobs_transcription::ModelAction,
 };
+use plurxd_media::subtitle_models::{accepted_model_identity, self_test_for, SelfTest};
+pub(crate) use plurxd_media::subtitle_models::{current_receipt, EngineIdentity};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
@@ -399,65 +401,6 @@ impl WorkerObservation {
             })
     }
 }
-/// What a model receipt binds of the packaged engine.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct EngineIdentity<'a> {
-    pub adapter_contract: &'a str,
-    pub binary_sha256: &'a str,
-    pub identity: plurx_core::fs_secure::FileIdentity,
-}
-impl<'a> EngineIdentity<'a> {
-    pub(crate) fn of(engine: &'a artifacts::Engine) -> Self {
-        Self {
-            adapter_contract: &engine.adapter_contract,
-            binary_sha256: &engine.binary_sha256,
-            identity: engine.identity,
-        }
-    }
-}
-
-/// The one verification record for a model: the receipt published by its
-/// last successful model operation on this node, in this boot, against this
-/// packaged engine and these exact model bytes. Whole-file transcription
-/// and both progressive speech profiles accept it; nothing else qualifies a
-/// speech model.
-pub(crate) fn current_receipt<'r>(
-    receipts: &'r [plurx_core::store::background_jobs_transcription::SubtitleModelReceipt],
-    node_id: &str,
-    boot_id: &str,
-    spec: &CatalogModel,
-    engine: &EngineIdentity<'_>,
-    model: plurx_core::fs_secure::FileIdentity,
-) -> Option<&'r plurx_core::store::background_jobs_transcription::SubtitleModelReceipt> {
-    receipts.iter().find(|receipt| {
-        receipt.node_id == node_id
-            && receipt.boot_id == boot_id
-            && receipt.model_id == spec.id
-            && receipt.model_sha256 == spec.sha256
-            && receipt.adapter_contract == engine.adapter_contract
-            && receipt.engine_sha256 == engine.binary_sha256
-            && receipt.model_file_identity == artifacts::identity_key(model)
-            && receipt.engine_file_identity == artifacts::identity_key(engine.identity)
-    })
-}
-
-/// Which self-test qualifies a model. A multilingual model runs the German
-/// clip translated to English, which exercises the decoder, the language
-/// path and the translate task, so its receipt also covers transcription.
-/// An English-only model keeps the packaged English clip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SelfTest {
-    English,
-    GermanToEnglish,
-}
-pub(crate) fn self_test_for(spec: &CatalogModel) -> SelfTest {
-    if spec.languages.len() > 1 {
-        SelfTest::GermanToEnglish
-    } else {
-        SelfTest::English
-    }
-}
-
 /// The VAD companion has no individual self-test receipt. Check its digest
 /// through the same identity-keyed cache used by inference and installation.
 pub(crate) async fn verified_speech_vad(
@@ -629,20 +572,6 @@ async fn refresh_local(state: &ModelWorker<'_>) -> Result<(), StoreError> {
     };
     *state.local.models.local.write().await = Some((Instant::now(), observation));
     Ok(())
-}
-
-fn accepted_model_identity(
-    node_id: &str,
-    spec: &CatalogModel,
-    identity: plurx_core::fs_secure::FileIdentity,
-    receipt: Option<&plurx_core::store::background_jobs_transcription::SubtitleModelReceipt>,
-) -> bool {
-    receipt.is_some_and(|receipt| {
-        receipt.node_id == node_id
-            && receipt.model_id == spec.id
-            && receipt.model_sha256 == spec.sha256
-            && receipt.model_file_identity == artifacts::identity_key(identity)
-    })
 }
 
 #[derive(Debug, PartialEq, Eq)]

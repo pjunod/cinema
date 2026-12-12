@@ -1,4 +1,220 @@
-use super::*;
+/// The source timeline behind one capability-authenticated HLS session.
+/// Subtitle child requests resolve this instead of accepting a file id from
+/// the URL, so one session capability can never be used to read another file.
+///
+/// HDR retains its established diagnostic declaration. SDR master variants
+/// carry no `CODECS`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HlsContext {
+    /// A versioned resolved output budget; absence preserves legacy metadata.
+    pub bandwidth: Option<plurx_core::transcode::OutputBandwidth>,
+    pub file_id: i64,
+    pub start_seconds: f64,
+    /// The source timestamp that this session's media calls t=0. See
+    /// `Session::media_origin_seconds` — subtitle cue shifting uses this, and
+    /// using `start_seconds` instead is the P0-2 defect.
+    pub media_origin_seconds: f64,
+    pub codecs: String,
+    pub codec_facts: Option<FrozenHlsCodecFacts>,
+    pub supplemental_codecs: Option<String>,
+    /// Maximum video frame rate from the source probe. Apple requires this on
+    /// every video variant in a multivariant playlist.
+    pub frame_rate: Option<f64>,
+}
+
+impl HlsContext {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        self.codecs
+            .capacity()
+            .checked_add(
+                self.supplemental_codecs
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )?
+            .checked_add(
+                self.codec_facts
+                    .as_ref()
+                    .map_or(Some(0), FrozenHlsCodecFacts::requested_heap_bytes)?,
+            )
+    }
+}
+
+/// The frozen component facts of a session's output, separate from the
+/// legacy diagnostic string. They are part of the producer identity and carry
+/// the retained-output bandwidth. Missing audio is not evidence of a
+/// video-only rendition.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FrozenHlsCodecFacts {
+    video: Option<(String, CodecVideoOrigin)>,
+    audio: CodecAudioFact,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retained_output: Option<RetainedOutputFacts>,
+}
+
+impl FrozenHlsCodecFacts {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        self.video
+            .as_ref()
+            .map_or(0, |(codec, _)| codec.capacity())
+            .checked_add(match &self.audio {
+                CodecAudioFact::ResolvedOutput(codec) => codec.capacity(),
+                _ => 0,
+            })?
+            .checked_add(self.retained_output.as_ref().map_or(Some(0), |output| {
+                output
+                    .artifact_id
+                    .capacity()
+                    .checked_add(output.output_identity.capacity())
+            })?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedOutputFacts {
+    pub artifact_id: String,
+    pub output_identity: String,
+    pub average_bps: u64,
+    pub peak_bps: u64,
+}
+
+impl RetainedOutputFacts {
+    pub fn valid(&self) -> bool {
+        uuid::Uuid::parse_str(&self.artifact_id).is_ok()
+            && self.output_identity.len() == 64
+            && self
+                .output_identity
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            && self.average_bps > 0
+            && self.peak_bps > 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+enum CodecVideoOrigin {
+    QualifiedEncoder,
+    OutputInit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+enum CodecAudioFact {
+    Unknown,
+    Absent,
+    ResolvedOutput(String),
+    LegacyAacEncode,
+}
+
+impl FrozenHlsCodecFacts {
+    pub fn encoded(plan: &plurx_core::transcode::ResolvedTranscode) -> Self {
+        let mut facts = Self::audio(
+            plan.options().audio.as_ref(),
+            plan.options().input_has_audio,
+            true,
+        );
+        facts.video = plan
+            .output_contract()
+            .sdr_avc()
+            .map(|proof| (proof.codec().to_owned(), CodecVideoOrigin::QualifiedEncoder));
+        facts
+    }
+
+    pub fn audio(
+        delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
+        has_audio: bool,
+        legacy_aac_encode: bool,
+    ) -> Self {
+        use plurx_core::playback::audio::AudioAction;
+        let audio = match delivery {
+            Some(delivery) if !delivery.valid_snapshot() => CodecAudioFact::Unknown,
+            Some(delivery) if matches!(delivery.action, AudioAction::None) => {
+                CodecAudioFact::Absent
+            }
+            // The copied name does not distinguish AAC-LC from HE-AAC;
+            // this path has no frozen output AudioSpecificConfig yet.
+            Some(delivery) if matches!(&delivery.action, AudioAction::Copy { codec, .. } if codec == "aac") => {
+                CodecAudioFact::Unknown
+            }
+            Some(delivery) => audio_sample_type(delivery.codec())
+                .map(|codec| CodecAudioFact::ResolvedOutput(codec.to_owned()))
+                .unwrap_or(CodecAudioFact::Unknown),
+            None if !has_audio => CodecAudioFact::Absent,
+            None if legacy_aac_encode => CodecAudioFact::LegacyAacEncode,
+            None => CodecAudioFact::Unknown,
+        };
+        Self {
+            video: None,
+            audio,
+            retained_output: None,
+        }
+    }
+
+    pub fn with_retained_output(mut self, facts: Option<RetainedOutputFacts>) -> Self {
+        self.retained_output = facts;
+        self
+    }
+
+    pub fn retained_bandwidth(&self) -> Option<plurx_core::transcode::OutputBandwidth> {
+        self.retained_output
+            .as_ref()
+            .map(|facts| plurx_core::transcode::OutputBandwidth {
+                average_bps: facts.average_bps,
+                peak_bps: facts.peak_bps,
+            })
+    }
+
+    pub fn bind_output_avc_init(&mut self, codec: String) {
+        self.video = Some((codec, CodecVideoOrigin::OutputInit));
+    }
+
+    pub fn bind_output_hevc_init(&mut self, codec: String) {
+        self.video = Some((codec, CodecVideoOrigin::OutputInit));
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CopySessionOptions {
+    pub transcode_audio: bool,
+    pub preserve_dolby_vision: bool,
+    /// Rewrite Profile 7 RPUs to Profile 8.1 in the fragments the copy pipe
+    /// writes. Only ever set beside `preserve_dolby_vision`.
+    pub convert_dolby_vision: bool,
+    /// See `SessionKind::Copy::dual_layer_as_copied`.
+    pub dual_layer_as_copied: bool,
+    /// The stripped copy should carry the title's generated HDR10+: the
+    /// request's display reported no peak to target
+    /// (`hdr10plus_copy_serving::wants_generated`). The start still needs a
+    /// current scan and a proved clock before it carries it.
+    pub hdr10plus_generated: bool,
+}
+
+pub fn audio_sample_type(codec: Option<&str>) -> Option<&'static str> {
+    match codec {
+        Some("aac") => Some("mp4a.40.2"),
+        Some("ac3" | "ac-3") => Some("ac-3"),
+        Some("eac3" | "eac-3" | "ec-3") => Some("ec-3"),
+        Some("mp3") => Some("mp4a.40.34"),
+        Some("alac") => Some("alac"),
+        Some("flac") => Some("fLaC"),
+        Some("truehd") => Some("mlpa"),
+        Some("dts") => Some("mp4a.A9"),
+        _ => None,
+    }
+}
 
 fn audio_track(
     file: &plurx_core::domain::MediaFile,
@@ -20,7 +236,7 @@ fn copied_audio_codec(
 ) -> Option<&'static str> {
     let codec = audio_track(file, selected).map(|track| track.codec.as_str());
     // TrueHD and DTS need a frozen typed delivery to establish the muxed entry.
-    super::ladder::audio_sample_type(codec.filter(|codec| !matches!(*codec, "truehd" | "dts")))
+    audio_sample_type(codec.filter(|codec| !matches!(*codec, "truehd" | "dts")))
 }
 
 /// What a copy with no post-mux converter can actually deliver, given what
@@ -70,7 +286,7 @@ fn copied_audio_codec(
 ///
 /// A separate value rather than a mutation, so the caller keeps the decision's
 /// answer to log the difference.
-pub(super) fn served_copy_options(
+pub fn served_copy_options(
     file: &plurx_core::domain::MediaFile,
     options: CopySessionOptions,
 ) -> CopySessionOptions {
@@ -86,7 +302,7 @@ pub(super) fn served_copy_options(
     }
 }
 
-pub(super) fn copied_hls_codecs(
+pub fn copied_hls_codecs(
     file: &plurx_core::domain::MediaFile,
     audio_index: Option<i64>,
     options: CopySessionOptions,

@@ -124,7 +124,7 @@ pub(crate) const INITIAL_HARDWARE_BACKGROUND_YIELD: Duration = Duration::from_se
 pub(crate) mod adaptive_attempts;
 #[path = "transcode/deps.rs"]
 mod deps;
-pub(crate) use deps::{TranscodeAppHooks, TranscodeDeps};
+pub(crate) use deps::{SubtitleJobs, TranscodeAppHooks, TranscodeDeps};
 #[cfg(target_os = "linux")]
 #[path = "transcode/adaptive_planning.rs"]
 mod adaptive_planning;
@@ -500,9 +500,7 @@ pub(crate) use media_origin::*;
 // split: end media-origin
 
 // split: begin hls-codecs
-#[path = "transcode/hls_codecs.rs"]
-mod hls_codecs;
-use hls_codecs::*;
+use plurxd_media::hls_codecs::{copied_hls_codecs, served_copy_options};
 // split: end hls-codecs
 
 pub(crate) mod control_response;
@@ -520,6 +518,7 @@ mod source_subtitles;
 pub(crate) mod start_plan;
 pub(crate) mod start_response;
 // Old path (PLAN.md shim): subtitle naming moved to crate::subtitle_names.
+#[cfg(test)]
 pub(crate) use crate::subtitle_names;
 
 // split: begin cluster-adoption
@@ -817,7 +816,7 @@ pub struct TranscodeManager {
     subtitle_cache: PathBuf,
     subtitle_calls: Option<crate::cluster::calls::PeerTransport>,
     subtitle_directory: Option<crate::cluster::Directory>,
-    subtitle_jobs: Option<Arc<crate::job_manager::JobManager>>,
+    subtitle_jobs: Option<Arc<dyn SubtitleJobs>>,
     caps: EncoderCaps,
     /// Portable decoder names inventoried from this exact ffmpeg at boot.
     decoders: Vec<String>,

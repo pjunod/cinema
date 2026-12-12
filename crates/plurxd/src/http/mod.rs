@@ -104,6 +104,7 @@ pub(crate) mod sharing;
 mod sharing_decision_decode;
 pub(crate) use sharing_decision_decode::bounded_decision_value;
 pub(crate) mod sharing_direct_wire;
+mod sharing_ingress_close;
 #[allow(dead_code)]
 pub(crate) mod sharing_playback_wire;
 #[allow(dead_code)]
@@ -2851,7 +2852,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             crate::sharing_connection_custody::CLOSE_PATH,
-            post(crate::sharing_connection_custody::close_http).layer(DefaultBodyLimit::max(2048)),
+            post(sharing_ingress_close::close_http).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
             crate::media_sessions::RELAY_PATH,
@@ -3598,19 +3599,16 @@ async fn desktop_http_admission_gate(
     with_http_restart_admission(admission, next.run(request)).await
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-tokio::task_local! {
-    static HTTP_RESTART_ADMISSION: std::cell::RefCell<Option<HttpRestartAdmission>>;
-}
+pub(crate) use crate::media_sessions::retain_relay_restart_admission;
+use crate::media_sessions::HttpRestartAdmission;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) async fn with_http_restart_admission(
     admission: crate::serving_fence::RestartAdmission,
     response: impl std::future::Future<Output = Response>,
 ) -> Response {
-    let mut scope = std::pin::pin!(HTTP_RESTART_ADMISSION.scope(
-        std::cell::RefCell::new(Some(HttpRestartAdmission::Original { _owner: admission })),
-        response,
+    let mut scope = std::pin::pin!(crate::media_sessions::scope_relay_restart_admission(
+        admission, response,
     ));
     let response = scope.as_mut().await;
     let admission = scope
@@ -3620,28 +3618,6 @@ pub(crate) async fn with_http_restart_admission(
     response.map(|body| axum::body::Body::new(RestartAdmissionBody::new(body, admission)))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn retain_relay_restart_admission(
-) -> Option<std::sync::Arc<crate::serving_fence::RestartAdmission>> {
-    HTTP_RESTART_ADMISSION
-        .try_with(|admission| {
-            let mut admission = admission.borrow_mut();
-            let owner = match admission.take()? {
-                HttpRestartAdmission::Original { _owner: owner } => std::sync::Arc::new(owner),
-                HttpRestartAdmission::Shared(owner) => owner,
-            };
-            *admission = Some(HttpRestartAdmission::Shared(std::sync::Arc::clone(&owner)));
-            Some(owner)
-        })
-        .ok()
-        .flatten()
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn retain_relay_restart_admission(
-) -> Option<std::sync::Arc<crate::serving_fence::RestartAdmission>> {
-    None
-}
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 async fn desktop_http_admission_gate(
     State(_state): State<AppState>,
@@ -3649,14 +3625,6 @@ async fn desktop_http_admission_gate(
     next: Next,
 ) -> Response {
     next.run(request).await
-}
-
-enum HttpRestartAdmission {
-    Original {
-        _owner: crate::serving_fence::RestartAdmission,
-    },
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    Shared(std::sync::Arc<crate::serving_fence::RestartAdmission>),
 }
 
 /// Direct response bodies (including Range reconnects) own admission until

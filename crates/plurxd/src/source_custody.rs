@@ -22,23 +22,8 @@ mod diagnostics;
 
 /// Configure the process-wide verifier once from startup's canonical managed
 /// roots. Unit AppStates do not mutate this registry or inherit test roots.
-pub(crate) async fn configure_access_roots(
-    config: &plurx_core::config::Config,
-    dirs: &crate::dirs::Dirs,
-) -> Result<(), String> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let validated = match crate::dv_tools::ToolSet::capture().await {
-        Ok(Some(tools)) => tools.executable_directories(),
-        Ok(None) => Vec::new(),
-        Err(error) => {
-            tracing::warn!(%error, "invalid DV helper bundle is excluded from source-access tool roots");
-            Vec::new()
-        }
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let validated = Vec::new();
-    let (owned, tools) = access_root_paths(config, dirs, &validated);
-    plurx_core::process::source_lifetime::set_daemon_roots(&owned, &tools).map_err(|error| {
+pub(crate) fn configure_access_roots(owned: &[PathBuf], tools: &[PathBuf]) -> Result<(), String> {
+    plurx_core::process::source_lifetime::set_daemon_roots(owned, tools).map_err(|error| {
         let error = error.to_string();
         ACCESS_ROOTS_ERROR.get_or_init(|| error.clone());
         error
@@ -50,6 +35,7 @@ pub(crate) async fn configure_access_roots(
 pub(crate) fn access_root_paths(
     config: &plurx_core::config::Config,
     dirs: &crate::dirs::Dirs,
+    media_programs: &[String],
     validated_tool_directories: &[PathBuf],
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let owned = vec![
@@ -71,17 +57,14 @@ pub(crate) fn access_root_paths(
         .into_iter()
         .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
         .collect();
-    for program in [
-        crate::ffmpeg::ffmpeg_bin(),
-        crate::ffmpeg::ffprobe_bin(),
-        crate::ffmpeg::bound_ffprobe_bin(),
-        "dovi_tool".into(),
-        "mkvmerge".into(),
-        "nvidia-smi".into(),
-        "vainfo".into(),
-        "vulkaninfo".into(),
-    ] {
-        let path = Path::new(&program);
+    for program in media_programs.iter().map(String::as_str).chain([
+        "dovi_tool",
+        "mkvmerge",
+        "nvidia-smi",
+        "vainfo",
+        "vulkaninfo",
+    ]) {
+        let path = Path::new(program);
         let found = if path.components().count() > 1 {
             std::fs::canonicalize(path).ok()
         } else {

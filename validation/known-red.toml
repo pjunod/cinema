@@ -131,11 +131,11 @@ command = "PLURX_SHARING_FIXTURE_IP=100.127.89.2 cargo test --locked -p plurxd -
 
 # A passing operator-run Metal control, not expiring known-red debt.
 [[fixtures]]
-test = "crates/plurxd/src/pipeprobe.rs::pipeprobe::tests::real_neutral_peak_gate_rejects_old_metal_units"
+test = "crates/plurxd-media/src/pipeprobe.rs::pipeprobe::tests::real_neutral_peak_gate_rejects_old_metal_units"
 owner = "hdr-tone-map"
 reason = "requires an Apple Silicon Metal device and pinned Jellyfin FFmpeg"
 requires = "macOS Apple Silicon; pinned Jellyfin FFmpeg with VideoToolbox and Metal"
-command = "cargo test --locked -p plurxd --lib pipeprobe::tests::real_neutral_peak_gate_rejects_old_metal_units -- --ignored --exact --nocapture"
+command = "cargo test --locked -p plurxd-media --lib pipeprobe::tests::real_neutral_peak_gate_rejects_old_metal_units -- --ignored --exact --nocapture"
 # Packaged-engine qualification needs explicit immutable engine/model assets;
 # it is an opt-in fixture, not a temporarily broken product test.
 [[fixtures]]

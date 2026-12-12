@@ -2,8 +2,8 @@
 //! ledger, retirement and settlement as a Source VOD owner, with no producer:
 //! the held file is the fence. HTTP callers only wait.
 use super::*;
-use crate::sharing::direct_wire::SourceDirectStart;
 use crate::transcode::source_playback::{SourceCopyPresentation, SourcePlaybackTarget};
+use crate::transcode::start_response::SourceDirectStart;
 #[cfg(target_os = "linux")]
 use futures_util::FutureExt;
 #[cfg(target_os = "linux")]
@@ -768,7 +768,7 @@ impl TranscodeManager {
             .requested_heap_bytes()?
             .checked_add(ingress.requested_heap_bytes()?)?;
         let direct_heap = prepared.persistent_direct_heap_bytes()?;
-        let maximum_mime = crate::sharing::direct_wire::DIRECT_MIMES
+        let maximum_mime = crate::transcode::start_response::DIRECT_MIMES
             .iter()
             .map(|mime| mime.len())
             .max()
@@ -828,7 +828,7 @@ impl TranscodeManager {
             || !prepared.matches_assignment(&assignment)
             || !activation.assignment().same_identity(&assignment)
             || !ingress.assignment().same_identity(&assignment)
-            || ingress.registry_boot_id() != deps.sharing.accepted_drivers.boot_id()
+            || ingress.registry_boot_id() != deps.ingress_registry_boot_id
         {
             return Err(SourceWorkerNoAdmission::refused(
                 &assignment,
@@ -892,7 +892,7 @@ impl TranscodeManager {
                 path_len,
             )
         };
-        let registry_boot_id = deps.sharing.accepted_drivers.boot_id();
+        let registry_boot_id = deps.ingress_registry_boot_id;
         let mut registry = self.source_workers.entries.lock().expect("Source workers");
         if let Some(owner) = registry
             .iter()
@@ -1010,7 +1010,7 @@ impl TranscodeManager {
             gate: Arc::new(SourceProducerAuthority::new(
                 Arc::clone(&self.store),
                 deps.cluster.source_members(),
-                Arc::clone(&deps.sharing.key),
+                Arc::clone(&deps.sharing_key),
                 registry_boot_id,
                 ingress,
                 activation.preparation_scope(),

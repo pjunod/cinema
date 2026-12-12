@@ -4981,7 +4981,7 @@ impl LiveTvManager {
                         .await
                         .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?,
                 );
-                let lifetime = crate::http::stream::RelayLifetime::new(
+                let lifetime = plurxd_admission::admission::relay_lifetime::RelayLifetime::new(
                     restart,
                     #[cfg(target_os = "linux")]
                     Some(lane),
@@ -5040,7 +5040,7 @@ impl LiveTvManager {
                         .try_acquire_protected_playback_lane()
                         .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?,
                 );
-                let lifetime = crate::http::stream::RelayLifetime::new(
+                let lifetime = plurxd_admission::admission::relay_lifetime::RelayLifetime::new(
                     restart,
                     #[cfg(target_os = "linux")]
                     Some(lane),
@@ -10292,13 +10292,13 @@ async fn read_bounded_regular_file(path: &Path, max: u64) -> Result<Vec<u8>, Liv
 struct LiveSegmentFile {
     file: tokio::fs::File,
     cache_pin: Option<crate::playback_cache::CachePin>,
-    lifetime: crate::http::stream::RelayLifetime,
+    lifetime: plurxd_admission::admission::relay_lifetime::RelayLifetime,
 }
 
 async fn open_owned_bounded_segment(
     path: PathBuf,
     expected_len: u64,
-    lifetime: crate::http::stream::RelayLifetime,
+    lifetime: plurxd_admission::admission::relay_lifetime::RelayLifetime,
 ) -> Result<LiveSegmentFile, LiveTvError> {
     if !lifetime.is_owned() {
         return open_bounded_segment(&path, expected_len).await;
@@ -10340,7 +10340,7 @@ async fn open_bounded_segment(
     Ok(LiveSegmentFile {
         file,
         cache_pin,
-        lifetime: crate::http::stream::RelayLifetime::default(),
+        lifetime: plurxd_admission::admission::relay_lifetime::RelayLifetime::default(),
     })
 }
 

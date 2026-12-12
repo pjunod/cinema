@@ -36,6 +36,7 @@ doc = false
 cluster-integration-tests = ["plurxd-playback/cluster-integration-tests"]
 
 [dependencies]
+plurxd-catalog-http = { path = "../plurxd-catalog-http" }
 plurxd-playback = { path = "../plurxd-playback" }
 plurxd-admission = { path = "../plurxd-admission" }
 plurxd-media = { path = "../plurxd-media" }
@@ -142,6 +143,7 @@ wasmtime = { version = "=50.0.0", default-features = false, features = ["std", "
 sha2 = { workspace = true }
 
 [dev-dependencies]
+plurxd-media = { path = "../plurxd-media", features = ["test-support"] }
 plurxd-base = { path = "../plurxd-base", features = ["test-support"] }
 plurxd-playback = { path = "../plurxd-playback", features = ["test-support"] }
 plurxd-admission = { path = "../plurxd-admission", features = ["test-support"] }

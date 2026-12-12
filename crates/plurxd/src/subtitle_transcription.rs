@@ -21,9 +21,10 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::sync::Arc;
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 use tokio::io::AsyncReadExt;
@@ -951,7 +952,7 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
                 crate::fragment_index_cluster::SourceFence::clone_current_held(source)
                     .map_err(StoreError::Task)?,
                 "application/octet-stream",
-                Arc::clone(budget),
+                budget.clone(),
             )
             .await
             .map_err(StoreError::Task)?,

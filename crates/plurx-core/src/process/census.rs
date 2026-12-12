@@ -21,16 +21,16 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 /// The crates whose code runs inside plurxd. `plurx-cluster-check` is a
-/// separate harness binary and never a daemon child. plurxd-base,
-/// plurxd-cluster, plurxd-playback, plurxd-telemetry and plurxd-version were split out of plurxd and run inside
-/// it.
-const DAEMON_CRATES: [&str; 11] = [
+/// separate harness binary and never a daemon child. Include each library
+/// extracted from the daemon that can launch a process inside it.
+const DAEMON_CRATES: &[&str] = &[
     "plurx-core",
     "plurxd",
     "plurxd-base",
     "plurxd-cluster",
     "plurxd-playback",
     "plurxd-admission",
+    "plurxd-catalog-http",
     "plurxd-media",
     "plurxd-telemetry",
     "plurxd-version",
@@ -499,7 +499,7 @@ pub(super) fn daemon_production_sources() -> Vec<(PathBuf, String)> {
         .expect("crates directory")
         .to_owned();
     let mut sources = Vec::new();
-    for name in DAEMON_CRATES {
+    for &name in DAEMON_CRATES {
         let root = crates.join(name).join("src");
         let mut files = Vec::new();
         walk(&root, &mut files);
@@ -821,6 +821,10 @@ fn clippy_refuses_every_spawning_method_outside_tests() {
         ),
         (
             "plurxd/src/lib.rs",
+            "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
+        ),
+        (
+            "plurxd-media/src/lib.rs",
             "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
         ),
     ] {

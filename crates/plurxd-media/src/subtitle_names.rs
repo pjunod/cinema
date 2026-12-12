@@ -4,7 +4,7 @@ use plurx_core::domain::{MediaFile, SubtitleStream};
 /// concern, so they live here rather than in core — but the set is kept in
 /// step with the alias table `language_tag` reads, so a language that matches
 /// never renders as a bare three-letter code.
-pub(crate) fn language_name(raw: Option<&str>) -> &str {
+pub fn language_name(raw: Option<&str>) -> &str {
     match language_tag(raw) {
         "en" => "English",
         "it" => "Italian",
@@ -37,7 +37,7 @@ pub(crate) fn language_name(raw: Option<&str>) -> &str {
     }
 }
 
-pub(crate) fn playback_subtitle_title(file: &MediaFile, index: usize) -> Option<&str> {
+pub fn playback_subtitle_title(file: &MediaFile, index: usize) -> Option<&str> {
     let track = file.subtitle_streams.get(index)?;
     if file
         .downloaded_subtitle(index as i64)
@@ -106,7 +106,7 @@ fn negated_before(prefix: &str) -> bool {
     matches!(word, "non" | "not" | "no" | "never")
 }
 
-pub(crate) fn track_is_forced(track: &SubtitleStream) -> bool {
+pub fn track_is_forced(track: &SubtitleStream) -> bool {
     track.forced || track.title.as_deref().is_some_and(title_marks_forced)
 }
 
@@ -119,7 +119,7 @@ pub(crate) fn track_is_forced(track: &SubtitleStream) -> bool {
 /// The title sniff stays as the fallback, because a library probed before
 /// plurx read that disposition has nothing else to go on and re-probing is
 /// manual — so the naming convention keeps working exactly as it did.
-pub(crate) fn subtitle_characteristics(track: &SubtitleStream) -> Option<&'static str> {
+pub fn subtitle_characteristics(track: &SubtitleStream) -> Option<&'static str> {
     const ACCESSIBILITY: &str =
         "public.accessibility.transcribes-spoken-dialog,public.accessibility.describes-music-and-sound";
     if track.hearing_impaired {
@@ -146,10 +146,7 @@ pub(crate) fn subtitle_characteristics(track: &SubtitleStream) -> Option<&'stati
 /// name — so a duplicate is not a cosmetic wart, it is the client selecting
 /// the wrong track or none at all. Disambiguate by occurrence, leaving the
 /// first one alone so the common single-track case reads naturally.
-pub(crate) fn unique_subtitle_names(
-    file: &MediaFile,
-    native: &[(usize, &SubtitleStream)],
-) -> Vec<String> {
+pub fn unique_subtitle_names(file: &MediaFile, native: &[(usize, &SubtitleStream)]) -> Vec<String> {
     let mut seen = std::collections::HashMap::<String, usize>::new();
     let mut emitted = std::collections::HashSet::new();
     native
@@ -171,7 +168,7 @@ pub(crate) fn unique_subtitle_names(
         .collect()
 }
 
-pub(crate) fn quoted(value: &str) -> String {
+pub fn quoted(value: &str) -> String {
     value
         .chars()
         .map(|c| match c {
@@ -187,6 +184,6 @@ pub(crate) fn quoted(value: &str) -> String {
 /// this module used to keep a ten-language copy of it, which silently passed
 /// "dut"/"cze"/"gre" through as non-BCP-47 and defeated viewer-language
 /// matching for every language the copy had not learned.
-pub(crate) fn language_tag(raw: Option<&str>) -> &str {
+pub fn language_tag(raw: Option<&str>) -> &str {
     plurx_core::tracks::bcp47_tag(raw)
 }

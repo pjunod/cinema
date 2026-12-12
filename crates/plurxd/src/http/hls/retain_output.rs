@@ -9,7 +9,7 @@
 use super::*;
 
 pub(crate) use crate::media_sessions::retain_output::{
-    RETAIN_OUTPUT_MAX_BYTES, RETAIN_OUTPUT_PATH,
+    RetainOutputRelayRequest, RETAIN_OUTPUT_MAX_BYTES, RETAIN_OUTPUT_PATH,
 };
 
 /// The public body: `{"retain_output": false}`. `true` is refused, because
@@ -18,13 +18,6 @@ pub(crate) use crate::media_sessions::retain_output::{
 #[serde(deny_unknown_fields)]
 pub(crate) struct RetainOutputRequest {
     pub retain_output: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RetainOutputRelayRequest {
-    pub session_id: String,
-    pub expected_owner_node_id: String,
 }
 
 /// `POST /api/v1/hls/{session}/retain-output`.

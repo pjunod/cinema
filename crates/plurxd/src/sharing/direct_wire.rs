@@ -8,10 +8,12 @@ use super::{
 };
 use crate::source_input::file_range::{file_range_head, plan_file_range, FileRangePlan};
 use crate::transcode::source_playback::SourcePlaybackTarget;
+use crate::transcode::start_response::is_direct_uuid;
+pub(crate) use crate::transcode::start_response::{SourceDirectStart, DIRECT_MIMES};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use plurx_core::sharing_resources::SharingResourceUnsupported;
 use serde::{Deserialize, Serialize};
-use uuid::{Uuid, Variant};
+use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, SharingResourceUnsupported>;
 
@@ -19,7 +21,6 @@ type Result<T> = std::result::Result<T, SharingResourceUnsupported>;
 /// travels inside the ordinary `CreateSession`, so it is part of the B recipe
 /// fingerprint and of the Source canonical request identity by construction.
 pub(crate) const DIRECT_PRESENTATION: &str = "direct";
-const MAX_SAFE: i64 = 9_007_199_254_740_991;
 const MAX_START_BYTES: usize = 16 * 1024;
 /// Longest single Range value relayed. Local direct play parses any length;
 /// a longer value is refused by B before Source IO (431), never truncated.
@@ -29,60 +30,12 @@ pub(crate) const MAX_RANGE_VALUE_BYTES: usize = 16 * 1024;
 /// Content-Length header without breaking the transport framing.
 pub(crate) const PLANNED_LENGTH_HEADER: &str = "cinemashare-content-length";
 
-/// Exactly the audio/video media types Local direct play's content type
-/// table can name, plus its unknown-extension fallback.
-pub(crate) const DIRECT_MIMES: &[&str] = &[
-    "video/mp4",
-    "video/webm",
-    "video/x-matroska",
-    "video/mp2t",
-    "video/x-msvideo",
-    "audio/mp4",
-    "audio/aac",
-    "audio/mpeg",
-    "audio/flac",
-    "audio/ogg",
-    "audio/wav",
-    "audio/x-ms-wma",
-    "application/octet-stream",
-];
-
-fn v4(id: Uuid) -> bool {
-    !id.is_nil() && id.get_version_num() == 4 && id.get_variant() == Variant::RFC4122
-}
-
 /// Whether a complete client `CreateSession` JSON asks for direct play.
 pub(crate) fn session_presentation_is_direct(session: &serde_json::Value) -> bool {
     session
         .get("presentation")
         .and_then(serde_json::Value::as_str)
         == Some(DIRECT_PRESENTATION)
-}
-
-/// The Source's published direct session: its lineage and the represented
-/// file's length and media type. No control URL is advertised because no
-/// control exchange exists for direct play, Local or shared.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SourceDirectStart {
-    pub session_id: String,
-    pub control_epoch: i64,
-    pub length: u64,
-    pub mime: String,
-}
-impl SourceDirectStart {
-    pub(crate) fn validate(&self) -> Result<()> {
-        let session = Uuid::parse_str(&self.session_id).map_err(|_| SharingResourceUnsupported)?;
-        if !v4(session)
-            || session.to_string() != self.session_id
-            || !(1..=MAX_SAFE).contains(&self.control_epoch)
-            || self.length > MAX_SAFE as u64
-            || !DIRECT_MIMES.contains(&self.mime.as_str())
-        {
-            return Err(SharingResourceUnsupported);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -117,7 +70,7 @@ impl DecodedSourceDirectStart {
         if &envelope.reference != expected
             || expected.server_id.is_nil()
             || expected.catalogue_epoch.is_nil()
-            || !v4(envelope.incarnation_id)
+            || !is_direct_uuid(envelope.incarnation_id)
             || serde_json::to_value(&envelope).map_err(|_| SharingResourceUnsupported)? != value
         {
             return Err(SharingResourceUnsupported);
@@ -340,7 +293,7 @@ impl SharedDirectStart {
         direct: &SourceDirectStart,
     ) -> Result<Self> {
         direct.validate()?;
-        if !v4(session_id)
+        if !is_direct_uuid(session_id)
             || !file_base.starts_with("/api/v1/shared/imports/")
             || file_base.contains(['?', '#'])
         {

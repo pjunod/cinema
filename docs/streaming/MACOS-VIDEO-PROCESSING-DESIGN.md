@@ -73,7 +73,7 @@ Code anchors:
 [argv and filters](../../crates/plurx-core/src/transcode/mod.rs),
 [encoder](../../crates/plurx-core/src/transcode/encoder.rs),
 [pipelines](../../crates/plurx-core/src/transcode/pipeline.rs),
-[startup probe](../../crates/plurxd/src/pipeprobe.rs),
+[startup probe](../../crates/plurxd-media/src/pipeprobe.rs),
 [manager construction](../../crates/plurxd/src/transcode/manager/construct.rs),
 [Live TV](../../crates/plurxd/src/live_tv.rs).
 

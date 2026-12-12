@@ -1114,7 +1114,7 @@ mod bundle_capture_tests {
         };
         let validated_directories = tools.executable_directories();
         let (_, production_tools) =
-            crate::source_custody::access_root_paths(&config, &dirs, &validated_directories);
+            crate::source_access_root_paths(&config, &dirs, &validated_directories);
         for executable in [&tools.renderer, &tools.scanner] {
             let parent = executable.parent().expect("validated helper directory");
             assert!(

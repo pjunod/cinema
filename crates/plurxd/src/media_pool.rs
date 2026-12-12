@@ -17,6 +17,7 @@ use plurx_core::cluster::membership::ActivityPeer;
 use plurx_core::cluster::membership::MembershipManager;
 use plurx_core::domain::MediaFile;
 use plurx_core::store::background_jobs_resources::SourcePlacementPressure;
+pub(crate) use plurxd_media::planning::{FiniteServiceRequest, PlanningBinding};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -244,7 +245,7 @@ impl AdaptiveWorkerQuote {
     }
 }
 
-/// Borrow existing catalog services without retaining a deep AppState copy.
+/// Borrow catalog services without retaining a copy of the daemon state.
 /// Concrete views preserve the same membership, readiness and source checks.
 pub(crate) trait QualityCatalogServices: Send + Sync {
     fn quality_store(&self) -> &Arc<dyn plurx_core::store::Store>;
@@ -255,9 +256,7 @@ pub(crate) trait QualityCatalogServices: Send + Sync {
     fn quality_applied(&self) -> Option<&plurx_core::store::AppliedView> {
         None
     }
-    fn quality_app(&self) -> &dyn MediaPoolAppHooks {
-        deps::http_hooks()
-    }
+    fn quality_app(&self) -> &dyn MediaPoolAppHooks;
 }
 impl<T: QualityCatalogServices + ?Sized> QualityCatalogServices for Arc<T> {
     fn quality_store(&self) -> &Arc<dyn plurx_core::store::Store> {
@@ -439,50 +438,6 @@ pub(crate) enum CatalogCause {
     AuthorityRefused,
     SnapshotUnavailable,
     PeerProtocol,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PlanningBinding {
-    pub generation: i64,
-    pub source_digest: String,
-}
-impl PlanningBinding {
-    fn snapshot_inputs(
-        snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
-    ) -> impl Serialize + '_ {
-        (
-            "plurx:planning-source-reorder-capacity:v2",
-            &snapshot.file,
-            &snapshot.probe_json,
-            crate::transcode::TranscodeManager::vod_reorder_from_snapshot(snapshot),
-            &snapshot.capacity.binding,
-            [
-                plurx_core::store::keys::MAX_HW_SESSIONS,
-                plurx_core::store::keys::SW_POOL_THREADS,
-                plurx_core::store::keys::MAX_HW_SESSIONS_PROVENANCE,
-                plurx_core::store::keys::SW_POOL_THREADS_PROVENANCE,
-            ]
-            .map(|key| (key, snapshot.settings.get(key))),
-        )
-    }
-
-    pub(crate) fn from_snapshot(snapshot: &plurx_core::store::PlaybackPlanningSnapshot) -> Self {
-        let mut digest = Sha256::new();
-        serde_json::to_writer(&mut digest, &Self::snapshot_inputs(snapshot))
-            .expect("source snapshot serializes");
-        Self {
-            generation: snapshot.generation,
-            source_digest: hex::encode(digest.finalize()),
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn bounded_source_digest(
-        snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
-    ) -> Option<[u8; 32]> {
-        crate::media_sessions::bounded_adaptive_digest_bytes(&Self::snapshot_inputs(snapshot)).ok()
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1267,41 +1222,6 @@ pub(crate) struct CreateReceiptMeasurements {
     pub copy_contract: Option<(bool, bool, bool)>,
     pub copy_matches_default: bool,
     pub outputs: Vec<crate::vodserve::retained::CatalogMeasuredOutput>,
-}
-
-/// An additive query attached only to the selected ordinary finite route.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct FiniteServiceRequest {
-    pub(crate) recipe_inputs: [u8; 32],
-    pub(crate) planning_generation: i64,
-    pub(crate) planning_source_digest: [u8; 32],
-}
-
-impl FiniteServiceRequest {
-    pub(crate) fn observation_key(
-        &self,
-        file_id: i64,
-        source_size: i64,
-        source_mtime: i64,
-        target_height: i64,
-        audio_index: Option<i64>,
-    ) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        hash.update(b"plurx:finite-service-offer:v1");
-        for value in [
-            file_id,
-            source_size,
-            source_mtime,
-            target_height,
-            audio_index.unwrap_or(-1),
-        ] {
-            hash.update(value.to_le_bytes());
-        }
-        hash.update(self.planning_generation.to_le_bytes());
-        hash.update(self.planning_source_digest);
-        hash.update(self.recipe_inputs);
-        hash.finalize().into()
-    }
 }
 
 /// One measured service window for the matching recipe and current mix.

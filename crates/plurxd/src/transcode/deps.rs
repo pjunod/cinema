@@ -8,7 +8,9 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) struct TranscodeDeps {
     pub(crate) store: Arc<dyn plurx_core::store::Store>,
-    pub(crate) sharing: Arc<crate::sharing::SharingManager>,
+    /// Immutable identity of the registry that accepted Source ingress.
+    pub(crate) ingress_registry_boot_id: uuid::Uuid,
+    pub(crate) sharing_key: Arc<plurx_core::secrets::CredentialKey>,
     pub(crate) cluster: crate::cluster::Cluster,
     #[cfg_attr(
         not(target_os = "linux"),
@@ -49,4 +51,11 @@ pub(crate) trait TranscodeAppHooks: Send + Sync {
         incarnation_id: &str,
         owner_epoch: i64,
     ) -> Result<crate::transcode::start_response::StartResponse, crate::api_error::ApiError>;
+}
+
+/// Transcode wires its admissions and source identity into the same queue
+/// that serves subtitle lookups, in either builder order.
+pub(crate) trait SubtitleJobs: crate::subtitle_source::JobsPort {
+    fn share_subtitle_admissions(&self, admissions: crate::admission::Admissions);
+    fn configure_source_identity(&self, identity: crate::source_custody::SourceIdentity);
 }

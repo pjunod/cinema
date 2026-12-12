@@ -1069,7 +1069,7 @@ struct TransportOriginal {
     cleanup: OriginalTask<()>,
     cleanup_started: bool,
     #[cfg(target_os = "linux")]
-    protection: Option<Arc<crate::http::stream::ProtectedOriginalWork>>,
+    protection: Option<Arc<plurxd_admission::admission::relay_lifetime::ProtectedOriginalWork>>,
 }
 
 pub(crate) struct CaptureOwners {
@@ -1501,7 +1501,7 @@ impl CaptureOwners {
         transport: &Arc<super::DvrTransport>,
         registry: &Arc<Mutex<super::super::LiveTvRegistry>>,
         #[cfg(target_os = "linux")] protection: Option<
-            Arc<crate::http::stream::ProtectedOriginalWork>,
+            Arc<plurxd_admission::admission::relay_lifetime::ProtectedOriginalWork>,
         >,
     ) -> Result<Arc<OriginalTask<Result<(), super::LiveTvError>>>, super::LiveTvError> {
         let mut cells = self

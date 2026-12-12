@@ -1895,7 +1895,7 @@ impl VodServe {
                 {
                     if let Some(node) = self.shared.cluster_node_id.as_deref() {
                         preparation =
-                            match crate::job_manager::enqueue_copy_preparation_for_object_with_viewer(
+                            match super::copy_request::enqueue_copy_preparation_for_object_with_viewer(
                                 self.shared.store.as_ref(),
                                 node,
                                 file,
@@ -1945,7 +1945,7 @@ impl VodServe {
             let reason = if needs_attestation {
                 match self.shared.cluster_node_id.as_deref() {
                     Some(node_id) => {
-                        match crate::job_manager::enqueue_copy_preparation_for_object_with_viewer(
+                        match super::copy_request::enqueue_copy_preparation_for_object_with_viewer(
                             self.shared.store.as_ref(),
                             node_id,
                             file,
@@ -4732,7 +4732,7 @@ impl VodServe {
                 if reason.is_none() && cluster_index_applies && source_binding.is_none() {
                     if let Some(node) = self.shared.cluster_node_id.as_deref() {
                         preparation =
-                            match crate::job_manager::enqueue_copy_preparation_for_object_with_viewer(
+                            match super::copy_request::enqueue_copy_preparation_for_object_with_viewer(
                                 self.shared.store.as_ref(),
                                 node,
                                 file,
@@ -4782,7 +4782,7 @@ impl VodServe {
             let reason = if needs_attestation && source_binding.is_none() {
                 match self.shared.cluster_node_id.as_deref() {
                     Some(node_id) => {
-                        match crate::job_manager::enqueue_copy_preparation_for_object_with_viewer(
+                        match super::copy_request::enqueue_copy_preparation_for_object_with_viewer(
                             self.shared.store.as_ref(),
                             node_id,
                             file,

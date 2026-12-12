@@ -57,7 +57,7 @@ fn resolve_bin(override_value: Option<String>, fallback: &str) -> String {
     plurx_core::process::resolve_media_tool(override_value, fallback, None)
 }
 
-pub use crate::media_tools::{ffmpeg_bin, ffprobe_bin};
+pub use plurxd_media::media_tools::{ffmpeg_bin, ffprobe_bin};
 
 /// Dedicated self-contained parser for descriptor-bound local source facts.
 /// General scanning keeps its configured FFprobe and codec/network behavior.

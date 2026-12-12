@@ -1,4 +1,6 @@
-use super::{CopyNormalizationContract, CopyNormalizationError, CopyNormalizers, PipeNormalizer};
+use super::{
+    Converter, CopyNormalizationContract, CopyNormalizationError, CopyNormalizers, PipeNormalizer,
+};
 use plurx_core::{
     domain::MediaFile,
     fmp4::{self, Fragment, FragmentReader, Init, PromotionInputs, TrackKind, Unit},
@@ -32,7 +34,7 @@ fn core_authored_mp4_head() -> (Init, Fragment) {
     )
 }
 
-pub(crate) fn non_dolby_file() -> MediaFile {
+fn non_dolby_file() -> MediaFile {
     MediaFile {
         downloaded_subtitles: Vec::new(),
         id: 1,
@@ -156,8 +158,7 @@ fn normalizers(init: &Init, head: &Fragment, convert: bool) -> CopyNormalizers {
     let pipe = || PipeNormalizer {
         raw_init: init.clone(),
         served_init: init.clone(),
-        converter: convert
-            .then(|| crate::dvpipe::Converter::for_init(init).expect("a describable init")),
+        converter: convert.then(|| Converter::for_init(init).expect("a describable init")),
     };
     let mut raw_parameters = PromotionInputs::from_fragment(head, init);
     raw_parameters.hdr10_sei.clear();
@@ -174,7 +175,7 @@ fn normalizers(init: &Init, head: &Fragment, convert: bool) -> CopyNormalizers {
 fn legacy_row(init: &Init, fragment: &Fragment, convert: bool) -> (Fragment, IndexRow) {
     let mut whole = fragment.clone();
     if convert {
-        crate::dvpipe::Converter::for_init(init)
+        Converter::for_init(init)
             .expect("a describable init")
             .convert(&mut whole)
             .expect("the whole fragment converts");
@@ -299,7 +300,7 @@ fn a_canonical_conversion_refusal_fails_the_pair() {
     let sound = testfixtures::with_dolby_vision_rpus(&testfixtures::video_only_pipe("closed-gop"));
     let (init, fragments) = read(&sound);
     let (_, broken) = read(&testfixtures::with_one_unconvertible_rpu(&sound, 0));
-    let refused = crate::dvpipe::Converter::for_init(&init)
+    let refused = Converter::for_init(&init)
         .expect("a describable init")
         .convert(&mut broken[0].clone())
         .expect_err("the whole fragment is refused")

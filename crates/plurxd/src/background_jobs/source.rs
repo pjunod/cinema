@@ -963,7 +963,7 @@ mod tests {
             crate::fragment_index_cluster::SourceFence::clone_current_held(&held)
                 .expect("first capability"),
             "application/octet-stream",
-            Arc::clone(&budget),
+            budget.clone(),
         )
         .await
         .expect("first bridge");
@@ -971,7 +971,7 @@ mod tests {
             crate::fragment_index_cluster::SourceFence::clone_current_held(&held)
                 .expect("same open description"),
             "application/octet-stream",
-            Arc::clone(&budget),
+            budget.clone(),
         )
         .await
         .expect("second bridge");

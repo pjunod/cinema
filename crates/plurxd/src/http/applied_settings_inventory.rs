@@ -283,11 +283,11 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
     ),
     // A peer's catalog answer plans at the sender's binding.
     // media_pool::local_quality_catalog reaches it through the
-    // MediaPoolAppHooks forward in media_pool/deps.rs.
+    // MediaPoolAppHooks forward in http/internal_media.rs.
     (
         "http/hls/start_plan.rs",
         "peer_catalog_plan",
-        "media_pool/deps.rs",
+        "http/internal_media.rs",
         "peer_catalog_plan",
     ),
     // D3d: a peers catalog request plans at the senders binding.
@@ -1150,6 +1150,7 @@ fn plurxd_cluster_never_reads_the_applied_settings_view() {
         ("../plurxd-cluster/src", "serving_fence.rs"),
         ("../plurxd-playback/src", "playback_control.rs"),
         ("../plurxd-admission/src", "admission.rs"),
+        ("../plurxd-catalog-http/src", "lib.rs"),
         ("../plurxd-media/src", "decoder_health.rs"),
         ("../plurxd-telemetry/src", "telemetry.rs"),
     ] {

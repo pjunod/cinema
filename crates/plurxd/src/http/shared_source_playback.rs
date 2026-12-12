@@ -4353,7 +4353,7 @@ async fn build_real_source_start_fixture(
                 state.node_id.clone(),
                 state.sharing.accepted_drivers.boot_id(),
             )
-            .with_subtitle_jobs(Arc::clone(&state.jobs))
+            .with_subtitle_jobs(state.jobs.clone())
             // The boot proof the HDR10 rung needs; the planner still decides the
             // grade from the player's caps.
             .with_hdr10_passthrough(matches!(mode, SourceFixtureMode::Hdr10))

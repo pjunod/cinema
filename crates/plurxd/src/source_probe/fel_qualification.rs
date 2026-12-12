@@ -3530,7 +3530,7 @@ mod tests {
             runtime_cache: fixture_root.join("runtime"),
             renditions: fixture_root.join("renditions"),
         };
-        let (owned, tools) = crate::source_custody::access_root_paths(&config, &dirs, &tools);
+        let (owned, tools) = crate::source_access_root_paths(&config, &dirs, &tools);
         for path in &owned {
             std::fs::create_dir_all(path).expect("private startup-owned directory");
         }

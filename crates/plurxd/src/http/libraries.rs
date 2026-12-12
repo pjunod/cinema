@@ -6,81 +6,43 @@ use std::path::PathBuf;
 use axum::extract::{Path, State};
 use axum::Json;
 use plurx_core::domain::{LibraryKind, NewLibrary};
-use serde::{Deserialize, Serialize};
+use plurxd_catalog_http::libraries::{check_interval, LibraryInput, ScanTriggered, ScheduleInput};
 
 use super::dto::LibraryDto;
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser};
 use crate::state::AppState;
 
-#[derive(Deserialize)]
-pub struct LibraryInput {
-    pub name: String,
-    pub kind: String,
-    pub paths: Vec<String>,
-    /// Flag a shows library as anime (absolute numbering + AniList).
-    #[serde(default)]
-    pub anime: bool,
-    /// Minutes between automatic scans for a NEW library; absent means
-    /// [`DEFAULT_SCAN_INTERVAL_MINS`]. Ignored on update, which keeps the
-    /// library's own schedule (`PUT …/schedule` changes it).
-    #[serde(default)]
-    pub scan_interval_mins: Option<i64>,
-}
-
 /// New libraries reconcile every six hours, so a Curator notification that
 /// never arrived is found by the next sweep rather than never (contract v2
 /// §5.2). Existing libraries keep what they have — `0` stays `0` — and
 /// Settings offers each a one-click opt-in.
 pub use plurx_core::domain::DEFAULT_SCAN_INTERVAL_MINS;
-/// A floor rather than a free-for-all: scanning a real library every minute
-/// is a NAS denial-of-service with a schedule attached, and the loop only
-/// ticks once a minute anyway. 0 (off) stays exactly 0.
-const MIN_INTERVAL_MINS: i64 = 15;
 
-fn check_interval(label: &str, value: i64) -> Result<(), ApiError> {
-    if value < 0 {
-        return Err(ApiError::BadRequest(format!("{label} cannot be negative")));
+fn validate_input(input: LibraryInput) -> Result<NewLibrary, ApiError> {
+    let kind = LibraryKind::parse(&input.kind)
+        .ok_or_else(|| ApiError::BadRequest(format!("unknown library kind `{}`", input.kind)))?;
+    if input.name.trim().is_empty() {
+        return Err(ApiError::BadRequest("library name is required".into()));
     }
-    if value > 0 && value < MIN_INTERVAL_MINS {
-        return Err(ApiError::BadRequest(format!(
-            "{label} must be 0 (off) or at least {MIN_INTERVAL_MINS} minutes"
-        )));
+    let paths: Vec<PathBuf> = input
+        .paths
+        .into_iter()
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        return Err(ApiError::BadRequest("at least one path is required".into()));
     }
-    Ok(())
-}
-
-impl LibraryInput {
-    fn validate(self) -> Result<NewLibrary, ApiError> {
-        let kind = LibraryKind::parse(&self.kind)
-            .ok_or_else(|| ApiError::BadRequest(format!("unknown library kind `{}`", self.kind)))?;
-        if self.name.trim().is_empty() {
-            return Err(ApiError::BadRequest("library name is required".into()));
-        }
-        let paths: Vec<PathBuf> = self
-            .paths
-            .into_iter()
-            .map(|p| p.trim().to_owned())
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        if paths.is_empty() {
-            return Err(ApiError::BadRequest("at least one path is required".into()));
-        }
-        // Anime only applies to shows libraries.
-        let anime = self.anime && kind == LibraryKind::Shows;
-        Ok(NewLibrary {
-            name: self.name.trim().to_owned(),
-            kind,
-            paths,
-            anime,
-        })
-    }
-}
-
-#[derive(Serialize)]
-pub struct ScanTriggered {
-    pub started: bool,
+    // Anime only applies to shows libraries.
+    let anime = input.anime && kind == LibraryKind::Shows;
+    Ok(NewLibrary {
+        name: input.name.trim().to_owned(),
+        kind,
+        paths,
+        anime,
+    })
 }
 
 /// GET /api/v1/libraries
@@ -101,8 +63,8 @@ pub async fn create(
     let scan_interval_mins = input
         .scan_interval_mins
         .unwrap_or(DEFAULT_SCAN_INTERVAL_MINS);
-    check_interval("scan_interval_mins", scan_interval_mins)?;
-    let new = input.validate()?;
+    check_interval("scan_interval_mins", scan_interval_mins).map_err(ApiError::BadRequest)?;
+    let new = validate_input(input)?;
     // One write: the library and its schedule, on both backends.
     let library = state
         .store
@@ -127,7 +89,7 @@ pub async fn update(
     Path(id): Path<i64>,
     Json(input): Json<LibraryInput>,
 ) -> Result<Json<LibraryDto>, ApiError> {
-    let new = input.validate()?;
+    let new = validate_input(input)?;
     let library = state
         .store
         .update_library(id, &new)
@@ -135,15 +97,6 @@ pub async fn update(
         .ok_or(ApiError::NotFound("library"))?;
     state.jobs.trigger_scan(library.id).await;
     Ok(Json(library.into()))
-}
-
-/// The automatic schedule for one library, in minutes. `0` turns a job off.
-#[derive(Deserialize)]
-pub struct ScheduleInput {
-    #[serde(default)]
-    pub scan_interval_mins: i64,
-    #[serde(default)]
-    pub refresh_interval_mins: i64,
 }
 
 /// PUT /api/v1/libraries/:id/schedule (admin) — set the automatic intervals.
@@ -161,7 +114,7 @@ pub async fn set_schedule(
         ("scan_interval_mins", input.scan_interval_mins),
         ("refresh_interval_mins", input.refresh_interval_mins),
     ] {
-        check_interval(label, value)?;
+        check_interval(label, value).map_err(ApiError::BadRequest)?;
     }
     let library = state
         .store
