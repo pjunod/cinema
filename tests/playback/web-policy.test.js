@@ -4238,6 +4238,47 @@ test("resource service stats require fresh known media speed and preserve legacy
 });
 
 
+test("playback info rows read the field names the server sends", () => {
+  // SourceSummary sends `video_profile`; a rolling session's status sends
+  // `idle_seconds` and `playlist_shape`. No playback response sends a filename.
+  const player={fileId:15,sessionId:"names-a",method:"transcode",
+    source:{video_codec:"hevc",video_profile:"Main 10",bit_depth:10,hdr:"hdr10",filename:"never-sent.mkv"},
+    health:{id:"names-a",idle_seconds:3,last_request:"segment",playlist_shape:"sliding"}};
+  const observed=attachedOutputTelemetry(player);
+  assert.equal(observed.source_video,"HEVC · Main 10 · 10-bit · hdr10");
+  assert.equal(observed.request_idle,"3.0 s");
+  assert.equal(observed.playlist,"sliding");
+  assert.equal(observed.last_request,"segment");
+  assert.equal(observed.source_file,undefined);
+  player.health.idle_seconds=0;
+  assert.equal(attachedOutputTelemetry(player).request_idle,"0.0 s","a measured zero is drawn");
+  player.health={id:"names-a"};
+  const bare=attachedOutputTelemetry(player);
+  assert.equal(bare.request_idle,null);
+  assert.equal(bare.playlist,null);
+});
+
+test("encode speed draws the active production measurement of an ordinary transcode", () => {
+  // Thousandths of realtime, sampled `active_encode_age_ms` before the response.
+  // The harness clock reads 10000 ms.
+  const player={fileId:15,sessionId:"speed-a",vod:true,method:"transcode",healthObservedAt:9000,
+    health:{id:"speed-a",active_encode_milli_realtime:2350,active_encode_age_ms:400}};
+  assert.equal(attachedOutputTelemetry(player).encode_speed,"2.35×");
+  player.health.active_encode_milli_realtime=800;
+  player.health.recent_speed=3;
+  assert.equal(attachedOutputTelemetry(player).encode_speed,"0.80×");
+  player.health.active_encode_age_ms=14500;
+  delete player.health.recent_speed;
+  assert.equal(attachedOutputTelemetry(player).encode_speed,null,
+    "a held sample ages out on the server's 15 s bound");
+  player.health={id:"speed-a",active_encode_milli_realtime:null,active_encode_age_ms:null};
+  assert.equal(attachedOutputTelemetry(player).encode_speed,null,"a shared status spells absence as null");
+  player.health={id:"speed-a",recent_speed:1.5,speed:4};
+  assert.equal(attachedOutputTelemetry(player).encode_speed,"1.50×");
+  player.health={id:"speed-a",speed:4};
+  assert.equal(attachedOutputTelemetry(player).encode_speed,"4.00× (avg)");
+});
+
 test("output facts follow attached success, refusal, reopen and stop", () => {
   const metal={rendition_id:"metal-a",video_action:"encode",dimensions_basis:"recipe",video_codec:"h264",width:1920,height:1080,encoder:"h264_videotoolbox",pipeline_label:"GPU tone-map (Metal)",dynamic_range:"sdr"};
   const p={fileId:15,sessionId:"a",vod:true,method:"transcode",source:{width:3840,height:2160},health:{id:"a",stream_format:metal}};
