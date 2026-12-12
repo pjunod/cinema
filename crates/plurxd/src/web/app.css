@@ -3471,7 +3471,8 @@
    three type levels (24, 14, 12 px) and two weights (400, 600); the 4-pt
    spacing scale; colours by role from the theme, so every data-theme and the
    Marquee palette carry through. Nothing translucent sits behind its text. */
-.pi-panel{--pi-info:var(--info,var(--accent));position:absolute;z-index:7;display:none;flex-direction:column;min-height:0;
+.pi-panel,.pi-strip{--accent:var(--playback-accent);--muted:var(--playback-muted);--pi-info:var(--info,var(--accent))}
+.pi-panel{position:absolute;z-index:7;display:none;flex-direction:column;min-height:0;
   background:var(--bg);color:var(--text);font:400 14px/1.43 var(--font,system-ui,sans-serif);font-variant-numeric:tabular-nums;
   text-align:left;overflow:hidden;cursor:default}
 .pi-panel.on{display:flex}
