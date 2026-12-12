@@ -174,9 +174,10 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # bound changes.
 # Playback extraction adds one matching receipt publisher and the playback
 # source root to the existing census and media I/O guard inputs.
+# Telemetry adds a receipt publisher and source roots for the same two guards.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
- '.github/workflows/rust-units.yml': '7a5fedb3f4e1c7b231b88bae5fec11d56d4b7bb0fa56f63c68c984ca43385e61',
+ '.github/workflows/rust-units.yml': '63993b193eaee5fb794aa678fa50cf0023fdb1e69e3a819a5150d8d4b4bb8c46',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/rust_units.py': '4532636077d7c14b9bb1e8bdbb8aa86cbb713f018ae18a9e13d6cca6631f02a7'}
@@ -191,7 +192,7 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # names compile.yml, the validation import closure and the cargo-cache helpers. The
 # select, shard, verdict and merge-base recipes and every lane receipt are unchanged.
 # The plurxd-cluster crate (split C1) adds its source to the census and media_io_guard reads.
-RELOCATED_RUST_INPUTS_SHA256 = '8c117079ec20929fc710c20c4ee851132ff058ccaf1a3d0dcc76b419cb7ae999'
+RELOCATED_RUST_INPUTS_SHA256 = '7591c6f58038e6353fd57a3b7dd6acdbdd2c087ac306cae8af0e882565a3f0f7'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
