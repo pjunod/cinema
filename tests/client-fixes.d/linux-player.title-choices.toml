@@ -5,3 +5,11 @@ source = "clients/linux-player/plurx_player/playback.py"
 source_anchor = 'self.title.save(**pending["updates"])'
 test = "clients/linux-player/tests/test_cinema_controls.py"
 test_anchor = "def test_title_off_reselect_sidecar_then_quality_and_reset(self):"
+
+[[fixes]]
+id = "linux-player.transient-edition-list"
+commits = ["6040d6286ac9c1732d37bffc0f59cfe6dddf197c"]
+source = "clients/linux-player/plurx_player/title_controls.py"
+source_anchor = 'elif p.mode == "direct" and self.editions:'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_title_missing_edition_list_cannot_alias_cut_zero_during_refresh(self):"
