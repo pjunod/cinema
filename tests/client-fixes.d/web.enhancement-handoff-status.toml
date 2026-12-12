@@ -1,7 +1,0 @@
-[[fixes]]
-id = "web.enhancement-handoff-status"
-commits = ["9484deae46d149d29e1f5f900f132ce6ccf8df9a"]
-source = "crates/plurxd/src/web/player/prepared-replacement.js"
-source_anchor = "const enhancesPicture=!!state.enhancementStatus&&state.enhancementIntent===(p.controlIntentGeneration||0);"
-test = "tests/playback/prepared-control-ownership.test.js"
-test_anchor = """test("an incumbent FEL receipt cannot settle the prepared successor's enhancement chip""""

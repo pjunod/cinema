@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.hls-hevc-capability"
-commits = ["be0b56d487c54167101ba7f0b03d70191e387e77"]
-source = "clients/apple/Sources/Caps.swift"
-source_anchor = 'guard isPlayable("application/vnd.apple.mpegurl") else { return [] }'
-test = "clients/apple/Tests/SharedDecisionClientTests.swift"
-test_anchor = "func testHlsHevcProbeChecksPlaylistAndFragmentedMp4Separately()"

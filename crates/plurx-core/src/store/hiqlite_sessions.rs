@@ -174,6 +174,47 @@ static PREPARATION_COMMIT_LEDGER_READ_PAUSE: std::sync::LazyLock<
     std::sync::Mutex<Option<PreparationCommitLedgerReadPause>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
+/// Test seam: the Source activation of these request IDs commits, and its
+/// answer is then replaced by the production consensus timeout, exactly as a
+/// lost response after a leader stall arrives. One-shot per request ID.
+#[cfg(any(feature = "hiqlite-contract-tests", feature = "fixtures"))]
+static SOURCE_ACTIVATION_ANSWER_LOST: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(any(feature = "hiqlite-contract-tests", feature = "fixtures"))]
+impl HiqliteAuthStore {
+    /// Lose the answer of this request's next committed Source activation.
+    #[doc(hidden)]
+    pub fn validation_lose_source_activation_answer(request_id: &str) {
+        assert!(
+            SOURCE_ACTIVATION_ANSWER_LOST
+                .lock()
+                .expect("Source activation answer seam")
+                .insert(request_id.to_owned()),
+            "a Source activation answer loss is already armed for this request"
+        );
+    }
+
+    /// Whether this request's armed answer loss has not happened yet.
+    #[doc(hidden)]
+    pub fn validation_source_activation_answer_loss_pending(request_id: &str) -> bool {
+        SOURCE_ACTIVATION_ANSWER_LOST
+            .lock()
+            .expect("Source activation answer seam")
+            .contains(request_id)
+    }
+}
+
+#[cfg(any(feature = "hiqlite-contract-tests", feature = "fixtures"))]
+fn source_activation_answer_lost(activation: &MediaSessionActivation) -> bool {
+    activation.request_id.as_deref().is_some_and(|request| {
+        SOURCE_ACTIVATION_ANSWER_LOST
+            .lock()
+            .expect("Source activation answer seam")
+            .remove(request)
+    })
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 impl HiqliteAuthStore {
     pub fn validation_pause_next_activation_after_pointer_read() -> (
@@ -3305,12 +3346,24 @@ async fn activate_with_authority(
         ));
     }
     let statement_count = statements.len();
-    let committed = match store
-        .session_client()
-        .txn(method, statements)
-        .await
-        .map_err(database_error)
-    {
+    // `txn` already answers a StoreError. Re-wrapping it would bury the
+    // exact commit-unknown timeout under a second "database error:" prefix,
+    // and the caller's exact activation reconciler must still recognise it.
+    let committed = store.session_client().txn(method, statements).await;
+    #[cfg(any(feature = "hiqlite-contract-tests", feature = "fixtures"))]
+    let committed = match committed {
+        Ok(results)
+            if authority.is_some()
+                && results.iter().all(Result::is_ok)
+                && source_activation_answer_lost(activation) =>
+        {
+            Err(StoreError::Database(
+                super::hiqlite::REPLICATED_STORE_TIMEOUT.to_owned(),
+            ))
+        }
+        other => other,
+    };
+    let committed = match committed {
         Ok(committed) => committed,
         Err(error)
             if (authority.is_some()
