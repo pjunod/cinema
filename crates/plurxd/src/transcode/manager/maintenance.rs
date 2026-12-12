@@ -274,9 +274,8 @@ impl TranscodeManager {
         }
         match session.signal_backing_flow(want_suspend, lease.mode).await {
             BackingFlow::Applied => {}
-            BackingFlow::RefillDeferred => return,
-            BackingFlow::NotSignalled => {
-                // A failed or refused syscall publishes no acknowledgement
+            BackingFlow::RefillDeferred | BackingFlow::NotSignalled => {
+                // Neither a deferred refill nor an unsent signal publishes an acknowledgement
                 // barrier, so the actor's outstanding claim has to be released
                 // here or every later desire coalesces behind a signal that no
                 // longer exists.
