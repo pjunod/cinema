@@ -442,3 +442,65 @@ fn the_assumed_layout_hook_has_no_caller_outside_the_store_contract() {
         "the hook stays behind the validation feature"
     );
 }
+
+/// The lost-activation-answer seam compiles under `fixtures` and
+/// `hiqlite-contract-tests`, and feature unification can put it in a daemon
+/// build (as N6 above). It stays inert unless armed; this pins that only the
+/// store contract and plurxd's `#[cfg(test)]` forwarding tests ever arm it.
+#[test]
+fn the_lost_activation_answer_seam_has_no_caller_outside_tests() {
+    fn walk(path: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(path).expect("read a source directory") {
+            let path = entry.expect("a source entry").path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crates directory");
+    let mut sources = Vec::new();
+    for entry in std::fs::read_dir(crates).expect("read crates") {
+        let src = entry.expect("a crate").path().join("src");
+        if src.is_dir() {
+            walk(&src, &mut sources);
+        }
+    }
+    let this = file!().replace('\\', "/");
+    for hook in [
+        "validation_lose_source_activation_answer",
+        "validation_source_activation_answer_loss_pending",
+    ] {
+        let mut found = Vec::new();
+        for path in &sources {
+            let rel = path.to_string_lossy().replace('\\', "/");
+            if rel.ends_with(this.rsplit("crates/").next().unwrap_or(&this)) {
+                continue;
+            }
+            let text = std::fs::read_to_string(path).expect("read a source file");
+            if text.contains(hook) {
+                found.push(rel);
+            }
+        }
+        found.sort();
+        assert_eq!(found.len(), 2, "{hook}: {found:?}");
+        assert!(
+            found[0].ends_with("plurx-core/src/store/hiqlite_sessions.rs"),
+            "{hook}: {found:?}"
+        );
+        assert!(
+            found[1].ends_with("plurxd/src/http/shared_source_forwarding_tests.rs"),
+            "{hook}: {found:?}"
+        );
+    }
+    // That forwarding module is compiled only for tests.
+    let playback =
+        std::fs::read_to_string(crates.join("plurxd/src/http/shared_source_playback.rs"))
+            .expect("read the Source playback module");
+    assert!(playback.contains(
+        "#[cfg(test)]\n#[path = \"shared_source_forwarding_tests.rs\"]\nmod actual_forwarding_tests;"
+    ));
+}

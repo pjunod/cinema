@@ -49,7 +49,8 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # plurx#1988 renames the docker-up image helper to scripts/shared-image and
 # rewords its comment; no web command changes.
 # PR #2328 adds the Activity gap-fix Node test to web-unit-check.
-MAKEFILE_SHA256 = '65a940267964bc7652db4141370dc5e97061b72830a509cacc28e240cfc00275'
+# PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
+MAKEFILE_SHA256 = '6645b66a8cdf9dd3606ee9f70f704f2e0b15c11b5cbedb14abdf4ad39a19609b'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
