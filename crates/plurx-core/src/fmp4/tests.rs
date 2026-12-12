@@ -2858,6 +2858,28 @@ fn a_full_copy_pending_reservation_cuts_instead_of_refusing_the_stream() {
 }
 
 #[test]
+fn rolling_copy_cuts_before_merged_output_exceeds_writer_credit() {
+    let (init, fragments, _) = read_all(&pipe("open-gop"));
+    let timescale = init.video().expect("video").timescale;
+    let pair = &fragments[..2];
+    let limit = merge(pair, &init, 1).unwrap().bytes.len() - 1;
+    let policy = CutPolicy::new(600, 600, limit, 600, timescale);
+    let mut copy = Segmenter::new_copy_bounded(init, policy, Vec::with_capacity(8), limit * 2)
+        .expect("pending memory permits both fragments");
+    let mut input = fragments.into_iter();
+    assert!(copy.push(input.next().unwrap()).unwrap().is_none());
+    let first = copy
+        .push(input.next().unwrap())
+        .unwrap()
+        .expect("cut before overflow");
+    let last = copy.finish().unwrap();
+    assert_eq!(last.len(), 1, "keep the incoming fragment");
+    assert!(first.segment.bytes.len() <= limit);
+    assert!(last[0].segment.bytes.len() <= limit);
+    assert_eq!(copy.counts().fragments, 2);
+}
+
+#[test]
 fn a_fragment_larger_than_the_strict_rolling_target_is_typed_unsupported() {
     let feed = pipe("open-gop");
     let (init, mut fragments, _) = read_all(&feed);

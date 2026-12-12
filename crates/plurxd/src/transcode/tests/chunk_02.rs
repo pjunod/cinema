@@ -3086,15 +3086,21 @@ async fn stale_offline_source_admission_yields_without_failing_the_durable_packa
 async fn session_placement_reports_how_the_session_reached_this_node() {
     let dir = crate::test_tempdir().expect("tempdir");
     let mut session = test_session(dir.path().join("session"));
-    assert_eq!(session.placement(), SessionPlacement::default());
+    assert_eq!(
+        session.placement(session.placed_by.get()),
+        SessionPlacement::default()
+    );
 
-    session.placed_by.set("node-a".to_owned()).expect("first set");
+    session
+        .placed_by
+        .set("node-a".to_owned())
+        .expect("first set");
     assert!(
         session.placed_by.set("node-c".to_owned()).is_err(),
         "a replayed START cannot rename who placed the session"
     );
     assert_eq!(
-        session.placement(),
+        session.placement(session.placed_by.get()),
         SessionPlacement {
             placed_by_node_id: Some("node-a".to_owned()),
             taken_over_from: None,
@@ -3112,7 +3118,47 @@ async fn session_placement_reports_how_the_session_reached_this_node() {
         predecessor_node_id: Some("node-b".to_owned()),
     });
     assert_eq!(
-        session.placement().taken_over_from,
+        session.placement(session.placed_by.get()).taken_over_from,
         Some(Some("node-b".to_owned()))
     );
+}
+
+#[tokio::test]
+async fn live_metadata_covers_remote_dolby_vision_status() {
+    let dir = crate::test_tempdir().expect("tempdir");
+    let mut session = test_session(dir.path().join("session"));
+    session.kind = SessionKind::Copy {
+        aac: true,
+        preserve_dolby_vision: true,
+        convert_dolby_vision: true,
+        dual_layer_as_copied: false,
+    };
+    session
+        .placed_by
+        .set("remote-node".to_owned())
+        .expect("first remote placement");
+    let id = "remote-copy";
+    let reserved = session
+        .live_metadata_bytes(id, session.placed_by.get())
+        .expect("bounded status metadata");
+    let mut status = session_info(
+        id,
+        &session,
+        AheadLimits {
+            max_secs: 0,
+            max_bytes: 0,
+            global_max_bytes: 0,
+        },
+        0,
+        0,
+    )
+    .await;
+    // Producer control is charged by the accepted lease, separately.
+    status.producer_control = None;
+    assert!(status.dolby_vision_refit.is_some());
+    assert_eq!(
+        status.placement.placed_by_node_id.as_deref(),
+        Some("remote-node")
+    );
+    assert!(status.requested_heap_bytes().expect("live status size") <= reserved);
 }

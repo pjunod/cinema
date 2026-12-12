@@ -7537,8 +7537,18 @@ impl Segmenter {
                         .checked_add(fragment.len())
                         .is_none_or(|bytes| bytes > max_bytes)
             };
-            if exceeds(self.pending.len(), self.pending_bytes) {
-                if self.pending.is_empty() || self.boundaries.is_some() || exceeds(0, 0) {
+            // Pending memory includes one extra reader unit. The selected
+            // writer and its response buffer admit only policy.max_bytes.
+            let output_full = |pending: &[Fragment]| {
+                merge_budget::copy_output_bytes(pending, &fragment, &self.init)
+                    .map(|bytes| bytes > self.policy.max_bytes)
+            };
+            if exceeds(self.pending.len(), self.pending_bytes) || output_full(&self.pending)? {
+                if self.pending.is_empty()
+                    || self.boundaries.is_some()
+                    || exceeds(0, 0)
+                    || output_full(&[])?
+                {
                     return Err(Fmp4Error::Unsupported(
                         "copy pending fragments exceed admitted reservation".into(),
                     ));
