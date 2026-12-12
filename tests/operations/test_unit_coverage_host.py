@@ -132,6 +132,9 @@ class OfflineDocker:
             return ""
         if command[0] == "create":
             self.container = True
+            self.policy = dict(POLICY)
+            for option, field in (("--memory", "Memory"), ("--memory-swap", "MemorySwap")):
+                self.policy[field] = int(command[command.index(option) + 1].removesuffix("g")) * GIB
             self.mounts = {}
             for index, value in enumerate(command):
                 if value == "--mount":
@@ -141,7 +144,7 @@ class OfflineDocker:
                 raise AssertionError("Docker configuration must stay outside child binds")
             return "owned-container"
         if command[0] == "inspect":
-            return json.dumps([{"HostConfig": POLICY, "Config": {"Labels": self.labels}, "Mounts": [{"Type": "bind", "Destination": k, "Source": v} for k, v in self.mounts.items()]}])
+            return json.dumps([{"HostConfig": self.policy, "Config": {"Labels": self.labels}, "Mounts": [{"Type": "bind", "Destination": k, "Source": v} for k, v in self.mounts.items()]}])
         if command[:2] == ["rm", "--force"]:
             self.container = False
         elif command[:2] == ["network", "rm"]:
@@ -188,6 +191,30 @@ class OfflineDocker:
 
 
 class HostCoverageOrchestration(unittest.TestCase):
+    def test_qualification_uses_heavy_memory_without_swap(self):
+        for qualification, native, memory, combined in (
+            (True, False, 20, 20), (False, False, 16, 18), (False, True, 16, 18),
+        ):
+            with self.subTest(qualification=qualification, native=native), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                fake = OfflineDocker(root, "success")
+                args = types.SimpleNamespace(cache_root=prepare_cache(root), output=root / "output",
+                                             image="fixture", native=native, qualification=qualification)
+                with patch.dict(GLOBALS, {"call": fake.call, "logged": fake.logged,
+                                          "require_space": lambda path: None, "sys": types.SimpleNamespace(platform="linux")}), \
+                     patch.object(GLOBALS["subprocess"], "run", fake.archive), contextlib.redirect_stdout(io.StringIO()):
+                    WRAPPER["execute"](args)
+                command, = [c for c in fake.commands if c[:2] == ["docker", "create"]]
+                host = json.loads(next(args.output.glob("run-*/host.json")).read_text())
+                for option, field, bound in (("--memory", "Memory", memory), ("--memory-swap", "MemorySwap", combined)):
+                    self.assertEqual(command.count(option), 1)
+                    self.assertEqual(command[command.index(option) + 1], f"{bound}g")
+                    self.assertEqual(host["container_policy"][field], bound * GIB)
+                self.assertEqual(host["cleanup_errors"], [])
+                with self.assertRaisesRegex(ValueError, "container policy mismatch"):
+                    WRAPPER["assert_container_policy"]({"HostConfig": fake.policy}, fake.mounts,
+                                                       qualification=not qualification)
+
     def test_stale_owned_container_fails_closed_before_cache_or_source_work(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
