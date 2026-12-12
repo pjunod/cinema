@@ -132,7 +132,7 @@ async fn direct_unpublished_open_failure_returns_original_ticket_and_releases_ow
     eprintln!("Direct unpublished fixture: before original Direct factory");
     let actor = manager
         .start_source_direct_worker(
-            crate::state::transcode_deps::shared(&state),
+            state.shared_transcode_deps(),
             assignment.clone(),
             *activation,
             permission,

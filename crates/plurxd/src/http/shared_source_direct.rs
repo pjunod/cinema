@@ -368,7 +368,7 @@ pub(super) async fn start_prepared_worker(
         PreparedSourceStart::Hls(prepared) => {
             manager
                 .start_source_worker(
-                    crate::state::transcode_deps::shared(&state),
+                    state.shared_transcode_deps(),
                     assignment,
                     activation,
                     ingress,
@@ -380,7 +380,7 @@ pub(super) async fn start_prepared_worker(
         PreparedSourceStart::Direct(prepared) => {
             manager
                 .start_source_direct_worker(
-                    crate::state::transcode_deps::shared(&state),
+                    state.shared_transcode_deps(),
                     assignment,
                     activation,
                     ingress,
