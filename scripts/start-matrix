@@ -162,6 +162,7 @@ def fetch(base, token, days, all_clients, opener=urllib.request.urlopen):
     now_ms = int(time.time() * 1000)
     since_ms = now_ms - days * 86_400_000
     rows, before, unavailable = {}, None, set()
+    directory_unavailable = False
     while True:
         url = f"{base.rstrip('/')}/api/v1/activity/starts?limit={PAGE}"
         if before:
@@ -170,6 +171,7 @@ def fetch(base, token, days, all_clients, opener=urllib.request.urlopen):
         with opener(request, timeout=60) as response:
             page = json.load(response)
         unavailable.update(page.get("unavailable") or [])
+        directory_unavailable |= bool(page.get("directory_unavailable"))
         for row in page.get("rows") or []:
             if row["at_unix_ms"] >= since_ms and (all_clients or client_of(row) != "tool"):
                 rows[(row.get("node_id"), row["attempt"], row["at_unix_ms"])] = row
@@ -178,7 +180,8 @@ def fetch(base, token, days, all_clients, opener=urllib.request.urlopen):
         if not cursor or cursor == before or oldest < since_ms:
             break
         before = cursor
-    return list(rows.values()), now_ms, sorted(unavailable)
+    coverage = {"unavailable": sorted(unavailable), "directory_unavailable": directory_unavailable}
+    return list(rows.values()), now_ms, coverage
 
 
 def seconds(ms):
@@ -190,6 +193,19 @@ def render(reading, previous=None):
         f"{reading['starts']} starts over {reading['days']} days; "
         f"budget {reading['budget_ms'] / 1000:.0f} s to first frame",
     ]
+    readings = [("Current", reading)]
+    if previous is not None:
+        readings.append(("Baseline", previous))
+    for label, measured in readings:
+        coverage = measured.get("coverage")
+        if coverage is None:
+            if label == "Baseline":
+                lines.append("Baseline fleet coverage was not recorded.")
+            continue
+        if coverage["directory_unavailable"]:
+            lines.append(f"{label} reading: the fleet directory did not answer.")
+        if coverage["unavailable"]:
+            lines.append(f"{label} reading: {len(coverage['unavailable'])} node(s) did not answer.")
 
     def table(title, name, minimum):
         cells = reading[name]
@@ -240,11 +256,12 @@ def main(argv=None):
         print("set PLURX_ADMIN_TOKEN to an admin token", file=sys.stderr)
         return 2
     try:
-        rows, now_ms, unavailable = fetch(args.base, token, args.days, args.all_clients)
+        rows, now_ms, coverage = fetch(args.base, token, args.days, args.all_clients)
     except (urllib.error.URLError, OSError, ValueError) as error:
         print(f"could not read starts from {args.base}: {error}", file=sys.stderr)
         return 2
     reading = build(rows, args.days, now_ms, args.all_clients)
+    reading["coverage"] = coverage
     previous = None
     if args.compare:
         with open(args.compare, encoding="utf-8") as handle:
@@ -258,8 +275,6 @@ def main(argv=None):
                 )
                 return 2
     print(render(reading, previous))
-    if unavailable:
-        print(f"\n{len(unavailable)} node(s) did not answer; their starts are missing.")
     if args.save:
         with open(args.save, "w", encoding="utf-8") as handle:
             json.dump(reading, handle, indent=1, sort_keys=True)

@@ -272,9 +272,13 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
             ..crate::transcode::rolling_start_event(
                 "s-slow",
                 9,
-                crate::transcode::LiveRecoveryReason::IndexPending,
+                "vod_index_pending",
                 Some("no fragment index matches this copy recipe"),
             )
+        },
+        PlaybackEvent {
+            at_unix_ms: now - 41_000,
+            ..crate::transcode::rolling_start_event("s-silent", 9, "preferred_native_fel", None)
         },
     ];
     state
@@ -305,6 +309,11 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
         by("slow").rolling_detail.as_deref(),
         Some("no fragment index matches this copy recipe")
     );
+    assert_eq!(
+        by("silent").rolling_reason.as_deref(),
+        Some("preferred_native_fel")
+    );
+    assert_eq!(by("silent").rolling_detail, None);
     assert_eq!(
         by("silent").engine,
         None,

@@ -106,6 +106,17 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("median before", text)
         self.assertIn("5.0 s (-3.0 s)", text)
 
+    def test_a_comparison_shows_current_and_saved_fleet_coverage(self):
+        before = MATRIX.build(self.rows(), 14, NOW)
+        after = MATRIX.build(self.rows(), 14, NOW)
+        before["coverage"] = {"unavailable": ["node-c"], "directory_unavailable": False}
+        after["coverage"] = {"unavailable": [], "directory_unavailable": True}
+        text = MATRIX.render(after, json.loads(json.dumps(before)))
+        self.assertIn("Current reading: the fleet directory did not answer.", text)
+        self.assertIn("Baseline reading: 1 node(s) did not answer.", text)
+        del before["coverage"]
+        self.assertIn("Baseline fleet coverage was not recorded.", MATRIX.render(after, before))
+
     def test_paging_stops_at_the_window_and_drops_tools(self):
         pages = [
             {
@@ -113,7 +124,11 @@ class MatrixTests(unittest.TestCase):
                 "next_before": NOW - 2000,
                 "unavailable": ["node-c"],
             },
-            {"rows": [start("ancient", at_unix_ms=NOW - 40 * 86_400_000)], "next_before": 5},
+            {
+                "rows": [start("ancient", at_unix_ms=NOW - 40 * 86_400_000)],
+                "next_before": 5,
+                "directory_unavailable": True,
+            },
         ]
         asked = []
 
@@ -125,11 +140,11 @@ class MatrixTests(unittest.TestCase):
         original = MATRIX.time.time
         MATRIX.time.time = lambda: NOW / 1000
         try:
-            rows, _, unavailable = MATRIX.fetch("http://node:1/", "t", 14, False, opener)
+            rows, _, coverage = MATRIX.fetch("http://node:1/", "t", 14, False, opener)
         finally:
             MATRIX.time.time = original
         self.assertEqual([row["attempt"] for row in rows], ["new"])
-        self.assertEqual(unavailable, ["node-c"])
+        self.assertEqual(coverage, {"unavailable": ["node-c"], "directory_unavailable": True})
         self.assertEqual(len(asked), 2)
         self.assertTrue(asked[1].endswith(f"&before={NOW - 2000}"))
 

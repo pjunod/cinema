@@ -1322,6 +1322,15 @@ impl TranscodeManager {
             {
                 Ok(started) => {
                     crate::media_pool::mark_create_phase("rolling");
+                    crate::telemetry::emit(
+                        Arc::clone(&self.store),
+                        rolling_start_event(
+                            &started.session_id,
+                            req.file_id,
+                            "preferred_native_fel",
+                            None,
+                        ),
+                    );
                     Some(started)
                 }
                 Err(error) if native_fel_can_try_vod(&error, replacement_deadline) => {
@@ -1387,6 +1396,15 @@ impl TranscodeManager {
             {
                 Ok(started) => {
                     crate::media_pool::mark_create_phase("rolling");
+                    crate::telemetry::emit(
+                        Arc::clone(&self.store),
+                        rolling_start_event(
+                            &started.session_id,
+                            req.file_id,
+                            "preferred_browser_hdr10_split",
+                            None,
+                        ),
+                    );
                     Some(started)
                 }
                 Err(error)
@@ -1439,7 +1457,7 @@ impl TranscodeManager {
                 rolling_start_event(
                     &started.session_id,
                     req.file_id,
-                    LiveRecoveryReason::RequestedLive,
+                    LiveRecoveryReason::RequestedLive.label(),
                     None,
                 ),
             );
@@ -1589,7 +1607,7 @@ impl TranscodeManager {
                                 rolling_start_event(
                                     &started.session_id,
                                     req.file_id,
-                                    reason,
+                                    reason.label(),
                                     refusal_detail.as_deref(),
                                 ),
                             );
