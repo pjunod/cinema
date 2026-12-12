@@ -834,10 +834,12 @@ fn d6_unknown_aspect_fallback_lands_below_the_starved_rung_instead_of_refusing()
         narrowed.len() < offered.len(),
         "fixture: the verdict must narrow the catalog"
     );
-    // The pre-fix lookup: exact `height` in the narrowed catalog.
-    assert!(
-        auto_encode_fallback(&narrowed, None, 1080).is_none(),
-        "fixture: the starved rung is exactly what the exact lookup misses"
+    // The starved rung is gone, so the narrowed catalog alone already
+    // answers below it.
+    assert_eq!(
+        auto_encode_fallback(&narrowed, None, 1080).map(|picked| picked.target_height),
+        Some(720),
+        "the narrowed catalog answers below the starved rung"
     );
     for height in [1080, 2160] {
         let picked = auto_encode_fallback(&narrowed, Some(offered.as_slice()), i64::from(height))
@@ -854,13 +856,17 @@ fn d6_unknown_aspect_fallback_lands_below_the_starved_rung_instead_of_refusing()
         Some(480),
         "a height the verdict left in place is taken as is"
     );
-    // A catalog the verdict did not narrow keeps the exact lookup: no new
-    // rung is invented for a height the catalog never offered.
+    // A catalog the verdict did not narrow takes the same at-or-below
+    // lookup: an exact rung wins, and a height the catalog never offered
+    // lands on the highest offered rung below it, never a new one.
     assert_eq!(
         auto_encode_fallback(&offered, None, 1080).map(|picked| picked.target_height),
         Some(1080)
     );
-    assert!(auto_encode_fallback(&offered, None, 900).is_none());
+    assert_eq!(
+        auto_encode_fallback(&offered, None, 900).map(|picked| picked.target_height),
+        Some(720)
+    );
     // Nothing at or below `height` in the narrowed catalog: the
     // un-narrowed one answers rather than a refusal.
     let only_high = vec![row(720, CandidateRoute::Encode)];
@@ -9121,4 +9127,65 @@ fn a_library_channel_binds_its_sealed_recipe_before_activation() {
         .find("letactivation=MediaSessionActivation{")
         .expect("the activation");
     assert!(sealed < rebind && rebind < activation);
+}
+
+/// Agatha All Along on a 1080 decoder: Auto's height is the 2160 source
+/// height (clamped only to the encode ceiling), the 2160 rung is decoder
+/// incompatible, and no compatible rung is cached or proven sustainable yet,
+/// so `select_quality_candidate` names nothing. The fallback takes the highest
+/// compatible rung below rather than refusing `candidate_decoder_incompatible`,
+/// and still refuses when no rung at any height is compatible.
+#[test]
+fn auto_fallback_takes_the_highest_decoder_compatible_rung_below_an_incompatible_source_height() {
+    use plurx_core::playback::candidate::{CandidateId, CandidateRoute, QualityCandidate};
+    let row = |height: u32, compatible: bool| {
+        let digest = [(height / 8) as u8; 32];
+        QualityCandidate {
+            processed_dv: false,
+            id: CandidateId::for_recipe_digest(digest),
+            recipe_digest: digest,
+            route: CandidateRoute::Encode,
+            planned_codec: None,
+            normalized_geometry: true,
+            width: height * 16 / 9,
+            height,
+            target_height: height,
+            average_bps: None,
+            peak_bps: None,
+            grade: plurx_core::transcode::OutputGrade::Sdr,
+            decoder_compatible: compatible,
+            complete_cache: false,
+            sustainable: false,
+        }
+    };
+    let catalog = vec![row(2160, false), row(1080, true), row(720, true)];
+    assert!(
+        catalog.iter().all(|row| !row.playable()),
+        "fixture: no row is cached or proven sustainable"
+    );
+    let aspect = plurx_core::playback::geometry::DisplayAspect::from_source(
+        3840,
+        2160,
+        Some((1, 1)),
+        Some(0),
+    )
+    .expect("aspect");
+    assert!(
+        plurx_core::playback::candidate::select_quality_candidate(&catalog, aspect, None, None)
+            .is_none(),
+        "fixture: the shared policy names nothing"
+    );
+    assert_eq!(
+        auto_encode_fallback(&catalog, None, 2160).map(|picked| picked.target_height),
+        Some(1080)
+    );
+    // The same through the narrowed path: the un-narrowed catalog is only
+    // consulted when the narrowed one holds nothing at or below the height.
+    assert_eq!(
+        auto_encode_fallback(&catalog, Some(catalog.as_slice()), 2160)
+            .map(|picked| picked.target_height),
+        Some(1080)
+    );
+    let none_compatible = vec![row(2160, false), row(1080, false), row(720, false)];
+    assert!(auto_encode_fallback(&none_compatible, None, 2160).is_none());
 }

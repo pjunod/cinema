@@ -136,7 +136,8 @@ BUILD_SPECS = {
     # docker-up comment; no native recipe changes.
     # PR #2328 and the Plex source connector add their Node tests to
     # web-unit-check; no native recipe changes.
-    'Makefile': '49c275eb114eeca6cc8962054331e766ccc703f002470dde9a2a295c6ea10b78',
+    # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
+    'Makefile': '5cda78e4e5654ffe8262d31feafb8f32e5445c4b4b60ae2b0ef1d9683128c5fc',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

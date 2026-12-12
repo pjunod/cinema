@@ -51,7 +51,8 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # PR #2328 adds the Activity gap-fix Node test to web-unit-check.
 # The Plex source connector adds only the Plex settings Node test to
 # web-unit-check.
-MAKEFILE_SHA256 = '49c275eb114eeca6cc8962054331e766ccc703f002470dde9a2a295c6ea10b78'
+# PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
+MAKEFILE_SHA256 = '5cda78e4e5654ffe8262d31feafb8f32e5445c4b4b60ae2b0ef1d9683128c5fc'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
