@@ -2209,11 +2209,18 @@ impl NodeResourceRuntime {
         }
         let indexed = request.command.indexed_binding();
         if let Some(binding) = indexed {
+            if collector.is_some_and(|slot| slot.key() != request.rendition_id) {
+                return Err(OperationError::BeforeReservation(
+                    super::operations::PreReservationRefusal::Admission(
+                        crate::adaptive_resources::AdmissionRefusal::InvalidBundle,
+                    ),
+                )
+                .into());
+            }
             if request.recipe_source_binding != hex::encode(binding)
                 || request.generation_epoch != SoftwareVodRequest::INITIAL_GENERATION_EPOCH
                 || request.rebound.is_some()
                 || request.demand.trial
-                || collector.is_some()
                 || static_artifact
                 || start_entry != 0
                 || request.segment_count != 1

@@ -189,6 +189,9 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurx-core/src/adaptive_resources/runtime/finite_vod/tests/retirement_readers.rs::"
             "adaptive_resources::runtime::operations::finite_retirement_reader_tests::bounded_native_indexed_avc_publishes_and_refunds_same_output_role":
                 "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/adaptive_resources/runtime/finite_vod/tests/retirement_readers.rs::"
+            "adaptive_resources::runtime::operations::finite_retirement_reader_tests::indexed_original_r_collector_closes_after_alias_and_gate_release":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
             "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/runtime_tests.rs::"
             "adaptive_resources::runtime::operations::copy_vod::runtime_tests::bounded_native_copy_publishes_valid_media_and_refunds_after_leaf_close":
                 "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",

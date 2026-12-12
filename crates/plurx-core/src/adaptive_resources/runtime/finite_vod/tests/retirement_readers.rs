@@ -157,6 +157,180 @@ async fn bounded_native_indexed_avc_publishes_and_refunds_same_output_role() {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn indexed_original_r_collector_closes_after_alias_and_gate_release() {
+    use crate::adaptive_resources::runtime::ordinary_finite_collector::{
+        BuildGateDirectory, CoreServicePort, OrdinaryFinalizerLifecycle,
+    };
+    use crate::{adaptive_resources::AdmissionRefusal, process::observation::Metric};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Progress {
+        ticket: Notify,
+        application_released: Notify,
+        completed: Notify,
+        release_work: Notify,
+    }
+
+    async fn service(port: CoreServicePort, progress: Arc<Progress>) {
+        let Some(work) = port.wait_work().await else {
+            return;
+        };
+        port.prepare_original_ticket(&work, deadline())
+            .await
+            .unwrap();
+        progress.ticket.notify_one();
+        port.wait_application_release(&work, deadline())
+            .await
+            .unwrap();
+        progress.application_released.notify_one();
+        let _guard = port.gate(&work).unwrap().lock_owned().await;
+        port.finish_retirement(&work, deadline()).await.unwrap();
+        port.complete(&work).unwrap();
+        progress.completed.notify_one();
+        tokio::time::timeout_at(deadline().into(), progress.release_work.notified())
+            .await
+            .unwrap();
+        drop(work);
+        assert!(
+            port.wait_work().await.is_none(),
+            "one original close per slot"
+        );
+    }
+
+    let delegated = std::path::PathBuf::from(
+        std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("explicit isolated finite root"),
+    );
+    let parent =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/finite-vod-fixtures");
+    std::fs::create_dir_all(&parent).unwrap();
+    let root = FixtureRoot(tempfile::tempdir_in(parent.canonicalize().unwrap()).unwrap());
+    let (runtime, mut request) = original_indexed_native_request(root.path(), &delegated);
+    let empty = runtime.accounting().unwrap().used;
+    let key = request.rendition_id.clone();
+    let directory = BuildGateDirectory::default();
+    let progress = Arc::new(Progress::default());
+    let mut lifecycle = OrdinaryFinalizerLifecycle::new(directory.clone());
+    let client = lifecycle
+        .start(&runtime, Arc::clone(&progress), service, deadline())
+        .await
+        .expect("original real collector support");
+    let baseline = runtime.accounting().unwrap();
+    assert_eq!(baseline.held, 0);
+    let Metric::Known(resources) = request.demand.resources else {
+        panic!("known indexed fixture demand");
+    };
+    runtime
+        .update_capacity(
+            baseline.limit_epoch.checked_add(1).unwrap(),
+            Metric::Known(baseline.used.checked_add(resources).unwrap()),
+        )
+        .expect("owned fixture cap includes original support and R");
+    request.demand.limit_epoch = runtime.accounting().unwrap().limit_epoch;
+
+    let unbound_root = root.path().join("unbound-case");
+    std::fs::create_dir(&unbound_root).unwrap();
+    let (unused_runtime, wrong_request) =
+        original_indexed_native_request(&unbound_root, &delegated);
+    let wrong = client.reserve("wrong-rendition").unwrap();
+    let refusal = runtime
+        .prepare_collected_software_vod(wrong_request, &wrong, deadline())
+        .err()
+        .expect("mismatched collector key");
+    assert!(refusal.definitely_before_reservation());
+    assert_eq!(
+        refusal.admission_refusal(),
+        Some(AdmissionRefusal::InvalidBundle)
+    );
+    wrong.cancel_unbound().expect("no grant attempted");
+    drop(wrong);
+    Arc::try_unwrap(unused_runtime)
+        .ok()
+        .unwrap()
+        .drain()
+        .unwrap();
+
+    assert_eq!(runtime.accounting().unwrap().used, baseline.used);
+    assert_eq!(runtime.accounting().unwrap().held, 0);
+
+    let gate = directory.gate(&key).unwrap();
+    let gate_guard = gate.lock_owned().await;
+    let slot = client.reserve(&key).unwrap();
+    let owner = runtime
+        .prepare_collected_software_vod(request, &slot, deadline())
+        .expect("same directory key synchronously owns one original R");
+    let charged = runtime.accounting().unwrap();
+    assert_eq!(charged.held, 1);
+    assert_eq!(charged.used, baseline.used.checked_add(resources).unwrap());
+    assert!(
+        slot.grant(&runtime).is_err(),
+        "original grant latch rejects reuse"
+    );
+    let alias = owner.output();
+    drop((owner, slot));
+    tokio::time::timeout_at(deadline().into(), progress.ticket.notified())
+        .await
+        .unwrap();
+    assert!(
+        client.reserve(&key).is_err(),
+        "original work still owns the key"
+    );
+    assert_eq!(runtime.accounting().unwrap().used, charged.used);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            progress.application_released.notified(),
+        )
+        .await
+        .is_err(),
+        "the retained output alias blocks application release"
+    );
+    drop(alias);
+    tokio::time::timeout_at(deadline().into(), progress.application_released.notified())
+        .await
+        .unwrap();
+    assert_eq!(runtime.accounting().unwrap().used, charged.used);
+    assert_eq!(runtime.accounting().unwrap().held, 1);
+    assert!(
+        client.reserve(&key).is_err(),
+        "original gate has not released"
+    );
+
+    drop(gate_guard);
+    tokio::time::timeout_at(deadline().into(), progress.completed.notified())
+        .await
+        .unwrap();
+    assert_eq!(runtime.accounting().unwrap().used, baseline.used);
+    assert_eq!(runtime.accounting().unwrap().held, 0);
+    assert!(client.reserve(&key).is_err(), "completion still holds work");
+    progress.release_work.notify_one();
+    let next = tokio::time::timeout_at(deadline().into(), async {
+        loop {
+            match client.reserve(&key) {
+                Ok(slot) => break slot,
+                Err(AdmissionRefusal::LedgerFull) => tokio::task::yield_now().await,
+                Err(error) => panic!("collector unexpectedly unavailable: {error:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    next.cancel_unbound().unwrap();
+    drop((next, client));
+    lifecycle.shutdown(deadline()).await.unwrap();
+    assert_eq!(runtime.accounting().unwrap().used, empty);
+    assert!(runtime
+        .accounting()
+        .unwrap()
+        .native_factory_support
+        .is_none());
+    assert_eq!(native_children(&delegated), 0);
+    Arc::try_unwrap(runtime).ok().unwrap().drain().unwrap();
+}
+
+#[cfg(target_arch = "x86_64")]
 async fn produce_native_indexed_s(
     root: &std::path::Path,
     delegated: &std::path::Path,
