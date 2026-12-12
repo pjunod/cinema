@@ -142,6 +142,7 @@ pub(crate) async fn start(
                     crate::subtitle_downloads::try_english_match(&state, file.id).await
                 {
                     tracing::debug!(
+                        target: "plurxd::ai_subtitles::routes",
                         file_id = file.id,
                         code = error.code(),
                         "Automatic subtitle match unavailable"
