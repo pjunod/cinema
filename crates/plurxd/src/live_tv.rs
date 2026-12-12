@@ -50,12 +50,12 @@ pub(crate) use guide::{
 
 /// The serving manager that owns local entry to the durable capture gate.
 #[cfg(target_os = "linux")]
-#[derive(Clone)]
-pub(crate) struct LocalDvrTrialAuthority(Arc<LiveTvManager>);
+struct LocalDvrTrialAuthority(Arc<LiveTvManager>);
 
 #[cfg(target_os = "linux")]
-impl LocalDvrTrialAuthority {
-    pub(crate) async fn capture_exclusion_before(
+#[async_trait::async_trait]
+impl crate::admission::LocalTrialAuthority for LocalDvrTrialAuthority {
+    async fn capture_exclusion_before(
         &self,
         deadline: std::time::Instant,
         serving_generation: Option<u64>,
@@ -1394,7 +1394,7 @@ pub(crate) struct LiveTvActivity {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::http::internal_activity::known_client_label"
+        deserialize_with = "crate::delivery::deserialize_known_client_label"
     )]
     pub(crate) client: Option<String>,
 }
@@ -3883,10 +3883,13 @@ pub(crate) struct LiveTvManager {
 
 impl LiveTvManager {
     #[cfg(target_os = "linux")]
-    pub(crate) fn local_dvr_trial_authority(self: &Arc<Self>) -> Option<LocalDvrTrialAuthority> {
-        self.store
-            .has_local_dvr_commit_authority()
-            .then(|| LocalDvrTrialAuthority(Arc::clone(self)))
+    pub(crate) fn local_dvr_trial_authority(
+        self: &Arc<Self>,
+    ) -> Option<Arc<dyn crate::admission::LocalTrialAuthority>> {
+        self.store.has_local_dvr_commit_authority().then(|| {
+            Arc::new(LocalDvrTrialAuthority(Arc::clone(self)))
+                as Arc<dyn crate::admission::LocalTrialAuthority>
+        })
     }
 
     /// Live TV's serving authority, for the loop that resolves its losses.

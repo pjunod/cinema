@@ -82,7 +82,7 @@ pub(crate) use dv_title::launch_scanner;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use dv_title::{publish_title_for_control, publish_title_with_tools_for_control};
 
-use crate::state::AppState;
+use crate::{analysis_progress::AnalysisProgressSink, state::AppState};
 use plurx_core::store::background_jobs_probe::{ProbeOutput, MAX_PROBE_RESULT_BYTES};
 use plurx_core::{
     error::{ProbeError, StoreError},
@@ -599,9 +599,9 @@ async fn pass(
 
     #[cfg(target_os = "linux")]
     {
-        let Some(original) =
-            crate::state::OriginalDisposableSourceRead::register(Arc::clone(&admission))
-        else {
+        let Some(original) = crate::fragment_admission::OriginalDisposableSourceRead::register(
+            Arc::clone(&admission),
+        ) else {
             return Ok(false);
         };
         let cancel = original.cancellation();
@@ -781,11 +781,14 @@ async fn execute(
     };
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
-    let progress = job.token.as_ref().map(|token| {
+    let progress_guard = job.token.as_ref().map(|token| {
         state
             .jobs
             .start_probe_progress(token, file.id, file.size.max(0) as u64)
     });
+    let progress = progress_guard
+        .as_ref()
+        .map(|guard| guard as &dyn AnalysisProgressSink);
     let source_version = if shutdown.is_cancelled() {
         None
     } else {
@@ -802,7 +805,7 @@ async fn execute(
         &admission,
         &cancel,
         shutdown,
-        progress.as_ref(),
+        progress,
         &fence,
         || async {
             source_version.is_some()
@@ -923,7 +926,7 @@ async fn execute(
                         error_code: "probe_result_too_large".into(),
                     })
                 } else {
-                    if let Some(progress) = &progress {
+                    if let Some(progress) = progress {
                         progress.stage("publishing");
                     }
                     match fence.publish_probe(output).await {
@@ -997,7 +1000,7 @@ async fn run_admitted_probe<F, T, E>(
     admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
-    progress: Option<&crate::state::AnalysisProgressGuard>,
+    progress: Option<&dyn AnalysisProgressSink>,
     work: F,
 ) -> Result<T, E>
 where
@@ -1036,7 +1039,7 @@ pub(crate) async fn run_source_admitted_probe<F, T, E, V, VF>(
     admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
-    progress: Option<&crate::state::AnalysisProgressGuard>,
+    progress: Option<&dyn AnalysisProgressSink>,
     fence: &crate::background_jobs::JobFence,
     validate_resume: V,
     work: F,
@@ -1693,8 +1696,9 @@ mod tests {
                     .await
                     .expect("idle leaf probe"),
             );
-            let original = crate::state::OriginalDisposableSourceRead::register(admission)
-                .expect("original leaf");
+            let original =
+                crate::fragment_admission::OriginalDisposableSourceRead::register(admission)
+                    .expect("original leaf");
             let (pool, heavy) = state.transcode.original_legacy_drain_counts();
             assert_eq!(pool.software_used, 1);
             assert!(heavy);

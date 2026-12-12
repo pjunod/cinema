@@ -1642,9 +1642,10 @@ async fn playback_qualification_reclaims_a_disposable_heavy_turn_without_encoder
         let manager = Arc::clone(&manager);
         let reaped = Arc::clone(&reaped);
         async move {
-            let original =
-                crate::state::OriginalDisposableSourceRead::register(Arc::clone(&admission))
-                    .expect("disposable registration");
+            let original = crate::fragment_admission::OriginalDisposableSourceRead::register(
+                Arc::clone(&admission),
+            )
+            .expect("disposable registration");
             let cancel = original.cancellation();
             let build = original.run(async move {
                 let cancel =
@@ -1806,7 +1807,7 @@ async fn qualification_pressure_does_not_preempt_speech_and_cleans_up_on_cancel(
 /// second. When the attempt's guard goes, its row goes with it.
 #[tokio::test]
 async fn admitted_title_phase_keeps_its_stage_while_the_probe_loop_refreshes_it() {
-    use crate::state::dv_title_stage as stage;
+    use crate::analysis_progress::dv_title_stage as stage;
     use plurx_core::transcode::{EncoderCaps, Pipeline};
     use std::time::Duration;
     let (store, job_id, active) = crate::background_jobs::tests::active().await;

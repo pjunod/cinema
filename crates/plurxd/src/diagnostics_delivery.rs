@@ -1,18 +1,11 @@
 //! Dedicated support transport: never forwards Cinema request credentials.
-use crate::{http::extract::AuthUser, state::AppState};
-use axum::{
-    body::Bytes,
-    extract::State,
-    http::{Method, StatusCode},
-    response::{IntoResponse, Response},
-    routing::post,
-    Json, Router,
-};
+use axum::http::StatusCode;
 use futures_util::StreamExt;
 use plurx_core::{
     config::SupportConfig,
     diagnostics::{canonical_uuid, strict_json},
     domain::User,
+    store::Store,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -131,35 +124,8 @@ fn principal(user: &User, installation: &str, publisher: &str) -> Result<String,
         .as_bytes(),
     )))
 }
-fn private(value: impl IntoResponse) -> Response {
-    let mut r = value.into_response();
-    r.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("private, no-store"),
-    );
-    r
-}
-pub(crate) fn router() -> Router<AppState> {
-    Router::new()
-        // Preserve the outer router's literal Plex `:` routes when merged.
-        .without_v07_checks()
-        .route("/api/v1/diagnostics/upload-grants", post(grant))
-        .route(
-            "/api/v1/diagnostics/enrollments",
-            post(enroll).delete(revoke),
-        )
-}
-pub(crate) fn eligible(method: &Method, path: &str) -> bool {
-    method == Method::POST && path == "/api/v1/diagnostics/upload-grants"
-        || (method == Method::POST || method == Method::DELETE)
-            && path == "/api/v1/diagnostics/enrollments"
-}
-async fn grant(
-    AuthUser(_user): AuthUser,
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Result<Response, StatusCode> {
-    let value = strict_json(&body, 16384).map_err(|_| StatusCode::BAD_REQUEST)?;
+pub(crate) async fn grant(store: &Arc<dyn Store>, body: &[u8]) -> Result<Value, StatusCode> {
+    let value = strict_json(body, 16384).map_err(|_| StatusCode::BAD_REQUEST)?;
     let o = value.as_object().ok_or(StatusCode::BAD_REQUEST)?;
     if o.len() != 4
         || !o.contains_key("report_id")
@@ -184,27 +150,25 @@ async fn grant(
     }
     let _: plurx_core::diagnostics::Privacy =
         serde_json::from_value(value["privacy"].clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let recorder = crate::telemetry::diagnostics(Arc::clone(&state.store));
+    let recorder = crate::telemetry::diagnostics(Arc::clone(store));
     let publisher = recorder
         .publisher()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let result = publisher
         .request(reqwest::Method::POST, "grants", value)
         .await?;
-    Ok(private(Json(
-        json!({"origin":publisher.config.origin,"grant":result}),
-    )))
+    Ok(json!({"origin":publisher.config.origin,"grant":result}))
 }
-async fn installation(
-    state: &AppState,
+pub(crate) async fn installation(
+    store: &Arc<dyn Store>,
     user: &User,
-    body: Bytes,
+    body: &[u8],
     method: reqwest::Method,
-) -> Result<Response, StatusCode> {
+) -> Result<Value, StatusCode> {
     let input: Installation =
-        serde_json::from_value(strict_json(&body, 16384).map_err(|_| StatusCode::BAD_REQUEST)?)
+        serde_json::from_value(strict_json(body, 16384).map_err(|_| StatusCode::BAD_REQUEST)?)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let recorder = crate::telemetry::diagnostics(Arc::clone(&state.store));
+    let recorder = crate::telemetry::diagnostics(Arc::clone(store));
     let publisher = recorder
         .publisher()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -212,21 +176,5 @@ async fn installation(
     let result = publisher
         .request(method, "enrollments", json!({"principal":bound}))
         .await?;
-    Ok(private(Json(
-        json!({"origin":publisher.config.origin,"authorization":result}),
-    )))
-}
-async fn enroll(
-    AuthUser(user): AuthUser,
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Result<Response, StatusCode> {
-    installation(&state, &user, body, reqwest::Method::POST).await
-}
-async fn revoke(
-    AuthUser(user): AuthUser,
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Result<Response, StatusCode> {
-    installation(&state, &user, body, reqwest::Method::DELETE).await
+    Ok(json!({"origin":publisher.config.origin,"authorization":result}))
 }

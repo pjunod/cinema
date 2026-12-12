@@ -24,6 +24,7 @@ pub mod comingsoon;
 pub use comingsoon::ComingSoonCache;
 pub(crate) mod delegation;
 mod developer;
+mod diagnostics_delivery;
 pub(crate) mod dto;
 mod dv_disk;
 pub(crate) mod dvr;
@@ -2886,7 +2887,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", api)
         .merge(remote::router())
         .merge(crate::diagnostics::router())
-        .merge(crate::diagnostics_delivery::router())
+        .merge(diagnostics_delivery::router())
         .merge(jellyfin_json)
         .merge(plex_routes)
         .merge(public_short)
@@ -3116,7 +3117,7 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         || remote::eligible(method, path)
         || crate::diagnostics::eligible(method, path)
         || activity_starts::eligible(method, path)
-        || crate::diagnostics_delivery::eligible(method, path)
+        || diagnostics_delivery::eligible(method, path)
     {
         return true;
     }

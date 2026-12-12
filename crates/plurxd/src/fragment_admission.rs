@@ -206,3 +206,138 @@ impl EncodedPreparationAdmission {
         }
     }
 }
+
+pub(crate) struct OriginalDisposableSourceRead {
+    admission: Arc<crate::fragment_admission::FragmentAdmission>,
+    pressure: Arc<crate::admission::DisposableBackground>,
+}
+
+impl OriginalDisposableSourceRead {
+    pub(crate) fn register(
+        admission: Arc<crate::fragment_admission::FragmentAdmission>,
+    ) -> Option<Arc<Self>> {
+        let pressure = admission.register_disposable_background()?;
+        Some(Arc::new(Self {
+            admission,
+            pressure,
+        }))
+    }
+
+    pub(crate) fn cancellation(&self) -> tokio_util::sync::CancellationToken {
+        self.pressure.cancel.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cleanup_unknown(&self) -> bool {
+        self.pressure.cleanup_unknown()
+    }
+
+    /// The caller must join its original source and children before returning.
+    /// An abandoned scope retains its exact admissions as unknown.
+    pub(crate) async fn run<T>(self: Arc<Self>, work: impl std::future::Future<Output = T>) -> T {
+        let keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> = self;
+        let close = OriginalSourceReadClose::new(Arc::clone(&keeper));
+        let result = plurx_core::process::bounded::with_original_work_keeper(keeper, work).await;
+        close.settled();
+        result
+    }
+}
+
+impl plurx_core::process::bounded::OriginalWorkKeeper for OriginalDisposableSourceRead {
+    fn retain_uncertainty(&self, reason: plurx_core::process::bounded::OriginalWorkUncertainty) {
+        plurx_core::process::bounded::OriginalWorkKeeper::retain_uncertainty(
+            self.admission.as_ref(),
+            reason,
+        );
+        if self.pressure.mark_cleanup_unknown() {
+            // Keep the exact CPU, heavy-lane and restart admissions charged
+            // when this read loses its positive cleanup evidence.
+            std::mem::forget((Arc::clone(&self.admission), Arc::clone(&self.pressure)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn requires_group_quiescence(&self) -> bool {
+        true
+    }
+}
+
+/// Preserve the exact original keeper until its caller positively settles.
+pub(crate) struct OriginalSourceReadClose(
+    Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
+);
+
+impl OriginalSourceReadClose {
+    pub(crate) fn new(keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>) -> Self {
+        Self(Some(keeper))
+    }
+
+    pub(crate) fn settled(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for OriginalSourceReadClose {
+    fn drop(&mut self) {
+        if let Some(original) = self.0.take() {
+            original.retain_uncertainty(
+                plurx_core::process::bounded::OriginalWorkUncertainty::CollectorDropped,
+            );
+        }
+    }
+}
+
+/// The Developer switch for complete-output preparation queued by a VOD
+/// start (`vod.output_preparation`). Off by default: one play must not start
+/// a whole-title background encode nobody asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputPreparation {
+    #[default]
+    Off,
+    /// Copy (remux) preparation only.
+    Copy,
+    /// Copy and encoded preparation.
+    CopyAndEncoded,
+}
+
+impl OutputPreparation {
+    pub const OFF: &'static str = "off";
+    pub const COPY: &'static str = "copy";
+    pub const COPY_AND_ENCODED: &'static str = "copy_and_encoded";
+
+    /// Anything but the two enabling spellings is off.
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(Self::COPY) => Self::Copy,
+            Some(Self::COPY_AND_ENCODED) => Self::CopyAndEncoded,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => Self::OFF,
+            Self::Copy => Self::COPY,
+            Self::CopyAndEncoded => Self::COPY_AND_ENCODED,
+        }
+    }
+
+    /// Whether a start may queue preparation of this kind.
+    pub fn admits(self, encoded: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Copy => !encoded,
+            Self::CopyAndEncoded => true,
+        }
+    }
+
+    /// The durable job kinds this mode lets a node claim.
+    pub fn job_kinds(self) -> &'static [plurx_core::store::background_jobs::JobKind] {
+        use plurx_core::store::background_jobs::JobKind;
+        match self {
+            Self::Off => &[],
+            Self::Copy => &[JobKind::CopyOutputPrepare],
+            Self::CopyAndEncoded => &[JobKind::CopyOutputPrepare, JobKind::EncodedOutputPrepare],
+        }
+    }
+}

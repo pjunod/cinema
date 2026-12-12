@@ -181,7 +181,7 @@ pub struct StreamPlacement {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "known_client_label"
+        deserialize_with = "crate::delivery::deserialize_known_client_label"
     )]
     pub client: Option<String>,
 }
@@ -348,7 +348,10 @@ pub struct LiveClientNote {
     pub stop_id: String,
     /// Dropped, not refused, when outside this node's vocabulary, so a newer
     /// peer's label never costs the rest of its snapshot.
-    #[serde(default, deserialize_with = "known_client_label")]
+    #[serde(
+        default,
+        deserialize_with = "crate::delivery::deserialize_known_client_label"
+    )]
     pub client: Option<String>,
 }
 
@@ -712,7 +715,7 @@ pub struct DeliveryViewer {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "known_client_label"
+        deserialize_with = "crate::delivery::deserialize_known_client_label"
     )]
     pub client: Option<String>,
     /// The last progress-beat position, ms into the title, when that beat is
@@ -722,14 +725,6 @@ pub struct DeliveryViewer {
     /// How old that beat was when this row was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_age_ms: Option<i64>,
-}
-
-pub(crate) fn known_client_label<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<String>::deserialize(deserializer)?;
-    Ok(value.and_then(|label| crate::delivery::known_client_label(&label).map(str::to_owned)))
 }
 
 /// How one delivery crossed the cluster: the node the viewer talks to, the

@@ -1807,7 +1807,7 @@ pub(crate) async fn reconcile_loop(state: AppState, shutdown: tokio_util::sync::
     loop {
         let mutation = tokio::select! {
             _ = shutdown.cancelled() => return,
-            _ = catalogue_mutations().notified() => true,
+            _ = crate::job_manager::catalogue_mutations().notified() => true,
             _ = tokio::time::sleep(RECONCILE) => false,
         };
         if mutation {
@@ -1818,18 +1818,6 @@ pub(crate) async fn reconcile_loop(state: AppState, shutdown: tokio_util::sync::
         }
         reconcile_observed(&state, if mutation { "mutation" } else { "periodic" }).await;
     }
-}
-
-fn catalogue_mutations() -> &'static tokio::sync::Notify {
-    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
-    NOTIFY.get_or_init(tokio::sync::Notify::new)
-}
-
-/// Catalogue writers emit one cheap edge; the reconciler coalesces all edges
-/// for 30 seconds and the durable per-channel timestamp enforces the 15-minute
-/// floor across process restarts.
-pub(crate) fn notify_catalogue_mutation() {
-    catalogue_mutations().notify_one();
 }
 
 async fn reconcile_observed(state: &AppState, trigger: &'static str) {

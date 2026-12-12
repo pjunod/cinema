@@ -1,6 +1,7 @@
 //! Adapt the established all-track extractor to one common durable owner.
 use super::*;
 use crate::background_jobs::{ActiveBackgroundJob, JobFence};
+use crate::fragment_admission::{OriginalDisposableSourceRead, OriginalSourceReadClose};
 use plurx_core::process::bounded::{self, OriginalWorkKeeper, OriginalWorkUncertainty};
 use plurx_core::store::background_jobs::{
     BackgroundJob, EnqueueOutcome, JobKind, JobPayload, JobSettlement,
@@ -222,7 +223,7 @@ impl JobManager {
             yield_unadmitted_subtitle(active).await;
             return false;
         };
-        let cancellation = original.pressure.cancel.clone();
+        let cancellation = original.cancellation();
         box_background_work(|| {
             self.run_subtitle_work(
                 job,
@@ -341,7 +342,7 @@ impl JobManager {
         keeper: Arc<dyn OriginalWorkKeeper>,
         cancellation: CancellationToken,
     ) -> bool {
-        let mut close = OriginalSourceReadClose(Some(Arc::clone(&keeper)));
+        let close = OriginalSourceReadClose::new(Arc::clone(&keeper));
         let fence = active.fence();
         let JobPayload::SubtitleExtract {
             source_generation, ..
@@ -429,7 +430,7 @@ impl JobManager {
             }
         }
         active.finish().await;
-        close.0 = None;
+        close.settled();
         succeeded
     }
 

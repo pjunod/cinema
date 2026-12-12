@@ -38,8 +38,8 @@ mod playback_trial;
 use playback_trial::PlaybackTrialRegistration;
 #[cfg(target_os = "linux")]
 pub(crate) use playback_trial::{
-    CaptureTrialProof, PlaybackTrialLane, PlaybackTrialStop, ProtectedPlaybackLane,
-    CONSIDER_LOCAL_PLAYBACK_TRIAL,
+    CaptureTrialProof, LocalTrialAuthority, PlaybackTrialLane, PlaybackTrialStop,
+    ProtectedPlaybackLane, CONSIDER_LOCAL_PLAYBACK_TRIAL,
 };
 
 use std::collections::HashMap;

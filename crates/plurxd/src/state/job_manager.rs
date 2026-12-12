@@ -57,8 +57,21 @@ use crate::job_lease::{acquire_cluster_job, ActiveJobLease};
 use crate::schedule::{due_jobs, DueJob, GlobalSchedule};
 use crate::transcode::{PretranscodeProduceOutcome, TranscodeManager};
 
+use crate::analysis_progress::{dv_title_stage, AnalysisProgressSink};
 use crate::clock::clock_ms;
 use crate::playback_viewer_demand::PlaybackViewerDemand;
+
+pub(crate) fn catalogue_mutations() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Catalogue writers emit one cheap edge; the reconciler coalesces all edges
+/// for 30 seconds and the durable per-channel timestamp enforces the 15-minute
+/// floor across process restarts.
+fn notify_catalogue_mutation() {
+    catalogue_mutations().notify_one();
+}
 
 const FRAGMENT_INDEX_VALIDATION_PAGE: u32 = 64;
 const FRAGMENT_INDEX_VALIDATION_INTERVAL: Duration = Duration::from_secs(30);
@@ -674,39 +687,6 @@ impl AnalysisProgress {
 #[path = "analysis_rate_tests.rs"]
 mod analysis_rate_tests;
 
-/// The stages a running Dolby Vision title job reports, in the plain words
-/// Activity shows. The job's scanner and renderers stream no byte or frame
-/// counts, so a title row carries its stage and elapsed time and nothing that
-/// would read as a percentage.
-pub(crate) mod dv_title_stage {
-    /// Claimed, before its first source read.
-    pub(crate) const STARTING: &str = "Starting";
-    /// The pinned scanner reads the whole title for its aggregate.
-    pub(crate) const SCANNING: &str = "Scanning Dolby Vision metadata";
-    /// FEL qualification: each sample window rendered and compared.
-    pub(crate) const RENDER_AND_COMPARE: &str = "GPU render and compare";
-    /// The native FEL playback head, built ahead of a viewer.
-    pub(crate) const PREPARING_PLAYBACK: &str = "Preparing enhanced playback";
-    /// M7: the held source's content hash.
-    pub(crate) const FINGERPRINTING: &str = "Fingerprinting the source";
-    /// M7: the census scan and fitted plan for a new title.
-    pub(crate) const PLANNING: &str = "Planning the conversion comparison";
-    /// M7: the candidate capture and comparison.
-    pub(crate) const COMPARING: &str = "Comparing conversion candidates";
-    /// The aggregate and its outcome written under the job's fence.
-    pub(crate) const PUBLISHING: &str = "Publishing results";
-    pub(crate) const ALL: [&str; 8] = [
-        STARTING,
-        SCANNING,
-        RENDER_AND_COMPARE,
-        PREPARING_PLAYBACK,
-        FINGERPRINTING,
-        PLANNING,
-        COMPARING,
-        PUBLISHING,
-    ];
-}
-
 const ANALYSIS_STAGES: [&str; 7] = [
     "probing",
     "fragment_index",
@@ -1048,6 +1028,16 @@ impl AnalysisProgressGuard {
     }
 }
 
+impl AnalysisProgressSink for AnalysisProgressGuard {
+    fn stage(&self, stage: &str) {
+        AnalysisProgressGuard::stage(self, stage);
+    }
+
+    fn keep_fresh(&self) {
+        AnalysisProgressGuard::keep_fresh(self);
+    }
+}
+
 impl Drop for AnalysisProgressGuard {
     fn drop(&mut self) {
         self.jobs
@@ -1174,73 +1164,6 @@ fn measured_index_budget_secs(
         secs.saturating_add(INDEX_FILE_HEADROOM_SECS)
             .min(INDEX_MEASURED_BUDGET_CEILING_SECS),
     )
-}
-
-pub(crate) struct OriginalDisposableSourceRead {
-    admission: Arc<crate::fragment_admission::FragmentAdmission>,
-    pressure: Arc<crate::admission::DisposableBackground>,
-}
-
-impl OriginalDisposableSourceRead {
-    pub(crate) fn register(
-        admission: Arc<crate::fragment_admission::FragmentAdmission>,
-    ) -> Option<Arc<Self>> {
-        let pressure = admission.register_disposable_background()?;
-        Some(Arc::new(Self {
-            admission,
-            pressure,
-        }))
-    }
-
-    pub(crate) fn cancellation(&self) -> CancellationToken {
-        self.pressure.cancel.clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cleanup_unknown(&self) -> bool {
-        self.pressure.cleanup_unknown()
-    }
-
-    /// The caller must join its original source and children before returning.
-    /// An abandoned scope retains its exact admissions as unknown.
-    pub(crate) async fn run<T>(self: Arc<Self>, work: impl std::future::Future<Output = T>) -> T {
-        let keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> = self;
-        let mut close = OriginalSourceReadClose(Some(Arc::clone(&keeper)));
-        let result = plurx_core::process::bounded::with_original_work_keeper(keeper, work).await;
-        close.0 = None;
-        result
-    }
-}
-
-impl plurx_core::process::bounded::OriginalWorkKeeper for OriginalDisposableSourceRead {
-    fn retain_uncertainty(&self, reason: plurx_core::process::bounded::OriginalWorkUncertainty) {
-        plurx_core::process::bounded::OriginalWorkKeeper::retain_uncertainty(
-            self.admission.as_ref(),
-            reason,
-        );
-        if self.pressure.mark_cleanup_unknown() {
-            // Keep the exact CPU, heavy-lane and restart admissions charged
-            // when this read loses its positive cleanup evidence.
-            std::mem::forget((Arc::clone(&self.admission), Arc::clone(&self.pressure)));
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn requires_group_quiescence(&self) -> bool {
-        true
-    }
-}
-
-struct OriginalSourceReadClose(Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>);
-
-impl Drop for OriginalSourceReadClose {
-    fn drop(&mut self) {
-        if let Some(original) = self.0.take() {
-            original.retain_uncertainty(
-                plurx_core::process::bounded::OriginalWorkUncertainty::CollectorDropped,
-            );
-        }
-    }
 }
 
 /// The discovery order: files this node's scans added or changed, oldest
@@ -5639,7 +5562,7 @@ impl JobManager {
             self.finish(library_id, error_status(&e.to_string())).await;
             return Err(e);
         }
-        crate::http::library_channels::notify_catalogue_mutation();
+        notify_catalogue_mutation();
         let result = TargetedScan {
             report: status.last_scan.clone().unwrap_or_default(),
             items: Vec::new(),

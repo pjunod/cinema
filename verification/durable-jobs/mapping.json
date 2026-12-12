@@ -747,7 +747,7 @@
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:5856",
         "scope": "item",
         "item": "impl JobManager > fn run_scan",
-        "item_sha256": "3c143896e0e158c6f5e47c2c66f13fddebe9e4e0e6c876c29af9e2002718baa6"
+        "item_sha256": "845ea32e00dfcf765dbe509fed6468837344f9b42cdd29d1f99d3eeef201316b"
       },
       {
         "anchor": "        match self.acquire_job(\"provider:artwork\".to_owned()).await {",

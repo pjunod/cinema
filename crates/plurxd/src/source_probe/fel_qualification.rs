@@ -1235,7 +1235,7 @@ pub(super) async fn qualify_maintenance_if_due(
     admission: &crate::fragment_admission::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     maintenance: MaintenanceRecipe<'_>,
-    progress: Option<&crate::state::AnalysisProgressGuard>,
+    progress: Option<&dyn crate::analysis_progress::AnalysisProgressSink>,
 ) -> Result<Qualification, String> {
     qualify_due(
         state,
@@ -1261,7 +1261,7 @@ pub(super) async fn qualify_requested_if_due(
     admission: &crate::fragment_admission::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     recipe_identity: &str,
-    progress: Option<&crate::state::AnalysisProgressGuard>,
+    progress: Option<&dyn crate::analysis_progress::AnalysisProgressSink>,
 ) -> Result<Qualification, String> {
     qualify_due(
         state,
@@ -1285,7 +1285,7 @@ async fn qualify_due(
     admission: &crate::fragment_admission::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     (requested_recipe, maintenance): (Option<&str>, MaintenanceRecipe<'_>),
-    progress: Option<&crate::state::AnalysisProgressGuard>,
+    progress: Option<&dyn crate::analysis_progress::AnalysisProgressSink>,
 ) -> Result<Qualification, String> {
     let live_recipes = if let Some(recipe) = requested_recipe {
         state
@@ -1377,7 +1377,7 @@ async fn qualify_with_mode(
     cancel: &tokio_util::sync::CancellationToken,
     measurer: Measurer,
     (requested_recipes, maintenance): (Option<&[String]>, MaintenanceRecipe<'_>),
-    progress: Option<&crate::state::AnalysisProgressGuard>,
+    progress: Option<&dyn crate::analysis_progress::AnalysisProgressSink>,
 ) -> Result<Qualification, String> {
     let dv = file.dolby_vision;
     if dv.profile != Some(7)
@@ -1517,7 +1517,10 @@ async fn qualify_with_mode(
     };
     // A render slot is held: the measurement starts here, not at the due
     // checks above, which settle most titles without rendering anything.
-    super::title_work::report_stage(progress, crate::state::dv_title_stage::RENDER_AND_COMPARE);
+    super::title_work::report_stage(
+        progress,
+        crate::analysis_progress::dv_title_stage::RENDER_AND_COMPARE,
+    );
     let extension = Extension(admission);
     let source = crate::fragment_index_cluster::open_source_playback_fence(file, None).await?;
     let mut environment = renderer.env.clone();
