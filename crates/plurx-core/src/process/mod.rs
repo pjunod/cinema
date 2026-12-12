@@ -1032,7 +1032,6 @@ mod tests {
             ("ffmpeg.rs".to_owned(), 3),
             ("live_tv.rs".to_owned(), 1),
             ("live_tv/caption_probe.rs".to_owned(), 1),
-            ("pipeprobe.rs".to_owned(), 2),
             ("subtitle_ride_along.rs".to_owned(), 1),
             ("transcode/media_origin.rs".to_owned(), 1),
         ]);
@@ -1043,6 +1042,14 @@ mod tests {
             .join("plurxd/src");
         collect_output_call_sites(&source_root, &mut actual).expect("audit plurxd call sites");
         assert_eq!(actual, expected, "update the helper's caller audit");
+
+        let media_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates directory")
+            .join("plurxd-media/src");
+        let mut media = BTreeMap::new();
+        collect_output_call_sites(&media_root, &mut media).expect("audit media call sites");
+        assert_eq!(media, BTreeMap::from([("pipeprobe.rs".to_owned(), 2)]));
     }
 }
 

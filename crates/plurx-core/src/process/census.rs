@@ -823,6 +823,10 @@ fn clippy_refuses_every_spawning_method_outside_tests() {
             "plurxd/src/lib.rs",
             "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
         ),
+        (
+            "plurxd-media/src/lib.rs",
+            "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
+        ),
     ] {
         let source = std::fs::read_to_string(crates.join(root)).expect("crate root");
         assert!(

@@ -1434,6 +1434,9 @@ class RepositoryContractTests(unittest.TestCase):
             ("crates/plurxd-playback/src/playback_control.rs", {"plurxd-playback", "plurxd"}),
             ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd-admission", "plurxd"}),
             ("crates/plurxd-media/src/decoder_health.rs", {"plurxd-media", "plurxd"}),
+            ("crates/plurxd-media/src/media_tools.rs", {"plurxd-media", "plurxd"}),
+            ("crates/plurxd-media/src/pipeprobe.rs", {"plurxd-media", "plurxd"}),
+            ("crates/plurxd-media/src/pipeprobe/signal.rs", {"plurxd-media", "plurxd"}),
             ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd"}),
             ("crates/plurxd/src/http/mod.rs", {"plurxd"}),
         ]:

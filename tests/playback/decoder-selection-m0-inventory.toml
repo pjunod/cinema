@@ -163,7 +163,7 @@ obligation = "remain bounded subtitle extraction, not video qualification"
 [[surfaces]]
 id = "process.pipe_probe"
 kind = "support_process"
-source = "crates/plurxd/src/pipeprobe.rs"
+source = "crates/plurxd-media/src/pipeprobe.rs"
 anchor = "impl Tools for Spawn"
 obligation = "keep capability/test probing distinct from producer health"
 

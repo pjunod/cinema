@@ -243,3 +243,15 @@ to = "crates/plurxd-media/src/decoder_health.rs"
 [[moves]]
 from = "crates/plurxd/src/decoder_health/owned_drain_tests.rs"
 to = "crates/plurxd-media/src/decoder_health/owned_drain_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/media_tools.rs"
+to = "crates/plurxd-media/src/media_tools.rs"
+
+[[moves]]
+from = "crates/plurxd/src/pipeprobe.rs"
+to = "crates/plurxd-media/src/pipeprobe.rs"
+
+[[moves]]
+from = "crates/plurxd/src/pipeprobe/signal.rs"
+to = "crates/plurxd-media/src/pipeprobe/signal.rs"

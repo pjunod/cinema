@@ -46,12 +46,10 @@ use plurx_core::transcode::{zscale_tone_map_filter, Encoder, Pipeline, PIPELINE_
 
 use crate::media_tools::{ffmpeg_bin, ffprobe_bin};
 
-mod census;
-mod signal;
+mod report;
+pub mod signal;
 
-pub(crate) use census::{
-    run_on_node as run_census, AdmissionSlot, CensusKey, CensusPlan, CensusView, ToneMapCensus,
-};
+pub use report::*;
 
 /// How much faster than the CPU chain a GPU graph must be to be worth its
 /// driver dependency. §2.9 measured the CPU tone-map costing ~28% of
@@ -132,7 +130,7 @@ pub struct PipelineReport {
     /// Absent when the probe could not run at all (no ffmpeg, no fixture),
     /// which is a different thing from every candidate failing.
     pub ran: bool,
-    /// The operator-run tone-map census ([`census`]): its live status and
+    /// The operator-run tone-map census ([`CensusView`]): its live status and
     /// the stored result for this node. Filled in by `GET /api/v1/system`
     /// at response time; the boot probe never sets it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -222,7 +220,7 @@ pub async fn probe(work_dir: &Path, runtime_cache: &Path, encoder: Encoder) -> P
 /// against captured ffmpeg and ffprobe output — including the truncated and
 /// malformed shapes a probe actually meets in the field — and what is left
 /// spawning a process is [`Spawn`], which decides nothing.
-trait Tools {
+pub trait Tools {
     fn ffmpeg(
         &self,
         args: Vec<String>,
@@ -259,7 +257,7 @@ trait Tools {
 
 /// The hardware device types and filters one FFmpeg build was compiled with.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Inventory {
+pub struct Inventory {
     devices: Vec<String>,
     filters: String,
 }
@@ -269,7 +267,7 @@ impl Inventory {
     /// and `ffmpeg -filters`. A device listing with no header, or a filter
     /// listing without `scale` — which every build has — is a spawn or parse
     /// that went wrong, not a capability report, so it yields `None`.
-    pub(crate) fn from_listings(hwaccels: &str, filters: &str) -> Option<Inventory> {
+    pub fn from_listings(hwaccels: &str, filters: &str) -> Option<Inventory> {
         let mut lines = hwaccels.lines().map(str::trim);
         lines.find(|line| line.eq_ignore_ascii_case("Hardware acceleration methods:"))?;
         let devices = lines
@@ -347,7 +345,7 @@ fn graph_filter_names(graph: &str) -> Vec<&str> {
 /// What an ffmpeg run's stdout is for. The encodes write a file and their
 /// stdout is noise; a capability query's stdout is the whole answer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Stdout {
+pub enum Stdout {
     Discard,
     Inherit,
     /// Read it back. The two encodes write a file and their stdout is noise,
@@ -358,16 +356,16 @@ enum Stdout {
 
 /// The production tools: the real binaries, and nothing else.
 #[derive(Default)]
-struct Spawn<'a> {
-    runtime_cache: Option<&'a Path>,
+pub struct Spawn<'a> {
+    pub runtime_cache: Option<&'a Path>,
     /// What the Activity page calls the child; the boot probe's name when
     /// unset. The tone-map census runs through this same seam under its own.
-    purpose: Option<&'static str>,
+    pub purpose: Option<&'static str>,
 }
 
 impl Spawn<'_> {
-    fn work(&self) -> crate::process_control::ChildWork {
-        crate::process_control::ChildWork::background(
+    fn work(&self) -> plurx_core::process::ChildWork {
+        plurx_core::process::ChildWork::background(
             self.purpose.unwrap_or("tone-map pipeline probe"),
         )
     }
@@ -377,7 +375,7 @@ impl Spawn<'_> {
         if let Some(runtime_cache) = self.runtime_cache {
             // The startup probe must run with the same writable shader/font
             // cache as playback, including when the service has HOME=/.
-            crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
+            crate::media_tools::configure_ffmpeg_runtime(&mut command, runtime_cache);
         }
         command
     }
@@ -399,7 +397,7 @@ impl Tools for Spawn<'_> {
                 Stdout::Capture => std::process::Stdio::piped(),
             })
             .stderr(std::process::Stdio::piped());
-        crate::process_control::output_job_owned(&mut command, self.work())
+        plurx_core::process::output_job_owned(&mut command, self.work())
             .await
             .map_err(|e| format!("could not run ffmpeg: {e}"))
     }
@@ -420,7 +418,7 @@ impl Tools for Spawn<'_> {
             // not run".
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        crate::process_control::output_job_owned(&mut command, self.work())
+        plurx_core::process::output_job_owned(&mut command, self.work())
             .await
             .map_err(|e| format!("could not run ffprobe: {e}"))
     }
@@ -476,7 +474,7 @@ pub fn declares_filters(listing: &str, names: &[&str]) -> bool {
 /// A listing that names none of the three is treated as unread rather than as
 /// a build without them: every ffmpeg has `scale`, so an answer that lacks it
 /// is a parse or a spawn that went wrong, not a capability report.
-pub(crate) fn burn_filters_from_listing(listing: &str) -> BurnFilters {
+pub fn burn_filters_from_listing(listing: &str) -> BurnFilters {
     let caps = BurnFilters {
         overlay: declares_filters(listing, &["overlay"]),
         scale: declares_filters(listing, &["scale"]),
@@ -533,7 +531,7 @@ pub async fn burn_filters() -> BurnFilters {
 async fn burn_filters_with<T: Tools>(tools: &T) -> BurnFilters {
     let args = vec!["-hide_banner".to_owned(), "-filters".to_owned()];
     let Ok(out) = tools.ffmpeg(args, Stdout::Capture).await else {
-        tracing::warn!(
+        tracing::warn!(target: "plurxd::pipeprobe",
             "could not ask ffmpeg for its filter list; subtitle burn-in will be attempted \
              without a preflight, exactly as it was before"
         );
@@ -544,9 +542,9 @@ async fn burn_filters_with<T: Tools>(tools: &T) -> BurnFilters {
     listing.push_str(&String::from_utf8_lossy(&out.stderr));
     let caps = burn_filters_from_listing(&listing);
     if !caps.probed {
-        tracing::warn!("ffmpeg -filters returned nothing recognisable; skipping burn preflight");
+        tracing::warn!(target: "plurxd::pipeprobe", "ffmpeg -filters returned nothing recognisable; skipping burn preflight");
     } else if !caps.subtitles || !caps.overlay || !caps.scale {
-        tracing::warn!(
+        tracing::warn!(target: "plurxd::pipeprobe",
             overlay = caps.overlay,
             scale = caps.scale,
             subtitles = caps.subtitles,
@@ -561,7 +559,7 @@ async fn probe_with<T: Tools>(tools: &T, work_dir: &Path, encoder: Encoder) -> P
     let fixture = match fixture(tools, work_dir).await {
         Ok(p) => p,
         Err(e) => {
-            tracing::warn!(error = %e, "could not build the HDR10 probe fixture — staying on the CPU tone-map");
+            tracing::warn!(target: "plurxd::pipeprobe", error = %e, "could not build the HDR10 probe fixture — staying on the CPU tone-map");
             return PipelineReport::cpu_only(&format!("no probe fixture: {e}"));
         }
     };
@@ -569,7 +567,7 @@ async fn probe_with<T: Tools>(tools: &T, work_dir: &Path, encoder: Encoder) -> P
     let out = work_dir.join("pipeprobe-out.mp4");
     let inventory = tools.inventory().await;
     if inventory.is_none() {
-        tracing::warn!(
+        tracing::warn!(target: "plurxd::pipeprobe",
             "could not read this ffmpeg's device and filter listings; every tone-map \
              candidate will be run rather than ruled out"
         );
@@ -612,7 +610,7 @@ where
         Err(e) => {
             // The CPU chain failing means ffmpeg itself is unusable for
             // tone-mapping. Nothing here can be trusted, so nothing is claimed.
-            tracing::warn!(error = %e, "the CPU tone-map reference did not run — no pipeline can be validated");
+            tracing::warn!(target: "plurxd::pipeprobe", error = %e, "the CPU tone-map reference did not run — no pipeline can be validated");
             return PipelineReport::cpu_only(&format!("reference run failed: {e}"));
         }
     };
@@ -632,7 +630,7 @@ where
             continue;
         }
         if let Err(why) = availability {
-            tracing::info!(pipeline = candidate.name(), reason = %why, "tone-map graph not available");
+            tracing::info!(target: "plurxd::pipeprobe", pipeline = candidate.name(), reason = %why, "tone-map graph not available");
             verdicts.push(PipelineVerdict {
                 pipeline: candidate.name().to_owned(),
                 label: candidate.label().to_owned(),
@@ -671,20 +669,20 @@ where
     });
 
     if selected.on_gpu() {
-        tracing::info!(
+        tracing::info!(target: "plurxd::pipeprobe",
             pipeline = selected.name(),
             "tone-map runs on the GPU for HDR10 sources"
         );
     } else if let Some(proved) = verdicts.iter().find(|v| {
         v.passed && Pipeline::parse(&v.pipeline).is_some_and(Pipeline::requires_macos_context)
     }) {
-        tracing::info!(
+        tracing::info!(target: "plurxd::pipeprobe",
             pipeline = %proved.pipeline,
             "the platform tone-map graph matched the CPU reference; HDR sessions use it \
              through Mac video processing and otherwise the CPU chain"
         );
     } else {
-        tracing::info!(
+        tracing::info!(target: "plurxd::pipeprobe",
             "no GPU tone-map graph validated on this node — HDR sessions use the CPU chain"
         );
     }
@@ -746,7 +744,7 @@ fn judge_sample(
     let sample = match outcome {
         Ok(s) => s,
         Err(e) => {
-            tracing::info!(pipeline = candidate.name(), reason = %e, "tone-map graph rejected");
+            tracing::info!(target: "plurxd::pipeprobe", pipeline = candidate.name(), reason = %e, "tone-map graph rejected");
             let unavailable = e.starts_with("not available on this platform");
             let mut verdict = reject(e, None);
             verdict.unavailable = unavailable;
@@ -755,11 +753,11 @@ fn judge_sample(
     };
     let speedup = reference.elapsed.as_secs_f64() / sample.elapsed.as_secs_f64().max(0.001);
     if let Err(why) = decide(&sample, reference) {
-        tracing::warn!(pipeline = candidate.name(), reason = %why, "tone-map graph rejected");
+        tracing::warn!(target: "plurxd::pipeprobe", pipeline = candidate.name(), reason = %why, "tone-map graph rejected");
         return reject(why, Some(speedup));
     }
 
-    tracing::info!(
+    tracing::info!(target: "plurxd::pipeprobe",
         pipeline = candidate.name(),
         speedup = format!("{speedup:.2}x"),
         "tone-map graph validated"
@@ -820,7 +818,7 @@ async fn check_neutral_peak<T: Tools>(
                  (limit {MAX_NEUTRAL_WHITE_DELTA:.0}, peak {PROBE_PEAK_NITS} nits)"
             ));
         }
-        tracing::info!(
+        tracing::info!(target: "plurxd::pipeprobe",
             delta,
             peak_nits = PROBE_PEAK_NITS,
             "Metal neutral PQ peak check passed"
@@ -935,7 +933,7 @@ fn check_software_vulkan_device(stderr: &[u8]) -> Result<(), String> {
 /// shader-cache warning can otherwise hide the actual filter/device error. A
 /// non-zero exit with an empty stderr still has to produce a reason: "rejected,
 /// no reason given" is a verdict nobody can act on.
-fn check_exit(output: &std::process::Output) -> Result<(), String> {
+pub fn check_exit(output: &std::process::Output) -> Result<(), String> {
     if output.status.success() {
         return Ok(());
     }
@@ -1328,6 +1326,31 @@ fn escape_lavfi(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    /// Test fixtures that exercise capability-style path walks must start below a
+    /// canonical root. Darwin exposes its per-user temporary directory through
+    /// `/var`, a system symlink to `/private/var`, which the production no-follow
+    /// walker intentionally refuses.
+    fn test_tempdir() -> std::io::Result<tempfile::TempDir> {
+        let root = std::fs::canonicalize(std::env::temp_dir())?;
+        tempfile::tempdir_in(root)
+    }
+
+    fn require_ffmpeg() {
+        let bin = ffmpeg_bin();
+        if let Err(err) = std::process::Command::new(&bin)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            panic!(
+                "this test needs ffmpeg, and running `{bin}` failed: {err}\n\
+                 install it (`apt-get install ffmpeg`, `brew install ffmpeg`) or point \
+                 PLURX_FFMPEG at a build — plurxd requires it at runtime too"
+            );
+        }
+    }
+
     /// True when this ffmpeg build actually has every named filter.
     ///
     /// `require_ffmpeg` only proves the binary runs. The CPU tone-map chain
@@ -1484,7 +1507,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_reference_run_produces_real_bt709_from_real_hdr10() {
-        crate::transcode::require_ffmpeg();
+        require_ffmpeg();
         // A box whose ffmpeg cannot tone-map at all has nothing for this probe
         // to measure, so skip rather than fail — the same way the metadata
         // tests degrade to "not run here" when ffmpeg is absent. CI runs a
@@ -1501,7 +1524,7 @@ mod tests {
             );
             return;
         }
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
 
         let clip = fixture(&Spawn::default(), dir.path())
             .await
@@ -1565,7 +1588,7 @@ mod tests {
     /// everything else a PQ decode would.
     #[tokio::test]
     async fn the_cpu_tone_map_survives_a_frame_without_primaries() {
-        crate::transcode::require_ffmpeg();
+        require_ffmpeg();
         if !has_filters(&["zscale", "tonemap", "setparams"]).await {
             eprintln!(
                 "skipping the_cpu_tone_map_survives_a_frame_without_primaries: `{}` has \
@@ -1836,7 +1859,7 @@ mod tests {
     /// A separate neutral 1179-nit sample must veto that apparent capability.
     #[tokio::test]
     async fn neutral_peak_mismatch_prevents_metal_qualification() {
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
         std::fs::write(
             dir.path().join("hdr10-neutral-1179-v1.mkv"),
             b"cached fixture",
@@ -1872,7 +1895,7 @@ mod tests {
 
     #[tokio::test]
     async fn corrected_neutral_peak_keeps_the_motion_encode_clock() {
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
         std::fs::write(
             dir.path().join("hdr10-neutral-1179-v1.mkv"),
             b"cached fixture",
@@ -1912,7 +1935,7 @@ mod tests {
 
     #[tokio::test]
     async fn neutral_reference_white_mismatch_prevents_metal_qualification() {
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
         std::fs::write(
             dir.path().join("hdr10-neutral-1179-v1.mkv"),
             b"cached fixture",
@@ -1986,12 +2009,12 @@ mod tests {
                 Spawn::default().ffprobe(args).await
             }
         }
-        crate::transcode::require_ffmpeg();
+        require_ffmpeg();
         assert!(
             has_filters(&["zscale", "tonemap", "scale_vt", "tonemap_videotoolbox"]).await,
             "the explicit hardware run needs the pinned full Metal build"
         );
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
         let tools = Spawn::default();
         let clip = fixture(&tools, dir.path())
             .await
@@ -2329,7 +2352,7 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn the_probe_uses_the_writable_runtime_cache_with_a_root_home() {
-        let root = crate::test_tempdir().expect("root");
+        let root = test_tempdir().expect("root");
         let runtime_cache = root.path().join("runtime");
         std::fs::create_dir_all(runtime_cache.join("gpu-cache"))
             .expect("owned cache fixture exists before startup probes");
@@ -2342,9 +2365,9 @@ mod tests {
             "-c",
             "test \"$AV_LOG_FORCE_NOCOLOR\" = 1 && test \"$CUDA_CACHE_PATH\" = \"$XDG_CACHE_HOME\" && test \"$CUDA_CACHE_DISABLE\" = 1 && test \"$MESA_SHADER_CACHE_DISABLE\" = true && printf shader > \"$CUDA_CACHE_PATH/probe-cache\"",
         ]);
-        let output = crate::process_control::output_job_owned(
+        let output = plurx_core::process::output_job_owned(
             &mut command,
-            crate::process_control::ChildWork::background("tone-map pipeline probe"),
+            plurx_core::process::ChildWork::background("tone-map pipeline probe"),
         )
         .await
         .expect("spawn probe child");
@@ -2449,7 +2472,7 @@ mod tests {
     /// — stated with the reason, rather than a silent GPU claim.
     #[tokio::test]
     async fn a_node_that_cannot_build_a_fixture_stays_on_the_cpu_chain() {
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
         // A work dir that cannot exist: its parent is a regular file.
         let blocked = dir.path().join("not-a-dir");
         std::fs::write(&blocked, b"file").expect("write");
@@ -2471,7 +2494,7 @@ mod tests {
     /// The fixture costs a few seconds once per boot, not once per candidate.
     #[tokio::test]
     async fn an_existing_fixture_is_reused_rather_than_regenerated() {
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
         let path = dir.path().join("hdr10-probe.mkv");
         std::fs::write(&path, b"pretend this is HDR10").expect("write");
         // No recorded run is configured, so reaching ffmpeg at all would fail.
@@ -2492,7 +2515,7 @@ mod tests {
     /// the next boot would reuse it.
     #[tokio::test]
     async fn a_fixture_that_fails_to_generate_reports_the_encoders_complaint() {
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
         let tools = Recorded {
             ffmpeg: vec![failed_output("Unknown encoder 'libx265'\n")],
             ..Recorded::default()
@@ -2522,7 +2545,7 @@ mod tests {
     /// runs, the output is confirmed SDR-tagged, and the picture is measured.
     #[tokio::test]
     async fn a_successful_run_measures_the_picture_it_confirmed_was_bt709() {
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
         let clip = dir.path().join("hdr10-probe.mkv");
         let out = dir.path().join("out.mp4");
         let tools = Recorded {
@@ -2550,7 +2573,7 @@ mod tests {
     /// they send whoever reads the log to three different places.
     #[tokio::test]
     async fn each_way_a_run_can_fail_reports_its_own_reason() {
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
         let clip = dir.path().join("hdr10-probe.mkv");
         let out = dir.path().join("out.mp4");
         let go = |tools: Recorded| {
@@ -2599,7 +2622,7 @@ mod tests {
     /// times faster takes the job.
     #[tokio::test]
     async fn a_candidate_that_is_the_same_picture_and_faster_wins_the_probe() {
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
         let tools = Recorded {
             // fixture, reference, CUDA warm-up and measured encode
             ffmpeg: vec![ok_output(""), ok_output(""), ok_output(""), ok_output("")],
@@ -2641,7 +2664,7 @@ mod tests {
     /// chain and says so, rather than claiming an unprobed GPU graph.
     #[tokio::test]
     async fn a_probe_with_no_working_ffmpeg_claims_nothing() {
-        let dir = crate::test_tempdir().expect("workdir");
+        let dir = test_tempdir().expect("workdir");
         let report = probe_with(
             &Recorded {
                 ffmpeg: vec![Err("could not run ffmpeg: No such file".to_owned())],
