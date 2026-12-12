@@ -396,6 +396,14 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertFalse(drawnRows(document).contains { $0.value == "Not reported" || $0.value == "Unavailable" })
     }
 
+    func testServerJobReadsTheWireStateWhileTheMoviePlays() {
+        for (state, label) in [("held", "Paused"), ("waiting", "Queued"), ("running", "Running"),
+                               ("complete", "Completed"), ("vod", "Completed"), ("failed", "Failed")] {
+            let reading = PlaybackServerJobState.reading(producerState: state, suspended: nil, holdReason: nil)
+            XCTAssertEqual(reading.value, label)
+        }
+    }
+
     func testTheLiveEdgeRowSaysWhatItMeasures() {
         let document = PlaybackInfoModel.build(snapshot(.liveTv, readings: ["live_edge"]))
         let row = document.groups(.live).flatMap(\.rows).first { $0.id == "live_edge" }

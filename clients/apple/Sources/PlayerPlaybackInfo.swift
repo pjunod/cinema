@@ -140,7 +140,7 @@ struct PlayerPlaybackInfoSource {
     }
 
     private var producerCompleted: Bool {
-        ["completed", "complete", "done", "finished"].contains(polledStatus?.producerState?.lowercased() ?? "")
+        ["completed", "complete", "done", "finished", "vod"].contains(polledStatus?.producerState?.lowercased() ?? "")
     }
 
     /// Readings built from the server's status sample. Once a poll fails they
@@ -309,6 +309,7 @@ struct PlayerPlaybackInfoSource {
             return controller.lastTTFFMs.map { PlaybackInfoReading(value: String(format: "%.1f s", Double($0) / 1_000)) }
         case "status":
             guard let status else { return nil }
+            guard !["unknown", "exited", "absent", "producer_ended_with_proposal"].contains(status.producerState ?? "") else { return nil }
             var reading = PlaybackServerJobState.reading(producerState: status.producerState,
                                                          suspended: status.suspended, holdReason: status.holdReason)
             reading.ageSeconds = statusAge
@@ -442,7 +443,13 @@ enum PlaybackStatsReadings {
 enum PlaybackServerJobState {
     static func reading(producerState: String?, suspended: Bool?, holdReason: String?) -> PlaybackInfoReading {
         let raw = producerState?.lowercased().replacingOccurrences(of: "_", with: " ") ?? ""
-        if suspended == true || raw.contains("hold") || raw.contains("paus") || raw.contains("suspend") {
+        if raw == "failed" {
+            return PlaybackInfoReading(value: "Failed", tone: .danger, symbol: "xmark.octagon.fill")
+        }
+        if raw == "complete" || raw == "vod" {
+            return PlaybackInfoReading(value: "Completed", tone: .ok, symbol: "checkmark.circle.fill")
+        }
+        if suspended == true || raw == "held" || raw.contains("hold") || raw.contains("paus") || raw.contains("suspend") {
             let reason = holdReason.map { " · holding: \(holdDescription($0))" } ?? ""
             return PlaybackInfoReading(value: "Paused\(reason)", tone: .info, symbol: "pause.circle.fill")
         }
