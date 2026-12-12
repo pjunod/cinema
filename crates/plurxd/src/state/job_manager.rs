@@ -20,7 +20,9 @@ use std::pin::Pin;
 // and its tests still name them here.
 #[cfg(test)]
 use crate::background_work::ANALYSIS_ATTESTATION_GENERATION;
-pub(crate) use crate::background_work::{analysis_request_generation, box_background_work};
+pub(crate) use crate::background_work::{
+    analysis_request_generation, box_background_work, wake_fragment_analysis,
+};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -50,7 +52,7 @@ use plurx_core::store::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::job_lease::{acquire_cluster_job, ActiveJobLease};
@@ -59,7 +61,10 @@ use crate::transcode::{PretranscodeProduceOutcome, TranscodeManager};
 
 use crate::analysis_progress::{dv_title_stage, AnalysisProgressSink};
 use crate::clock::clock_ms;
+#[cfg(test)]
 use crate::playback_viewer_demand::PlaybackViewerDemand;
+#[cfg(test)]
+use crate::vodserve::enqueue_copy_preparation_for_object_with_viewer;
 
 pub(crate) fn catalogue_mutations() -> &'static tokio::sync::Notify {
     static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
@@ -78,15 +83,6 @@ const FRAGMENT_INDEX_VALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 static FRAGMENT_INDEX_VALIDATED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_REFUSED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_GONE: AtomicU64 = AtomicU64::new(0);
-
-/// Playback may admit exact analysis before a media session has attached.
-/// A process-wide broadcast reaches the local queue consumer without making
-/// the VOD serve layer depend on a particular JobManager instance. Durable
-/// rows remain authoritative if no consumer is listening during startup.
-fn fragment_analysis_wake() -> &'static broadcast::Sender<()> {
-    static WAKE: OnceLock<broadcast::Sender<()>> = OnceLock::new();
-    WAKE.get_or_init(|| broadcast::channel(8).0)
-}
 
 /// `plurx_analysis_completed_total{node}`: fragment-index requests this node
 /// executed that reached their target (settlement marks a request `ready`
@@ -1947,11 +1943,6 @@ impl LeaseHeartbeat {
     }
 }
 
-/// Persist the exact copy recipe needed by a playback request before any
-/// source read. The existing analysis worker owns attestation, indexing and
-/// retries; playback keeps its usable rolling fallback while that work waits.
-/// A viewer joins the resulting exact generation through a separate expiring
-/// interest; ordinary discovery keeps its maintenance request class.
 #[cfg(test)]
 pub(crate) async fn enqueue_copy_preparation(
     store: &dyn Store,
@@ -1979,91 +1970,6 @@ pub(crate) async fn enqueue_copy_preparation_for_object(
         None,
     )
     .await
-}
-
-pub(crate) async fn enqueue_copy_preparation_for_object_with_viewer(
-    store: &dyn Store,
-    node_id: &str,
-    file: &MediaFile,
-    video: plurx_core::transcode::CopyVideoOptions,
-    object_version: Option<&str>,
-    viewer: Option<&PlaybackViewerDemand>,
-) -> Result<AnalysisRequest, StoreError> {
-    if let Some(viewer) = viewer {
-        viewer
-            .require_local_authority()
-            .map_err(|error| StoreError::Task(error.to_owned()))?;
-    }
-    let pipeline_version = crate::ffmpeg::fragment_index_engine_digest().await;
-    let video_identity = crate::fragindex::identity_for(file, video).argv_fingerprint;
-    let base = analysis_request_generation(
-        file,
-        "fragment_index",
-        &pipeline_version,
-        &video_identity,
-        false,
-    );
-    let requested_generation = match object_version {
-        Some(version) => plurx_core::segplan::argv_fingerprint(&[base, version.to_owned()]),
-        None => base,
-    };
-    let now = clock_ms();
-    let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
-    let request = store
-        .enqueue_analysis_request_with(
-            &NewAnalysisRequest {
-                request_id: uuid::Uuid::new_v4().to_string(),
-                file_id: file.id,
-                source_size: file.size,
-                source_mtime: file.mtime,
-                component: "fragment_index".to_owned(),
-                requested_generation,
-                pipeline_version,
-                video_identity,
-                // A viewer waiting on this preparation makes it foreground work:
-                // the row says so, and the queue's playback headroom admits it
-                // even when background discovery has filled the active ceiling.
-                priority: if viewer.is_some() {
-                    "foreground"
-                } else {
-                    "normal"
-                }
-                .to_owned(),
-                trigger: if viewer.is_some() {
-                    "playback"
-                } else {
-                    "background"
-                }
-                .to_owned(),
-                force_rebuild: false,
-                target_node_id: node_id.to_owned(),
-                not_before_ms: now,
-                created_at_ms: now,
-            },
-            live.as_deref(),
-        )
-        .await?;
-    if let Some(viewer) = viewer {
-        store
-            .join_analysis_viewer(plurx_core::store::AnalysisViewerInterest {
-                analysis_request_id: request.request_id.clone(),
-                requested_generation: request.requested_generation.clone(),
-                pipeline_version: request.pipeline_version.clone(),
-                video_identity: request.video_identity.clone(),
-                target_node_id: request.target_node_id.clone(),
-                principal: viewer.principal.clone(),
-                playback_id: viewer.playback_id.clone(),
-                now_ms: clock_ms(),
-            })
-            .await?;
-    }
-    let _ = fragment_analysis_wake().send(());
-    Ok(request)
-}
-
-/// Wake the Analysis dispatcher: a viewer joined, or a copy range committed.
-pub(crate) fn wake_fragment_analysis() {
-    let _ = fragment_analysis_wake().send(());
 }
 
 fn subtitle_source_argv(
@@ -4170,7 +4076,7 @@ impl JobManager {
         const MAX_PENDING: usize = 8;
         if let Ok(mut pending) = self.playback_chapter_admissions.try_lock() {
             if pending.len() < MAX_PENDING && pending.insert((file.id, file.size, file.mtime)) {
-                let _ = fragment_analysis_wake().send(());
+                wake_fragment_analysis();
             }
         }
     }
@@ -5756,7 +5662,7 @@ impl JobManager {
         });
         let fragments = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
-            let mut wake = fragment_analysis_wake().subscribe();
+            let mut wake = crate::background_work::subscribe_fragment_analysis();
             if let Some(ready) = ready {
                 let _ = ready.send(());
             }
@@ -12963,6 +12869,16 @@ fn refit_keeps_el(title: &plurx_core::store::dv_refit_jobs::RefitTitle) -> bool 
             .as_deref()
             .and_then(plurx_core::transcode::dv_processing::el_pairing_refusal_message)
             .is_some()
+}
+
+impl crate::transcode::SubtitleJobs for JobManager {
+    fn share_subtitle_admissions(&self, admissions: crate::admission::Admissions) {
+        JobManager::share_subtitle_admissions(self, admissions);
+    }
+
+    fn configure_source_identity(&self, identity: crate::source_custody::SourceIdentity) {
+        JobManager::configure_source_identity(self, identity);
+    }
 }
 
 #[async_trait::async_trait]

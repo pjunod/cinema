@@ -1626,10 +1626,14 @@ fn repair_job_for_artifact(
 }
 
 // split: begin vod-serve
+#[path = "vod/serve/copy_request.rs"]
+mod copy_request;
 #[path = "vod/serve/construct.rs"]
 mod vod_serve_construct;
 #[path = "vod/serve/control.rs"]
 mod vod_serve_control;
+#[cfg(test)]
+pub(crate) use copy_request::enqueue_copy_preparation_for_object_with_viewer;
 #[path = "vod/serve/create.rs"]
 mod vod_serve_create;
 #[path = "vod/startup_prediction.rs"]

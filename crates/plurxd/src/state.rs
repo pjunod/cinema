@@ -1261,7 +1261,7 @@ impl AppState {
                 Some(cluster.directory()),
                 resource_runtime.clone(),
             )
-            .with_subtitle_jobs(Arc::clone(&jobs))
+            .with_subtitle_jobs(jobs.clone())
             .with_serving_authority(cluster.authority())
             .with_shared_cache(Arc::clone(&shared_cache)),
         );

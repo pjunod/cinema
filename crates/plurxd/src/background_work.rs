@@ -1,10 +1,12 @@
 //! Free helpers for background work that need nothing from the job
 //! manager: future boxing outside the caller's frame, and the analysis
-//! request generation fingerprint with its attestation token.
+//! request generation fingerprint and wake channel for fragment analysis.
 
 use plurx_core::domain::MediaFile;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::OnceLock;
+use tokio::sync::broadcast;
 
 // Construct each future outside its caller's poll frame. In debug builds,
 // constructing worker futures by value can use stack space even on paths
@@ -62,4 +64,22 @@ pub(crate) fn analysis_request_generation(
             video_identity.to_owned(),
         ])
     }
+}
+
+/// Playback may admit exact analysis before a media session has attached.
+/// A process-wide broadcast reaches the local queue consumer without making
+/// the VOD serve layer depend on a particular JobManager instance. Durable
+/// rows remain authoritative if no consumer is listening during startup.
+fn fragment_analysis_wake() -> &'static broadcast::Sender<()> {
+    static WAKE: OnceLock<broadcast::Sender<()>> = OnceLock::new();
+    WAKE.get_or_init(|| broadcast::channel(8).0)
+}
+
+/// Wake the Analysis dispatcher: a viewer joined, or a copy range committed.
+pub(crate) fn wake_fragment_analysis() {
+    let _ = fragment_analysis_wake().send(());
+}
+
+pub(crate) fn subscribe_fragment_analysis() -> broadcast::Receiver<()> {
+    fragment_analysis_wake().subscribe()
 }

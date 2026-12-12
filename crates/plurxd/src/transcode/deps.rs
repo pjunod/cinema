@@ -52,3 +52,10 @@ pub(crate) trait TranscodeAppHooks: Send + Sync {
         owner_epoch: i64,
     ) -> Result<crate::transcode::start_response::StartResponse, crate::api_error::ApiError>;
 }
+
+/// Transcode wires its admissions and source identity into the same queue
+/// that serves subtitle lookups, in either builder order.
+pub(crate) trait SubtitleJobs: crate::subtitle_source::JobsPort {
+    fn share_subtitle_admissions(&self, admissions: crate::admission::Admissions);
+    fn configure_source_identity(&self, identity: crate::source_custody::SourceIdentity);
+}

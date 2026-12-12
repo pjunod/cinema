@@ -579,7 +579,7 @@ impl TranscodeManager {
         })
     }
 
-    pub(crate) fn with_subtitle_jobs(mut self, jobs: Arc<crate::job_manager::JobManager>) -> Self {
+    pub(crate) fn with_subtitle_jobs(mut self, jobs: Arc<dyn SubtitleJobs>) -> Self {
         jobs.share_subtitle_admissions(self.admissions.clone());
         if let Some(identity) = &self.source_identity {
             jobs.configure_source_identity(identity.clone());
@@ -599,9 +599,7 @@ impl TranscodeManager {
             _ => access,
         };
         match &self.subtitle_jobs {
-            Some(jobs) => {
-                access.with_jobs(Arc::clone(jobs) as Arc<dyn crate::subtitle_source::JobsPort>)
-            }
+            Some(jobs) => access.with_jobs(jobs.clone()),
             None => access,
         }
     }
