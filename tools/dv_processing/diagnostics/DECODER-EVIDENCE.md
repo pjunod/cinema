@@ -11,9 +11,15 @@ The receipt has one row for each attempted decoder worker (`bl` and, when
 used, `el`). `peak_live_surfaces` counts concurrent FFmpeg VA-API pool
 checkouts through the last buffer reference, including decoder references and
 references retained for pairing and export. `tracking_dropped` marks a lower
-bound when a checkout could not be observed. `max_fixed_pool_size` reports
-the largest fixed pool size seen at checkout. Neither value measures GPU
-memory residency, bytes, or a driver's internal allocations.
+bound when a checkout could not be observed. `surface_evidence` is
+`observed` when the observer tracked checkouts, or `partial` when it also
+missed some. A VA-API decoder that returned frames without a recorded peak
+reports `unavailable`. A worker with no returned VA-API frames and no
+tracked or missed checkouts reports `not_observed`. Both statuses leave the
+peak as JSON `null`. `max_fixed_pool_size` reports the largest fixed pool
+size seen at checkout. Pool observations measure FFmpeg references and
+pool capacity. GPU memory residency, bytes and driver-internal allocations
+require backend-specific evidence.
 
 `allocation_calls` covers calls into FFmpeg's VA-API buffer allocator.
 `slow_allocations` counts allocator calls taking at least 1 ms and

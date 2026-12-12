@@ -167,22 +167,34 @@ dv_choose_vaapi_format(struct dv_decoder_evidence *evidence,
   return AV_PIX_FMT_NONE;
 }
 
+static inline const char *
+dv_surface_evidence_status(const struct dv_decoder_evidence *evidence) {
+  if (evidence->allocation_calls && evidence->peak_live_surfaces)
+    return evidence->tracking_dropped ? "partial" : "observed";
+  if (evidence->vaapi_frames || evidence->tracking_dropped)
+    return "unavailable";
+  return "not_observed";
+}
+
 static inline void dv_write_decoder_evidence(FILE *out,
                                              const struct dv_decoder_evidence *evidence,
                                              int layer, const char *requested,
                                              const char *device_reason, const char *outcome) {
+  char peak[32] = "null";
+  if (evidence->allocation_calls && evidence->peak_live_surfaces)
+    snprintf(peak, sizeof(peak), "%u", evidence->peak_live_surfaces);
   fprintf(out,
           "{\"schema\":1,\"layer\":\"%s\",\"requested_backend\":\"%s\","
           "\"device_reason\":\"%s\",\"outcome\":\"%s\","
           "\"format_fallbacks\":%u,\"vaapi_frames\":%u,\"software_frames\":%u,"
-          "\"peak_live_surfaces\":%u,\"tracking_dropped\":%u,"
+          "\"surface_evidence\":\"%s\",\"peak_live_surfaces\":%s,\"tracking_dropped\":%u,"
           "\"max_fixed_pool_size\":%d,\"allocation_calls\":%u,"
           "\"slow_allocation_threshold_us\":%d,\"slow_allocations\":%u,"
           "\"max_allocation_us\":%" PRId64 ",\"allocation_errors\":%u,"
           "\"fixed_pool_enomem\":%u}\n",
           layer ? "el" : "bl", requested, device_reason, outcome,
           evidence->format_fallbacks, evidence->vaapi_frames, evidence->software_frames,
-          evidence->peak_live_surfaces, evidence->tracking_dropped,
+          dv_surface_evidence_status(evidence), peak, evidence->tracking_dropped,
           evidence->max_fixed_pool_size, evidence->allocation_calls,
           DV_SLOW_SURFACE_ALLOCATION_US, evidence->slow_allocations,
           evidence->max_allocation_us, evidence->allocation_errors,

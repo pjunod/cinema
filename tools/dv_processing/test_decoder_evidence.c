@@ -66,7 +66,21 @@ int main(void) {
   assert(el.tracking_dropped == 1 && el.peak_live_surfaces == 1);
   av_frame_free(&untracked);
 
+  struct dv_decoder_evidence software_only = {0}, bypassed = {0}, no_peak = {0};
+  software_only.software_frames = 1;
+  bypassed.vaapi_frames = 1;
+  no_peak.vaapi_frames = 1;
+  dv_note_surface_allocation(&no_peak, NULL, AVERROR(ENOMEM), 24, 42);
+  assert(strcmp(dv_surface_evidence_status(&bl), "observed") == 0);
+  assert(strcmp(dv_surface_evidence_status(&el), "partial") == 0);
+  assert(strcmp(dv_surface_evidence_status(&software_only), "not_observed") == 0);
+  assert(strcmp(dv_surface_evidence_status(&bypassed), "unavailable") == 0);
+  assert(strcmp(dv_surface_evidence_status(&no_peak), "unavailable") == 0);
+
   dv_write_decoder_evidence(stdout, &bl, 0, "vaapi", "", "complete");
   dv_write_decoder_evidence(stdout, &el, 1, "vaapi", "", "complete");
+  dv_write_decoder_evidence(stdout, &software_only, 0, "software", "no-decode-device", "complete");
+  dv_write_decoder_evidence(stdout, &bypassed, 0, "vaapi", "", "complete");
+  dv_write_decoder_evidence(stdout, &no_peak, 1, "vaapi", "", "refused");
   return 0;
 }
