@@ -1417,6 +1417,8 @@ paths = [
   "crates/plurxd-media/src/ffmpeg_process/*.rs",
   "crates/plurxd-media/src/ffprobe_compare.rs",
   "crates/plurxd-media/src/ffprobe_compare/*.rs",
+  "crates/plurxd-media/src/process_control.rs",
+  "crates/plurxd-media/src/producer_spawn.rs",
   "crates/plurxd/src/copyrange.rs",
   "crates/plurxd/src/copyrange/*.rs",
   "tests/support/rust_source_inventory.rs",

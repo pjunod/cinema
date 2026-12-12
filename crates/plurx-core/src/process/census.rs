@@ -612,7 +612,7 @@ fn every_production_descriptor_install_uses_the_single_builder() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crates directory");
-    let builder = crates.join("plurxd/src/producer_spawn.rs");
+    let builder = crates.join("plurxd-media/src/producer_spawn.rs");
     let installer = crates.join("plurx-core/src/process/source_lifetime/descriptors.rs");
     let empty_stdio = crates.join("plurx-core/src/process/source_lifetime.rs");
     let file_size_policy = crates.join("plurx-core/src/process/child_limits.rs");

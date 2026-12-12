@@ -13,6 +13,8 @@ pub mod media_tools;
 pub mod pipeprobe;
 pub mod planning;
 pub mod playlist_text;
+pub mod process_control;
+pub mod producer_spawn;
 pub mod subtitle_models;
 pub mod subtitle_names;
 pub mod subtitle_ranges;

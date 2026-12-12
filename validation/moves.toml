@@ -283,3 +283,11 @@ to = "crates/plurxd-admission/src/background_job_metrics.rs"
 [[moves]]
 from = "crates/plurxd/src/background_jobs/source.rs"
 to = "crates/plurxd-admission/src/background_jobs/source.rs"
+
+[[moves]]
+from = "crates/plurxd/src/process_control.rs"
+to = "crates/plurxd-media/src/process_control.rs"
+
+[[moves]]
+from = "crates/plurxd/src/producer_spawn.rs"
+to = "crates/plurxd-media/src/producer_spawn.rs"
