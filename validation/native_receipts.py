@@ -136,9 +136,10 @@ BUILD_SPECS = {
     # docker-up comment; no native recipe changes.
     # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
     # native recipe changes.
+    # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
     # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
     # library (`-p plurxd --lib`); no native recipe changes.
-    'Makefile': 'fbbdada916c8c2c62ceca25dcd78a23257ad342c921abd066df6b907ed06fe32',
+    'Makefile': '390fecf53e8a0f7b50440d497c8e094f090d743678a864fe990204a0c8bf16e0',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
