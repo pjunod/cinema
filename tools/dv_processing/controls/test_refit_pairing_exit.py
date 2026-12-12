@@ -7,7 +7,7 @@ differ only in the access unit at 83/1000, which the missing-el copy carries
 without its enhancement-layer picture.
 
 - The paired source is refused as content (exit 3): its enhancement layer is
-  half resolution, which --refit-stats does not cover. Its pictures pair.
+  full resolution. The helper requires half resolution. Its pictures pair.
 - The missing-el source is refused as a pairing (exit 4,
   DV_EXIT_PAIRING) at that access unit, before any decoder sees the gap. Left
   to the EL decoder, the gap surfaced as a generic decode error (exit 1) on
@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 CASES = (
     ("refit-paired.mkv", 3, "Segment refused: half-resolution enhancement layer"),
     ("refit-missing-el.mkv", 4,
-     "Segment refused: one enhancement-layer picture per coded AU"),
+     "Segment refused: missing enhancement-layer picture in coded AU"),
 )
 
 

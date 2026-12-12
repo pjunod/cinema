@@ -66,7 +66,7 @@ pub(crate) struct ToolSet {
 /// until it is bumped and re-pinned.
 pub(crate) const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// Source hash reviewed for [`REFIT_MODE_VERSION`], computed over
-/// `refit_mode.h` followed by `refit_compose.h`. The v3 mapping cross-check
+/// `refit_mode.h`, `refit_compose.h`, then `refit_picture.h`. The v3 mapping cross-check
 /// accumulates libdovi's delta-coded pivots so it can handle multi-pivot titles.
 /// The diagnostic TopLeft export and M7 sample modes preserve the v2
 /// statistics and pooling.
@@ -78,7 +78,7 @@ pub(crate) const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// generic decode error; every run that completes prints the same lines.
 #[cfg(test)]
 pub(crate) const REFIT_MODE_SOURCES: &str =
-    "a80466a47244d67af1d31ddd22cb748785e72ead52e778ec887493874bef78ae";
+    "f4c76b957af667986abe36932c1817a1621107c5952823622eeaab7ba0af3bee";
 
 /// The version of the picture a FEL qualification measures: the
 /// `pq-bilinear` reconstruction `segment_decode_render` exports and the
@@ -111,11 +111,9 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// `pq-bilinear` bytes and refuses the same metadata is re-pinned without a
 /// bump. Re-pinned without a bump for the EL pairing exit status (4): the
 /// same bytes render and the same windows refuse, only with that status.
-/// Re-pinned again without a bump: send_layer now counts what it hands the
-/// decoder, for the F+ pass's EL-picture check; a window renders as before.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "a5b4cb35d75d5252ad1c8b0dabf71a95e1455b3ca4b51a30662c0bf6a3bd6fae";
+    "dbdae736424a3aaf57afce8c82d2c3904c249e4efe37f2bcd90a2958548e72dc";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
@@ -322,6 +320,10 @@ fn renderer_source_identity() -> String {
         (
             "refit_mode.h",
             include_bytes!("../../../tools/dv_processing/refit_mode.h"),
+        ),
+        (
+            "refit_picture.h",
+            include_bytes!("../../../tools/dv_processing/refit_picture.h"),
         ),
         (
             "refit_topleft.h",
@@ -899,6 +901,9 @@ mod title_scanner_identity_tests {
         sources.update(include_bytes!("../../../tools/dv_processing/refit_mode.h"));
         sources.update(include_bytes!(
             "../../../tools/dv_processing/refit_compose.h"
+        ));
+        sources.update(include_bytes!(
+            "../../../tools/dv_processing/refit_picture.h"
         ));
         assert_eq!(
             hex::encode(sources.finalize()),

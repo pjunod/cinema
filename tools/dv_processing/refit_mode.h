@@ -84,6 +84,7 @@
 // scenes before FIRST and this run's. FIRST_PTS must be a frame's pts after
 // a random-access point (exit 1 otherwise).
 
+#include "refit_picture.h"
 #include "refit_compose.h"
 #include "refit_topleft.h"
 
@@ -820,15 +821,17 @@ static int refit_main(int argc, char **argv) {
         if (in_window)
           inspect_coded_au(packet, run_current, true, false);
       }
+      // Bounded modes may read ahead beyond their last requested picture.
+      // M7 has its own coded-window checks. Only classify whole-title stats.
+      const AVCodecParameters *par = stream->codecpar;
+      if (!strcmp(argv[1], "--refit-stats") && refit_last == INT64_MAX &&
+          par->extradata_size >= 23 && par->extradata[0] == 1 && packet->size > 0)
+        need_pairing(!refit_missing_el(packet->data, (size_t)packet->size,
+                                       1u + (par->extradata[21] & 3)),
+                     "missing enhancement-layer picture in coded AU");
       send_layer(&layers[0], packet);
-      // A composing run needs one EL picture beside each BL picture. An AU
-      // the split hands the EL decoder nothing for has none: a pairing
-      // refusal, typed here. Left to the decoder, it would surface later as
-      // a generic decode error on the next EL picture, whose reference it
-      // removed. (A window run refuses the same AU in inspect_coded_au.)
       if (!window_done && !base_only)
-        need_pairing(send_layer(&layers[1], packet) > 0 || window_done,
-                     "one enhancement-layer picture per coded AU");
+        send_layer(&layers[1], packet);
     }
     av_packet_unref(packet);
   }

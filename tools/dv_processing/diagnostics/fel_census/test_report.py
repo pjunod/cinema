@@ -10,7 +10,7 @@ TARGET = {
     "helper_identity": "a" * 64, "fit_version": "fixture-v1", "producer_sha256": "b" * 64,
     "missing_el_typed": True, "missing_el_evidence_sha256": "c" * 64,
 }
-MISSING = "dv_el_pairing_refused: one enhancement-layer picture per coded AU"
+MISSING = "dv_el_pairing_refused: missing enhancement-layer picture in coded AU"
 TIMING = "dv_el_pairing_refused: unmatched or ambiguous BL/EL PTS/duration"
 WINDOW = {
     "window": "epoch-1", "trace_sha256": "d" * 64,

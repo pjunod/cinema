@@ -18,11 +18,17 @@ class FelDiagnostics(unittest.TestCase):
         )
 
     def test_pairing_oracle(self):
+        self.run_control(DIAGNOSTICS / "fel_pairing/test_pairing.c")
+
+    def test_missing_el_requires_a_base_picture(self):
+        self.run_control(DIAGNOSTICS.parent / "controls/test_refit_picture.c")
+
+    def run_control(self, source):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "test_pairing"
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                 str(DIAGNOSTICS / "fel_pairing/test_pairing.c"), "-o", str(binary), "-lm"],
+                 str(source), "-o", str(binary), "-lm"],
                 check=True,
             )
             subprocess.run([str(binary)], check=True)

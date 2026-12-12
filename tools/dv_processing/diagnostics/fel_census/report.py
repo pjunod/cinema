@@ -12,7 +12,7 @@ from pathlib import Path
 
 MISSING_EL_FIX = "239b7cdc33d400d0bbffe9c747e641418e3dabb2"
 PAIRING_PREFIX = "dv_el_pairing_refused:"
-MISSING_EL = "one enhancement-layer picture per coded AU"
+MISSING_EL = "missing enhancement-layer picture in coded AU"
 TIMING_MISMATCH = "unmatched or ambiguous BL/EL PTS/duration"
 SOURCE_IDENTITY = ("source_size", "source_mtime", "video_index", "probe_revision")
 PROFILE_7_KINDS = ("fel", "mel", "missing_el_flag", "unknown_el_kind")
