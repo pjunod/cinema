@@ -61,6 +61,17 @@ class LiveTvTest {
         assertEquals("Planned output", unattached.streamNote)
     }
 
+    @Test fun livePlaybackRowsDrawNoInterruptionRowAndTheMeasuredPlayerSize() {
+        val picture = liveTvPictureInfo(null, { null }, null)
+        val measured = liveTvPlaybackFacts(picture, null,
+            LiveTvPlayerReadings(playerSize = "873×480", bufferedMs = 4_200, sampledAt = "12:00"))
+        assertTrue(measured.none { it.id == "stalls" })
+        assertEquals("873×480", measured.single { it.id == "decode_resolution" }.value)
+        assertEquals("4.2 s", measured.single { it.id == "client_loaded" }.value)
+        val unmeasured = liveTvPlaybackFacts(picture, null, LiveTvPlayerReadings(sampledAt = "12:00"))
+        assertEquals("Unavailable", unmeasured.single { it.id == "decode_resolution" }.value)
+    }
+
     @Test fun playbackPictureReportsMeasuredReductionAndPlanConflict() {
         val plan = LiveTvDelivery(
             output = LiveTvDeliveryOutput("mpegts", "h264", "ac3", 1280, 720, audio_channels = 2),
