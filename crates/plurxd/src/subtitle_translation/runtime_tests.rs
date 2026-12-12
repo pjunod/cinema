@@ -5,6 +5,7 @@ use super::*;
 use crate::{
     background_jobs::ActiveBackgroundJob,
     playback_cache::{CacheCandidate, CacheOwner},
+    state::AppState,
 };
 use plurx_core::{
     domain::{AudioStream, ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult},
@@ -329,7 +330,7 @@ async fn verified(f: &Fixture) -> VerifiedSource {
         .await
         .expect("idle speech admission");
     verify_source(
-        &f.state,
+        crate::subtitle_translation::execution(&f.state),
         &f.file,
         &f.revision,
         &f.fence(),
@@ -566,7 +567,7 @@ async fn full_source_verification_hashes_every_chunk_and_rechecks_catalogue_and_
     assert_eq!(source.revision(), &f.revision);
     assert!(source.unchanged().await);
     source
-        .recheck(&f.state, &f.file, &CancellationToken::new())
+        .recheck(f.state.store.as_ref(), &f.file, &CancellationToken::new())
         .await
         .expect("unchanged source");
     f.state
@@ -582,7 +583,7 @@ async fn full_source_verification_hashes_every_chunk_and_rechecks_catalogue_and_
         .expect("scanner revision changed");
     reason(
         source
-            .recheck(&f.state, &f.file, &CancellationToken::new())
+            .recheck(f.state.store.as_ref(), &f.file, &CancellationToken::new())
             .await,
         "source_changed",
     );
@@ -595,7 +596,7 @@ async fn full_source_verification_hashes_every_chunk_and_rechecks_catalogue_and_
         .expect("same bytes at a different inode");
     reason(
         source
-            .recheck(&f.state, &f.file, &CancellationToken::new())
+            .recheck(f.state.store.as_ref(), &f.file, &CancellationToken::new())
             .await,
         "source_changed",
     );
@@ -615,7 +616,7 @@ async fn verification_rejects_cancelled_or_mismatched_revisions_without_a_source
     cancelled.cancel();
     reason(
         verify_source(
-            &f.state,
+            crate::subtitle_translation::execution(&f.state),
             &f.file,
             &f.revision,
             &f.fence(),
@@ -629,7 +630,7 @@ async fn verification_rejects_cancelled_or_mismatched_revisions_without_a_source
     changed.source_size += 1;
     reason(
         verify_source(
-            &f.state,
+            crate::subtitle_translation::execution(&f.state),
             &f.file,
             &changed,
             &f.fence(),
@@ -642,7 +643,13 @@ async fn verification_rejects_cancelled_or_mismatched_revisions_without_a_source
     let mut moved = f.file.clone();
     moved.path = f.file.path.with_extension("not-catalogued");
     reason(
-        check_revision(&f.state, &moved, &f.revision, &CancellationToken::new()).await,
+        check_revision(
+            f.state.store.as_ref(),
+            &moved,
+            &f.revision,
+            &CancellationToken::new(),
+        )
+        .await,
         "source_changed",
     );
     assert!(f
@@ -706,7 +713,7 @@ async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_reha
         hash,
     });
     let resumed = verify_source(
-        &f.state,
+        crate::subtitle_translation::execution(&f.state),
         &f.file,
         &f.revision,
         &f.fence(),
@@ -733,7 +740,7 @@ async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_reha
         hash,
     });
     let finished = verify_source(
-        &f.state,
+        crate::subtitle_translation::execution(&f.state),
         &f.file,
         &f.revision,
         &f.fence(),
@@ -908,7 +915,7 @@ async fn translate_range_uses_real_source_clock_and_decoder_then_removes_private
         .await
         .expect("speech admission");
     let draft = translate_range(
-        &f.state,
+        crate::subtitle_translation::execution(&f.state),
         &f.file,
         &source,
         &recipe,
@@ -945,7 +952,7 @@ async fn translate_range_errors_do_not_leave_scratch_or_accept_replaced_models()
         .expect("speech admission");
     reason(
         translate_range(
-            &f.state,
+            crate::subtitle_translation::execution(&f.state),
             &f.file,
             &source,
             &recipe,
@@ -966,7 +973,7 @@ async fn translate_range_errors_do_not_leave_scratch_or_accept_replaced_models()
         .expect("self-consistent changed-source recipe");
     reason(
         translate_range(
-            &f.state,
+            crate::subtitle_translation::execution(&f.state),
             &f.file,
             &source,
             &other_source,
@@ -982,7 +989,7 @@ async fn translate_range_errors_do_not_leave_scratch_or_accept_replaced_models()
     std::fs::write(&model.path, b"replacement").expect("model replaced after opening");
     reason(
         translate_range(
-            &f.state,
+            crate::subtitle_translation::execution(&f.state),
             &f.file,
             &source,
             &recipe,
@@ -1016,7 +1023,15 @@ async fn cancelling_translation_awaits_the_owned_recognizer_before_removing_atte
     let cancel = CancellationToken::new();
     let fence = f.fence();
     let mut operation = Box::pin(translate_range(
-        &f.state, &f.file, &source, &recipe, &engine, &model, &fence, &admission, &cancel,
+        crate::subtitle_translation::execution(&f.state),
+        &f.file,
+        &source,
+        &recipe,
+        &engine,
+        &model,
+        &fence,
+        &admission,
+        &cancel,
     ));
     let attempts = f.state.runtime_cache_dir.join("subtitle-translation");
     let started = async {

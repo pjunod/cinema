@@ -131,7 +131,7 @@ async fn asset(
     .into_iter()
     .next()
     .ok_or_else(missing)?;
-    crate::subtitle_translation::authorize_asset_source(state, id).await?;
+    crate::http::subtitle_translation::authorize_asset_source(state, id).await?;
     Ok(row)
 }
 fn body(value: Value) -> Result<Response, ApiError> {
@@ -180,7 +180,7 @@ pub(crate) async fn source(
             for row in rows.into_iter().take(16) {
                 let id = hash(&row, "asset_id")?;
                 last = Some(id.clone());
-                match crate::subtitle_translation::authorize_asset_source(state, &id).await {
+                match crate::http::subtitle_translation::authorize_asset_source(state, &id).await {
                     Ok(()) => {}
                     Err(error)
                         if matches!(
@@ -202,7 +202,7 @@ pub(crate) async fn source(
                     Err(_) => continue,
                 }
                 entries.push(scalar_asset(&row)?);
-                crate::subtitle_translation::authorize_asset_source(state, &id).await?;
+                crate::http::subtitle_translation::authorize_asset_source(state, &id).await?;
             }
             body(json!({"version":1,"assets":entries,"next_asset":if more{last}else{None}}))
         }
@@ -305,7 +305,7 @@ pub(crate) async fn source(
                     .collect::<Vec<_>>()),
             );
             object.insert("segments".into(), json!(refs));
-            crate::subtitle_translation::authorize_asset_source(state, id).await?;
+            crate::http::subtitle_translation::authorize_asset_source(state, id).await?;
             body(projection)
         }
         Kind::CaptionSegment => {
@@ -352,7 +352,7 @@ pub(crate) async fn source(
             .into_iter()
             .next()
             .ok_or_else(expired)?;
-            crate::subtitle_translation::authorize_asset_source(state, id).await?;
+            crate::http::subtitle_translation::authorize_asset_source(state, id).await?;
             Ok((
                 [
                     (header::CONTENT_TYPE, "application/json"),

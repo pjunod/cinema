@@ -357,7 +357,7 @@ async fn start_audio(
             SpeechTask::TranslateToEnglish
         })
     };
-    let clock = selected_file_capability(state, file, intent.track_index)
+    let clock = selected_file_capability(state.store.as_ref(), file, intent.track_index)
         .await
         .map_err(|reason| conflict("source_clock_unsupported", reason))?;
     let recipe_key = plurx_core::store::subtitle_translation::recipe_key(
@@ -429,7 +429,7 @@ async fn start_audio(
                         "This server cannot install the selected subtitle quality",
                     ));
                 }
-                crate::subtitle_translation::source_worker(state, file).await?
+                crate::subtitle_translation::source_worker(&state.node_id, file).await?
             } else {
                 eligible_worker(state, file, &profile).await?
             };
@@ -1004,9 +1004,12 @@ async fn quota_blocks(
                 .await?
         }
         selection::Source::Audio(track, _) => {
-            let Ok(clock) =
-                crate::subtitle_translation::selected_file_capability(state, file, track.index)
-                    .await
+            let Ok(clock) = crate::subtitle_translation::selected_file_capability(
+                state.store.as_ref(),
+                file,
+                track.index,
+            )
+            .await
             else {
                 return Ok(true);
             };

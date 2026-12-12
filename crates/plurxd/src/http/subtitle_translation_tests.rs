@@ -324,7 +324,7 @@ async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
 async fn authorize(f: &Fixture, asset: &str) {
     let until = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        match crate::subtitle_translation::authorize_asset_source(&f.state, asset).await {
+        match crate::http::subtitle_translation::authorize_asset_source(&f.state, asset).await {
             Ok(()) => return,
             Err(error)
                 if error.code() == Some("source_verifying")
