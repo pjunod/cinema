@@ -2,6 +2,7 @@
 local script = arg[1] or 'plurx_player/scripts/cinema.lua'
 local P, bindings, watchers, events, commands, timers, overlay = {}, {}, {}, {}, {}, {}, {}
 local reads, read_overrides = {}, {}
+local visibility_writes = 0
 -- mpv's Lua loop (player/lua/defaults.lua) handles one event, then, once the
 -- queue is empty, runs due timers and the idle handlers. Each event delivered
 -- here is followed by that drain; watchers and raw_timers keep the bare callbacks so a test can
@@ -19,6 +20,12 @@ package.preload['mp'] = function() return {
         reads[n]=(reads[n] or 0)+1
         if read_overrides[n] then return read_overrides[n]() end
         return P[n]
+    end,
+    set_property_native=function(n,v)
+        assert(n=='user-data/cinema-controls')
+        assert(v.shown==not overlay.removed)
+        visibility_writes=visibility_writes+1
+        P[n]=v
     end,
     set_property=function(n,v) P[n]=v; commands[#commands+1]={'set',n,v} end,
     set_property_number=function(n,v) P[n]=v; commands[#commands+1]={'set',n,v} end,
@@ -86,9 +93,21 @@ P['track-list']={};for i=1,20 do table.insert(P['track-list'],{type='audio',id=i
 reset();click(780,681);for i=1,19 do press('down') end;press('enter');eq(P.aid,20)
 -- Settings don't change any video or colour properties.
 reset();click(1035,681);press('down');press('down');press('down');press('enter');eq(P.speed,1.25)
+-- Visibility telemetry changes once per actual overlay transition, even
+-- under repeated redraws. No renderer sampling on the controls thread.
+eq(visibility_writes,1)
+eq(P['user-data/cinema-controls'].shown,true)
+eq(P['user-data/cinema-controls'].transition,1)
 -- Four-second auto-hide, held open while paused or during a scrub.
 reset();now=5;timers[1]();eq(overlay.removed,true)
+eq(visibility_writes,2)
+eq(P['user-data/cinema-controls'].shown,false)
+eq(P['user-data/cinema-controls'].transition,2)
 press('right');eq(overlay.removed,false);eq(last()[1],'seek')
+eq(visibility_writes,3)
+eq(P['user-data/cinema-controls'].shown,true)
+eq(P['user-data/cinema-controls'].transition,3)
+eq(reads['vo-passes'],nil)
 -- Ordinary keyboard focus still permits auto-hide.
 press('tab');now=10;timers[1]();eq(overlay.removed,true)
 P.pause=true;reset();now=20;timers[1]();eq(overlay.removed,false)
