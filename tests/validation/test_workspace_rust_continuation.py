@@ -316,6 +316,24 @@ test deliberately_skipped ... ignored
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(changed)
 
+    def test_release_cluster_resources_preserve_reviewed_preflight(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        previous = proof.retention.git_bytes(
+            'c43d4bdc652dd59ec94b2b5927cadc100a08fc0b', '.forgejo/workflows/ci.yml',
+        )
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        wal = proof.job_body(current, 'cluster_wal', 'cluster_daemon')
+        daemon = proof.job_body(current, 'cluster_daemon', 'web_layout')
+        for job, original, altered in (
+            (wal, b'export TMPDIR="$wal_scratch"', b'export TMPDIR=/tmp'),
+            (daemon, b'timeout-minutes: 75', b'timeout-minutes: 76'),
+        ):
+            self.assertEqual(job.count(original), 1)
+            changed = current.replace(job, job.replace(original, altered, 1), 1)
+            with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+                proof.selected_preflight_projection(changed)
+
     def test_promotion_partitions_preserve_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         previous = proof.retention.git_bytes(

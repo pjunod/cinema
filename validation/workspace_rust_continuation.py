@@ -345,6 +345,12 @@ PROMOTION_PARTITIONS_WORKFLOW_SHA256 = '1058cc93c8f8654e4e1c2c97f36a3809304802d6
 # The exact merged workflow keeps the release carrier and standalone fixture
 # setup together with the promotion partitions and VOD custody storage.
 RELEASE_CARRIER_WITH_PROMOTION_PARTITIONS_WORKFLOW_SHA256 = 'e6d108ee6fc4b1fada16c43d9164e4883c3d0f39ddd48e66e42a8c15d01a674d'
+# The independent WAL job stores its fixtures on the workspace volume and the
+# independent daemon job gets a longer deadline. The continued Rust and Python
+# jobs keep their reviewed recipes.
+RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256 = 'b3ab1044856ebc1f731f4de6c28a9d0810f3172059fceea0c7846c884d9ab609'
+# The combined promotion retains both sets of reviewed workflow changes.
+RELEASE_CARRIER_WITH_CLUSTER_RESOURCES_WORKFLOW_SHA256 = '5e53d66ca632f10508177fe86ef33f99725d3fbaaf6daa0c44503ab20b02fd1c'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
 COVERAGE_WORKFLOW_BASES = {
     # The fresh cluster daemon job uses the pinned static parser. These
@@ -442,6 +448,12 @@ COVERAGE_WORKFLOW_BASES = {
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     RELEASE_CARRIER_WITH_PROMOTION_PARTITIONS_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CARRIER_WITH_CLUSTER_RESOURCES_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }

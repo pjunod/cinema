@@ -7,6 +7,7 @@ import unittest
 import shlex
 import sys
 from unittest.mock import Mock, patch
+from validation import mirror_guard
 from validation import qualification_unit_continuation as q
 from validation import python_unit_receipts as receipts
 
@@ -961,6 +962,19 @@ class HistoricalRetentionExecutorCase(unittest.TestCase):
                     self.assertFalse(q.historical_command(altered, kind))
                 except receipts.ReceiptError:
                     pass  # An exact step with forged env must fail closed.
+
+    def test_workspace_wal_scratch_keeps_the_exact_conditional_executor(self):
+        workflow = mirror_guard.read_file('.forgejo/workflows/ci.yml')
+        self.assertTrue(q.retention_enabled_rust_executor(workflow, 'wal'))
+        self.assertTrue(q.historical_command(workflow, 'wal'))
+        for original, altered in (
+            ('export TMPDIR="$wal_scratch"', 'export TMPDIR="$RUNNER_TEMP"'),
+            ('rm -rf --one-file-system -- "$wal_scratch"',
+             'rm -rf --one-file-system -- "$GITHUB_WORKSPACE"'),
+        ):
+            self.assertEqual(workflow.count(original), 1)
+            with self.assertRaisesRegex(receipts.ReceiptError, 'changes execution context'):
+                q.retention_enabled_rust_executor(workflow.replace(original, altered, 1), 'wal')
 
     def test_alternate_step_keys_and_env_merges_refuse(self):
         workflow = self.workflow()
