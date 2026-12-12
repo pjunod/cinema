@@ -24,7 +24,7 @@ class BufferSurface {
   for(const row of this.listeners.filter(row=>row.type===type).sort((a,b)=>Number(b.capture)-Number(a.capture)))row.handler();}
 }
 function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pendingCompanion=false,
- timescale=24000,segmentTicks=2002,segments=4,preparationMs=0,holdPrepare=null}={}){
+ timescale=24000,segmentTicks=2002,segments=4,preparationMs=0,holdPrepare=null,holdAppend=null}={}){
  const sampleTicks=segmentTicks/2,firstInit=init(1,{timescale}),secondInit=init(1,{width:1920,height:1080,timescale});
  const firstMedia=media({start:0,sampleTicks}),secondMedia=media({start:0,sampleTicks,payload:Buffer.from([8,7,6,5,4,3,2,1])});
  const primary={candidate_id:'1'.repeat(32),rendition_id:'a'.repeat(64),init_id:digest(firstInit),width:1280,height:720,
@@ -47,7 +47,7 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pen
  let frame=null,ledger=null,revision=0,releaseScheduled=null,refusePrepares=0,familyReads=0,releaseFamily=null;
  // One fake clock and one held Prepare stand in for a slow successor; the
  // exchange records any overlap of the attachment's serialized commands.
- let clock=0,active=0,overlapped=false,releasePrepare=null;
+ let clock=0,active=0,overlapped=false,releasePrepare=null,releaseAppend=null;
  const requests=[],events={},surface=new BufferSurface();
  const video={src:'blob:test',currentTime:0,playbackRate:1,addEventListener(){},removeEventListener(){},videoWidth:1280,videoHeight:720,requestVideoFrameCallback(callback){frame=callback;return 1;},cancelVideoFrameCallback(){frame=null;}};
  const player={abr:{},qualityCandidates:[{id:primary.candidate_id,target_height:720},{id:target.candidate_id,target_height:1080}]};
@@ -108,6 +108,7 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pen
     if(holdScheduled)await new Promise(resolve=>releaseScheduled=()=>{holdScheduled=false;resolve();});
     transaction.reserved.push(...copy(operation.intervals));transaction.state='scheduled';
    }else if(operation.kind==='appended'){
+    if(holdAppend?.(operation))await new Promise(resolve=>releaseAppend=resolve);
     transaction.appended.push(...copy(operation.intervals));transaction.ever_appended=true;transaction.state='appended';
    }else if(operation.kind==='presented'){
     transaction.first_presented_tick=operation.film_tick;transaction.first_presented_at_ms=operation.observed_at_ms;transaction.state='presented';
@@ -152,7 +153,7 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pen
   new Loader({}).load({url},{},{onProgress:progress,onSuccess:response=>resolve(response.data),onError:error=>reject(new Error(error.text))});
  });
  return {context,resource:url=>bytes(resources.get(url)),adapter,player,video,surface,hls,requests,load,intervals,advance:ms=>{clock+=ms;},overlapped:()=>overlapped,
-  releasePrepare:()=>releasePrepare?.(),familyReads:()=>familyReads,releaseFamily:()=>releaseFamily?.(),prefix,refusePrepares:count=>{refusePrepares=count;},primary,target,audio,audioIntervals,firstInit,firstMedia,secondInit,secondMedia,
+  releaseAppend:()=>releaseAppend?.(),releasePrepare:()=>releasePrepare?.(),familyReads:()=>familyReads,releaseFamily:()=>releaseFamily?.(),prefix,refusePrepares:count=>{refusePrepares=count;},primary,target,audio,audioIntervals,firstInit,firstMedia,secondInit,secondMedia,
   releaseScheduled:()=>releaseScheduled?.(),present(time,width=1280,height=720){const callback=frame;frame=null;callback?.(0,{mediaTime:time,width,height});}};
 }
 test('fragment data remains private until exact scheduling acknowledges it',async()=>{
@@ -575,4 +576,43 @@ test('a seek during a pending Prepare re-reserves the incumbent and splices at t
  for(let ordinal=2;ordinal<7;ordinal++)await f.load(prefix+`segment/${ordinal}.m4s`);
  assert.equal(f.hls.loadLevel,1);assert.equal(f.adapter.wanted.rendition_id,f.target.rendition_id);
  assert.equal(f.overlapped(),false);
+});
+
+test('reversing a ready splice gives the incumbent a presentable choice before the boundary',async()=>{
+ const f=fixture({...slow,holdPrepare:null,segments:8});
+ const prefix=await startIncumbent(f,2);
+ assert.equal(await f.adapter.choose(f.target.candidate_id),'continuous');
+ assert.equal(targetPrepares(f)[0].frontier.through_tick,288);
+ assert.equal(f.adapter.frontier,96);
+ assert.equal(await f.adapter.choose(f.primary.candidate_id),'continuous');
+ const ledger=f.adapter.protocol.ledger,chosen=ledger.transactions.find(row=>row.intent_revision===ledger.latest_intent_revision);
+ assert.equal(chosen.target_rendition_id,f.primary.rendition_id);
+ assert.ok(chosen.reserved.some(row=>row.from_tick===96));
+ f.player.directedChange={settled:false,outcome:'continuous',continuousCandidateId:f.primary.candidate_id,
+  continuousTransactionId:f.adapter.transactionRoot(chosen.transaction_id),autoMove:null};
+ f.surface.appendBuffer(await f.load(prefix+'segment/2.m4s'));f.surface.emit('updateend');
+ await waitFor(()=>{f.present(4.5);return f.player.directedChange.settled;});
+ assert.equal(f.player.directedChange.outcome,'committed');
+ assert.equal(f.hls.loadLevel,0);
+ assert.equal(f.overlapped(),false);
+ f.hls.emit('detached',{});await pause();
+});
+
+test('a backward seek during the pre-splice append flush reserves the new destination',async()=>{
+ const f=fixture({...slow,holdPrepare:null,segments:18,holdAppend:op=>op.intervals.some(row=>row.from_tick===528)});
+ const prefix=await startIncumbent(f,0);
+ f.video.currentTime=20;f.adapter.noteSeek(20);
+ for(const ordinal of [10,11]){
+  f.surface.appendBuffer(await f.load(prefix+`segment/${ordinal}.m4s`));f.surface.emit('updateend');
+ }
+ const choice=f.adapter.choose(f.target.candidate_id);
+ await waitFor(()=>transitions(f).some(row=>row.transition.operation.kind==='appended'
+  &&row.transition.operation.intervals.some(pin=>pin.from_tick===528)));
+ f.video.currentTime=0;f.adapter.noteSeek(0);
+ f.releaseAppend();
+ assert.equal(await choice,'continuous');
+ assert.deepEqual(targetPrepares(f).map(row=>row.frontier.through_tick),[288]);
+ await f.load(prefix+'segment/0.m4s');
+ assert.equal(f.overlapped(),false);
+ f.hls.emit('detached',{});await pause();
 });

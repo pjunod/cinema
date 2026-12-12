@@ -726,12 +726,19 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
       if(!current())return {result:'superseded',outcome:null};
       if(splice){
         if(splice.next.rendition_id===next.rendition_id)return {result:'continuous',outcome:null};
-        // A newer choice abandons a ready splice; an incumbent load that needs
-        // a reservation re-Prepares the incumbent, which supersedes it.
+        // The next Prepare supersedes the unexposed target. Keep all
+        // incumbent pins until their own disposal receipts arrive.
         const s=splice;splice=null;s.held.release();
       }
-      if(next.rendition_id===wanted.rendition_id)return {result:'continuous',outcome:null};
-      const through=boundary(),at=unreserved(through);
+      if(next.rendition_id===wanted.rendition_id){
+        // Reversing a ready splice must bind the choice to an incumbent
+        // owner now, even if older reservations can satisfy the next load.
+        const owner=tx();
+        if(!owner||owner.intent_superseded||owner.cancel_requested||owner.target_rendition_id!==wanted.rendition_id)
+          await reserveWindow(frontier);
+        return {result:'continuous',outcome:null};
+      }
+      const seek=seekRevision,through=boundary(),at=unreserved(through);
       if(at!=null){
         if(performance.now()-started>preparationMs)throw new Error('Continuous incumbent reservation exceeded its preparation budget');
         await reserveWindow(at);
@@ -741,10 +748,13 @@ function continuousQualityAdapter(player,video,attachment,bootstrap,exchange=con
       const level=hls.levels.findIndex(level=>level.url.some(url=>new URL(url,location.href).pathname===parentPath+next.playlist));
       if(level<0)throw new Error('Continuous target level missing');
       await flushAppends();await flushDisposals(true);
+      // noteSeek runs outside this queue. A flush may have yielded while
+      // the player moved to an interval the old reservations do not cover.
+      if(seek!==seekRevision)return null;
       // The incumbent's own owner retires at the splice; a refused successor
       // left by a retry is no incumbent owner.
       const old=tx()?.target_rendition_id===wanted.rendition_id?transaction:null;
-      const opened={result:null,next,level,through,previous:wanted,old,seek:seekRevision,held:hold(through),
+      const opened={result:null,next,level,through,previous:wanted,old,seek,held:hold(through),
         // Enqueued now: the command order is the Prepare's until it answers.
         outcome:prepare(next,through).then(()=>null,error=>error)};
       return opened;

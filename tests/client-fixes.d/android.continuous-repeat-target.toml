@@ -1,0 +1,8 @@
+# A manual repeat of an armed Auto switch owns its outcome, including rollback.
+[[fixes]]
+id = "android.continuous-repeat-target"
+commits = ["3edcb545a83752890ef3225d48c4236b29b329a9"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ContinuousReservations.kt"
+source_anchor = "splice = ready.copy(automatic = automatic, previous = ready.previous.copy(request = request))"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/ContinuousSpliceTest.kt"
+test_anchor = "fun aManualSelectionOfTheArmedAutoTargetOwnsTheSpliceAndFailure()"

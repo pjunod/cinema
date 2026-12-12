@@ -151,6 +151,10 @@ function attachPgsOverlay(v,me,index){
     &&me.fileContext===binding&&me.fileId===fileId&&me.captionIntentSerial===serial
     &&me.curSub===index&&document.getElementById("video")===v&&AUTH_GENERATION===auth;
   let manifest=null,chosen=null,painted=null,request=null,frame=null,retry=null,unsupported=false;
+  // Once a frame arrives, element events must not rewind cue selection.
+  // A seek starts a new timeline and may land paused without another frame.
+  let presentedTime=null;
+  const refresh=()=>update(presentedTime??v.currentTime);
   const prepareDeadline=performance.now()+600_000;
   const resize=new ResizeObserver(layout);
   const clear=()=>{
@@ -228,7 +232,8 @@ function attachPgsOverlay(v,me,index){
   function arm(){
     frame=requestPlaybackVideoFrame(v,(_now,metadata)=>{
       frame=null;
-      update(metadata.mediaTime);
+      if(!v.seeking)presentedTime=metadata.mediaTime;
+      refresh();
       if(current())arm();
     });
   }
@@ -238,7 +243,7 @@ function attachPgsOverlay(v,me,index){
     if(blocked&&!unsupported)raisePlaybackSurface("degraded_notice",
       {title:"Bitmap subtitles are unavailable in this presentation mode."});
     unsupported=blocked;
-    update(v.currentTime);
+    refresh();
   }
   function retryManifest(delay){
     retry=setTimeout(loadManifest,Math.min(5000,Math.max(1000,delay||1000)));
@@ -260,7 +265,7 @@ function attachPgsOverlay(v,me,index){
         ||typeof data.generation!=="string"||!/^[a-f0-9]{64}$/.test(data.generation)
         ||!Array.isArray(data.cues)||data.cues.length>250_000)throw new Error("Invalid PGS manifest");
       manifest=data;
-      update(v.currentTime);
+      refresh();
     }catch(error){
       if(!current())return;
       if(error.status===503&&performance.now()<prepareDeadline)retryManifest(1000);
@@ -270,8 +275,8 @@ function attachPgsOverlay(v,me,index){
   v._pgsOverlayCleanup=stop;
   me._pgsOverlayCleanup=stop;
   resize.observe(v);
-  v.addEventListener("seeking",clear,options);
-  for(const event of ["seeked","loadeddata","timeupdate"])v.addEventListener(event,()=>update(v.currentTime),options);
+  v.addEventListener("seeking",()=>{presentedTime=null;clear();},options);
+  for(const event of ["seeked","loadeddata","timeupdate"])v.addEventListener(event,refresh,options);
   v.addEventListener("resize",layout,options);
   for(const event of ["enterpictureinpicture","leavepictureinpicture","webkitpresentationmodechanged",
     "webkitcurrentplaybacktargetiswirelesschanged","webkitbeginfullscreen","webkitendfullscreen"])
