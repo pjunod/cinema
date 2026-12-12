@@ -3171,7 +3171,8 @@ impl LiveTvManager {
         #[cfg(target_os = "linux")] protection: crate::admission::ProtectedPlaybackLane,
     ) {
         #[cfg(target_os = "linux")]
-        let protection = crate::http::stream::ProtectedOriginalWork::new(protection);
+        let protection =
+            plurxd_admission::admission::relay_lifetime::ProtectedOriginalWork::new(protection);
         let cell = match self.capture_owners.reserve_transport(
             transport,
             &self.registry,
