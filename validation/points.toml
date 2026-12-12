@@ -2111,6 +2111,7 @@ paths = [
   "crates/plurxd/src/fragment_index_cluster.rs",
   "crates/plurxd/src/transcode/source_subtitles.rs",
   "crates/plurxd/src/source_generation.rs",
+  "crates/plurxd/src/state/transcode_deps.rs",
   "crates/plurxd/src/transcode/tests/source_actor.rs",
   "crates/plurxd/src/http/sharing.rs",
   "crates/plurxd/src/http/shared_library.rs",
