@@ -1531,7 +1531,7 @@ async fn qualify_with_mode(
     };
     // A render slot is held: the measurement starts here, not at the due
     // checks above, which settle most titles without rendering anything.
-    super::title_work::report_stage(
+    crate::analysis_progress::report_stage(
         progress,
         crate::analysis_progress::dv_title_stage::RENDER_AND_COMPARE,
     );

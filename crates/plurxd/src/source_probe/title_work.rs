@@ -12,7 +12,7 @@ mod tests;
 use super::ProbeDeps;
 use super::{dv_title::TitleScanError, now_ms, snapshot};
 use crate::{
-    analysis_progress::{dv_title_stage, AnalysisProgressSink},
+    analysis_progress::{dv_title_stage, report_stage, AnalysisProgressSink},
     background_jobs::ActiveBackgroundJob,
     background_work::box_background_work,
     dv_tools::ToolSet,
@@ -1495,13 +1495,6 @@ async fn qualify_owned(
             tracing::warn!(target: "plurxd::dv", file_id = file.id, %error,
                             "FEL qualification did not complete; the title keeps the plain conversion");
         }
-    }
-}
-
-/// Report a phase boundary of the running title attempt, when it has a row.
-pub(super) fn report_stage(progress: Option<&dyn AnalysisProgressSink>, stage: &str) {
-    if let Some(progress) = progress {
-        progress.stage(stage);
     }
 }
 

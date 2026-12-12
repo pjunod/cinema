@@ -7,6 +7,13 @@ pub(crate) trait AnalysisProgressSink: Sync {
     fn keep_fresh(&self);
 }
 
+/// Report a phase boundary of the running title attempt, when it has a row.
+pub(crate) fn report_stage(progress: Option<&dyn AnalysisProgressSink>, stage: &str) {
+    if let Some(progress) = progress {
+        progress.stage(stage);
+    }
+}
+
 /// The stages a running Dolby Vision title job reports, in the plain words
 /// Activity shows. The job's scanner and renderers stream no byte or frame
 /// counts, so a title row carries its stage and elapsed time and nothing that
