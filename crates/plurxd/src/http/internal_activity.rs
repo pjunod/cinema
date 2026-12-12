@@ -865,6 +865,32 @@ pub enum PeerActivityOutcome {
     InvalidResponse,
 }
 
+impl PeerActivityOutcome {
+    pub(crate) fn subtitle_worker(&self) -> Option<&crate::subtitle_models::WorkerObservation> {
+        let Self::Answered(snapshot) = self else {
+            return None;
+        };
+        snapshot.workers.as_ref()?.subtitles.as_ref()
+    }
+
+    pub(crate) fn translation_owner(
+        &self,
+        node: &str,
+    ) -> Option<crate::subtitle_models::OwnerAvailability> {
+        let Self::Answered(snapshot) = self else {
+            return None;
+        };
+        if snapshot.node_id != node {
+            return None;
+        }
+        let worker = snapshot.workers.as_ref()?;
+        Some(crate::subtitle_models::OwnerAvailability {
+            accepting_work: worker.accepting_work,
+            observed_at_ms: worker.observed_at_ms,
+        })
+    }
+}
+
 pub type SharedPeerActivity = Arc<[(String, PeerActivityOutcome)]>;
 
 fn age_dvr_observations(
@@ -2294,6 +2320,29 @@ mod tests {
                 ("ahead".to_owned(), digest)
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn translation_owner_requires_an_answer_from_the_named_peer() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let mut workers = local_workers(&state).await;
+        workers.accepting_work = true;
+        workers.observed_at_ms = 123;
+        let mut snapshot = empty_snapshot("owner".to_owned());
+        let old = PeerActivityOutcome::Answered(Box::new(snapshot.clone()));
+        assert!(old.translation_owner("owner").is_none());
+        assert!(old.subtitle_worker().is_none());
+        snapshot.workers = Some(Box::new(workers.clone()));
+        let answer = PeerActivityOutcome::Answered(Box::new(snapshot));
+        assert_eq!(answer.subtitle_worker(), workers.subtitles.as_ref());
+        assert!(answer.translation_owner("other").is_none());
+        let owner = answer.translation_owner("owner").expect("owner answered");
+        assert!(owner.accepting_work);
+        assert_eq!(owner.observed_at_ms, 123);
+        assert!(PeerActivityOutcome::TimedOut
+            .translation_owner("owner")
+            .is_none());
+        assert!(PeerActivityOutcome::TimedOut.subtitle_worker().is_none());
     }
 
     #[tokio::test]

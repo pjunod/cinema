@@ -137,21 +137,14 @@ async fn bound_this_boot(
 
 /// Existing signed node observations decide availability; no new liveness timer.
 fn incumbent_unavailable(
-    outcome: &crate::http::internal_activity::PeerActivityOutcome,
-    node: &str,
+    owner: Option<crate::subtitle_models::OwnerAvailability>,
     now: i64,
 ) -> bool {
-    use crate::http::internal_activity::PeerActivityOutcome;
-    match outcome {
-        PeerActivityOutcome::Answered(snapshot) if snapshot.node_id == node => {
-            snapshot.workers.as_ref().is_none_or(|worker| {
-                !worker.accepting_work
-                    || worker.observed_at_ms > now.saturating_add(5_000)
-                    || worker.observed_at_ms < now.saturating_sub(30_000)
-            })
-        }
-        _ => true,
-    }
+    owner.is_none_or(|worker| {
+        !worker.accepting_work
+            || worker.observed_at_ms > now.saturating_add(5_000)
+            || worker.observed_at_ms < now.saturating_sub(30_000)
+    })
 }
 
 /// An accepted mutation stays accepted even when peer observation times out.
@@ -234,7 +227,7 @@ pub(crate) async fn reconcile_producer(
         let Ok(outcome) = state.peer_activity.owner_snapshot(target).await else {
             return Ok(());
         };
-        if !incumbent_unavailable(&outcome, target, crate::clock::clock_ms()) {
+        if !incumbent_unavailable(outcome.translation_owner(target), crate::clock::clock_ms()) {
             return Ok(());
         }
     } else if op["preparation_state"] == "queued"
@@ -1005,6 +998,25 @@ fn safe_reason(message: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incumbent_freshness_includes_both_endpoints() {
+        let unavailable = |accepting_work, observed_at_ms| {
+            incumbent_unavailable(
+                Some(crate::subtitle_models::OwnerAvailability {
+                    accepting_work,
+                    observed_at_ms,
+                }),
+                100_000,
+            )
+        };
+        assert!(incumbent_unavailable(None, 100_000));
+        assert!(unavailable(false, 100_000));
+        assert!(unavailable(true, 69_999));
+        assert!(!unavailable(true, 70_000));
+        assert!(!unavailable(true, 105_000));
+        assert!(unavailable(true, 105_001));
+    }
+
     #[test]
     fn failed_model_speech_test_retains_trusted_setup_recovery_reason() {
         assert_eq!(
