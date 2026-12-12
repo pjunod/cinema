@@ -1,0 +1,244 @@
+"""Apply title choices only against a live mpv presentation."""
+from .mpv import MpvError
+from .title_choices import (TitleChoices, output_menu, preferred_variant, quality_menu, resolve_track, source_index,
+                            title_key, track_ref)
+from .cinema import quality_choices
+
+
+LOCAL = {"zoom": "video-zoom", "audio_delay": "audio-delay", "sub_delay": "sub-delay",
+         "brightness": "options/dv-brightness"}
+
+
+class TitleControls:
+    def __init__(self, player, handoff):
+        self.player = player
+        self.user = handoff.get("user")
+        self.handoff_audio = player.audio
+        self.handoff_sub = player.subtitle
+        self.displays = None
+        self.sink = None
+        self.edition = None
+        self.editions = []
+        self.first_edition = None
+        self.edition_change = False
+        self.edition_records = {}
+        self.refresh = True
+        self.choices = TitleChoices(None, None)
+        # Capture configured values once for the mpv process, before any
+        # per-file adjustments. The same process can advance to another episode.
+        if player.preferences and player.preferences.defaults is None:
+            player.preferences.defaults = {k: player.mpv.get(prop, None if k == "brightness" else 0)
+                                           for k, prop in LOCAL.items()}
+        self.output = []
+        self.unmapped = set()
+
+    def current_sink(self):
+        routes = self.player.routes
+        return routes.current.sink if routes else None
+
+    def key(self):
+        p = self.player
+        return title_key(p.http.origin, self.user, p.item_id, p.file_id, self.edition,
+                         self.displays, self.sink)
+
+    def save(self, **changes):
+        try:
+            self.choices.save(**changes)
+        except OSError:
+            self.player.chrome_error = "Playing with this change, but could not save it"
+
+    def quality(self):
+        p = self.player
+        decision = p.decision or {}
+        return quality_menu(decision, quality_choices(decision), self.choices.values.get("quality"),
+                            bool(self.editions))
+
+    def can_select(self, quality):
+        return any(c["id"] == quality and not c.get("reason") for c in self.quality())
+
+    def read_output(self):
+        p = self.player
+        self.output = output_menu(p.caps.get("display", {}).get("dolby_vision"),
+                                  p.mpv.get("track-list", []), p.preferences.defaults["brightness"],
+                                  self.choices.values.get("brightness", "auto"))
+
+    def set_local(self, name, value):
+        p = self.player
+        if value is None:
+            value = p.preferences.defaults[name]
+        if value is None:
+            return
+        if name == "sub_delay" and p.sidecar:
+            value -= p.origin_ms / 1000
+        if p.mpv.get(LOCAL[name]) != value:
+            p.mpv.set(LOCAL[name], value)
+
+    def apply_local(self):
+        p = self.player
+        self.read_output()
+        for name in LOCAL:
+            value = self.choices.values.get(name)
+            if name == "brightness" and value and self.output[1]["reason"]:
+                p.chrome_error = self.output[1]["reason"] + " · Using automatic mapping"
+                value = None
+            try:
+                self.set_local(name, value)
+            except MpvError:
+                p.chrome_error = "Could not apply " + name.replace("_", " ")
+
+    def restore(self, route_key=None):
+        """First attach identifies the actual screen and edition. Never guess from a URL."""
+        p = self.player
+        if not p.preferences or not p.started or p.loading or p.changing or p.next_handoff:
+            return
+        if not self.refresh and self.sink == self.current_sink():
+            return
+        # The existing PipeWire settle interval owns claim changes. Combine
+        # any saved quality with that replacement instead of opening twice.
+        if (self.edition is not None and self.sink != self.current_sink()
+                and p.caps_for and p._route_caps is None):
+            return
+        self.refresh = False
+        first = self.edition is None
+        old_key = self.key()
+        old_sink, old_displays = self.sink, self.displays
+        self.sink = self.current_sink()
+        self.displays = p.mpv.get("display-names")
+        editions = p.mpv.get("edition-list", []) if p.mode == "direct" else []
+        self.editions = list(range(len(editions))) if len(editions) > 1 else []
+        self.edition = p.mpv.get("edition", 0) if self.editions else 0
+        if first:
+            self.first_edition = self.edition
+        edition_change, self.edition_change = self.edition_change, False
+        changed = first or old_key != self.key() or old_sink != self.sink or old_displays != self.displays
+        if old_sink != self.sink or old_displays != self.displays:
+            self.edition_records.clear()
+        if changed or edition_change:
+            if self.edition not in self.edition_records:
+                self.edition_records[self.edition] = TitleChoices(p.preferences.path.parent, self.key())
+            self.choices = self.edition_records[self.edition]
+        self.apply_local()
+        p.publish_chrome()
+        if not changed and not edition_change:
+            return
+
+        saved = self.choices.values
+        quality = saved.get("quality", "auto")
+        if not self.can_select(quality):
+            p.chrome_error = "Saved quality unavailable · Using Auto"
+            p.publish_chrome()
+            quality = "auto"
+        # Preserve the current languages on hotplug. A handoff selection (including
+        # Off) always wins on initial open. Never carry an mpv-local ID across loads.
+        tracks = {}
+        if first or edition_change:
+            for kind, explicit, rows in (("audio", self.handoff_audio, "audio"),
+                                         ("subtitle", self.handoff_sub, "subtitles")):
+                if explicit is not None:
+                    continue
+                sources = p.decision.get(rows) or []
+                if kind in saved:
+                    selected = resolve_track(saved[kind], sources)
+                    if selected is None:
+                        p.chrome_error = "Saved " + kind + " track unavailable · Using default"
+                        p.publish_chrome()
+                else:
+                    prop = "options/alang" if kind == "audio" else "options/slang"
+                    selected = preferred_variant(p.mpv.get(prop), sources)
+                if selected is not None:
+                    tracks[kind] = selected
+        if self.editions:
+            if edition_change:
+                p.seek_film(saved.get("resume", 0) / 1000)
+            if tracks:
+                p.audio = tracks.get("audio", p.audio)
+                p.subtitle = tracks.get("subtitle", p.subtitle)
+                p.plan_subtitle()
+                p.select_tracks()
+                self.apply_local()
+        elif route_key:
+            p.replace_session(quality=quality, tracks=tracks,
+                              caps=p._route_caps, route_key=route_key)
+            return True
+        elif quality != p.quality or any(getattr(p, k) != v for k, v in tracks.items()):
+            p.replace_session(quality=quality, tracks=tracks)
+
+    def track(self, kind, value):
+        p = self.player
+        selected = source_index(kind, int(value), p.mpv.get("track-list", []), p.decision,
+                                p.mode == "direct", p.split_audio_group, p.subtitle if p.sidecar else None)
+        rows = p.decision.get("audio" if kind == "audio" else "subtitles") or []
+        track = next((t for t in rows if t.get("index") == selected), None)
+        if selected is None or (selected != -1 and not track):
+            self.unmapped.add(kind)
+            p.chrome_error = "Local track only · No matching library track"
+            return
+        self.unmapped.discard(kind)
+        if selected == -1 and p.burn is not None:
+            p.replace_session(tracks={"subtitle": -1}, updates={"subtitle": -1})
+            return
+        if kind == "audio":
+            p.audio = p.requested_audio = selected
+            self.save(audio=track_ref(track))
+        else:
+            p.subtitle = selected
+            p.plan_subtitle()
+            self.save(subtitle=-1 if selected == -1 else track_ref(track))
+
+    def action(self, name, value):
+        p = self.player
+        if not p.started or p.loading or p.changing or self.edition_change:
+            p.chrome_error = "Wait for playback to start"
+            return
+        p.chrome_error = None
+        if self.sink != self.current_sink() or self.displays != p.mpv.get("display-names"):
+            self.refresh = True
+            p.chrome_error = "Output changed · Select again on the new output"
+            return
+        if name in ("audio", "sub") and (value == "-1" or value.isascii() and value.isdigit() and len(value) <= 9):
+            self.track(name, value)
+        elif name == "edition" and value in map(str, self.editions) and int(value) != self.edition:
+            p.progress("seek")
+            p.mpv.set("edition", int(value))
+            self.edition_change = True
+            self.unmapped.clear()
+            p.audio = p.requested_audio = self.handoff_audio
+            p.subtitle = self.handoff_sub
+            p.apply_policy_defaults()
+            p.plan_subtitle()
+        elif name == "reset" and value == "all":
+            clear = {k: None for k in self.choices.values if k != "resume"}
+            if self.editions:
+                p.audio = p.requested_audio = self.handoff_audio
+                p.subtitle = self.handoff_sub
+                p.apply_policy_defaults()
+                p.plan_subtitle()
+                if p.subtitle is None:
+                    p.mpv.set("sid", "auto")
+                if p.audio is None:
+                    p.mpv.set("aid", "auto")
+                p.select_tracks()
+            elif p.quality != "auto" or "audio" in clear or "subtitle" in clear:
+                p.replace_session(quality="auto", tracks={"audio": self.handoff_audio,
+                                  "subtitle": self.handoff_sub}, updates=clear)
+                return
+            self.save(**clear)
+            self.apply_local()
+        elif name == "brightness":
+            self.read_output()
+            row = next((c for c in self.output if c.get("id") == value), None)
+            if not row or row.get("reason"):
+                p.chrome_error = row["reason"] if row else "Unknown output"
+                return
+            self.set_local(name, None if value == "auto" else value)
+            self.save(brightness=value)
+            self.read_output()
+        elif name in ("zoom", "audio_delay", "sub_delay") and value in ("reset", "+", "-"):
+            target = None
+            if value != "reset":
+                default = p.preferences.defaults[name] or 0
+                current = self.choices.values.get(name, default)
+                limit = 2 if name == "zoom" else 60
+                target = max(-limit, min(limit, round(current + (0.1 if value == "+" else -0.1), 3)))
+            self.set_local(name, target)
+            self.save(**{name: target})

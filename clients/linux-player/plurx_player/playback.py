@@ -21,7 +21,8 @@ from .api import ApiError, error_text
 from .mpv import CLOSED, MpvError
 from .speaker_atmos import SpeakerAtmos
 from .badges import NATIVE_MAPPER, video_facts
-from .cinema import context as cinema_context, display_title, quality_choices
+from .cinema import context as cinema_context, display_title
+from .title_controls import TitleControls
 
 PROTOCOL = "plurx-playback-control-v1"
 # How close to the end of what a growing session has produced a seek may land
@@ -220,7 +221,8 @@ class Playback:
         self.autoplay_next = preferences.autoplay_next if preferences else True
         self.context = None
         self.next_handoff = None
-        self.quality = preferences.quality if preferences else "auto"
+        self.quality = "auto"
+        self.title = TitleControls(self, handoff)
         self.changing = False
         self.chrome_error = None
         self.chrome_revision = 0
@@ -287,7 +289,8 @@ class Playback:
             in_flight=self.changing or self.pending_quality is not None, refused=self.route_refused)
         if key is not None:
             self.log("the audio output route changed this player's claim; replacing the session")
-            self.replace_session(caps=self._route_caps, route_key=key)
+            if not self.title.restore(route_key=key):
+                self.replace_session(caps=self._route_caps, route_key=key)
 
     def decide(self):
         force = self.quality if self.quality in ("auto", "original") else "transcode"
@@ -340,6 +343,7 @@ class Playback:
                 self.subtitle = chosen
 
     def plan_subtitle(self):
+        self.sidecar = self.burn = self.notice = None
         if self.subtitle is None or self.subtitle < 0:
             return
         tracks = self.decision.get("subtitles") or []
@@ -352,8 +356,6 @@ class Playback:
             self.sidecar = f"/api/v1/files/{self.file_id}/subs/{self.subtitle}"
         elif self.mode != "direct":
             self.burn = self.subtitle
-        else:
-            self.notice = "Image subtitles are not available in plurx Player yet"
 
     def muxed_source_audio_codec(self):
         # Split playback preserves the in-player soundtrack picker. Native FEL
@@ -408,7 +410,7 @@ class Playback:
                     raise PlaybackError(f"plurx could not start the stream: {error_text(created, f'HTTP {status}')}")
                 body["request_id"] = str(uuid.uuid4())
             status, created = self._call("POST", url, body)
-            if status == 422 and self.burn is not None:
+            if status == 422 and self.burn is not None and not self.changing:
                 self.burn = None
                 body.pop("subtitle_burn")
                 body["request_id"] = str(uuid.uuid4())
@@ -499,14 +501,15 @@ class Playback:
 
     def start(self):
         self.decide()
-        if self.quality not in {row["id"] for row in quality_choices(self.decision)}:
-            self.quality = "auto"
-            self.decide()
         self.plan_subtitle()
         self.load_context()
         self.mpv.command("observe_property", 1, "pause")
         self.mpv.command("observe_property", 2, "eof-reached")
         self.mpv.command("request_log_messages", "info")
+        try:
+            self.mpv.command("observe_property", 4, "display-names")
+        except MpvError:
+            pass  # Older renderers may not identify the active display.
         try:
             self.mpv.command("observe_property", 3, NATIVE_TARGET_STATE)
         except MpvError:
@@ -575,10 +578,21 @@ class Playback:
     def on_file_loaded(self):
         if self.pending_quality is not None:
             self.pending_quality["loaded"] = True
+        self.title.refresh = True
+        self.select_tracks()
+
+    def select_tracks(self):
         try:
             if self.sidecar:
                 self.mpv.command("sub-add", self.http.url(self.sidecar), "select", "plurx")
                 self.mpv.set("sub-delay", -self.origin_ms / 1000)
+            elif self.subtitle == -1:
+                self.mpv.set("sid", "no")
+            elif self.mode == "direct" and self.subtitle is not None:
+                embedded = [t["index"] for t in self.decision.get("subtitles") or []
+                            if t.get("source", "embedded") == "embedded"]
+                if self.subtitle in embedded:
+                    self.mpv.set("sid", embedded.index(self.subtitle) + 1)
             if self.mode == "direct" and self.audio is not None:
                 indices = [t.get("index") for t in self.decision.get("audio") or [] if isinstance(t, dict)]
                 if self.audio in indices:
@@ -587,6 +601,9 @@ class Playback:
                 self.speaker_atmos.follow(self.routes.current)
             self.observe_split_audio()
         except MpvError as error:
+            if self.pending_quality:
+                self.settle_quality("Could not keep the selected tracks · Restored previous playback")
+                return
             self.log(f"track selection failed: {error}")
 
     def start_split_audio_probe(self, url, sid, path, retries=1):
@@ -649,6 +666,10 @@ class Playback:
         return self.last_position_ms
 
     def duration_ms(self):
+        if self.title.editions and not self.mpv.closed:
+            duration = _number(self.mpv.get("duration"))
+            if duration and duration > 0:
+                return round(duration * 1000)
         for source in ((self.decision or {}).get("source") or {}, self.session or {}):
             value = _track(source.get("duration_ms")) if isinstance(source, dict) else None
             if value:
@@ -736,41 +757,60 @@ class Playback:
                          "session": "vod" if self.session and self.session.get("vod") else
                                     "live" if self.session else "none" if self.mode == "direct" else None},
             "tone_mapping": bool(self.session and self.session.get("session_id") == self.tone_mapping_session),
-            "quality": {"selected": self.quality, "choices": quality_choices(self.decision or {})},
+            "quality": {"selected": self.quality, "choices": self.title.quality(),
+                        "forget": self.quality == "auto" and bool(self.title.choices.values.get("quality"))},
+            "output": self.title.output, "remember": self.title.choices.path is not None,
+            "burned": self.burn is not None,
+            "editions": self.title.editions, "edition": self.title.edition,
             "autoplay_next": self.autoplay_next, "busy": self.changing, "error": self.chrome_error,
             "retryable": self.retryable, "revision": self.chrome_revision})
 
     def change_quality(self, choice):
         if self.changing:
             return
+        if self.title.edition_change:
+            self.chrome_error = "Wait for the new edition to start"
+            self.publish_chrome()
+            return
         if choice == self.quality:
+            if choice == "auto":
+                self.chrome_error = None
+                self.title.save(quality=None)
             self.publish_chrome()  # Acknowledge a no-op; Lua must release its request fence.
             return
         if self.loading or not self.started:
             self.chrome_error = "Wait for playback to start before changing quality"
             self.publish_chrome()
             return
-        if choice not in {row["id"] for row in quality_choices(self.decision or {})}:
+        if not self.title.can_select(choice):
             self.chrome_error = "That quality is not available for this title"
             self.publish_chrome()
             return
-        self.replace_session(quality=choice)
+        self.replace_session(quality=choice, updates={"quality": choice})
 
-    def replace_session(self, *, quality=None, caps=None, route_key=None):
+    def replace_session(self, *, quality=None, caps=None, route_key=None, tracks=None, updates=None):
         """Admit a replacement at the current position while mpv keeps the incumbent.
 
         A quality change passes ``quality``; a route change passes the new
         ``caps`` and its refusal key. A refusal restores the incumbent.
         """
+        if self.title.unmapped and not route_key:
+            self.chrome_error = "Choose a library track before changing quality"
+            self.publish_chrome()
+            return
         requested_position = self.position_ms() or 0
         saved = {key: getattr(self, key) for key in (
             "quality", "caps", "decision", "delivery", "mode", "method", "sidecar", "burn", "notice",
-            "audio", "subtitle", "playback_id", "session", "origin_ms", "control_binding", "sequence")}
+            "audio", "requested_audio", "subtitle", "playback_id", "session", "origin_ms", "control_binding", "sequence")}
         self.changing, self.chrome_error = True, None
         self.publish_chrome()
         self.progress("seek")
         if quality is not None:
             self.quality = quality
+        if tracks:
+            if "audio" in tracks:
+                self.audio = self.requested_audio = tracks["audio"]
+            self.subtitle = tracks.get("subtitle", self.subtitle)
         if caps is not None:
             self.caps = caps
         replacement = None
@@ -784,6 +824,13 @@ class Playback:
             # Policy and session admission happen before the old media is detached.
             self.decide()
             self.plan_subtitle()
+            if self.notice:
+                raise PlaybackError(self.notice)
+            if self.requested_audio is not None and not any(
+                    t.get("index") == self.requested_audio for t in self.decision.get("audio") or []):
+                raise PlaybackError("The selected audio is unavailable in this stream")
+            if quality is not None and not self.title.can_select(quality):
+                raise PlaybackError("Quality no longer available")
             replacement = None if self.mode == "direct" else self.create_session(requested_position)
             origin = max(0, _track((replacement or {}).get("media_origin_ms")) or 0)
             rolling = replacement is not None and not replacement.get("vod")
@@ -826,7 +873,8 @@ class Playback:
             # Own both sessions before the first fallible mpv operation.
             self.pending_quality = {"saved": saved, "position": position, "paused": paused,
                                     "deadline": self.clock() + 25, "candidate": replacement, "loaded": False,
-                                    "route_key": route_key}
+                                    "route_key": route_key, "updates": updates,
+                                    "scope": self.title.key() if self.preferences else None}
             self.session = replacement
             self.origin_ms = origin
             self.last_position_ms = position
@@ -864,11 +912,13 @@ class Playback:
             self.delete_session(pending["saved"]["session"])
             self.retryable = False
             self.chrome_error = None
-            if self.preferences and not pending.get("route_key"):
-                try:
-                    self.preferences.set_quality(self.quality)
-                except OSError:
-                    self.chrome_error = "Current quality changed, but its preference could not be saved"
+            if self.preferences and pending.get("updates"):
+                if (self.title.sink == self.title.current_sink()
+                        and self.title.displays == self.mpv.get("display-names")
+                        and pending["scope"] == self.title.key()):
+                    self.title.save(**pending["updates"])
+                else:
+                    self.chrome_error = "Output changed · Choice was not saved"
         self.changing = False
         self.publish_chrome()
 
@@ -914,7 +964,7 @@ class Playback:
                 raise ValueError("Next did not advance. The current episode is still playing; try again")
             if resolved["item_id"] != nxt["item_id"]:
                 raise ServerStop("The library changed while opening Next. Reopen the title in Cinema")
-            self.next_handoff = dict(resolved, cinema_context=resolved)
+            self.next_handoff = dict(resolved, cinema_context=resolved, user=self.title.user)
         except (ApiError, ValueError) as error:
             self.chrome_error = str(error)
             self.changing = False
@@ -925,6 +975,13 @@ class Playback:
             return
         if args[0] == "cinema-quality" and len(args) == 2:
             self.change_quality(args[1])
+        elif args[0] == "cinema-title" and len(args) == 2 and isinstance(args[1], str):
+            try:
+                name, _, value = args[1].partition(":")
+                self.title.action(name, value)
+            except MpvError:
+                self.chrome_error = "This setting is unavailable during playback"
+            self.publish_chrome()
         elif args[0] == "cinema-next" and len(args) == 1:
             self.next_episode()
         elif args[0] == "cinema-retry" and len(args) == 1:
@@ -1101,6 +1158,12 @@ class Playback:
             position = self.position_ms()
         if position is None:
             return
+        if self.title.editions:
+            if self.title.edition_change:
+                return
+            self.title.save(resume=0 if self.ended else position)
+            if self.title.edition != self.title.first_edition:
+                return  # The server progress API has no alternate-edition identity.
         body = {"position_ms": position, "method": self.method}
         duration = self.duration_ms()
         if duration:
@@ -1215,6 +1278,8 @@ class Playback:
             # A queued notification can predate a newer successful frame. Read
             # current authoritative state once, instead of trusting its old data.
             self.invalidate_native_target(self.read_native_target_state())
+        elif name == "property-change" and event.get("name") == "display-names":
+            self.title.refresh = True
         elif name == "file-loaded":
             self.on_file_loaded()
         elif name == "playback-restart":
@@ -1282,6 +1347,7 @@ class Playback:
                 return
             self.follow_audio_route()
             self.follow_route_claim()
+            self.title.restore()
             self.refresh_tone_mapping(start_probe=False)
             self.observe_split_audio()
             now = self.clock()

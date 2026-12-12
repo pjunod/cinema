@@ -81,8 +81,12 @@ properties describe mpv's output target, not measured physical HDR output.
 Library title, episode identity and synopsis come from the scoped server
 context. Quality offers Auto, Original and advertised heights, preserving
 position and pause; a failed replacement restores the incumbent stream.
-Next resolves the immediate successor on the server. Autoplay and selected
-quality are saved in playback.json under the player's config directory.
+Next resolves the immediate successor on the server. Autoplay is saved
+in playback.json. The titles directory holds local quality, track, delay,
+zoom and Dolby Vision brightness preferences by viewer, file, edition,
+display and sound output. An unknown viewer or output makes changes
+session-only. Settings can restore automatic choices and switch editions
+when a direct file exposes them. Alternate edition progress is local.
 Early stream EOF offers Retry rather than marking the whole title watched.
 .SH OPTIONS
 .TP

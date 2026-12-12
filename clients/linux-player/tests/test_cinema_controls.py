@@ -10,6 +10,8 @@ import support
 from support import FILE_ID, ITEM_ID, TOKEN, LauncherCase
 from plurx_player.cinema import Preferences, context, display_title, quality_choices
 from plurx_player.playback import Playback
+from plurx_player.title_choices import TitleChoices, title_key, track_ref
+from plurx_player.audio_route import Route
 from plurx_player.mpv import MpvError
 from plurx_player.api import Http, ApiError
 
@@ -251,9 +253,168 @@ class CinemaControls(LauncherCase):
     def chrome(self):
         return [c[2] for c in self.mpv.commands() if c[:2] == ['set_property', 'user-data/cinema']]
 
+    def saved_choices(self):
+        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 0, ["panel"], "speakers")
+        return TitleChoices(Path(self.config), key)
+
+    def saved_quality(self):
+        return self.saved_choices().values.get("quality", "auto")
+
     def advertise_quality(self):
+        self.server.redeem_body["user"] = {"id": 42}
+        self.routes = support.FakeRoutes(Route(sink="speakers"))
+        self.mpv.props(display_names=["panel"])
         self.server.decision['quality_candidates'] = [
             {'route': 'encode', 'decoder_compatible': True, 'target_height': 1080}]
+
+    def test_title_restores_quality_audio_and_shifted_captions_then_auto(self):
+        self.advertise_quality()
+        self.server.redeem_body.update(audio=None, subtitle=None)
+        self.server.origins = [60_000, 62_000, 63_000]
+        self.server.decision['audio'][1]['language'] = 'pt-BR'
+        self.server.decision['subtitles'][0]['language'] = 'zh-Hant'
+        self.saved_choices().save(quality="1080", audio=track_ref({"index": 0, "language": "pt-BR"}),
+                                  subtitle=track_ref({"index": 2, "language": "zh-Hant"}),
+                                  zoom=0.2, audio_delay=0.1, sub_delay=-0.3)
+        self.intent_at(7, "cinema-quality", "auto")
+        self.close_at(14)
+        self.assertEqual(self.run_launcher(), 0)
+        creates = [r["body"] for r in self.server.calls("POST", pattern=r"/hls/sessions$")]
+        self.assertEqual(len(creates), 3)
+        self.assertEqual(creates[1]["height"], 1080)
+        self.assertTrue(creates[2]["quality_auto"])
+        for request in creates[1:]:
+            self.assertEqual((request["start"], request["audio"]), (65, 1))
+        self.assertEqual(self.playback_commands("set_property", "sub-delay")[-1][2], -63.3)
+        self.assertEqual(self.playback_commands("set_property", "audio-delay")[-1][2], 0.1)
+        self.assertEqual(self.playback_commands("set_property", "video-zoom")[-1][2], 0.2)
+        self.assertEqual(self.saved_quality(), "auto")
+        self.assertNotIn("quality", self.saved_choices().values)
+
+    def test_title_explicit_handoff_and_caption_off_override_saved_tracks(self):
+        self.advertise_quality()
+        self.server.redeem_body.update(audio=1, subtitle=-1)
+        self.saved_choices().save(audio=track_ref({"index": 0}), subtitle=track_ref({"index": 2}))
+        self.intent_at(5, "cinema-quality", "1080")
+        self.close_at(11)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertFalse(self.playback_commands("sub-add"))
+        for request in self.server.calls("POST", pattern=r"/decision$"):
+            self.assertEqual(request["query"]["audio"], ["1"])
+            self.assertEqual(request["query"]["subtitle"], ["-1"])
+
+    def test_title_changed_sink_restores_mapping_and_zoom_without_reopening(self):
+        self.advertise_quality()
+        self.mpv.props(track_list=[{"type": "video", "selected": True, "dolby-vision-profile": 7}])
+        self.mpv.props(**{"options/dv-brightness": "relative"})
+        self.intent_at(4, "cinema-title", "brightness:absolute")
+        self.intent_at(5, "cinema-title", "zoom:+")
+        self.clock.at(7, lambda: setattr(self.routes, "current", Route("headphones")))
+        self.close_at(12)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(len(self.playback_commands("loadfile")), 1)
+        self.assertEqual(self.saved_choices().values, {"brightness": "absolute", "zoom": 0.1})
+        self.assertEqual(self.playback_commands("set_property", "video-zoom")[-1][2], 0)
+        self.assertTrue(self.chrome()[-1]["output"][0]["selected"])
+
+    def test_title_unavailable_quality_can_be_forgotten_without_a_restart(self):
+        self.advertise_quality()
+        self.saved_choices().save(quality="720")
+        self.intent_at(4, "cinema-quality", "auto")
+        self.close_at(9)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(len(self.playback_commands("loadfile")), 1)
+        self.assertTrue(any(c["quality"]["forget"] for c in self.chrome()))
+        self.assertEqual(self.saved_choices().values, {})
+
+    def test_title_editions_use_local_resume_without_overwriting_main_cut(self):
+        self.advertise_quality()
+        self.server.decision.update(method="direct_play", delivery={
+            "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
+        self.mpv.props(edition_list=[{}, {}])
+        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 1, ["panel"], "speakers")
+        TitleChoices(Path(self.config), key).save(resume=147_000, zoom=0.3)
+        self.intent_at(4, "cinema-title", "edition:1")
+        for when, event in ((5, "file-loaded"), (6, "playback-restart")):
+            self.clock.at(when, lambda event=event: self.mpv.emit({"event": event}))
+        self.close_at(14)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertIn(["seek", 147.0, "absolute+exact"], self.mpv.commands())
+        self.assertEqual(self.saved_choices().values["resume"], 65_000)
+        self.assertEqual(self.chrome()[-1]["edition"], 1)
+        self.assertEqual(self.playback_commands("set_property", "video-zoom")[-1][2], 0.3)
+        self.assertTrue(all(r["body"]["position_ms"] == 65_000
+                            for r in self.server.calls("POST", pattern=r"/progress$")))
+
+    def test_title_picked_tracks_survive_direct_to_hls_quality_change(self):
+        self.advertise_quality()
+        self.server.decision.update(method="direct_play", delivery={
+            "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
+        self.mpv.props(track_list=[{"type": "audio", "id": 3}, {"type": "audio", "id": 7},
+                                   {"type": "sub", "id": 5}, {"type": "sub", "id": 6}])
+        self.intent_at(4, "cinema-title", "audio:3")
+        self.intent_at(5, "cinema-title", "sub:5")
+        self.clock.at(6, lambda: self.server.decision.update(support.transcode_decision()))
+        self.intent_at(7, "cinema-quality", "1080")
+        self.close_at(13)
+        self.assertEqual(self.run_launcher(), 0)
+        request = self.server.calls("POST", pattern=r"/decision$")[-1]["query"]
+        self.assertEqual((request["audio"], request["subtitle"]), (["0"], ["2"]))
+        self.assertEqual(self.server.calls("POST", pattern=r"/hls/sessions$")[-1]["body"]["audio"], 0)
+        self.assertEqual(len(self.playback_commands("sub-add")), 1)
+        self.assertEqual(self.saved_choices().values["subtitle"]["index"], 2)
+
+    def test_title_saved_quality_joins_settled_route_replacement(self):
+        self.advertise_quality()
+        key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 0, ["panel"], "receiver")
+        TitleChoices(Path(self.config), key).save(quality="1080")
+        self.clock.at(4, lambda: setattr(self.routes, "current", Route("receiver", 8)))
+        self.close_at(14)
+        with mock.patch("plurx_player.launcher.scoped_cinema", return_value=True):
+            self.assertEqual(self.run_launcher(), 0)
+        creates = self.server.calls("POST", pattern=r"/hls/sessions$")
+        self.assertEqual(len(creates), 2)
+        self.assertEqual(creates[-1]["body"]["height"], 1080)
+        self.assertEqual(self.saved_choices().values, {})
+
+    def test_title_burned_off_and_reset_commit_only_after_restart(self):
+        self.advertise_quality()
+        self.server.redeem_body.update(subtitle=3)
+        self.saved_choices().save(zoom=0.4)
+        self.intent_at(4, "cinema-title", "sub:-1")
+        self.clock.at(8, lambda: self.assertEqual(self.saved_choices().values["subtitle"], -1))
+        self.intent_at(9, "cinema-title", "reset:all")
+        self.close_at(15)
+        self.assertEqual(self.run_launcher(), 0)
+        creates = self.server.calls("POST", pattern=r"/hls/sessions$")
+        self.assertEqual([r["body"].get("subtitle_burn") for r in creates], [3, None, 3])
+        self.assertEqual(self.saved_choices().values, {})
+        self.assertEqual(self.playback_commands("set_property", "video-zoom")[-1][2], 0)
+
+    def test_title_refused_burn_keeps_captioned_incumbent(self):
+        self.advertise_quality()
+        self.server.redeem_body.update(subtitle=3)
+        self.server.create_status = [200, 422]
+        self.intent_at(4, "cinema-quality", "1080")
+        self.close_at(9)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(len(self.playback_commands("loadfile")), 1)
+        self.assertTrue(self.chrome()[-1]["burned"])
+        self.assertEqual(self.saved_choices().values, {})
+
+    def test_title_mpv_language_variants_defer_to_explicit_picks(self):
+        self.advertise_quality()
+        self.server.redeem_body.update(audio=None, subtitle=None)
+        self.server.decision["audio"] = [{"index": 0, "language": "pt-PT", "default": True},
+                                         {"index": 1, "language": "pt-BR"}]
+        self.server.decision["subtitles"] = [{"index": 2, "language": "zh-Hant", "text": True},
+                                             {"index": 3, "language": "zh-Hans", "text": True}]
+        self.mpv.props(**{"options/alang": ["pt_BR"], "options/slang": ["zh-Hans"]})
+        self.saved_choices().save(subtitle=track_ref({"index": 2, "language": "zh-Hant"}))
+        self.close_at(10)
+        self.assertEqual(self.run_launcher(), 0)
+        query = self.server.calls("POST", pattern=r"/decision$")[-1]["query"]
+        self.assertEqual((query["audio"], query["subtitle"]), (["1"], ["2"]))
 
     def delay_quality_admission(self, **incumbent_props):
         request = Http.request
@@ -305,7 +466,7 @@ class CinemaControls(LauncherCase):
         self.assertEqual(controls[-1]['body']['demand'], 'hold')
         decisions = self.server.calls('POST', pattern=r'/decision$')
         self.assertEqual(decisions[-1]['query']['force'], ['transcode'])
-        self.assertEqual(Preferences(self.config).quality, '1080')
+        self.assertEqual(self.saved_quality(), '1080')
 
     def test_quality_uses_clock_and_pause_at_commit_after_delayed_admission(self):
         self.advertise_quality(); self.server.origins = [60_000, 64_000]
@@ -320,7 +481,7 @@ class CinemaControls(LauncherCase):
         self.assertIn(65_000, progress)
         self.assertEqual(progress[-2:], [70_000, 70_000])
         self.assertEqual(progress, sorted(progress))
-        self.assertEqual(Preferences(self.config).quality, '1080')
+        self.assertEqual(self.saved_quality(), '1080')
 
     def test_quality_refuses_candidate_after_seek_before_its_origin(self):
         self.advertise_quality(); self.server.origins = [60_000, 64_000]
@@ -334,7 +495,7 @@ class CinemaControls(LauncherCase):
         self.assertFalse(self.server.calls('POST', prefix=candidate['control']['url']))
         self.assertEqual(self.chrome()[-1]['quality']['selected'], 'auto')
         self.assertIn('current position', self.chrome()[-1]['error'])
-        self.assertEqual(Preferences(self.config).quality, 'auto')
+        self.assertEqual(self.saved_quality(), 'auto')
         self.assertEqual(self.server.calls('POST', pattern=r'/progress$')[-1]['body']['position_ms'], 62_000)
 
     def test_quality_readmits_rolling_candidate_at_commit_position_beyond_its_end(self):
@@ -358,7 +519,7 @@ class CinemaControls(LauncherCase):
         progress = [r['body']['position_ms'] for r in self.server.calls('POST', pattern=r'/progress$')]
         self.assertIn(70_000, progress)
         self.assertEqual(progress, sorted(progress))
-        self.assertEqual(Preferences(self.config).quality, '1080')
+        self.assertEqual(self.saved_quality(), '1080')
 
     def test_vod_quality_switch_keeps_playing_at_commit_position(self):
         self.advertise_quality(); self.server.origins = [60_000, 64_000]
@@ -369,7 +530,7 @@ class CinemaControls(LauncherCase):
             self.assertEqual(self.run_launcher(), 0)
         self.assertEqual([c[2] for c in self.playback_commands('set_property', 'start')], ['5.000', '8.000'])
         self.assertIs(self.playback_commands('set_property', 'pause')[-1][2], False)
-        self.assertEqual(Preferences(self.config).quality, '1080')
+        self.assertEqual(self.saved_quality(), '1080')
 
     def test_quality_admission_preserves_queued_film_seek_on_vod_success(self):
         self.advertise_quality(); self.server.origins = [60_000, 64_000]
@@ -383,7 +544,7 @@ class CinemaControls(LauncherCase):
         self.assertEqual(self.released_sessions(), [incumbent['session_id'], candidate['session_id']])
         self.assertEqual(self.playback_commands('seek'), [['seek', 2936.5, 'absolute+exact']])
         self.assertEqual(self.server.calls('POST', pattern=r'/progress$')[-1]['body']['position_ms'], 3_000_500)
-        self.assertEqual(Preferences(self.config).quality, '1080')
+        self.assertEqual(self.saved_quality(), '1080')
 
     def test_quality_admission_preserves_paused_film_seek_on_rolling_success(self):
         self.advertise_quality(); self.server.origins = [60_000, 64_000, 3_000_000]
@@ -401,7 +562,7 @@ class CinemaControls(LauncherCase):
                          ['5.000', '6.000', '0.500'])
         self.assertIs(self.playback_commands('set_property', 'pause')[-1][2], True)
         self.assertEqual(self.server.calls('POST', pattern=r'/progress$')[-1]['body']['position_ms'], 3_000_500)
-        self.assertEqual(Preferences(self.config).quality, '1080')
+        self.assertEqual(self.saved_quality(), '1080')
 
     def test_quality_admission_preserves_queued_film_seek_after_rolling_rollback(self):
         self.advertise_quality(); self.server.origins = [60_000, 64_000, 3_000_000]
@@ -425,7 +586,7 @@ class CinemaControls(LauncherCase):
                          ['5.000', '6.000', '10.000', '0.500'])
         self.assertIs(self.playback_commands('set_property', 'pause')[-1][2], True)
         self.assertEqual(self.server.calls('POST', pattern=r'/progress$')[-1]['body']['position_ms'], 3_000_500)
-        self.assertEqual(Preferences(self.config).quality, 'auto')
+        self.assertEqual(self.saved_quality(), 'auto')
 
     def test_refused_or_unadvertised_quality_keeps_existing_media(self):
         self.advertise_quality(); self.server.create_status = [200, 503]
@@ -486,7 +647,7 @@ class CinemaControls(LauncherCase):
         self.mpv.props(skip_restart_on=2)
         self.mpv.props(for_load=2, time_pos=1)
         self.intent_at(6, 'cinema-quality', '1080')
-        self.clock.at(13, lambda: self.assertEqual(Preferences(self.config).quality, 'auto'))
+        self.clock.at(13, lambda: self.assertEqual(self.saved_quality(), 'auto'))
         self.clock.at(14, lambda: self.mpv.emit({'event': 'end-file', 'reason': 'error',
                                                'file_error': 'fixture decode failure'}))
         self.close_at(20)
@@ -513,7 +674,7 @@ class CinemaControls(LauncherCase):
         self.assertEqual(progress, sorted(progress))
         self.assertEqual(self.chrome()[-1]['quality']['selected'], 'auto')
         self.assertIn('restored', self.chrome()[-1]['error'])
-        self.assertEqual(Preferences(self.config).quality, 'auto')
+        self.assertEqual(self.saved_quality(), 'auto')
 
     def test_next_accepts_another_copy_of_the_resolved_successor(self):
         self.advertise_next(); self.server.next_context['file_id'] = FILE_ID+2
