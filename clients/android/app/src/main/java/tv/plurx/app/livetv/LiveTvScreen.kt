@@ -2714,6 +2714,7 @@ internal fun liveTvPlaybackDetails(
     kind = SessionKind.LiveTv,
     title = channel.title,
     phase = player.phase,
+    liveCopiesBothTracks = status?.delivery?.let { it.video_action == "copy" && it.audio_action == "copy" } == true,
     startingElapsedMs = player.startingElapsedMs,
     reasons = picture.reasons,
     clientLoadedSeconds = player.bufferedMs?.takeIf { it >= 0 }?.let { it / 1_000.0 },

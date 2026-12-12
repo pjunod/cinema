@@ -7616,10 +7616,11 @@ test_anchor = "testPreparedFailureDiagnosticExcludesResourceCredentials"
 [[fixes]]
 id = "android.measured-quality-after-switch"
 commits = ["20649359a0eafaca7e9116a0434d2f2d99db23b1"]
-# The redesign draws the player's measured frame as the reading and keeps the
-# session's initial target under a "Planned" heading until the server samples.
+# The redesign draws the player's measured frame (decode_resolution, read from
+# the player's video size) as the Player picture reading; the session's initial
+# target stays in the comparison under a "Planned" heading until sampled.
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
-source_anchor = 'private fun sentHeading(sent: SentStream): String = if (sent.sampled) "Sent" else "Planned"'
+source_anchor = 'val reading = listOfNotNull(v("decode_resolution"), v("dynamic_range")).joinToString(" · ").ifEmpty { null }'
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
 test_anchor = "fun aSwitchedFrameOverridesTheInitialSessionTarget()"
 

@@ -36,12 +36,13 @@ internal enum class InfoMethod(val label: String) {
     ;
 
     companion object {
-        fun of(kind: SessionKind): InfoMethod = when (kind) {
+        fun of(details: PlaybackInfoDetails): InfoMethod = when (details.kind) {
             SessionKind.DirectPlay -> DirectPlay
             SessionKind.DirectStream -> DirectStream
             // A cached transcode is still a transcode; it is never Offline (design §5).
             SessionKind.Transcode, SessionKind.CachedTranscode -> Transcode
-            SessionKind.LiveTv -> Transcode
+            // A Live TV plan that copies both tracks only repackages the channel.
+            SessionKind.LiveTv -> if (details.liveCopiesBothTracks) DirectStream else Transcode
             SessionKind.Offline -> Offline
         }
     }
@@ -107,6 +108,8 @@ internal data class PlaybackInfoDetails(
     val sourceAudioTracks: Int = 0,
     /** The size the attached player presents the picture at; never the panel or viewport. */
     val playerSize: String? = null,
+    /** Live TV only: the server's plan copies both video and audio (`video_action` and `audio_action` are `copy`). */
+    val liveCopiesBothTracks: Boolean = false,
     /** What the player renders (`dolby_vision`, `hdr10`, `hlg`, `sdr`). */
     val renderedRange: String? = null,
     val streamPixelAspect: String? = null,
@@ -186,7 +189,7 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
     }.takeIf { it.isNotEmpty() }?.joinToString(" · ")
     val live = details.live
     fun value(id: String): Pair<String?, String?> = when (id) {
-        "method" -> InfoMethod.of(details.kind).label to null
+        "method" -> InfoMethod.of(details).label to null
         "reason" -> methodReason(details) to null
         "position" -> details.position to null
         "build" -> details.build to null
@@ -512,7 +515,7 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
         add(InfoLine.Topic(InfoPage.Diagnostics, "Diagnostics"))
     }
 
-    val method = InfoMethod.of(kind)
+    val method = InfoMethod.of(details)
     pages += InfoPageContent(InfoPage.Overview, listOf(InfoGroup(null, topicRows)))
     if (pictureGroups.isNotEmpty()) pages += InfoPageContent(InfoPage.Picture, pictureGroups)
     if (audioGroups.isNotEmpty()) pages += InfoPageContent(InfoPage.Audio, audioGroups)
@@ -586,7 +589,8 @@ internal fun methodReason(details: PlaybackInfoDetails): String? {
         SessionKind.DirectPlay -> "The original file is sent as stored."
         SessionKind.DirectStream -> "The file is repackaged for this player; the picture is not re-encoded."
         SessionKind.Offline -> "Playing the copy saved on this device. No server or network is involved."
-        SessionKind.Transcode, SessionKind.CachedTranscode, SessionKind.LiveTv -> null
+        SessionKind.LiveTv -> if (details.liveCopiesBothTracks) "The channel is repackaged for this player; nothing is re-encoded." else null
+        SessionKind.Transcode, SessionKind.CachedTranscode -> null
     }
 }
 

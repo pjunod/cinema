@@ -5,13 +5,23 @@ import org.junit.Test
 import tv.plurx.app.data.Item
 
 class PlaybackInfoTest {
+    private fun method(kind: SessionKind, liveCopiesBothTracks: Boolean = false) =
+        InfoMethod.of(PlaybackInfoDetails(kind = kind, title = "", phase = InfoPhase.Playing, liveCopiesBothTracks = liveCopiesBothTracks)).label
+
     @Test
     fun methodBadgeHasFourWordsAndACachedTranscodeStaysTranscode() {
-        assertEquals("Direct Play", InfoMethod.of(SessionKind.DirectPlay).label)
-        assertEquals("Direct Stream", InfoMethod.of(SessionKind.DirectStream).label)
-        assertEquals("Transcode", InfoMethod.of(SessionKind.Transcode).label)
-        assertEquals("Transcode", InfoMethod.of(SessionKind.CachedTranscode).label)
-        assertEquals("Offline", InfoMethod.of(SessionKind.Offline).label)
+        assertEquals("Direct Play", method(SessionKind.DirectPlay))
+        assertEquals("Direct Stream", method(SessionKind.DirectStream))
+        assertEquals("Transcode", method(SessionKind.Transcode))
+        assertEquals("Transcode", method(SessionKind.CachedTranscode))
+        assertEquals("Offline", method(SessionKind.Offline))
+    }
+
+    /** A Live TV plan that copies both tracks only repackages the channel; any encode is a transcode. */
+    @Test
+    fun liveTvMethodFollowsThePlan() {
+        assertEquals("Transcode", method(SessionKind.LiveTv))
+        assertEquals("Direct Stream", method(SessionKind.LiveTv, liveCopiesBothTracks = true))
     }
 
     @Test
