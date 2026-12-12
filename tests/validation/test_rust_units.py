@@ -1432,7 +1432,8 @@ class RepositoryContractTests(unittest.TestCase):
         baseline = {name: (keys.key(name, False), keys.key(name)) for name in keys.units}
         for path, expected in [
             ("crates/plurxd-playback/src/playback_control.rs", {"plurxd-playback", "plurxd"}),
-            ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd"}),
+            ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd-admission", "plurxd"}),
+            ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd"}),
             ("crates/plurxd/src/http/mod.rs", {"plurxd"}),
         ]:
             with self.subTest(path=path):

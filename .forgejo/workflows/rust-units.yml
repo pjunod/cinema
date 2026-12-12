@@ -490,6 +490,15 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 90
+      - name: Publish the plurxd-admission receipt
+        if: always() && steps.verdict.outputs.key_plurxd_admission != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-admission-${{ steps.verdict.outputs.key_plurxd_admission }}
+          path: target/rust-units/receipts/plurxd-admission/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
       - name: Publish the plurxd-base receipt
         if: always() && steps.verdict.outputs.key_plurxd_base != ''
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4

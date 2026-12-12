@@ -223,3 +223,15 @@ to = "crates/plurxd/src/diagnostics/snapshot_lifecycle_tests.rs"
 [[moves]]
 from = "crates/plurxd/src/playstart.rs"
 to = "crates/plurxd-telemetry/src/playstart.rs"
+
+[[moves]]
+from = "crates/plurxd/src/admission.rs"
+to = "crates/plurxd-admission/src/admission.rs"
+
+[[moves]]
+from = "crates/plurxd/src/admission/playback_trial.rs"
+to = "crates/plurxd-admission/src/admission/playback_trial.rs"
+
+[[moves]]
+from = "crates/plurxd/src/waitpool.rs"
+to = "crates/plurxd-admission/src/waitpool.rs"

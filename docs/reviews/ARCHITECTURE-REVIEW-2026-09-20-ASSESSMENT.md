@@ -81,7 +81,7 @@ an unrun performance experiment has passed.
 5. **A stopped encoder must yield to viewers who arrive later (§2.6).**
    [Encoding::is_waiting](../../crates/plurxd/src/vodencode.rs) describes its
    own wait. It is not a global queue query. The shared pool has
-   [Admissions::live_is_waiting](../../crates/plurxd/src/admission.rs), but a
+   [Admissions::live_is_waiting](../../crates/plurxd-admission/src/admission.rs), but a
    previously stopped producer subsequently yields `Step::Nothing`, not
    another `Step::Stop`, in [prodexec](../../crates/plurxd-base/src/prodexec.rs).
    Add bounded re-evaluation and an explicit stopped-to-release transition;
