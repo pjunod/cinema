@@ -508,6 +508,7 @@ pub struct HiqliteAuthStore {
     watch_fences: Arc<super::watch_fence::WatchWriteFences>,
     pub(super) media_session_projection: Arc<std::sync::atomic::AtomicU8>,
     enhancement_admin_priority_schema: Arc<AtomicBool>,
+    source_service_dispatch: Arc<tokio::sync::OnceCell<bool>>,
     /// Set once this process has seen the committed adaptive attempt tables
     /// (`media_resource_requests`). They are installed by an append-only
     /// migration and never dropped, so a seen table stays installed and
@@ -2655,6 +2656,7 @@ impl HiqliteAuthStore {
         store
             .verify_compatibility(ClusterCompatibility::CURRENT)
             .await?;
+        store.require_background_job_dispatch().await?;
         Ok(store)
     }
 
@@ -5630,7 +5632,7 @@ impl HiqliteAuthStore {
         Ok(true)
     }
 
-    pub(crate) async fn require_background_job_dispatch(&self) -> Result<(), StoreError> {
+    async fn require_background_job_dispatch(&self) -> Result<(), StoreError> {
         if self.background_job_dispatch_installed().await? {
             return Ok(());
         }
@@ -6320,6 +6322,21 @@ impl HiqliteAuthStore {
                 "source lease schema marker does not match catalogue".into(),
             )),
         }
+    }
+
+    pub(super) async fn source_service_uses_family_commands(&self) -> Result<bool, StoreError> {
+        // Expanded leases still use legacy custody refresh and offline
+        // readmission on the old bus. The contract can only move forward,
+        // and the legacy route remains valid if another voter contracts
+        // after this handle checks.
+        self.source_service_dispatch
+            .get_or_try_init(|| async {
+                self.source_leases_schema_version()
+                    .await
+                    .map(|generation| generation == Some(3))
+            })
+            .await
+            .copied()
     }
 
     async fn install_source_lease_ai_authority(
@@ -8208,6 +8225,7 @@ impl HiqliteAuthStore {
             watch_fences: Arc::new(super::watch_fence::WatchWriteFences::default()),
             media_session_projection: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             enhancement_admin_priority_schema: Arc::new(AtomicBool::new(false)),
+            source_service_dispatch: Arc::new(tokio::sync::OnceCell::new()),
             adaptive_attempt_tables_seen: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "hiqlite-contract-tests")]
             insertion_seam: Default::default(),

@@ -3894,11 +3894,7 @@ async fn open_store_for_role(
 ) -> Result<HiqliteAuthStore, StoreError> {
     match role {
         ClusterRole::Voter => HiqliteAuthStore::open_or_migrate(client, telemetry).await,
-        ClusterRole::Learner => {
-            let store = HiqliteAuthStore::open(client, telemetry).await?;
-            store.require_background_job_dispatch().await?;
-            Ok(store)
-        }
+        ClusterRole::Learner => HiqliteAuthStore::open(client, telemetry).await,
     }
 }
 

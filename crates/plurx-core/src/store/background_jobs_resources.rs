@@ -3605,8 +3605,9 @@ async fn claim_background_service_inner<T: QueueSql>(
     // Revalidate and reduce a replay in the same transaction as allocation.
     // A pre-pressure unlimited receipt becomes finite under the SAME identity;
     // its local spend ledger therefore cannot be reset by a resumed reader.
+    let command_table = store.source_service_command_table().await?;
     let sql = format!(
-        r#"INSERT INTO background_job_source_commands(id,operation,request_json,result_json)
+        r#"INSERT INTO {command_table}(id,operation,request_json,result_json)
       WITH custody AS ({custody}),
       prior AS (SELECT * FROM background_source_service_grants WHERE owner_key=json_extract($1,'$.owner_key') AND epoch_id=json_extract($1,'$.epoch_id')),
       resource_set AS (SELECT CASE WHEN EXISTS(SELECT 1 FROM source_lease_permissions fg WHERE fg.resource_key='source_io'

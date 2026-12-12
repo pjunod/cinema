@@ -4528,6 +4528,9 @@ pub(super) trait QueueSql: Send + Sync {
     async fn enhancement_admin_priority_schema_ready(&self) -> Result<bool, StoreError> {
         Ok(true)
     }
+    async fn source_service_command_table(&self) -> Result<&'static str, StoreError> {
+        Ok("background_job_source_commands")
+    }
     async fn queue_transaction(&self, statements: Vec<(String, String)>) -> Result<(), StoreError>;
     async fn queue_sql(
         &self,
