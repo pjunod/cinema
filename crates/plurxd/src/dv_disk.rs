@@ -101,7 +101,7 @@ pub struct DvDiskTools {
 impl DvDiskTools {
     pub fn from_environment() -> Self {
         Self {
-            ffmpeg: crate::ffmpeg::ffmpeg_bin(),
+            ffmpeg: crate::media_tools::ffmpeg_bin(),
             dovi_tool: tool_from_env("PLURX_DOVI_TOOL", "dovi_tool"),
             mkvmerge: tool_from_env("PLURX_MKVMERGE", "mkvmerge"),
         }
@@ -1659,7 +1659,7 @@ async fn probe_bound(
     loss: &CancellationToken,
 ) -> Result<ProbeResult, String> {
     probe_bound_with(
-        &crate::ffmpeg::ffprobe_bin(),
+        &crate::media_tools::ffprobe_bin(),
         media,
         display_path,
         role,
@@ -1781,7 +1781,7 @@ async fn probe_bound(
         .await;
     let path = plurx_core::fs_secure::std_file_path(&held)
         .map_err(|error| format!("resolving held Windows media for {role}: {error}"))?;
-    let mut command = tokio::process::Command::new(crate::ffmpeg::ffprobe_bin());
+    let mut command = tokio::process::Command::new(crate::media_tools::ffprobe_bin());
     command
         .args([
             "-v",

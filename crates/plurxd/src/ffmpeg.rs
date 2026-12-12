@@ -57,15 +57,7 @@ fn resolve_bin(override_value: Option<String>, fallback: &str) -> String {
     plurx_core::process::resolve_media_tool(override_value, fallback, None)
 }
 
-/// ffmpeg binary, overridable via `PLURX_FFMPEG` (jellyfin-ffmpeg / pinned path).
-pub fn ffmpeg_bin() -> String {
-    plurx_core::process::media_tool_bin("ffmpeg", std::env::var("PLURX_FFMPEG").ok())
-}
-
-/// ffprobe binary, overridable via `PLURX_FFPROBE` (jellyfin-ffmpeg / pinned).
-pub fn ffprobe_bin() -> String {
-    plurx_core::process::media_tool_bin("ffprobe", std::env::var("PLURX_FFPROBE").ok())
-}
+pub use crate::media_tools::{ffmpeg_bin, ffprobe_bin};
 
 /// Dedicated self-contained parser for descriptor-bound local source facts.
 /// General scanning keeps its configured FFprobe and codec/network behavior.

@@ -486,14 +486,14 @@ async fn text_source_case(
     let bin = plurx_core::testfixtures::ffmpeg();
     let bare = run_ffmpeg(
         &bin,
-        &crate::fragindex::index_argv(&file, VIDEO, Some(&input), None),
+        &index_argv(&file, VIDEO, Some(&input), None),
         dir.path(),
     )
     .await
     .expect("bare pass");
     let riding = run_ffmpeg(
         &bin,
-        &crate::fragindex::index_argv(&file, VIDEO, Some(&input), Some(&plan)),
+        &index_argv(&file, VIDEO, Some(&input), Some(&plan)),
         dir.path(),
     )
     .await
@@ -953,8 +953,8 @@ fn the_pipeline_digest_is_identical_with_and_without_the_ride_along() {
     plan.kinds.insert(1, ProbedKind::TextStyled);
 
     let hashed = plurx_core::transcode::copy_index_pipe_args(&file, VIDEO);
-    let without = crate::fragindex::index_argv(&file, VIDEO, None, None);
-    let with = crate::fragindex::index_argv(&file, VIDEO, None, Some(&plan));
+    let without = index_argv(&file, VIDEO, None, None);
+    let with = index_argv(&file, VIDEO, None, Some(&plan));
     assert_eq!(without, hashed);
     assert_eq!(
         &with[..hashed.len()],
@@ -1110,14 +1110,14 @@ async fn a_corrupted_track_is_malformed_and_the_index_is_untouched() {
     let bin = plurx_core::testfixtures::ffmpeg();
     let without = run_ffmpeg(
         &bin,
-        &crate::fragindex::index_argv(&fixture.file, VIDEO, Some(&input), None),
+        &index_argv(&fixture.file, VIDEO, Some(&input), None),
         cache.path(),
     )
     .await
     .expect("baseline");
     let with = run_ffmpeg(
         &bin,
-        &crate::fragindex::index_argv(&fixture.file, VIDEO, Some(&input), Some(&plan)),
+        &index_argv(&fixture.file, VIDEO, Some(&input), Some(&plan)),
         cache.path(),
     )
     .await

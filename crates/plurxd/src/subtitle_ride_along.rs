@@ -44,6 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use plurx_core::store::{AnalysisRequest, Store, SubtitleSourcePublication};
+use plurx_core::{domain::MediaFile, transcode};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
@@ -52,6 +53,43 @@ use crate::subtitle_source::{
     RepresentationOrigin, SourceStamp, TrackEntry, TrackKind, Verdict, MANIFEST_NAME,
     MANIFEST_VERSION, MAX_TRACK_BYTES,
 };
+
+/// The whole argv of an index pass.
+///
+/// The ride-along's output is appended **after** `pipe:1`, never inside
+/// `copy_index_pipe_args*`: `fragment_index_cluster::pipeline_digest_for_transform`
+/// hashes that function's argv into every cluster cache key, so a subtitle
+/// output there would give every file with a PGS track a new key — and a
+/// second index — for bytes that did not change. The startup self-test runs
+/// exactly this argv.
+fn index_argv(
+    file: &MediaFile,
+    video: transcode::CopyVideoOptions,
+    input: Option<&str>,
+    ride_along: Option<&RideAlongPlan>,
+) -> Vec<String> {
+    shared_index_argv(file, &[video], input, ride_along)
+}
+
+/// [`index_argv`] for several identities read once: the ride-along follows
+/// the last output block, so the tracks are kept once per pass.
+pub(crate) fn shared_index_argv(
+    file: &MediaFile,
+    videos: &[transcode::CopyVideoOptions],
+    input: Option<&str>,
+    ride_along: Option<&RideAlongPlan>,
+) -> Vec<String> {
+    let mut args = match input {
+        Some(path) => transcode::copy_index_shared_args_with_input(file, path, videos),
+        None => {
+            transcode::copy_index_shared_args_with_input(file, &file.path.to_string_lossy(), videos)
+        }
+    };
+    if let Some(plan) = ride_along {
+        args.extend(plan.args());
+    }
+    args
+}
 
 /// The codec name the probe reports for a PGS track, for the tests' probes.
 /// Production code classifies through `plurx_core::tracks::subtitle_kind`.
@@ -2823,8 +2861,8 @@ pub(crate) async fn run_self_test(
         .map_err(|error| format!("creating the self-test stage: {error}"))?;
     let video = plurx_core::transcode::CopyVideoOptions::new(false, false);
     let input = source.to_string_lossy().into_owned();
-    let baseline_args = crate::fragindex::index_argv(&file, video, Some(&input), None);
-    let riding_args = crate::fragindex::index_argv(&file, video, Some(&input), Some(&plan));
+    let baseline_args = index_argv(&file, video, Some(&input), None);
+    let riding_args = index_argv(&file, video, Some(&input), Some(&plan));
 
     let baseline = run_ffmpeg(bin, &baseline_args, runtime_cache).await?;
     if !baseline.status_ok {
