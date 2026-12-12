@@ -182,6 +182,50 @@ impl NodeResourceRuntime {
             return Err(OperationError::State);
         }
         let full = bootstrap.frozen_inventory()?;
+        if let Some(binding) = finite.command.indexed_binding() {
+            use v2::scratch::indexed_recovery::IndexedRecoveryMetadata;
+
+            let task = planned
+                .iter()
+                .find_map(|member| match member {
+                    v2::MemberPlan::VodOutputTaskV1 { slot, task }
+                        if slot.member_id.uuid() == finite.task_member =>
+                    {
+                        Some(task)
+                    }
+                    _ => None,
+                })
+                .ok_or(OperationError::State)?;
+            let media_members = planned
+                .iter()
+                .filter(|member| {
+                    matches!(
+                        member,
+                        v2::MemberPlan::SourceV1 { source, .. }
+                            if source.source_association == task.source_association
+                    )
+                })
+                .count();
+            let indexed = IndexedRecoveryMetadata::from_frozen(
+                plan.generation_epoch,
+                &plan.outputs,
+                &task.source_association,
+                media_members,
+                full.files
+                    .iter()
+                    .map(|file| (file.published, file.logical_len)),
+            )
+            .ok_or(OperationError::State)?;
+            let writer = process.writer();
+            if !indexed.matches(&task.source_association, binding)
+                || !writer.completed_output
+                || writer.produced_through != Some(0)
+                || writer.outcome
+                    != crate::adaptive_resources::runtime::finite_vod::FiniteWriterOutcome::Ran
+            {
+                return Err(OperationError::State);
+            }
+        }
         if matches!(
             plan.outputs.naming,
             v2::scratch::OutputNamingV1::StaticArtifactV1 { .. }

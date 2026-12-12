@@ -2216,12 +2216,23 @@ impl NodeResourceRuntime {
                 || collector.is_some()
                 || static_artifact
                 || start_entry != 0
+                || request.segment_count != 1
             {
                 return Err(invalid());
             }
             #[cfg(target_os = "linux")]
-            if request.native_plan.is_none() {
-                return Err(invalid());
+            {
+                if request.native_plan.is_none() {
+                    return Err(invalid());
+                }
+                self.require_no_recovered_output_conflict(&request.rendition_id)
+                    .map_err(|_| {
+                        OperationError::BeforeReservation(
+                            super::operations::PreReservationRefusal::Admission(
+                                crate::adaptive_resources::AdmissionRefusal::InsufficientEvidence,
+                            ),
+                        )
+                    })?;
             }
         }
         if !cfg!(target_os = "linux")

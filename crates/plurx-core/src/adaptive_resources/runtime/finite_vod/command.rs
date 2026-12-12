@@ -249,6 +249,11 @@ impl SoftwareAvcCommand {
                 "finite indexed AVC source identity differs from scanner",
             ));
         }
+        if engine.package_binding.is_some() {
+            return Err(invalid(
+                "finite indexed AVC requires an ordinary loader snapshot",
+            ));
+        }
         let video = transcode::CopyVideoOptions::new(false, false);
         let index_source = segplan::SourceIdentity::new(
             source_version.size,
@@ -270,9 +275,22 @@ impl SoftwareAvcCommand {
         }
         copy.native_engine = Some(Arc::new(engine));
         let mut hash = Sha256::new();
-        hash.update(b"plurx-finite-indexed-avc-v1");
+        hash.update(b"plurx-finite-indexed-avc-v2");
         hash.update(copy.executable().sha256());
+        hash.update(copy.executable().source_identity().render_s1());
         hash.update(source_version.render_s1());
+        let snapshot = copy
+            .native_engine
+            .as_ref()
+            .expect("compiled indexed engine");
+        hash.update((snapshot.native_objects().len() as u64).to_le_bytes());
+        for (path, version) in snapshot.native_objects() {
+            let path = path.as_os_str().as_encoded_bytes();
+            hash.update((path.len() as u64).to_le_bytes());
+            hash.update(path);
+            hash.update((version.len() as u64).to_le_bytes());
+            hash.update(version.as_bytes());
+        }
         for arg in copy.args() {
             hash.update((arg.len() as u64).to_le_bytes());
             hash.update(arg.as_bytes());
@@ -289,7 +307,7 @@ impl SoftwareAvcCommand {
         Ok(command)
     }
 
-    pub(super) fn indexed_binding(&self) -> Option<[u8; 32]> {
+    pub(in crate::adaptive_resources::runtime) fn indexed_binding(&self) -> Option<[u8; 32]> {
         match &self.mode {
             CommandMode::Encoded(_) => None,
             #[cfg(target_os = "linux")]

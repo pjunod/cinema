@@ -779,6 +779,47 @@ impl NodeResourceRuntime {
         )))
     }
 
+    /// A different still-charged recovery owner at the same immutable
+    /// directory blocks a fresh indexed build. The startup
+    /// snapshot itself never authorizes replacing or removing this path.
+    pub(super) fn require_no_recovered_output_conflict(
+        &self,
+        rendition_id: &str,
+    ) -> Result<(), RuntimeOpenError> {
+        use crate::resource_custody::ObligationInventory;
+
+        let root = self
+            .rendition_root
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .ok_or_else(unavailable)?;
+        let (child, _) = super::finite_vod::finite_directory_path(root, rendition_id)
+            .map_err(|_| unavailable())?;
+        let state = self.ledger.inner.lock().map_err(|_| unavailable())?;
+        for obligation in &self.recovered.obligations {
+            let protects_child = match &obligation.inventory {
+                ObligationInventory::LegacyV1 { manifest, .. } => manifest
+                    .members
+                    .iter()
+                    .any(|member| member.protected_paths.iter().any(|path| path == &child)),
+                ObligationInventory::TypedV2 { manifest, .. } => manifest
+                    .members
+                    .iter()
+                    .any(|member| member.protected_paths().iter().any(|path| path == &child)),
+            };
+            if protects_child {
+                let binding = self
+                    .recovered_bindings
+                    .get(&obligation.obligation_id)
+                    .ok_or_else(unavailable)?;
+                if state.entries.contains_key(&binding.reservation) {
+                    return Err(unavailable());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The known terminal close has no remaining use for its one internal
     /// adoption selector. Drop its native/import metadata and preparation
     /// alias before the finite terminal consumes the original bundle.
