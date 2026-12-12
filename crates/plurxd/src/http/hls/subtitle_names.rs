@@ -1,40 +1,9 @@
 use super::*;
 
-/// The human half of a rendition's `NAME`. Display names are a presentation
-/// concern, so they live here rather than in core — but the set is kept in
-/// step with the alias table `language_tag` reads, so a language that matches
-/// never renders as a bare three-letter code.
+/// The human half of a rendition's `NAME`; one table in core, shared with
+/// the audio renditions the split master names there.
 pub(crate) fn language_name(raw: Option<&str>) -> &str {
-    match language_tag(raw) {
-        "en" => "English",
-        "it" => "Italian",
-        "ja" => "Japanese",
-        "es" => "Spanish",
-        "fr" => "French",
-        "de" => "German",
-        "pt" => "Portuguese",
-        "ko" => "Korean",
-        "zh" => "Chinese",
-        "ru" => "Russian",
-        "hi" => "Hindi",
-        "ar" => "Arabic",
-        "nl" => "Dutch",
-        "sv" => "Swedish",
-        "pl" => "Polish",
-        "no" => "Norwegian",
-        "da" => "Danish",
-        "fi" => "Finnish",
-        "tr" => "Turkish",
-        "th" => "Thai",
-        "vi" => "Vietnamese",
-        "uk" => "Ukrainian",
-        "cs" => "Czech",
-        "el" => "Greek",
-        "he" => "Hebrew",
-        "hu" => "Hungarian",
-        "ro" => "Romanian",
-        other => other,
-    }
+    plurx_core::tracks::language_name(raw)
 }
 
 pub(crate) fn playback_subtitle_title(file: &MediaFile, index: usize) -> Option<&str> {

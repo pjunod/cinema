@@ -376,6 +376,62 @@ pub(crate) struct LiveDeliveryPlan {
     pub(crate) max_bitrate_bps: Option<u64>,
 }
 
+impl LiveDeliveryPlan {
+    /// The shared description of what this session sends
+    /// ([`plurx_core::playback::sent_stream`]). Every value is this plan's.
+    ///
+    /// A copied track is stated as a copy and nothing more: the plan's copied
+    /// dimensions, depth, range and channel count are the source's own, so
+    /// repeating them would pass source metadata off as output. An encoded
+    /// track's channel count is a ceiling the encoder may lower once it sees
+    /// the first decoded frame, so it is not reported as the sent value, and
+    /// an encode's dynamic range is not a value this plan decides here.
+    pub(crate) fn sent_stream(
+        &self,
+        session_id: &str,
+    ) -> plurx_core::playback::sent_stream::SentStream {
+        use plurx_core::playback::sent_stream::{
+            Packaging, Reading, SentAudio, SentContainer, SentFrameRate, SentSessionKind,
+            SentStream, SentVideo, TrackAction,
+        };
+        let mut sent = SentStream::new(SentSessionKind::LiveTv, session_id, Packaging::Hls);
+        sent.container = Some(Reading::planned(match self.packaging {
+            LivePackaging::Mpegts => SentContainer::Mpegts,
+            LivePackaging::Fmp4 => SentContainer::Fmp4,
+        }));
+        sent.video = Some(match self.video_action {
+            LiveTrackAction::Copy => SentVideo::action(Reading::planned(TrackAction::Copy)),
+            LiveTrackAction::Encode => SentVideo {
+                codec: Some(self.output.video_codec.as_str())
+                    .filter(|codec| !codec.is_empty())
+                    .map(|codec| Reading::planned(codec.to_owned())),
+                width: (self.output.width > 0)
+                    .then(|| Reading::planned(u32::from(self.output.width))),
+                height: (self.output.height > 0)
+                    .then(|| Reading::planned(u32::from(self.output.height))),
+                frame_rate: self
+                    .output
+                    .frame_rate
+                    .and_then(|rate| SentFrameRate::new(rate.num, rate.den))
+                    .map(Reading::planned),
+                ..SentVideo::action(Reading::planned(TrackAction::Encode))
+            },
+        });
+        let mut audio = match self.audio_action {
+            LiveTrackAction::Copy => SentAudio::action(Reading::planned(TrackAction::Copy)),
+            LiveTrackAction::Encode => SentAudio {
+                codec: Some(self.output.audio_codec.as_str())
+                    .filter(|codec| !codec.is_empty())
+                    .map(|codec| Reading::planned(codec.to_owned())),
+                ..SentAudio::action(Reading::planned(TrackAction::Encode))
+            },
+        };
+        audio.set_track(Some(i64::from(self.audio_track)), |_| None);
+        sent.audio = Some(audio);
+        sent
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct LiveQualityPolicy {
     pub(crate) max_height: Option<u16>,
@@ -1103,6 +1159,82 @@ pub(crate) fn resolve_live_delivery(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn planned_output(
+        video_action: LiveTrackAction,
+        audio_action: LiveTrackAction,
+    ) -> LiveDeliveryPlan {
+        LiveDeliveryPlan {
+            source: source(),
+            output: LiveDeliveryOutput {
+                container: "mpegts".into(),
+                video_codec: "h264".into(),
+                audio_codec: "aac".into(),
+                width: 1280,
+                height: 720,
+                bit_depth: Some(10),
+                frame_rate: Some(LiveRational {
+                    num: 60000,
+                    den: 1001,
+                }),
+                hdr: Some("pq".into()),
+                audio_channels: 6,
+            },
+            video_action,
+            audio_action,
+            audio_track: 1,
+            packaging: LivePackaging::Mpegts,
+            reasons: Vec::new(),
+            deinterlace: false,
+            deinterlace_output: None,
+            max_bitrate_bps: Some(8_000_000),
+        }
+    }
+
+    #[test]
+    fn live_sent_stream_reports_the_encode_plan_and_never_the_copied_source() {
+        use plurx_core::playback::sent_stream::{
+            Reading, SentContainer, SentFrameRate, SentSessionKind, TrackAction,
+        };
+        let encoded =
+            planned_output(LiveTrackAction::Encode, LiveTrackAction::Encode).sent_stream("cap-1");
+        assert!(encoded.describes(SentSessionKind::LiveTv, "cap-1"));
+        assert_eq!(
+            encoded.container,
+            Some(Reading::planned(SentContainer::Mpegts))
+        );
+        let video = encoded.video.expect("video");
+        assert_eq!(video.action, Reading::planned(TrackAction::Encode));
+        assert_eq!(video.width, Some(Reading::planned(1280)));
+        assert_eq!(video.height, Some(Reading::planned(720)));
+        assert_eq!(
+            video.frame_rate,
+            SentFrameRate::new(60000, 1001).map(Reading::planned)
+        );
+        // Neither the bitrate ceiling nor an undecided range is a sent value.
+        assert_eq!(video.bitrate_bps, None);
+        assert_eq!(video.dynamic_range, None);
+        let audio = encoded.audio.expect("audio");
+        assert_eq!(audio.codec, Some(Reading::planned("aac".to_owned())));
+        // The encoder may lower the planned channel ceiling.
+        assert_eq!(audio.channels, None);
+        assert_eq!(audio.source_index, Some(Reading::planned(1)));
+
+        let copied =
+            planned_output(LiveTrackAction::Copy, LiveTrackAction::Copy).sent_stream("cap-1");
+        let json = serde_json::to_value(&copied).expect("serialize");
+        assert_eq!(
+            json["video"],
+            serde_json::json!({"action": {"value": "copy", "basis": "planned"}})
+        );
+        assert_eq!(
+            json["audio"],
+            serde_json::json!({
+                "action": {"value": "copy", "basis": "planned"},
+                "source_index": {"value": 1, "basis": "planned"},
+            })
+        );
+    }
 
     fn source() -> LiveSourceFacts {
         LiveSourceFacts {

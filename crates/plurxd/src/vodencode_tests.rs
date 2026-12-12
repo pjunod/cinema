@@ -750,6 +750,70 @@ async fn playback_info_stream_format_copy_does_not_relabel_source_hdr_as_output(
     assert!(json["tone_map_peak_nits"].is_null());
 }
 
+/// The shared sent-stream description (playback info §6 item 9) is keyed to
+/// the session and rendition, reports an encode's plan as planned values, and
+/// states a copy without repeating the source's size or range.
+#[tokio::test]
+async fn sent_stream_is_keyed_to_the_session_and_never_relabels_source_values() {
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let (file, encoding) = encoded_fixture(base.path()).await;
+    let mut encoded = synthetic_rendition(base.path()).await;
+    let live = Arc::get_mut(&mut encoded).expect("unshared rendition");
+    live.recipe.file = file;
+    live.recipe.encoding = Some(Arc::clone(&encoding));
+    insert_control_session(&serve, "sent-encode", encoded.clone(), Instant::now()).await;
+    let json = serde_json::to_value(serve.status("sent-encode").await.expect("status"))
+        .expect("status JSON");
+    let sent = &json["sent_stream"];
+    assert_eq!(
+        sent["session"],
+        serde_json::json!({"kind": "hls", "id": "sent-encode"})
+    );
+    assert_eq!(sent["rendition"], encoded.key);
+    assert_eq!(
+        sent["packaging"],
+        serde_json::json!({"value": "hls", "basis": "planned"})
+    );
+    assert_eq!(
+        sent["container"],
+        serde_json::json!({"value": "fmp4", "basis": "planned"})
+    );
+    let planned = |value: serde_json::Value| serde_json::json!({"value": value, "basis": "planned"});
+    assert_eq!(sent["video"]["action"], planned("encode".into()));
+    assert_eq!(sent["video"]["codec"], planned("h264".into()));
+    assert_eq!(sent["video"]["width"], planned(256.into()));
+    assert_eq!(sent["video"]["height"], planned(144.into()));
+    assert_eq!(sent["video"]["dynamic_range"], planned("sdr".into()));
+    assert_eq!(
+        sent["video"]["frame_rate"]["value"],
+        serde_json::json!({
+            "numerator": encoding.grid.numerator,
+            "denominator": encoding.grid.denominator,
+        })
+    );
+
+    let mut copied = synthetic_rendition(base.path()).await;
+    let live = Arc::get_mut(&mut copied).expect("unshared rendition");
+    live.recipe.file.video_codec = Some("hevc".into());
+    live.recipe.file.width = Some(3840);
+    live.recipe.file.height = Some(2160);
+    live.recipe.file.hdr = Some("dolby_vision".into());
+    insert_control_session(&serve, "sent-copy", copied, Instant::now()).await;
+    let json = serde_json::to_value(serve.status("sent-copy").await.expect("status"))
+        .expect("status JSON");
+    assert_eq!(
+        json["sent_stream"]["session"],
+        serde_json::json!({"kind": "hls", "id": "sent-copy"})
+    );
+    // The copy is the fact; the source's size and range are not output
+    // values, so no key carries them.
+    assert_eq!(
+        json["sent_stream"]["video"],
+        serde_json::json!({"action": {"value": "copy", "basis": "planned"}})
+    );
+}
+
 async fn fetched_bytes(serve: &Arc<VodServe>, session: &str, name: &str) -> Vec<u8> {
     let mut ready = fetch(serve, session, name).await;
     let read = ready

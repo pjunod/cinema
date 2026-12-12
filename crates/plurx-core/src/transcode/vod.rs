@@ -3871,7 +3871,7 @@ mod tests {
         assert_eq!(master.matches("#EXT-X-MEDIA:TYPE=AUDIO").count(), 1);
         assert_eq!(master.matches("AUDIO=\"audio\"").count(), 2);
         assert_eq!(master.matches("VIDEO-RANGE=SDR").count(), 2);
-        assert!(master.contains("NAME=\"eng\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\""));
+        assert!(master.contains("NAME=\"English · AAC 2.0\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\""));
         assert!(master.contains("BANDWIDTH=4192000,AVERAGE-BANDWIDTH=3160000"));
         assert!(master.contains("BANDWIDTH=8192000,AVERAGE-BANDWIDTH=6160000"));
         assert!(master.contains("FRAME-RATE=23.976,CODECS=\"avc1.640032,mp4a.40.2\""));
@@ -4140,8 +4140,8 @@ mod tests {
         let master = family.master_playlist(&video, &audio, 1).expect("master");
         let expected = format!(
             "#EXTM3U\n#EXT-X-VERSION:7\n\
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\",URI=\"audio/{d}/index.m3u8\"\n\
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Francais\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a2\",URI=\"audio/{f}/index.m3u8\"\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English · AAC 2.0\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\",URI=\"audio/{d}/index.m3u8\"\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"French · Francais · AAC 2.0\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a2\",URI=\"audio/{f}/index.m3u8\"\n\
 #EXT-X-STREAM-INF:BANDWIDTH=8250000,AVERAGE-BANDWIDTH=6160000,RESOLUTION=1920x1080,FRAME-RATE=23.976,CODECS=\"avc1.640028,mp4a.40.2\",VIDEO-RANGE=SDR,AUDIO=\"audio\"\n\
 video/{a}/index.m3u8\n",
             d = "d".repeat(64),
@@ -4171,8 +4171,8 @@ video/{a}/index.m3u8\n",
                 .replace("DEFAULT=NO", "DEFAULT=_")
         };
         assert_eq!(strip(&eng), strip(&fre));
-        assert!(eng.contains("NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES"));
-        assert!(fre.contains("NAME=\"Francais\",LANGUAGE=\"fr\",DEFAULT=YES"));
+        assert!(eng.contains("NAME=\"English · AAC 2.0\",LANGUAGE=\"en\",DEFAULT=YES"));
+        assert!(fre.contains("NAME=\"French · Francais · AAC 2.0\",LANGUAGE=\"fr\",DEFAULT=YES"));
         let other = VodSplitCopyFamily::new(
             split_video(),
             family.soundtracks().iter().rev().cloned().collect(),
@@ -4254,8 +4254,9 @@ video/{a}/index.m3u8\n",
         .expect("family");
         let (video, audio) = split_budgets();
         let master = family.master_playlist(&video, &audio, 1).expect("master");
-        assert!(master.contains("NAME=\"Say 'hi'  now\",LANGUAGE=\"eng-US\",DEFAULT=YES"));
-        assert!(master.contains("NAME=\"Plain\",DEFAULT=NO"));
+        assert!(master
+            .contains("NAME=\"eng-US · Say 'hi'  now · AAC 2.0\",LANGUAGE=\"eng-US\",DEFAULT=YES"));
+        assert!(master.contains("NAME=\"Plain · AAC 2.0\",DEFAULT=NO"));
         assert!(!master.contains("LANGUAGE=\"\""));
         assert_eq!(master.lines().count(), 6);
     }
