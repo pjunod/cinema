@@ -99,7 +99,7 @@ Verified baseline anchors; recheck at implementation time:
 
 | Anchor | Existing contract to preserve |
 |---|---|
-| [admission.rs](../../crates/plurxd-admission/src/admission.rs): `try_admit_bundles_claiming` | Atomic all-or-none ownership, priority and family claims |
+| [admission.rs](../../crates/plurxd-admission/src/admission.rs): `try_admit_bundles_claiming` | Atomic ownership, priority and family claims |
 | [vodencode.rs](../../crates/plurxd/src/vodencode.rs): `try_admit_frozen_bundle`, `admit_frozen_preparation` | Frozen recipe and preparation credit are bound to admitted execution |
 | Same file: `ActiveProductionWindow`, `CandidateProductionProofs` | Contiguous actual production; startup excluded; holds/retries reset evidence; exact recipe and live parent identity; bounded recent observations |
 | [prodrun.rs](../../crates/plurxd/src/prodrun.rs): `ConfirmedProducerReap` | Admission survives until physical child/descendant cleanup and writer settlement |
