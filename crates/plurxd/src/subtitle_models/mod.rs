@@ -4,6 +4,7 @@ pub(crate) mod artifacts;
 pub(crate) mod config;
 pub(crate) mod self_install;
 
+#[cfg(test)]
 use crate::state::AppState;
 use artifacts::CatalogModel;
 use plurx_core::{
@@ -12,7 +13,9 @@ use plurx_core::{
     store::background_jobs_transcription::ModelAction,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -151,6 +154,19 @@ impl Runtime {
             .filter(|(when, _)| when.elapsed() <= OBSERVATION_TTL)
             .map(|(_, value)| value.clone())
     }
+    pub(crate) async fn cached_workers(&self) -> Option<Vec<Value>> {
+        self.peers
+            .read()
+            .await
+            .as_ref()
+            .filter(|(when, _)| when.elapsed() < Duration::from_secs(5))
+            .map(|(_, rows)| rows.clone())
+    }
+
+    pub(crate) async fn cache_workers(&self, rows: &[Value]) {
+        *self.peers.write().await = Some((Instant::now(), rows.to_vec()));
+    }
+
     async fn record_wait(&self, id: &str, reason: &str) {
         let mut rows = self.waits.write().await;
         rows.retain(|_, (when, _)| when.elapsed() <= OBSERVATION_TTL);
@@ -161,9 +177,6 @@ impl Runtime {
     }
 }
 
-fn unknown_worker(node_id: &str, label: &str) -> Value {
-    json!({"node_id":node_id,"label":label,"eligible":false,"observed_at_ms":null,"expires_at_ms":null,"engine":null,"models":catalog().models.iter().map(|model|json!({"model_id":model.id,"status":"unknown","verified_at_ms":null,"reason":"worker_observation_unavailable"})).collect::<Vec<_>>()})
-}
 #[cfg(test)]
 pub(crate) fn spoken_language_tag(tag: Option<&str>) -> Option<String> {
     let tag = tag?.trim();
@@ -185,119 +198,6 @@ pub(crate) struct OwnerAvailability {
     pub(crate) observed_at_ms: i64,
 }
 
-pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, StoreError> {
-    if let Some((when, rows)) = state.subtitle_models.peers.read().await.as_ref() {
-        if when.elapsed() < Duration::from_secs(5) {
-            return Ok(rows.clone());
-        }
-    }
-    // Existing peer transport supplies bounded signed responses and fanout.
-    let mut rows = Vec::new();
-    rows.push(
-        state
-            .subtitle_models
-            .local_observation()
-            .await
-            .map(|v| json!(v))
-            .unwrap_or_else(|| unknown_worker(&state.node_id, &state.server_name)),
-    );
-    if let Ok(outcomes) = state.peer_activity.snapshots().await {
-        for (node_id, outcome) in outcomes.iter().take(255) {
-            if node_id == &state.node_id {
-                continue;
-            }
-            let value = outcome.subtitle_worker().cloned();
-            rows.push(
-                value
-                    .filter(|v| {
-                        v.node_id == *node_id
-                            && v.expires_at_ms > crate::clock::clock_ms()
-                            && v.observed_at_ms <= crate::clock::clock_ms().saturating_add(5000)
-                            && v.models.len() <= 5
-                            && v.waits.len() <= 32
-                            && v.requirements.as_ref().is_none_or(|rows| {
-                                rows.len() <= 4
-                                    && rows.iter().all(self_install::Requirement::bounded)
-                            })
-                    })
-                    .map(|v| json!(v))
-                    .unwrap_or_else(|| unknown_worker(node_id, "Unavailable worker")),
-            );
-        }
-    }
-    *state.subtitle_models.peers.write().await = Some((Instant::now(), rows.clone()));
-    Ok(rows)
-}
-
-pub(crate) async fn job_wait_reason(
-    state: &AppState,
-    job: &BackgroundJob,
-) -> Result<Option<String>, StoreError> {
-    let payload = job.supported_payload()?;
-    let model_operation = matches!(payload, JobPayload::SubtitleModelOperation { .. });
-    if !model_operation {
-        let setup = config::read(state.store.as_ref()).await?;
-        if setup.mode_status == config::ModeStatus::ConfigurationConflict {
-            return Ok(Some("configuration_conflict".into()));
-        }
-        if !setup.effective_enabled {
-            return Ok(Some("disabled".into()));
-        }
-        if matches!(payload, JobPayload::SubtitleTranscribe { .. }) {
-            return Ok(Some(
-                if setup.mode == config::Mode::Advanced {
-                    "waiting_for_worker"
-                } else {
-                    "legacy_profile_incompatible"
-                }
-                .into(),
-            ));
-        }
-        if setup.mode != config::Mode::Managed {
-            return Ok(Some("disabled".into()));
-        }
-    }
-    let workers = workers_public(state).await?;
-    for worker in &workers {
-        if let Some(waits) = worker.get("waits").and_then(Value::as_array) {
-            for wait in waits {
-                if wait["job_id"].as_str() == Some(job.id.as_str()) {
-                    if let Some(reason) = wait["reason"].as_str() {
-                        return Ok(Some(reason.into()));
-                    }
-                }
-            }
-        }
-    }
-    if model_operation {
-        return Ok(None);
-    }
-    let JobPayload::SubtitleTranscribeManaged { model_sha256, .. } = job.supported_payload()?
-    else {
-        return Ok(Some("legacy_profile_incompatible".into()));
-    };
-    if workers.iter().any(|worker| {
-        worker["eligible"] == true
-            && worker["models"].as_array().is_some_and(|models| {
-                models.iter().any(|model| {
-                    model["model_sha256"].as_str() == Some(&model_sha256)
-                        && model["status"] == "verified"
-                })
-            })
-    }) {
-        Ok(Some("waiting_for_worker".into()))
-    } else if workers.iter().any(|worker| {
-        worker["engine"].is_null()
-            || worker["models"]
-                .as_array()
-                .is_some_and(|models| models.iter().any(|model| model["status"] == "unknown"))
-    }) {
-        Ok(Some("worker_observation_unavailable".into()))
-    } else {
-        Ok(Some("no_compatible_worker".into()))
-    }
-}
-
 #[cfg(test)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -315,22 +215,6 @@ pub(crate) async fn enqueue_explicit_operation(
     action: ModelAction,
 ) -> Result<EnqueueOutcome, StoreError> {
     enqueue_model_operation(state.store.as_ref(), model, node_id, action, None).await
-}
-
-fn install_deps(state: &AppState) -> self_install::InstallDeps<'_> {
-    self_install::InstallDeps {
-        store: state.store.as_ref(),
-        subtitle_models: &state.subtitle_models,
-        node_id: &state.node_id,
-        authority: state.jobs.execution_authority(),
-    }
-}
-
-pub(crate) async fn ensure_speech(
-    state: &AppState,
-    spec: &CatalogModel,
-) -> Result<self_install::Requirement, StoreError> {
-    self_install::ensure_speech(&install_deps(state), spec).await
 }
 
 async fn enqueue_model_operation(
@@ -595,7 +479,7 @@ pub(crate) struct ModelWorker<'a> {
 }
 
 impl ModelWorker<'_> {
-    fn install_deps(&self) -> self_install::InstallDeps<'_> {
+    pub(crate) fn install_deps(&self) -> self_install::InstallDeps<'_> {
         self_install::InstallDeps {
             store: self.local.store.as_ref(),
             subtitle_models: self.local.models,
@@ -2975,17 +2859,25 @@ mod tests {
         let state = persistent_state(root.path(), &root.path().join("self-install.sqlite"));
         refresh_local(&model_worker(&state)).await.expect("observe");
         let now = crate::clock::clock_ms();
-        let off =
-            self_install::pass_with(&install_deps(&state), &ai_settings(false), &capable(), now)
-                .await
-                .expect("pass with the audio route off");
+        let off = self_install::pass_with(
+            &model_worker(&state).install_deps(),
+            &ai_settings(false),
+            &capable(),
+            now,
+        )
+        .await
+        .expect("pass with the audio route off");
         assert!(off.is_empty());
         assert!(queued_model_operations(&state).await.is_empty());
 
-        let rows =
-            self_install::pass_with(&install_deps(&state), &ai_settings(true), &capable(), now)
-                .await
-                .expect("first pass");
+        let rows = self_install::pass_with(
+            &model_worker(&state).install_deps(),
+            &ai_settings(true),
+            &capable(),
+            now,
+        )
+        .await
+        .expect("first pass");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].model_id, "small");
         assert_eq!(rows[0].state, "downloading");
@@ -3009,7 +2901,7 @@ mod tests {
             })
         );
         let again = self_install::pass_with(
-            &install_deps(&state),
+            &model_worker(&state).install_deps(),
             &ai_settings(true),
             &capable(),
             now + 1,
@@ -3033,17 +2925,26 @@ mod tests {
         refresh_local(&model_worker(&other)).await.expect("observe");
         let mut tight = capable();
         tight.memory_bytes = Some(small().download_bytes);
-        let rows = self_install::pass_with(&install_deps(&other), &ai_settings(true), &tight, now)
-            .await
-            .expect("unsupported pass");
+        let rows = self_install::pass_with(
+            &model_worker(&other).install_deps(),
+            &ai_settings(true),
+            &tight,
+            now,
+        )
+        .await
+        .expect("unsupported pass");
         assert_eq!(rows[0].state, "unsupported");
         assert_eq!(rows[0].reason.as_deref(), Some("insufficient_memory"));
         let mut no_engine = capable();
         no_engine.speech_engine = false;
-        let rows =
-            self_install::pass_with(&install_deps(&other), &ai_settings(true), &no_engine, now)
-                .await
-                .expect("engine-less pass");
+        let rows = self_install::pass_with(
+            &model_worker(&other).install_deps(),
+            &ai_settings(true),
+            &no_engine,
+            now,
+        )
+        .await
+        .expect("engine-less pass");
         assert_eq!(rows[0].reason.as_deref(), Some("engine_unavailable"));
         assert!(queued_model_operations(&other).await.is_empty());
         state.shutdown.cancel();
@@ -3097,7 +2998,7 @@ mod tests {
         let mut full_disk = capable();
         full_disk.free_disk_bytes = Some(0);
         let rows = self_install::pass_with(
-            &install_deps(&state),
+            &model_worker(&state).install_deps(),
             &ai_settings(true),
             &full_disk,
             crate::clock::clock_ms(),
@@ -3139,9 +3040,14 @@ mod tests {
         refresh_local(&model_worker(&state)).await.expect("observe");
         let now = crate::clock::clock_ms();
         let settings = ai_settings(true);
-        self_install::pass_with(&install_deps(&state), &settings, &capable(), now)
-            .await
-            .expect("first attempt");
+        self_install::pass_with(
+            &model_worker(&state).install_deps(),
+            &settings,
+            &capable(),
+            now,
+        )
+        .await
+        .expect("first attempt");
         let first = queued_model_operations(&state).await;
         assert_eq!(first.len(), 1);
         state
@@ -3152,15 +3058,20 @@ mod tests {
             })
             .await
             .expect("stop the attempt");
-        let rows = self_install::pass_with(&install_deps(&state), &settings, &capable(), now + 2)
-            .await
-            .expect("backed-off pass");
+        let rows = self_install::pass_with(
+            &model_worker(&state).install_deps(),
+            &settings,
+            &capable(),
+            now + 2,
+        )
+        .await
+        .expect("backed-off pass");
         assert_eq!(rows[0].state, "failed");
         assert_eq!(rows[0].reason.as_deref(), Some("install_cancelled"));
         assert_eq!(rows[0].retry_at_ms, Some(now + 2 + 15 * 60_000));
         assert!(queued_model_operations(&state).await.is_empty());
         let later = self_install::pass_with(
-            &install_deps(&state),
+            &model_worker(&state).install_deps(),
             &settings,
             &capable(),
             now + 15 * 60_000 + 3,

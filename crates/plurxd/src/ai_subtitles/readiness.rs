@@ -54,7 +54,7 @@ fn node(row: &Value) -> Value {
 }
 
 /// `{nodes:[{node_id,label,cores,gpu,state,reason,tested_at_ms}], summary}`
-/// from worker observation rows ([`crate::subtitle_models::workers_public`]).
+/// from worker observation rows ([`crate::subtitle_translation_app::models::workers_public`]).
 pub(crate) fn build(rows: &[Value]) -> Value {
     let nodes = rows.iter().map(node).collect::<Vec<_>>();
     let count = |state: &str| nodes.iter().filter(|node| node["state"] == state).count();

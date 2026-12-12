@@ -1,4 +1,5 @@
 //! Adapt live daemon state to the translation worker and library scheduler.
+pub(crate) mod models;
 pub(crate) mod schedule;
 pub(crate) mod worker;
 
@@ -59,7 +60,7 @@ pub(crate) async fn eligible_worker(
     eligible_local_worker(&local_worker(state), file, selected).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn execution(state: &AppState) -> crate::subtitle_translation::runtime::Execution<'_> {
     local_worker(state).execution()
 }
