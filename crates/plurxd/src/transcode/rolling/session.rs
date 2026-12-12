@@ -1186,10 +1186,17 @@ impl Session {
                             )
                         })
                 });
-                tail.filter(|_| {
-                    now < *clock
-                        .fel_eof_wait_until
-                        .get_or_insert(now + ROLLING_PUBLICATION_HARD)
+                tail.filter(|frontier| {
+                    let can_advance = clock
+                        .served
+                        .as_ref()
+                        .is_some_and(|served| *frontier > served.last_segment);
+                    let within_pacing = clock.hard_deadline.is_none_or(|deadline| now < deadline);
+                    (can_advance || within_pacing)
+                        && now
+                            < *clock
+                                .fel_eof_wait_until
+                                .get_or_insert(now + ROLLING_PUBLICATION_HARD)
                 })
             } else {
                 None

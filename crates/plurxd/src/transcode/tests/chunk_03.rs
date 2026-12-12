@@ -2290,7 +2290,7 @@
             Some("dolby_vision"),
         ).expect("Profile 8.1 FEL report");
 
-        for finish in ["enhanced", "elapsed", "cancelled"] {
+        for finish in ["enhanced", "elapsed", "cancelled", "existing deadline"] {
             let directory = crate::test_tempdir().expect("native FEL EOF");
             let mut session = test_session(directory.path().to_path_buf());
             session.publication.lock().await.bind_startup_transport(Some("native"));
@@ -2345,6 +2345,10 @@
                 "elapsed" => now + ROLLING_PUBLICATION_HARD,
                 "cancelled" => {
                     drop(worker.take());
+                    now + Duration::from_secs(1)
+                }
+                "existing deadline" => {
+                    session.publication.lock().await.hard_deadline = Some(now);
                     now + Duration::from_secs(1)
                 }
                 _ => unreachable!(),

@@ -2563,11 +2563,16 @@ impl NativeSplitInventory {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn owns_fel_tail(&self, attempt: u64) -> bool {
+        *self.fel_tail_attempt.lock().expect("split FEL tail") == Some(attempt)
+    }
+
     /// Leave at most the last two unsealed cuts to the incumbent. Every cut
     /// up to this frontier already has an exact-attempt enhanced object.
     #[cfg(target_os = "linux")]
     pub(crate) fn fel_tail_frontier(&self, attempt: u64, served: i64, last: i64) -> Option<i64> {
-        if *self.fel_tail_attempt.lock().expect("split FEL tail") != Some(attempt) {
+        if !self.owns_fel_tail(attempt) {
             return None;
         }
         let served = u64::try_from(served).ok()?;

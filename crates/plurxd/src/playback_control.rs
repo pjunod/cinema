@@ -7087,6 +7087,8 @@ pub(crate) struct RollingProducerCompletionEvidence {
     pub end_list: bool,
     pub final_segment: Option<i64>,
     pub final_end_ms: Option<i64>,
+    /// The native split publication clock can still be serving a prefix.
+    pub retain_published_frontier: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12166,19 +12168,6 @@ impl RollingControlActor {
                         .is_none_or(|published| *final_end_ms >= published)
             },
         );
-        if let Some((final_segment, final_end_ms)) = frontier {
-            self.delivery.playlist_ready |= evidence.end_list;
-            self.delivery.published_segment = Some(
-                self.delivery
-                    .published_segment
-                    .map_or(final_segment, |current| current.max(final_segment)),
-            );
-            self.delivery.published_end_ms = Some(
-                self.delivery
-                    .published_end_ms
-                    .map_or(final_end_ms, |current| current.max(final_end_ms)),
-            );
-        }
         let completion =
             frontier
                 .filter(|_| evidence.end_list)
@@ -12204,6 +12193,21 @@ impl RollingControlActor {
                         )),
                     },
                 );
+        if let Some((final_segment, final_end_ms)) =
+            frontier.filter(|_| !evidence.retain_published_frontier)
+        {
+            self.delivery.playlist_ready |= evidence.end_list;
+            self.delivery.published_segment = Some(
+                self.delivery
+                    .published_segment
+                    .map_or(final_segment, |current| current.max(final_segment)),
+            );
+            self.delivery.published_end_ms = Some(
+                self.delivery
+                    .published_end_ms
+                    .map_or(final_end_ms, |current| current.max(final_end_ms)),
+            );
+        }
 
         let control = self
             .prepublication

@@ -14028,6 +14028,7 @@ fn successful_exit_requires_attempt_fenced_completion_before_classification_dead
         probe.deadline,
         exit_at + PRODUCER_EXIT_CLASSIFICATION_BUDGET
     );
+    let published_before_completion = actor.delivery.published_segment;
     assert_eq!(
         actor.classify_producer_exit_at(
             exit_at + Duration::from_millis(1),
@@ -14037,6 +14038,7 @@ fn successful_exit_requires_attempt_fenced_completion_before_classification_dead
                 end_list: true,
                 final_segment: Some(1),
                 final_end_ms: Some(20_000),
+                retain_published_frontier: true,
             },
         ),
         RollingProducerCompletionDisposition::CompleteVerifiedDuration
@@ -14052,6 +14054,30 @@ fn successful_exit_requires_attempt_fenced_completion_before_classification_dead
     assert_eq!(status.completion_attempt, Some(1));
     assert_eq!(status.completion_final_segment, Some(1));
     assert_eq!(status.completion_final_end_ms, Some(20_000));
+    assert_eq!(
+        actor.delivery.published_segment,
+        published_before_completion
+    );
+    assert!(actor.observe_publication_at(
+        exit_at + Duration::from_millis(2),
+        RollingPublicationObservation {
+            producer_attempt: 1,
+            publication_commit: true,
+            demand_sequence: None,
+            produced_segment: Some(1),
+            produced_end_ms: Some(20_000),
+            playlist_ready: true,
+            published_segment: Some(1),
+            published_end_ms: Some(20_000),
+            published_first_segment: Some(0),
+            published_start_ms: Some(0),
+            media_origin_ms: 0,
+            next_media_sequence: 2,
+            resolved_fetched_segment: None,
+            resolved_fetched_end_ms: None,
+        },
+    ));
+    assert_eq!(actor.delivery.published_segment, Some(1));
     #[cfg(target_os = "linux")]
     {
         assert!(status.verified_completion_matches(1, 1, 20_000));
@@ -14089,6 +14115,7 @@ fn successful_exit_requires_attempt_fenced_completion_before_classification_dead
                 end_list: false,
                 final_segment: None,
                 final_end_ms: None,
+                retain_published_frontier: false,
             },
         ),
         RollingProducerCompletionDisposition::Stale
@@ -14221,6 +14248,10 @@ fn incomplete_exit_evidence_fails_once_without_waiting_for_the_deadline() {
     let ProducerDecisionPoll::ClassifyExit(probe) = actor.poll_producer_decision_at(0) else {
         panic!("successful exit must expose its exact evidence request");
     };
+    let published_prefix = (
+        actor.delivery.published_segment,
+        actor.delivery.published_end_ms,
+    );
     assert_eq!(
         actor.classify_producer_exit_at(
             exit_at + Duration::from_millis(1),
@@ -14230,9 +14261,17 @@ fn incomplete_exit_evidence_fails_once_without_waiting_for_the_deadline() {
                 end_list: false,
                 final_segment: Some(0),
                 final_end_ms: Some(6_000),
+                retain_published_frontier: true,
             },
         ),
         RollingProducerCompletionDisposition::FailedPartialSuccess
+    );
+    assert_eq!(
+        (
+            actor.delivery.published_segment,
+            actor.delivery.published_end_ms
+        ),
+        published_prefix
     );
     let retained = actor
         .pending_decision
@@ -15083,6 +15122,7 @@ async fn successful_successor_exit_before_retry_ack_keeps_its_exact_classifier()
                 end_list: true,
                 final_segment: Some(0),
                 final_end_ms: Some(6_000),
+                retain_published_frontier: false,
             },
         ),
         RollingProducerCompletionDisposition::CompleteUnverifiedDuration

@@ -554,6 +554,7 @@ pub(super) fn completion_playlist_evidence(
         end_list,
         final_segment: segments.last().map(|segment| segment.index),
         final_end_ms: segments.last().map(|segment| segment.end_ms),
+        retain_published_frontier: false,
     }
 }
 
@@ -980,6 +981,14 @@ async fn classify_successful_transcode_exit(
         probe.producer_attempt,
         bytes.as_deref(),
     );
+    #[cfg(target_os = "linux")]
+    let evidence = crate::playback_control::RollingProducerCompletionEvidence {
+        retain_published_frontier: session
+            .native_split
+            .as_ref()
+            .is_some_and(|split| split.owns_fel_tail(probe.producer_attempt)),
+        ..evidence
+    };
     let end_list = evidence.end_list;
     let final_segment = evidence.final_segment;
     let final_end_ms = evidence.final_end_ms;
