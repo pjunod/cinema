@@ -744,7 +744,7 @@ impl NodeResourceRuntime {
                     copy.acquisition_id,
                 )
                 .await?;
-            if proof.native_setup_closed() != copy.entered {
+            if !copy.accepts_never_root_proof(&proof, role.armed.contains(&copy.root_member)) {
                 return Err(OperationError::State);
             }
             copy.never_root_closure = Some(proof);
@@ -968,8 +968,7 @@ impl NodeResourceRuntime {
             &copy.process_closure,
         ) {
             (Some(proof), None, None)
-                if proof.native_setup_closed() == copy.entered
-                    && (!copy.entered || copy.native_plan.is_some())
+                if copy.accepts_never_root_proof(proof, role.armed.contains(&copy.root_member))
                     && copy.task.is_none()
                     && copy.terminal.is_none() =>
             {
