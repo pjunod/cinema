@@ -318,6 +318,10 @@ OFFICIAL_DAEMON_SHARDS_WORKFLOW_SHA256 = 'ff8eb04842ad47f37fcaf19e0981697ed51792
 # their receipts, and VOD acceptance keeps its server on custody storage. The
 # check job and the selected preflight are unchanged.
 PROMOTION_PARTITIONS_WORKFLOW_SHA256 = '1058cc93c8f8654e4e1c2c97f36a3809304802d6514e8633b600b031ab0129ae'
+# The independent WAL job stores its fixtures on the workspace volume and the
+# independent daemon job gets a longer deadline. The continued Rust and Python
+# jobs keep their reviewed recipes.
+RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256 = 'b3ab1044856ebc1f731f4de6c28a9d0810f3172059fceea0c7846c884d9ab609'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
 COVERAGE_WORKFLOW_BASES = {
     # The fresh cluster daemon job uses the pinned static parser. These
@@ -379,6 +383,9 @@ COVERAGE_WORKFLOW_BASES = {
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     PROMOTION_PARTITIONS_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }
