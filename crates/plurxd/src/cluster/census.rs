@@ -1145,9 +1145,10 @@ fn dependency_sources() -> Vec<(String, bool)> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
         .canonicalize()
         .expect("the crate directory");
+    let crates = manifest.parent().expect("workspace crates directory");
     let nameable = nameable_packages();
     let mut roots = Vec::new();
-    for parent in [manifest.join(".."), manifest.join("../../vendor")] {
+    for parent in [crates.to_owned(), manifest.join("../../vendor")] {
         for entry in std::fs::read_dir(&parent).expect("a workspace crate directory") {
             let path = entry.expect("a workspace crate").path().join("src");
             let Ok(path) = path.canonicalize() else {

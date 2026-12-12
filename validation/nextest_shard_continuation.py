@@ -193,7 +193,7 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # select, shard, verdict and merge-base recipes and every lane receipt are unchanged.
 # The plurxd-cluster crate (split C1) adds its source to the census and media_io_guard reads.
 # Declare the applied-view SQL walks and uncapped output directory.
-RELOCATED_RUST_INPUTS_SHA256 = 'c43c830c12a5c6182cbe6a259d51ef6412495f994f7a9530f228ce6ea697bfec'
+RELOCATED_RUST_INPUTS_SHA256 = '948d7705159d96a44902e38c8f60a394448597ba5e152e1493d9003c96eaa444'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

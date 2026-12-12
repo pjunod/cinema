@@ -1447,6 +1447,14 @@ class RepositoryContractTests(unittest.TestCase):
                 finally:
                     entries[path] = mode, oid
 
+    def test_tray_edit_keeps_both_daemon_cluster_checks(self):
+        path = "crates/plurx-tray/src/core.rs"
+        self.assertNotIn(path, self.keys.inputs("plurxd", False))
+        self.assertIn(path, self.keys.dynamic_inputs("plurxd"))
+        due = self.keys.dynamic_tests("plurxd")
+        self.assertIn("cluster_census::reach_arounds_match_the_pinned_census", due)
+        self.assertIn("cluster_census::every_dependency_source_parses", due)
+
     def test_sql_censuses_cover_each_source_root_and_both_tables(self):
         site, = [s for s in self.config.dynamic if s["function"] == "sql_source_roots"]
         self.assertEqual(site["crate"], "plurx-core")

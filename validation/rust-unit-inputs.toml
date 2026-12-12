@@ -116,6 +116,17 @@ reason = "The four SQL censuses inspect production code in the store and daemon 
 
 [[dynamic]]
 crate = "plurxd"
+file = "crates/plurxd/src/cluster/census.rs"
+function = "dependency_sources"
+reads = ["crates/*/src/**", "vendor/*/src/**", "crates/*/Cargo.toml", "vendor/*/Cargo.toml"]
+tests = [
+    "cluster_census::reach_arounds_match_the_pinned_census",
+    "cluster_census::every_dependency_source_parses",
+]
+reason = "The cluster census reads public fields in sibling and vendored packages, including unnameable types."
+
+[[dynamic]]
+crate = "plurxd"
 file = "crates/plurxd/tests/uncapped_node.rs"
 function = "an_uncapped_node_serves_direct_play_and_adaptive_creates"
 reads = []
