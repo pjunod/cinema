@@ -463,6 +463,25 @@ class CinemaControls(LauncherCase):
         self.assertFalse(self.server.calls("POST", pattern=r"/progress$"))
         self.assertEqual(self.saved_choices().values["resume"], 31_000)
 
+    def test_title_missing_edition_list_cannot_alias_cut_zero_during_refresh(self):
+        self.advertise_quality()
+        self.server.decision.update(method="direct_play", delivery={
+            "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
+        self.mpv.props(edition_list=[{}, {}], edition=1,
+                       track_list=[{"type": "audio", "id": 3}, {"type": "audio", "id": 7}])
+        self.saved_choices().save(zoom=0.5, resume=31_000)
+        self.clock.at(4, lambda: self.mpv.props(edition_list=None, edition=0))
+        self.clock.at(5, lambda: self.mpv.emit({"event": "property-change", "name": "edition-list"}))
+        self.close_at(14)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertTrue(any(c["edition"] == 1 for c in self.chrome()))
+        self.assertEqual(self.chrome()[-1]["editions"], [0, 1])
+        self.assertIsNone(self.chrome()[-1]["edition"])
+        self.assertFalse(self.chrome()[-1]["remember"])
+        self.assertFalse(any(c[2] == 0.5 for c in self.playback_commands("set_property", "video-zoom")))
+        self.assertFalse(self.server.calls("POST", pattern=r"/progress$"))
+        self.assertEqual(self.saved_choices().values, {"resume": 31_000, "zoom": 0.5})
+
     def test_title_stale_auto_intent_cannot_erase_previous_display(self):
         self.advertise_quality()
         self.saved_choices().save(quality="720")

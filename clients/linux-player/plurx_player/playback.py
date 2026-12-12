@@ -21,7 +21,7 @@ from .api import ApiError, error_text
 from .mpv import CLOSED, MpvError
 from .speaker_atmos import SpeakerAtmos
 from .badges import NATIVE_MAPPER, video_facts
-from .cinema import context as cinema_context, display_title
+from .cinema import context as cinema_context, display_title, quality_choices
 from .title_controls import TitleControls
 from .title_choices import embedded_ids
 
@@ -507,7 +507,7 @@ class Playback:
         self.mpv.command("observe_property", 1, "pause")
         self.mpv.command("observe_property", 2, "eof-reached")
         self.mpv.command("request_log_messages", "info")
-        for identifier, name in ((4, "display-names"), (5, "edition")):
+        for identifier, name in ((4, "display-names"), (5, "edition"), (6, "edition-list")):
             try:
                 self.mpv.command("observe_property", identifier, name)
             except MpvError:
@@ -763,7 +763,7 @@ class Playback:
         data = self.context or {}
         info = data.get("metadata") or {}
         self.mpv.set("force-media-title", display_title(info))
-        self.mpv.set("user-data/cinema", {
+        self.title.publish({
             "metadata": info, "next": data.get("next"),
             # Presentation facts only: never forward the decision/session maps,
             # whose URLs and owner credentials do not belong on screen.
@@ -773,11 +773,7 @@ class Playback:
                          "session": "vod" if self.session and self.session.get("vod") else
                                     "live" if self.session else "none" if self.mode == "direct" else None},
             "tone_mapping": bool(self.session and self.session.get("session_id") == self.tone_mapping_session),
-            "quality": {"selected": self.quality, "choices": self.title.quality(),
-                        "forget": self.quality == "auto" and bool(self.title.choices.values.get("quality"))},
-            "output": self.title.output, "remember": self.title.choices.path is not None,
-            "burned": self.burn is not None,
-            "editions": self.title.editions, "edition": self.title.edition,
+            "quality": {"selected": self.quality, "choices": quality_choices(self.decision or {})},
             "autoplay_next": self.autoplay_next, "busy": self.changing, "error": self.chrome_error,
             "retryable": self.retryable, "revision": self.chrome_revision})
 
@@ -1293,7 +1289,7 @@ class Playback:
             # A queued notification can predate a newer successful frame. Read
             # current authoritative state once, instead of trusting its old data.
             self.invalidate_native_target(self.read_native_target_state())
-        elif name == "property-change" and event.get("name") in ("display-names", "edition"):
+        elif name == "property-change" and event.get("name") in ("display-names", "edition", "edition-list"):
             self.title.refresh = True
         elif name == "file-loaded":
             self.on_file_loaded()

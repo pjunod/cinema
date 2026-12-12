@@ -58,14 +58,22 @@ class TitleControls:
         except OSError:
             self.player.chrome_error = "Playing with this change, but could not save it"
 
-    def quality(self):
-        p = self.player
-        decision = p.decision or {}
-        return quality_menu(decision, quality_choices(decision), self.choices.values.get("quality"),
+    def quality(self, available):
+        return quality_menu(self.player.decision or {}, available, self.choices.values.get("quality"),
                             bool(self.editions))
 
     def can_select(self, quality):
-        return any(c["id"] == quality and not c.get("reason") for c in self.quality())
+        available = quality_choices(self.player.decision or {})
+        return any(c["id"] == quality and not c.get("reason") for c in self.quality(available))
+
+    def publish(self, data):
+        """Add title controls to the presentation without exposing the storage key."""
+        quality = data["quality"]
+        quality["choices"] = self.quality(quality["choices"])
+        quality["forget"] = quality["selected"] == "auto" and bool(self.choices.values.get("quality"))
+        data.update(output=self.output, remember=self.choices.path is not None,
+                    burned=self.player.burn is not None, editions=self.editions, edition=self.edition)
+        self.player.mpv.set("user-data/cinema", data)
 
     def read_output(self):
         p = self.player
@@ -110,14 +118,22 @@ class TitleControls:
                 and p.caps_for and p._route_caps is None):
             return
         self.refresh = False
-        first = self.edition is None
+        first = self.first_edition is None
         old_key = self.key()
         old_sink, old_displays = self.sink, self.displays
         self.sink = self.current_sink()
         self.displays = p.mpv.get("display-names")
         editions = p.mpv.get("edition-list", []) if p.mode == "direct" else []
-        self.editions = list(range(len(editions))) if len(editions) > 1 else []
-        self.edition = self.read_edition() if self.editions else 0
+        if len(editions) > 1:
+            self.editions = list(range(len(editions)))
+            self.edition = self.read_edition()
+        elif p.mode == "direct" and self.editions:
+            # This player owns one file. Losing its known catalogue during
+            # reattachment cannot turn an alternate cut into the default.
+            self.edition = None
+        else:
+            self.editions = []
+            self.edition = 0
         if old_sink != self.sink or old_displays != self.displays:
             self.edition_records.clear()
         if self.edition is None:
