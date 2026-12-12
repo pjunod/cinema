@@ -417,7 +417,7 @@ async fn actual_nonowner_forwarding(
                 axum::Router::new()
                     .route(
                         crate::sharing_connection_custody::CLOSE_PATH,
-                        axum::routing::post(crate::sharing_connection_custody::close_http)
+                        axum::routing::post(crate::http::sharing_ingress_close::close_http)
                             .layer(axum::extract::DefaultBodyLimit::max(2048)),
                     )
                     .with_state(ingress.clone()),
