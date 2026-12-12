@@ -476,7 +476,9 @@ class Campaign:
         if not rustc.startswith('rustc ' + RUST + ' ') or not cargo.startswith('cargo ' + RUST + ' '):
             raise ValueError('compiler and Cargo must both match pinned Rust ' + RUST)
         tool = cargo_home / 'bin/cargo-llvm-cov'
-        version = subprocess.run([str(tool), '--version'], env=self.env, text=True,
+        # Direct invocation still requires Cargo's subcommand argument.
+        version_cmd = [str(tool), 'llvm-cov', '--version']
+        version = subprocess.run(version_cmd, env=self.env, text=True,
                                  capture_output=True).stdout.strip() if tool.is_file() else ''
         if version != 'cargo-llvm-cov ' + LLVM_COV:
             install_env = dict(self.env)
@@ -484,7 +486,7 @@ class Campaign:
             self.run('install-llvm-cov', ['cargo', 'install', 'cargo-llvm-cov', '--locked',
                                         '--version', '=' + LLVM_COV, '--root', cargo_home, '--force'],
                      env=install_env, bound=3600)
-        version = self.capture('llvm-cov-version', [tool, '--version'])
+        version = self.capture('llvm-cov-version', version_cmd)
         if version != 'cargo-llvm-cov ' + LLVM_COV:
             raise ValueError('cargo-llvm-cov version mismatch')
         sysroot = Path(self.capture('rust-sysroot', ['rustc', '--print', 'sysroot']))

@@ -34,6 +34,35 @@ class CollectorGuards(unittest.TestCase):
         return campaign.verify_source(self.root, self.archive, self.sha, self.commit,
                                       allow_generated_fixtures=allow_generated_fixtures)
 
+    def test_pinned_llvm_cov_subcommand_on_cache_hit_and_install(self):
+        collector = object.__new__(campaign.Campaign)
+        collector.env = {'CARGO_HOME': str(self.directory)}
+        collector.cache = self.directory
+        tools = self.directory / 'bin'
+        tools.mkdir()
+        (tools / 'rustup').touch()
+        tool = tools / 'cargo-llvm-cov'
+        version = 'cargo-llvm-cov ' + campaign.LLVM_COV
+        command = [str(tool), 'llvm-cov', '--version']
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                if cached:
+                    tool.touch()
+                with patch.object(collector, 'run') as run, \
+                     patch.object(collector, 'capture', side_effect=[
+                         'rustc ' + campaign.RUST + ' (pin)', 'cargo ' + campaign.RUST + ' (pin)',
+                         version, RuntimeError('reached sysroot')]) as capture, \
+                     patch.object(subprocess, 'run', return_value=argparse.Namespace(stdout=version)) as probe:
+                    with self.assertRaisesRegex(RuntimeError, 'reached sysroot'):
+                        collector.bootstrap()
+                    if cached:
+                        self.assertEqual(probe.call_args.args[0], command)
+                    else:
+                        probe.assert_not_called()
+                    self.assertEqual([call.args[0] for call in run.call_args_list],
+                                     ['install-toolchain'] + ([] if cached else ['install-llvm-cov']))
+                    capture.assert_any_call('llvm-cov-version', command)
+
     def test_exact_archive_and_commit(self):
         self.assertEqual(self.verify()['files_verified'], 1)
 
