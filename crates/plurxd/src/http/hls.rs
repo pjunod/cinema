@@ -190,6 +190,7 @@ pub use speaker_atmos::*;
 // split: begin hls-context
 #[path = "hls/context.rs"]
 mod context;
+#[cfg(test)]
 pub(crate) use context::hevc_codec_from_init;
 use context::*;
 // split: end hls-context

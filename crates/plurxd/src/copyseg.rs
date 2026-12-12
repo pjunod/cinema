@@ -1734,7 +1734,7 @@ impl RollingSplitVideoFacts {
         let codec = match facts.codec {
             fmp4::VideoCodec::H264 => fmp4::avc_rfc6381_codec(init)?,
             fmp4::VideoCodec::Hevc => {
-                crate::http::hls::hevc_codec_from_init(&init.bytes, sample_entry)
+                plurx_core::fmp4::hevc_codec_from_init(&init.bytes, sample_entry)
             }
         }
         .ok_or_else(error)?;
@@ -1766,7 +1766,7 @@ impl RollingSplitVideoFacts {
         let error =
             || fmp4::Fmp4Error::Unsupported("rolling FEL cannot attest the projected init".into());
         let codec =
-            crate::http::hls::hevc_codec_from_init(&init.bytes, "hev1").ok_or_else(error)?;
+            plurx_core::fmp4::hevc_codec_from_init(&init.bytes, "hev1").ok_or_else(error)?;
         let dolby = fmp4::dolby_vision_record(init)?
             .filter(|record| record.profile == 8 && record.level != 0)
             .ok_or_else(error)?;
