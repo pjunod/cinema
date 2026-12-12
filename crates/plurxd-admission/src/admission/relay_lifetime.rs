@@ -3,7 +3,7 @@ use axum::response::Response;
 
 /// Keep the original egress owner through both body polling and any frames
 /// handed to the HTTP connection before cancellation or end-of-stream.
-pub(crate) fn protect_body<L: Clone + Send + Sync + Unpin + 'static>(
+pub fn protect_body<L: Clone + Send + Sync + Unpin + 'static>(
     response: Response,
     lane: L,
 ) -> Response {
@@ -58,14 +58,14 @@ impl<L: Clone + Send + Sync + Unpin + 'static> http_body::Body for ProtectedBody
 
 /// The original lifetimes that follow a relayed response on this node.
 #[derive(Clone, Default)]
-pub(crate) struct RelayLifetime {
+pub struct RelayLifetime {
     restart: Option<std::sync::Arc<plurxd_cluster::serving_fence::RestartAdmission>>,
     #[cfg(target_os = "linux")]
     playback: Option<std::sync::Arc<crate::admission::ProtectedPlaybackLane>>,
 }
 
 impl RelayLifetime {
-    pub(crate) fn new(
+    pub fn new(
         restart: Option<std::sync::Arc<plurxd_cluster::serving_fence::RestartAdmission>>,
         #[cfg(target_os = "linux")] playback: Option<
             std::sync::Arc<crate::admission::ProtectedPlaybackLane>,
@@ -78,7 +78,7 @@ impl RelayLifetime {
         }
     }
 
-    pub(crate) fn is_owned(&self) -> bool {
+    pub fn is_owned(&self) -> bool {
         #[cfg(target_os = "linux")]
         if self.playback.is_some() {
             return true;
@@ -86,7 +86,7 @@ impl RelayLifetime {
         self.restart.is_some()
     }
 
-    pub(crate) fn protect(self, response: Response) -> Response {
+    pub fn protect(self, response: Response) -> Response {
         if self.restart.is_some() {
             return protect_body(response, self);
         }
@@ -100,7 +100,7 @@ impl RelayLifetime {
 
 /// One actual lane spans its original native owner and the work it spawned.
 #[cfg(target_os = "linux")]
-pub(crate) struct ProtectedOriginalWork {
+pub struct ProtectedOriginalWork {
     lane: crate::admission::ProtectedPlaybackLane,
     native_possible: std::sync::atomic::AtomicBool,
     uncertain_helper: std::sync::atomic::AtomicBool,
@@ -108,7 +108,7 @@ pub(crate) struct ProtectedOriginalWork {
 
 #[cfg(target_os = "linux")]
 impl ProtectedOriginalWork {
-    pub(crate) fn new(lane: crate::admission::ProtectedPlaybackLane) -> std::sync::Arc<Self> {
+    pub fn new(lane: crate::admission::ProtectedPlaybackLane) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             lane,
             native_possible: std::sync::atomic::AtomicBool::new(false),
@@ -116,7 +116,7 @@ impl ProtectedOriginalWork {
         })
     }
 
-    pub(crate) fn track_original(&self, possible: bool) {
+    pub fn track_original(&self, possible: bool) {
         self.native_possible
             .store(possible, std::sync::atomic::Ordering::Release);
     }

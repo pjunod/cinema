@@ -165,7 +165,7 @@ mod m7_source;
 mod vodencode;
 mod vodgen;
 mod vodserve;
-mod waitpool;
+pub(crate) use plurxd_admission::waitpool;
 pub(crate) use plurxd_cluster::wal_cli;
 mod watched;
 #[cfg(windows)]

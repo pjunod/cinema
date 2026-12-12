@@ -170,6 +170,7 @@
         "crates/plurxd-base/src/**/*.rs",
         "crates/plurxd-cluster/src/**/*.rs",
         "crates/plurxd-playback/src/**/*.rs",
+        "crates/plurxd-admission/src/**/*.rs",
         "crates/plurxd-telemetry/src/**/*.rs",
         "crates/plurx-core/src/process/**/*.rs",
         "crates/plurx-core/src/scan/**/*.rs"
@@ -936,6 +937,7 @@
         "crates/plurxd-base/src/**/*.rs",
         "crates/plurxd-cluster/src/**/*.rs",
         "crates/plurxd-playback/src/**/*.rs",
+        "crates/plurxd-admission/src/**/*.rs",
         "crates/plurxd-telemetry/src/**/*.rs",
         "validation/__init__.py",
         "validation/history.py",

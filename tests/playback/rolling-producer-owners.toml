@@ -18,6 +18,7 @@ module_roots = [
   "crates/plurxd-base/src",
   "crates/plurxd-cluster/src",
   "crates/plurxd-playback/src",
+  "crates/plurxd-admission/src",
   "crates/plurxd-telemetry/src",
   "crates/plurx-core/src/process",
   "crates/plurx-core/src/scan",
@@ -3177,6 +3178,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurx-core/src/scan/removed.rs" = 2
 "crates/plurx-core/src/scan/tests.rs" = 1
 "crates/plurx-core/src/scan/tests/original_keeper.rs" = 1
+"crates/plurxd-admission/src/admission.rs" = 17
+"crates/plurxd-admission/src/waitpool.rs" = 1
 "crates/plurxd-base/src/admitted_work.rs" = 1
 "crates/plurxd-base/src/job_lease.rs" = 1
 "crates/plurxd-base/src/online_subtitles.rs" = 2
@@ -3194,7 +3197,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-telemetry/src/telemetry.rs" = 2
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 5
 # Main 7dfcde82b merge: main's copy-memory pool and its fixtures (4 -> 18).
-"crates/plurxd/src/admission.rs" = 18
+"crates/plurxd/src/admission/tests.rs" = 1
 "crates/plurxd/src/availability.rs" = 1
 "crates/plurxd/src/background_jobs.rs" = 2
 "crates/plurxd/src/backup.rs" = 1
@@ -3478,7 +3481,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # run 9504: explicit_vod spawns the active Live attach to observe its wait over background on the finite path.
 "crates/plurxd/src/vodencode_tests.rs" = 4
 "crates/plurxd/src/vodserve.rs" = 1
-"crates/plurxd/src/waitpool.rs" = 1
 "crates/plurxd/src/watched.rs" = 7
 "crates/plurxd/src/windows_service.rs" = 1
 # DV levels pass: one spawn_blocking pipe fold, awaited by the lane after the
@@ -5108,6 +5110,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurx-core/src/scan/probe_batch.rs" = 1
 "crates/plurx-core/src/scan/tests.rs" = 2
 "crates/plurx-core/src/scan/tests/original_keeper.rs" = 2
+"crates/plurxd-admission/src/admission.rs" = 20
+"crates/plurxd-admission/src/admission/playback_trial.rs" = 1
+"crates/plurxd-admission/src/waitpool.rs" = 1
 "crates/plurxd-base/src/admitted_work/tests.rs" = 2
 "crates/plurxd-base/src/job_lease.rs" = 3
 "crates/plurxd-base/src/progress.rs" = 3
@@ -5127,8 +5132,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 7
 "crates/plurxd-telemetry/src/telemetry/writer_pressure.rs" = 3
 # Main 7dfcde82b merge: main's copy-memory pool and fixtures (2 -> 21); the effort's trial lane is in playback_trial.rs.
-"crates/plurxd/src/admission.rs" = 21
-"crates/plurxd/src/admission/playback_trial.rs" = 1
+"crates/plurxd/src/admission/tests.rs" = 1
 "crates/plurxd/src/artifact_integrity.rs" = 1
 "crates/plurxd/src/availability.rs" = 2
 "crates/plurxd/src/background_job_controller_tests.rs" = 1
@@ -5480,7 +5484,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # run 9504: ordinary_auto/explicit_vod bound the Live attach after background yields (+1).
 "crates/plurxd/src/vodencode_tests.rs" = 13
 "crates/plurxd/src/vodserve.rs" = 1
-"crates/plurxd/src/waitpool.rs" = 1
 "crates/plurxd/src/watched.rs" = 16
 "crates/plurxd/src/windows_service.rs" = 3
 # 503 since settle_producer_flow_signal_before joined
@@ -7206,8 +7209,8 @@ pattern = "use\\s+tokio::time"
 # their measurements follow tokio's test clock. Observation only.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
+"crates/plurxd-admission/src/admission.rs" = 1
 "crates/plurxd-base/src/progress.rs" = 1
-"crates/plurxd/src/admission.rs" = 1
 "crates/plurxd/src/availability.rs" = 1
 "crates/plurxd/src/background_jobs.rs" = 1
 "crates/plurxd/src/copyrange/meter.rs" = 1
@@ -8965,11 +8968,12 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurx-core/src/process/priority.rs" = 10
 "crates/plurx-core/src/process/spawn_faults.rs" = 4
 "crates/plurx-core/src/scan/probe.rs" = 2
+"crates/plurxd-admission/src/admission.rs" = 3
+"crates/plurxd-admission/src/waitpool.rs" = 31
 "crates/plurxd-base/src/mkv_sparse.rs" = 4
 "crates/plurxd-cluster/src/cluster.rs" = 1
 "crates/plurxd-playback/src/playback_control.rs" = 2
 "crates/plurxd-playback/src/playback_control/tests.rs" = 9
-"crates/plurxd/src/admission.rs" = 3
 "crates/plurxd/src/background_jobs.rs" = 2
 "crates/plurxd/src/cachekeep.rs" = 10
 "crates/plurxd/src/chapter_markers.rs" = 5
@@ -9056,7 +9060,6 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd/src/vod/tests/finite_software.rs" = 3
 "crates/plurxd/src/vod/tests/source_lifetime.rs" = 2
 "crates/plurxd/src/vodgen.rs" = 2
-"crates/plurxd/src/waitpool.rs" = 31
 # DV levels pass: LevelsTask::stop cancels and awaits the owned read.
 # +3: the bounded chapter probe kills and reaps oversized output, and reaps
 # ordinary completion. Cancellation/deadline drops the kill-on-drop child.
@@ -9441,6 +9444,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurx-core/src/process/mod.rs" = 5
 "crates/plurx-core/src/process/priority.rs" = 4
 "crates/plurx-core/src/scan/probe.rs" = 1
+"crates/plurxd-admission/src/waitpool.rs" = 2
 "crates/plurxd-playback/src/playback_control.rs" = 2
 "crates/plurxd/src/background_jobs.rs" = 1
 "crates/plurxd/src/dv_segment.rs" = 1
@@ -9479,7 +9483,6 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd/src/vod/tests/chunk_03.rs" = 2
 "crates/plurxd/src/vod/tests/source_lifetime.rs" = 4
 "crates/plurxd/src/vodencode_tests.rs" = 1
-"crates/plurxd/src/waitpool.rs" = 2
 # Promotion union: final count is measured after architectural conflict resolution.
 
 [[module_structures]]
