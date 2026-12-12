@@ -3082,6 +3082,14 @@ impl ResolvedTranscode {
             .is_some_and(DynamicRangeClass::is_hdr)
     }
 
+    /// HDR input delivered as SDR: the picture is tone-mapped, whichever
+    /// graph does it (zscale, libplacebo, tonemapx, VA-API, QSV, CUDA, OpenCL
+    /// or Metal). Only some of those expose an explicit peak option; this
+    /// fact does not depend on one.
+    pub fn tone_maps_to_sdr(&self) -> bool {
+        self.input_is_hdr() && self.output_contract().output_grade() == OutputGrade::Sdr
+    }
+
     pub fn routing_dynamic_range(&self) -> Option<&str> {
         self.routing_dynamic_range.as_deref()
     }
