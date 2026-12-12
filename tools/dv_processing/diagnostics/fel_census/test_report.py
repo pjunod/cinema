@@ -147,6 +147,13 @@ class CensusTests(unittest.TestCase):
             {**WINDOW, "el": [[0, 0, 40], [2, 40, 0], [1, 70, 50]]},
             {**WINDOW, "el": WINDOW["bl"]},
             {**WINDOW, "el": [[0, 0, 40], [2, 40, 30], [3, 70, 50]]},
+            {**WINDOW, "el": [WINDOW["el"][i] for i in (0, 2, 1)]},
+            {**WINDOW, "bl": [[0, 0, 39], *WINDOW["bl"][1:]],
+             "el": [[0, 0, 39], *WINDOW["el"][1:]]},
+            {**WINDOW, "bl": [[0, -1, 41], *WINDOW["bl"][1:]],
+             "el": [[0, -1, 41], *WINDOW["el"][1:]]},
+            {**WINDOW, "bl": WINDOW["bl"] + [[i, i + 117, 1] for i in range(3, 34)],
+             "el": WINDOW["el"] + [[i, i + 117, 1] for i in range(3, 34)]},
             {**WINDOW, "shared_random_access": False},
             {**WINDOW, "complete_epoch": False},
         ):

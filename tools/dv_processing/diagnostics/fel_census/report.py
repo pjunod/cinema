@@ -84,20 +84,28 @@ def timing_candidate(evidence):
     for key in ("bl", "el"):
         track = evidence[key]
         require(isinstance(track, list) and len(track) <= 256, "invalid trace length")
-        if not track:
+        if not track or len(track) > 33:  # PAIR_LIMIT in fel_pairing/pairing.h
             return False
         for picture in track:
             require(isinstance(picture, list) and len(picture) == 3
                     and all(type(field) is int for field in picture), "invalid trace picture")
+            poc, pts, duration = picture
+            if not (0 <= poc < 2**31 and pts >= 0 and duration > 0 and pts + duration < 2**63 - 1):
+                return False
         by_poc = {poc: (pts, duration) for poc, pts, duration in track}
-        if (len(by_poc) != len(track) or len({pts for _, pts, _ in track}) != len(track)
-                or any(duration <= 0 for _, _, duration in track)):
+        if track[0][0] != 0 or len(by_poc) != len(track):
             return False
         tracks.append(by_poc)
     bl, el = tracks
-    bl_pts = [bl[poc][0] for poc in sorted(bl)]
-    return (bl.keys() == el.keys() and bl != el and bl_pts == sorted(bl_pts)
-            and sorted(bl.values()) == sorted(el.values()))
+    if bl.keys() != el.keys() or bl == el:
+        return False
+    # Both layers inherit the same tuple at each coded access unit.
+    if any(b[1:] != e[1:] for b, e in zip(evidence["bl"], evidence["el"])):
+        return False
+    timeline = [bl[poc] for poc in sorted(bl)]
+    return all(pts + duration == following[0]
+               for (pts, duration), following in zip(timeline, timeline[1:]))
+
 
 
 def current_refits(rows, file_ids, captured_at):

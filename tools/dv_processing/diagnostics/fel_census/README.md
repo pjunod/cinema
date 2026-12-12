@@ -38,6 +38,14 @@ Relate the export to existing Cinema data as follows.
 
 ## Timing evidence
 
-Attach this only to the active refit row with a reproduced timing mismatch at the first refused picture. Record `window` (alias), `trace_sha256` (digest of the archived redacted trace), and the boolean attestations `shared_random_access` and `complete_epoch`. Each of `bl` and `el` is a list of at most 256 `[poc, pts, duration]` triples covering the same complete common random-access epoch in one exact integer time base. Use original source timestamps, without generated or repaired values. The shared epoch and its association with the refusal come from the trace producer. Missing provenance leaves the row ambiguous.
+Attach this only to the active refit row with a reproduced timing mismatch at the first refused picture. Record `window` (alias), `trace_sha256` (digest of the archived redacted trace), and the boolean attestations `shared_random_access` and `complete_epoch`. Each of `bl` and `el` is a list of at most 256 `[poc, pts, duration]` triples in coded access-unit order covering the same complete common random-access epoch in one exact integer time base. Use original source timestamps, without generated or repaired values. The shared epoch and its association with the refusal come from the trace producer. Missing provenance leaves the row ambiguous.
 
-The report checks for unique POCs and timestamps, positive durations, the same picture set, a strictly increasing BL timeline in picture order and an actual permutation of complete timestamp/duration slots. It emits only the aliases and trace digest. A candidate still needs a paired-picture identity check and a decoded-output comparison before relying on recovery.
+Only epochs of up to 33 pictures fit the offline prototype. Both layers must start at POC zero, inherit the same timing at each access unit and have a contiguous BL timeline in display order. The report checks for unique POCs and timestamps, positive durations, the same picture set, a strictly increasing BL timeline in picture order and an actual permutation of complete timestamp/duration slots. It emits only the aliases and trace digest. A candidate still needs a paired-picture identity check and a decoded-output comparison before relying on recovery.
+
+## Producer evidence
+
+Verify the helper digest for the entire measurement. A worker can reuse completed
+statistics or resume a partial scan from its spool across helper rebuilds with
+the same functional identity. A release or job ID alone cannot establish which
+binary decoded those pictures. Require a fresh isolated spool or verified
+provenance for every reused input. Otherwise leave producer_sha256 null.
