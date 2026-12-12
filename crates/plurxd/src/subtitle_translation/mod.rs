@@ -182,7 +182,7 @@ fn profile_capability(
 }
 #[cfg(test)]
 tokio::task_local! {
-    static TEST_WORKER_OBSERVATIONS: Vec<Value>;
+    pub(crate) static TEST_WORKER_OBSERVATIONS: Vec<Value>;
 }
 
 pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiError> {

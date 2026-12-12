@@ -217,7 +217,7 @@ async fn sweep(state: &AppState, shutdown: &CancellationToken) -> Result<(), Sto
     result
 }
 
-pub(super) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), ApiError>>>(
+pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), ApiError>>>(
     state: &AppState,
     lease: &crate::job_lease::ActiveJobLease,
     shutdown: &CancellationToken,
