@@ -350,7 +350,7 @@ class KnownRedContractTest(unittest.TestCase):
         # Profile 7 FEL qualification (#1290) runs the deployed helper on a
         # radeonsi VA-API device against a real P7 FEL title.
         additional_fixture_reasons[
-            "crates/plurxd-media-core/src/source_probe/title_work_tests.rs::source_probe::title_work::tests::"
+            "crates/plurxd/src/state/source_probe_daemon_tests.rs::job_manager::tests::source_probe_daemon_tests::"
             "physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict"
         ] = "physical: the deployed processing helper, a radeonsi VA-API device and a P7 FEL title"
         # The title/index parity check (#1301) needs a real title, the

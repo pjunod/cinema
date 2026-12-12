@@ -200,7 +200,9 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # Declare the applied-view SQL walks and uncapped output directory.
 # S4 moves the seam census and serial VOD tests to plurxd-media-core and
 # extends SQL, media I/O and process guard reads to their new source roots.
-RELOCATED_RUST_INPUTS_SHA256 = '31b437dac20717175f2231eb2401e5e7e354b83fd95d55dba6806db14c4f38db'
+# The display-target test now reads the media runtime and the VOD refusal
+# census reads daemon callers. Both are dynamic inputs only.
+RELOCATED_RUST_INPUTS_SHA256 = 'fd752918da3a1c5cec3a328cd8de8f3f4f56da375fba2088f142c44c8531c2b7'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
