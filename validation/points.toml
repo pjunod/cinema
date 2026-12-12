@@ -1175,6 +1175,7 @@ paths = [
   "crates/plurxd/src/state/analysis_rate_tests.rs",
   "crates/plurxd/src/state/tests.rs",
   "crates/plurxd/src/telemetry/tests.rs",
+  "crates/plurxd/src/telemetry/writer_pressure.rs",
   "crates/plurxd/Cargo.toml",
   "crates/plurxd-base/Cargo.toml",
   "crates/plurxd-cluster/Cargo.toml",

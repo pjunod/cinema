@@ -2297,3 +2297,5 @@ pub(crate) fn diagnostics(store: Arc<dyn Store>) -> Arc<crate::diagnostics::Reco
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod writer_pressure;
