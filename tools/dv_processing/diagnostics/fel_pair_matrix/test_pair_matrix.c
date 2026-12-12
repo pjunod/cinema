@@ -15,7 +15,7 @@ struct expected {
   unsigned peak_live;
 };
 
-enum { STRICT, IDENTITY, IDENTITY_DEGRADE, LENIENT, POLICIES };
+enum { STRICT, IDENTITY, IDENTITY_DEGRADE, RECOVERY, LENIENT, POLICIES };
 #define OK(exact, wrong, base_only, first, peak)                               \
   {exact, wrong, base_only, FPM_NOT_REFUSED, NULL, first, peak}
 #define PAIRING(exact, reason, first, peak)                                    \
@@ -24,66 +24,78 @@ enum { STRICT, IDENTITY, IDENTITY_DEGRADE, LENIENT, POLICIES };
   {exact, 0, 0, FPM_REFUSED_OTHER, reason, first, peak}
 
 // One row per scenario, in the order above: strict, identity,
-// identity_degrade, lenient_control. `exact` in a refused run counts the
-// pairs made before the refusal; the refusal discards them.
+// identity_degrade, described_recovery, lenient_control. `exact` in a refused
+// run counts the pairs made before the refusal; the refusal discards them.
 static const struct expected expected[][POLICIES] = {
     // aligned_closed_gops
-    {OK(12, 0, 0, 3, 3), OK(12, 0, 0, 3, 3), OK(12, 0, 0, 3, 3), OK(12, 0, 0, 3, 3)},
+    {OK(12, 0, 0, 3, 3), OK(12, 0, 0, 3, 3), OK(12, 0, 0, 3, 3), OK(12, 0, 0, 3, 3),
+     OK(12, 0, 0, 3, 3)},
     // el_decode_order_differs: the second base picture meets the enhancement
     // picture that inherited the third slot's timestamps.
     {PAIRING(1, STRICT_MISMATCH, 3, 2), OK(4, 0, 0, 3, 3), OK(4, 0, 0, 3, 3),
-     OK(1, 1, 2, 3, 6)},
+     OK(4, 0, 0, 3, 3), OK(1, 1, 2, 3, 6)},
     // census_timing_permutation: fails first at picture 1, as the census says.
     {PAIRING(1, STRICT_MISMATCH, 2, 2), OK(3, 0, 0, 2, 2), OK(3, 0, 0, 2, 2),
-     OK(1, 1, 1, 2, 4)},
-    // el_output_late
-    {OK(12, 0, 0, 7, 8), OK(12, 0, 0, 7, 8), OK(6, 0, 6, 12, 7), OK(12, 0, 0, 7, 8)},
+     OK(3, 0, 0, 2, 2), OK(1, 1, 1, 2, 4)},
+    // el_output_late: three timeouts in a row make described_recovery drop the
+    // enhancement layer until a random-access picture that never comes.
+    {OK(12, 0, 0, 7, 8), OK(12, 0, 0, 7, 8), OK(6, 0, 6, 12, 7), OK(0, 0, 12, -1, 7),
+     OK(12, 0, 0, 7, 8)},
     // el_output_beyond_window
     {PAIRING(0, STRICT_CAPACITY, -1, 16), PAIRING(0, STRICT_CAPACITY, -1, 16),
-     OK(6, 0, 14, 20, 7), OK(7, 0, 13, 20, 15)},
+     OK(6, 0, 14, 20, 7), OK(0, 0, 20, -1, 7), OK(7, 0, 13, 20, 15)},
     // au_without_time
     {OTHER(3, STRICT_AU_TIME, 1, 2), OTHER(3, IDENTITY_NO_BASE_TIME, 1, 2),
-     OTHER(3, IDENTITY_NO_BASE_TIME, 1, 2), OK(6, 0, 0, 1, 2)},
+     OTHER(3, IDENTITY_NO_BASE_TIME, 1, 2), OTHER(3, IDENTITY_NO_BASE_TIME, 1, 2),
+     OK(6, 0, 0, 1, 2)},
     // el_without_time
     {OTHER(0, STRICT_SPLIT_TIME, -1, 0), OK(6, 0, 0, 1, 2), OK(6, 0, 0, 1, 2),
-     OK(6, 0, 0, 1, 2)},
+     OK(6, 0, 0, 1, 2), OK(6, 0, 0, 1, 2)},
     // el_without_time_one_lost: the control pairs three shifted pictures.
     {OTHER(0, STRICT_SPLIT_TIME, -1, 0), PAIRING(2, IDENTITY_NO_PARTNER, 1, 3),
-     OK(5, 0, 1, 1, 3), OK(2, 3, 1, 1, 3)},
+     OK(5, 0, 1, 1, 3), OK(5, 0, 1, 1, 3), OK(2, 3, 1, 1, 3)},
     // el_extra_random_access: timestamps prove what picture order cannot.
     {OK(8, 0, 0, 1, 2), PAIRING(4, IDENTITY_NO_ANCHOR, 1, 2), OK(4, 0, 4, 1, 5),
-     OK(8, 0, 0, 1, 2)},
-    // start_at_base_only_random_access
-    {PAIRING(0, STRICT_MISMATCH, -1, 5), PAIRING(0, IDENTITY_NO_ANCHOR, -1, 5),
-     OK(4, 0, 8, 9, 7), OK(9, 0, 3, 10, 14)},
+     OK(8, 0, 0, 1, 2), OK(8, 0, 0, 1, 2)},
+    // el_random_access_in_reordered_au: rank placement takes the enhancement
+    // layer's new start for the base picture of its AU, which is another picture.
+    {PAIRING(1, STRICT_MISMATCH, 2, 2), PAIRING(2, IDENTITY_NO_ANCHOR, 2, 2),
+     OK(2, 0, 5, 2, 4), OK(3, 3, 1, 2, 2), OK(1, 4, 2, 2, 7)},
+    // start_at_base_only_random_access: the helper's enhancement decoder
+    // rejects the first packet it is given. That is not a pairing refusal.
+    {OTHER(0, FPM_DECODER_REFUSED, -1, 1), PAIRING(0, IDENTITY_NO_ANCHOR, -1, 5),
+     OK(4, 0, 8, 9, 7), OK(9, 0, 3, 4, 5), OK(9, 0, 3, 10, 14)},
     // open_gop_start_shared
-    {OK(4, 0, 0, 5, 3), OK(4, 0, 0, 5, 3), OK(4, 0, 0, 5, 3), OK(4, 0, 0, 5, 3)},
+    {OK(4, 0, 0, 5, 3), OK(4, 0, 0, 5, 3), OK(4, 0, 0, 5, 3), OK(4, 0, 0, 5, 3),
+     OK(4, 0, 0, 5, 3)},
     // leading_pictures_base_only_skips
     {PAIRING(0, STRICT_MISMATCH, -1, 3), PAIRING(0, IDENTITY_NO_PARTNER, -1, 3),
-     OK(4, 0, 0, 5, 3), OK(4, 0, 0, 5, 4)},
+     OK(4, 0, 0, 5, 3), OK(4, 0, 0, 5, 3), OK(4, 0, 0, 5, 4)},
     // open_gop_mid_stream
-    {OK(6, 0, 0, 3, 3), OK(6, 0, 0, 3, 3), OK(6, 0, 0, 3, 3), OK(6, 0, 0, 3, 3)},
+    {OK(6, 0, 0, 3, 3), OK(6, 0, 0, 3, 3), OK(6, 0, 0, 3, 3), OK(6, 0, 0, 3, 3),
+     OK(6, 0, 0, 3, 3)},
     // seek_el_returns_old_frames
     {PAIRING(3, STRICT_MISMATCH, -1, 3), OK(8, 0, 0, 3, 3), OK(8, 0, 0, 3, 3),
-     OK(8, 0, 0, 3, 4)},
+     OK(8, 0, 0, 3, 3), OK(8, 0, 0, 3, 4)},
     // seek_el_returns_old_frames_without_time: the control composes all five
     // pictures after the seek from the wrong enhancement picture.
     {OTHER(0, STRICT_SPLIT_TIME, -1, 0), OK(8, 0, 0, 3, 3), OK(8, 0, 0, 3, 3),
-     OK(3, 5, 0, -1, 3)},
+     OK(8, 0, 0, 3, 3), OK(3, 5, 0, -1, 3)},
     // drain_reordered_tail
-    {OK(4, 0, 0, 3, 3), OK(4, 0, 0, 3, 3), OK(4, 0, 0, 3, 3), OK(4, 0, 0, 3, 3)},
+    {OK(4, 0, 0, 3, 3), OK(4, 0, 0, 3, 3), OK(4, 0, 0, 3, 3), OK(4, 0, 0, 3, 3),
+     OK(4, 0, 0, 3, 3)},
     // final_au_without_el
     {PAIRING(4, STRICT_AU_EL, 1, 2), PAIRING(4, STRICT_AU_EL, 1, 2),
-     OK(4, 0, 1, 1, 2), OK(4, 0, 1, 1, 2)},
+     OK(4, 0, 1, 1, 2), OK(4, 0, 1, 1, 2), OK(4, 0, 1, 1, 2)},
     // el_decoder_loses_last_picture
     {OTHER(4, STRICT_COVERAGE, 1, 2), PAIRING(4, IDENTITY_NO_PARTNER, 1, 2),
-     OK(4, 0, 1, 1, 2), OK(4, 0, 1, 1, 2)},
+     OK(4, 0, 1, 1, 2), OK(4, 0, 1, 1, 2), OK(4, 0, 1, 1, 2)},
     // au_without_el
     {PAIRING(2, STRICT_AU_EL, 1, 2), PAIRING(2, STRICT_AU_EL, 1, 2),
-     OK(5, 0, 1, 1, 3), OK(5, 0, 1, 1, 7)},
+     OK(5, 0, 1, 1, 3), OK(5, 0, 1, 1, 3), OK(5, 0, 1, 1, 7)},
     // el_token_lost
     {OK(4, 0, 0, 1, 2), PAIRING(2, IDENTITY_NO_TOKEN, 1, 2), OK(3, 0, 1, 1, 3),
-     OK(4, 0, 0, 1, 2)},
+     OK(3, 0, 1, 1, 3), OK(4, 0, 0, 1, 2)},
 };
 
 _Static_assert(sizeof(expected) / sizeof(expected[0]) == FPM_SCENARIOS,
@@ -115,6 +127,7 @@ static void print_reasons(const char *kind, const char *const *reasons, size_t c
 int main(void) {
   static struct strict_state strict;
   static struct identity_state identity, degrade = {.degrade = true};
+  static struct recovery_state recovery;
   static struct lenient_state lenient;
   const struct {
     const struct fpm_policy *policy;
@@ -122,6 +135,7 @@ int main(void) {
   } runs[POLICIES] = {{&strict_policy, &strict},
                       {&identity_policy, &identity},
                       {&identity_degrade_policy, &degrade},
+                      {&recovery_policy, &recovery},
                       {&lenient_policy, &lenient}};
   print_reasons("pairing", strict_pairing_reasons,
                 sizeof(strict_pairing_reasons) / sizeof(char *));

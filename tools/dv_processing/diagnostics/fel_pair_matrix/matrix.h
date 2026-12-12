@@ -142,8 +142,17 @@ static inline void fpm_emit(struct fpm_sink *sink, const struct fpm_frame *bl,
   }
 }
 
+// What the helper reports when a decoder rejects a packet (its text; it also
+// covers a split packet without a PTS).
+#define FPM_DECODER_REFUSED "actual split PTS and decoder send"
+
 struct fpm_policy {
   const char *name;
+  // How the method configures its decoders. The helper sets AV_EF_EXPLODE: a
+  // picture sent before the layer's first random-access picture is an error.
+  // With libavcodec's default the decoder drops such pictures without one.
+  // test_real_decoders.c checks both behaviours against libavcodec.
+  bool explode;
   void (*start)(void *state);
   // A seek: forget everything queued. Frames submitted before it may still
   // arrive afterwards.
@@ -160,12 +169,22 @@ struct fpm_policy {
 
 // A decoder outputs in presentation order and holds back `reorder` pictures.
 // An IDR first releases everything before it. A decoder that has not seen a
-// random-access picture since its start or last flush drops what it is given.
+// random-access picture since its start or last flush drops what it is given
+// (fpm_run turns that into a refusal for a method whose decoders explode).
+// Frame workers then return what a packet released `delay` packets later, so
+// an IDR does not bring the pictures before it out any sooner.
 struct fpm_decoder {
   struct fpm_frame pending[FPM_MAX_AUS];
   size_t count;
   int reorder;
   bool fresh, skip_leading;
+  int delay;
+  unsigned packets;
+  bool failed;  // It was given a picture it cannot decode and will say so.
+  unsigned failed_packet;
+  struct fpm_frame late[FPM_MAX_AUS];
+  unsigned late_packet[FPM_MAX_AUS];
+  size_t late_count;
 };
 
 static inline bool fpm_pop(struct fpm_decoder *decoder, struct fpm_frame *out) {
@@ -180,24 +199,55 @@ static inline bool fpm_pop(struct fpm_decoder *decoder, struct fpm_frame *out) {
   return true;
 }
 
+static inline void fpm_release(struct fpm_decoder *decoder) {
+  decoder->late_packet[decoder->late_count] = decoder->packets;
+  fpm_pop(decoder, &decoder->late[decoder->late_count++]);
+}
+
+// Everything the frame workers have had for `delay` packets, or everything.
+static inline size_t fpm_return(struct fpm_decoder *decoder, bool all,
+                                struct fpm_frame out[FPM_MAX_AUS]) {
+  size_t count = 0;
+  while (count < decoder->late_count &&
+         (all || decoder->late_packet[count] + (unsigned)decoder->delay <=
+                     decoder->packets)) {
+    out[count] = decoder->late[count];
+    count++;
+  }
+  decoder->late_count -= count;
+  for (size_t i = 0; i < decoder->late_count; i++) {
+    decoder->late[i] = decoder->late[i + count];
+    decoder->late_packet[i] = decoder->late_packet[i + count];
+  }
+  return count;
+}
+
 static inline size_t fpm_decode(struct fpm_decoder *decoder, char type, bool lost,
                                 struct fpm_frame frame,
                                 struct fpm_frame out[FPM_MAX_AUS]) {
-  size_t count = 0;
+  decoder->packets++;
   if (type == 'I') {
-    while (fpm_pop(decoder, &out[count]))
-      count++;
+    while (decoder->count)
+      fpm_release(decoder);
     decoder->fresh = decoder->skip_leading = false;
   } else if (type == 'C') {
     decoder->skip_leading = decoder->fresh;
     decoder->fresh = false;
   }
-  if (decoder->fresh || (type == 'L' && decoder->skip_leading) || lost)
-    return count;
-  decoder->pending[decoder->count++] = frame;
-  while (decoder->count > (size_t)decoder->reorder)
-    fpm_pop(decoder, &out[count++]);
-  return count;
+  if (!(decoder->fresh || (type == 'L' && decoder->skip_leading) || lost)) {
+    decoder->pending[decoder->count++] = frame;
+    while (decoder->count > (size_t)decoder->reorder)
+      fpm_release(decoder);
+  }
+  return fpm_return(decoder, false, out);
+}
+
+// The end of the stream, or what a decoder still held when it was flushed.
+static inline size_t fpm_drain(struct fpm_decoder *decoder,
+                               struct fpm_frame out[FPM_MAX_AUS]) {
+  while (decoder->count)
+    fpm_release(decoder);
+  return fpm_return(decoder, true, out);
 }
 
 struct fpm_parser {
@@ -233,14 +283,17 @@ static inline void fpm_deliver(const struct fpm_policy *policy, void *state,
 
 // Feed one scenario to one method the way the helper feeds its decoders: per
 // AU, the base layer is sent and its output collected, then the enhancement
-// layer; at the end the base decoder is drained first.
-static inline struct fpm_result fpm_run(const struct fpm_scenario *scenario,
-                                        const struct fpm_policy *policy,
-                                        void *state) {
+// layer; at the end the base decoder is drained first. `delay` is the number
+// of packets by which each decoder's frame workers delay what it returns: one
+// less than their number.
+static inline struct fpm_result fpm_run_delayed(const struct fpm_scenario *scenario,
+                                                const int delay[FPM_LAYERS],
+                                                const struct fpm_policy *policy,
+                                                void *state) {
   struct fpm_sink sink = {.result = {.first_exact_au = -1}};
   struct fpm_decoder decoder[FPM_LAYERS] = {
-      {.reorder = scenario->reorder[FPM_BL], .fresh = true},
-      {.reorder = scenario->reorder[FPM_EL], .fresh = true}};
+      {.reorder = scenario->reorder[FPM_BL], .fresh = true, .delay = delay[FPM_BL]},
+      {.reorder = scenario->reorder[FPM_EL], .fresh = true, .delay = delay[FPM_EL]}};
   struct fpm_parser parser[FPM_LAYERS] = {{.fresh = true}, {.fresh = true}};
   struct fpm_frame out[FPM_MAX_AUS];
   size_t count = fpm_count(scenario);
@@ -250,10 +303,10 @@ static inline struct fpm_result fpm_run(const struct fpm_scenario *scenario,
     if (au->flags & FPM_SEEK) {
       size_t stale = 0;
       if (au->flags & FPM_STALE_EL)
-        while (fpm_pop(&decoder[FPM_EL], &out[stale]))
-          stale++;
+        stale = fpm_drain(&decoder[FPM_EL], out);
       for (int layer = 0; layer < FPM_LAYERS; layer++) {
-        decoder[layer].count = 0;
+        decoder[layer].count = decoder[layer].late_count = 0;
+        decoder[layer].failed = false;
         decoder[layer].fresh = parser[layer].fresh = true;
         decoder[layer].skip_leading = false;
       }
@@ -283,6 +336,19 @@ static inline struct fpm_result fpm_run(const struct fpm_scenario *scenario,
       if (!view.layer[layer].present)
         continue;
       bool el = layer == FPM_EL;
+      // A decoder that explodes rejects a picture it has no random-access
+      // start for; its frame workers report that `delay` packets later.
+      struct fpm_decoder *d = &decoder[layer];
+      if (policy->explode && d->fresh && !d->failed && type[layer] != 'I' &&
+          type[layer] != 'C') {
+        d->failed = true;
+        d->failed_packet = d->packets + 1;
+      }
+      if (d->failed) {
+        if (++d->packets >= d->failed_packet + (unsigned)d->delay)
+          fpm_refuse(&sink, FPM_REFUSED_OTHER, FPM_DECODER_REFUSED);
+        continue;
+      }
       struct fpm_frame frame = {
           .layer = layer,
           .key = type[layer] == 'I' || type[layer] == 'C',
@@ -296,14 +362,23 @@ static inline struct fpm_result fpm_run(const struct fpm_scenario *scenario,
     }
   }
   for (int layer = 0; layer < FPM_LAYERS && !fpm_refused(&sink); layer++) {
-    size_t decoded = 0;
-    while (fpm_pop(&decoder[layer], &out[decoded]))
-      decoded++;
+    if (decoder[layer].failed) {
+      fpm_refuse(&sink, FPM_REFUSED_OTHER, FPM_DECODER_REFUSED);
+      break;
+    }
+    size_t decoded = fpm_drain(&decoder[layer], out);
     fpm_deliver(policy, state, out, decoded, &sink);
   }
   if (!fpm_refused(&sink))
     policy->drain(state, &sink);
   return sink.result;
+}
+
+// The same with one worker per decoder.
+static inline struct fpm_result fpm_run(const struct fpm_scenario *scenario,
+                                        const struct fpm_policy *policy,
+                                        void *state) {
+  return fpm_run_delayed(scenario, (const int[FPM_LAYERS]){0, 0}, policy, state);
 }
 
 #endif

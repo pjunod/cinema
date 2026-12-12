@@ -44,7 +44,7 @@ static inline void fpm_clear(struct fpm_queue queue[FPM_LAYERS],
 #define STRICT_AU_TIME "coded AU needs original PTS/positive duration"
 #define STRICT_AU_BL "one required source picture and fresh RPU per coded AU"
 #define STRICT_AU_EL "one enhancement-layer picture per coded AU"
-#define STRICT_SPLIT_TIME "actual split PTS and decoder send"
+#define STRICT_SPLIT_TIME FPM_DECODER_REFUSED
 #define STRICT_CAPACITY "pair window capacity"
 #define STRICT_FRAME "decoded geometry/representation/PTS or corrupt frame"
 #define STRICT_DUPLICATE "duplicate decoded layer PTS"
@@ -149,7 +149,8 @@ static void strict_drain(void *opaque, struct fpm_sink *sink) {
 }
 
 static const struct fpm_policy strict_policy = {
-    "strict", strict_start, strict_flush, strict_submit, strict_output, strict_drain};
+    "strict", true, strict_start, strict_flush, strict_submit, strict_output,
+    strict_drain};
 
 // --- identity: pair by picture order from a shared random-access start. ---
 //
@@ -311,11 +312,227 @@ static void identity_drain(void *opaque, struct fpm_sink *sink) {
 }
 
 static const struct fpm_policy identity_policy = {
-    "identity", identity_start, identity_flush, identity_submit, identity_output,
-    identity_drain};
-static const struct fpm_policy identity_degrade_policy = {
-    "identity_degrade", identity_start, identity_flush, identity_submit,
+    "identity", false, identity_start, identity_flush, identity_submit,
     identity_output, identity_drain};
+static const struct fpm_policy identity_degrade_policy = {
+    "identity_degrade", false, identity_start, identity_flush, identity_submit,
+    identity_output, identity_drain};
+
+// --- described_recovery: the recovery the Hades comparison describes. ---
+//
+// Section 5.5 of the Hades comparison proposal lists the mechanisms of Hades'
+// pairing in one paragraph. This is that paragraph turned into a method, to
+// see what such a method outputs on these scenarios beside the others. It is
+// written from the paragraph alone, not from Hades' source, and proves
+// nothing about Hades' code:
+//
+//  - identity is picture order, and the pair takes the base picture's time;
+//  - a layer that starts at a random-access picture the other layer does not
+//    share is placed by rank: its start is taken to be the base picture of
+//    the same AU, and its n-th picture after that the n-th base picture on;
+//  - a base picture goes out alone once RECOVERY_WAIT base pictures queue
+//    behind it, and after RECOVERY_RESTART of those in a row the enhancement
+//    layer is dropped until its next random-access picture.
+//
+// Left out: the bound of 256 base identities, the 16 waits before a picture
+// that cannot be placed is refused (it is dropped at once here), the timed
+// mode, and the metadata ring, which pairs nothing.
+enum { RECOVERY_WAIT = 6, RECOVERY_RESTART = 3 };
+
+struct recovery_picture {
+  unsigned generation, epoch;
+  int32_t poc;
+};
+
+struct recovery_state {
+  unsigned generation, next_au, restart_from, timeouts;
+  bool restarting;  // Dropping the enhancement layer until its next start.
+  struct {
+    bool open;
+    unsigned epoch;
+  } layer[FPM_LAYERS];
+  struct recovery_picture picture[FPM_LAYERS * FPM_MAX_AUS];
+  size_t pictures;
+  // The base picture each AU carried, for rank placement.
+  struct {
+    bool known;
+    struct recovery_picture picture;
+  } base[FPM_MAX_AUS];
+  struct fpm_queue queue[FPM_LAYERS];
+};
+
+static void recovery_start(void *opaque) {
+  *(struct recovery_state *)opaque = (struct recovery_state){0};
+}
+
+static void recovery_flush(void *opaque, struct fpm_sink *sink) {
+  struct recovery_state *state = opaque;
+  fpm_clear(state->queue, sink);
+  state->generation++;
+  state->layer[FPM_BL].open = state->layer[FPM_EL].open = false;
+  state->timeouts = 0;
+  state->restarting = false;
+  for (size_t i = 0; i < FPM_MAX_AUS; i++)
+    state->base[i].known = false;
+}
+
+static void recovery_submit(void *opaque, const struct fpm_au_view *au,
+                            uint64_t token[FPM_LAYERS], struct fpm_sink *sink) {
+  struct recovery_state *state = opaque;
+  state->next_au = au->ordinal + 1;
+  if (!au->layer[FPM_BL].present) {
+    fpm_refuse(sink, FPM_REFUSED_OTHER, STRICT_AU_BL);
+    return;
+  }
+  if (!au->layer[FPM_BL].time.known) {
+    fpm_refuse(sink, FPM_REFUSED_OTHER, IDENTITY_NO_BASE_TIME);
+    return;
+  }
+  for (int layer = 0; layer < FPM_LAYERS; layer++) {
+    const struct fpm_coded_view *coded = &au->layer[layer];
+    if (!coded->present)
+      continue;
+    if (coded->type == 'I' || (coded->type == 'C' && !state->layer[layer].open)) {
+      state->layer[layer].open = true;
+      state->layer[layer].epoch = au->ordinal;
+    }
+    if (!state->layer[layer].open)
+      continue;
+    struct recovery_picture picture = {state->generation, state->layer[layer].epoch,
+                                       coded->poc};
+    state->picture[state->pictures] = picture;
+    token[layer] = ++state->pictures;
+    if (layer == FPM_BL) {
+      state->base[au->ordinal].known = true;
+      state->base[au->ordinal].picture = picture;
+    }
+  }
+}
+
+static bool recovery_before(struct recovery_picture a, struct recovery_picture b) {
+  return a.epoch < b.epoch || (a.epoch == b.epoch && a.poc < b.poc);
+}
+
+enum recovery_place { RECOVERY_PLACED, RECOVERY_NOWHERE, RECOVERY_NOT_YET };
+
+// How far the base picture is past the enhancement picture: 0 for the same
+// picture, positive when the enhancement picture is the earlier one. Order
+// counts step by one per picture here, as they do in the test streams.
+static enum recovery_place recovery_gap(const struct recovery_state *state,
+                                        struct recovery_picture b,
+                                        struct recovery_picture e, int *gap) {
+  if (b.epoch == e.epoch) {
+    *gap = b.poc - e.poc;
+    return RECOVERY_PLACED;
+  }
+  if (!state->base[e.epoch].known)
+    return RECOVERY_NOWHERE;
+  // Rank placement: the enhancement layer's start is the base picture of
+  // the AU it started in.
+  struct recovery_picture anchor = state->base[e.epoch].picture;
+  if (anchor.epoch == b.epoch) {
+    *gap = b.poc - anchor.poc - e.poc;
+    return RECOVERY_PLACED;
+  }
+  if (anchor.epoch < b.epoch) {
+    // Every base picture between the two has been submitted: the anchor's
+    // own start has ended, and a decoder returns the pictures before `b`
+    // before it returns `b`.
+    int rank = 0;
+    for (size_t i = 0; i < FPM_MAX_AUS; i++)
+      if (state->base[i].known && recovery_before(anchor, state->base[i].picture) &&
+          !recovery_before(b, state->base[i].picture))
+        rank++;
+    *gap = rank - e.poc;
+    return RECOVERY_PLACED;
+  }
+  // The base picture is from before the start the anchor belongs to: it is
+  // earlier than any picture at or after the anchor. How far it is from a
+  // leading picture is not known until that start's leading pictures are.
+  if (e.poc >= 0) {
+    *gap = -1;
+    return RECOVERY_PLACED;
+  }
+  return RECOVERY_NOT_YET;
+}
+
+static void recovery_drop_el(struct recovery_state *state, size_t count,
+                             struct fpm_sink *sink) {
+  sink->result.dropped_el += (unsigned)count;
+  fpm_shift(&state->queue[FPM_EL], count, sink);
+}
+
+static void recovery_base_only(struct recovery_state *state, bool timeout,
+                               struct fpm_sink *sink) {
+  fpm_emit(sink, &state->queue[FPM_BL].frame[0], NULL);
+  fpm_shift(&state->queue[FPM_BL], 1, sink);
+  if (!timeout || state->restarting || ++state->timeouts < RECOVERY_RESTART)
+    return;
+  state->timeouts = 0;
+  state->restarting = true;
+  // A base picture times out while the base layer of an AU is returned, so
+  // that AU's enhancement picture has not been sent yet and may be the start.
+  state->restart_from = state->next_au - 1;
+  recovery_drop_el(state, state->queue[FPM_EL].count, sink);
+}
+
+static void recovery_output(void *opaque, const struct fpm_frame *frame,
+                            struct fpm_sink *sink) {
+  struct recovery_state *state = opaque;
+  if (!frame->token) {  // Only an enhancement picture loses its token.
+    sink->result.dropped_el++;
+    return;
+  }
+  struct recovery_picture picture = state->picture[frame->token - 1];
+  if (picture.generation != state->generation) {
+    sink->result.stale_dropped++;
+    return;
+  }
+  if (frame->layer == FPM_EL) {
+    if (picture.epoch < state->restart_from) {
+      sink->result.dropped_el++;
+      return;
+    }
+    state->restarting = false;
+  }
+  if (state->queue[frame->layer].count == FPM_WINDOW)
+    recovery_drop_el(state, 1, sink);  // The base queue never fills: see below.
+  fpm_push(&state->queue[frame->layer], frame, sink);
+  while (state->queue[FPM_BL].count && state->queue[FPM_EL].count) {
+    const struct fpm_frame *bl = &state->queue[FPM_BL].frame[0],
+                           *el = &state->queue[FPM_EL].frame[0];
+    int gap = 0;
+    enum recovery_place place = recovery_gap(state, state->picture[bl->token - 1],
+                                             state->picture[el->token - 1], &gap);
+    if (place == RECOVERY_NOT_YET)
+      break;  // The wait below releases the base picture if nothing settles it.
+    if (place == RECOVERY_NOWHERE || gap > 0) {
+      recovery_drop_el(state, 1, sink);
+    } else if (gap < 0) {
+      // Both decoders output in picture order: this base picture's partner
+      // can no longer arrive.
+      recovery_base_only(state, false, sink);
+    } else {
+      fpm_emit(sink, bl, el);
+      fpm_shift(&state->queue[FPM_BL], 1, sink);
+      fpm_shift(&state->queue[FPM_EL], 1, sink);
+      state->timeouts = 0;
+    }
+  }
+  while (state->queue[FPM_BL].count > RECOVERY_WAIT)
+    recovery_base_only(state, true, sink);
+}
+
+static void recovery_drain(void *opaque, struct fpm_sink *sink) {
+  struct recovery_state *state = opaque;
+  while (state->queue[FPM_BL].count)
+    recovery_base_only(state, false, sink);
+  recovery_drop_el(state, state->queue[FPM_EL].count, sink);
+}
+
+static const struct fpm_policy recovery_policy = {
+    "described_recovery", false, recovery_start, recovery_flush, recovery_submit,
+    recovery_output, recovery_drain};
 
 // --- lenient: a negative control, the kind of rule the matrix must catch. ---
 //
@@ -391,7 +608,7 @@ static void lenient_drain(void *opaque, struct fpm_sink *sink) {
 }
 
 static const struct fpm_policy lenient_policy = {
-    "lenient_control", lenient_start, lenient_flush, lenient_submit, lenient_output,
-    lenient_drain};
+    "lenient_control", false, lenient_start, lenient_flush, lenient_submit,
+    lenient_output, lenient_drain};
 
 #endif

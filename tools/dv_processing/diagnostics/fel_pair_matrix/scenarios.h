@@ -57,6 +57,14 @@ static const struct fpm_scenario fpm_scenarios[] = {
     {"el_extra_random_access", "independent random access",
      {0, 0},
      {{0, 'I', 0, 'I', 0}, P(1), P(2), P(3), {4, 'P', 4, 'I', 0}, P(5), P(6), P(7)}},
+    // The enhancement layer has no reordering and an extra random-access
+    // picture, which lands in the AU of a different base picture.
+    {"el_random_access_in_reordered_au",
+     "independent random access; reordered decode",
+     {1, 0},
+     {{0, 'I', 0, 'I', 0}, {3, 'P', 1, 'P', 0}, {1, 'P', 2, 'P', 0},
+      {2, 'P', 3, 'I', 0}, {6, 'P', 4, 'P', 0}, {4, 'P', 5, 'P', 0},
+      {5, 'P', 6, 'P', 0}}},
     // Decoding starts where only the base layer can: the enhancement layer's
     // first random-access picture is three AUs later. Both restart at AU 8.
     {"start_at_base_only_random_access", "independent random access",

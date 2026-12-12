@@ -82,8 +82,7 @@ static enum pair_result run_window(const struct fpm_scenario *scenario, size_t f
     for (int layer = 0; layer < FPM_LAYERS; layer++) {
       size_t count = 0;
       if (i == last) {
-        while (fpm_pop(&decoder[layer], &decoded[count]))
-          count++;
+        count = fpm_drain(&decoder[layer], decoded);
       } else {
         const struct fpm_coded *au = &scenario->au[i];
         char type = layer == FPM_BL ? au->bl_type : au->el_type;
@@ -179,6 +178,7 @@ static const struct expected expected[] = {
     {PAIR_TIMING, 0, 0, 0, ONLY_IDENTITY},   // el_without_time
     {PAIR_TIMING, 0, 0, 0, BOTH_REFUSE},     // el_without_time_one_lost
     {PAIR_DISCONTINUITY, 0, 0, 0, BOTH_REFUSE},  // el_extra_random_access
+    {PAIR_DISCONTINUITY, 0, 0, 0, BOTH_REFUSE},  // el_random_access_in_reordered_au
     {PAIR_ANCHOR, 0, 0, 0, BOTH_REFUSE},     // start_at_base_only_random_access
     // The prototype starts only at a closed IDR, so not at a shared CRA.
     {PAIR_ANCHOR, 0, 0, 0, ONLY_IDENTITY},   // open_gop_start_shared
