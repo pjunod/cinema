@@ -1,0 +1,224 @@
+package tv.plurx.app.player
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import tv.plurx.app.data.PlaybackSessionStatus
+import tv.plurx.app.data.SentAudio
+import tv.plurx.app.data.SentSession
+import tv.plurx.app.data.SentStream
+import tv.plurx.app.data.SentValue
+import tv.plurx.app.data.SentVideo
+
+/** The page model (docs/clients/PLAYBACK-INFO-DESIGN.md §2): what each session kind draws, and where. */
+class PlaybackInfoModelTest {
+    private fun planned(value: String) = SentValue(value, "planned")
+    private fun planned(value: Long) = SentValue(value, "planned")
+
+    private val encoded = SentStream(
+        session = SentSession("hls", "s-1"),
+        packaging = planned("hls"),
+        container = planned("fmp4"),
+        video = SentVideo(
+            action = planned("encode"), codec = planned("h264"), width = planned(1920L), height = planned(1080L),
+            dynamicRange = planned("sdr"), bitrateBps = planned(12_000_000L),
+        ),
+        audio = SentAudio(action = planned("encode"), sourceIndex = planned(1L), codec = planned("aac"), channels = planned(2L)),
+    )
+
+    private val rich = PlaybackInfoDetails(
+        kind = SessionKind.Transcode,
+        title = "Fixture",
+        phase = InfoPhase.Playing,
+        fileId = 42,
+        reasons = listOf("This display cannot show HDR10"),
+        position = "1:00 / 2:00",
+        clientLoadedSeconds = 12.3,
+        statusAgeMs = 85,
+        frames = "2 / 4 380 frames",
+        source = SourcePicture(width = 3840, height = 2160, codec = "hevc", profile = "Main 10", range = "hdr10", bitrateBps = 48_000_000, container = "matroska"),
+        sourceAudio = SourceAudioTrack(index = 1, codec = "truehd", channels = 8, language = "eng"),
+        sourceAudioTracks = 2,
+        playerSize = "1920×1080",
+        renderedRange = "sdr",
+        playerAudio = "AAC · Stereo · English",
+        deviceAudio = "HDMI · 8 ch",
+        subtitles = "Off",
+        decoder = "c2.android.avc.decoder",
+        stalls = 1,
+        observedRate = "18 Mb/s",
+        startedIn = "1.2 s",
+        build = "0.3.0 (65)",
+        transport = "Segmented HLS · Android Media3",
+        sessionId = "s-1",
+        sessionStatus = PlaybackSessionStatus(id = "s-1", encoder = "nvenc", server_ready_state = "ready", server_ready_seconds = 14.5, producer_state = "Producing"),
+        sentStream = encoded,
+        live = LiveReadings(liveEdgeMs = 6_200, signalStrength = 82, signalQuality = 91, symbolQuality = 100),
+    )
+
+    private fun PlaybackInfo.lines() = pages.flatMap { page -> page.groups.flatMap { group -> group.lines.map { page.page to it } } }
+
+    @Test
+    fun noKindDrawsAFieldOutsideItsAppliesToOrALineWithoutAValue() {
+        SessionKind.entries.forEach { kind ->
+            val info = buildPlaybackInfo(rich.copy(kind = kind))
+            info.lines().forEach { (page, line) ->
+                line.fields.mapNotNull(PlaybackInfoFieldsById::get).forEach { field ->
+                    assertTrue("${kind.name}: ${field.id} drawn on $page", kind in field.appliesTo)
+                }
+                when (line) {
+                    is InfoLine.Pair -> assertTrue("${kind.name} ${line.label}", line.value.isNotBlank())
+                    is InfoLine.Compare -> assertTrue("${kind.name} ${line.label}", line.source != null || line.sent != null)
+                    is InfoLine.Statement -> assertTrue(line.text.isNotBlank())
+                    is InfoLine.Topic -> assertTrue(line.title.isNotBlank())
+                }
+            }
+            val placeholders = setOf("Unavailable", "Not reported", "Not measured", "Not verified")
+            info.lines().forEach { (_, line) ->
+                if (line is InfoLine.Pair) assertFalse("${kind.name} ${line.label}", line.value in placeholders)
+            }
+            assertEquals(kind.name, InfoPage.Overview, info.pages.first().page)
+            assertEquals(kind.name, InfoPage.Diagnostics, info.pages.last().page)
+            if (kind != SessionKind.LiveTv) assertNull(kind.name, info.page(InfoPage.Live))
+        }
+    }
+
+    @Test
+    fun foldedFieldsAreDrawnOnceInsideTheReadingTheyFoldInto() {
+        SessionKind.entries.forEach { kind ->
+            val info = buildPlaybackInfo(rich.copy(kind = kind))
+            info.lines().forEach { (_, line) ->
+                if (line !is InfoLine.Topic && line.fields.size == 1) {
+                    assertNull("${kind.name}: ${line.fields.single()} is folded", PlaybackInfoFieldsById[line.fields.single()]?.foldsInto)
+                }
+            }
+            val diagnostics = checkNotNull(info.page(InfoPage.Diagnostics)).groups.flatMap { it.lines }.flatMap { it.fields }
+            assertEquals(kind.name, diagnostics.distinct(), diagnostics)
+            diagnostics.forEach { assertEquals(it, InfoPage.Diagnostics, PlaybackInfoFieldsById.getValue(it).home) }
+        }
+        // The server_ready reading carries ready_state; ready_state has no line of its own.
+        val health = checkNotNull(buildPlaybackInfo(rich).page(InfoPage.Health)).groups.flatMap { it.lines }
+        assertTrue(health.any { "server_ready" in it.fields && "ready_state" in it.fields })
+    }
+
+    @Test
+    fun dataAvailabilityListsWhatIsMissingAndWhy() {
+        val transcode = buildPlaybackInfo(rich.copy(reasons = emptyList()))
+        assertNull("no sentence without the server's reason", transcode.reason)
+        assertTrue(transcode.dataAvailability.any { it.first == "Reason" })
+        assertTrue(transcode.dataAvailability.any { it.first == "Source read" })
+        val copy = buildPlaybackInfo(rich.copy(kind = SessionKind.DirectStream, sessionId = null, sentStream = null, sentStreamGap = "Not described"))
+        assertTrue(copy.dataAvailability.contains("Sent stream" to "Not described"))
+        val live = buildPlaybackInfo(rich.copy(kind = SessionKind.LiveTv, live = LiveReadings(liveEdgeMs = 1_000)))
+        assertTrue(live.dataAvailability.any { it.first == "Reception" })
+        val group = checkNotNull(live.page(InfoPage.Diagnostics)).groups.last()
+        assertEquals("Data availability", group.title)
+        val failed = buildPlaybackInfo(rich.copy(statusFailed = true, statusAgeMs = 20_000))
+        assertTrue(failed.dataAvailability.any { it.first == "Server status" })
+        // Readings this client never exposes are named, not drawn as rows.
+        PlaybackInfoFields.filter { !it.onAndroid && SessionKind.Transcode in it.appliesTo && it.home != InfoPage.Diagnostics }
+            .forEach { field -> assertTrue(field.id, transcode.dataAvailability.any { it.first == field.label }) }
+    }
+
+    @Test
+    fun theComparisonShowsSourceAndSentWithTheChangeMarked() {
+        val picture = checkNotNull(pictureComparison(rich))
+        assertEquals(listOf("Source", "Planned"), picture.group.columns)
+        assertEquals("Planned: the server's plan; no sample yet", picture.group.provenance)
+        val resolution = picture.group.lines.filterIsInstance<InfoLine.Compare>().single { it.label == "Resolution" }
+        assertEquals("3840×2160", resolution.source)
+        assertEquals("1920×1080", resolution.sent)
+        assertTrue(resolution.changed)
+        assertTrue(picture.summaryChanged)
+        val audio = checkNotNull(audioComparison(rich))
+        assertEquals(listOf("Source", "Planned"), audio.group?.columns)
+        assertNotNull(audio.change)
+    }
+
+    @Test
+    fun aCopyShowsTheSourceValueWhereTheCopyCarriesNone() {
+        val copied = rich.copy(
+            kind = SessionKind.DirectStream,
+            sentStream = encoded.copy(video = SentVideo(action = planned("copy")), audio = SentAudio(action = planned("copy"), sourceIndex = planned(1L))),
+        )
+        val picture = checkNotNull(pictureComparison(copied))
+        picture.group.lines.filterIsInstance<InfoLine.Compare>().filter { it.label != "Container" }.forEach {
+            assertEquals(it.label, it.source, it.sent)
+            assertFalse(it.label, it.changed)
+        }
+        assertEquals("Original quality", picture.summary)
+        assertEquals(listOf("Source", "Original track"), audioComparison(copied)?.group?.columns)
+    }
+
+    @Test
+    fun aDescriptionOfAnotherAudioTrackIsDiscarded() {
+        val other = rich.copy(sentStream = encoded.copy(audio = encoded.audio?.copy(sourceIndex = planned(3L))))
+        val audio = checkNotNull(audioComparison(other))
+        assertEquals(listOf("Source"), audio.group?.columns)
+        audio.group?.lines?.filterIsInstance<InfoLine.Compare>()?.forEach { assertNull(it.label, it.sent) }
+    }
+
+    @Test
+    fun anAbsentDescriptionIsNeverFilledFromThePlayer() {
+        val none = rich.copy(sentStream = null, playerSize = "1920×1080", playerAudio = "AAC · Stereo")
+        val picture = checkNotNull(pictureComparison(none))
+        assertEquals(listOf("Source"), picture.group.columns)
+        picture.group.lines.filterIsInstance<InfoLine.Compare>().forEach { assertNull(it.label, it.sent) }
+        assertNull(picture.summary)
+        val rows = playbackInfoRows(none)
+        assertNull(rows.single { it.id == "stream_frame" }.value)
+        assertNull(rows.single { it.id == "stream_format" }.value)
+        assertEquals("1920×1080", rows.single { it.id == "decode_resolution" }.value)
+    }
+
+    @Test
+    fun aFileSentUnchangedHasOneColumn() {
+        val direct = rich.copy(
+            kind = SessionKind.DirectPlay, reasons = emptyList(), sessionId = null, sessionStatus = null,
+            sentStream = SentStream(SentSession("direct_file", "42"), packaging = planned("file")),
+        )
+        val picture = checkNotNull(pictureComparison(direct))
+        assertEquals(listOf("File, sent unchanged"), picture.group.columns)
+        assertEquals("Original quality", picture.summary)
+        val info = buildPlaybackInfo(direct)
+        assertEquals("Direct Play", info.method.word)
+        assertEquals("The original file is sent as stored.", info.reason)
+        // Not verified without the server's description: no "Original quality".
+        assertNull(pictureComparison(direct.copy(sentStream = null))?.summary)
+    }
+
+    @Test
+    fun overviewCarriesStateMethodAndTopics() {
+        val playing = buildPlaybackInfo(rich)
+        assertEquals("Playing", playing.state.word)
+        assertEquals("Transcode", playing.method.word)
+        assertEquals("This display cannot show HDR10.", playing.reason)
+        val topics = checkNotNull(playing.page(InfoPage.Overview)).groups.single().lines.filterIsInstance<InfoLine.Topic>()
+        assertEquals(InfoPage.Diagnostics, topics.last().page)
+        val picture = topics.first { it.page == InfoPage.Picture }
+        assertEquals("1920×1080 · SDR", picture.reading)
+        assertEquals(InfoTone.Changed, picture.secondTone)
+
+        val starting = buildPlaybackInfo(rich.copy(phase = InfoPhase.Starting, startingElapsedMs = 3_400, playerSize = null, renderedRange = null))
+        assertEquals("Starting · 3 s", starting.state.word)
+        val startingPicture = checkNotNull(starting.page(InfoPage.Overview)).groups.single().lines.filterIsInstance<InfoLine.Topic>().first()
+        assertEquals("the one sanctioned placeholder", "Not reported", startingPicture.reading)
+        assertEquals("Starting", buildPlaybackInfo(rich.copy(phase = InfoPhase.Starting, startingElapsedMs = 400)).state.word)
+
+        val offline = buildPlaybackInfo(rich.copy(kind = SessionKind.Offline, sentStream = null, sessionStatus = null, reasons = emptyList()))
+        assertEquals("Offline", offline.method.word)
+        assertNull(offline.page(InfoPage.Health))
+        assertEquals("Offline", offline.strip.first().text)
+    }
+
+    @Test
+    fun theStripLeadsWithTheMethodAndDropsAudioAndRateFirst() {
+        val strip = buildPlaybackInfo(rich).strip
+        assertEquals("Transcode", strip.first().text)
+        assertTrue(strip.filter { it.droppable }.isNotEmpty())
+        assertTrue(strip.takeWhile { !it.droppable }.size >= 2)
+    }
+}

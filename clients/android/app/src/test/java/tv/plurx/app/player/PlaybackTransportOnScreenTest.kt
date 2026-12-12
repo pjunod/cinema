@@ -1,54 +1,32 @@
 package tv.plurx.app.player
 
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.dp
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The playback info panel reserves room above the transport block only while
- * the transport is actually composed. Keying the reserve on `controlsVisible`
- * alone squashed the Android TV info body to its header, because opening the
- * panel hides the transport without clearing `controlsVisible`.
+ * The transport block is composed only while no panel is open. Playback info
+ * replaces it like any other panel; the pinned stats strip is not a panel and
+ * leaves it alone (docs/clients/PLAYBACK-INFO-DESIGN.md §3).
  */
-class PlaybackTransportReserveTest {
+class PlaybackTransportOnScreenTest {
     private fun onScreen(
         panel: PlayerPanel? = null,
-        mode: PlaybackStatsMode = PlaybackStatsMode.Standard,
         isInPip: Boolean = false,
         controlsVisible: Boolean = true,
         faulted: Boolean = false,
-    ) = playbackTransportOnScreen(isInPip, controlsVisible, panel, mode, faulted)
+    ) = playbackTransportOnScreen(isInPip, controlsVisible, panel, faulted)
 
     @Test
-    fun infoPanelInAnyModeButMiniHidesTheTransport() {
-        for (mode in listOf(PlaybackStatsMode.Standard, PlaybackStatsMode.Details, PlaybackStatsMode.Debug)) {
-            assertFalse("$mode must not reserve transport height", onScreen(panel = PlayerPanel.Info, mode = mode))
-        }
+    fun anOpenPanelReplacesTheTransport() {
+        for (panel in PlayerPanel.entries) assertFalse("$panel must hide the transport", onScreen(panel = panel))
     }
 
     @Test
-    fun miniInfoStripKeepsTheTransportAndItsReserve() {
-        assertTrue(onScreen(panel = PlayerPanel.Info, mode = PlaybackStatsMode.Mini))
-    }
-
-    @Test
-    fun otherPanelsAndHiddenControlsHideTheTransport() {
-        assertFalse(onScreen(panel = PlayerPanel.Tracks))
-        assertFalse(onScreen(panel = PlayerPanel.Settings))
+    fun hiddenControlsPictureInPictureAndFaultsHideTheTransport() {
         assertFalse(onScreen(controlsVisible = false))
         assertFalse(onScreen(isInPip = true))
         assertFalse(onScreen(faulted = true))
         assertTrue(onScreen())
-    }
-
-    @Test
-    fun aTransportThatIsNotOnScreenReservesNothingWhateverWasLastMeasured() {
-        val density = Density(2f)
-        assertEquals(0.dp, playbackTransportReserve(false, 640, density))
-        assertEquals(320.dp, playbackTransportReserve(true, 640, density))
-        assertEquals(PlaybackTransportReserveFallback, playbackTransportReserve(true, 0, density))
     }
 }
