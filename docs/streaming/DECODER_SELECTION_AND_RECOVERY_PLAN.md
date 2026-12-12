@@ -1299,7 +1299,7 @@ test names. They must actually run matching tests and report nonzero counts.
 ```bash
 rustc +1.97.1 --version
 cargo +1.97.1 test -p plurx-core --test decoder_selection
-cargo +1.97.1 test -p plurxd --bin plurxd decoder_health
+cargo +1.97.1 test -p plurxd-media --lib decoder_health
 cargo +1.97.1 test -p plurxd --bin plurxd decoder_recovery
 ```
 
