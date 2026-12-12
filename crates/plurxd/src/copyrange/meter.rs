@@ -1,8 +1,5 @@
 //! Progress and back-pressure state for a growing Source copy.
-use std::{
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
-    time::Duration,
-};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 pub(super) use plurxd_media::copyrange::meter::{await_reporting_stall, ProductionMeter};
 
@@ -224,6 +221,7 @@ impl ProductionStall {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::time::Instant;
 
     fn capture() -> (Arc<crate::logbuf::LogBuffer>, impl Sized) {
