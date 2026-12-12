@@ -253,20 +253,24 @@ def render(reading, previous=None):
         lines.append("")
         lines.append(title)
         header = f"  {'path':58} {'starts':>6} {'seen':>5} {'median':>8} {'p90':>8} {'over':>5}"
-        lines.append(header + ("   median before" if previous else ""))
-        for key, cell in sorted(cells.items(), key=lambda kv: -kv[1]["starts"]):
-            if cell["starts"] < minimum:
+        lines.append(header + ("   starts before   median before" if previous else ""))
+        keys = sorted(cells.keys() | old.keys(), key=lambda key: (-cells.get(key, {}).get("starts", 0), key))
+        for key in keys:
+            cell = cells.get(key) or summarize([])
+            previous_cell = old.get(key, {})
+            previous_starts = previous_cell.get("starts", 0)
+            if max(cell["starts"], previous_starts) < minimum:
                 continue
             line = (
                 f"  {key:58} {cell['starts']:>6} {cell['presented']:>5} "
                 f"{seconds(cell['p50_ms']):>8} {seconds(cell['p90_ms']):>8} {cell['over_budget']:>5}"
             )
             if previous:
-                before = old.get(key, {}).get("p50_ms")
+                before = previous_cell.get("p50_ms")
                 change = ""
                 if before is not None and cell["p50_ms"] is not None:
                     change = f" ({(cell['p50_ms'] - before) / 1000:+.1f} s)"
-                line += f"   {seconds(before)}{change}"
+                line += f"   {previous_starts:>13}   {seconds(before)}{change}"
             lines.append(line)
 
     table("By engine", "by_path", 1)

@@ -149,6 +149,15 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("median before", text)
         self.assertIn("5.0 s (-3.0 s)", text)
 
+    def test_a_comparison_keeps_paths_seen_only_in_the_saved_reading(self):
+        before = MATRIX.build(
+            [start(f"was-{i}", route="rolling", ttff_ms=5000) for i in range(3)], 14, NOW
+        )
+        after = MATRIX.build([start("now")], 14, NOW)
+        text = MATRIX.render(after, before)
+        row = next(line for line in text.splitlines() if "rolling copy | sdr-h264 | tvos" in line)
+        self.assertEqual(row.split()[-9:], ["tvos", "0", "0", "-", "-", "0", "3", "5.0", "s"])
+
     def test_a_comparison_shows_current_and_saved_fleet_coverage(self):
         before = MATRIX.build(self.rows(), 14, NOW)
         after = MATRIX.build(self.rows(), 14, NOW)
