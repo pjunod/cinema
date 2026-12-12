@@ -412,6 +412,20 @@ to = "crates/plurxd-media-core/src/copyseg.rs"
 from = "crates/plurxd/src/decode_facts.rs"
 to = "crates/plurxd-media-core/src/decode_facts.rs"
 
+# The fixed probe moved to core before the crate split (8e5347f5c).
+# Keep the old platform-specific corrections on those actual implementations.
+[[moves]]
+from = "crates/plurxd/src/decode_facts/macos_wasm.rs"
+to = "crates/plurx-core/src/process/fixed_probe/macos_wasm.rs"
+
+[[moves]]
+from = "crates/plurxd/src/decode_facts/macos_wasm/signing.rs"
+to = "crates/plurx-core/src/process/fixed_probe/macos_wasm/signing.rs"
+
+[[moves]]
+from = "crates/plurxd/src/decode_facts/pi_namespace.rs"
+to = "crates/plurx-core/src/process/fixed_probe/pi_namespace.rs"
+
 [[moves]]
 from = "crates/plurxd/src/decode_facts/source_reads.rs"
 to = "crates/plurxd-media-core/src/decode_facts/source_reads.rs"
