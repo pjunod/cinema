@@ -7,7 +7,7 @@ use crate::{
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     response::Response,
     routing::{get, post},
     Router,
@@ -84,5 +84,24 @@ pub(crate) async fn peer(
     body: Bytes,
 ) -> Result<Response, StatusCode> {
     crate::http::internal_media::authorize(&state, &headers, "POST", PEER_PATH, &body).await?;
-    diagnostics::peer_snapshot(state.store.clone(), &state.cluster, headers, body).await
+    let bytes = diagnostics::peer_snapshot(state.store.clone(), body).await?;
+    let auth = plurxd_cluster::cluster::calls::exact_auth_from_headers(&headers)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let payload = plurxd_cluster::cluster::calls::signed_response_payload(200, &bytes);
+    let signature = state
+        .cluster
+        .authentication()
+        .sign_exact_response(&auth.node_id, &auth.nonce, PEER_PATH, &payload)
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let mut response = diagnostics::private(bytes);
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        plurxd_cluster::cluster::calls::RESPONSE_SIGNATURE_HEADER,
+        axum::http::HeaderValue::from_str(&signature)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+    );
+    Ok(response)
 }

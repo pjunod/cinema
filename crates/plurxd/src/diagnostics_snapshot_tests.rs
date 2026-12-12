@@ -8,7 +8,7 @@ use crate::http::{
 use crate::state::AppState;
 use axum::{
     extract::{Path, State},
-    http::Method,
+    http::{HeaderMap, Method},
 };
 use plurx_core::{
     domain::MediaSessionActivation, playback_principal::PlaybackPrincipal, store::SqliteStore,

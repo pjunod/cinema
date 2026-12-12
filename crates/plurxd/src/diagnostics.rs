@@ -1,7 +1,7 @@
 //! Node-local incident projection: positive attribution, bounded memory, no control.
 use axum::{
     body::Bytes,
-    http::{header, HeaderMap, StatusCode},
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -348,7 +348,7 @@ struct Request {
     correlation: Option<String>,
 }
 
-fn private(value: impl IntoResponse) -> Response {
+pub(crate) fn private(value: impl IntoResponse) -> Response {
     let mut r = value.into_response();
     r.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -696,10 +696,8 @@ pub(crate) fn erase_snapshot(
 }
 pub(crate) async fn peer_snapshot(
     store: Arc<dyn plurx_core::store::Store>,
-    cluster: &crate::cluster::Cluster,
-    headers: HeaderMap,
     body: Bytes,
-) -> Result<Response, StatusCode> {
+) -> Result<Vec<u8>, StatusCode> {
     let scope: PeerScope =
         serde_json::from_value(strict_json(&body, 16 * 1024).map_err(|_| StatusCode::BAD_REQUEST)?)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -725,24 +723,7 @@ pub(crate) async fn peer_snapshot(
     if bytes.len() > 192 * 1024 {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let auth = plurxd_cluster::cluster::calls::exact_auth_from_headers(&headers)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let payload = plurxd_cluster::cluster::calls::signed_response_payload(200, &bytes);
-    let signature = cluster
-        .authentication()
-        .sign_exact_response(&auth.node_id, &auth.nonce, PEER_PATH, &payload)
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let mut response = private(bytes);
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/json"),
-    );
-    response.headers_mut().insert(
-        plurxd_cluster::cluster::calls::RESPONSE_SIGNATURE_HEADER,
-        axum::http::HeaderValue::from_str(&signature)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-    );
-    Ok(response)
+    Ok(bytes)
 }
 
 #[cfg(test)]
