@@ -3163,7 +3163,7 @@ where
     }
 
     let (cancel_rx, guard) =
-        match claim_window(session, sequence, &cached, anchor_seconds, window_seconds) {
+        match claim_window(session, sequence, &cached, anchor_seconds, window_seconds).await {
             WindowClaim::Declined => return false,
             WindowClaim::Joined => return true,
             WindowClaim::Started { cancel, guard } => (cancel, guard),
