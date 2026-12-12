@@ -1299,7 +1299,7 @@ class RepositoryContractTests(unittest.TestCase):
 
     def test_serial_ignored_tests_are_the_ones_make_unit_runs(self):
         makefile = (ROOT / "Makefile").read_text()
-        recipe = makefile.split("vodencode-restart-check: ##", 1)[1].split("\n\n", 1)[0]
+        recipe = makefile.split("\nvodencode-restart-check:", 1)[1].split("\n\n", 1)[0]
         self.assertEqual(sorted(self.config.serial_ignored["plurxd"]),
                          sorted(re.findall(r"(vodserve::tests::\w+)", recipe)))
 

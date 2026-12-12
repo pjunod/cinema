@@ -104,8 +104,11 @@ assert.throws(()=>shape.domShape({...shell,html:shell.html.replace('id="pbplay"'
             self.assertIn(command, target)
         self.assertNotIn(".test.js", target)
         self.assertNotIn("browser-check", target)
-        # `web-check` depends on `web-unit-check`, which holds the Node lines.
-        full = makefile.split("\nweb-check:", 1)[1].split("## ---- packaging", 1)[0]
+        web_check = makefile.split("\nweb-check:", 1)[1].split("\n\n", 1)[0]
+        dependencies = web_check.splitlines()[0].split("#", 1)[0].split()
+        self.assertIn("web-unit-check", dependencies)
+        web_unit_check = makefile.split("\nweb-unit-check:", 1)[1].split("\n\n", 1)[0]
+        full = web_check + "\n" + web_unit_check
         for retained in ("asset-load.test.js", "player-typedef.test.js", "web-hls-startup-browser-check",
                          "subtitle-readiness-browser-check", "player-input-contract.test.js", "player-dom.test.js"):
             self.assertIn(retained, full)

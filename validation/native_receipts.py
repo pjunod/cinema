@@ -136,7 +136,8 @@ BUILD_SPECS = {
     # docker-up comment; no native recipe changes.
     # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
     # native recipe changes.
-    'Makefile': '65a940267964bc7652db4141370dc5e97061b72830a509cacc28e240cfc00275',
+    # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
+    'Makefile': '6645b66a8cdf9dd3606ee9f70f704f2e0b15c11b5cbedb14abdf4ad39a19609b',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
