@@ -453,7 +453,7 @@ impl CopyAnalysisRegistry {
     fn send(&self, message: CopyAnalysisMessage) -> bool {
         let sent = self.sender.try_send(message).is_ok();
         if sent {
-            crate::state::wake_fragment_analysis();
+            crate::job_manager::wake_fragment_analysis();
         }
         sent
     }

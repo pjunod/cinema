@@ -824,7 +824,7 @@ pub(super) fn test_monitored_ack(
     state: &AppState,
     incarnation: Uuid,
 ) -> impl std::future::Future<Output = (DriverClosureReceipt, ForwardIngress)> + '_ {
-    let registry = &state.transcode.source_http_starts.forwarding;
+    let registry = &state.source_http_starts.forwarding;
     let held = registry
         .held
         .lock()
@@ -909,7 +909,7 @@ async fn acknowledge(
     Ok(())
 }
 async fn reconcile_closed(state: &AppState, owner_identity: Option<&str>, deadline: Instant) {
-    let registry = &state.transcode.source_http_starts.forwarding;
+    let registry = &state.source_http_starts.forwarding;
     // Exact retry/End repairs only its retained principal. Cross-principal
     // reclamation is admission/cache maintenance, never a per-segment sweep.
     // Only joined observers identify closure; missing rows/timeouts do not.
@@ -947,7 +947,7 @@ fn monitor(
     }
     let state = state.clone();
     let held_copy = Arc::clone(held);
-    let registry = state.transcode.source_http_starts.forwarding.clone();
+    let registry = state.source_http_starts.forwarding.clone();
     if connection
         .monitor(async move {
             let _receipt = held_copy.obligation.joined().await;
@@ -1003,7 +1003,7 @@ async fn register(
     connection: &crate::SharingConnectionCancellation,
     deadline: Instant,
 ) -> Result<ForwardIngress, ApiError> {
-    let registry = &state.transcode.source_http_starts.forwarding;
+    let registry = &state.source_http_starts.forwarding;
     // Only one known registration per retained principal runs on this ingress.
     // An unknown exchange leaves its common pending fence intact after this
     // coordinator releases; a different driver cannot adopt that reservation.
@@ -1383,12 +1383,7 @@ async fn route(
         trace.at("ingress.route_resolution");
         let route = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
             #[cfg(test)]
-            state
-                .transcode
-                .source_http_starts
-                .discovery_pause
-                .hold()
-                .await;
+            state.source_http_starts.discovery_pause.hold().await;
             super::resolve_forward_route(&state, &headers, &path, &bytes, &connection, deadline)
                 .await
         });
@@ -1481,7 +1476,6 @@ async fn route(
                 if fresh_choice {
                     trace.at("ingress.candidate_pin");
                     state
-                        .transcode
                         .source_http_starts
                         .forwarding
                         .pin(&mut fresh, &routing_recipe(&path, &bytes)?)?;
@@ -1528,7 +1522,6 @@ async fn route(
                     && is_unassigned_retarget(&prepared.body)
                 {
                     if !state
-                        .transcode
                         .source_http_starts
                         .forwarding
                         .unpin_unassigned_retarget(&fresh, &routing_recipe(&path, &bytes)?)
@@ -1544,11 +1537,7 @@ async fn route(
                         && prepared.status.is_success()
                         && settled_cleanup_reply(&fresh, &prepared.body)
                     {
-                        state
-                            .transcode
-                            .source_http_starts
-                            .forwarding
-                            .unpin_assigned(&fresh);
+                        state.source_http_starts.forwarding.unpin_assigned(&fresh);
                     }
                     return Ok(response);
                 }
@@ -1565,11 +1554,7 @@ async fn route(
                 {
                     return Err(unavailable());
                 }
-                state
-                    .transcode
-                    .source_http_starts
-                    .forwarding
-                    .unpin_assigned(&fresh);
+                state.source_http_starts.forwarding.unpin_assigned(&fresh);
                 assigned
             }
             ForwardRoute::Local => return Err(unavailable()),

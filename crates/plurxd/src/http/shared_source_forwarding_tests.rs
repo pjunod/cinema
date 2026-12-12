@@ -545,7 +545,6 @@ async fn actual_nonowner_forwarding(
     recipe["control_epoch"] = json!(epoch);
     let entry = worker
         .state
-        .transcode
         .source_http_starts
         .entries
         .lock()
@@ -561,7 +560,6 @@ async fn actual_nonowner_forwarding(
     assert_eq!(
         worker
             .state
-            .transcode
             .source_http_starts
             .entries
             .lock()
@@ -572,7 +570,6 @@ async fn actual_nonowner_forwarding(
     );
     assert!(
         ingress
-            .transcode
             .source_http_starts
             .entries
             .lock()

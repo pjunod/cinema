@@ -75,7 +75,6 @@ async fn actual_actor_adapters(encoded: bool) {
         .expect("fresh actual Source reference");
     let entry = fixture
         .state
-        .transcode
         .source_http_starts
         .current_entry(grant, &hash, &viewer, &input.start)
         .expect("actual retained invocation");

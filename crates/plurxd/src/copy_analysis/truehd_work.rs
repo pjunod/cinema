@@ -150,7 +150,7 @@ pub(crate) async fn soundtrack_ready(
         })
         .await
         .map_err(io::Error::other)?;
-    crate::state::wake_fragment_analysis();
+    crate::job_manager::wake_fragment_analysis();
     Ok(None)
 }
 
