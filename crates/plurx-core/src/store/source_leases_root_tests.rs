@@ -522,6 +522,101 @@ async fn foreground_startup_reprojects_after_nested_root_is_added() {
     );
 }
 
+#[tokio::test]
+async fn playback_startup_blocks_title_scan_and_fragment_index_on_the_storage_domain() {
+    use super::super::background_jobs_resources::{
+        register_foreground, ForegroundSourceOwner, ForegroundSourcePolicy,
+    };
+
+    let store = roots_store(
+        &["/movies", "/analysis"],
+        &[(1, "/movies/playback.mkv"), (2, "/analysis/background.mkv")],
+    )
+    .await;
+    map_domain(&store, "/movies", "shared-disk").await;
+    map_domain(&store, "/analysis", "shared-disk").await;
+    let scanner_digest = "a".repeat(64);
+    sql(
+        &store,
+        &format!(
+            "INSERT INTO dv_title_jobs_demand(revision,file_id,scanner_digest) VALUES(1,2,'{scanner_digest}')"
+        ),
+    )
+    .await;
+    let mut title_scan = job(0, false, 2, 1_000);
+    title_scan.payload = JobPayload::DvTitleScan {
+        file_id: 2,
+        source_size: 100,
+        source_mtime: 1,
+        probe_revision: 1,
+        scanner_digest,
+    };
+    title_scan.dedupe_key = "dv-title:startup-source-test".into();
+    title_scan.request.scope = "dv-title".into();
+    title_scan.request.consumer_kind = "dv_title_scan".into();
+    title_scan.request.consumer_ref = "2".into();
+    let title_scan_id = title_scan.id.clone();
+    let outcome = store
+        .enqueue_job(title_scan)
+        .await
+        .expect("enqueue title scan");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    let fragment_index_id = enqueue_file(&store, 1, 2, false, 1_000).await;
+    let owner = ForegroundSourceOwner {
+        owner_id: uuid::Uuid::new_v4().to_string(),
+        lifetime_id: "startup-playback".into(),
+        session_incarnation: uuid::Uuid::new_v4().to_string(),
+        producer_attempt: "producer-1".into(),
+        node_id: "node-a".into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        file_id: 1,
+        source_size: 100,
+        source_mtime: 1,
+        source_generation: "source:1".into(),
+        policy: ForegroundSourcePolicy::Rolling,
+    };
+    register_foreground(&store, owner, 1_000, 2_000)
+        .await
+        .expect("register playback")
+        .expect("foreground lease");
+
+    let jobs = [
+        (title_scan_id, JobKind::DvTitleScan),
+        (fragment_index_id, JobKind::FragmentIndexBuild),
+    ];
+    for (id, kind) in &jobs {
+        let mut active = claim_on(id, 0, "node-b", 1_001);
+        active.kind = *kind;
+        let verdict = store
+            .explain_job_claim(active.clone())
+            .await
+            .expect("explain claim")
+            .expect("job exists");
+        assert_eq!(
+            verdict.block,
+            Some(ClaimBlock::ForegroundWindow),
+            "{kind:?}"
+        );
+        assert!(
+            claimed(&store, active).await.is_none(),
+            "{kind:?} must yield to startup on another root and node sharing the disk"
+        );
+    }
+
+    for (id, kind) in jobs {
+        // An expired, non-quiescent lease still protects the disk for 60 s.
+        let mut expired = claim_on(&id, 0, "node-b", 62_001);
+        expired.kind = kind;
+        assert!(
+            claimed(&store, expired).await.is_some(),
+            "{kind:?} must be eligible after the startup lease and its grace period"
+        );
+    }
+}
+
 /// The raw v1 resume command is subject to the same root maintenance cap as
 /// the new Rust API. A paused live job may use the third, live-only slot.
 #[tokio::test]
