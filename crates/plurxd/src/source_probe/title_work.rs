@@ -1181,7 +1181,7 @@ async fn execute(
         mode,
         reused,
         super::run_source_admitted_probe(
-            &state.transcode,
+            state.transcode.as_ref(),
             &admission,
             &cancel,
             &shutdown,
@@ -1395,7 +1395,7 @@ async fn qualify_owned(
 ) {
     let qualification = cancel.child_token();
     match super::run_source_admitted_probe(
-        &state.transcode,
+        state.transcode.as_ref(),
         admission,
         &qualification,
         shutdown,

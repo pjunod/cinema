@@ -803,7 +803,7 @@ async fn execute(
         _ => unreachable!(),
     };
     let work = run_source_admitted_probe(
-        &state.transcode,
+        state.transcode.as_ref(),
         &admission,
         &cancel,
         shutdown,
@@ -998,7 +998,7 @@ async fn execute(
 /// source scans use the pause controller in `run_source_admitted_probe`.
 #[cfg(any(test, not(target_os = "linux")))]
 async fn run_admitted_probe<F, T, E>(
-    transcode: &crate::transcode::TranscodeManager,
+    worker: &dyn crate::fragment_admission::FragmentWorker,
     admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
@@ -1008,7 +1008,7 @@ async fn run_admitted_probe<F, T, E>(
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
-    if shutdown.is_cancelled() || !transcode.fragment_worker_idle(admission) {
+    if shutdown.is_cancelled() || !worker.fragment_worker_idle(admission) {
         cancel.cancel();
     }
     // Coercion shares the SAME admitted Arc; it creates no replacement owner.
@@ -1022,7 +1022,7 @@ where
         tokio::select! {
             result = &mut work => return result,
             () = tokio::time::sleep(Duration::from_millis(250)) => {
-                if shutdown.is_cancelled() || !transcode.fragment_worker_idle(admission) { cancel.cancel(); }
+                if shutdown.is_cancelled() || !worker.fragment_worker_idle(admission) { cancel.cancel(); }
                 if let Some(progress) = progress { progress.keep_fresh(); }
             }
         }
@@ -1037,7 +1037,7 @@ where
     reason = "owned scan retains both physical and durable controls plus source/tool identity validation"
 )]
 pub(crate) async fn run_source_admitted_probe<F, T, E, V, VF>(
-    transcode: &crate::transcode::TranscodeManager,
+    worker: &dyn crate::fragment_admission::FragmentWorker,
     admission: &Arc<crate::fragment_admission::FragmentAdmission>,
     cancel: &CancellationToken,
     shutdown: &CancellationToken,
@@ -1056,7 +1056,7 @@ where
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (fence, validate_resume);
-        run_admitted_probe(transcode, admission, cancel, shutdown, progress, work).await
+        run_admitted_probe(worker, admission, cancel, shutdown, progress, work).await
     }
     #[cfg(target_os = "linux")]
     {
@@ -1085,7 +1085,7 @@ where
         let mut finite_hold_pressure_revision = None;
         loop {
             if shutdown.is_cancelled()
-                || !transcode.fragment_worker_idle(admission)
+                || !worker.fragment_worker_idle(admission)
                 || control.pause_budget_exhausted()
             {
                 cancel.cancel();
@@ -1188,7 +1188,7 @@ where
                     // access source while this same claim's slot is paused.
                     while source_paused && !cancel.is_cancelled() {
                         control.suspend_pause_credit(control.observation().revision);
-                        if shutdown.is_cancelled() || !transcode.fragment_worker_idle(admission)
+                        if shutdown.is_cancelled() || !worker.fragment_worker_idle(admission)
                             || control.pause_budget_exhausted() || !validate_resume().await { cancel.cancel(); break; }
                         if fence.resume_source().await.unwrap_or(false) {
                             control.resume(control.observation().revision);
@@ -1365,7 +1365,7 @@ mod tests {
             let marker = marker.clone();
             tokio::spawn(async move {
                 run_admitted_probe(
-                    &manager,
+                    manager.as_ref(),
                     &admission,
                     &CancellationToken::new(),
                     &CancellationToken::new(),
@@ -1804,7 +1804,7 @@ mod tests {
                     )
                 };
                 run_admitted_probe(
-                    &manager,
+                    manager.as_ref(),
                     &admission,
                     &cancel,
                     &CancellationToken::new(),

@@ -210,7 +210,7 @@ pub(super) async fn execute(
         crate::analysis_progress::dv_title_stage::COMPARING,
     );
     super::run_source_admitted_probe(
-        &context.state.transcode,
+        context.state.transcode.as_ref(),
         context.admission,
         &cancel,
         context.shutdown,

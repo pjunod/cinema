@@ -14,6 +14,11 @@ use std::time::Duration;
 /// live start is willing to queue, and the poll itself costs nothing.
 pub(crate) const PRODUCER_POLL: Duration = Duration::from_millis(250);
 
+/// Recheck whether an existing admission may keep running as demand changes.
+pub(crate) trait FragmentWorker: Sync {
+    fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool;
+}
+
 pub(crate) struct FragmentAdmission {
     /// Bounded qualification for an active playback successor, not maintenance.
     playback_qualification: bool,

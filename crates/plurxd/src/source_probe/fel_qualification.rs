@@ -2688,7 +2688,7 @@ mod tests {
         };
         let token = tokio_util::sync::CancellationToken::new();
         let outcome = super::super::run_admitted_probe(
-            &state.transcode,
+            state.transcode.as_ref(),
             &admission,
             &token,
             &tokio_util::sync::CancellationToken::new(),
