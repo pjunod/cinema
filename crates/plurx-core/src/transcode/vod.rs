@@ -1526,6 +1526,21 @@ impl VodSharedAudioRecipe {
         self.source_copy.as_ref()
     }
 
+    /// Ordinal of the source audio stream this soundtrack carries (`a:N`).
+    pub fn audio_index(&self) -> i64 {
+        self.audio_index
+    }
+
+    /// Channel count of the AAC encode. A source copy keeps the source's.
+    pub fn audio_channels(&self) -> u32 {
+        self.audio_channels
+    }
+
+    /// Target bitrate of the AAC encode, kb/s. A source copy has none.
+    pub fn audio_bitrate_kbps(&self) -> u32 {
+        self.audio_bitrate_kbps
+    }
+
     pub fn is_source_copy(&self) -> bool {
         self.source_copy.is_some()
     }
