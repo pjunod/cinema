@@ -5,3 +5,11 @@ source = "clients/apple/Sources/PlayerSurface.swift"
 source_anchor = "layoutCaptions(videoRect: videoRect)"
 test = "clients/apple/Tests/CaptionPlacementTests.swift"
 test_anchor = "func testTwoLinesMoveTogetherAndReturnOnExpansionWithoutRescheduling() throws {"
+
+[[fixes]]
+id = "apple.encoded-caption-bars"
+commits = ["603dcd3417016143814f879d79740a015b70b82a"]
+source = "clients/apple/Sources/CaptionBars.swift"
+source_anchor = "self.bars.observe(fraction, at: displayTime)"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testEncodedBarsRequireStableFramesAndWithdrawOnFirstExpansion() throws {"
