@@ -192,7 +192,8 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # names compile.yml, the validation import closure and the cargo-cache helpers. The
 # select, shard, verdict and merge-base recipes and every lane receipt are unchanged.
 # The plurxd-cluster crate (split C1) adds its source to the census and media_io_guard reads.
-RELOCATED_RUST_INPUTS_SHA256 = '7591c6f58038e6353fd57a3b7dd6acdbdd2c087ac306cae8af0e882565a3f0f7'
+# Declare the applied-view SQL walks and uncapped output directory.
+RELOCATED_RUST_INPUTS_SHA256 = 'c43c830c12a5c6182cbe6a259d51ef6412495f994f7a9530f228ce6ea697bfec'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

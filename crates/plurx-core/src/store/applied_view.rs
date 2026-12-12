@@ -2451,6 +2451,24 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
     }
 
+    // These workspace walks belong only to the four SQL censuses. Keep
+    // validation/rust-unit-inputs.toml in sync when the roots change.
+    fn sql_source_roots() -> impl Iterator<Item = (&'static str, std::path::PathBuf)> {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace crates directory");
+        [
+            "plurx-core",
+            "plurxd",
+            "plurxd-base",
+            "plurxd-cluster",
+            "plurxd-playback",
+            "plurxd-telemetry",
+        ]
+        .into_iter()
+        .map(move |name| (name, crates.join(name).join("src")))
+    }
+
     /// The trigger half of the settings floor: [`SETTINGS_TRIGGER_TABLES`]
     /// names exactly the tables whose triggers write `settings` — directly,
     /// or by writing a listed table the way its trigger fires — and each
@@ -2502,14 +2520,7 @@ mod tests {
             .iter()
             .filter_map(|(_, literal)| literal.map(|literal| literal.trim_matches('\'')))
             .collect();
-        for dir in [
-            root.clone(),
-            root.join("../../plurxd/src"),
-            root.join("../../plurxd-base/src"),
-            root.join("../../plurxd-cluster/src"),
-            root.join("../../plurxd-playback/src"),
-            root.join("../../plurxd-telemetry/src"),
-        ] {
+        for (_, dir) in sql_source_roots() {
             for (path, text) in production_sources(&dir, "") {
                 for literal in sql_texts(&path, &text) {
                     assert!(
@@ -2576,14 +2587,7 @@ mod tests {
             .iter()
             .filter_map(|(_, literal)| literal.map(|literal| literal.trim_matches('\'')))
             .collect();
-        for dir in [
-            root.clone(),
-            root.join("../../plurxd/src"),
-            root.join("../../plurxd-base/src"),
-            root.join("../../plurxd-cluster/src"),
-            root.join("../../plurxd-playback/src"),
-            root.join("../../plurxd-telemetry/src"),
-        ] {
+        for (_, dir) in sql_source_roots() {
             for (path, text) in production_sources(&dir, "") {
                 for literal in sql_texts(&path, &text) {
                     assert!(
@@ -2758,22 +2762,9 @@ mod tests {
     /// store's floored client (D3b), or writes no replicated row.
     #[test]
     fn every_files_writer_is_floored_or_writes_no_replicated_row() {
-        let root = crate_src();
-        let daemon = root.join("../../plurxd/src");
-        let daemon_base = root.join("../../plurxd-base/src");
-        let daemon_cluster = root.join("../../plurxd-cluster/src");
-        let daemon_playback = root.join("../../plurxd-playback/src");
-        let daemon_telemetry = root.join("../../plurxd-telemetry/src");
         let mut writers = std::collections::BTreeSet::new();
-        for (crate_name, dir) in [
-            ("plurx-core", &root),
-            ("plurxd", &daemon),
-            ("plurxd-base", &daemon_base),
-            ("plurxd-cluster", &daemon_cluster),
-            ("plurxd-playback", &daemon_playback),
-            ("plurxd-telemetry", &daemon_telemetry),
-        ] {
-            for (path, text) in production_sources(dir, "") {
+        for (crate_name, dir) in sql_source_roots() {
+            for (path, text) in production_sources(&dir, "") {
                 if sql_texts(&path, &text).into_iter().any(writes_files) {
                     writers.insert(format!("{crate_name}/{path}"));
                 }
@@ -2805,22 +2796,9 @@ mod tests {
     /// holding one fails here until its writer is named.
     #[test]
     fn every_settings_writer_is_floored_or_writes_no_replicated_row() {
-        let root = crate_src();
-        let daemon = root.join("../../plurxd/src");
-        let daemon_base = root.join("../../plurxd-base/src");
-        let daemon_cluster = root.join("../../plurxd-cluster/src");
-        let daemon_playback = root.join("../../plurxd-playback/src");
-        let daemon_telemetry = root.join("../../plurxd-telemetry/src");
         let mut writers = std::collections::BTreeSet::new();
-        for (crate_name, dir) in [
-            ("plurx-core", &root),
-            ("plurxd", &daemon),
-            ("plurxd-base", &daemon_base),
-            ("plurxd-cluster", &daemon_cluster),
-            ("plurxd-playback", &daemon_playback),
-            ("plurxd-telemetry", &daemon_telemetry),
-        ] {
-            for (path, text) in production_sources(dir, "") {
+        for (crate_name, dir) in sql_source_roots() {
+            for (path, text) in production_sources(&dir, "") {
                 if sql_texts(&path, &text).into_iter().any(|sql| {
                     // The facade now owns this backup anchor. Its exact SQL
                     // appends a committed cut and cannot change settings rows.
@@ -2855,6 +2833,7 @@ mod tests {
         // The store's raw-client writes are schema installation and
         // provisioning at store construction, before the applied view
         // exists; anything else goes through TimedClient.
+        let root = crate_src();
         for (path, text) in production_sources(&root, "store") {
             // The consistent-read census is a test-only source scanner:
             // the client calls in it are the patterns it searches for.

@@ -96,6 +96,34 @@ exempt = [
 # list; the archive job fails when a named test does not exist.
 [[dynamic]]
 crate = "plurx-core"
+file = "crates/plurx-core/src/store/applied_view.rs"
+function = "sql_source_roots"
+reads = [
+    "crates/plurx-core/src/**",
+    "crates/plurxd/src/**",
+    "crates/plurxd-base/src/**",
+    "crates/plurxd-cluster/src/**",
+    "crates/plurxd-playback/src/**",
+    "crates/plurxd-telemetry/src/**",
+]
+tests = [
+    "store::applied_view::tests::settings_trigger_tables_name_every_trigger_that_writes_settings",
+    "store::applied_view::tests::files_trigger_tables_name_every_trigger_that_writes_files",
+    "store::applied_view::tests::every_files_writer_is_floored_or_writes_no_replicated_row",
+    "store::applied_view::tests::every_settings_writer_is_floored_or_writes_no_replicated_row",
+]
+reason = "The four SQL censuses inspect production code in the store and daemon crates."
+
+[[dynamic]]
+crate = "plurxd"
+file = "crates/plurxd/tests/uncapped_node.rs"
+function = "an_uncapped_node_serves_direct_play_and_adaptive_creates"
+reads = []
+tests = []
+reason = "Uses the checkout volume for a new temporary directory. No workspace files are read."
+
+[[dynamic]]
+crate = "plurx-core"
 file = "crates/plurx-core/src/process/census.rs"
 function = "daemon_production_sources"
 reads = [
@@ -127,9 +155,15 @@ reason = "Builds expected paths for comparison; daemon_production_sources declar
 crate = "plurx-core"
 file = "crates/plurx-core/src/process/census.rs"
 function = "clippy_refuses_every_spawning_method_outside_tests"
-reads = ["clippy.toml"]
+reads = [
+    "clippy.toml",
+    "crates/plurx-core/src/lib.rs",
+    "crates/plurxd/src/lib.rs",
+    "spikes/*/Cargo.toml",
+    "spikes/*/clippy.toml",
+]
 tests = ["process::census::clippy_refuses_every_spawning_method_outside_tests"]
-reason = "Reads the workspace clippy.toml (an input of every crate already)."
+reason = "Checks workspace spawn policy, crate attributes and separate spike workspaces."
 
 [[dynamic]]
 crate = "plurxd"
