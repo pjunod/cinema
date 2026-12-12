@@ -20,6 +20,33 @@ pub(crate) trait FragmentWorker: Sync {
     fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool;
 }
 
+/// Translation, transcription and model installation use the same live capacity pool.
+#[async_trait::async_trait]
+pub(crate) trait SubtitleCapacity: FragmentWorker {
+    async fn admit_fragment(&self) -> Option<FragmentAdmission>;
+    async fn admit_speech(&self) -> Option<FragmentAdmission>;
+    async fn admit_speech_queued(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission>;
+    async fn admit_progressive_speech(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission>;
+    async fn admit_background_progressive_speech(&self) -> Option<FragmentAdmission>;
+    async fn speech_capacity_observation(&self) -> (usize, usize, bool);
+}
+
+/// Read verification can reacquire a speculative slot, without job or producer authority.
+#[async_trait::async_trait]
+pub(crate) trait ReadCapacity: Send + Sync {
+    async fn read_attestation_limits(&self) -> (usize, usize);
+    fn admit_read_attestation(
+        &self,
+        limits: (usize, usize),
+    ) -> Option<crate::admission::TranscodePermit>;
+}
+
 pub(crate) struct FragmentAdmission {
     /// Bounded qualification for an active playback successor, not maintenance.
     playback_qualification: bool,

@@ -189,7 +189,7 @@ pub(crate) struct LocalWorker<'a> {
     pub(crate) node_id: &'a str,
     pub(crate) server_name: &'a str,
     pub(crate) models: &'a crate::subtitle_models::Runtime,
-    pub(crate) transcode: &'a crate::transcode::TranscodeManager,
+    pub(crate) transcode: &'a dyn crate::fragment_admission::SubtitleCapacity,
     pub(crate) shutdown: &'a tokio_util::sync::CancellationToken,
     pub(crate) authority: Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
     pub(crate) cache_root: &'a std::path::Path,
@@ -532,7 +532,7 @@ pub(crate) async fn source_worker(node_id: &str, file: &MediaFile) -> Result<Str
 pub(crate) struct ReadServices<'a> {
     pub(crate) store: &'a Arc<dyn plurx_core::store::Store>,
     pub(crate) runtime: &'a Runtime,
-    pub(crate) transcode: &'a Arc<crate::transcode::TranscodeManager>,
+    pub(crate) transcode: Arc<dyn crate::fragment_admission::ReadCapacity>,
     pub(crate) node_id: &'a str,
     pub(crate) shutdown: &'a tokio_util::sync::CancellationToken,
 }

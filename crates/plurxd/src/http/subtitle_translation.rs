@@ -1326,7 +1326,7 @@ pub(super) async fn authorize_asset_source(
     let services = crate::subtitle_translation::ReadServices {
         store: &state.store,
         runtime: &state.subtitle_models.translation,
-        transcode: &state.transcode,
+        transcode: state.transcode.clone(),
         node_id: &state.node_id,
         shutdown: &state.shutdown,
     };
