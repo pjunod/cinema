@@ -386,13 +386,19 @@ impl LiveDeliveryPlan {
     /// track's channel count is a ceiling the encoder may lower once it sees
     /// the first decoded frame, so it is not reported as the sent value, and
     /// an encode's dynamic range is not a value this plan decides here.
+    ///
+    /// An encode's frame size is reported only when the plan scales: then the
+    /// filter sets the height and derives the width the plan computed. An
+    /// unscaled encode keeps whatever frame the tuner delivers, which the plan
+    /// only probed, and no filter fixes the frame rate, so neither is a value
+    /// the plan decides.
     pub(crate) fn sent_stream(
         &self,
         session_id: &str,
     ) -> plurx_core::playback::sent_stream::SentStream {
         use plurx_core::playback::sent_stream::{
-            Packaging, Reading, SentAudio, SentContainer, SentFrameRate, SentSessionKind,
-            SentStream, SentVideo, TrackAction,
+            Packaging, Reading, SentAudio, SentContainer, SentSessionKind, SentStream, SentVideo,
+            TrackAction,
         };
         let mut sent = SentStream::new(SentSessionKind::LiveTv, session_id, Packaging::Hls);
         sent.container = Some(Reading::planned(match self.packaging {
@@ -401,21 +407,22 @@ impl LiveDeliveryPlan {
         }));
         sent.video = Some(match self.video_action {
             LiveTrackAction::Copy => SentVideo::action(Reading::planned(TrackAction::Copy)),
-            LiveTrackAction::Encode => SentVideo {
-                codec: Some(self.output.video_codec.as_str())
-                    .filter(|codec| !codec.is_empty())
-                    .map(|codec| Reading::planned(codec.to_owned())),
-                width: (self.output.width > 0)
-                    .then(|| Reading::planned(u32::from(self.output.width))),
-                height: (self.output.height > 0)
-                    .then(|| Reading::planned(u32::from(self.output.height))),
-                frame_rate: self
-                    .output
-                    .frame_rate
-                    .and_then(|rate| SentFrameRate::new(rate.num, rate.den))
-                    .map(Reading::planned),
-                ..SentVideo::action(Reading::planned(TrackAction::Encode))
-            },
+            LiveTrackAction::Encode => {
+                let scaled = self.output.height > 0
+                    && self
+                        .source
+                        .height
+                        .is_some_and(|height| self.output.height < height);
+                SentVideo {
+                    codec: Some(self.output.video_codec.as_str())
+                        .filter(|codec| !codec.is_empty())
+                        .map(|codec| Reading::planned(codec.to_owned())),
+                    width: (scaled && self.output.width > 0)
+                        .then(|| Reading::planned(u32::from(self.output.width))),
+                    height: scaled.then(|| Reading::planned(u32::from(self.output.height))),
+                    ..SentVideo::action(Reading::planned(TrackAction::Encode))
+                }
+            }
         });
         let mut audio = match self.audio_action {
             LiveTrackAction::Copy => SentAudio::action(Reading::planned(TrackAction::Copy)),
@@ -494,11 +501,15 @@ fn doubled_rate(rate: LiveRational) -> Option<LiveRational> {
     })
 }
 
+/// The frame the encoder's `scale=-2:H` filter (`live_tv::live_video_filter`)
+/// produces: FFmpeg rescales the width as `round(W·H / (h·2))·2`, the nearest
+/// even width, not the floor. 1920×1080 capped at 480 is 854×480.
 fn scaled_output_size(width: u16, height: u16, maximum_height: u16) -> (u16, u16) {
     let output_height = height.min(maximum_height);
-    let output_width = if output_height < height {
-        let scaled = u32::from(width) * u32::from(output_height) / u32::from(height);
-        u16::try_from(scaled & !1).unwrap_or(width)
+    let output_width = if output_height < height && height > 0 {
+        let doubled = 2 * u64::from(height);
+        let scaled = (u64::from(width) * u64::from(output_height) + doubled / 2) / doubled * 2;
+        u16::try_from(scaled).unwrap_or(width)
     } else {
         width
     };
@@ -1194,7 +1205,7 @@ mod tests {
     #[test]
     fn live_sent_stream_reports_the_encode_plan_and_never_the_copied_source() {
         use plurx_core::playback::sent_stream::{
-            Reading, SentContainer, SentFrameRate, SentSessionKind, TrackAction,
+            Reading, SentContainer, SentSessionKind, TrackAction,
         };
         let encoded =
             planned_output(LiveTrackAction::Encode, LiveTrackAction::Encode).sent_stream("cap-1");
@@ -1205,12 +1216,11 @@ mod tests {
         );
         let video = encoded.video.expect("video");
         assert_eq!(video.action, Reading::planned(TrackAction::Encode));
+        // Scaled from the 2160-line source: the filter sets these.
         assert_eq!(video.width, Some(Reading::planned(1280)));
         assert_eq!(video.height, Some(Reading::planned(720)));
-        assert_eq!(
-            video.frame_rate,
-            SentFrameRate::new(60000, 1001).map(Reading::planned)
-        );
+        // No filter fixes the cadence; the probed rate is not a plan.
+        assert_eq!(video.frame_rate, None);
         // Neither the bitrate ceiling nor an undecided range is a sent value.
         assert_eq!(video.bitrate_bps, None);
         assert_eq!(video.dynamic_range, None);
@@ -1219,6 +1229,14 @@ mod tests {
         // The encoder may lower the planned channel ceiling.
         assert_eq!(audio.channels, None);
         assert_eq!(audio.source_index, Some(Reading::planned(1)));
+
+        // An unscaled encode keeps whatever frame the tuner sends.
+        let mut unscaled = planned_output(LiveTrackAction::Encode, LiveTrackAction::Encode);
+        unscaled.output.width = 3840;
+        unscaled.output.height = 2160;
+        let video = unscaled.sent_stream("cap-1").video.expect("video");
+        assert_eq!((video.width, video.height), (None, None));
+        assert_eq!(video.codec, Some(Reading::planned("h264".to_owned())));
 
         let copied =
             planned_output(LiveTrackAction::Copy, LiveTrackAction::Copy).sent_stream("cap-1");
@@ -1234,6 +1252,18 @@ mod tests {
                 "source_index": {"value": 1, "basis": "planned"},
             })
         );
+    }
+
+    #[test]
+    fn planned_scaled_width_is_the_width_the_encoder_filter_produces() {
+        // `scale=-2:H` rounds W·H/h to the nearest even width.
+        assert_eq!(scaled_output_size(1920, 1080, 480), (854, 480));
+        assert_eq!(scaled_output_size(1920, 1080, 720), (1280, 720));
+        assert_eq!(scaled_output_size(1440, 1080, 480), (640, 480));
+        assert_eq!(scaled_output_size(720, 576, 480), (600, 480));
+        // Not scaled: the source frame, untouched.
+        assert_eq!(scaled_output_size(1920, 1080, 1080), (1920, 1080));
+        assert_eq!(scaled_output_size(1918, 1080, 2160), (1918, 1080));
     }
 
     fn source() -> LiveSourceFacts {
