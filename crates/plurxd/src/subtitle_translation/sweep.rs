@@ -1,7 +1,7 @@
-use super::{profile, selected_file_capability, AppState};
+use super::{profile, selected_file_capability, LocalWorker};
+use crate::ai_subtitles::provider_schedule;
 use crate::ai_subtitles::{selection, settings::Settings};
 use crate::api_error::ApiError;
-use crate::subtitle_downloads;
 use plurx_core::{
     domain::{AudioStream, MediaFile},
     error::StoreError,
@@ -12,7 +12,7 @@ use plurx_core::{
     },
 };
 use serde_json::Value;
-use std::time::Duration;
+
 use tokio_util::sync::CancellationToken;
 
 const CURSOR_KEY: &str = "subtitles.ai.schedule_cursor.v1";
@@ -66,8 +66,8 @@ impl ProviderScan {
 
 /// Item requests and the library sweep use the same durable operation as
 /// playback, with no viewer window attached.
-pub(crate) async fn start_finish_only(
-    state: &AppState,
+async fn start_finish_only(
+    state: &LocalWorker<'_>,
     file: &MediaFile,
     audio: &AudioStream,
     language: String,
@@ -129,7 +129,7 @@ pub(crate) async fn start_finish_only(
         .and_then(|op| op["target_node_id"].as_str())
     {
         Some(target) => target.to_owned(),
-        None => super::eligible_worker(state, file, &profile).await?,
+        None => super::eligible_local_worker(state, file, &profile).await?,
     };
     let action = TranslationAction::Create {
         source,
@@ -158,71 +158,24 @@ pub(crate) async fn start_finish_only(
         })
         .await?;
     if result["outcome"] == "accepted" {
-        state.subtitle_models.translation.wake.notify_one();
+        state.models.translation.wake.notify_one();
     }
     Ok(result)
 }
 
-pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
-    let mut ticks = tokio::time::interval(Duration::from_secs(60));
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => return,
-            _ = ticks.tick() => {}
-        }
-        if let Err(error) = sweep(&state, &shutdown).await {
-            tracing::debug!(%error, "AI subtitle library sweep stopped");
-        }
-    }
+#[async_trait::async_trait]
+pub(crate) trait TextScheduler: Sync {
+    async fn schedule_text(&self, file: &MediaFile) -> bool;
 }
 
-async fn sweep(state: &AppState, shutdown: &CancellationToken) -> Result<(), StoreError> {
-    let settings = crate::ai_subtitles::settings::read_store(state.store.as_ref())
-        .await
-        .map_err(|_| StoreError::Task("ai_subtitles_settings_unavailable".into()))?;
-    if !settings.settings.from_audio
-        && !(settings.settings.translate_text && settings.settings.ahead_of_time)
-    {
-        return Ok(());
-    }
-    if !state
-        .jobs
-        .execution_authority()
-        .may_execute_job(plurx_core::store::background_jobs::JobKind::SubtitleTranslationPrepare)
-        .await
-    {
-        return Ok(());
-    }
-    if settings.settings.from_audio {
-        super::reconcile_peer_finishes(state).await?;
-    }
-    if !settings.settings.ahead_of_time {
-        return Ok(());
-    }
-    let Some(lease) = state
-        .jobs
-        .acquire_job(subtitle_downloads::AUTOMATIC_LEASE.into())
-        .await?
-    else {
-        return Ok(());
-    };
-    let lost = lease.loss_token();
-    let result = tokio::select! {
-        _=shutdown.cancelled()=>Ok(()),
-        _=lost.cancelled()=>Ok(()),
-        result=sweep_with_lease(state,&lease,shutdown,&settings.settings,|id| subtitle_downloads::try_english_match(state,id))=>result,
-    };
-    lease.release().await?;
-    result
-}
-
-pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), ApiError>>>(
-    state: &AppState,
+pub(crate) async fn scan<F: std::future::Future<Output = Result<(), ApiError>>>(
+    state: &LocalWorker<'_>,
     lease: &plurxd_base::job_lease::ActiveJobLease,
     shutdown: &CancellationToken,
     settings: &Settings,
     search: impl Fn(i64) -> F,
+    configured: impl std::future::Future<Output = Result<bool, ApiError>>,
+    text: &dyn TextScheduler,
 ) -> Result<(), StoreError> {
     let cursor = state
         .store
@@ -233,7 +186,7 @@ pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), 
     let publisher = lease.publisher(state.store.as_ref());
     let now = crate::clock::clock_ms() / 1000;
     let provider_enabled = settings.download_match
-        && subtitle_downloads::configured(state)
+        && configured
             .await
             .map_err(|_| StoreError::Task("subtitle provider settings unavailable".into()))?;
     let mut checked: Option<ProviderScan> = state
@@ -243,7 +196,7 @@ pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), 
         .and_then(|raw| serde_json::from_str(&raw).ok());
     let mut provider_ready = state
         .store
-        .get_setting(subtitle_downloads::NEXT_RUN)
+        .get_setting(provider_schedule::NEXT_RUN)
         .await?
         .and_then(|next| next.parse::<i64>().ok())
         .is_none_or(|next| next <= now);
@@ -282,8 +235,8 @@ pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), 
                     // scheduler before contacting the remote service.
                     publisher
                         .put_setting(
-                            subtitle_downloads::NEXT_RUN,
-                            &subtitle_downloads::next_provider_attempt(now, None).to_string(),
+                            provider_schedule::NEXT_RUN,
+                            &provider_schedule::next_provider_attempt(now, None).to_string(),
                         )
                         .await?;
                     reserved_page = true;
@@ -291,8 +244,8 @@ pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), 
                 if let Err(error) = search(id).await {
                     publisher
                         .put_setting(
-                            subtitle_downloads::NEXT_RUN,
-                            &subtitle_downloads::next_provider_attempt(
+                            provider_schedule::NEXT_RUN,
+                            &provider_schedule::next_provider_attempt(
                                 crate::clock::clock_ms() / 1000,
                                 Some(&error),
                             )
@@ -324,7 +277,7 @@ pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), 
                 next = id;
                 continue;
             }
-            if settings.translate_text && schedule_text(state, &file).await {
+            if settings.translate_text && text.schedule_text(&file).await {
                 next = id;
                 continue;
             }
@@ -361,21 +314,6 @@ pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), 
         publisher.put_setting(CURSOR_KEY, &next.to_string()).await?;
     }
     Ok(())
-}
-
-async fn schedule_text(state: &AppState, file: &MediaFile) -> bool {
-    for candidate in selection::candidates(file, selection::Route::Text, None) {
-        let selection::Source::Text(track, language) = candidate else {
-            continue;
-        };
-        if crate::subtitle_text_translation::api::schedule(state, file, track.index, language)
-            .await
-            .is_ok()
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn candidate(file: &MediaFile) -> Option<&AudioStream> {

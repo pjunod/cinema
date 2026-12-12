@@ -9,7 +9,17 @@ pub(crate) mod text;
 mod tokenizer;
 mod weights;
 
-use crate::{api_error::ApiError, state::AppState};
+pub(crate) trait SubtitleAccess: Sync {
+    fn open_access(&self) -> crate::subtitle_source::StoreAccess;
+}
+
+pub(crate) struct TextWorker<'a> {
+    pub(crate) local: crate::subtitle_translation::LocalWorker<'a>,
+    pub(crate) subs_dir: &'a std::path::Path,
+    pub(crate) source: &'a dyn SubtitleAccess,
+}
+
+use crate::api_error::ApiError;
 use plurx_core::{
     domain::MediaFile,
     fs_secure::{local_file_identity, FileIdentity},
@@ -135,7 +145,7 @@ pub(crate) fn normalize_language(value: &str) -> Result<String, ApiError> {
     Ok(code)
 }
 pub(crate) async fn input_bytes(
-    state: &AppState,
+    state: &TextWorker<'_>,
     file: &MediaFile,
     index: i64,
 ) -> Result<Vec<u8>, String> {
@@ -148,10 +158,10 @@ pub(crate) async fn input_bytes(
         return Err("subtitle_not_text".into());
     }
     let bytes = crate::subtitles::ensure_vtt_bytes_with_store(
-        &state.subs_dir,
+        state.subs_dir,
         file,
         index,
-        &state.subtitle_source_access(),
+        &state.source.open_access(),
         crate::process_control::ChildWork::background("existing subtitle translation input"),
     )
     .await?;
@@ -195,19 +205,23 @@ tokio::task_local! {
     pub(crate) static TEST_WORKER_OBSERVATIONS: Vec<Value>;
 }
 
-pub(crate) async fn workers(state: &AppState) -> Result<Vec<Value>, ApiError> {
+pub(crate) async fn workers(state: &TextWorker<'_>) -> Result<Vec<Value>, ApiError> {
     #[cfg(test)]
     if let Ok(observations) = TEST_WORKER_OBSERVATIONS.try_with(Clone::clone) {
         return Ok(observations);
     }
     let cancel = CancellationToken::new();
-    let bundle = artifacts::inspect(&state.subtitle_models.root, &cancel).await;
+    let bundle = artifacts::inspect(&state.local.models.root, &cancel).await;
     let engine = engine_identity().await;
-    let receipts = state.store.subtitle_model_receipts(&state.node_id).await?;
+    let receipts = state
+        .local
+        .store
+        .subtitle_model_receipts(state.local.node_id)
+        .await?;
     let ready = match (&bundle, &engine) {
         (Ok(bundle), Ok((digest, identity))) => receipts.iter().any(|r| {
-            r.node_id == state.node_id
-                && r.boot_id == state.subtitle_models.boot_id
+            r.node_id == state.local.node_id
+                && r.boot_id == state.local.models.boot_id
                 && r.model_id == MODEL_ID
                 && r.model_sha256 == bundle.bundle_digest
                 && r.model_file_identity == bundle.identity()
@@ -230,7 +244,7 @@ pub(crate) async fn workers(state: &AppState) -> Result<Vec<Value>, ApiError> {
         "unknown"
     };
     Ok(vec![
-        json!({"node_id":state.node_id,"label":state.server_name,"boot_id":state.subtitle_models.boot_id,"model_id":MODEL_ID,"status":status,"reason":if ready{None}else{Some(if bundle.is_err(){"model_missing"}else{"model_unverified"})}}),
+        json!({"node_id":state.local.node_id,"label":state.local.server_name,"boot_id":state.local.models.boot_id,"model_id":MODEL_ID,"status":status,"reason":if ready{None}else{Some(if bundle.is_err(){"model_missing"}else{"model_unverified"})}}),
     ])
 }
 

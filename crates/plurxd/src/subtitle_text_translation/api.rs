@@ -1,6 +1,7 @@
 //! Closed, authenticated DTOs for translating existing text subtitles.
+use super::TextWorker;
 use super::{artifacts, ADAPTER_CONTRACT, MODEL_ID};
-use crate::{api_error::ApiError, state::AppState};
+use crate::api_error::ApiError;
 use plurx_core::domain::User;
 use plurx_core::store::background_jobs::{
     BackgroundJob, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest, JobState,
@@ -65,7 +66,7 @@ fn request(version: u8, id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 pub(crate) async fn create(
-    state: &AppState,
+    state: &TextWorker<'_>,
     user: &User,
     file_id: i64,
     index: i64,
@@ -83,8 +84,8 @@ pub(crate) async fn create(
             "Choose English text translation with the supported model".into(),
         ));
     }
-    crate::ai_subtitles::may_start(state.store.as_ref(), user).await?;
-    if !crate::ai_subtitles::settings::read_store(state.store.as_ref())
+    crate::ai_subtitles::may_start(state.local.store.as_ref(), user).await?;
+    if !crate::ai_subtitles::settings::read_store(state.local.store.as_ref())
         .await?
         .settings
         .translate_text
@@ -96,6 +97,7 @@ pub(crate) async fn create(
     }
     let language = super::normalize_language(&input.source_language)?;
     let file = state
+        .local
         .store
         .get_file(file_id)
         .await?
@@ -135,7 +137,7 @@ pub(crate) async fn create(
 }
 
 pub(crate) async fn schedule(
-    state: &AppState,
+    state: &TextWorker<'_>,
     file: &plurx_core::domain::MediaFile,
     index: i64,
     language: String,
@@ -168,7 +170,7 @@ struct Submission<'a> {
 }
 
 async fn submit(
-    state: &AppState,
+    state: &TextWorker<'_>,
     file: &plurx_core::domain::MediaFile,
     index: i64,
     language: String,
@@ -219,7 +221,7 @@ async fn submit(
     .await
 }
 pub(crate) async fn translation_payload(
-    state: &AppState,
+    state: &TextWorker<'_>,
     file: &plurx_core::domain::MediaFile,
     index: i64,
     language: String,
@@ -241,13 +243,13 @@ pub(crate) async fn translation_payload(
         model_id: MODEL_ID.into(),
         model_sha256: artifacts::expected_bundle_digest(),
         adapter_contract: ADAPTER_CONTRACT.into(),
-        target_node_id: state.node_id.clone(),
+        target_node_id: state.local.node_id.to_owned(),
         admin_user_id: actor,
     })
 }
 
 pub(crate) async fn retry(
-    state: &AppState,
+    state: &TextWorker<'_>,
     user: &User,
     job_id: String,
     input: RetryRequest,
@@ -260,6 +262,7 @@ pub(crate) async fn retry(
         return Ok(reply);
     }
     let job = state
+        .local
         .store
         .background_job(&job_id)
         .await?
@@ -293,8 +296,8 @@ pub(crate) async fn retry(
             target_node_id,
             ..
         } => {
-            crate::ai_subtitles::may_start(state.store.as_ref(), user).await?;
-            if !crate::ai_subtitles::settings::read_store(state.store.as_ref())
+            crate::ai_subtitles::may_start(state.local.store.as_ref(), user).await?;
+            if !crate::ai_subtitles::settings::read_store(state.local.store.as_ref())
                 .await?
                 .settings
                 .translate_text
@@ -315,6 +318,7 @@ pub(crate) async fn retry(
                 ));
             }
             let file = state
+                .local
                 .store
                 .get_file(*file_id)
                 .await?
@@ -343,7 +347,7 @@ pub(crate) async fn retry(
                 })?
                 .0;
             *admin_user_id = user.id;
-            *target_node_id = state.node_id.clone();
+            *target_node_id = state.local.node_id.to_owned();
         }
         JobPayload::SubtitleTextModelOperation {
             admin_user_id,
@@ -356,8 +360,8 @@ pub(crate) async fn retry(
                 return Err(ApiError::Forbidden);
             }
             *admin_user_id = user.id;
-            *target_node_id = state.node_id.clone();
-            *target_boot_id = state.subtitle_models.boot_id.clone();
+            *target_node_id = state.local.node_id.to_owned();
+            *target_boot_id = state.local.models.boot_id.clone();
         }
         _ => return Err(ApiError::NotFound("text translation job")),
     }
@@ -372,12 +376,13 @@ pub(crate) async fn retry(
     .await
 }
 async fn replay(
-    state: &AppState,
+    state: &TextWorker<'_>,
     user_id: i64,
     request_id: &str,
     digest: &str,
 ) -> Result<Option<Value>, ApiError> {
     let Some(receipt) = state
+        .local
         .store
         .text_translation_request_receipt(user_id, request_id, digest)
         .await?
@@ -394,6 +399,7 @@ async fn replay(
         .as_str()
         .ok_or_else(|| ApiError::Internal("Text request receipt is invalid".into()))?;
     let job = state
+        .local
         .store
         .background_job(id)
         .await?
@@ -402,7 +408,7 @@ async fn replay(
 }
 
 async fn enqueue(
-    state: &AppState,
+    state: &TextWorker<'_>,
     user_id: i64,
     request_id: &str,
     digest: String,
@@ -411,6 +417,7 @@ async fn enqueue(
     let key = plurx_core::store::subtitle_translation::digest(&payload)?;
     let now = crate::clock::clock_ms();
     let outcome = state
+        .local
         .store
         .enqueue_job(EnqueueJob {
             id: uuid::Uuid::new_v4().to_string(),
@@ -425,7 +432,7 @@ async fn enqueue(
                 request_digest: digest,
                 consumer_kind: "subtitle_text_translation".into(),
                 consumer_ref: key,
-                target_node_id: Some(state.node_id.clone()),
+                target_node_id: Some(state.local.node_id.to_owned()),
                 deadline_ms: Some(now + 86_400_000),
                 retain_identity: false,
             },
@@ -459,15 +466,17 @@ async fn enqueue(
         }
     };
     let job = state
+        .local
         .store
         .background_job(&id)
         .await?
         .ok_or(ApiError::NotFound("text translation job"))?;
-    state.subtitle_models.translation.wake.notify_one();
+    state.local.models.translation.wake.notify_one();
     Ok(json!({"version":1,"job_id":id,"state":job.state}))
 }
-pub(crate) async fn job(state: &AppState, id: &str) -> Result<Value, ApiError> {
+pub(crate) async fn job(state: &TextWorker<'_>, id: &str) -> Result<Value, ApiError> {
     let job = state
+        .local
         .store
         .background_job(id)
         .await?
@@ -486,7 +495,7 @@ pub(crate) async fn job(state: &AppState, id: &str) -> Result<Value, ApiError> {
     projection(state, &job, &payload).await
 }
 async fn projection(
-    state: &AppState,
+    state: &TextWorker<'_>,
     job: &BackgroundJob,
     payload: &JobPayload,
 ) -> Result<Value, ApiError> {
@@ -496,7 +505,7 @@ async fn projection(
         | JobPayload::SubtitleTextTranslateArtifact { file_id, .. } = payload
         {
             if let (Some(file), Some(key)) =
-                (state.store.get_file(*file_id).await?, &job.result_ref)
+                (state.local.store.get_file(*file_id).await?, &job.result_ref)
             {
                 for track in &file.subtitle_streams {
                     if file
@@ -524,7 +533,7 @@ async fn projection(
         ),
         checkpoint,
         job.fence,
-        state.transcode.speech_capacity_observation().await.2,
+        state.local.transcode.speech_capacity_observation().await.2,
     );
     Ok(
         json!({"version":1,"job_id":job.id,"state":job.state,"phase":phase,"reason":reason.or_else(||job.last_error_code.as_deref().map(super::manager::safe_reason)),"retryable":matches!(job.state,JobState::Failed|JobState::Cancelled),"progress":{"completed":checkpoint.and_then(|c|c["completed_cues"].as_u64()).unwrap_or(0),"total":checkpoint.and_then(|c|c["total_cues"].as_u64()).unwrap_or(0)},"result":result}),

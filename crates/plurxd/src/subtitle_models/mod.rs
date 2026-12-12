@@ -4,6 +4,7 @@ pub(crate) mod artifacts;
 pub(crate) mod config;
 pub(crate) mod self_install;
 
+#[cfg(test)]
 use crate::state::AppState;
 use artifacts::CatalogModel;
 use plurx_core::{
@@ -12,7 +13,9 @@ use plurx_core::{
     store::background_jobs_transcription::ModelAction,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -151,6 +154,19 @@ impl Runtime {
             .filter(|(when, _)| when.elapsed() <= OBSERVATION_TTL)
             .map(|(_, value)| value.clone())
     }
+    pub(crate) async fn cached_workers(&self) -> Option<Vec<Value>> {
+        self.peers
+            .read()
+            .await
+            .as_ref()
+            .filter(|(when, _)| when.elapsed() < Duration::from_secs(5))
+            .map(|(_, rows)| rows.clone())
+    }
+
+    pub(crate) async fn cache_workers(&self, rows: &[Value]) {
+        *self.peers.write().await = Some((Instant::now(), rows.to_vec()));
+    }
+
     async fn record_wait(&self, id: &str, reason: &str) {
         let mut rows = self.waits.write().await;
         rows.retain(|_, (when, _)| when.elapsed() <= OBSERVATION_TTL);
@@ -161,9 +177,6 @@ impl Runtime {
     }
 }
 
-fn unknown_worker(node_id: &str, label: &str) -> Value {
-    json!({"node_id":node_id,"label":label,"eligible":false,"observed_at_ms":null,"expires_at_ms":null,"engine":null,"models":catalog().models.iter().map(|model|json!({"model_id":model.id,"status":"unknown","verified_at_ms":null,"reason":"worker_observation_unavailable"})).collect::<Vec<_>>()})
-}
 #[cfg(test)]
 pub(crate) fn spoken_language_tag(tag: Option<&str>) -> Option<String> {
     let tag = tag?.trim();
@@ -185,119 +198,6 @@ pub(crate) struct OwnerAvailability {
     pub(crate) observed_at_ms: i64,
 }
 
-pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, StoreError> {
-    if let Some((when, rows)) = state.subtitle_models.peers.read().await.as_ref() {
-        if when.elapsed() < Duration::from_secs(5) {
-            return Ok(rows.clone());
-        }
-    }
-    // Existing peer transport supplies bounded signed responses and fanout.
-    let mut rows = Vec::new();
-    rows.push(
-        state
-            .subtitle_models
-            .local_observation()
-            .await
-            .map(|v| json!(v))
-            .unwrap_or_else(|| unknown_worker(&state.node_id, &state.server_name)),
-    );
-    if let Ok(outcomes) = state.peer_activity.snapshots().await {
-        for (node_id, outcome) in outcomes.iter().take(255) {
-            if node_id == &state.node_id {
-                continue;
-            }
-            let value = outcome.subtitle_worker().cloned();
-            rows.push(
-                value
-                    .filter(|v| {
-                        v.node_id == *node_id
-                            && v.expires_at_ms > crate::clock::clock_ms()
-                            && v.observed_at_ms <= crate::clock::clock_ms().saturating_add(5000)
-                            && v.models.len() <= 5
-                            && v.waits.len() <= 32
-                            && v.requirements.as_ref().is_none_or(|rows| {
-                                rows.len() <= 4
-                                    && rows.iter().all(self_install::Requirement::bounded)
-                            })
-                    })
-                    .map(|v| json!(v))
-                    .unwrap_or_else(|| unknown_worker(node_id, "Unavailable worker")),
-            );
-        }
-    }
-    *state.subtitle_models.peers.write().await = Some((Instant::now(), rows.clone()));
-    Ok(rows)
-}
-
-pub(crate) async fn job_wait_reason(
-    state: &AppState,
-    job: &BackgroundJob,
-) -> Result<Option<String>, StoreError> {
-    let payload = job.supported_payload()?;
-    let model_operation = matches!(payload, JobPayload::SubtitleModelOperation { .. });
-    if !model_operation {
-        let setup = config::read(state.store.as_ref()).await?;
-        if setup.mode_status == config::ModeStatus::ConfigurationConflict {
-            return Ok(Some("configuration_conflict".into()));
-        }
-        if !setup.effective_enabled {
-            return Ok(Some("disabled".into()));
-        }
-        if matches!(payload, JobPayload::SubtitleTranscribe { .. }) {
-            return Ok(Some(
-                if setup.mode == config::Mode::Advanced {
-                    "waiting_for_worker"
-                } else {
-                    "legacy_profile_incompatible"
-                }
-                .into(),
-            ));
-        }
-        if setup.mode != config::Mode::Managed {
-            return Ok(Some("disabled".into()));
-        }
-    }
-    let workers = workers_public(state).await?;
-    for worker in &workers {
-        if let Some(waits) = worker.get("waits").and_then(Value::as_array) {
-            for wait in waits {
-                if wait["job_id"].as_str() == Some(job.id.as_str()) {
-                    if let Some(reason) = wait["reason"].as_str() {
-                        return Ok(Some(reason.into()));
-                    }
-                }
-            }
-        }
-    }
-    if model_operation {
-        return Ok(None);
-    }
-    let JobPayload::SubtitleTranscribeManaged { model_sha256, .. } = job.supported_payload()?
-    else {
-        return Ok(Some("legacy_profile_incompatible".into()));
-    };
-    if workers.iter().any(|worker| {
-        worker["eligible"] == true
-            && worker["models"].as_array().is_some_and(|models| {
-                models.iter().any(|model| {
-                    model["model_sha256"].as_str() == Some(&model_sha256)
-                        && model["status"] == "verified"
-                })
-            })
-    }) {
-        Ok(Some("waiting_for_worker".into()))
-    } else if workers.iter().any(|worker| {
-        worker["engine"].is_null()
-            || worker["models"]
-                .as_array()
-                .is_some_and(|models| models.iter().any(|model| model["status"] == "unknown"))
-    }) {
-        Ok(Some("worker_observation_unavailable".into()))
-    } else {
-        Ok(Some("no_compatible_worker".into()))
-    }
-}
-
 #[cfg(test)]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -315,22 +215,6 @@ pub(crate) async fn enqueue_explicit_operation(
     action: ModelAction,
 ) -> Result<EnqueueOutcome, StoreError> {
     enqueue_model_operation(state.store.as_ref(), model, node_id, action, None).await
-}
-
-fn install_deps(state: &AppState) -> self_install::InstallDeps<'_> {
-    self_install::InstallDeps {
-        store: state.store.as_ref(),
-        subtitle_models: &state.subtitle_models,
-        node_id: &state.node_id,
-        authority: state.jobs.execution_authority(),
-    }
-}
-
-pub(crate) async fn ensure_speech(
-    state: &AppState,
-    spec: &CatalogModel,
-) -> Result<self_install::Requirement, StoreError> {
-    self_install::ensure_speech(&install_deps(state), spec).await
 }
 
 async fn enqueue_model_operation(
@@ -589,18 +473,38 @@ pub(crate) async fn verified_speech_vad(
     .map(|model| model.identity)
 }
 
-async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
+pub(crate) struct ModelWorker<'a> {
+    pub(crate) local: crate::subtitle_translation::LocalWorker<'a>,
+    pub(crate) cluster: &'a plurxd_cluster::cluster::Cluster,
+}
+
+impl ModelWorker<'_> {
+    pub(crate) fn install_deps(&self) -> self_install::InstallDeps<'_> {
+        self_install::InstallDeps {
+            store: self.local.store.as_ref(),
+            subtitle_models: self.local.models,
+            node_id: self.local.node_id,
+            authority: std::sync::Arc::clone(&self.local.authority),
+        }
+    }
+}
+
+async fn refresh_local(state: &ModelWorker<'_>) -> Result<(), StoreError> {
     let now = crate::clock::clock_ms();
     let inspected = artifacts::inspect_engine().await;
     let engine = inspected.as_ref().ok();
-    let receipts = state.store.subtitle_model_receipts(&state.node_id).await?;
-    let vad_available = verified_speech_vad(&state.subtitle_models.root, &state.shutdown)
+    let receipts = state
+        .local
+        .store
+        .subtitle_model_receipts(state.local.node_id)
+        .await?;
+    let vad_available = verified_speech_vad(&state.local.models.root, state.local.shutdown)
         .await
         .is_ok();
     let mut models = Vec::new();
     for spec in &catalog().models {
-        let opened = if state.subtitle_models.root.is_absolute() {
-            artifacts::model_identity(&state.subtitle_models.root, spec).await
+        let opened = if state.local.models.root.is_absolute() {
+            artifacts::model_identity(&state.local.models.root, spec).await
         } else {
             Err("model_store_unavailable".into())
         };
@@ -608,13 +512,14 @@ async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
             .iter()
             .find(|receipt| receipt.model_id == spec.id && receipt.model_sha256 == spec.sha256);
         let failed = state
-            .subtitle_models
+            .local
+            .models
             .verification_failures
             .read()
             .await
             .contains(&spec.id);
         let accepted = opened.as_ref().ok().is_some_and(|identity| {
-            accepted_model_identity(&state.node_id, spec, *identity, receipt)
+            accepted_model_identity(state.local.node_id, spec, *identity, receipt)
         });
         let verified = accepted
             && !failed
@@ -625,8 +530,8 @@ async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
                 .is_some_and(|(model, engine)| {
                     current_receipt(
                         &receipts,
-                        &state.node_id,
-                        &state.subtitle_models.boot_id,
+                        state.local.node_id,
+                        &state.local.models.boot_id,
                         spec,
                         &EngineIdentity::of(engine),
                         *model,
@@ -673,7 +578,8 @@ async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
         }
     }
     let waits = state
-        .subtitle_models
+        .local
+        .models
         .waits
         .read()
         .await
@@ -685,8 +591,8 @@ async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
         })
         .collect();
     let observation = WorkerObservation {
-        node_id: state.node_id.clone(),
-        label: state.server_name.chars().take(64).collect(),
+        node_id: state.local.node_id.to_owned(),
+        label: state.local.server_name.chars().take(64).collect(),
         eligible: state.cluster.ready() && !state.cluster.maintenance_active(),
         observed_at_ms: now,
         expires_at_ms: now.saturating_add(60_000),
@@ -719,9 +625,9 @@ async fn refresh_local(state: &AppState) -> Result<(), StoreError> {
         cores: std::thread::available_parallelism()
             .ok()
             .and_then(|cores| u32::try_from(cores.get()).ok()),
-        requirements: state.subtitle_models.self_install.observed().await,
+        requirements: state.local.models.self_install.observed().await,
     };
-    *state.subtitle_models.local.write().await = Some((Instant::now(), observation));
+    *state.local.models.local.write().await = Some((Instant::now(), observation));
     Ok(())
 }
 
@@ -789,7 +695,7 @@ fn model_operation_origin<'a>(
 }
 
 fn automatic_model_operation_current(
-    state: &AppState,
+    state: &ModelWorker<'_>,
     job: &BackgroundJob,
     payload: &JobPayload,
     spec: &CatalogModel,
@@ -810,17 +716,18 @@ fn automatic_model_operation_current(
         artifacts::identity_key(model),
         artifacts::identity_key(engine)
     );
-    boot_id == state.subtitle_models.boot_id
-        && accepted_model_identity(&state.node_id, spec, model, receipt)
+    boot_id == state.local.models.boot_id
+        && accepted_model_identity(state.local.node_id, spec, model, receipt)
         && identity_sha == hex::encode(Sha256::digest(key.as_bytes()))
 }
 
 async fn retire_obsolete_model_operation(
-    state: &AppState,
+    state: &ModelWorker<'_>,
     job: &BackgroundJob,
     spec: &CatalogModel,
 ) -> Result<(), StoreError> {
     state
+        .local
         .store
         .cancel_job(plurx_core::store::background_jobs::CancelJob {
             job_id: job.id.clone(),
@@ -830,7 +737,8 @@ async fn retire_obsolete_model_operation(
     // A failed or stale queued attempt must not suppress a fresh current-boot
     // verification. Durable admission still coalesces an already-current job.
     state
-        .subtitle_models
+        .local
+        .models
         .automatic_verifications
         .write()
         .await
@@ -843,13 +751,13 @@ async fn retire_obsolete_model_operation(
 /// bytes, but those bytes do not carry permission to finish the stopped work.
 /// Explicit Install/Test may deliberately qualify them in its own fenced job.
 async fn requalify_accepted_model(
-    state: &AppState,
+    state: &ModelWorker<'_>,
     spec: &CatalogModel,
     model: plurx_core::fs_secure::FileIdentity,
     engine: plurx_core::fs_secure::FileIdentity,
     receipt: Option<&plurx_core::store::background_jobs_transcription::SubtitleModelReceipt>,
 ) -> Result<bool, StoreError> {
-    if !accepted_model_identity(&state.node_id, spec, model, receipt) {
+    if !accepted_model_identity(state.local.node_id, spec, model, receipt) {
         return Ok(false);
     }
     let key = format!(
@@ -862,12 +770,13 @@ async fn requalify_accepted_model(
 }
 
 async fn schedule_automatic_verification(
-    state: &AppState,
+    state: &ModelWorker<'_>,
     spec: &CatalogModel,
     identity: &str,
 ) -> Result<bool, StoreError> {
     if state
-        .subtitle_models
+        .local
+        .models
         .automatic_verifications
         .read()
         .await
@@ -877,13 +786,13 @@ async fn schedule_automatic_verification(
         return Ok(true);
     }
     let outcome = enqueue_model_operation(
-        state.store.as_ref(),
+        state.local.store.as_ref(),
         spec,
-        &state.node_id,
+        state.local.node_id,
         ModelAction::Verify,
         Some(&format!(
             "{}:{}",
-            state.subtitle_models.boot_id,
+            state.local.models.boot_id,
             hex::encode(Sha256::digest(identity.as_bytes()))
         )),
     )
@@ -898,7 +807,8 @@ async fn schedule_automatic_verification(
     );
     if scheduled {
         state
-            .subtitle_models
+            .local
+            .models
             .automatic_verifications
             .write()
             .await
@@ -917,7 +827,7 @@ enum SourceEligibility {
     Obsolete,
 }
 async fn prepare_generation_source(
-    state: &AppState,
+    state: &ModelWorker<'_>,
     payload: &JobPayload,
 ) -> Result<SourceEligibility, StoreError> {
     let JobPayload::SubtitleTranscribeManaged {
@@ -929,7 +839,7 @@ async fn prepare_generation_source(
     else {
         return Ok(SourceEligibility::Obsolete);
     };
-    let Some(file) = state.store.get_file(*file_id).await? else {
+    let Some(file) = state.local.store.get_file(*file_id).await? else {
         return Ok(SourceEligibility::Obsolete);
     };
     if file.size != *source_size || file.mtime != *source_mtime {
@@ -979,14 +889,15 @@ impl Schedule {
     }
 }
 async fn next_candidates(
-    state: &AppState,
+    state: &ModelWorker<'_>,
     kinds: Vec<plurx_core::store::background_jobs::JobKind>,
 ) -> Result<plurx_core::store::background_jobs::CandidatePage, StoreError> {
-    let mut cursor = state.subtitle_models.candidate_cursor.write().await;
+    let mut cursor = state.local.models.candidate_cursor.write().await;
     let page = state
+        .local
         .store
         .job_candidates(plurx_core::store::background_jobs::CandidateQuery {
-            node_id: state.node_id.clone(),
+            node_id: state.local.node_id.to_owned(),
             kinds,
             after: cursor.clone(),
             now_ms: crate::clock::clock_ms(),
@@ -1000,7 +911,7 @@ async fn next_candidates(
 
 #[cfg(test)]
 async fn automatic_page(
-    state: &AppState,
+    state: &ModelWorker<'_>,
     settings: &config::Snapshot,
     lease: &crate::job_lease::ActiveJobLease,
 ) -> Result<(), StoreError> {
@@ -1016,29 +927,30 @@ async fn automatic_page(
         return Ok(());
     }
     let now = crate::clock::clock_ms();
-    let raw = state.store.get_setting(MANAGED_SCHEDULE_KEY).await?;
+    let raw = state.local.store.get_setting(MANAGED_SCHEDULE_KEY).await?;
     let mut schedule = Schedule::current(raw.as_deref(), &settings.revision);
     if schedule.next_run_ms > now {
         return Ok(());
     }
     schedule.next_run_ms = now.saturating_add(i64::from(settings.interval_mins) * 60_000);
-    let publisher = lease.publisher(state.store.as_ref());
+    let publisher = lease.publisher(state.local.store.as_ref());
     publisher
         .put_setting(MANAGED_SCHEDULE_KEY, &schedule.encoded()?)
         .await?;
     let ids = state
+        .local
         .store
         .subtitle_candidate_file_ids(schedule.cursor, 8)
         .await?;
     for id in &ids {
-        let current = config::read(state.store.as_ref()).await?;
+        let current = config::read(state.local.store.as_ref()).await?;
         if current.mode != config::Mode::Managed
             || !current.effective_enabled
             || current.revision != settings.revision
         {
             break;
         }
-        if let Some(file) = state.store.get_file(*id).await? {
+        if let Some(file) = state.local.store.get_file(*id).await? {
             if crate::subtitle_transcription::eligible(&file)
                 && !file.subtitle_streams.iter().any(|track| {
                     spoken_language_tag(track.language.as_deref()).as_deref()
@@ -1082,15 +994,15 @@ async fn automatic_page(
 }
 
 pub(crate) async fn worker_pass(
-    state: &AppState,
+    state: &ModelWorker<'_>,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<(), StoreError> {
     refresh_local(state).await?;
-    if let Err(error) = self_install::pass(&install_deps(state)).await {
+    if let Err(error) = self_install::pass(&state.install_deps()).await {
         tracing::debug!(%error, "AI subtitles self-install pass stopped");
     }
     use plurx_core::store::background_jobs::{ClaimJob, JobKind, JobSettlement};
-    let authority = state.jobs.execution_authority();
+    let authority = std::sync::Arc::clone(&state.local.authority);
     let candidates = next_candidates(state, vec![JobKind::SubtitleModelOperation]).await?;
     for candidate in candidates.jobs {
         let payload = candidate.supported_payload()?;
@@ -1099,6 +1011,7 @@ pub(crate) async fn worker_pass(
             // A queued row of the removed per-profile translation path: the
             // one model operation replaced it, so settle it unrun.
             state
+                .local
                 .store
                 .cancel_job(plurx_core::store::background_jobs::CancelJob {
                     job_id: candidate.id.clone(),
@@ -1133,7 +1046,8 @@ pub(crate) async fn worker_pass(
         };
         let Some(spec) = spec else {
             state
-                .subtitle_models
+                .local
+                .models
                 .record_wait(&candidate.id, "no_compatible_worker")
                 .await;
             continue;
@@ -1142,7 +1056,8 @@ pub(crate) async fn worker_pass(
             && !managed_recipe_current(&payload, spec)
         {
             state
-                .subtitle_models
+                .local
+                .models
                 .record_wait(&candidate.id, "no_compatible_worker")
                 .await;
             continue;
@@ -1152,7 +1067,7 @@ pub(crate) async fn worker_pass(
             match model_operation_origin(&candidate, &payload) {
                 Some(ModelOperationOrigin::Explicit) => None,
                 Some(ModelOperationOrigin::SelfInstall { boot_id }) => {
-                    if boot_id != state.subtitle_models.boot_id {
+                    if boot_id != state.local.models.boot_id {
                         // A previous boot's self-install; this boot decides
                         // afresh and enqueues its own.
                         retire_obsolete_model_operation(state, &candidate, spec).await?;
@@ -1161,14 +1076,18 @@ pub(crate) async fn worker_pass(
                     None
                 }
                 Some(ModelOperationOrigin::Automatic { boot_id, .. }) => {
-                    let model = artifacts::model_identity(&state.subtitle_models.root, spec)
+                    let model = artifacts::model_identity(&state.local.models.root, spec)
                         .await
                         .ok();
-                    let receipts = state.store.subtitle_model_receipts(&state.node_id).await?;
+                    let receipts = state
+                        .local
+                        .store
+                        .subtitle_model_receipts(state.local.node_id)
+                        .await?;
                     let receipt = receipts.iter().find(|receipt| receipt.model_id == spec.id);
-                    if boot_id != state.subtitle_models.boot_id
+                    if boot_id != state.local.models.boot_id
                         || !model.is_some_and(|model| {
-                            accepted_model_identity(&state.node_id, spec, model, receipt)
+                            accepted_model_identity(state.local.node_id, spec, model, receipt)
                         })
                     {
                         retire_obsolete_model_operation(state, &candidate, spec).await?;
@@ -1188,14 +1107,19 @@ pub(crate) async fn worker_pass(
             Ok(engine) => engine,
             Err(_) => {
                 state
-                    .subtitle_models
+                    .local
+                    .models
                     .record_wait(&candidate.id, "engine_unavailable")
                     .await;
                 continue;
             }
         };
         if let Some(model) = automatic_model_identity {
-            let receipts = state.store.subtitle_model_receipts(&state.node_id).await?;
+            let receipts = state
+                .local
+                .store
+                .subtitle_model_receipts(state.local.node_id)
+                .await?;
             let receipt = receipts.iter().find(|receipt| receipt.model_id == spec.id);
             if !automatic_model_operation_current(
                 state,
@@ -1211,27 +1135,33 @@ pub(crate) async fn worker_pass(
             }
         }
         let model_identity = if generation {
-            let model = match artifacts::model_identity(&state.subtitle_models.root, spec).await {
+            let model = match artifacts::model_identity(&state.local.models.root, spec).await {
                 Ok(model) => model,
                 Err(_) => {
                     state
-                        .subtitle_models
+                        .local
+                        .models
                         .record_wait(&candidate.id, "no_compatible_worker")
                         .await;
                     continue;
                 }
             };
-            let receipts = state.store.subtitle_model_receipts(&state.node_id).await?;
+            let receipts = state
+                .local
+                .store
+                .subtitle_model_receipts(state.local.node_id)
+                .await?;
             if state
-                .subtitle_models
+                .local
+                .models
                 .verification_failures
                 .read()
                 .await
                 .contains(&spec.id)
                 || current_receipt(
                     &receipts,
-                    &state.node_id,
-                    &state.subtitle_models.boot_id,
+                    state.local.node_id,
+                    &state.local.models.boot_id,
                     spec,
                     &EngineIdentity::of(&engine),
                     model,
@@ -1239,7 +1169,8 @@ pub(crate) async fn worker_pass(
                 .is_none()
             {
                 state
-                    .subtitle_models
+                    .local
+                    .models
                     .record_wait(&candidate.id, "model_verification_failed")
                     .await;
                 continue;
@@ -1253,13 +1184,15 @@ pub(crate) async fn worker_pass(
                 SourceEligibility::Ready(source) => Some(source),
                 SourceEligibility::LocalUnavailable => {
                     state
-                        .subtitle_models
+                        .local
+                        .models
                         .record_wait(&candidate.id, "worker_source_unavailable")
                         .await;
                     continue;
                 }
                 SourceEligibility::Obsolete => {
                     state
+                        .local
                         .store
                         .cancel_job(plurx_core::store::background_jobs::CancelJob {
                             job_id: candidate.id.clone(),
@@ -1273,13 +1206,14 @@ pub(crate) async fn worker_pass(
             None
         };
         let admission = if generation {
-            match state.transcode.admit_fragment().await {
-                Some(admission) if state.transcode.fragment_worker_idle(&admission) => {
+            match state.local.transcode.admit_fragment().await {
+                Some(admission) if state.local.transcode.fragment_worker_idle(&admission) => {
                     Some(std::sync::Arc::new(admission))
                 }
                 _ => {
                     state
-                        .subtitle_models
+                        .local
+                        .models
                         .record_wait(&candidate.id, "waiting_for_playback_capacity")
                         .await;
                     continue;
@@ -1290,13 +1224,13 @@ pub(crate) async fn worker_pass(
         };
         let now = crate::clock::clock_ms();
         let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
-            state.store.as_ref(),
+            state.local.store.as_ref(),
             &candidate,
             ClaimJob {
                 job_id: candidate.id.clone(),
                 expected_revision: candidate.revision,
-                node_id: state.node_id.clone(),
-                boot_id: state.subtitle_models.boot_id.clone(),
+                node_id: state.local.node_id.to_owned(),
+                boot_id: state.local.models.boot_id.clone(),
                 claim_id: uuid::Uuid::new_v4().to_string(),
                 kind,
                 payload_version: 1,
@@ -1309,7 +1243,7 @@ pub(crate) async fn worker_pass(
             continue;
         };
         let active = crate::background_jobs::ActiveBackgroundJob::start(
-            std::sync::Arc::clone(&state.store),
+            std::sync::Arc::clone(state.local.store),
             std::sync::Arc::clone(&authority),
             job.token
                 .clone()
@@ -1346,14 +1280,14 @@ pub(crate) async fn worker_pass(
                             .any(|progressive| progressive.id == spec.id)
                         {
                             artifacts::install_model(
-                                &state.subtitle_models.root,
+                                &state.local.models.root,
                                 &crate::subtitle_translation::profile::vad_spec(),
                                 &cancel,
                             )
                             .await
                             .map_err(StoreError::Task)?;
                         }
-                        artifacts::install_model(&state.subtitle_models.root, spec, &cancel)
+                        artifacts::install_model(&state.local.models.root, spec, &cancel)
                             .await
                             .map_err(StoreError::Task)?
                     }
@@ -1380,7 +1314,7 @@ pub(crate) async fn worker_pass(
                     None => admit_model_test(state, &fence, &cancel).await?,
                 };
                 admitted_work::scope(Some(&admission), async {
-                    if !state.transcode.speech_capacity_available(&admission) {
+                    if !state.local.transcode.speech_capacity_available(&admission) {
                         return Err(StoreError::Task("waiting_for_playback_capacity".into()));
                     }
                     if !fence
@@ -1393,10 +1327,10 @@ pub(crate) async fn worker_pass(
                     }
                     match self_test_for(spec) {
                         SelfTest::English => crate::subtitle_transcription::self_test_managed(
-                            state, &engine, &model, &fence, &admission, &cancel,
+                            state.local.transcription(), &engine, &model, &fence, &admission, &cancel,
                         ).await?,
                         SelfTest::GermanToEnglish => crate::subtitle_translation::runtime::self_test_translation(
-                            crate::subtitle_translation::execution(state), &engine, &model, spec,
+                            state.local.execution(), &engine, &model, spec,
                             plurx_core::store::subtitle_translation::SpeechTask::TranslateToEnglish,
                             &fence, &admission, &cancel,
                         ).await?,
@@ -1404,7 +1338,7 @@ pub(crate) async fn worker_pass(
                     if cancel.is_cancelled() {
                         return Err(StoreError::Task("worker_interrupted".into()));
                     }
-                    let named = artifacts::model_identity(&state.subtitle_models.root, spec)
+                    let named = artifacts::model_identity(&state.local.models.root, spec)
                         .await
                         .map_err(StoreError::Task)?;
                     if named != model.identity {
@@ -1445,6 +1379,7 @@ pub(crate) async fn worker_pass(
                     .as_ref()
                     .expect("preclaim source eligibility");
                 let current = state
+                    .local
                     .store
                     .get_file(*file_id)
                     .await?
@@ -1474,7 +1409,7 @@ pub(crate) async fn worker_pass(
                     return Err(StoreError::Task("worker_interrupted".into()));
                 }
                 let caption = crate::subtitle_transcription::transcribe_managed(
-                    state,
+                    state.local.transcription(),
                     file,
                     &payload,
                     &engine,
@@ -1518,7 +1453,8 @@ pub(crate) async fn worker_pass(
             Ok(true) => {
                 if !generation {
                     state
-                        .subtitle_models
+                        .local
+                        .models
                         .verification_failures
                         .write()
                         .await
@@ -1541,7 +1477,8 @@ pub(crate) async fn worker_pass(
                         })
                         .await;
                     state
-                        .subtitle_models
+                        .local
+                        .models
                         .automatic_verifications
                         .write()
                         .await
@@ -1571,7 +1508,8 @@ pub(crate) async fn worker_pass(
                 } else {
                     if !generation {
                         state
-                            .subtitle_models
+                            .local
+                            .models
                             .verification_failures
                             .write()
                             .await
@@ -1592,7 +1530,7 @@ pub(crate) async fn worker_pass(
     Ok(())
 }
 async fn admit_model_test(
-    state: &AppState,
+    state: &ModelWorker<'_>,
     fence: &crate::background_jobs::JobFence,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<std::sync::Arc<crate::fragment_admission::FragmentAdmission>, StoreError> {
@@ -1604,6 +1542,7 @@ async fn admit_model_test(
         return Err(StoreError::Task("subtitle_operation_fenced".into()));
     }
     let admission = state
+        .local
         .transcode
         .admit_speech_queued(cancel)
         .await
@@ -1618,24 +1557,24 @@ async fn admit_model_test(
 }
 
 async fn hash_admitted_model(
-    state: &AppState,
+    state: &ModelWorker<'_>,
     spec: &CatalogModel,
     cancel: &tokio_util::sync::CancellationToken,
     admission: &std::sync::Arc<crate::fragment_admission::FragmentAdmission>,
 ) -> Result<artifacts::ManagedModel, StoreError> {
-    if !state.transcode.speech_capacity_available(admission) {
+    if !state.local.transcode.speech_capacity_available(admission) {
         return Err(StoreError::Task("waiting_for_playback_capacity".into()));
     }
     let operation = admitted_work::scope(
         Some(admission),
-        artifacts::open_model_cancellable(&state.subtitle_models.root, spec, cancel),
+        artifacts::open_model_cancellable(&state.local.models.root, spec, cancel),
     );
     tokio::pin!(operation);
     loop {
         tokio::select! {
             result=&mut operation=>return result.map_err(StoreError::Task),
             ()=tokio::time::sleep(Duration::from_millis(250))=>{
-                if cancel.is_cancelled() || !state.transcode.speech_capacity_available(admission) {
+                if cancel.is_cancelled() || !state.local.transcode.speech_capacity_available(admission) {
                     let reason = if cancel.is_cancelled() { "worker_interrupted" } else { "waiting_for_playback_capacity" };
                     cancel.cancel();
                     let _ = operation.await;
@@ -1685,6 +1624,7 @@ fn safe_operation_error(reason: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subtitle_translation_app::worker::model_worker;
     use plurx_core::store::{
         background_jobs::{CancelJob, ClaimJob, ClaimOutcome, JobState},
         SqliteStore,
@@ -1712,7 +1652,9 @@ mod tests {
         let root = tempfile::tempdir().expect("subtitle worker fixture");
         let state = state(root.path());
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let pass = crate::background_work::box_background_work(|| worker_pass(&state, &shutdown));
+        let pass = crate::background_work::box_background_work(|| {
+            crate::subtitle_translation_app::worker::model_pass(&state, &shutdown)
+        });
         let bytes = std::mem::size_of_val(pass.as_ref().get_ref());
         eprintln!("managed worker future: {bytes} bytes");
         assert!(
@@ -1794,11 +1736,15 @@ mod tests {
                 .await
                 .expect("receipts");
             let prior = receipts.iter().find(|receipt| receipt.model_id == spec.id);
-            assert!(
-                !requalify_accepted_model(state, spec, identity, identity, prior)
-                    .await
-                    .expect("refresh during install")
-            );
+            assert!(!requalify_accepted_model(
+                &model_worker(state),
+                spec,
+                identity,
+                identity,
+                prior
+            )
+            .await
+            .expect("refresh during install"));
             let stopped = state
                 .store
                 .cancel_job(CancelJob {
@@ -1927,11 +1873,15 @@ mod tests {
         drop(initial);
 
         let rebooted = persistent_state(root.path(), &database);
-        assert!(
-            !requalify_accepted_model(&rebooted, spec, original, original, None)
-                .await
-                .expect("cancelled cache stays ineligible after actual SQLite reopen")
-        );
+        assert!(!requalify_accepted_model(
+            &model_worker(&rebooted),
+            spec,
+            original,
+            original,
+            None
+        )
+        .await
+        .expect("cancelled cache stays ineligible after actual SQLite reopen"));
         assert!(rebooted
             .subtitle_models
             .automatic_verifications
@@ -1962,13 +1912,15 @@ mod tests {
             inode: original.inode.saturating_add(1),
             ..original
         };
-        assert!(
-            requalify_accepted_model(&next_boot, spec, original, changed_engine, Some(prior))
-                .await
-                .expect(
-                    "successful unchanged installation requalifies across boot and engine change"
-                )
-        );
+        assert!(requalify_accepted_model(
+            &model_worker(&next_boot),
+            spec,
+            original,
+            changed_engine,
+            Some(prior)
+        )
+        .await
+        .expect("successful unchanged installation requalifies across boot and engine change"));
         let candidates = next_boot
             .store
             .job_candidates(plurx_core::store::background_jobs::CandidateQuery {
@@ -1992,7 +1944,7 @@ mod tests {
         ));
         let automatic_payload = auto.supported_payload().expect("automatic payload");
         assert!(automatic_model_operation_current(
-            &next_boot,
+            &model_worker(&next_boot),
             &auto,
             &automatic_payload,
             spec,
@@ -2006,7 +1958,7 @@ mod tests {
             .replace(&next_boot.subtitle_models.boot_id, &accepted_boot);
         assert!(
             !automatic_model_operation_current(
-                &next_boot,
+                &model_worker(&next_boot),
                 &old_boot_auto,
                 &automatic_payload,
                 spec,
@@ -2061,7 +2013,7 @@ mod tests {
         );
         assert!(
             !automatic_model_operation_current(
-                &next_boot,
+                &model_worker(&next_boot),
                 &auto,
                 &automatic_payload,
                 spec,
@@ -2071,7 +2023,7 @@ mod tests {
             ),
             "queued automatic A cannot qualify cancelled replacement B"
         );
-        worker_pass(&next_boot, &next_boot.shutdown)
+        worker_pass(&model_worker(&next_boot), &next_boot.shutdown)
             .await
             .expect("real worker retires queued stale auto A before engine access");
         assert_eq!(
@@ -2114,7 +2066,7 @@ mod tests {
             .await
             .expect("older receipt persists");
         assert!(!requalify_accepted_model(
-            &final_boot,
+            &model_worker(&final_boot),
             spec,
             replaced,
             changed_engine,
@@ -2192,10 +2144,15 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         // No model store exists: any metadata/content access would fail with a
         // storage error. Capacity must win before that access or qualification.
-        let error = hash_admitted_model(&state, &catalog().models[0], &cancel, &admission)
-            .await
-            .err()
-            .expect("foreground refusal");
+        let error = hash_admitted_model(
+            &model_worker(&state),
+            &catalog().models[0],
+            &cancel,
+            &admission,
+        )
+        .await
+        .err()
+        .expect("foreground refusal");
         assert!(error.to_string().contains("waiting_for_playback_capacity"));
         assert!(!state.subtitle_models.root.exists());
         assert!(!cancel.is_cancelled());
@@ -2247,7 +2204,7 @@ mod tests {
             assert!(matches!(outcome, EnqueueOutcome::Accepted { .. }));
         }
         assert!(
-            !schedule_automatic_verification(&state, spec, "identity-one")
+            !schedule_automatic_verification(&model_worker(&state), spec, "identity-one")
                 .await
                 .expect("bounded queue")
         );
@@ -2268,17 +2225,17 @@ mod tests {
                 .expect("release capacity");
         }
         assert!(
-            schedule_automatic_verification(&state, spec, "identity-one")
+            schedule_automatic_verification(&model_worker(&state), spec, "identity-one")
                 .await
                 .expect("retry after capacity")
         );
         assert!(
-            schedule_automatic_verification(&state, spec, "identity-one")
+            schedule_automatic_verification(&model_worker(&state), spec, "identity-one")
                 .await
                 .expect("same identity coalesces")
         );
         assert!(
-            schedule_automatic_verification(&state, spec, "identity-two")
+            schedule_automatic_verification(&model_worker(&state), spec, "identity-two")
                 .await
                 .expect("replaced inode has own verification demand")
         );
@@ -2458,7 +2415,7 @@ mod tests {
         let hidden = root.path().join("temporarily-unmounted");
         std::fs::rename(&path, &hidden).expect("simulate unavailable mount");
         assert!(matches!(
-            prepare_generation_source(&state, &payload)
+            prepare_generation_source(&model_worker(&state), &payload)
                 .await
                 .expect("eligibility"),
             SourceEligibility::LocalUnavailable
@@ -2476,9 +2433,10 @@ mod tests {
         std::fs::rename(&hidden, &path).expect("second worker source available");
         let mut other = state.clone();
         other.node_id = "worker-two".into();
-        let SourceEligibility::Ready(prepared) = prepare_generation_source(&other, &payload)
-            .await
-            .expect("second eligibility")
+        let SourceEligibility::Ready(prepared) =
+            prepare_generation_source(&model_worker(&other), &payload)
+                .await
+                .expect("second eligibility")
         else {
             panic!("accessible source");
         };
@@ -2519,7 +2477,7 @@ mod tests {
             .await
             .expect("authoritative source revision changes");
         assert!(matches!(
-            prepare_generation_source(&state, &queued_payload)
+            prepare_generation_source(&model_worker(&state), &queued_payload)
                 .await
                 .expect("obsolete eligibility"),
             SourceEligibility::Obsolete
@@ -2670,7 +2628,7 @@ mod tests {
             JobKind::SubtitleTranscribeManaged,
             JobKind::SubtitleModelOperation,
         ];
-        let first = next_candidates(&state, kinds.clone())
+        let first = next_candidates(&model_worker(&state), kinds.clone())
             .await
             .expect("first page");
         assert_eq!(first.jobs.len(), 32);
@@ -2679,7 +2637,7 @@ mod tests {
             .iter()
             .all(|job| job.supported_payload().expect("payload").kind()
                 == JobKind::SubtitleTranscribeManaged));
-        let second = next_candidates(&state, kinds.clone())
+        let second = next_candidates(&model_worker(&state), kinds.clone())
             .await
             .expect("next bounded pass");
         let job = second
@@ -2716,7 +2674,7 @@ mod tests {
             "end wraps to permit earlier newly eligible work"
         );
         assert_eq!(
-            next_candidates(&state, kinds)
+            next_candidates(&model_worker(&state), kinds)
                 .await
                 .expect("wrapped pass")
                 .jobs
@@ -2743,7 +2701,7 @@ mod tests {
             .await
             .expect("lease")
             .expect("lease");
-        automatic_page(&state, &settings, &lease)
+        automatic_page(&model_worker(&state), &settings, &lease)
             .await
             .expect("first page");
         let raw = state
@@ -2772,7 +2730,7 @@ mod tests {
                 .len(),
             8
         );
-        automatic_page(&state, &settings, &lease)
+        automatic_page(&model_worker(&state), &settings, &lease)
             .await
             .expect("interval defers scan");
         assert_eq!(
@@ -2791,7 +2749,7 @@ mod tests {
             .put_settings(&[(MANAGED_SCHEDULE_KEY, &schedule.encoded().expect("encoding"))])
             .await
             .expect("clock due");
-        automatic_page(&state, &settings, &lease)
+        automatic_page(&model_worker(&state), &settings, &lease)
             .await
             .expect("next page");
         assert_eq!(
@@ -2806,7 +2764,7 @@ mod tests {
             "unknown spoken language and existing English excluded, French caption permits English"
         );
         let changed = test_settings(&state, true, 60, "base").await;
-        automatic_page(&state, &changed, &lease)
+        automatic_page(&model_worker(&state), &changed, &lease)
             .await
             .expect("new model ignores stale future pacing");
         assert_eq!(
@@ -2821,11 +2779,11 @@ mod tests {
             "new model profile queued without rewriting accepted old requests"
         );
         let stopped = test_settings(&state, true, 0, "base.en").await;
-        automatic_page(&state, &stopped, &lease)
+        automatic_page(&model_worker(&state), &stopped, &lease)
             .await
             .expect("manual only");
         let disabled = test_settings(&state, false, 60, "base.en").await;
-        automatic_page(&state, &disabled, &lease)
+        automatic_page(&model_worker(&state), &disabled, &lease)
             .await
             .expect("disabled");
         assert_eq!(
@@ -2899,19 +2857,27 @@ mod tests {
     async fn audio_route_self_installs_a_missing_model_once() {
         let root = crate::test_tempdir().expect("private root");
         let state = persistent_state(root.path(), &root.path().join("self-install.sqlite"));
-        refresh_local(&state).await.expect("observe");
+        refresh_local(&model_worker(&state)).await.expect("observe");
         let now = crate::clock::clock_ms();
-        let off =
-            self_install::pass_with(&install_deps(&state), &ai_settings(false), &capable(), now)
-                .await
-                .expect("pass with the audio route off");
+        let off = self_install::pass_with(
+            &model_worker(&state).install_deps(),
+            &ai_settings(false),
+            &capable(),
+            now,
+        )
+        .await
+        .expect("pass with the audio route off");
         assert!(off.is_empty());
         assert!(queued_model_operations(&state).await.is_empty());
 
-        let rows =
-            self_install::pass_with(&install_deps(&state), &ai_settings(true), &capable(), now)
-                .await
-                .expect("first pass");
+        let rows = self_install::pass_with(
+            &model_worker(&state).install_deps(),
+            &ai_settings(true),
+            &capable(),
+            now,
+        )
+        .await
+        .expect("first pass");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].model_id, "small");
         assert_eq!(rows[0].state, "downloading");
@@ -2935,7 +2901,7 @@ mod tests {
             })
         );
         let again = self_install::pass_with(
-            &install_deps(&state),
+            &model_worker(&state).install_deps(),
             &ai_settings(true),
             &capable(),
             now + 1,
@@ -2956,20 +2922,29 @@ mod tests {
 
         // A node that cannot hold or run the model reports why and installs nothing.
         let other = persistent_state(root.path(), &root.path().join("small-node.sqlite"));
-        refresh_local(&other).await.expect("observe");
+        refresh_local(&model_worker(&other)).await.expect("observe");
         let mut tight = capable();
         tight.memory_bytes = Some(small().download_bytes);
-        let rows = self_install::pass_with(&install_deps(&other), &ai_settings(true), &tight, now)
-            .await
-            .expect("unsupported pass");
+        let rows = self_install::pass_with(
+            &model_worker(&other).install_deps(),
+            &ai_settings(true),
+            &tight,
+            now,
+        )
+        .await
+        .expect("unsupported pass");
         assert_eq!(rows[0].state, "unsupported");
         assert_eq!(rows[0].reason.as_deref(), Some("insufficient_memory"));
         let mut no_engine = capable();
         no_engine.speech_engine = false;
-        let rows =
-            self_install::pass_with(&install_deps(&other), &ai_settings(true), &no_engine, now)
-                .await
-                .expect("engine-less pass");
+        let rows = self_install::pass_with(
+            &model_worker(&other).install_deps(),
+            &ai_settings(true),
+            &no_engine,
+            now,
+        )
+        .await
+        .expect("engine-less pass");
         assert_eq!(rows[0].reason.as_deref(), Some("engine_unavailable"));
         assert!(queued_model_operations(&other).await.is_empty());
         state.shutdown.cancel();
@@ -3005,7 +2980,7 @@ mod tests {
                 .expect_err("same-length corrupt VAD"),
             "artifact_digest_mismatch"
         );
-        refresh_local(&state).await.expect("observe");
+        refresh_local(&model_worker(&state)).await.expect("observe");
         let observed = state
             .subtitle_models
             .local_observation()
@@ -3023,7 +2998,7 @@ mod tests {
         let mut full_disk = capable();
         full_disk.free_disk_bytes = Some(0);
         let rows = self_install::pass_with(
-            &install_deps(&state),
+            &model_worker(&state).install_deps(),
             &ai_settings(true),
             &full_disk,
             crate::clock::clock_ms(),
@@ -3062,12 +3037,17 @@ mod tests {
         assert_eq!(self_install::backoff_ms(40), 6 * 60 * 60_000);
         let root = crate::test_tempdir().expect("private root");
         let state = persistent_state(root.path(), &root.path().join("backoff.sqlite"));
-        refresh_local(&state).await.expect("observe");
+        refresh_local(&model_worker(&state)).await.expect("observe");
         let now = crate::clock::clock_ms();
         let settings = ai_settings(true);
-        self_install::pass_with(&install_deps(&state), &settings, &capable(), now)
-            .await
-            .expect("first attempt");
+        self_install::pass_with(
+            &model_worker(&state).install_deps(),
+            &settings,
+            &capable(),
+            now,
+        )
+        .await
+        .expect("first attempt");
         let first = queued_model_operations(&state).await;
         assert_eq!(first.len(), 1);
         state
@@ -3078,15 +3058,20 @@ mod tests {
             })
             .await
             .expect("stop the attempt");
-        let rows = self_install::pass_with(&install_deps(&state), &settings, &capable(), now + 2)
-            .await
-            .expect("backed-off pass");
+        let rows = self_install::pass_with(
+            &model_worker(&state).install_deps(),
+            &settings,
+            &capable(),
+            now + 2,
+        )
+        .await
+        .expect("backed-off pass");
         assert_eq!(rows[0].state, "failed");
         assert_eq!(rows[0].reason.as_deref(), Some("install_cancelled"));
         assert_eq!(rows[0].retry_at_ms, Some(now + 2 + 15 * 60_000));
         assert!(queued_model_operations(&state).await.is_empty());
         let later = self_install::pass_with(
-            &install_deps(&state),
+            &model_worker(&state).install_deps(),
             &settings,
             &capable(),
             now + 15 * 60_000 + 3,
@@ -3174,9 +3159,12 @@ mod tests {
             })
             .await
             .expect("queued legacy row");
-        worker_pass(&state, &tokio_util::sync::CancellationToken::new())
-            .await
-            .expect("worker pass");
+        worker_pass(
+            &model_worker(&state),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("worker pass");
         let job = state
             .store
             .background_job(&id)

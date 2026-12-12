@@ -16,7 +16,8 @@ pub(crate) async fn get_settings(
     let snapshot = settings::read_store(state.store.as_ref()).await?;
     let mut body = serde_json::to_value(&snapshot)
         .map_err(|_| ApiError::Internal("Could not encode AI subtitles settings".into()))?;
-    body["readiness"] = readiness::build(&crate::subtitle_models::workers_public(&state).await?);
+    body["readiness"] =
+        readiness::build(&crate::subtitle_translation_app::models::workers_public(&state).await?);
     Ok(Json(body))
 }
 

@@ -173,15 +173,17 @@ pub(crate) async fn start(
                 && choices
                     .iter()
                     .any(|candidate| candidate.route() == selection::Route::Text)
-                && crate::subtitle_text_translation::workers(&state)
-                    .await?
-                    .iter()
-                    .any(|worker| worker["status"] == "verified");
+                && crate::subtitle_text_translation::workers(
+                    &crate::subtitle_translation_app::text_worker(&state),
+                )
+                .await?
+                .iter()
+                .any(|worker| worker["status"] == "verified");
             for choice in choices {
                 match choice {
                     selection::Source::Text(track, language) if text_ready => {
                         if let Ok(bytes) = crate::subtitle_text_translation::input_bytes(
-                            &state,
+                            &crate::subtitle_translation_app::text_worker(&state),
                             &file,
                             track.index,
                         )
@@ -283,7 +285,7 @@ pub(crate) async fn start(
                     .clone()
                     .ok_or_else(|| ApiError::Internal("Missing subtitle language".into()))?;
                 let response = crate::subtitle_text_translation::api::create(
-                    &state,
+                    &crate::subtitle_translation_app::text_worker(&state),
                     &user,
                     file.id,
                     intent.track_index,
@@ -326,7 +328,8 @@ async fn start_audio(
     file: &MediaFile,
     intent: &Intent,
 ) -> Result<String, ApiError> {
-    use crate::subtitle_translation::{config, eligible_worker, profile, selected_file_capability};
+    use crate::subtitle_translation::{config, profile, selected_file_capability};
+    use crate::subtitle_translation_app::eligible_worker;
     ai_subtitles::may_start(state.store.as_ref(), user).await?;
     if let Some(receipt) = config::replay(
         state.store.as_ref(),
@@ -422,7 +425,8 @@ async fn start_audio(
                 node.to_owned()
             } else if profile.model_id == "large-v3-q5_0" {
                 let spec = crate::subtitle_translation::profile::model_spec_for(&profile)?;
-                let requirement = crate::subtitle_models::ensure_speech(state, &spec).await?;
+                let requirement =
+                    crate::subtitle_translation_app::models::ensure_speech(state, &spec).await?;
                 if requirement.state == "unsupported" {
                     return Err(conflict(
                         "no_capable_node",
@@ -461,7 +465,7 @@ async fn start_audio(
         })
         .await?;
     let id = operation_id(&receipt)?;
-    crate::subtitle_translation::reconcile_after_demand(state, &id, user.id).await;
+    crate::subtitle_translation_app::reconcile_after_demand(state, &id, user.id).await;
     Ok(id)
 }
 
@@ -578,7 +582,11 @@ async fn operation(
             )
         }
         IntentRoute::Text => {
-            let row = crate::subtitle_text_translation::api::job(state, producer()?).await?;
+            let row = crate::subtitle_text_translation::api::job(
+                &crate::subtitle_translation_app::text_worker(state),
+                producer()?,
+            )
+            .await?;
             let track = row["result"]["downloaded_subtitle_id"]
                 .as_str()
                 .and_then(|id| stored_track(file, id));
@@ -863,7 +871,7 @@ pub(crate) async fn update_viewer(
             })
             .await?;
         if updated {
-            crate::subtitle_translation::reconcile_after_demand(&state, &operation_id, user.id)
+            crate::subtitle_translation_app::reconcile_after_demand(&state, &operation_id, user.id)
                 .await;
         }
     }
@@ -990,7 +998,7 @@ async fn quota_blocks(
                 return Ok(true);
             };
             let payload = crate::subtitle_text_translation::api::translation_payload(
-                state,
+                &crate::subtitle_translation_app::text_worker(state),
                 file,
                 track.index,
                 language.clone(),
@@ -1083,10 +1091,12 @@ pub(crate) async fn describe(
         {
             return Ok::<bool, ApiError>(false);
         }
-        Ok(crate::subtitle_text_translation::workers(&state)
-            .await?
-            .iter()
-            .any(|worker| worker["status"] == "verified"))
+        Ok(crate::subtitle_text_translation::workers(
+            &crate::subtitle_translation_app::text_worker(&state),
+        )
+        .await?
+        .iter()
+        .any(|worker| worker["status"] == "verified"))
     };
     let audio_ready = async {
         if !current.from_audio
@@ -1101,7 +1111,7 @@ pub(crate) async fn describe(
             audio_quality(current.quality, true),
         )
         .id()?;
-        Ok(crate::subtitle_translation::workers_public(&state)
+        Ok(crate::subtitle_translation_app::workers_public(&state)
             .await?
             .iter()
             .any(|worker| {

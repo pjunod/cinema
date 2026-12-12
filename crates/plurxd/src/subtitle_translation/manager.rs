@@ -151,7 +151,7 @@ fn incumbent_unavailable(
 
 /// An accepted mutation stays accepted even when peer observation times out.
 /// A later heartbeat or scheduling pass can retry the same fenced recovery.
-pub(super) async fn reconcile_after_demand(state: &Manager<'_>, operation_id: &str, user_id: i64) {
+pub(crate) async fn reconcile_after_demand(state: &Manager<'_>, operation_id: &str, user_id: i64) {
     if !matches!(
         tokio::time::timeout(
             Duration::from_secs(4),
@@ -167,7 +167,7 @@ pub(super) async fn reconcile_after_demand(state: &Manager<'_>, operation_id: &s
 
 /// A finish can outlive both its viewers and its original producer. Probe the
 /// bounded active set on the library scheduler, outside the viewer claim loop.
-pub(super) async fn reconcile_peer_finishes(state: &Manager<'_>) -> Result<(), StoreError> {
+pub(crate) async fn reconcile_peer_finishes(state: &Manager<'_>) -> Result<(), StoreError> {
     use futures_util::{stream, StreamExt};
     let peers = read(
         state.worker.store.as_ref(),
@@ -761,7 +761,7 @@ async fn execute(
 
 /// One translation pass. Returns whether translation has live work (a
 /// demanded operation or a runnable job), which keeps the loop responsive.
-pub(super) async fn worker_pass(
+pub(crate) async fn worker_pass(
     state: &Manager<'_>,
     shutdown: &CancellationToken,
 ) -> Result<bool, StoreError> {

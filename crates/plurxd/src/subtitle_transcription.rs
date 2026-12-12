@@ -1,8 +1,9 @@
-//! Shared subtitle engine helpers and AI subtitle worker polling.
+//! Subtitle engine helpers and managed transcription.
 #[cfg(test)]
 use crate::fragment_admission::OriginalDisposableSourceRead;
 #[cfg(test)]
 use crate::http::error::ApiError;
+#[cfg(all(test, unix))]
 use crate::state::AppState;
 #[cfg(test)]
 use plurx_core::store::background_jobs::{CandidateQuery, EnqueueJob, JobRequest, JobSettlement};
@@ -21,9 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    future::Future,
     path::{Path, PathBuf},
-    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -441,8 +440,22 @@ async fn transcribe_selected(
     Ok(vtt)
 }
 
+pub(crate) struct ManagedWorker<'a> {
+    pub(crate) worker: &'a dyn crate::fragment_admission::FragmentWorker,
+    pub(crate) runtime_cache_dir: &'a Path,
+    pub(crate) node_id: &'a str,
+}
+
+impl ManagedWorker<'_> {
+    pub(crate) fn scratch_cache(&self) -> PathBuf {
+        self.runtime_cache_dir
+            .join("subtitle-transcription-nodes")
+            .join(hex::encode(Sha256::digest(self.node_id.as_bytes())))
+    }
+}
+
 struct ManagedAttempt<'a> {
-    state: &'a AppState,
+    worker: &'a dyn crate::fragment_admission::FragmentWorker,
     fence: &'a crate::background_jobs::JobFence,
     admission: &'a crate::fragment_admission::FragmentAdmission,
 }
@@ -511,15 +524,9 @@ impl Pipeline<'_> {
         }
         if let Some(attempt) = &self.managed {
             let available = if self.purpose == Purpose::SelfTest {
-                attempt
-                    .state
-                    .transcode
-                    .speech_capacity_available(attempt.admission)
+                attempt.worker.speech_capacity_available(attempt.admission)
             } else {
-                attempt
-                    .state
-                    .transcode
-                    .fragment_worker_idle(attempt.admission)
+                attempt.worker.fragment_worker_idle(attempt.admission)
             };
             if !available || !attempt.fence.observe_subtitle(phase).await? {
                 return Err(StoreError::Task("worker_interrupted".into()));
@@ -1305,13 +1312,13 @@ async fn managed_pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
     let self_test = input.purpose == Purpose::SelfTest;
     let cancel = input.cancel.clone();
     let attempt = input.managed.as_ref().expect("managed attempt");
-    let state = attempt.state;
+    let worker = attempt.worker;
     let admission = attempt.admission;
     let operation = plurx_core::process::bounded::cancellable(cancel.clone(), pipeline(input));
     tokio::pin!(operation);
     tokio::select! {
         result = &mut operation => result,
-        () = watch_capacity_until(|| if self_test { state.transcode.speech_capacity_available(admission) } else { state.transcode.fragment_worker_idle(admission) }) => { cancel.cancel(); operation.await }
+        () = watch_capacity_until(|| if self_test { worker.speech_capacity_available(admission) } else { worker.fragment_worker_idle(admission) }) => { cancel.cancel(); operation.await }
     }
 }
 
@@ -1339,7 +1346,7 @@ async fn managed_source(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn transcribe_managed(
-    state: &AppState,
+    services: ManagedWorker<'_>,
     file: &MediaFile,
     payload: &JobPayload,
     engine: &crate::subtitle_models::artifacts::Engine,
@@ -1383,7 +1390,7 @@ pub(crate) async fn transcribe_managed(
     let source = managed_source(file, None).await?;
     let cancel = manager_cancel.child_token();
     let decoder = crate::ffmpeg::ffmpeg_bin();
-    let cache = scratch_cache(state);
+    let cache = services.scratch_cache();
     let vtt = managed_pipeline(Pipeline {
         purpose: Purpose::Generation,
         runtime_cache_dir: &cache,
@@ -1398,7 +1405,7 @@ pub(crate) async fn transcribe_managed(
         cancel: &cancel,
         decoder: &decoder,
         managed: Some(ManagedAttempt {
-            state,
+            worker: services.worker,
             fence,
             admission,
         }),
@@ -1439,7 +1446,7 @@ pub(crate) async fn transcribe_managed(
 }
 
 pub(crate) async fn self_test_managed(
-    state: &AppState,
+    services: ManagedWorker<'_>,
     engine: &crate::subtitle_models::artifacts::Engine,
     model: &crate::subtitle_models::artifacts::ManagedModel,
     fence: &crate::background_jobs::JobFence,
@@ -1462,7 +1469,7 @@ pub(crate) async fn self_test_managed(
         .map_err(|_| StoreError::Task("packaged_engine_companion_changed".into()))?;
     let cancel = manager_cancel.child_token();
     let decoder = crate::ffmpeg::ffmpeg_bin();
-    let cache = scratch_cache(state);
+    let cache = services.scratch_cache();
     let vtt = managed_pipeline(Pipeline {
         purpose: Purpose::SelfTest,
         runtime_cache_dir: &cache,
@@ -1477,7 +1484,7 @@ pub(crate) async fn self_test_managed(
         cancel: &cancel,
         decoder: &decoder,
         managed: Some(ManagedAttempt {
-            state,
+            worker: services.worker,
             fence,
             admission,
         }),
@@ -1631,80 +1638,6 @@ fn complete_caption(vtt: &str) -> bool {
 }
 
 /// Each node owns its scratch even when operators share a runtime-cache mount.
-fn scratch_cache(state: &AppState) -> PathBuf {
-    state
-        .runtime_cache_dir
-        .join("subtitle-transcription-nodes")
-        .join(hex::encode(Sha256::digest(state.node_id.as_bytes())))
-}
-
-// Build large worker futures outside run's poll frame. In debug builds their
-// construction temporaries would otherwise stay in that frame during polling.
-#[inline(never)]
-fn boxed_worker_pass<F: Future>(make_pass: impl FnOnce() -> F) -> Pin<Box<F>> {
-    Box::pin(make_pass())
-}
-
-pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
-    let root = scratch_cache(&state).join("subtitle-transcription");
-    if let Ok(mut entries) = tokio::fs::read_dir(&root).await {
-        for _ in 0..32 {
-            let Ok(Some(entry)) = entries.next_entry().await else {
-                break;
-            };
-            if entry.file_name().to_string_lossy().starts_with("attempt-") {
-                let _ = tokio::fs::remove_dir_all(entry.path()).await;
-            }
-        }
-    }
-    let mut slow_due = tokio::time::Instant::now();
-    loop {
-        if shutdown.is_cancelled() {
-            return;
-        }
-        let translating =
-            match boxed_worker_pass(|| crate::subtitle_translation::worker_pass(&state, &shutdown))
-                .await
-            {
-                Ok(active) => active,
-                Err(error) => {
-                    tracing::debug!(%error,"translation worker pass stopped");
-                    false
-                }
-            };
-        let translating_text =
-            match crate::subtitle_text_translation::manager::worker_pass(&state, &shutdown).await {
-                Ok(active) => active,
-                Err(error) => {
-                    tracing::debug!(%error,"text subtitle worker pass stopped");
-                    false
-                }
-            };
-        if tokio::time::Instant::now() >= slow_due {
-            if let Err(error) =
-                boxed_worker_pass(|| crate::subtitle_models::worker_pass(&state, &shutdown)).await
-            {
-                tracing::debug!(%error, "managed subtitle worker pass stopped");
-            }
-            if let Err(error) = state
-                .store
-                .supersede_whole_file_subtitle_jobs(crate::clock::clock_ms())
-                .await
-            {
-                tracing::debug!(%error, "retiring old whole-file subtitle jobs stopped");
-            }
-            slow_due = tokio::time::Instant::now() + Duration::from_secs(15);
-        }
-        // Live translation demand is served each second; otherwise the loop
-        // sleeps until the 15 s passes are due or a translation mutation wakes it.
-        let idle = if translating || translating_text {
-            Duration::from_secs(1)
-        } else {
-            slow_due.saturating_duration_since(tokio::time::Instant::now())
-        };
-        tokio::select! { ()=shutdown.cancelled()=>return, ()=tokio::time::sleep(idle)=>{}, ()=state.subtitle_models.translation.wake.notified()=>{} }
-    }
-}
 #[cfg(test)]
 async fn await_claimed_inference<T>(
     operation: impl std::future::Future<Output = Result<T, StoreError>>,
@@ -3328,14 +3261,16 @@ for last do :; done
             .expect("idle speech admission");
         assert!(state.transcode.speech_capacity_available(&admission));
         let mut operation = Box::pin(self_test_managed(
-            &state,
+            crate::subtitle_translation_app::worker::managed(&state),
             &engine,
             &model,
             &fence,
             &admission,
             &manager_cancel,
         ));
-        let scratch = scratch_cache(&state).join("subtitle-transcription");
+        let scratch = crate::subtitle_translation_app::worker::managed(&state)
+            .scratch_cache()
+            .join("subtitle-transcription");
         let started = async {
             loop {
                 if let Some(path) = std::fs::read_dir(&scratch)

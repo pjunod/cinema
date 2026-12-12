@@ -1,9 +1,9 @@
 //! One serial text-model/caption pass on the existing subtitle worker loop.
+use super::TextWorker;
 use super::{artifacts, config, engine, text, ADAPTER_CONTRACT, MODEL_ID};
 use crate::{
     background_jobs::{ActiveBackgroundJob, JobFence},
     fragment_admission::FragmentAdmission,
-    state::AppState,
 };
 use plurx_core::{
     domain::{DownloadedSubtitle, MediaFile, SubtitleTextTranslation},
@@ -52,7 +52,7 @@ async fn phase(
     Ok(())
 }
 async fn infer(
-    state: &AppState,
+    state: &TextWorker<'_>,
     bundle: Arc<artifacts::VerifiedBundle>,
     cues: Vec<text::TextCue>,
     fence: &JobFence,
@@ -68,7 +68,7 @@ async fn infer(
         engine::translate_with_progress(bundle, cues, cancel.clone(), keepalive, progress.clone());
     tokio::pin!(inference);
     let capacity =
-        crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(), &admission);
+        crate::subtitle_transcription::watch_speech_capacity(state.local.transcode, &admission);
     tokio::pin!(capacity);
     let mut prior = 0;
     loop {
@@ -80,7 +80,7 @@ async fn infer(
     }
 }
 async fn current_source(
-    state: &AppState,
+    state: &TextWorker<'_>,
     file: &MediaFile,
     held: &crate::fragment_index_cluster::SourceFence,
 ) -> Result<(), StoreError> {
@@ -88,6 +88,7 @@ async fn current_source(
         return Err(failure("source_changed"));
     }
     let current = state
+        .local
         .store
         .get_file(file.id)
         .await?
@@ -108,7 +109,7 @@ async fn current_source(
     Ok(())
 }
 async fn execute(
-    state: &AppState,
+    state: &TextWorker<'_>,
     source: &JobPayload,
     fence: &JobFence,
     admission: Option<Arc<FragmentAdmission>>,
@@ -122,17 +123,13 @@ async fn execute(
             target_boot_id,
             ..
         } => {
-            if target_boot_id != &state.subtitle_models.boot_id {
+            if target_boot_id != &state.local.models.boot_id {
                 return Err(failure("worker_changed"));
             }
             phase(fence, SubtitlePhase::Downloading, 0, 0).await?;
             let bundle = match action {
-                ModelAction::Install => {
-                    artifacts::install(&state.subtitle_models.root, cancel).await
-                }
-                ModelAction::Verify => {
-                    artifacts::inspect(&state.subtitle_models.root, cancel).await
-                }
+                ModelAction::Install => artifacts::install(&state.local.models.root, cancel).await,
+                ModelAction::Verify => artifacts::inspect(&state.local.models.root, cancel).await,
                 _ => return Err(failure("model_unverified")),
             }
             .map_err(|why| failure(safe_reason(&why)))?;
@@ -142,6 +139,7 @@ async fn execute(
             phase(fence, SubtitlePhase::WaitingForCapacity, 0, 0).await?;
             let admission = Arc::new(
                 state
+                    .local
                     .transcode
                     .admit_speech_queued(cancel)
                     .await
@@ -157,11 +155,11 @@ async fn execute(
             tokio::pin!(verification);
             tokio::select! {
                 result=&mut verification=>result.map_err(|why|failure(safe_reason(&why)))?,
-                ()=crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(),&admission)=>{cancel.cancel();let _=verification.await;return Err(failure("waiting_for_playback_capacity"));}
+                ()=crate::subtitle_transcription::watch_speech_capacity(state.local.transcode,&admission)=>{cancel.cancel();let _=verification.await;return Err(failure("waiting_for_playback_capacity"));}
             }
             phase(fence, SubtitlePhase::Validating, 3, 3).await?;
             interrupted(cancel)?;
-            let named = artifacts::inspect(&state.subtitle_models.root, cancel)
+            let named = artifacts::inspect(&state.local.models.root, cancel)
                 .await
                 .map_err(|why| failure(safe_reason(&why)))?;
             if named.identity() != bundle.identity()
@@ -216,7 +214,7 @@ async fn execute(
             ..
         } => {
             let admission = admission.ok_or_else(|| failure("waiting_for_playback_capacity"))?;
-            if !config::read(state.store.as_ref())
+            if !config::read(state.local.store.as_ref())
                 .await
                 .map_err(|_| failure("configuration_conflict"))?
                 .enabled
@@ -232,6 +230,7 @@ async fn execute(
                 return Err(failure("model_unverified"));
             }
             let file = state
+                .local
                 .store
                 .get_file(*file_id)
                 .await?
@@ -242,10 +241,10 @@ async fn execute(
                 .await
                 .map_err(|_| failure("source_changed"))?;
             let (input, _input_pin) = super::artifact_input_bytes(
-                &state.subs_dir,
+                state.subs_dir,
                 &file,
                 *subtitle_index,
-                &state.subtitle_source_access(),
+                &state.source.open_access(),
                 input_sha256,
             )
             .await
@@ -253,7 +252,7 @@ async fn execute(
             let cues = text::parse(&input).map_err(|_| failure("subtitle_invalid"))?;
             current_source(state, &file, &held).await?;
             let bundle = Arc::new(
-                artifacts::inspect(&state.subtitle_models.root, cancel)
+                artifacts::inspect(&state.local.models.root, cancel)
                     .await
                     .map_err(|why| failure(safe_reason(&why)))?,
             );
@@ -269,6 +268,7 @@ async fn execute(
             }
             let mut translated = std::collections::BTreeMap::new();
             for saved in state
+                .local
                 .store
                 .read_text_translation_cues(source.clone())
                 .await?
@@ -371,15 +371,15 @@ async fn execute(
             }
             current_source(state, &file, &held).await?;
             let (_current_input, _current_pin) = super::artifact_input_bytes(
-                &state.subs_dir,
+                state.subs_dir,
                 &file,
                 *subtitle_index,
-                &state.subtitle_source_access(),
+                &state.source.open_access(),
                 input_sha256,
             )
             .await
             .map_err(|why| failure(safe_reason(&why)))?;
-            if artifacts::inspect(&state.subtitle_models.root, cancel)
+            if artifacts::inspect(&state.local.models.root, cancel)
                 .await
                 .map_err(|why| failure(safe_reason(&why)))?
                 .identity()
@@ -426,14 +426,15 @@ async fn execute(
     }
 }
 pub(crate) async fn worker_pass(
-    state: &AppState,
+    state: &TextWorker<'_>,
     shutdown: &CancellationToken,
 ) -> Result<bool, StoreError> {
-    let authority = state.jobs.execution_authority();
+    let authority = std::sync::Arc::clone(&state.local.authority);
     let candidates = state
+        .local
         .store
         .job_candidates(CandidateQuery {
-            node_id: state.node_id.clone(),
+            node_id: state.local.node_id.to_owned(),
             kinds: vec![
                 JobKind::SubtitleTextModelOperation,
                 JobKind::SubtitleTextTranslate,
@@ -455,7 +456,7 @@ pub(crate) async fn worker_pass(
             JobPayload::SubtitleTextTranslate { .. }
                 | JobPayload::SubtitleTextTranslateArtifact { .. }
         ) {
-            match state.transcode.admit_speech().await {
+            match state.local.transcode.admit_speech().await {
                 Some(admission) => Some(Arc::new(admission)),
                 None => continue,
             }
@@ -464,13 +465,13 @@ pub(crate) async fn worker_pass(
         };
         let now = crate::clock::clock_ms();
         let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
-            state.store.as_ref(),
+            state.local.store.as_ref(),
             &candidate,
             ClaimJob {
                 job_id: candidate.id.clone(),
                 expected_revision: candidate.revision,
-                node_id: state.node_id.clone(),
-                boot_id: state.subtitle_models.boot_id.clone(),
+                node_id: state.local.node_id.to_owned(),
+                boot_id: state.local.models.boot_id.clone(),
                 claim_id: uuid::Uuid::new_v4().to_string(),
                 kind: source.kind(),
                 payload_version: 1,
@@ -483,7 +484,7 @@ pub(crate) async fn worker_pass(
             continue;
         };
         let active = ActiveBackgroundJob::start(
-            state.store.clone(),
+            state.local.store.clone(),
             authority.clone(),
             job.token
                 .clone()

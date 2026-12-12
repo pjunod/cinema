@@ -203,7 +203,7 @@ pub async fn models(
     response(
         json!({"version":1,"catalog_revision":"plurx-managed-subtitle-models-v2",
         "models":models,"default_profile_id":default_profile_id,
-        "profiles":crate::subtitle_translation::profile::profiles().into_iter().map(|profile| profile_summary(profile, preferred_model)).collect::<Result<Vec<_>,_>>()?,"workers":worker_rows(crate::subtitle_translation::workers_public(&state).await?)?,"server_now_ms":crate::clock::clock_ms()}),
+        "profiles":crate::subtitle_translation::profile::profiles().into_iter().map(|profile| profile_summary(profile, preferred_model)).collect::<Result<Vec<_>,_>>()?,"workers":worker_rows(crate::subtitle_translation_app::workers_public(&state).await?)?,"server_now_ms":crate::clock::clock_ms()}),
     )
 }
 #[cfg(test)]
@@ -705,7 +705,7 @@ async fn mutate(
         .as_str()
         .filter(|_| reconcile_producer)
     {
-        crate::subtitle_translation::reconcile_after_demand(state, operation_id, user_id).await;
+        crate::subtitle_translation_app::reconcile_after_demand(state, operation_id, user_id).await;
     } else {
         state.subtitle_models.translation.wake.notify_one();
     }
@@ -878,7 +878,7 @@ pub async fn create(
     let target = if let Some(existing) = existing.first() {
         field(existing, "target_node_id")?.to_owned()
     } else {
-        crate::subtitle_translation::eligible_worker(&state, &file, &profile).await?
+        crate::subtitle_translation_app::eligible_worker(&state, &file, &profile).await?
     };
     mutate(
         &state,

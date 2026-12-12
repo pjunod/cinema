@@ -12,7 +12,9 @@ pub(super) async fn job(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    api::job(&state, &id).await.map(Json)
+    api::job(&crate::subtitle_translation_app::text_worker(&state), &id)
+        .await
+        .map(Json)
 }
 
 pub(super) async fn retry(
@@ -21,5 +23,12 @@ pub(super) async fn retry(
     Path(job_id): Path<String>,
     Json(input): Json<api::RetryRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    api::retry(&state, &user, job_id, input).await.map(Json)
+    api::retry(
+        &crate::subtitle_translation_app::text_worker(&state),
+        &user,
+        job_id,
+        input,
+    )
+    .await
+    .map(Json)
 }

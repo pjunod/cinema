@@ -85,7 +85,7 @@ pub async fn job(
     let attempts = state.store.job_attempts(&id).await?;
     let mut value = job_public(&job, &payload, &attempts, crate::clock::clock_ms())?;
     if job.state == JobState::Queued {
-        let reason = crate::subtitle_models::job_wait_reason(&state, &job).await?;
+        let reason = crate::subtitle_translation_app::models::job_wait_reason(&state, &job).await?;
         let reason = safe_reason(reason.as_deref());
         if matches!(
             reason,
