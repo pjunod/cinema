@@ -1160,7 +1160,7 @@ fn a_japanese_dub_does_not_change_session_audio_or_burn_subtitles() {
     let prefs = plurx_core::tracks::LangPrefs::default();
 
     let file = movie("ass");
-    let select = |audio, subtitle, prefs, hdr| {
+    let select = |audio, subtitle, prefs: &plurx_core::tracks::LangPrefs, hdr| {
         TranscodeManager::select_tracks_with_prefs(&file, audio, subtitle, prefs, hdr)
     };
     let automatic = select(None, None, &prefs, false);
@@ -1178,6 +1178,8 @@ fn a_japanese_dub_does_not_change_session_audio_or_burn_subtitles() {
         Some(0)
     );
     assert!(select(None, None, &japanese, true).subtitle_burn.is_none());
+    assert!(select(Some(1), None, &japanese, false).subtitle_burn.is_none());
+
     assert!(select(None, Some(-1), &japanese, false).subtitle_burn.is_none());
     let subtitles_off = plurx_core::tracks::LangPrefs {
         sub_mode: plurx_core::tracks::SubMode::Off,

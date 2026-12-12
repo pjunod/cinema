@@ -1178,14 +1178,16 @@ impl TranscodeManager {
             audio_override.or_else(|| select_tracks(&file.audio_streams, &[], prefs).audio_index);
         let burn_index = match subtitle_override {
             Some(index) => Some(index).filter(|index| *index >= 0),
-            // A styled dialogue track can fill in for missing text renditions
-            // on SDR when the selected audio is in another language.
-            None if !base_is_hdr => file
+            // Retain styled dialogue subtitles for viewers who prefer Japanese
+            // audio. An audio-only request cannot opt a session into a burn.
+            None if audio_override.is_none() && !base_is_hdr => file
                 .audio_streams
                 .iter()
                 .find(|track| Some(track.index) == audio_index)
                 .filter(|track| {
-                    track.language.is_some() && !lang_matches(&track.language, &prefs.sub_lang)
+                    lang_matches(&track.language, "jpn")
+                        && lang_matches(&track.language, &prefs.audio_lang)
+                        && !lang_matches(&track.language, &prefs.sub_lang)
                 })
                 .and_then(|audio| {
                     let subtitles = &file.subtitle_streams;
