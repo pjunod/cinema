@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.caption-placement"
+commits = ["e6931b1f09180b26504ed2e510e8102a37f3a052"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = "layoutCaptions(videoRect: videoRect)"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testTwoLinesMoveTogetherAndReturnOnExpansionWithoutRescheduling() throws {"
