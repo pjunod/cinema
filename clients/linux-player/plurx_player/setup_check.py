@@ -13,6 +13,7 @@ from .mpv import Mpv, MpvError, resolve_renderer
 
 MEDIA = Path(__file__).resolve().parent / "checks"
 UNKNOWN = "unknown"
+ROUTE_CHANGED = "Output changed. Restore or select the intended output and retry from the beginning."
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,8 @@ def output(mpv, audio):
                                            "spdif-dts", "spdif-dts-hd", "spdif-truehd"))
         channels = number(params.get("channel-count"), 64)
         rate = number(params.get("samplerate"), 768000)
+        if ao == fmt == channels == rate == UNKNOWN:
+            return UNKNOWN
         if fmt.startswith("spdif-"):
             return f"{ao} · encoded {fmt} · {channels} carrier channels · {rate} Hz"
         sample = f"PCM {fmt}" if fmt != UNKNOWN else UNKNOWN
@@ -111,7 +114,10 @@ def output(mpv, audio):
     dv = properties(mpv, "video-params").get("colormatrix") == "dolbyvision"
     details = f"{vo} · target {gamma} {gamut}"
     generation = native.get("generation")
-    if dv and native.get("active") is True and type(generation) is int and 0 <= generation < 2**63:
+    active = dv and native.get("active") is True and type(generation) is int and 0 <= generation < 2**63
+    if not active and vo == gamma == gamut == UNKNOWN:
+        return UNKNOWN
+    if active:
         composed = native.get("enhancement-layer-composed")
         nlq = native.get("enhancement-layer-nlq-active")
         details += " · native DV active"
@@ -131,10 +137,13 @@ class Result:
     viewer: str = "unanswered"
     failure: str = ""
     trace: list = field(default_factory=list)
+    device_unresolved: bool = False
 
     def summary(self):
         lines = [self.check.name, f"Advertised — {self.advertised}", f"Player — {self.player}",
                  f"Transmitted — {self.transmitted}", f"Viewer — {self.viewer}"]
+        if self.device_unresolved:
+            lines.append("Automatic or unavailable audio device · continuity unverified.")
         if self.check.file == "residual.mp4":
             lines.append("Source — Profile 7 with RPU metadata. Display metadata use is unmeasured.")
         if self.failure:
@@ -147,7 +156,7 @@ class Result:
 
 
 def observe(mpv, routes, route, result, deps, trace):
-    """Finish only this clip, on one continuous route. Do not reuse stale answers."""
+    """Reject observed route changes. Never include device identifiers in a result."""
     check = result.check
     mpv.command("observe_property", 1, "eof-reached")
     mpv.set("audio-spdif", route.mpv_audio_spdif)
@@ -159,6 +168,7 @@ def observe(mpv, routes, route, result, deps, trace):
     mpv.command("loadfile", str(MEDIA / check.file), "replace")
     started = False
     displays = None
+    device = None
     deadline = deps.clock() + 45
     while deps.clock() < deadline and not mpv.closed:
         finished = False
@@ -174,11 +184,18 @@ def observe(mpv, routes, route, result, deps, trace):
                 started = True
                 displays = mpv.get("display-names")
                 if check.audio:
+                    device = mpv.get("audio-device")
+                    result.device_unresolved = not isinstance(device, str) or device in ("", "auto")
+                    mpv.command("observe_property", 2, "audio-device")
                     mpv.osd(textwrap.fill(check.prompt, 46), 12000)
+            if started and check.audio and kind == "property-change" and event.get("name") == "audio-device":
+                if event.get("data") != device:
+                    return ROUTE_CHANGED
             if kind == "property-change" and event.get("name") == "eof-reached" and event.get("data") is True:
                 finished = True
-        if routes.current is not route or (started and mpv.get("display-names") != displays):
-            return "Output changed. Restore or select the intended output and retry from the beginning."
+        if (routes.current is not route or (started and mpv.get("display-names") != displays)
+                or (started and check.audio and mpv.get("audio-device") != device)):
+            return ROUTE_CHANGED
         if started and not finished:
             current = output(mpv, check.audio)
             if trace and current != result.player:

@@ -40,7 +40,10 @@ private configuration and current PipeWire codec policy. It makes no server
 request and changes no playback preferences. A local clip does not exercise
 server delivery or object rendering. **Advertised** describes the default
 sink and build marker. **Player** samples mpv's output, which can use another
-device if configured. **Transmitted** stays unmeasured unless you enter an
+device if configured. A change in mpv’s selected audio device invalidates
+the run even when the format stays the same. With automatic or unavailable
+device selection, physical continuity remains unverified.
+**Transmitted** stays unmeasured unless you enter an
 independent analyzer reading for that run. **Viewer** is your own observation.
 A TV or receiver badge cannot establish FEL reconstruction or Atmos rendering.
 

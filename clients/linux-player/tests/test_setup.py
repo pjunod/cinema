@@ -75,6 +75,50 @@ class Setup(unittest.TestCase):
         self.assertIn("E-AC-3 (viewer-entered analyzer reading)", result.summary())
         self.assertIn(result.check.advice, result.summary())
 
+    def assert_missing_output(self, file):
+        self.mpv.get.side_effect = lambda _: None
+        check = next(c for c in checks.CHECKS if c.file == file)
+        result = self.play(check, trace=True)
+        self.assertEqual(result.player, checks.UNKNOWN)
+        self.assertEqual(result.trace, [])
+        self.assertIn("No output samples", result.failure)
+        with patch.object(guide, "dialog", return_value=None) as dialog:
+            self.assertFalse(guide.review(result))
+        dialog.assert_called_once()
+        self.assertEqual(result.viewer, "unanswered")
+
+    def test_audio_eof_without_output_is_inconclusive(self):
+        self.assert_missing_output("stereo.flac")
+
+    def test_video_eof_without_output_is_inconclusive(self):
+        self.assert_missing_output("levels.mp4")
+
+    def test_same_format_device_change_invalidates_run_without_exporting_ids(self):
+        self.props["audio-device"] = "pipewire/private-first"
+        self.deps.sleep.side_effect = lambda _: self.props.update({"audio-device": "pipewire/private-next"})
+        result = self.play(trace=True)
+        self.assertIn("Output changed", result.failure)
+        self.assertNotIn("private", guide.report([result]))
+        self.assertEqual(result.viewer, "unanswered")
+
+    def test_transient_device_change_between_samples_invalidates_run(self):
+        self.props["audio-device"] = "pipewire/private-first"
+        self.mpv.events.side_effect = [
+            [{"event": "playback-restart"}],
+            [{"event": "property-change", "name": "audio-device", "data": "pipewire/private-next"},
+             {"event": "property-change", "name": "audio-device", "data": "pipewire/private-first"},
+             {"event": "end-file", "reason": "eof"}]]
+        result = self.play()
+        self.mpv.command.assert_any_call("observe_property", 2, "audio-device")
+        self.assertIn("Output changed", result.failure)
+        self.assertNotIn("private", result.summary())
+
+    def test_automatic_device_does_not_prove_continuity(self):
+        self.props["audio-device"] = "auto"
+        result = self.play()
+        self.assertFalse(result.failure)
+        self.assertIn("continuity unverified", result.summary())
+
     def test_route_loss_invalidates_recovered_output_and_allows_retry(self):
         # Equal capabilities after reconnect still belong to a fresh monitor epoch.
         self.deps.sleep.side_effect = lambda _: setattr(
