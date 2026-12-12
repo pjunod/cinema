@@ -811,6 +811,45 @@ async fn source_is_busy(context: &CopyAnalysisContext, file_id: i64) -> Option<A
     }
 }
 
+/// Whether a fragment-index build of this exact source is queued or running
+/// on this node under this node's engine: the attempt to return if so, or if
+/// the read-only look itself failed.
+///
+/// Its pass reads the whole source once and carries the copy index with it
+/// (LOCAL-COPY-ENGINE-BUILD.md §3 step 3: the index rides the analyze pass;
+/// the standalone fill builds only the others). Filling now would read the
+/// source a second time, back to back with that pass. Waiting is uncharged
+/// and holds nothing, so the pass is never kept from its claim; once it ends,
+/// the rows it handed over leave the fill nothing to read, or only the gaps
+/// of an identity it did not lead.
+async fn build_in_flight(
+    context: &CopyAnalysisContext,
+    source: &AnalysisCoordinationSource,
+) -> Option<Attempt> {
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    match context
+        .store
+        .fragment_index_build_in_flight(
+            source.file_id,
+            source.source_size,
+            source.source_mtime,
+            &context.node_id,
+            &engine,
+        )
+        .await
+    {
+        Ok(false) => None,
+        Ok(true) => {
+            tracing::debug!(
+                file_id = source.file_id,
+                "copy index fill waits for this source's fragment-index pass"
+            );
+            Some(Attempt::Busy)
+        }
+        Err(error) => Some(Attempt::Retry(error.to_string())),
+    }
+}
+
 /// Retire the queued requests of demands that were dropped. Best-effort: a
 /// request that stays is retired as stranded by the next process.
 async fn retire_dropped(context: &CopyAnalysisContext, dropped: Vec<String>) {
@@ -1072,6 +1111,14 @@ pub(super) fn publish_source<'a>(
         }
         if waits_for_idle && persist_first {
             if let Some(busy) = source_is_busy(context, source.file_id).await {
+                return busy;
+            }
+        }
+        // A fill reads the source; so does a fragment-index build of it that
+        // is already on its way here, and the copy index rides that pass. The
+        // fill waits for the pass and covers only what it leaves.
+        if waits_for_idle {
+            if let Some(busy) = build_in_flight(context, &source).await {
                 return busy;
             }
         }

@@ -27342,6 +27342,93 @@ async fn a_waited_foreign_row_comes_first_and_an_unemittable_identity_stays_queu
 /// Review 2 of G1 (S2): what "index now" says about a file comes from that
 /// file's own requests -- an active one when there is any, else the newest --
 /// however deep the queue is.
+/// Only a fragment-index build of this exact source version, on this node,
+/// under this engine and still in flight counts: not a copy coordinator, not
+/// a finished build, not another node's or another engine's.
+#[tokio::test]
+async fn fragment_index_build_in_flight_names_only_a_live_build_here() {
+    use plurx_core::store::NewAnalysisRequest;
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "build-in-flight").await;
+        let ask = |store: Arc<dyn Store>| async move {
+            store
+                .fragment_index_build_in_flight(file_id, 10_000, 1, "node-a", "engine-v1")
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: in-flight lookup: {error}"))
+        };
+        let build = NewAnalysisRequest {
+            request_id: "coordinator".to_owned(),
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+            component: "fragment_index".to_owned(),
+            pipeline_version: format!(
+                "{}3",
+                plurx_core::store::analysis_coordination::PIPELINE_PREFIX
+            ),
+            video_identity: String::new(),
+            requested_generation: "coordinator-generation".to_owned(),
+            priority: "normal".to_owned(),
+            trigger: "playback".to_owned(),
+            force_rebuild: false,
+            target_node_id: "node-a".to_owned(),
+            not_before_ms: 10,
+            created_at_ms: 10,
+        };
+        store
+            .enqueue_analysis_request(&build)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: enqueue coordinator: {error}"));
+        assert!(
+            !ask(Arc::clone(&store)).await,
+            "{backend}: a copy coordinator is not a build"
+        );
+        for (id, node, engine) in [
+            ("elsewhere", "node-b", "engine-v1"),
+            ("old-engine", "node-a", "engine-v0"),
+        ] {
+            store
+                .enqueue_analysis_request(&NewAnalysisRequest {
+                    request_id: id.to_owned(),
+                    pipeline_version: engine.to_owned(),
+                    requested_generation: format!("{id}-generation"),
+                    target_node_id: node.to_owned(),
+                    trigger: "background".to_owned(),
+                    ..build.clone()
+                })
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: enqueue {id}: {error}"));
+        }
+        assert!(
+            !ask(Arc::clone(&store)).await,
+            "{backend}: another node's or engine's build"
+        );
+        store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                request_id: "here".to_owned(),
+                pipeline_version: "engine-v1".to_owned(),
+                requested_generation: "here-generation".to_owned(),
+                trigger: "background".to_owned(),
+                ..build.clone()
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: enqueue build: {error}"));
+        assert!(
+            ask(Arc::clone(&store)).await,
+            "{backend}: a queued build here"
+        );
+        store
+            .cancel_analysis_request_admin("here", 20)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: cancel build: {error}"));
+        assert!(
+            !ask(Arc::clone(&store)).await,
+            "{backend}: an ended build no longer holds a demand"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn fragment_index_requests_for_files_answers_per_file() {
     for_each_backend(|store, backend| async move {

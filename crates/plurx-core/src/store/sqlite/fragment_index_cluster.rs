@@ -1602,6 +1602,37 @@ impl ClusterFragmentIndexStore for SqliteStore {
         .await
     }
 
+    async fn fragment_index_build_in_flight(
+        &self,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        target_node_id: &str,
+        pipeline_version: &str,
+    ) -> Result<bool, StoreError> {
+        let (target_node_id, pipeline_version) =
+            (target_node_id.to_owned(), pipeline_version.to_owned());
+        self.with_read(move |conn| {
+            let sql =
+                super::super::fragment_index_cluster::fragment_index_build_in_flight_sql(&|n| {
+                    format!("?{n}")
+                });
+            conn.query_row(
+                &sql,
+                params![
+                    file_id,
+                    source_size,
+                    source_mtime,
+                    target_node_id,
+                    pipeline_version
+                ],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(Into::into)
+        })
+        .await
+    }
+
     async fn analysis_request(
         &self,
         request_id: &str,
