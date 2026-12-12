@@ -425,7 +425,6 @@ final class LiveTvTests: XCTestCase {
         let picture = LiveTvPictureInfo(delivery: plan, channel: nil)
         XCTAssertEqual(picture.sourceFrame, "704×480")
         XCTAssertEqual(picture.streamFrame, "704×480")
-        XCTAssertEqual(picture.streamNote, "Planned output")
         XCTAssertEqual(picture.sourcePixelAspect, "40:33")
         XCTAssertEqual(picture.sourceDisplayAspect, "16:9")
         XCTAssertEqual(picture.frameComparison, "No resize planned")
@@ -433,7 +432,9 @@ final class LiveTvTests: XCTestCase {
         XCTAssertTrue(plan.videoDescription.contains("Progressive planned"))
         let old = #"{"output":{"container":"mpegts","video_codec":"h264","audio_codec":"ac3","width":704,"height":480,"audio_channels":2},"video_action":"copy","audio_action":"copy","packaging":"mpegts"}"#
         let legacy = try decoder.decode(LiveTvDelivery.self, from: Data(old.utf8))
-        XCTAssertEqual(LiveTvPictureInfo(delivery: legacy, channel: nil).sourceFrame, "Unavailable")
+        // Nothing to work from is no value, not a placeholder word.
+        XCTAssertNil(LiveTvPictureInfo(delivery: legacy, channel: nil).sourceFrame)
+        XCTAssertNil(LiveTvPictureInfo(delivery: legacy, channel: nil).reason)
     }
 
     func testTheHintStoreRoundTripsAndTreatsAMissingFileAsNoHint() throws {
@@ -1548,10 +1549,17 @@ final class LiveTvTests: XCTestCase {
         let cover = source
             .components(separatedBy: ".fullScreenCover(isPresented: $fullscreen, onDismiss: {")[1]
             .components(separatedBy: "#if os(iOS)")[0]
-        for sheet in ["coverSheet($showingInfo)", "coverSheet($showingLayout)", "coverSheet($showingMore)"] {
+        for sheet in ["coverSheet($showingLayout)", "coverSheet($showingMore)"] {
             XCTAssertTrue(cover.contains(".sheet(isPresented: \(sheet),\n                       onDismiss: { returnFocusToCoverSheetOpener() })"),
                           "\(sheet) returns focus from onDismiss, after the sheet has gone")
         }
+        // Info is the shared Playback info panel drawn over the cover while
+        // the channel plays (design §3), not a sheet: its subtree owns Back,
+        // and focus returns to the opener once the panel has gone.
+        XCTAssertFalse(cover.contains("coverSheet($showingInfo)"))
+        XCTAssertTrue(source.contains("if showingInfo && fullscreen {\n                streamInfoOverlay"))
+        XCTAssertTrue(source.contains(".liveTvRemoteAdapter(.root, state: { .streamInfo },"))
+        XCTAssertTrue(source.contains("} else if fullscreen {\n                // The panel is drawn over the cover, not presented, so focus\n                // goes back to the Info pill here once it has gone.\n                returnFocusToCoverSheetOpener()"))
         XCTAssertEqual(cover.components(separatedBy: "onDismiss: { returnGuideFocusAfterProgrammeSheet() }").count - 1, 1)
         XCTAssertTrue(source.contains(".sheet(item: rootProgrammeDetail, onDismiss: { returnGuideFocusAfterProgrammeSheet() })"))
         // Closing the cover clears anything it was still showing.
@@ -1823,25 +1831,27 @@ final class LiveTvTests: XCTestCase {
             attachedAt: Date(timeIntervalSince1970: 1_700_000_000),
             asOf: asOf
         )
-        let rows = LiveTvStreamInfoPanel.rows(
-            programme: LiveTvAiring(now: current, next: next, progress: 0.5),
-            channel: channel,
-            status: status,
-            delivery: delivery,
-            player: player
+        let info = LiveTvPlaybackInfoSource(
+            channel: channel, programmeTitle: current.title, sessionId: "lt-9",
+            status: status, delivery: delivery, player: player, state: .playing, audioRoute: "HDMI · 6 channels"
         )
-        XCTAssertEqual(rows.map(\.label), [
-            "title", "episode", "airing", "next", "synopsis", "aired",
-            "channel", "source", "observed",
-            "method", "video", "audio", "stream",
-            "strength", "quality", "symbol",
-            "behind the edge · buffered", "rate", "session",
-        ])
-        let rate = rows.first { $0.label == "rate" }?.value
-        XCTAssertTrue(rate?.contains("8.0 Mb/s observed") == true)
-        XCTAssertTrue(rate?.contains("5 dropped frames") == true)
-        XCTAssertTrue(rate?.contains("3 stalls") == true)
-        XCTAssertFalse(rows.first { $0.label == "stream" }?.value.contains("segments") == true)
+        let readings = info.snapshot().readings.mapValues(\.value)
+        XCTAssertEqual(readings["live_edge"], "4.2 s")
+        XCTAssertEqual(readings["client_loaded"], "3.8 s")
+        XCTAssertEqual(readings["reception_strength"], "92%")
+        XCTAssertEqual(readings["reception_quality"], "100%")
+        XCTAssertEqual(readings["reception_symbol_quality"], "100%")
+        XCTAssertEqual(readings["observed_rate"], "8.0 Mb/s")
+        XCTAssertEqual(readings["stalls"], "3", "the access log's stalls are summed")
+        XCTAssertEqual(readings["encoder"], "nvenc on media1")
+        XCTAssertEqual(readings["status"], "Active")
+        XCTAssertEqual(readings["session"], "lt-9")
+        XCTAssertEqual(readings["device_audio"], "HDMI · 6 channels")
+        XCTAssertEqual(info.method.kind, .transcode)
+        let document = PlaybackInfoModel.build(info.snapshot())
+        XCTAssertEqual(document.title, "The Late Edition")
+        XCTAssertTrue(document.pages.contains(.live))
+        XCTAssertFalse(document.availability.contains { $0.id == "reception" })
 
         let unknown = LiveTvPlayerFacts.from(
             events: [
@@ -1856,18 +1866,15 @@ final class LiveTvTests: XCTestCase {
             attachedAt: nil,
             asOf: asOf
         )
-        let sparse = LiveTvStreamInfoPanel.rows(
-            programme: .none,
-            channel: self.channel,
-            status: nil,
-            delivery: nil,
-            player: unknown
-        )
-        XCTAssertEqual(sparse.map(\.label), ["channel", "rate"])
-        XCTAssertEqual(
-            sparse.last?.value,
-            "unknown dropped frames · unknown stalls"
-        )
+        let sparse = LiveTvPlaybackInfoSource(
+            channel: self.channel, programmeTitle: nil, sessionId: nil, status: nil,
+            delivery: nil, player: unknown, state: .playing, audioRoute: nil
+        ).snapshot()
+        // No measurement is no row: nothing for rate, stalls or the edge.
+        for id in ["observed_rate", "stalls", "live_edge", "client_loaded", "reception_quality"] {
+            XCTAssertNil(sparse.readings[id], id)
+        }
+        XCTAssertNotNil(sparse.absences["reception"])
         #endif
     }
 

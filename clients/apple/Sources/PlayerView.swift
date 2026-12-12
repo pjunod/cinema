@@ -439,23 +439,12 @@ struct PlayerOverlayVisibility: Equatable {
     let playbackInfo: Bool
 }
 
-#if os(tvOS)
-/// The legibility contract for playback diagnostics viewed across a room.
-/// These values stay separate from compact transport chrome because the info
-/// surface is deliberately a dashboard, not another row of player controls.
-enum TVPlaybackInfoPresentation {
-    static let panelMaxWidth: CGFloat = 1_480
-    static let titleFontSize: CGFloat = 32
-    static let valueFontSize: CGFloat = 19
-    // No longer read by any view — the ledger sizes its section boxes from
-    // their content. Retained because AppleClientTests asserts on it.
-    static let cardMinimumHeight: CGFloat = 238
-    static let debugPanelMaxWidth: CGFloat = 1_620
-    static let debugPanelMaxHeight: CGFloat = 850
-    static let debugEdgeInset: CGFloat = 48
-
+/// The player's full-screen size and top safe-area inset: what the Playback
+/// info layout is resolved against.
+struct PlayerFrame: Equatable {
+    var size: CGSize = .zero
+    var safeTop: CGFloat = 0
 }
-#endif
 
 enum PlayerNaturalEndAction: Equatable {
     case dismiss
@@ -869,7 +858,22 @@ struct PlayerView: View {
     @State private var enhancementStagesOpen = false
     @State private var enhancementJob: EnhancementJobRef?
     #endif
-    @State private var statsMode = PlaybackStatsMode.persisted
+    /// The stored Playback info preference (design §3, "Stored setting").
+    @State private var statsMode = PlaybackStatsMode.persisted()
+    /// Where the viewer is inside the panel.
+    @State private var infoNavigation = PlaybackInfoNavigation()
+    /// The pinned stats strip. A stored Compact pins it on touch; on a
+    /// television it is pinned only from Overview's row and never stored.
+    @State private var stripPinned = false
+    /// When this playback opened, for "Starting · 4 s".
+    @State private var openedAt = Date()
+    /// The player's full-screen size and top inset, for the panel layout.
+    @State private var playerFrame = PlayerFrame()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
     @State private var findingNext = false
     @State private var nextEpisodeTask: Task<Void, Never>?
     @State private var isScrubbing = false
@@ -917,9 +921,14 @@ struct PlayerView: View {
                 ),
                 presentationTargetChanged: { width, height in
                     controller.updatePresentationTarget(widthPx: width, heightPx: height)
-                }
+                },
+                captionClearance: playbackInfoCaptionClearance
             )
                 .ignoresSafeArea()
+                // The panel refits the picture by transform alone, so the
+                // surface's bounds — and the size it reports to playback
+                // decisions — never change (design §3).
+                .playbackInfoRefit(playbackInfoRefit)
 
             #if os(tvOS)
             if lifecycle.isTearingDown {
@@ -985,10 +994,14 @@ struct PlayerView: View {
                                 // Keep the remote inside its visible Done action
                                 // instead of letting focus escape to dimmed
                                 // transport controls behind the panel.
-                                .disabled(showStats && statsMode != .mini)
+                                .disabled(showStats)
                                 #endif
                         }
                         .padding(20)
+                        #if os(iOS)
+                        // The transport stays live beside the panel, clear of it.
+                        .padding(playbackInfoChromeInsets)
+                        #endif
                         #if os(tvOS)
                         // Marquee puts the title, pills and playback method
                         // top-leading, on their own dark scrim.
@@ -1015,24 +1028,9 @@ struct PlayerView: View {
                     }
 
                     if overlayVisibility.playbackInfo {
-                        #if os(tvOS)
-                        PlaybackStatsView(
-                            controller: controller,
-                            title: title,
-                            mode: $statsMode,
-                            onDismiss: dismissPlaybackInfo
-                        )
-                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
-                        #else
-                        PlaybackStatsView(
-                            controller: controller,
-                            title: title,
-                            mode: $statsMode,
-                            onDismiss: dismissPlaybackInfo
-                        )
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .transition(.opacity.combined(with: .move(edge: .trailing)))
-                        #endif
+                        playbackInfoPanel
+                    } else if stripPinned {
+                        playbackInfoStrip
                     }
                 }
 
@@ -1074,7 +1072,7 @@ struct PlayerView: View {
         .diagnosticReportHost(owner: "player")
         .remoteScope(remoteScope)
         .background(RemoteOwnedPresentationProbe(navigation: remoteNavigation, token: remoteOwner, scope: remoteScope))
-        .remoteRestricted(showStats && statsMode != .mini)
+        .remoteRestricted(showStats)
         .remoteChoicePresentation(isPresented: Binding(get: { remoteTrackMenu != nil }, set: { if !$0 { remoteTrackMenu = nil } }), scope: remoteScope + ":tracks", backdrop: .video, onDismiss: {
             if pendingCaptionTools { pendingCaptionTools = false; showingCaptionTools = true }
         }) {
@@ -1172,7 +1170,7 @@ struct PlayerView: View {
                 changingStream: controller.isChangingStream,
                 optionMenuOpen: optionMenuOpen,
                 failed: controller.isPlaybackBlocked,
-                infoOpen: Self.infoSuppressesAutoHide(showStats: showStats, statsMode: statsMode),
+                infoOpen: showStats,
                 previewPending: pendingMs != nil,
                 tearingDown: lifecycle.isTearingDown
             ) else { return }
@@ -1185,7 +1183,7 @@ struct PlayerView: View {
                       changingStream: controller.isChangingStream,
                       optionMenuOpen: optionMenuOpen,
                       failed: controller.isPlaybackBlocked,
-                      infoOpen: Self.infoSuppressesAutoHide(showStats: showStats, statsMode: statsMode),
+                      infoOpen: showStats,
                       previewPending: pendingMs != nil,
                       tearingDown: lifecycle.isTearingDown
                   ) else { return }
@@ -1213,7 +1211,16 @@ struct PlayerView: View {
             if !active { applyPendingCaptionOutput() }
         }
         .onChange(of: remoteTrackMenu) { _, _ in remoteNavigation.contextChanged() }
-        .onChange(of: fileId) { _, _ in remoteNavigation.contextChanged(); attachRemotePlayback() }
+        .onChange(of: fileId) { _, _ in
+            remoteNavigation.contextChanged()
+            attachRemotePlayback()
+            openedAt = Date()
+        }
+        .onGeometryChange(for: PlayerFrame.self) { proxy in
+            PlayerFrame(size: CGSize(width: proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
+                                     height: proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom),
+                        safeTop: proxy.safeAreaInsets.top)
+        } action: { playerFrame = $0 }
         .onChange(of: controller.isPlaying) { _, _ in revealControls() }
         #if os(iOS)
         .onChange(of: controller.currentSessionId) { _, _ in enhancementStagesOpen = false }
@@ -1234,10 +1241,6 @@ struct PlayerView: View {
         .onChange(of: showStats) { _, _ in restartAutoHideTimer() }
         .onChange(of: isScrubbing) { _, _ in restartAutoHideTimer() }
         .onChange(of: pendingMs) { _, _ in restartAutoHideTimer() }
-        .onChange(of: statsMode) { _, mode in
-            mode.persist()
-            restartAutoHideTimer()
-        }
         .onChange(of: optionMenuOpen) { _, _ in restartAutoHideTimer() }
         .onChange(of: controller.finished) { _, finished in
             let action = itemDurationMs != nil && offlineItem == nil
@@ -1396,13 +1399,6 @@ struct PlayerView: View {
         )
     }
 
-    /// Mini is a strip, not a modal: the transport stays live beside it, it
-    /// is not the `info` state, and so it does not suppress the idle hide.
-    /// Standard and Debug do.
-    static func infoSuppressesAutoHide(showStats: Bool, statsMode: PlaybackStatsMode) -> Bool {
-        showStats && statsMode != .mini
-    }
-
     /// Where `reveal` puts focus. The marker button is drawn only while a
     /// marker is offered, so remembering it across the marker's life means
     /// restoring focus to a view nobody is rendering.
@@ -1474,6 +1470,7 @@ struct PlayerView: View {
         nextEpisodeTask = nil
         autoHideGeneration &+= 1
         showStats = false
+        stripPinned = false
         findingNext = false
         isScrubbing = false
         pendingMs = nil
@@ -1522,11 +1519,6 @@ struct PlayerView: View {
 
     private func hideControls() {
         guard controlsVisible, !controller.isPlaybackBlocked else { return }
-        // Mini is a strip beside the transport, not a panel of its own: it no
-        // longer suppresses the idle hide, so it has to leave with the chrome.
-        // Left behind it would sit on screen with no transport and no producer
-        // to close it — and `hidden × back` is exit, not close.
-        if showStats && statsMode == .mini { showStats = false }
         #if os(iOS)
         activeOptionMenu = nil
         #else
@@ -1545,6 +1537,155 @@ struct PlayerView: View {
             if !controlsVisible { focusedControl = .reveal }
         }
         #endif
+    }
+
+    // MARK: Playback info
+
+    private var playbackInfoLayout: PlaybackInfoLayout {
+        #if os(tvOS)
+        PlaybackInfoLayout.resolve(size: playerFrame.size, safeTop: 0, regularWidth: true, compactHeight: false,
+                                   television: true, videoAspect: playbackVideoAspect)
+        #else
+        PlaybackInfoLayout.resolve(size: playerFrame.size, safeTop: playerFrame.safeTop,
+                                   regularWidth: horizontalSizeClass == .regular,
+                                   compactHeight: verticalSizeClass == .compact,
+                                   television: false, videoAspect: playbackVideoAspect)
+        #endif
+    }
+
+    private var playbackVideoAspect: CGFloat? {
+        let size = controller.presentationSize
+        return size.width > 0 && size.height > 0 ? size.width / size.height : nil
+    }
+
+    /// The picture's refit while the panel is open; identity otherwise and on
+    /// a television, where the picture stays full-bleed.
+    private var playbackInfoRefit: PlaybackInfoRefit {
+        guard showStats, !lifecycle.isTearingDown else { return .identity }
+        return PlaybackInfoRefit.fit(bounds: playerFrame.size, videoAspect: playbackVideoAspect,
+                                     into: playbackInfoLayout.pictureRegion)
+    }
+
+    /// The share of the picture's width, from the trailing edge, that captions
+    /// keep clear of. Only a television leaves the picture under the panel.
+    private var playbackInfoCaptionClearance: CGFloat {
+        #if os(tvOS)
+        showStats ? PlaybackInfoLayout.televisionShare : 0
+        #else
+        0
+        #endif
+    }
+
+    #if os(iOS)
+    /// Keeps the transport chrome out of the panel's region.
+    private var playbackInfoChromeInsets: EdgeInsets {
+        guard showStats else { return EdgeInsets() }
+        let layout = playbackInfoLayout
+        switch layout.surface {
+        case .sheet: return EdgeInsets(top: 0, leading: 0, bottom: layout.panel.height, trailing: 0)
+        default: return EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: layout.panel.width)
+        }
+    }
+    #endif
+
+    private func playbackInfoDocument(at now: Date) -> PlaybackInfoDocument {
+        PlaybackInfoModel.build(
+            PlayerPlaybackInfoSource(controller: controller, title: title, openedAt: openedAt, now: now).snapshot()
+        )
+    }
+
+    /// The panel's navigation, recording each page the viewer moves to so the
+    /// next open lands there. Only the viewer's own moves are recorded: an
+    /// open that falls back to Overview leaves the stored value alone.
+    private var recordedInfoNavigation: Binding<PlaybackInfoNavigation> {
+        Binding(get: { infoNavigation }, set: { next in
+            if next.page != infoNavigation.page {
+                statsMode = PlaybackStatsMode.remember(page: next.page)
+            }
+            infoNavigation = next
+        })
+    }
+
+    private var playbackInfoPanel: some View {
+        let layout = playbackInfoLayout
+        return TimelineView(.periodic(from: .now, by: 1)) { context in
+            PlaybackInfoHost(layout: layout, document: playbackInfoDocument(at: context.date),
+                             navigation: recordedInfoNavigation, stripPinned: stripPinned,
+                             onTogglePin: togglePlaybackInfoStrip, onClose: dismissPlaybackInfo)
+        }
+        #if os(tvOS)
+        // The panel's subtree owns Back (`info × back → close_info`), from
+        // any depth, so it never reaches the cover's own dismissal.
+        .playerRemoteAdapter(.root, state: inputState, apply: applyPlayerInputOutcome)
+        #endif
+        .transition(reduceMotion ? .opacity : .move(edge: layout.surface == .sheet ? .bottom : .trailing))
+    }
+
+    private var playbackInfoStrip: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            PlaybackInfoStrip(items: playbackInfoDocument(at: context.date).strip,
+                              onExpand: { openPlaybackInfo(page: .overview) },
+                              onClose: closePlaybackInfoStrip)
+        }
+        #if os(tvOS)
+        // Inside the tvOS safe area, top trailing: clear of captions, which
+        // sit at the bottom of the picture.
+        .padding(.top, 60)
+        .padding(.trailing, 80)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .ignoresSafeArea()
+        #else
+        .padding(.horizontal, 64)
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        #endif
+        .transition(.opacity)
+    }
+
+    /// The Info control: what the stored preference opens (design §3).
+    private func openPlaybackInfo(page: PlaybackInfoPage? = nil) {
+        #if os(tvOS)
+        let television = true
+        #else
+        let television = false
+        // With the strip already pinned, Info expands it to the panel.
+        if stripPinned, page == nil { return openPlaybackInfo(page: .overview) }
+        #endif
+        let opening = page.map { PlaybackStatsMode.Opening(panelOpen: true, page: $0, pinsStrip: false) }
+            ?? statsMode.opening(television: television, live: false,
+                                 lastTopic: PlaybackStatsMode.persistedTopic(),
+                                 available: playbackInfoDocument(at: Date()).pages)
+        if opening.pinsStrip {
+            withAnimation { stripPinned = true }
+            revealControls()
+            return
+        }
+        infoNavigation = PlaybackInfoNavigation(page: opening.page)
+        withAnimation { showStats = true }
+        revealControls()
+    }
+
+    /// The panel's pin. On touch it collapses the panel to the strip and
+    /// stores Compact; on a television it is Overview's "Stats strip" row,
+    /// shown once the panel closes and never stored.
+    private func togglePlaybackInfoStrip() {
+        #if os(tvOS)
+        stripPinned.toggle()
+        #else
+        statsMode = PlaybackStatsMode.rememberCompact()
+        withAnimation {
+            stripPinned = true
+            showStats = false
+        }
+        revealControls()
+        #endif
+    }
+
+    private func closePlaybackInfoStrip() {
+        #if os(iOS)
+        statsMode = PlaybackStatsMode.remember(page: .overview)
+        #endif
+        withAnimation { stripPinned = false }
     }
 
     private func dismissPlaybackInfo() {
@@ -1590,7 +1731,9 @@ struct PlayerView: View {
         if focusedControl == .progress && pendingMs != nil { return .scrub }
         if tvMenuOpen || tvMoreOpen { return .menu }
         #endif
-        if showStats && statsMode != .mini { return .info }
+        // The pinned strip is not a panel: the transport stays live beside it
+        // and it never takes the `info` state.
+        if showStats { return .info }
         // Chrome-hidden outranks the focus flag, as it does on Android: the
         // reveal surface takes focus when the chrome goes, but not before the
         // next press can arrive.
@@ -3013,8 +3156,7 @@ struct PlayerView: View {
 
     private var statsButton: some View {
         Button {
-            withAnimation { showStats.toggle() }
-            revealControls()
+            if showStats { dismissPlaybackInfo() } else { openPlaybackInfo() }
         } label: {
             #if os(tvOS)
             Image(systemName: "info.circle")
@@ -3680,55 +3822,6 @@ struct PlayerView: View {
     }
 }
 
-enum PlaybackStatsMode: String, CaseIterable, Identifiable {
-    case mini
-    case standard
-    case details
-    case debug
-
-    var id: Self { self }
-
-    private static let defaultsKey = "plurx.playbackInfoMode"
-
-    static var persisted: Self {
-        guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
-              let mode = Self(rawValue: raw)
-        else { return .standard }
-        return mode
-    }
-
-    func persist() {
-        UserDefaults.standard.set(rawValue, forKey: Self.defaultsKey)
-    }
-
-    var label: String {
-        switch self {
-        case .mini: return "Compact"
-        case .standard: return "Overview"
-        case .details: return "Details"
-        case .debug: return "Diagnostics"
-        }
-    }
-}
-
-enum PlaybackStatTone {
-    case neutral
-    case muted
-    case good
-    case warning
-    case critical
-
-    var color: Color {
-        switch self {
-        case .neutral: return .white.opacity(0.92)
-        case .muted: return .white.opacity(0.55)
-        case .good: return Color(red: 0.42, green: 0.86, blue: 0.61)
-        case .warning: return Color(red: 1.0, green: 0.74, blue: 0.29)
-        case .critical: return Color(red: 1.0, green: 0.37, blue: 0.39)
-        }
-    }
-}
-
 struct PlaybackWaitPresentation: Equatable {
     let title: String
     let detail: String
@@ -3785,713 +3878,6 @@ struct PlaybackWaitPresentation: Equatable {
         )
     }
 }
-
-/// Whether a row belongs in the two-column grid or in the notes strip that
-/// spans the panel underneath it. Sentence-shaped values leave the grid so
-/// they can never stretch a column.
-enum PlaybackLedgerPlacement: Equatable {
-    case grid
-    case notes
-}
-
-/// One label/value pair. Rows are plain data rather than views so the
-/// alignment and density decisions below can inspect them before anything is
-/// laid out.
-struct ApplePlaybackInfoField: Identifiable {
-    let id: String
-    let label: String
-    let section: String
-    let modes: Set<PlaybackStatsMode>
-    let placement: PlaybackLedgerPlacement
-    let always: Bool
-    /// The contract's `sub_rows` labels, in order; empty for a plain row.
-    let subRows: [String]
-
-    init(
-        _ id: String,
-        _ label: String,
-        _ section: String,
-        _ modes: [PlaybackStatsMode],
-        placement: PlaybackLedgerPlacement = .grid,
-        always: Bool = false,
-        subRows: [String] = []
-    ) {
-        self.subRows = subRows
-        self.id = id
-        self.label = label
-        self.section = section
-        self.modes = Set(modes)
-        self.placement = placement
-        self.always = always
-    }
-}
-
-/// Apple-applicable rows from playback-info-fields.json, in fixture order.
-/// The renderer and parity test both consume this list.
-let applePlaybackInfoFields: [ApplePlaybackInfoField] = [
-    .init("method", "Method", "PLAYBACK", [.standard, .details, .debug]),
-    .init("position", "Position", "PLAYBACK", [.standard, .details, .debug]),
-    .init("reason", "Reason", "PLAYBACK", [.standard, .details, .debug], placement: .notes),
-    .init("build", "Build", "PLAYBACK", [.debug], always: true),
-    .init("transport", "Transport", "PLAYBACK", [.debug], placement: .notes),
-    .init("file_id", "File ID", "PLAYBACK", [.debug]),
-    .init("session", "Session", "PLAYBACK", [.debug], placement: .notes),
-    .init("source_video", "Original video", "SOURCE", [.standard, .details, .debug], placement: .notes),
-    .init("source_resolution", "Source frame", "SOURCE", [.standard, .details, .debug]),
-    .init("source_pixel_aspect", "Source pixel aspect", "SOURCE", [.details, .debug]),
-    .init("source_display_aspect", "Source display aspect", "SOURCE", [.details, .debug]),
-    .init("source_bitrate", "Source bitrate", "SOURCE", [.standard, .details, .debug]),
-    .init("container", "Container", "SOURCE", [.standard, .details, .debug]),
-    .init("source_audio", "Source audio track", "SOURCE", [.standard, .details, .debug], placement: .notes),
-    .init("source_file", "File", "SOURCE", [.debug], placement: .notes),
-    .init("av_offset", "AV offset", "SOURCE", [.debug], always: true),
-    .init("decode_resolution", "Player display size", "NOW DECODING", [.mini, .standard, .details, .debug], always: true),
-    .init("stream_frame", "Stream frame", "NOW DECODING", [.mini, .standard, .details, .debug], always: true),
-    .init("stream_pixel_aspect", "Stream pixel aspect", "NOW DECODING", [.details, .debug]),
-    .init("frame_comparison", "Frame comparison", "NOW DECODING", [.details, .debug]),
-    .init("aspect_comparison", "Aspect comparison", "NOW DECODING", [.details, .debug]),
-    .init("stream_format", "Stream format", "NOW DECODING", [.standard, .details, .debug], always: true),
-    .init("device_audio", "Device audio output", "NOW DECODING", [.standard, .details, .debug], always: true),
-    .init("delivered_audio", "Delivered audio", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
-    .init("dynamic_range", "Dynamic range", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
-    .init("enhancement", "Enhancement", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
-    .init("dv_metadata", "Dolby Vision metadata", "NOW DECODING", [.details, .debug], placement: .notes,
-          subRows: ["In the file", "Applied by Cinema", "Left for the display"]),
-    .init("display_target", "Display target", "NOW DECODING", [.details, .debug], placement: .notes,
-          subRows: ["Reported peak", "Mapped for", "Title peak"]),
-    .init("hdr10plus_metadata", "HDR10+ metadata", "NOW DECODING", [.details, .debug], placement: .notes,
-          subRows: ["Delivered", "For the display"]),
-    .init("dv_refit", "F+ curves", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
-    .init("decode_audio", "Stream audio track", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
-    .init("player_state", "Player state", "NOW DECODING", [.mini, .standard, .details, .debug]),
-    .init("waiting_reason", "Waiting reason", "NOW DECODING", [.debug], placement: .notes),
-    .init("stalls", "Buffering interruptions", "NOW DECODING", [.standard, .details, .debug]),
-    .init("subtitles", "Subtitles", "NOW DECODING", [.standard, .details, .debug]),
-    .init("source_read", "Source read", "BUFFERING / DELIVERY", [.debug], always: true),
-    .init("server_ready", "Ready on server", "BUFFERING / DELIVERY", [.standard, .details, .debug], always: true),
-    .init("ready_state", "Ready state", "BUFFERING / DELIVERY", [.debug], always: true),
-    .init("ready_anchor", "Ready anchor", "BUFFERING / DELIVERY", [.debug]),
-    .init("ready_end", "Ready end", "BUFFERING / DELIVERY", [.debug]),
-    .init("later_ready", "Later ready", "BUFFERING / DELIVERY", [.debug], placement: .notes),
-    .init("http_wait", "HTTP wait", "BUFFERING / DELIVERY", [.standard, .details, .debug]),
-    .init("client_loaded", "Buffered on device", "BUFFERING / DELIVERY", [.mini, .standard, .details, .debug]),
-    .init("presentation", "Presentation", "BUFFERING / DELIVERY", [.standard, .details, .debug]),
-    .init("presentation_age", "Last advance", "BUFFERING / DELIVERY", [.standard, .details, .debug]),
-    .init("delivery_rate", "Server response rate", "BUFFERING / DELIVERY", [.standard, .details, .debug]),
-    .init("delivered", "Server responses completed", "BUFFERING / DELIVERY", [.standard, .details, .debug]),
-    .init("delivery_idle", "Delivery idle", "BUFFERING / DELIVERY", [.debug]),
-    .init("status_age", "Status sample age", "BUFFERING / DELIVERY", [.debug]),
-    .init("observed_rate", "Observed download rate", "NETWORK", [.standard, .details, .debug]),
-    .init("stream_rate", "Stream rate", "NETWORK", [.standard, .details, .debug]),
-    .init("transferred", "Transferred", "NETWORK", [.debug]),
-    .init("requests", "Requests", "NETWORK", [.debug]),
-    .init("started_in", "Started in", "NETWORK", [.debug]),
-    .init("status", "Server state", "SERVER", [.standard, .details, .debug], always: true),
-    .init("encoder", "Encoder", "SERVER", [.standard, .details, .debug]),
-    .init("encode_speed", "Encode speed", "SERVER", [.standard, .details, .debug]),
-    .init("production_actual", "Production actual", "SERVER", [.standard, .details, .debug]),
-    .init("production_target", "Production target", "SERVER", [.standard, .details, .debug]),
-    .init("producer_state", "Producer", "SERVER", [.standard, .details, .debug]),
-    .init("fetch_reserve", "Fetch reserve", "SERVER", [.debug]),
-    .init("ahead_bytes", "Fetch reserve bytes", "SERVER", [.debug]),
-    .init("produced", "Produced", "SERVER", [.debug]),
-    .init("pacing", "Pacing", "SERVER", [.debug]),
-    .init("held", "Held", "SERVER", [.debug]),
-    .init("hold_reason", "Hold reason", "SERVER", [.debug]),
-    .init("suspend_count", "Suspend count", "SERVER", [.debug]),
-    .init("request_idle", "Request idle", "SERVER", [.debug]),
-    .init("last_request", "Last request", "SERVER", [.debug], placement: .notes),
-    .init("playlist", "Playlist", "SERVER", [.debug]),
-    .init("published_end", "Published end", "SERVER", [.debug]),
-    .init("fetched_end", "Fetched end", "SERVER", [.debug]),
-    .init("control", "Control", "SERVER", [.standard, .details, .debug]),
-    .init("surface_kind", "Surface", "SURFACE", [.standard, .details, .debug]),
-    .init("surface_class", "Fault", "SURFACE", [.standard, .details, .debug]),
-    .init("surface_source", "Source", "SURFACE", [.debug]),
-    .init("surface_ids", "Attached/intent", "SURFACE", [.debug]),
-    .init("surface_history", "History", "SURFACE", [.debug], placement: .notes),
-    // PREPARED SWITCH (M3). Debug only, and always a string: "Not measured"
-    // and "0 dropped" are different facts and the row has to be able to say
-    // which one it is.
-    .init("switch_frames", "Frames at the switch", "PREPARED SWITCH", [.debug], always: true),
-    .init("switch_audio", "Audio at the switch", "PREPARED SWITCH", [.debug], always: true),
-    .init("switch_visible_in", "Tap to new quality", "PREPARED SWITCH", [.debug], always: true),
-]
-
-/// Adapts the attached finite player into the shared playback-info presentation.
-struct PlaybackStatsView: View {
-    @ObservedObject var controller: PlayerController
-    let title: String
-    @Binding var mode: PlaybackStatsMode
-    let onDismiss: () -> Void
-
-    static func contractFieldLabels(for mode: PlaybackStatsMode) -> [String] {
-        applePlaybackInfoFields.filter { $0.modes.contains(mode) }.map(\.label)
-    }
-
-    var body: some View {
-        GeometryReader { geometry in
-            let inset: CGFloat = 20
-            #if os(tvOS)
-            let maximum: CGFloat = 1100
-            #else
-            let maximum: CGFloat = 736
-            #endif
-            ZStack(alignment: .topTrailing) {
-                #if os(iOS)
-                if mode != .mini {
-                    Color.clear.contentShape(Rectangle()).onTapGesture { onDismiss() }
-                }
-                #endif
-                PlaybackInfoPanel(
-                    title: title,
-                    facts: presentationFacts,
-                    mode: $mode,
-                    onClose: onDismiss
-                )
-                .frame(width: max(0, min(maximum, geometry.size.width - inset * 2)))
-                .frame(maxHeight: max(0, geometry.size.height - inset * 2), alignment: .top)
-                .padding(inset)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-        }
-    }
-
-    var presentationFacts: [PlaybackInfoFact] {
-        applePlaybackInfoFields.compactMap { field in
-            let supplied = contractValue(for: field.id)
-            guard let text = supplied?.value ?? (field.always ? "Not reported" : nil) else { return nil }
-            return Self.fact(field, value: text, note: supplied?.note, lines: supplied?.lines ?? [])
-        }
-    }
-
-    /// A contract field's reading as the panel draws it.
-    static func fact(_ field: ApplePlaybackInfoField, value: String, note: String? = nil,
-                     lines: [String] = []) -> PlaybackInfoFact {
-        let notes = [playbackInfoExplanation(field.id), note].compactMap { $0 }.joined(separator: " ")
-        return PlaybackInfoFact(
-            id: field.id, label: field.label, value: value,
-            note: notes.isEmpty ? nil : notes,
-            group: playbackInfoGroup(field.section),
-            modes: field.modes,
-            lines: lines
-        )
-    }
-
-    /// AVPlayer counts interruptions without saying why, so only the total is
-    /// reported: this client measures no supply/decode split.
-    static func interruptionsText(accessLog: Int?, player: Int?) -> (count: Int, text: String)? {
-        (accessLog ?? player).map { ($0, String($0)) }
-    }
-
-    /// `activeEncodeMilliRealtime` is media published per wall time of active
-    /// production, over at most the server's last 15 s (1000 = 1.0×). Ordinary
-    /// finite transcodes report only this; `recent_speed` and `speed` remain
-    /// the reading for a status that carries them without it.
-    static func encodeSpeedText(_ status: PlaybackSessionStatus) -> (speed: Double, text: String)? {
-        if let milli = status.activeEncodeMilliRealtime, milli >= 0 {
-            let speed = Double(milli) / 1_000
-            return (speed, String(format: "%.2f×", speed))
-        }
-        if let recent = status.recentSpeed { return (recent, String(format: "%.2f×", recent)) }
-        if let average = status.speed { return (average, String(format: "%.2f× (avg)", average)) }
-        return nil
-    }
-
-    // MARK: - Debug field set
-
-    private struct ContractFieldValue {
-        let value: String
-        var tone: PlaybackStatTone = .neutral
-        var note: String?
-        /// Neutral secondary lines, each on its own line under the value.
-        var lines: [String] = []
-    }
-
-    private func contractValue(for id: String) -> ContractFieldValue? {
-        let snapshot = controller.currentDiagnosticSnapshot
-        let status = controller.sessionStatus
-        let source = controller.decision?.source
-        switch id {
-        case "method":
-            return ContractFieldValue(value: controller.methodLabel, tone: playbackTone)
-        case "position":
-            let rate = controller.player.rate
-            let rateClause = rate != 0 && rate != 1 ? String(format: " · %.1f×", rate) : ""
-            return ContractFieldValue(
-                value: "\(formatTime(controller.currentMs)) / \(formatTime(controller.knownDurationMs))\(rateClause)"
-            )
-        case "reason":
-            guard let reasons = controller.decision?.reasons, !reasons.isEmpty else { return nil }
-            return ContractFieldValue(value: reasons.joined(separator: " · "))
-        case "build":
-            return ContractFieldValue(value: buildLabel)
-        case "transport":
-            return ContractFieldValue(value: controller.currentSessionId == nil
-                ? "Continuous file · range requests · Apple AVPlayer"
-                : "Segmented HLS · Apple AVPlayer")
-        case "file_id":
-            guard let fileID = controller.decision?.fileId else { return nil }
-            return ContractFieldValue(value: "#\(fileID)")
-        case "session":
-            return controller.currentSessionId.map { ContractFieldValue(value: $0) }
-        case "source_video":
-            guard let source else { return nil }
-            let parts = [
-                source.videoCodec?.uppercased(),
-                source.videoProfile,
-                source.bitDepth.map { "\($0)-bit" },
-                source.hdrFormat ?? source.hdr?.uppercased(),
-            ].compactMap { $0 }
-            guard !parts.isEmpty else { return nil }
-            return ContractFieldValue(value: parts.joined(separator: " · "))
-        case "source_resolution":
-            guard let width = source?.width, let height = source?.height else { return nil }
-            return ContractFieldValue(value: "\(width)×\(height)")
-        case "source_bitrate":
-            return source?.bitrate.map { ContractFieldValue(value: bitRate($0)) }
-        case "container":
-            return source?.container.map { ContractFieldValue(value: $0.uppercased()) }
-        case "source_audio":
-            guard let selectedAudioDescription else { return nil }
-            let extra = max(0, controller.audioTracks.count - 1)
-            return ContractFieldValue(
-                value: selectedAudioDescription + (extra > 0 ? " · +\(extra) tracks" : "")
-            )
-        case "source_file":
-            guard let raw = controller.decision?.delivery?.url ?? controller.decision?.playUrl else {
-                return nil
-            }
-            let decoded = raw.removingPercentEncoding ?? raw
-            return ContractFieldValue(value: decoded)
-        case "av_offset":
-            let applied = controller.decision?.audioOffsetMs ?? 0
-            let declared = controller.decision?.declaredOffsetMs
-            let note = declared.flatMap { $0 != applied ? "Container declared \($0) ms" : nil }
-            return ContractFieldValue(value: "\(applied) ms", note: note)
-        case "decode_resolution":
-            return ContractFieldValue(value: playbackInfoResolution(controller.presentationSize))
-        // No decoded response model carries the sent frame or format yet.
-        case "stream_frame", "stream_format":
-            return nil
-        case "device_audio":
-            return ContractFieldValue(value: AudioRouteFacts.current().displayText)
-        case "delivered_audio":
-            let row = PlayerView.deliveredAudioRow(controller.deliveredAudio)
-            return ContractFieldValue(value: row.value, tone: row.available ? .neutral : .muted, note: row.note)
-        case "dynamic_range":
-            guard let range = PlayerView.dynamicRangeSummary(
-                source: source,
-                delivered: controller.deliveredRange,
-                displayHDR: Caps.displayIsHDR,
-                reasons: controller.decision?.reasons,
-                effectiveProcessing: controller.effectiveProcessing,
-                activeGeneration: controller.effectiveProcessingGeneration
-            ) else { return nil }
-            return ContractFieldValue(value: range, note: PlayerView.toneMapPeakSummary(status))
-        case "enhancement":
-            guard let summary = PlayerView.enhancementSummary(
-                controller.playbackEnhancement,
-                effectiveProcessing: controller.effectiveProcessing,
-                activeGeneration: controller.effectiveProcessingGeneration,
-                delivered: controller.deliveredRange
-            ) else { return nil }
-            return ContractFieldValue(value: summary.value, lines: summary.lines)
-        case "dv_metadata", "display_target":
-            let rows = PlayerView.dvProvenanceRows(
-                controller.playbackEnhancement,
-                effectiveProcessing: controller.effectiveProcessing,
-                activeGeneration: controller.effectiveProcessingGeneration,
-                delivered: controller.deliveredRange)
-            guard let row = id == "dv_metadata" ? rows.metadata : rows.target else { return nil }
-            return ContractFieldValue(value: row.value, note: row.note)
-        case "hdr10plus_metadata":
-            guard let rows = controller.hdr10PlusRows,
-                  let row = PlayerView.dvRow("hdr10plus_metadata", value: rows.delivered?.text, texts: rows.texts)
-            else { return nil }
-            return ContractFieldValue(value: row.value, note: row.note)
-        case "dv_refit":
-            guard let status, status.id == controller.currentSessionId else { return nil }
-            return status.dolbyVisionRefit?.label.map { ContractFieldValue(value: $0) }
-        case "decode_audio":
-            return controller.selectedSplitAudioRendition.map { ContractFieldValue(value: $0) }
-        case "source_read":
-            return ContractFieldValue(value: "Unavailable", tone: .muted)
-        case "server_ready":
-            switch status?.serverReadyState?.lowercased() {
-            case "missing":
-                return ContractFieldValue(value: "0.0 s", tone: .critical)
-            case "ready":
-                guard let seconds = status?.serverReadySeconds else {
-                    return ContractFieldValue(value: "Unavailable", tone: .muted)
-                }
-                return ContractFieldValue(
-                    value: String(format: "%.1f s", max(0, seconds)),
-                    tone: runwayTone(seconds)
-                )
-            default:
-                return ContractFieldValue(value: "Unavailable", tone: .muted)
-            }
-        case "ready_state":
-            let state = status?.serverReadyState?.lowercased()
-            let value = state == "ready" ? "Ready" : state == "missing" ? "Missing" : "Unavailable"
-            let tone: PlaybackStatTone = state == "ready" ? .good : state == "missing" ? .critical : .muted
-            return ContractFieldValue(value: value, tone: tone)
-        case "ready_anchor":
-            return status?.serverReadyAnchorMs.map { ContractFieldValue(value: "\($0) ms") }
-        case "ready_end":
-            return status?.serverReadyEndMs.map { ContractFieldValue(value: "\($0) ms") }
-        case "later_ready":
-            guard let start = status?.serverNextReadyStartMs,
-                  let end = status?.serverNextReadyEndMs else { return nil }
-            return ContractFieldValue(value: "\(start)–\(end) ms")
-        case "http_wait":
-            guard let count = status?.httpWaitCount else { return nil }
-            let note = count > 0 ? [
-                status?.httpWaitOldestMs.map { "oldest \($0) ms" },
-                status?.httpWaitSegment.map { "segment \($0)" },
-            ].compactMap { $0 }.joined(separator: " · ") : nil
-            return ContractFieldValue(
-                value: "\(max(0, count)) active",
-                tone: count > 0 ? .warning : .good,
-                note: note
-            )
-        case "client_loaded":
-            guard let runway = snapshot.runway else { return nil }
-            return ContractFieldValue(value: String(format: "%.1f s", runway), tone: runwayTone(runway))
-        case "presentation":
-            let playerState = normalizedPlayerState(snapshot.timeControlStatus)
-            return ContractFieldValue(
-                value: playerState == "Playing" ? "Advancing" : playerState,
-                tone: playerStateTone(snapshot.timeControlStatus)
-            )
-        case "presentation_age":
-            guard let age = controller.presentationProgressAgeMs else { return nil }
-            return ContractFieldValue(value: "\(age) ms", tone: idleTone(age))
-        case "player_state":
-            return ContractFieldValue(
-                value: normalizedPlayerState(snapshot.timeControlStatus),
-                tone: playerStateTone(snapshot.timeControlStatus)
-            )
-        case "waiting_reason":
-            return snapshot.waitingReason.map { ContractFieldValue(value: $0, tone: .warning) }
-        case "stalls":
-            guard let reading = Self.interruptionsText(accessLog: snapshot.accessStalls,
-                                                       player: controller.stalls) else { return nil }
-            return ContractFieldValue(value: reading.text, tone: stallTone(reading.count))
-        case "subtitles":
-            let subtitle = selectedSubtitleParts
-            return ContractFieldValue(value: subtitle.name, note: subtitle.delivery)
-        case "delivery_rate":
-            guard let delivered = status?.deliveredBps else { return nil }
-            let idle = (status?.deliveredIdleMs ?? 0) >= 1_000 ? " · idle" : ""
-            return ContractFieldValue(value: bitRate(delivered) + idle, tone: networkTone)
-        case "observed_rate":
-            return snapshot.observedBitrateBps.map { ContractFieldValue(value: bitRate(Int($0))) }
-        case "stream_rate":
-            return snapshot.indicatedBitrateBps.map { ContractFieldValue(value: bitRate(Int($0))) }
-        case "delivered":
-            return status?.deliveredBytes.map { ContractFieldValue(value: byteCount($0)) }
-        case "transferred":
-            return snapshot.bytesTransferred.map { ContractFieldValue(value: byteCount($0)) }
-        case "requests":
-            return snapshot.mediaRequests.map { ContractFieldValue(value: String($0)) }
-        case "delivery_idle":
-            return status?.deliveredIdleMs.map {
-                ContractFieldValue(value: "\($0) ms", tone: idleTone($0, suspended: status?.suspended ?? false))
-            }
-        case "status_age":
-            return controller.sessionStatusAgeMs.map {
-                ContractFieldValue(value: "\($0) ms", tone: idleTone($0))
-            }
-        case "started_in":
-            return controller.lastTTFFMs.map {
-                ContractFieldValue(value: String(format: "%.1f s", Double($0) / 1_000.0))
-            }
-        case "status":
-            return playbackServerStatus
-        case "encoder":
-            return (status?.encoder ?? controller.encoder).map { ContractFieldValue(value: $0) }
-        case "encode_speed":
-            guard let status, let reading = Self.encodeSpeedText(status) else { return nil }
-            return ContractFieldValue(value: reading.text, tone: encodeTone(speed: reading.speed, status: status))
-        case "production_actual":
-            return status?.productionAheadSeconds.map {
-                ContractFieldValue(value: String(format: "%.1f s", Double(max(0, $0))))
-            }
-        case "production_target":
-            return status?.productionTargetSeconds.map {
-                ContractFieldValue(value: String(format: "%.1f s", Double(max(0, $0))))
-            }
-        case "producer_state":
-            return status?.producerState.map {
-                ContractFieldValue(value: $0.replacingOccurrences(of: "_", with: " ").capitalized)
-            }
-        case "fetch_reserve":
-            guard let seconds = status?.aheadSeconds else { return nil }
-            let note = status?.suspended == true
-                ? "Holding buffer\(status.map(holdReleaseDescription) ?? "")"
-                : nil
-            return ContractFieldValue(
-                value: String(format: "%.1f s", Double(max(0, seconds))),
-                note: note
-            )
-        case "ahead_bytes":
-            return status?.aheadBytes.map { ContractFieldValue(value: byteCount($0)) }
-        case "produced":
-            return status?.outTimeMs.map { ContractFieldValue(value: formatTime($0)) }
-        case "pacing":
-            return status?.readrate.map { ContractFieldValue(value: String(format: "%.2f×", $0)) }
-        case "held":
-            return status?.suspended.map { ContractFieldValue(value: $0 ? "Yes" : "No") }
-        case "hold_reason":
-            return status?.holdReason.map { ContractFieldValue(value: $0) }
-        case "suspend_count":
-            return status?.suspendCount.map { ContractFieldValue(value: String($0)) }
-        case "request_idle":
-            return status?.idleSeconds.map { ContractFieldValue(value: String(format: "%.1f s", Double($0))) }
-        case "last_request":
-            return status?.lastRequest.map { ContractFieldValue(value: $0) }
-        case "playlist":
-            return status?.playlistShape.map { ContractFieldValue(value: $0) }
-        case "published_end":
-            return status?.publishedEndMs.map { ContractFieldValue(value: "\($0) ms") }
-        case "fetched_end":
-            return status?.fetchedEndMs.map { ContractFieldValue(value: "\($0) ms") }
-        case "control":
-            return controller.playbackControlSummary.map { ContractFieldValue(value: $0) }
-        // "What was that overlay" has an answer inside the product, which is
-        // the whole of the contract's §5.
-        case "surface_kind":
-            let surface = controller.surface.surface
-            return ContractFieldValue(
-                value: surface.kind.rawValue,
-                tone: surface.kind == .blocking ? .critical : .neutral
-            )
-        case "surface_class":
-            guard let fault = controller.surface.surface.fault else {
-                return ContractFieldValue(value: "none", tone: .muted)
-            }
-            let demoted = fault.demoted ? " · demoted" : ""
-            let stopped = fault.playerStopped ? " · owner stopped" : ""
-            return ContractFieldValue(
-                value: "\(fault.cls.rawValue)\(demoted)\(stopped)",
-                tone: fault.playerStopped ? .critical : .neutral,
-                note: fault.detail
-            )
-        case "surface_source":
-            return controller.surface.surface.source.map { ContractFieldValue(value: $0) }
-        case "surface_ids":
-            guard let fault = controller.surface.surface.fault else { return nil }
-            let intent = fault.intent.map { String($0) } ?? "—"
-            let position = fault.positionMs.map { " · \($0) ms" } ?? ""
-            return ContractFieldValue(value: "\(fault.attached) / \(intent)\(position)")
-        case "surface_history":
-            let summary = controller.surfaceHistory.ledgerSummary
-            return summary.isEmpty ? nil : ContractFieldValue(value: summary)
-        case "switch_frames":
-            return ContractFieldValue(value: controller.preparedSwitchReading.frames)
-        case "switch_audio":
-            return ContractFieldValue(value: controller.preparedSwitchReading.audio)
-        case "switch_visible_in":
-            return ContractFieldValue(value: controller.preparedSwitchReading.visibleIn)
-        default:
-            return nil
-        }
-    }
-
-    private var playbackServerStatus: ContractFieldValue {
-        guard let status = controller.sessionStatus else {
-            return ContractFieldValue(value: "No server-side session", tone: .muted)
-        }
-        if let state = status.producerState { return ContractFieldValue(value: state) }
-        if status.suspended == true {
-            return ContractFieldValue(value: "Holding buffer", tone: .good)
-        }
-        return ContractFieldValue(value: "Active", tone: .good)
-    }
-
-    private func normalizedPlayerState(_ raw: String?) -> String {
-        if controller.isPlaybackBlocked { return "Failed" }
-        if controller.finished { return "Ended" }
-        guard let raw = raw?.lowercased() else { return controller.isPlaying ? "Playing" : "Paused" }
-        if raw.contains("wait") { return "Buffering" }
-        if raw.contains("play") { return "Playing" }
-        return controller.isPlaying ? "Playing" : "Paused"
-    }
-
-    // MARK: - Shared values
-
-    private var selectedAudioDescription: String? {
-        let track = controller.audioTracks.first(where: { $0.index == controller.selectedAudio })
-            ?? controller.audioTracks.first(where: { $0.default })
-        guard let track else { return nil }
-        return [
-            track.codec.uppercased(),
-            track.channels.map(channelDescription),
-            track.language?.uppercased(),
-            track.title,
-        ].compactMap { $0 }.joined(separator: " · ")
-    }
-
-    /// "Off" has no clause, so the note simply does not exist while subtitles
-    /// are off — the grid row stays put either way.
-    private var selectedSubtitleParts: (name: String, delivery: String?) {
-        guard let index = controller.selectedSubtitle,
-              let track = controller.subtitles.first(where: { $0.index == index })
-        else { return ("Off", nil) }
-        let parts = subtitleParts(track, index: index)
-        return (parts.name, parts.delivery)
-    }
-
-    private func channelDescription(_ channels: Int) -> String {
-        switch channels {
-        case 1: return "Mono"
-        case 2: return "Stereo"
-        case 6: return "5.1"
-        case 8: return "7.1"
-        default: return "\(channels)ch"
-        }
-    }
-
-    private func yesNo(_ value: Bool?) -> String {
-        value.map { $0 ? "Yes" : "No" } ?? "—"
-    }
-
-    private var playbackTone: PlaybackStatTone {
-        stallTone(controller.stalls)
-    }
-
-    private var bufferTone: PlaybackStatTone {
-        runwayTone(controller.bufferedRunwaySeconds())
-    }
-
-    private var networkTone: PlaybackStatTone {
-        guard let delivered = controller.sessionStatus?.deliveredBps.map(Double.init)
-                ?? controller.observedBitrate,
-              let expected = controller.indicatedBitrate,
-              expected > 0
-        else { return .muted }
-        let runway = controller.bufferedRunwaySeconds() ?? 0
-        if delivered < expected * 0.55 && runway < 2 { return .critical }
-        if delivered < expected * 0.85 && runway < 8 { return .warning }
-        return .good
-    }
-
-    private func stallTone(_ stalls: Int?) -> PlaybackStatTone {
-        guard let stalls else { return .muted }
-        if stalls == 0 { return .good }
-        if stalls >= 3 { return .critical }
-        return .warning
-    }
-
-    private func runwayTone(
-        _ seconds: Double?,
-        suspended: Bool = false
-    ) -> PlaybackStatTone {
-        if suspended { return .good }
-        guard let seconds else { return .muted }
-        if seconds < 1.5 { return .critical }
-        if seconds < 5 { return .warning }
-        return .good
-    }
-
-    private func encodeTone(
-        speed: Double,
-        status: PlaybackSessionStatus
-    ) -> PlaybackStatTone {
-        if status.suspended == true { return .good }
-        let runway = Double(status.aheadSeconds ?? 0)
-        if speed < 0.65 && runway < 2 { return .critical }
-        if speed < 1 && runway < 10 { return .warning }
-        return .good
-    }
-
-    private func playerStateTone(_ state: String?) -> PlaybackStatTone {
-        guard let state = state?.lowercased() else { return .muted }
-        if state.contains("play") { return .good }
-        if state.contains("fail") || state.contains("error") { return .critical }
-        if state.contains("wait") || state.contains("buffer") { return .warning }
-        return .neutral
-    }
-
-    private func idleTone(
-        _ milliseconds: Int?,
-        suspended: Bool = false
-    ) -> PlaybackStatTone {
-        if suspended { return .good }
-        guard let milliseconds else { return .muted }
-        if milliseconds > 20_000 { return .critical }
-        if milliseconds > 8_000 { return .warning }
-        return .neutral
-    }
-
-    private func requestIdleTone(
-        _ seconds: Int?,
-        suspended: Bool = false
-    ) -> PlaybackStatTone {
-        if suspended { return .good }
-        guard let seconds else { return .muted }
-        if seconds > 20 { return .critical }
-        if seconds > 8 { return .warning }
-        return .neutral
-    }
-
-    private var buildLabel: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        switch (version, build) {
-        case let (version?, build?) where version != build: return "\(version) (\(build))"
-        case let (version?, _): return version
-        case let (_, build?): return build
-        default: return "development"
-        }
-    }
-
-    /// The track's name is the datum; how it is being delivered is the clause.
-    /// Kept apart so a ledger row can put the name in the grid and the
-    /// delivery in the notes without either moving when a track is swapped for
-    /// one with a longer name.
-    private func subtitleParts(
-        _ track: SubtitleTrack,
-        index: Int
-    ) -> (name: String, delivery: String) {
-        let delivery = track.isPGSOverlay
-            ? (controller.pgsOverlayStatus.label ?? "PGS overlay")
-            : (track.isNativeHLS ? "native WebVTT" : "burned in")
-        return (track.title ?? track.language?.uppercased() ?? "Track \(index + 1)", delivery)
-    }
-
-    private func holdReleaseDescription(_ status: PlaybackSessionStatus) -> String {
-        guard status.suspended ?? false else { return "" }
-        switch status.holdReason {
-        case "time":
-            return status.resumeBelowSeconds.map { " · time release ≤\($0) s" } ?? ""
-        case "bytes":
-            return status.resumeBelowBytes.map { " · bytes release ≤\(byteCount($0))" } ?? ""
-        case "global":
-            return status.resumeBelowBytes.map { " · global release ≤\(byteCount($0))" } ?? ""
-        default:
-            return ""
-        }
-    }
-
-    private func bitRate(_ bits: Int) -> String {
-        let megabits = Double(bits) / 1_000_000.0
-        if megabits < 1 {
-            return String(format: "%.0f kb/s", Double(bits) / 1_000.0)
-        }
-        if megabits < 10 {
-            return String(format: "%.1f Mb/s", megabits)
-        }
-        return String(format: "%.0f Mb/s", megabits)
-    }
-
-    private func byteCount(_ bytes: Int) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-    }
-
-}
-
 
 /// Typed Shared dispatch never supplies sentinel numeric IDs to PlayerView.
 ///
