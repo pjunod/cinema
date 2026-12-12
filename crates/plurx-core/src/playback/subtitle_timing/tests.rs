@@ -99,7 +99,7 @@ fn repeated_onsets_and_different_edits_do_not_autocorrect() {
 
     let cues = dialogue();
     let mut timing = SubtitleTiming::new(&cues).unwrap();
-    for cut in [20, 34] {
+    for cut in [20, 34, 37] {
         let mut speech = spoken(&cues, 1.0, 500);
         for span in &mut speech[cut..] {
             span.start += 1_800;
@@ -153,4 +153,91 @@ fn rejects_invalid_times_and_counts_overlapping_speech_once() {
             .confidence,
         1.0
     );
+}
+
+#[test]
+fn transcript_anchors_must_cover_the_track_and_agree_across_edits() {
+    let words: Vec<_> = (0..40).map(|i| format!("Scene {i} begins here")).collect();
+    let cues: Vec<_> = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (10_000 * i as i64, w.as_str()))
+        .collect();
+    let repeated = vec![(0, "One more time"); 40];
+    assert_eq!(
+        match_transcript(OriginalDialogue, &cues, 392_000, &repeated),
+        Err(Refusal::InsufficientSpeech)
+    );
+    assert_eq!(
+        match_transcript(SpeechSource::Dubbed, &cues, 392_000, &cues),
+        Err(Refusal::UnsuitableAudio)
+    );
+    assert_eq!(
+        match_transcript(OriginalDialogue, &cues, 392_000, &cues[..16]),
+        Err(Refusal::WeakMatch)
+    );
+    let stretch: Vec<_> = cues.iter().map(|&(t, w)| (t + t / 500, w)).collect();
+    assert_eq!(
+        match_transcript(OriginalDialogue, &cues, 3_600_000, &stretch),
+        Err(Refusal::WeakMatch)
+    );
+    let mut speech = cues.clone();
+    for pair in &mut speech[37..] {
+        pair.0 += 3_500;
+    }
+    assert_eq!(
+        match_transcript(OriginalDialogue, &cues, 392_000, &speech),
+        Err(Refusal::WeakMatch)
+    );
+}
+
+#[test]
+fn precise_nonstandard_slope_is_not_rounded_to_a_film_rate() {
+    let cues = dialogue();
+    let speech = spoken(&cues, 1.042, -300);
+    let fit = SubtitleTiming::new(&cues)
+        .unwrap()
+        .synchronize(OriginalDialogue, &speech)
+        .unwrap();
+    assert!((fit.rate - 1.042).abs() < 0.00001);
+    assert_eq!(fit.offset_ms, -300);
+}
+
+#[test]
+fn drift_needs_support_to_the_end_of_the_actual_cues() {
+    let mut cues = dialogue();
+    cues.truncate(15);
+    let mut speech = spoken(&cues, 1.002, 500);
+    for i in 0..=1750 {
+        let start = 85_000 + 2_000 * i;
+        cues.push(start..start + 1_500);
+        speech.push(start + 500..start + 2_000);
+    }
+    let mut timing = SubtitleTiming::new(&cues).unwrap();
+    assert_eq!(
+        timing.synchronize(OriginalDialogue, &speech),
+        Err(Refusal::WeakMatch)
+    );
+}
+
+#[test]
+fn distinguishes_shifted_runs_from_missing_speech_across_the_track() {
+    let cues = dialogue();
+    for start in [0, 19, 37] {
+        let mut speech = spoken(&cues, 1.0, 500);
+        for cue in &mut speech[start..start + 3] {
+            cue.start += 1800;
+            cue.end += 1800;
+        }
+        let mut timing = SubtitleTiming::new(&cues).unwrap();
+        assert_eq!(
+            timing.synchronize(OriginalDialogue, &speech),
+            Err(Refusal::WeakMatch)
+        );
+        speech.drain(start..start + 3);
+        let fit = timing
+            .synchronize(OriginalDialogue, &speech)
+            .expect("missing speech alone");
+        assert_eq!(fit.offset_ms, 500);
+    }
 }

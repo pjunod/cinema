@@ -1,9 +1,12 @@
 //! Match external subtitle cues to independent speech intervals in media time.
 //! This is a whole-track analysis, off the playback path. The caller supplies
-//! speech activity from the same edition and selected audio, never subtitle text.
+//! speech activity or a transcript from the same edition and selected audio.
 //! A different edit needs its own analysis, not a piecewise automatic repair.
 
 use std::ops::Range;
+
+mod transcript;
+pub use transcript::match_transcript;
 
 const MAX_OFFSET_MS: i64 = 15_000;
 const MAX_DRIFT: f64 = 0.05;
@@ -29,8 +32,8 @@ pub enum Refusal {
 }
 
 /// media_ms = cue_ms * rate + offset_ms. Positive offsets delay subtitles.
-/// Confidence is the fraction of distinct onsets supported on *both* tracks
-/// (the smaller of precision and recall), not a probability.
+/// Confidence measures onset coverage for intervals or the fraction of unique
+/// phrase pairs consistent with a transcript fit. It is not a probability.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Estimate {
     pub rate: f64,
@@ -68,7 +71,13 @@ impl<'a> SubtitleTiming<'a> {
             return Err(Refusal::UnsuitableAudio);
         }
         validate(speech)?;
-        let estimate = estimate(&onsets(self.original), &onsets(speech))?;
+        let end = self
+            .original
+            .iter()
+            .map(|cue| cue.end)
+            .max()
+            .unwrap_or_default();
+        let estimate = estimate(&onsets(self.original), &onsets(speech), end)?;
         self.automatic = Some(estimate);
         Ok(estimate)
     }
@@ -213,7 +222,46 @@ fn matching_start(speech: &[i64], predicted: i64) -> Option<i64> {
         .filter(|&t| t <= predicted + TOLERANCE_MS)
 }
 
-fn estimate(cues: &[i64], speech: &[i64]) -> Result<Estimate, Refusal> {
+// Counts alone miss short alternate cuts. Between neighboring matched
+// onsets look for three unclaimed speech starts carrying the same other
+// delay. Missing captions or missing speech alone cannot establish this.
+fn shifted_run(predicted: &[i64], speech: &[i64]) -> bool {
+    if predicted.len() < 3 || speech.len() < 3 {
+        return false;
+    }
+    for cues in predicted.windows(3) {
+        // The global fit is bounded, so keep this local search bounded too.
+        let first = speech.partition_point(|&t| t < cues[0] - 2 * MAX_OFFSET_MS);
+        for &start in &speech[first..] {
+            let delta = start - cues[0];
+            if delta > 2 * MAX_OFFSET_MS {
+                break;
+            }
+            if let Some(second) = matching_start(speech, cues[1] + delta) {
+                if matching_start(speech, cues[2] + delta)
+                    .is_some_and(|third| start < second && second < third)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn check_extent(rate: f64, extent: Range<i64>, first: i64, last: i64) -> Result<(), Refusal> {
+    // Pause grouping must not turn a short sample at one end of a long
+    // continuous conversation into proof of drift over the entire track.
+    let unsupported = (first - extent.start).max(extent.end - last);
+    if rate != 1.0
+        && (unsupported * 4 > last - first || unsupported as f64 * (rate - 1.0).abs() > 750.0)
+    {
+        return Err(Refusal::WeakMatch);
+    }
+    Ok(())
+}
+
+fn estimate(cues: &[i64], speech: &[i64], end: i64) -> Result<Estimate, Refusal> {
     if cues.len().min(speech.len()) < MIN_ONSETS || cues[cues.len() - 1] - cues[0] < 60_000 {
         return Err(Refusal::InsufficientSpeech);
     }
@@ -236,35 +284,46 @@ fn estimate(cues: &[i64], speech: &[i64]) -> Result<Estimate, Refusal> {
     if pairs.len() * 10 < total * 7 {
         return Err(Refusal::WeakMatch);
     }
-    let x = pairs.iter().map(|p| p.0).sum::<f64>() / pairs.len() as f64;
-    let y = pairs.iter().map(|p| p.1).sum::<f64>() / pairs.len() as f64;
-    let variance = pairs.iter().map(|p| (p.0 - x).powi(2)).sum::<f64>();
-    let covariance = pairs.iter().map(|p| (p.0 - x) * (p.1 - y)).sum::<f64>();
-    let mut rate = covariance / variance;
-    if (rate - 1.0).abs() * ((cues[cues.len() - 1] - cues[0]) as f64) < 100.0 {
-        rate = 1.0;
-    }
-    let offset_ms = (y - rate * x).round() as i64;
-    if !(1.0 - MAX_DRIFT..=1.0 + MAX_DRIFT).contains(&rate) || offset_ms.abs() > MAX_OFFSET_MS {
-        return Err(Refusal::WeakMatch);
-    }
+    let (rate, offset_ms) = fit_line(&pairs, cues[cues.len() - 1] - cues[0])?;
 
-    // Require support throughout the track, including both ends. A high
-    // overall score can hide an inserted scene or different closing edit.
+    let predicted: Vec<_> = cues
+        .iter()
+        .map(|&cue| (cue as f64 * rate).round() as i64 + offset_ms)
+        .collect();
     let mut matched = 0;
+    let mut first = None;
+    let mut next_cue = 0;
+    let mut next_speech = 0;
     for quarter in 0..4 {
-        let section = &cues[quarter * cues.len() / 4..(quarter + 1) * cues.len() / 4];
-        let hits = section
-            .iter()
-            .filter(|&&cue| {
-                matching_start(speech, (cue as f64 * rate).round() as i64 + offset_ms).is_some()
-            })
-            .count();
+        let section = quarter * cues.len() / 4..(quarter + 1) * cues.len() / 4;
+        let mut hits = 0;
+        for i in section.clone() {
+            let Some(time) = matching_start(speech, predicted[i]) else {
+                continue;
+            };
+            let j = speech.partition_point(|&t| t < time);
+            if shifted_run(&predicted[next_cue..i], &speech[next_speech..j]) {
+                return Err(Refusal::WeakMatch);
+            }
+            first.get_or_insert(cues[i]);
+            next_cue = i + 1;
+            next_speech = j + 1;
+            hits += 1;
+        }
         if hits * 3 < section.len() * 2 {
             return Err(Refusal::WeakMatch);
         }
         matched += hits;
     }
+    if shifted_run(&predicted[next_cue..], &speech[next_speech..]) {
+        return Err(Refusal::WeakMatch);
+    }
+    check_extent(
+        rate,
+        cues[0]..end,
+        first.ok_or(Refusal::WeakMatch)?,
+        cues[next_cue - 1],
+    )?;
     let confidence = matched as f64 / total as f64;
     if confidence < 0.8 {
         return Err(Refusal::WeakMatch);
@@ -274,6 +333,37 @@ fn estimate(cues: &[i64], speech: &[i64]) -> Result<Estimate, Refusal> {
         offset_ms,
         confidence,
     })
+}
+
+fn fit_line(pairs: &[(f64, f64)], span: i64) -> Result<(f64, i64), Refusal> {
+    let x = pairs.iter().map(|p| p.0).sum::<f64>() / pairs.len() as f64;
+    let y = pairs.iter().map(|p| p.1).sum::<f64>() / pairs.len() as f64;
+    let variance = pairs.iter().map(|p| (p.0 - x).powi(2)).sum::<f64>();
+    let covariance = pairs.iter().map(|p| (p.0 - x) * (p.1 - y)).sum::<f64>();
+    let mut rate = covariance / variance;
+    // A recognizer can quantize starts to whole seconds. Prefer a known
+    // clock only within two fitted slope standard errors and less than
+    // one transcript tolerance across the track. Precise nonstandard rates
+    // have small residuals and keep their measured value.
+    let squared_error = pairs
+        .iter()
+        .map(|&(a, b)| (b - y - rate * (a - x)).powi(2))
+        .sum::<f64>();
+    let slope_error = (squared_error / ((pairs.len() - 2) as f64 * variance)).sqrt();
+    let film_to_pal = (24_000.0 / 1_001.0) / 25.0;
+    for clock in [1.0, film_to_pal, 1.0 / film_to_pal] {
+        let delta = (rate - clock).abs();
+        if delta * (span as f64) < 750.0 && delta <= 2.0 * slope_error {
+            rate = clock;
+            break;
+        }
+    }
+    let offset_ms = (y - rate * x).round() as i64;
+    if !(1.0 - MAX_DRIFT..=1.0 + MAX_DRIFT).contains(&rate) || offset_ms.abs() > MAX_OFFSET_MS {
+        return Err(Refusal::WeakMatch);
+    }
+
+    Ok((rate, offset_ms))
 }
 
 #[cfg(test)]
