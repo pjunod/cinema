@@ -179,3 +179,11 @@ to = "crates/plurxd-base/src/mkv_sparse.rs"
 [[moves]]
 from = "crates/plurxd/src/scratch_ledger.rs"
 to = "crates/plurxd-base/src/scratch_ledger.rs"
+
+[[moves]]
+from = "crates/plurxd/src/delivery.rs"
+to = "crates/plurxd-base/src/delivery.rs"
+
+[[moves]]
+from = "crates/plurxd/src/produce.rs"
+to = "crates/plurxd-base/src/produce.rs"
