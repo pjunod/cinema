@@ -10229,7 +10229,7 @@ impl JobManager {
             let (job, active, admission) = match crate::background_jobs::claim_fragment(
                 Arc::clone(&self.store),
                 Arc::clone(&self.job_authority),
-                &transcode,
+                transcode.as_ref(),
                 &node_id,
                 &excluded,
                 &crate::background_jobs::FragmentPipeline {
@@ -12046,7 +12046,7 @@ impl JobManager {
             let claim = match crate::background_jobs::claim_pretranscode(
                 Arc::clone(&self.store),
                 Arc::clone(&self.job_authority),
-                &transcode,
+                transcode.as_ref(),
                 node,
                 &allowed,
                 &capabilities,

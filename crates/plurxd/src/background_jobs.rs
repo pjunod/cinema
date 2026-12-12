@@ -2576,10 +2576,42 @@ impl JobFence {
     }
 }
 
+/// Physical capacity stays with the worker. Durable jobs hold the original
+/// permit across claim resolution and return its fence to that same worker.
+pub(crate) trait BackgroundAdmission: Sync {
+    type Permit: Send;
+    type Fence: Send;
+
+    async fn admit_pretranscode(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        target_height: i64,
+    ) -> Result<Option<Self::Permit>, String>;
+
+    fn fence_pretranscode(
+        job: plurx_core::domain::PretranscodeJob,
+        durable: JobFence,
+        admission: Self::Permit,
+        original_claim: JobToken,
+    ) -> Self::Fence;
+
+    fn admit_encoded_preparation(
+        &self,
+    ) -> Option<crate::fragment_admission::EncodedPreparationAdmission>;
+    async fn admit_fragment(&self) -> Option<crate::fragment_admission::FragmentAdmission>;
+    async fn admit_interactive_library(
+        &self,
+    ) -> Option<crate::fragment_admission::FragmentAdmission>;
+    async fn admit_targeted_probe(&self) -> Option<crate::fragment_admission::FragmentAdmission>;
+    fn background_worker_in_use(&self) -> bool;
+    fn background_yield_reason(&self) -> Option<&'static str>;
+    fn fragment_worker_may_start(&self) -> bool;
+}
+
 /// Find a compatible candidate without letting an unreadable high-priority
 /// item hide every lower item. Keyset pages bound each read; the active-row
 /// cap bounds a complete pass. Admission is held through ambiguous claims.
-pub(crate) enum PreparationClaim {
+pub(crate) enum PreparationClaim<Fence> {
     Encoded(
         plurx_core::store::background_jobs::BackgroundJob,
         ActiveBackgroundJob,
@@ -2588,7 +2620,7 @@ pub(crate) enum PreparationClaim {
     Transcode(
         plurx_core::domain::PretranscodeJob,
         ActiveBackgroundJob,
-        crate::transcode::PretranscodeFence,
+        Fence,
     ),
     Copy(
         plurx_core::store::background_jobs::BackgroundJob,
@@ -2633,17 +2665,17 @@ impl PreparationLanes {
 }
 
 #[allow(clippy::too_many_arguments)] // one claim's complete admission inputs
-pub(crate) async fn claim_pretranscode(
+pub(crate) async fn claim_pretranscode<A: BackgroundAdmission>(
     store: Arc<dyn Store>,
     authority: Arc<dyn ClusterJobAuthority>,
-    transcode: &crate::transcode::TranscodeManager,
+    transcode: &A,
     node: &str,
     allowed: &[plurx_core::store::background_jobs::JobKind],
     capabilities: &plurx_core::domain::PretranscodeWorkerCapabilities,
     speculative_capacity: i64,
     output_capacity: i64,
     excluded: &[String],
-) -> Result<Option<PreparationClaim>, StoreError> {
+) -> Result<Option<PreparationClaim<A::Fence>>, StoreError> {
     // Each lane is bounded by the store it publishes into: speculative
     // generations by the pre-transcode cache, output preparations by the
     // retained registry. Physical scratch bounds both.
@@ -2879,7 +2911,7 @@ pub(crate) async fn claim_pretranscode(
                 JobKind::TranscodePrepare,
             )
             .await?;
-            let fence = crate::transcode::PretranscodeFence::new(
+            let fence = A::fence_pretranscode(
                 projection.clone(),
                 active.fence(),
                 admission,
@@ -2941,7 +2973,7 @@ async fn fragment_candidate_compatible(
 pub(crate) async fn claim_fragment(
     store: Arc<dyn Store>,
     authority: Arc<dyn ClusterJobAuthority>,
-    transcode: &crate::transcode::TranscodeManager,
+    transcode: &impl BackgroundAdmission,
     node: &str,
     excluded: &[String],
     worker: &FragmentPipeline<'_>,
@@ -3381,7 +3413,7 @@ impl LibraryReadiness {
 async fn library_candidate_readiness(
     store: &dyn Store,
     authority: &dyn ClusterJobAuthority,
-    transcode: &crate::transcode::TranscodeManager,
+    transcode: &impl BackgroundAdmission,
     node: &str,
     library_filter: Option<i64>,
     readiness: &LibraryReadiness,
@@ -3515,7 +3547,7 @@ async fn library_candidates(
 pub(crate) async fn advertise_library_successors(
     store: &dyn Store,
     authority: &dyn ClusterJobAuthority,
-    transcode: &crate::transcode::TranscodeManager,
+    transcode: &impl BackgroundAdmission,
     node: &str,
     readiness: &LibraryReadiness,
 ) -> Result<(), StoreError> {
@@ -3546,7 +3578,7 @@ pub(crate) async fn advertise_library_successors(
 pub(crate) async fn claim_library(
     store: Arc<dyn Store>,
     authority: Arc<dyn ClusterJobAuthority>,
-    transcode: &crate::transcode::TranscodeManager,
+    transcode: &impl BackgroundAdmission,
     node: &str,
     library_filter: Option<i64>,
     readiness: &LibraryReadiness,
