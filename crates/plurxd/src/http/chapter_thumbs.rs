@@ -549,7 +549,7 @@ mod tests {
         let runtime = std::fs::canonicalize(temporary.path()).expect("canonical runtime");
         let store =
             std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(store, vec![runtime.clone()]);
+        let budget = crate::playback_cache::authority_budget_fixture(store, vec![runtime.clone()]);
         budget.configure_for_test(0);
         let directory = title_dir(&runtime, 1, 2, 3);
         let error = extract(
@@ -579,7 +579,7 @@ mod tests {
         std::fs::write(&path, vec![0x5a; 8192]).expect("thumbnail");
         let store =
             std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(store, vec![runtime.clone()]);
+        let budget = crate::playback_cache::authority_budget_fixture(store, vec![runtime.clone()]);
         register_playback_cache(&budget, &runtime);
         budget.configure_for_test(0);
         let pin = crate::playback_cache::pin(&path).expect("reader pin");

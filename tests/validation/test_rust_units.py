@@ -1670,7 +1670,7 @@ class TestDiskTests(unittest.TestCase):
              0, 0, 0, 0, 255))
 
     def test_the_floor_is_the_playback_caches_own(self):
-        source = (ROOT / "crates/plurxd/src/playback_cache.rs").read_text()
+        source = (ROOT / "crates/plurxd-media/src/playback_cache.rs").read_text()
         self.assertIn("const GIB: u64 = 1024 * 1024 * 1024;", source)
         self.assertIn("GIB.max(self.total / 50)", source)
         self.assertEqual(ru.CACHE_FLOOR_MIN_BYTES, 1024 ** 3)

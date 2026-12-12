@@ -72,7 +72,7 @@ async fn automatic_static_application_fixture(survivor: StaticApplicationSurvivo
     let dirs = crate::create_dirs_for_config_with_runtime(&config, Some(runtime.as_ref()))
         .expect("managed directories under actual startup custody");
     let store = Arc::clone(&selected_store.store);
-    let playback_cache = crate::playback_cache::PlaybackCacheBudget::new(
+    let playback_cache = crate::playback_cache::authority_budget_fixture(
         Arc::clone(&store),
         vec![dirs.renditions.clone()],
     );

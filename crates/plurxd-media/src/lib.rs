@@ -12,6 +12,7 @@ pub mod hls_codecs;
 pub mod media_tools;
 pub mod pipeprobe;
 pub mod planning;
+pub mod playback_cache;
 pub mod playlist_text;
 pub mod process_control;
 pub mod producer_spawn;

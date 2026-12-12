@@ -7,11 +7,11 @@ version = 1
 entries = []
 
 [[fixtures]]
-test = "crates/plurxd/src/playback_cache.rs::playback_cache::tests::actual_playback_cache_inventory_cost"
+test = "crates/plurxd-media/src/playback_cache.rs::playback_cache::tests::actual_playback_cache_inventory_cost"
 owner = "playback-cache"
 reason = "Read-only inventory timing requires an explicitly selected existing playback-cache root; ordinary unit runners do not provide operator-owned cache contents or physical timing evidence."
 requires = "PLURX_DV_WINDOW_CACHE_ROOT naming an existing explicitly selected playback-cache root"
-command = "PLURX_DV_WINDOW_CACHE_ROOT=/path/to/explicit-playback-cache cargo test --locked -p plurxd --lib playback_cache::tests::actual_playback_cache_inventory_cost -- --ignored --exact --nocapture"
+command = "PLURX_DV_WINDOW_CACHE_ROOT=/path/to/explicit-playback-cache cargo test --locked -p plurxd-media --lib playback_cache::tests::actual_playback_cache_inventory_cost -- --ignored --exact --nocapture"
 
 
 # Explicit opt-in fixtures are a separate inventory from temporarily broken

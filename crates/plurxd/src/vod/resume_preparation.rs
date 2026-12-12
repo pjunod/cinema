@@ -454,7 +454,7 @@ mod tests {
         tokio::fs::write(&unrelated, vec![0x5a; 16 << 10])
             .await
             .expect("unrelated cached media");
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(
+        let budget = crate::playback_cache::authority_budget_fixture(
             Arc::clone(&sink.shared.store),
             vec![base.path().to_path_buf()],
         );

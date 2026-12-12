@@ -3546,7 +3546,7 @@ mod tests {
         std::fs::write(&other, vec![1u8; 48 * 1024]).expect("existing cache");
         let store: std::sync::Arc<dyn plurx_core::store::Store> =
             std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(store, vec![root.clone()]);
+        let budget = crate::playback_cache::authority_budget_fixture(store, vec![root.clone()]);
         budget.configure_for_test(64 * 1024);
         let writer = SessionDir::new(live.clone(), 0, 4, None);
         let error = writer
@@ -3577,7 +3577,7 @@ mod tests {
         let root = std::fs::canonicalize(temporary.path()).expect("root");
         let store: std::sync::Arc<dyn plurx_core::store::Store> =
             std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(store, vec![root.clone()]);
+        let budget = crate::playback_cache::authority_budget_fixture(store, vec![root.clone()]);
         budget.configure_for_test(16 * 1024);
         let baseline = budget.used_bytes().await.expect("initial inventory");
         budget.configure_for_test(baseline + 16 * 1024);

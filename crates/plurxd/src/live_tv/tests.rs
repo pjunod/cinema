@@ -8258,7 +8258,7 @@ async fn live_tv_http_writer_preserves_ts_and_fmp4_sliding_windows() {
         let store: Arc<dyn Store> =
             Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
         let budget =
-            crate::playback_cache::PlaybackCacheBudget::new(store, vec![root.path().to_path_buf()]);
+            crate::playback_cache::authority_budget_fixture(store, vec![root.path().to_path_buf()]);
         budget.configure_for_test(64 << 20);
         let sink =
             crate::scratch_put::PutSink::bind_live_tv(root.path().to_path_buf()).expect("receiver");
@@ -8405,7 +8405,7 @@ async fn live_tv_delete_defers_response_pins_and_retries_after_playlist_promotio
     let store: Arc<dyn Store> =
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
     let budget =
-        crate::playback_cache::PlaybackCacheBudget::new(store, vec![root.path().to_path_buf()]);
+        crate::playback_cache::authority_budget_fixture(store, vec![root.path().to_path_buf()]);
     budget.configure_for_test(64 << 10);
     let sink = crate::scratch_put::PutSink::bind_live_tv(root.path().to_path_buf()).expect("sink");
     let base = sink.base_url(0);

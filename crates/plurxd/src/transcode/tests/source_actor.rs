@@ -1182,7 +1182,7 @@ async fn source_copy_preadmission_fixture_with_video(
     #[cfg(target_os = "linux")]
     let _playback_budget = manager.resource_runtime.as_ref().map(|_| {
         let dirs = crate::configured_dirs(&config.storage);
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(
+        let budget = crate::playback_cache::authority_budget_fixture(
             Arc::clone(&state.store),
             vec![
                 dirs.cache,
@@ -2719,7 +2719,7 @@ async fn source_actual_actor(
     );
     if mode == 62 || mode == 65 {
         std::fs::create_dir_all(&state.subs_dir).expect("managed subtitle root");
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(
+        let budget = crate::playback_cache::authority_budget_fixture(
             Arc::clone(&state.store),
             vec![state.subs_dir.clone()],
         );

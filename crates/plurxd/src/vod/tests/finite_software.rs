@@ -72,7 +72,7 @@ async fn ordinary_selected_finite_vod_retains_s_reuses_producer_claim_and_refund
         .expect("Linux finite custody runtime");
     let dirs = crate::create_dirs_for_config(&config).expect("production managed directories");
     let store = Arc::clone(&selected_store.store);
-    let playback_cache = crate::playback_cache::PlaybackCacheBudget::new(
+    let playback_cache = crate::playback_cache::authority_budget_fixture(
         Arc::clone(&store),
         vec![dirs.renditions.clone()],
     );
@@ -799,7 +799,7 @@ async fn finite_cancellation_fixture() -> FiniteCancellationFixture {
         .expect("Linux finite custody runtime");
     let dirs = crate::create_dirs_for_config(&config).expect("production managed directories");
     let store = Arc::clone(&selected_store.store);
-    let playback_cache = crate::playback_cache::PlaybackCacheBudget::new(
+    let playback_cache = crate::playback_cache::authority_budget_fixture(
         Arc::clone(&store),
         vec![dirs.renditions.clone()],
     );

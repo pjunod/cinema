@@ -2168,7 +2168,7 @@ mod tests {
         let subs = base.path().join("subs");
         let catalog = Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("catalog"));
         let budget =
-            crate::playback_cache::PlaybackCacheBudget::new(catalog, vec![base.path().to_owned()]);
+            crate::playback_cache::authority_budget_fixture(catalog, vec![base.path().to_owned()]);
         budget.configure_for_test(128 * 1024 * 1024);
         register_playback_cache(&budget, &subs);
         let file = file(base.path().join("not-opened.mkv"));
@@ -2207,7 +2207,7 @@ mod tests {
         }
         let catalog = Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("catalog"));
         let budget =
-            crate::playback_cache::PlaybackCacheBudget::new(catalog, vec![base.path().to_owned()]);
+            crate::playback_cache::authority_budget_fixture(catalog, vec![base.path().to_owned()]);
         budget.configure_for_test(u64::MAX);
         register_playback_cache(&budget, &subs);
         let reader =

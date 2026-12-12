@@ -2388,7 +2388,7 @@ mod tests {
             .upsert_subtitle_source_publication(&publication(0, "extracted", "kept", 1))
             .await
             .expect("holder row");
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(
+        let budget = crate::playback_cache::authority_budget_fixture(
             catalog.clone(),
             vec![base.path().to_owned()],
         );
@@ -2451,7 +2451,7 @@ mod tests {
         let catalog: std::sync::Arc<dyn plurx_core::store::Store> =
             std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("catalog"));
         let budget =
-            crate::playback_cache::PlaybackCacheBudget::new(catalog.clone(), vec![runtime.clone()]);
+            crate::playback_cache::authority_budget_fixture(catalog.clone(), vec![runtime.clone()]);
         budget.configure_for_test(u64::MAX);
         register_playback_cache(
             &budget,
@@ -2481,7 +2481,7 @@ mod tests {
         }
         let catalog: std::sync::Arc<dyn plurx_core::store::Store> =
             std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("catalog"));
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(
+        let budget = crate::playback_cache::authority_budget_fixture(
             catalog.clone(),
             vec![base.path().to_owned()],
         );
@@ -2514,7 +2514,7 @@ mod tests {
         write_manifest(&root, 7, live, vec![track]);
         let catalog: std::sync::Arc<dyn plurx_core::store::Store> =
             std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("catalog"));
-        let budget = crate::playback_cache::PlaybackCacheBudget::new(
+        let budget = crate::playback_cache::authority_budget_fixture(
             catalog.clone(),
             vec![base.path().to_owned()],
         );

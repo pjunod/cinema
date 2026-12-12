@@ -207,10 +207,10 @@ class CatalogCase(unittest.TestCase):
                 with self.subTest(path=path, point=point):
                     self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
 
-    def test_producer_builder_and_daemon_shims_select_playback(self):
+    def test_media_process_and_cache_owners_and_daemon_shims_select_playback(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
         for crate in ("plurxd", "plurxd-media"):
-            for module in ("process_control", "producer_spawn"):
+            for module in ("process_control", "producer_spawn", "playback_cache"):
                 path = f"crates/{crate}/src/{module}.rs"
                 selection = select_points(catalog, (path,))
                 with self.subTest(path=path):

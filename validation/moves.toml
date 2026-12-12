@@ -295,3 +295,7 @@ to = "crates/plurxd-media/src/producer_spawn.rs"
 [[moves]]
 from = "crates/plurxd/src/fragment_index_cluster/source_digest.rs"
 to = "crates/plurxd-cluster/src/source_attestation/source_digest.rs"
+
+[[moves]]
+from = "crates/plurxd/src/playback_cache.rs"
+to = "crates/plurxd-media/src/playback_cache.rs"

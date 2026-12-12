@@ -64,7 +64,7 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurx-core/src/transcode/dv_refit_title_tests.rs::transcode::dv_refit_title::tests::two_real_helper_runs_give_the_same_digest",
             "crates/plurxd/src/dv_disk/tests.rs::dv_disk::tests::real_fel_fit_is_written_and_read_back",
             "crates/plurxd/src/fragindex/refit_acceptance_tests.rs::fragindex::refit_acceptance_tests::real_fitted_index_and_seek_publish_stored_curves",
-            "crates/plurxd/src/playback_cache.rs::playback_cache::tests::actual_playback_cache_inventory_cost",
+            "crates/plurxd-media/src/playback_cache.rs::playback_cache::tests::actual_playback_cache_inventory_cost",
             "crates/plurxd/src/decode_facts/tests.rs::decode_facts::tests::packaged_static_ffprobe_uses_supported_bounded_source_read_syscalls",
             "crates/plurxd/src/transcoder_optimization/comparison.rs::transcoder_optimization::comparison::tests::real_media_production_tools_comparison",
             "crates/plurxd-media/src/pipeprobe.rs::pipeprobe::tests::real_neutral_peak_gate_rejects_old_metal_units",
