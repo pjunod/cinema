@@ -3,8 +3,6 @@ use crate::error::StoreError;
 use std::sync::LazyLock;
 
 pub(crate) const SCHEMA: &str = include_str!("background_job_dispatch_expand.sql");
-#[cfg(feature = "hiqlite-store")]
-const HIQLITE: &str = include_str!("background_job_dispatch_hiqlite.sql");
 pub(crate) const SHAPE_SQL: &str =
     "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND ( \
      name GLOB 'job_dispatch_*' OR name GLOB 'background_job_*_commands' \
@@ -19,7 +17,7 @@ fn shape(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreErro
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-fn expected_shape(overlay: &str) -> Vec<(String, String)> {
+fn expected_shape() -> Vec<(String, String)> {
     let conn = rusqlite::Connection::open_in_memory().expect("command schema fixture");
     // Only the tables on which dispatch attaches a trigger are required to
     // parse the schema. The complete migration is exercised on both stores.
@@ -42,13 +40,12 @@ fn expected_shape(overlay: &str) -> Vec<(String, String)> {
     )
     .expect("command schema fixture dependencies");
     conn.execute_batch(SCHEMA).expect("command dispatch schema");
-    conn.execute_batch(overlay)
-        .expect("command dispatch overlay");
     shape(&conn).expect("command dispatch catalog")
 }
 
+static EXPECTED: LazyLock<Vec<(String, String)>> = LazyLock::new(expected_shape);
+
 pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    static EXPECTED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| expected_shape(""));
     if shape(conn)? == *EXPECTED && conn.query_row(MARKER_SQL, [], |row| row.get::<_, i64>(0))? == 1
     {
         return Ok(());
@@ -60,7 +57,6 @@ pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreErro
 
 #[cfg(feature = "hiqlite-store")]
 pub(crate) fn installed_hiqlite(actual: &[(String, String)]) -> Result<bool, StoreError> {
-    static EXPECTED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| expected_shape(HIQLITE));
     if actual == EXPECTED.as_slice() {
         return Ok(true);
     }
@@ -77,9 +73,8 @@ pub(crate) fn installed_hiqlite(actual: &[(String, String)]) -> Result<bool, Sto
 
 #[cfg(feature = "hiqlite-store")]
 pub(crate) fn hiqlite_statements() -> impl Iterator<Item = &'static str> {
-    [SCHEMA, HIQLITE]
-        .into_iter()
-        .flat_map(|sql| sql.split("-- next statement"))
+    SCHEMA
+        .split("-- next statement")
         .map(str::trim)
         .filter(|sql| !sql.is_empty())
 }

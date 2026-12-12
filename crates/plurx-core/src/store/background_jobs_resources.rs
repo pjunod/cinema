@@ -3279,7 +3279,8 @@ pub(super) async fn restore_analysis_interest<T: QueueSql>(
     body["user_id"] = receipt.principal.local_user_id().into();
     body["now_ms"] = now_ms.into();
     body["id"] = uuid::Uuid::new_v4().to_string().into();
-    let rows=store.queue_sql(r#"INSERT INTO background_job_source_commands(id,operation,request_json,result_json)
+    // Older voters detach and restore this trigger during the session rebuild.
+    let rows=store.queue_sql(r#"INSERT INTO background_job_commands(id,operation,request_json,result_json)
       SELECT json_extract($1,'$.id'),'source_restore_interest',$1,CASE WHEN EXISTS(SELECT 1 FROM playback_analysis_suspensions held
         WHERE held.receipt_id=json_extract($1,'$.receipt_id') AND held.user_id=json_extract($1,'$.user_id')
           AND held.playback_id=json_extract($1,'$.playback_id') AND held.incarnation_id=json_extract($1,'$.incarnation_id')

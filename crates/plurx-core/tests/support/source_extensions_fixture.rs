@@ -1323,7 +1323,7 @@ pub(crate) fn dispatch_fixture_empty_queries(shape: &[(String, String)]) -> Vec<
         .collect()
 }
 
-pub(crate) fn dispatch_fixture_rewind(shape: &[(String, String)], replicated: bool) -> Vec<String> {
+pub(crate) fn dispatch_fixture_rewind(shape: &[(String, String)]) -> Vec<String> {
     let witness = rusqlite::Connection::open_in_memory().expect("dispatch fixture");
     witness
         .execute_batch(
@@ -1370,13 +1370,6 @@ pub(crate) fn dispatch_fixture_rewind(shape: &[(String, String)], replicated: bo
             "../../src/store/background_job_dispatch_expand.sql"
         ))
         .expect("expanded dispatch fixture");
-    if replicated {
-        witness
-            .execute_batch(include_str!(
-                "../../src/store/background_job_dispatch_hiqlite.sql"
-            ))
-            .expect("replicated dispatch fixture");
-    }
     assert_eq!(shape, dispatch_fixture_shape(&witness));
     let mut statements = Vec::new();
     for kind in ["TRIGGER", "VIEW", "TABLE"] {
@@ -1404,7 +1397,7 @@ fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
         return;
     }
     let shape = dispatch_fixture_shape(conn);
-    let mut plan = dispatch_fixture_rewind(&shape, false);
+    let mut plan = dispatch_fixture_rewind(&shape);
     for query in dispatch_fixture_empty_queries(&shape) {
         let count: i64 = conn
             .query_row(&query, [], |row| row.get(0))

@@ -14471,7 +14471,7 @@ async fn replicated_dispatch_drops(client: &Client) -> Vec<String> {
         dispatch_fixture_empty_queries, dispatch_fixture_rewind, DISPATCH_FIXTURE_SHAPE_SQL,
     };
     let shape = extension_shape(client, DISPATCH_FIXTURE_SHAPE_SQL).await;
-    let drops = dispatch_fixture_rewind(&shape, true);
+    let drops = dispatch_fixture_rewind(&shape);
     for query in dispatch_fixture_empty_queries(&shape) {
         let rows: Vec<I64Value> = client
             .query_consistent_map(query, hiqlite::params!())

@@ -3397,8 +3397,10 @@ WHERE EXISTS (SELECT 1 FROM background_job_waiters waiter
       AND session.state = 'active' AND session.lease_expires_at_ms > json_extract($1, '$.now_ms'))
 "#;
 
+// The Source ownership rebuild swaps the legacy refresh trigger along with
+// its session tables. Keep this command on that route for mixed-version voters.
 const REFRESH_ANALYSIS_VIEWERS_SQL: &str = r#"
-INSERT INTO background_job_viewers_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_commands (id, operation, request_json, result_json)
 VALUES (json_extract($1, '$.command_id'), 'refresh_analysis_viewers', $1, '{}')
 RETURNING result_json
 "#;
