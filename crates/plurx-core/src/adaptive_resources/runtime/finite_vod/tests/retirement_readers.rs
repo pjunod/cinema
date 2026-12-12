@@ -2,7 +2,10 @@
 //! original operation and supplies no replacement close or refund proof.
 use super::*;
 use crate::adaptive_resources::runtime::finite_vod::{
-    cleanup_tests::{original_software_fixture_selected, original_software_fixture_with_producer},
+    cleanup_tests::{
+        original_indexed_native_request, original_software_fixture_selected,
+        original_software_fixture_with_producer,
+    },
     FiniteCloseIdentity, FiniteCloseWorkspace, FiniteFile, FiniteOutput, FiniteReader,
     FiniteResponseBuffer, FiniteVodError, FiniteWriterOutcome, SoftwareAvcPumpPlan,
     SoftwareVodEvent, SoftwareVodOwner,
@@ -119,6 +122,142 @@ fn native_children(root: &std::path::Path) -> usize {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("plurx-"))
         .count()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_indexed_avc_publishes_and_refunds_same_output_role() {
+    use sha2::{Digest, Sha256};
+    let delegated = std::path::PathBuf::from(
+        std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("explicit isolated finite root"),
+    );
+    assert_eq!(native_children(&delegated), 0);
+    let parent =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/finite-vod-fixtures");
+    std::fs::create_dir_all(&parent).unwrap();
+    let root = FixtureRoot(tempfile::tempdir_in(parent.canonicalize().unwrap()).unwrap());
+    let (runtime, request) = original_indexed_native_request(root.path(), &delegated);
+    let mut owner = runtime
+        .prepare_software_vod(request, deadline())
+        .expect("original indexed R");
+    owner
+        .prepare(deadline())
+        .await
+        .expect("original source and native factory");
+    let mut events = owner.take_events().unwrap();
+    owner
+        .start(deadline())
+        .await
+        .expect("actual contained indexed copy");
+    assert_eq!(native_children(&delegated), 1);
+    let output = owner.output();
+    assert!(!output.has_encoded_process_metadata());
+    let initialized = tokio::time::timeout_at(deadline().into(), events.recv())
+        .await
+        .unwrap();
+    let Some(SoftwareVodEvent::Initialized(identity)) = initialized else {
+        panic!("expected a verified indexed init");
+    };
+    let materialized = tokio::time::timeout_at(deadline().into(), events.recv())
+        .await
+        .unwrap();
+    let Some(SoftwareVodEvent::Materialized {
+        entry: 0,
+        bytes,
+        digest,
+    }) = materialized
+    else {
+        panic!("expected materialized entry zero");
+    };
+    let init = read_indexed_fixture_file(&output, FiniteFile::Init).await;
+    assert_eq!(
+        hex::encode(Sha256::digest(init.as_ref())),
+        identity.served_init
+    );
+    let segment = read_indexed_fixture_file(&output, FiniteFile::Segment(0)).await;
+    assert_eq!(segment.len() as u64, bytes);
+    assert_eq!(<[u8; 32]>::from(Sha256::digest(segment.as_ref())), digest);
+    let mut reader = crate::fmp4::FragmentReader::new();
+    reader.push(init.as_ref());
+    reader.push(segment.as_ref());
+    drop(init);
+    let Some(crate::fmp4::Unit::Init(init)) = reader.next_unit().unwrap() else {
+        panic!("expected actual native AVC init");
+    };
+    assert_eq!(
+        init.video().unwrap().codec,
+        Some(crate::fmp4::VideoCodec::H264)
+    );
+    assert!(matches!(
+        reader.next_unit().unwrap(),
+        Some(crate::fmp4::Unit::Fragment(_))
+    ));
+    drop(segment);
+
+    let completion = owner
+        .join_producer()
+        .await
+        .expect("same indexed writer/root join");
+    assert_eq!(completion.parent_sources_closed, 2);
+    assert!(completion
+        .root_status
+        .expect("actual indexed producer status")
+        .success());
+    let writer = completion.writer.expect("actual indexed writer result");
+    assert_eq!(writer.outcome, FiniteWriterOutcome::Ran);
+    assert!(writer.completed_output);
+    assert_eq!(native_children(&delegated), 0);
+    assert_eq!(runtime.accounting().unwrap().used.processes, 1);
+
+    let retained = owner
+        .retire_output(deadline())
+        .await
+        .expect("same indexed output holds S");
+    assert_eq!(runtime.accounting().unwrap().used.processes, 0);
+    let mut ticket = retained
+        .prepare_eviction(deadline())
+        .await
+        .expect("same indexed output eviction");
+    drop((events, output, retained, owner));
+    ticket
+        .finish_retirement(deadline())
+        .await
+        .expect("same indexed role refunds");
+    let accounting = runtime.accounting().unwrap();
+    let support = accounting
+        .native_factory_support
+        .expect("standing support remains charged");
+    assert_eq!(accounting.used.peak_memory_bytes, support.requested_bytes);
+    assert_eq!(accounting.used.handles, support.handles);
+    assert_eq!(accounting.held, 0);
+    assert_eq!(native_children(&delegated), 0);
+}
+
+#[cfg(target_arch = "x86_64")]
+async fn read_indexed_fixture_file(
+    output: &FiniteOutput,
+    file: FiniteFile,
+) -> FiniteResponseBuffer {
+    let len = output
+        .file_len(file)
+        .await
+        .unwrap()
+        .expect("actually published file");
+    let reader = output
+        .prepare_reader(file, 0, len, len, deadline())
+        .await
+        .unwrap();
+    let mut buffer = output
+        .allocate_response_buffer(len.try_into().unwrap(), deadline())
+        .await
+        .unwrap();
+    while let Some(chunk) = reader.next_chunk(deadline()).await.unwrap() {
+        buffer.try_extend_from_slice(chunk.as_ref()).unwrap();
+    }
+    reader.close(deadline()).await.unwrap();
+    assert_eq!(buffer.len() as u64, len);
+    buffer
 }
 
 #[cfg(target_arch = "x86_64")]

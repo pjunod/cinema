@@ -1583,7 +1583,7 @@ impl NodeResourceRuntime {
                                     .native_factory
                                     .as_ref()
                                     .ok_or(OperationError::State)?,
-                                command: crate::process::contained_launch::FiniteNativeCommand::SoftwareAvc(&finite.command),
+                                command: finite.command.native_command(),
                                 descriptors: native_descriptors.ok_or(OperationError::State)?,
                                 allowance: plan.allowance,
                                 limits: plan.limits,

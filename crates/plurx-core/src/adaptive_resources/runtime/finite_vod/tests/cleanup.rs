@@ -212,7 +212,7 @@ fn original_owner_with_producer(
         reject_prepare,
         generation_epoch,
         continuous_entry_deadline,
-        producer,
+        Some(producer),
         loader_env,
         native_root,
     );
@@ -225,7 +225,7 @@ fn original_request_with_producer(
     reject_prepare: bool,
     generation_epoch: u64,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
-    producer: SoftwareAvcPumpPlan,
+    producer: Option<SoftwareAvcPumpPlan>,
     loader_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     native_root: Option<&Path>,
 ) -> (Arc<NodeResourceRuntime>, SoftwareVodRequest) {
@@ -365,26 +365,48 @@ fn original_request_with_producer(
     } else {
         vec![engine_object_version(executable_path.clone())]
     };
-    let command = SoftwareAvcCommand::compile(
-        &file,
-        &plan,
-        &execution,
-        grid,
-        1.0,
-        false,
-        VodSourceClock::ProducerDefaultZero,
-        SoftwareAvcExecutable::new(
-            executable_path.clone(),
-            executable_identity,
-            &executable_digest,
-        )
-        .expect("actual executable plan"),
-        FiniteEngineSnapshot::from_captured(&engine_objects, None)
-            .expect("actual engine metadata fence"),
-        loader_env,
-        root.to_owned(),
+    let executable = SoftwareAvcExecutable::new(
+        executable_path.clone(),
+        executable_identity,
+        &executable_digest,
     )
-    .expect("fixed software command");
+    .expect("actual executable plan");
+    let snapshot = FiniteEngineSnapshot::from_captured(&engine_objects, None)
+        .expect("actual engine metadata fence");
+    let (command, producer) = match producer {
+        Some(producer) => (
+            SoftwareAvcCommand::compile(
+                &file,
+                &plan,
+                &execution,
+                grid,
+                1.0,
+                false,
+                VodSourceClock::ProducerDefaultZero,
+                executable,
+                snapshot,
+                loader_env,
+                root.to_owned(),
+            )
+            .expect("fixed software command"),
+            producer,
+        ),
+        None => {
+            assert!(native_root.is_some());
+            let mut producer = indexed_fixture_pump(&file, identity, executable.path());
+            let command = SoftwareAvcCommand::compile_indexed(
+                file.clone(),
+                identity,
+                executable,
+                snapshot,
+                root.to_owned(),
+                &mut producer,
+            )
+            .expect("same source and fixed indexed command");
+            (command, producer)
+        }
+    };
+    let indexed_binding = command.indexed_binding();
     let mut options = super::super::tests::options(
         root,
         super::super::daemon_owner(
@@ -457,7 +479,8 @@ fn original_request_with_producer(
             rebound: None,
             rendition_id: "original-finite".into(),
             generation_epoch,
-            recipe_source_binding: "actual-original-source".into(),
+            recipe_source_binding: indexed_binding
+                .map_or_else(|| "actual-original-source".into(), hex::encode),
             command,
             producer,
             sources: vec![FiniteSourceRequest {
@@ -468,7 +491,7 @@ fn original_request_with_producer(
                 scanner_mtime: file.mtime,
             }],
             segment_count: 1,
-            encoded_process_marker: true,
+            encoded_process_marker: indexed_binding.is_none(),
             demand: WorkloadDemand {
                 resources: Metric::Known(vector),
                 limit_epoch: 1,
@@ -501,6 +524,104 @@ fn original_request_with_producer(
     )
 }
 
+pub(in crate::adaptive_resources::runtime) fn original_indexed_native_request(
+    root: &Path,
+    delegated: &Path,
+) -> (Arc<NodeResourceRuntime>, SoftwareVodRequest) {
+    original_request_with_producer(
+        root,
+        false,
+        SoftwareVodRequest::INITIAL_GENERATION_EPOCH,
+        None,
+        None,
+        Vec::new(),
+        Some(delegated),
+    )
+}
+
+fn indexed_fixture_pump(
+    file: &MediaFile,
+    identity: crate::source_identity::SourceIdentity,
+    executable: &Path,
+) -> SoftwareAvcPumpPlan {
+    use crate::fmp4::{
+        self, CutPolicy, FiniteSegmenterLimits, FragmentReaderBounds, MergeMemoryLimits,
+    };
+    use crate::segplan::{self, FragmentIndex, IndexRow, TrackDurations};
+    use crate::vod_generation::{self, indexed_avc::IndexedAvc, GenerationMemoryLimits};
+
+    let video = CopyVideoOptions::new(false, false);
+    let index_bytes = crate::testfixtures::run(
+        std::process::Command::new(executable).args(copy_index_pipe_args(file, video)),
+    );
+    let mut parser = fmp4::FragmentReader::new();
+    parser.push(&index_bytes);
+    let Some(fmp4::Unit::Init(init)) = parser.next_unit().unwrap() else {
+        panic!("actual index init");
+    };
+    let timescale = init.video().unwrap().timescale;
+    let mut rows = Vec::new();
+    while let Some(fmp4::Unit::Fragment(fragment)) = parser.next_unit().unwrap() {
+        rows.push(IndexRow::from_fragment(&fragment, &init).unwrap());
+    }
+    assert_eq!(rows.len(), 1, "short fixture has only the zero-origin row");
+    let source = segplan::SourceIdentity::new(
+        identity.size,
+        identity.mtime,
+        segplan::argv_fingerprint(&indexed_copy_video_args(file, video)),
+    );
+    let index = FragmentIndex::new(
+        timescale,
+        rows,
+        hex::encode(Sha256::digest(&init.bytes)),
+        source.clone(),
+    );
+    let policy = CutPolicy::new(1, 1, 1024 * 1024, 2, timescale);
+    let plan = segplan::plan_copy(
+        &index,
+        &policy,
+        &TrackDurations {
+            video_ms: file.duration_ms.unwrap_or_default(),
+            audio_ms: 0,
+            audio_bits_per_second: 0,
+        },
+    );
+    assert_eq!(plan.len(), 1);
+    let parser_bytes = vod_generation::copy_parser_input_bytes(&plan);
+    let memory = GenerationMemoryLimits {
+        reader: FragmentReaderBounds {
+            buffer_bytes: parser_bytes,
+            unit_bytes: parser_bytes,
+            max_tracks: 8,
+            max_runs: 64,
+            max_samples: 4096,
+        },
+        read_chunk_bytes: 4096,
+        retained_fragment_memory_bytes: 16 * 1024 * 1024,
+        retained_fragments: 4,
+        init_memory_bytes: 1024 * 1024,
+        segmenter: FiniteSegmenterLimits {
+            merge: MergeMemoryLimits {
+                workspace_bytes: 1024 * 1024,
+                output_bytes: 1024 * 1024,
+                max_tracks: 8,
+                max_samples: 4096,
+            },
+            prefix_memory_bytes: 1024 * 1024,
+            split_memory_bytes: 4 * 1024 * 1024,
+            published_batch_bytes: 1024 * 1024,
+            retained_fragments: 4,
+        },
+    };
+    let contract = fmp4::copy_video_init_contract_sha256(&init)
+        .unwrap()
+        .into_bytes()
+        .try_into()
+        .unwrap();
+    let indexed = IndexedAvc::new(plan, index, &source, contract, policy, memory).unwrap();
+    SoftwareAvcPumpPlan::new_indexed(indexed, 4096, 1024).unwrap()
+}
+
 fn engine_object_version(path: PathBuf) -> (PathBuf, String) {
     let metadata = std::fs::metadata(&path).expect("actual loader object metadata");
     // Engine versions use the existing bare seven-field identity.
@@ -529,7 +650,7 @@ async fn exact_recent_service_uses_ordinary_admission_before_local_trial() {
         false,
         1,
         None,
-        super::tests::pump_plan(),
+        Some(super::tests::pump_plan()),
         Vec::new(),
         None,
     );

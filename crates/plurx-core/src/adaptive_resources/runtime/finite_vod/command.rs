@@ -179,6 +179,23 @@ impl FiniteEngineSnapshot {
 /// Immutable argv and child configuration for the fixed ordinary AVC pump.
 /// This owns only planning data; it holds no source descriptor or child proof.
 pub struct SoftwareAvcCommand {
+    mode: CommandMode,
+}
+
+enum CommandMode {
+    Encoded(EncodedCommand),
+    #[cfg(target_os = "linux")]
+    Indexed(Box<IndexedCommand>),
+}
+
+#[cfg(target_os = "linux")]
+struct IndexedCommand {
+    copy: crate::adaptive_resources::runtime::copy_vod::CopyPipeCommand,
+    source_version: crate::source_identity::SourceIdentity,
+    binding: [u8; 32],
+}
+
+struct EncodedCommand {
     executable: super::SoftwareAvcExecutable,
     engine_snapshot: Arc<FiniteEngineSnapshot>,
     source_path: PathBuf,
@@ -196,7 +213,88 @@ pub struct SoftwareAvcCommand {
 impl SoftwareAvcCommand {
     #[cfg(target_os = "linux")]
     pub(crate) fn native_engine_objects(&self) -> &[(PathBuf, String)] {
-        self.engine_snapshot.native_objects()
+        self.snapshot().native_objects()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn native_command(
+        &self,
+    ) -> crate::process::contained_launch::FiniteNativeCommand<'_> {
+        use crate::process::contained_launch::FiniteNativeCommand;
+        match &self.mode {
+            CommandMode::Encoded(_) => FiniteNativeCommand::SoftwareAvc(self),
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(indexed) => {
+                FiniteNativeCommand::RollingCopy(&indexed.copy, self.snapshot())
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn compile_indexed(
+        source: MediaFile,
+        source_version: crate::source_identity::SourceIdentity,
+        executable: super::SoftwareAvcExecutable,
+        engine: FiniteEngineSnapshot,
+        runtime_cache: PathBuf,
+        producer: &mut super::SoftwareAvcPumpPlan,
+    ) -> io::Result<Self> {
+        use crate::{segplan, transcode};
+        use sha2::{Digest, Sha256};
+        if source.video_codec.as_deref() != Some("h264")
+            || u64::try_from(source.size).ok() != Some(source_version.size)
+            || source.mtime != source_version.mtime
+        {
+            return Err(invalid(
+                "finite indexed AVC source identity differs from scanner",
+            ));
+        }
+        let video = transcode::CopyVideoOptions::new(false, false);
+        let index_source = segplan::SourceIdentity::new(
+            source_version.size,
+            source_version.mtime,
+            segplan::argv_fingerprint(&transcode::indexed_copy_video_args(&source, video)),
+        );
+        let mut copy = crate::adaptive_resources::runtime::copy_vod::CopyPipeCommand::compile(
+            source,
+            video,
+            executable,
+            runtime_cache,
+            None,
+            false,
+            transcode::Pacing::unpaced(),
+            None,
+        )?;
+        if copy.args().iter().any(|arg| arg == "-ss") {
+            return Err(invalid("finite indexed AVC requires exact zero origin"));
+        }
+        copy.native_engine = Some(Arc::new(engine));
+        let mut hash = Sha256::new();
+        hash.update(b"plurx-finite-indexed-avc-v1");
+        hash.update(copy.executable().sha256());
+        hash.update(source_version.render_s1());
+        for arg in copy.args() {
+            hash.update((arg.len() as u64).to_le_bytes());
+            hash.update(arg.as_bytes());
+        }
+        let binding = producer.bind_indexed_command(&index_source, hash.finalize().into())?;
+        let command = Self {
+            mode: CommandMode::Indexed(Box::new(IndexedCommand {
+                copy,
+                source_version,
+                binding,
+            })),
+        };
+        command.resident_memory_bytes()?;
+        Ok(command)
+    }
+
+    pub(super) fn indexed_binding(&self) -> Option<[u8; 32]> {
+        match &self.mode {
+            CommandMode::Encoded(_) => None,
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(indexed) => Some(indexed.binding),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -312,7 +410,7 @@ impl SoftwareAvcCommand {
         if inputs != expected_sources {
             return Err(invalid("recipe input count differs from held source facts"));
         }
-        let command = Self {
+        let command = EncodedCommand {
             executable,
             engine_snapshot: Arc::new(engine_snapshot),
             source_path: source.path.clone(),
@@ -327,6 +425,9 @@ impl SoftwareAvcCommand {
             source_count: expected_sources,
         };
         validate_collection_limits(&command)?;
+        let command = Self {
+            mode: CommandMode::Encoded(command),
+        };
         command.resident_memory_bytes()?;
         Ok(command)
     }
@@ -335,49 +436,100 @@ impl SoftwareAvcCommand {
         &self,
         producer: &super::SoftwareAvcPumpPlan,
     ) -> bool {
-        producer.matches_clock(self.grid, self.start_seconds)
+        match &self.mode {
+            CommandMode::Encoded(encoded) => {
+                producer.matches_clock(encoded.grid, encoded.start_seconds)
+            }
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(indexed) => producer.matches_indexed_command(indexed.binding),
+        }
     }
 
     pub(in crate::adaptive_resources::runtime) fn matches_source(
         &self,
         source: &super::FiniteSourceRequest,
     ) -> bool {
-        source.path == self.source_path
-            && source.media_file_id == self.source_id.to_string()
-            && source.scanner_size == self.scanner_size
-            && source.scanner_mtime == self.scanner_mtime
+        match &self.mode {
+            CommandMode::Encoded(encoded) => {
+                source.path == encoded.source_path
+                    && source.media_file_id == encoded.source_id.to_string()
+                    && source.scanner_size == encoded.scanner_size
+                    && source.scanner_mtime == encoded.scanner_mtime
+            }
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(indexed) => {
+                let selected = indexed.copy.source();
+                source.path == selected.path
+                    && source.media_file_id == selected.id.to_string()
+                    && source.scanner_size == selected.size
+                    && source.scanner_mtime == selected.mtime
+                    && source.object_version == indexed.source_version.render_s1()
+            }
+        }
     }
 
     pub(crate) fn program(&self) -> &std::path::Path {
-        self.executable.path()
+        self.executable().path()
     }
 
     pub(in crate::adaptive_resources::runtime) fn executable(
         &self,
     ) -> &super::SoftwareAvcExecutable {
-        &self.executable
+        match &self.mode {
+            CommandMode::Encoded(encoded) => &encoded.executable,
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(indexed) => indexed.copy.executable(),
+        }
+    }
+
+    fn snapshot(&self) -> &Arc<FiniteEngineSnapshot> {
+        match &self.mode {
+            CommandMode::Encoded(encoded) => &encoded.engine_snapshot,
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(indexed) => indexed
+                .copy
+                .native_engine
+                .as_ref()
+                .expect("compiled indexed engine"),
+        }
     }
 
     pub(in crate::adaptive_resources::runtime) fn engine_snapshot(
         &self,
     ) -> Arc<FiniteEngineSnapshot> {
-        Arc::clone(&self.engine_snapshot)
+        Arc::clone(self.snapshot())
     }
 
     pub(crate) fn args(&self) -> &[String] {
-        &self.args
+        match &self.mode {
+            CommandMode::Encoded(encoded) => &encoded.args,
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(indexed) => indexed.copy.args(),
+        }
     }
 
     pub(crate) fn env(&self) -> &[(OsString, OsString)] {
-        &self.env
+        match &self.mode {
+            CommandMode::Encoded(encoded) => &encoded.env,
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(_) => &[],
+        }
     }
 
-    pub(in crate::adaptive_resources::runtime) fn runtime_cache(&self) -> &PathBuf {
-        &self.runtime_cache
+    pub(in crate::adaptive_resources::runtime) fn runtime_cache(&self) -> &std::path::Path {
+        match &self.mode {
+            CommandMode::Encoded(encoded) => &encoded.runtime_cache,
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(indexed) => indexed.copy.runtime_cache(),
+        }
     }
 
     pub(crate) fn source_count(&self) -> usize {
-        self.source_count
+        match &self.mode {
+            CommandMode::Encoded(encoded) => encoded.source_count,
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(_) => 1,
+        }
     }
 
     /// Owned command heap capacity only; excludes std::process/Tokio and OS
@@ -385,6 +537,41 @@ impl SoftwareAvcCommand {
     pub(in crate::adaptive_resources::runtime) fn resident_memory_bytes(
         &self,
     ) -> io::Result<usize> {
+        let owned = match &self.mode {
+            CommandMode::Encoded(encoded) => encoded
+                .resident_memory_bytes()?
+                .checked_sub(size_of::<EncodedCommand>()),
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(indexed) => indexed
+                .copy
+                .resident_memory_bytes()?
+                .checked_sub(size_of::<
+                    crate::adaptive_resources::runtime::copy_vod::CopyPipeCommand,
+                >())
+                .and_then(|bytes| bytes.checked_sub(size_of::<super::SoftwareAvcExecutable>()))
+                .and_then(|bytes| bytes.checked_add(size_of::<IndexedCommand>())),
+        };
+        owned
+            .and_then(|bytes| bytes.checked_add(size_of::<Self>()))
+            .ok_or_else(|| invalid("command memory accounting overflow"))
+    }
+
+    /// Requested command-owned heap, including the one shared engine snapshot.
+    pub(in crate::adaptive_resources::runtime) fn requested_heap_bytes(&self) -> Option<usize> {
+        let heap = self
+            .resident_memory_bytes()
+            .ok()?
+            .checked_sub(size_of::<Self>())?;
+        match &self.mode {
+            CommandMode::Encoded(_) => heap.checked_sub(size_of::<super::SoftwareAvcExecutable>()),
+            #[cfg(target_os = "linux")]
+            CommandMode::Indexed(_) => Some(heap),
+        }
+    }
+}
+
+impl EncodedCommand {
+    fn resident_memory_bytes(&self) -> io::Result<usize> {
         let mut total = size_of::<Self>()
             .checked_add(self.executable.resident_memory_bytes()?)
             .and_then(|n| n.checked_add(self.engine_snapshot.resident_memory_bytes().ok()?))
@@ -411,16 +598,6 @@ impl SoftwareAvcCommand {
                 .ok_or_else(|| invalid("command memory accounting overflow"))?;
         }
         Ok(total)
-    }
-
-    /// Requested command-owned heap, including the one shared engine snapshot.
-    /// The legacy resident estimate also counts the inline command and
-    /// executable layouts; those are already part of the enclosing request.
-    pub(in crate::adaptive_resources::runtime) fn requested_heap_bytes(&self) -> Option<usize> {
-        self.resident_memory_bytes()
-            .ok()?
-            .checked_sub(size_of::<Self>())?
-            .checked_sub(size_of::<super::SoftwareAvcExecutable>())
     }
 }
 
@@ -467,7 +644,7 @@ fn os_len(value: &OsStr) -> io::Result<usize> {
     Ok(text.len())
 }
 
-fn validate_collection_limits(command: &SoftwareAvcCommand) -> io::Result<()> {
+fn validate_collection_limits(command: &EncodedCommand) -> io::Result<()> {
     if command.args.len() > ITEM_LIMIT {
         return Err(invalid("recipe has too many arguments"));
     }

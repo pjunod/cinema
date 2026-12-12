@@ -228,7 +228,7 @@ impl NodeResourceRuntime {
             ledger: self.ledger.id,
             snapshot: command.engine_snapshot(),
             executable: command.executable().sha256(),
-            allowance: finite_graph_allowance(FiniteNativeCommand::SoftwareAvc(command))?,
+            allowance: finite_graph_allowance(command.native_command())?,
             limits,
         })
     }
@@ -409,8 +409,7 @@ impl FiniteNativePlan {
         self.ledger == runtime.ledger.id
             && self.executable == command.executable().sha256()
             && Arc::ptr_eq(&self.snapshot, &command.engine_snapshot())
-            && finite_graph_allowance(FiniteNativeCommand::SoftwareAvc(command))
-                == Some(self.allowance)
+            && finite_graph_allowance(command.native_command()) == Some(self.allowance)
             && runtime
                 .native_root
                 .as_ref()

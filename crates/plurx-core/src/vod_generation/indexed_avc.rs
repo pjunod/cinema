@@ -10,6 +10,7 @@ pub(crate) struct IndexedAvc {
     limits: GenerationMemoryLimits,
     bound: OrdinaryGenerationMemoryBound,
     video_contract: [u8; 64],
+    command_binding: Option<[u8; 32]>,
 }
 
 impl IndexedAvc {
@@ -128,7 +129,53 @@ impl IndexedAvc {
             limits,
             bound,
             video_contract,
+            command_binding: None,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_command(
+        &mut self,
+        source: &SourceIdentity,
+        argv_binding: [u8; 32],
+    ) -> io::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        if self.command_binding.is_some() || !self.index.source.matches(source) {
+            return Err(invalid(
+                "finite indexed command differs from the frozen index recipe",
+            ));
+        }
+
+        // Feed the potentially large index directly into the digest without
+        // allocating a duplicate serialized index during preparation.
+        struct HashWriter<'a>(&'a mut Sha256);
+        impl io::Write for HashWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"plurx-finite-indexed-plan-v1");
+        hash.update(argv_binding);
+        hash.update(self.video_contract);
+        hash.update(self.policy.floor_ticks.to_le_bytes());
+        hash.update(self.policy.first_floor_ticks.to_le_bytes());
+        hash.update((self.policy.max_bytes as u64).to_le_bytes());
+        hash.update(self.policy.max_ticks.to_le_bytes());
+        serde_json::to_writer(HashWriter(&mut hash), &self.plan).map_err(io::Error::other)?;
+        serde_json::to_writer(HashWriter(&mut hash), &self.index).map_err(io::Error::other)?;
+        let binding = hash.finalize().into();
+        self.command_binding = Some(binding);
+        Ok(binding)
+    }
+
+    pub(crate) fn matches_command(&self, binding: [u8; 32]) -> bool {
+        self.command_binding == Some(binding)
     }
 
     pub(crate) fn plan(&self) -> &SegmentPlan {

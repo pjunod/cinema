@@ -2207,6 +2207,23 @@ impl NodeResourceRuntime {
             )
             .into());
         }
+        let indexed = request.command.indexed_binding();
+        if let Some(binding) = indexed {
+            if request.recipe_source_binding != hex::encode(binding)
+                || request.generation_epoch != SoftwareVodRequest::INITIAL_GENERATION_EPOCH
+                || request.rebound.is_some()
+                || request.demand.trial
+                || collector.is_some()
+                || static_artifact
+                || start_entry != 0
+            {
+                return Err(invalid());
+            }
+            #[cfg(target_os = "linux")]
+            if request.native_plan.is_none() {
+                return Err(invalid());
+            }
+        }
         if !cfg!(target_os = "linux")
             || request.sources.is_empty()
             || request.sources.len() > 2
@@ -2217,7 +2234,7 @@ impl NodeResourceRuntime {
             || matches!(request.rendition_id.as_str(), "." | "..")
             || request.recipe_source_binding.is_empty()
             || request.recipe_source_binding.len() > 4096
-            || !request.encoded_process_marker
+            || request.encoded_process_marker != indexed.is_none()
             || request.sources.len() != request.command.source_count()
             || !request.command.matches_producer(&request.producer)
             || request.producer.segment_count() != request.segment_count as usize
@@ -2687,7 +2704,7 @@ impl NodeResourceRuntime {
                         encoded_process_marker: request.encoded_process_marker,
                         _app_guard: guard_for_output,
                     };
-                    let (pump, events) = pump::SoftwarePump::from_encoded_output(
+                    let (pump, events) = pump::SoftwarePump::from_validated_output(
                         output,
                         request.producer,
                         Arc::clone(&control_for_launch),

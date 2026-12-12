@@ -164,6 +164,22 @@ impl SoftwareAvcPumpPlan {
         Ok(result)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn bind_indexed_command(
+        &mut self,
+        source: &crate::segplan::SourceIdentity,
+        binding: [u8; 32],
+    ) -> io::Result<[u8; 32]> {
+        match &mut self.mode {
+            PumpMode::Indexed(indexed) => indexed.bind_command(source, binding),
+            PumpMode::Encoded(_) => Err(invalid("an indexed command requires an indexed pump")),
+        }
+    }
+
+    pub(super) fn matches_indexed_command(&self, binding: [u8; 32]) -> bool {
+        matches!(&self.mode, PumpMode::Indexed(indexed) if indexed.matches_command(binding))
+    }
+
     /// The plan entry this producer starts at. A nonzero entry produces
     /// only the suffix from it; such output is never a complete title.
     pub fn start_entry(&self) -> u32 {
@@ -388,16 +404,16 @@ impl SoftwarePump {
         if !output.has_encoded_process_metadata() {
             return Err(invalid("ordinary AVC requires encoded-process metadata"));
         }
-        Ok(Self::from_encoded_output(
+        Ok(Self::from_validated_output(
             output,
             plan,
             Arc::new(FiniteControl::new()),
         ))
     }
 
-    /// The fixed preparation builder validates the encoded marker before R
+    /// The fixed preparation builder validates the output marker before R
     /// acceptance. Binding that same output performs no fallible validation.
-    pub(in crate::adaptive_resources::runtime) fn from_encoded_output(
+    pub(in crate::adaptive_resources::runtime) fn from_validated_output(
         output: FiniteOutput,
         plan: SoftwareAvcPumpPlan,
         stop: Arc<FiniteControl>,
