@@ -768,6 +768,8 @@ data class Decision(
     val delivered_dolby_vision_profile: Int? = null,
     /** Enhancement carried by this direct delivery; session responses replace it. */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /** Direct play only: the file is sent unchanged (docs/API.md §9.7); read with [SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 /** `POST /files/{id}/picture`: [picture] is null for a file without video. */
@@ -1256,6 +1258,8 @@ data class PlaybackSessionStatus(
     val suspend_count: Long? = null,
     val last_request: String? = null,
     val idle_seconds: Long? = null,
+    /** What the server reports sending for this session (docs/API.md §9.7); read with [SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 /**
