@@ -6,6 +6,8 @@ use plurx_core::domain::MediaFile;
 
 use crate::media_tools::ffmpeg_bin;
 
+pub mod flights;
+
 /// The stable path for one source fingerprint and subtitle stream.
 pub fn vtt_path(dir: &Path, file: &MediaFile, index: i64) -> PathBuf {
     dir.join(vtt_filename(file, index))

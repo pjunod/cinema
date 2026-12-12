@@ -15,4 +15,5 @@ pub mod subtitle_models;
 pub mod subtitle_names;
 pub mod subtitle_ranges;
 pub mod subtitle_sidecars;
+pub mod subtitle_source_storage;
 pub mod subtitle_window_owners;

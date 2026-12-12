@@ -18,6 +18,7 @@ use std::time::Duration;
 use plurx_core::domain::MediaFile;
 
 use crate::ffmpeg::ffmpeg_bin;
+use plurxd_media::subtitle_sidecars::flights::{extractions, Extraction};
 #[cfg(test)]
 use plurxd_media::subtitle_sidecars::vtt_name;
 pub(crate) use plurxd_media::subtitle_sidecars::{
@@ -284,18 +285,6 @@ pub async fn window_flight_is_live(
     // for the life of the process.
     let extracting = extractions().lock().await.contains_key(&cached);
     extracting || warmups().lock().await.contains(&cached)
-}
-
-struct Extraction {
-    result: tokio::sync::Mutex<Option<Result<PathBuf, String>>>,
-    ready: tokio::sync::Notify,
-}
-
-type Extractions = tokio::sync::Mutex<HashMap<PathBuf, Arc<Extraction>>>;
-
-fn extractions() -> &'static Extractions {
-    static EXTRACTIONS: OnceLock<Extractions> = OnceLock::new();
-    EXTRACTIONS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
 /// Detached warmers by cache key. `ensure_vtt` already deduplicates the actual
@@ -3589,24 +3578,6 @@ async fn prune(dir: &Path) {
     let doomed = entries.len() - TRIM_TO;
     for (_, path) in entries.into_iter().take(doomed) {
         let _ = tokio::fs::remove_file(path).await;
-    }
-}
-
-/// Delete one idle sidecar chosen by the shared playback LRU. The budget owns
-/// the eviction exclusion; the extraction map adds protection for legacy
-/// callers that have not reached their publication reservation yet.
-pub(crate) async fn evict_playback_sidecar(
-    path: &Path,
-    parent: &plurx_core::fs_secure::SecureDirectory,
-    name: &str,
-) -> std::io::Result<bool> {
-    if extractions().lock().await.contains_key(path) {
-        return Ok(false);
-    }
-    match parent.unlink_child(name).await {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error),
     }
 }
 

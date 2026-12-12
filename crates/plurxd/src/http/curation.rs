@@ -20,6 +20,10 @@ use plurx_core::curation::{
 };
 use plurx_core::domain::{Item, ItemKind, ItemPresence, User, WatchState};
 use plurx_core::store::keys;
+use plurxd_catalog_http::curation::{
+    split_tag_query, ForceQuery, GridTagFilter, ItemIdsResponse, ItemTagsBody, MembersBody,
+    MergeBody, PageQuery, ReviewBody, TagPatch,
+};
 use serde::{Deserialize, Serialize};
 
 use super::dto::ItemDto;
@@ -38,13 +42,6 @@ fn now_ms() -> i64 {
 
 fn today() -> i64 {
     now_ms() / 86_400_000
-}
-
-fn page(offset: Option<i64>, limit: Option<i64>, default: i64) -> (i64, i64) {
-    (
-        offset.unwrap_or(0).max(0),
-        limit.unwrap_or(default).clamp(1, PAGE_MAX),
-    )
 }
 
 /// Admins hold every grant; everyone else holds what was granted.
@@ -274,14 +271,6 @@ pub async fn create_tag(
     Ok((StatusCode::CREATED, Json(tag_dto(created, &user, curate))))
 }
 
-#[derive(Deserialize)]
-pub struct TagPatch {
-    pub name: Option<String>,
-    pub color: Option<String>,
-    pub archived: Option<bool>,
-    pub suggest_terms: Option<Vec<String>>,
-}
-
 /// PATCH /api/v1/tags/{id} — rename, recolour, archive, set suggestion terms.
 pub async fn update_tag(
     AuthUser(user): AuthUser,
@@ -326,11 +315,6 @@ pub async fn update_tag(
         &user,
         can_curate(&state, &user).await?,
     )))
-}
-
-#[derive(Deserialize)]
-pub struct ForceQuery {
-    pub force: Option<u8>,
 }
 
 /// Swap one tag for another in a rule (a merge). `None` when what is left
@@ -390,7 +374,7 @@ pub async fn delete_tag(
 ) -> Result<StatusCode, ApiError> {
     editable_tag(&state, &user, id).await?;
     let rows = state.store.rows_naming_tag(id).await?;
-    if !rows.is_empty() && q.force != Some(1) {
+    if !rows.is_empty() && !q.is_forced() {
         let titles: Vec<&str> = rows
             .iter()
             .filter(|r| r.visible_to(user.id))
@@ -419,11 +403,6 @@ pub async fn delete_tag(
     }
     state.store.delete_tag(id).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-pub struct MergeBody {
-    pub into: i64,
 }
 
 /// POST /api/v1/tags/{id}/merge — move everything onto `into` and delete
@@ -495,11 +474,6 @@ fn taggable(kind: ItemKind) -> bool {
     !matches!(kind, ItemKind::Season | ItemKind::Episode)
 }
 
-#[derive(Deserialize)]
-pub struct ItemTagsBody {
-    pub tag_ids: Vec<i64>,
-}
-
 /// PUT /api/v1/items/{id}/tags — make the caller-*editable* tags on the
 /// title exactly `tag_ids`. Tags the caller can see but not edit are left
 /// as they are, so a viewer's checklist can never strip a household tag.
@@ -562,14 +536,6 @@ pub async fn put_item_tags(
     }))
 }
 
-#[derive(Deserialize)]
-pub struct MembersBody {
-    #[serde(default)]
-    pub add: Vec<i64>,
-    #[serde(default)]
-    pub remove: Vec<i64>,
-}
-
 /// POST /api/v1/tags/{id}/items — bulk add/remove (a grid selection, or
 /// "select all N matching").
 pub async fn tag_members(
@@ -597,13 +563,6 @@ pub async fn tag_members(
     Ok(Json(tag_dto(tag, &user, can_curate(&state, &user).await?)))
 }
 
-#[derive(Deserialize)]
-pub struct PageQuery {
-    pub offset: Option<i64>,
-    pub limit: Option<i64>,
-    pub sort: Option<String>,
-}
-
 /// A grid sort name as a rule sort. Sorts a rule cannot express (resolution,
 /// recorded) and absent or unknown names take `fallback`.
 fn row_sort(sort: Option<&str>, fallback: RowSort) -> RowSort {
@@ -626,7 +585,7 @@ pub async fn tag_items(
     Query(q): Query<PageQuery>,
 ) -> Result<Json<ItemPage>, ApiError> {
     visible_tag(&state, &user, id).await?;
-    let (offset, limit) = page(q.offset, q.limit, 60);
+    let (offset, limit) = q.window();
     let spec = RowSpec {
         all_of: vec![Term::Tag(id)],
         sort: row_sort(q.sort.as_deref(), RowSort::RecentlyTagged),
@@ -644,11 +603,6 @@ pub async fn tag_items(
         )
         .await?,
     ))
-}
-
-#[derive(Serialize)]
-pub struct ItemIdsResponse {
-    pub item_ids: Vec<i64>,
 }
 
 /// GET /api/v1/tags/{id}/item-ids — every title carrying one tag, ids only:
@@ -713,7 +667,7 @@ pub async fn tag_suggestions(
     Query(q): Query<PageQuery>,
 ) -> Result<Json<SuggestionsResponse>, ApiError> {
     editable_tag(&state, &user, id).await?;
-    let (offset, limit) = page(q.offset, q.limit, 60);
+    let (offset, limit) = q.window();
     let found = state.store.tag_suggestions(id, offset, limit).await?;
     let ids: Vec<i64> = found.suggestions.iter().map(|s| s.item_id).collect();
     let mut cards: HashMap<i64, ItemDto> = item_cards(&state, user.id, &ids, read_after)
@@ -736,20 +690,6 @@ pub async fn tag_suggestions(
         offset,
         limit,
     }))
-}
-
-#[derive(Deserialize)]
-pub struct ReviewBody {
-    #[serde(default)]
-    pub accept: Vec<i64>,
-    #[serde(default)]
-    pub reject: Vec<i64>,
-    /// Earlier rejections to put back in the queue.
-    #[serde(default)]
-    pub restore: Vec<i64>,
-    /// Accept every open suggestion (up to the bulk limit).
-    #[serde(default)]
-    pub accept_all: bool,
 }
 
 /// POST /api/v1/tags/{id}/suggestions — accept, reject or restore.
@@ -800,7 +740,7 @@ pub async fn rejected_items(
     Query(q): Query<PageQuery>,
 ) -> Result<Json<ItemsResponse>, ApiError> {
     editable_tag(&state, &user, id).await?;
-    let (offset, limit) = page(q.offset, q.limit, 60);
+    let (offset, limit) = q.window();
     let ids = state.store.rejected_items(id, offset, limit).await?;
     Ok(Json(ItemsResponse {
         items: item_cards(&state, user.id, &ids, read_after).await?,
@@ -810,18 +750,6 @@ pub async fn rejected_items(
 // ---------------------------------------------------------------------------
 // Grid filters and `tag:` search
 // ---------------------------------------------------------------------------
-
-fn id_list(raw: Option<&str>) -> Result<Vec<i64>, ApiError> {
-    raw.unwrap_or("")
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<i64>()
-                .map_err(|_| bad(format!("`{s}` is not a tag id.")))
-        })
-        .collect()
-}
 
 /// A library grid narrowed by tags (`tags=1,2&tag_mode=any|all&not_tags=3`),
 /// optionally by genre. `None` when no tag parameter was given, so the
@@ -842,11 +770,14 @@ pub(crate) async fn tag_filtered_grid(
     limit: i64,
     read_after: ReadAfter,
 ) -> Result<Option<ItemPage>, ApiError> {
-    let tags = id_list(tags)?;
-    let not_tags = id_list(not_tags)?;
-    if tags.is_empty() && not_tags.is_empty() && sort != Some("recently_tagged") {
+    let Some(GridTagFilter {
+        tags,
+        not_tags,
+        match_all,
+    }) = GridTagFilter::parse(tags, tag_mode, not_tags, sort).map_err(bad)?
+    else {
         return Ok(None);
-    }
+    };
     if tags.len().max(not_tags.len()) > plurx_core::curation::MAX_TERMS_PER_GROUP {
         return Err(bad(format!(
             "At most {} tags per filter.",
@@ -860,7 +791,7 @@ pub(crate) async fn tag_filtered_grid(
         sort: row_sort(sort, RowSort::Title),
         ..Default::default()
     };
-    if tag_mode == Some("all") {
+    if match_all {
         spec.all_of = terms;
     } else {
         spec.any_of = terms;
@@ -901,46 +832,6 @@ pub(crate) async fn tag_filtered_grid(
             .collect();
     }
     Ok(Some(page))
-}
-
-/// Split `tag:` / `-tag:` tokens (`tag:"two words"` quotes a name) out of a
-/// search; what is left is the text query.
-pub(crate) fn split_tag_query(query: &str) -> (String, Vec<(bool, String)>) {
-    let mut text = Vec::new();
-    let mut tags = Vec::new();
-    let mut rest = query.trim();
-    while !rest.is_empty() {
-        let (negate, after) = if let Some(r) = rest.strip_prefix("-tag:") {
-            (true, Some(r))
-        } else if let Some(r) = rest.strip_prefix("tag:") {
-            (false, Some(r))
-        } else {
-            (false, None)
-        };
-        match after {
-            Some(r) => {
-                let (name, remaining) = if let Some(q) = r.strip_prefix('"') {
-                    match q.find('"') {
-                        Some(end) => (&q[..end], &q[end + 1..]),
-                        None => (q, ""),
-                    }
-                } else {
-                    let end = r.find(char::is_whitespace).unwrap_or(r.len());
-                    (&r[..end], &r[end..])
-                };
-                if !name.trim().is_empty() {
-                    tags.push((negate, name.trim().to_owned()));
-                }
-                rest = remaining.trim_start();
-            }
-            None => {
-                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                text.push(&rest[..end]);
-                rest = rest[end..].trim_start();
-            }
-        }
-    }
-    (text.join(" "), tags)
 }
 
 /// Answer a search that names tags. `None` when it names none, so ordinary
@@ -1220,7 +1111,7 @@ pub async fn row_items(
         .await?
         .filter(|r| r.visible_to(user.id))
         .ok_or(ApiError::NotFound("row"))?;
-    let (offset, limit) = page(q.offset, q.limit, 60);
+    let (offset, limit) = q.window();
     Ok(Json(
         rule_page(
             &state,
@@ -1638,23 +1529,6 @@ pub async fn put_user_grants(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tag_tokens_split_from_text_with_quotes_and_negation() {
-        let (text, tags) = split_tag_query(r#"harbor tag:gay-themed -tag:"date night" lights"#);
-        assert_eq!(text, "harbor lights");
-        assert_eq!(
-            tags,
-            vec![
-                (false, "gay-themed".to_owned()),
-                (true, "date night".to_owned())
-            ]
-        );
-        let (text, tags) = split_tag_query("plain words");
-        assert_eq!((text.as_str(), tags.len()), ("plain words", 0));
-        let (text, tags) = split_tag_query("tag:");
-        assert_eq!((text.as_str(), tags.len()), ("", 0));
-    }
 
     #[test]
     fn dropping_a_tag_from_a_rule_deletes_a_row_left_with_nothing() {

@@ -76,3 +76,41 @@ pub fn is_init_object(name: &str) -> bool {
         .and_then(|rest| rest.strip_suffix(".mp4"))
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
+
+#[derive(Default)]
+pub struct Hdr10Discontinuities {
+    first_retained: u64,
+    preceding: u64,
+    boundaries: std::collections::BTreeSet<u64>,
+}
+
+impl Hdr10Discontinuities {
+    pub fn set(&mut self, index: u64, boundary: bool) {
+        if boundary {
+            self.boundaries.insert(index);
+        } else {
+            self.boundaries.remove(&index);
+        }
+    }
+
+    pub fn advance(&mut self, first: u64) {
+        if first <= self.first_retained || self.preceding == 0 && self.boundaries.is_empty() {
+            return;
+        }
+        self.first_retained = first;
+        let remaining = self.boundaries.split_off(&first);
+        self.preceding = self.preceding.saturating_add(self.boundaries.len() as u64);
+        self.boundaries = remaining;
+    }
+
+    pub fn window(&self, first: u64, last: u64) -> Option<(u64, std::collections::BTreeSet<u64>)> {
+        if last < first || first < self.first_retained {
+            return None;
+        }
+        let preceding = self
+            .preceding
+            .checked_add(self.boundaries.range(..first).count() as u64)?;
+        let retained = self.boundaries.range(first..=last).copied().collect();
+        Some((preceding, retained))
+    }
+}

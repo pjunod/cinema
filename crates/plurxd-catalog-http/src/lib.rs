@@ -3,6 +3,7 @@
 pub mod artwork;
 pub mod audiobooks;
 pub mod browse;
+pub mod curation;
 pub mod ids;
 pub mod items;
 pub mod libraries;

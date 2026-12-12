@@ -15,6 +15,8 @@ use axum::{
 use plurx_core::store::background_jobs_resources::SourceServiceGrant;
 use plurx_core::store::background_jobs_resources::{BackgroundSourceOwner, ForegroundSourcePolicy};
 use plurx_core::store::Store;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use plurxd_base::source_input::SourceInputRangeReader;
 use std::{net::SocketAddr, sync::Arc};
 use tokio_util::sync::CancellationToken;
 const SOURCE_WINDOW_MAX: usize = 4 * 1024 * 1024;
@@ -219,64 +221,6 @@ pub(crate) struct SourceInput {
     close: tokio_util::sync::CancellationToken,
     server: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
-/// Blocking host adapters retain only this revocable transport capability.
-/// The existing operation owns SourceInput and explicitly joins it after all
-/// readers; this value neither owns custody nor starts a cleanup task.
-#[cfg(any(target_os = "macos", test))]
-#[derive(Clone)]
-pub(crate) struct SourceInputRangeReader {
-    url: String,
-    len: u64,
-    runtime: tokio::runtime::Handle,
-    client: reqwest::Client,
-    close: tokio_util::sync::CancellationToken,
-}
-#[cfg(any(target_os = "macos", test))]
-impl SourceInputRangeReader {
-    pub(crate) fn read_at(
-        &self,
-        buffer: &mut [u8],
-        offset: u64,
-        cancelled: &tokio_util::sync::CancellationToken,
-    ) -> std::io::Result<usize> {
-        use std::io::{Error, ErrorKind};
-        if buffer.is_empty() || offset >= self.len {
-            return Ok(0);
-        }
-        let wanted = buffer
-            .len()
-            .min(256 * 1024)
-            .min(usize::try_from(self.len - offset).unwrap_or(usize::MAX));
-        let end = offset + wanted as u64 - 1;
-        let expected = format!("bytes {offset}-{end}/{}", self.len);
-        let bytes=self.runtime.block_on(async {
-            let read=async {
-                let mut response=self.client.get(&self.url)
-                    .header(reqwest::header::RANGE,format!("bytes={offset}-{end}"))
-                    .send().await.map_err(|error|Error::other(plurx_core::process::redact_loopback_capabilities(&error.to_string())))?;
-                if response.status()!=reqwest::StatusCode::PARTIAL_CONTENT
-                    || response.headers().get(reqwest::header::CONTENT_RANGE).and_then(|value|value.to_str().ok())!=Some(expected.as_str())
-                    || response.content_length()!=Some(wanted as u64) {
-                    return Err(Error::new(ErrorKind::InvalidData,"source capability returned an invalid bounded range"));
-                }
-                let mut bytes=Vec::with_capacity(wanted);
-                while let Some(chunk)=response.chunk().await.map_err(|error|Error::other(plurx_core::process::redact_loopback_capabilities(&error.to_string())))? {
-                    if chunk.len()>wanted.saturating_sub(bytes.len()) {return Err(Error::new(ErrorKind::InvalidData,"source capability exceeded range bound"));}
-                    bytes.extend_from_slice(&chunk);
-                }
-                if bytes.len()!=wanted {return Err(Error::new(ErrorKind::UnexpectedEof,"source capability ended before range settled"));}
-                Ok(bytes)
-            };
-            tokio::select! {biased;
-                ()=cancelled.cancelled()=>Err(Error::new(ErrorKind::Interrupted,"source range reader cancelled")),
-                ()=self.close.cancelled()=>Err(Error::new(ErrorKind::Interrupted,"source input closed")),
-                result=read=>result,
-            }
-        })?;
-        buffer[..bytes.len()].copy_from_slice(&bytes);
-        Ok(bytes.len())
-    }
-}
 struct InputState {
     source: std::sync::Mutex<Option<SourceFence>>,
     custody: std::sync::Mutex<Option<SourceCustody>>,
@@ -360,17 +304,7 @@ pub(crate) struct SourceInputObservation {
 impl SourceInput {
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn range_reader(&self) -> SourceInputRangeReader {
-        SourceInputRangeReader {
-            url: self.url.clone(),
-            len: self.state.len,
-            runtime: tokio::runtime::Handle::current(),
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .build()
-                .expect("private source HTTP client"),
-            close: self.close.clone(),
-        }
+        SourceInputRangeReader::new(self.url.clone(), self.state.len, self.close.clone())
     }
 
     pub(crate) async fn open(
@@ -950,31 +884,6 @@ impl Drop for SourceInput {
     }
 }
 
-/// Runtime argv rewriting only. The immutable recipe retains its original
-/// path and identity. Only original media inputs are replaced; subtitle and
-/// output capabilities remain separate descriptors.
-pub(crate) fn source_args(
-    args: &[String],
-    source: &std::path::Path,
-    original_descriptors: &[i32],
-    url: Option<&str>,
-) -> Vec<String> {
-    let Some(url) = url else { return args.to_vec() };
-    let original = source.to_string_lossy();
-    let mut result = args.to_vec();
-    for index in 1..result.len() {
-        if result[index - 1] == "-i"
-            && (result[index] == original
-                || original_descriptors.iter().any(|descriptor| {
-                    result[index] == format!("/proc/self/fd/{descriptor}")
-                        || result[index] == format!("/dev/fd/{descriptor}")
-                }))
-        {
-            result[index] = url.to_owned();
-        }
-    }
-    result
-}
 async fn serve_input(
     State(http): State<SourceHttpState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1404,7 +1313,7 @@ async fn read_source(
     Ok(output)
 }
 
-pub(crate) mod file_range;
+pub(crate) use plurxd_base::source_input::{file_range, source_args};
 
 #[cfg(test)]
 #[path = "source_input/tests.rs"]

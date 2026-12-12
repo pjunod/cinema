@@ -3195,6 +3195,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-base/src/trakt.rs" = 5
 "crates/plurxd-cluster/src/cluster.rs" = 7
 "crates/plurxd-cluster/src/serving_fence.rs" = 8
+# The existing bounded picture-clock drain follows the media parser.
+"crates/plurxd-media/src/copyseg/picture_clock.rs" = 1
 "crates/plurxd-media/src/decoder_health.rs" = 12
 "crates/plurxd-media/src/decoder_health/owned_drain_tests.rs" = 11
 "crates/plurxd-playback/src/playback_control.rs" = 3
@@ -3221,7 +3223,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # completion.
 "crates/plurxd/src/copyrange/split.rs" = 3
 # Includes the test actor owned by the exact FEL return staging regression.
-"crates/plurxd/src/copyseg.rs" = 8
+"crates/plurxd/src/copyseg.rs" = 7
 "crates/plurxd/src/decode_facts/tests.rs" = 1
 # +1: end_children's spawn_blocking, which closes the spawn fence and reaps the
 # daemon's descendants at stop; awaited before the shutdown receipt is written.
@@ -4990,8 +4992,9 @@ pattern = "(?<![:.\\w])spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurx-core/src/process/fixed_probe.rs" = 2
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
 "crates/plurx-core/src/process/mod.rs" = 2
+# The same drain task already owns the picture-clock descriptor.
+"crates/plurxd-media/src/copyseg/picture_clock.rs" = 1
 "crates/plurxd-playback/src/playback_control.rs" = 1
-"crates/plurxd/src/copyseg.rs" = 1
 "crates/plurxd/src/decode_facts/source_reads.rs" = 1
 "crates/plurxd/src/dv_segment.rs" = 2
 "crates/plurxd/src/ffmpeg.rs" = 1
@@ -5135,6 +5138,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-cluster/src/serving_fence.rs" = 12
 # The existing reporting deadline follows the production meter.
 "crates/plurxd-media/src/copyrange/meter.rs" = 1
+# The existing opening-observation deadline follows its bounded parser.
+"crates/plurxd-media/src/copyseg/picture_clock.rs" = 1
 "crates/plurxd-media/src/decoder_health.rs" = 3
 "crates/plurxd-media/src/decoder_health/owned_drain_tests.rs" = 2
 "crates/plurxd-playback/src/playback_control.rs" = 11
@@ -5171,7 +5176,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/copyrange/meter.rs" = 4
 "crates/plurxd/src/copyrange/observed.rs" = 5
 "crates/plurxd/src/copyrange/production.rs" = 4
-"crates/plurxd/src/copyseg.rs" = 10
+"crates/plurxd/src/copyseg.rs" = 9
 "crates/plurxd/src/decode_facts/source_session.rs" = 5
 "crates/plurxd/src/decode_facts/tests.rs" = 6
 "crates/plurxd/src/desktop_control.rs" = 15
@@ -7942,6 +7947,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurx-core/src/process/spawn_faults.rs" = 1
 "crates/plurxd-base/src/mkv_sparse.rs" = 2
 "crates/plurxd-base/src/online_subtitles.rs" = 2
+"crates/plurxd-base/src/source_input.rs" = 1
 "crates/plurxd-base/src/trakt.rs" = 7
 "crates/plurxd-cluster/src/cluster.rs" = 8
 "crates/plurxd-media/src/decoder_health.rs" = 1
@@ -8104,7 +8110,6 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/sharing_host.rs" = 9
 "crates/plurxd/src/sharing_network.rs" = 2
 "crates/plurxd/src/sharing_playback_client.rs" = 7
-"crates/plurxd/src/source_input.rs" = 1
 "crates/plurxd/src/source_input/tests.rs" = 4
 "crates/plurxd/src/source_probe.rs" = 1
 "crates/plurxd/src/source_probe/dv_refit.rs" = 2

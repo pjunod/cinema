@@ -29,7 +29,6 @@
 //! - **Readers never write into the store**, apart from the best-effort
 //!   `.access` marker, so they cannot race the producer.
 
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -43,23 +42,19 @@ use futures_util::StreamExt;
 
 use plurxd_cluster::cluster::calls::{PeerAuthMode, PeerTransport};
 
-pub(crate) use crate::fragment_index_cluster::SourceStamp;
+pub(crate) use plurxd_media::subtitle_source_storage::{
+    extracted_ordinal_covered, file_dir, file_lock, merge_manifest, parse_manifest, read_manifest,
+    representation_file_name, store_root, Consumer, Manifest, MissReason, RepresentationEntry,
+    RepresentationFormat, RepresentationOrigin, SourceStamp, TrackEntry, TrackKind, Verdict,
+    MANIFEST_NAME, MANIFEST_VERSION, MAX_TRACK_BYTES,
+};
+use plurxd_media::subtitle_source_storage::{
+    open_and_hash, source_stamp, write_manifest_atomic, Opened, MAX_MANIFEST_BYTES,
+};
 
-/// The store's home under `<cache>/runtime`. The version is in the name so a
-/// future layout can live beside this one rather than having to read it.
-pub(crate) const STORE_DIR: &str = "subtitle-source-v1";
-/// The manifest format this build reads and would write.
-pub(crate) const MANIFEST_VERSION: u32 = 1;
-pub(crate) const MANIFEST_NAME: &str = "manifest.json";
-/// A manifest is a few hundred bytes per track; anything near this is not one.
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
-/// The largest stored track a reader will open, matching the overlay's own
-/// per-track cap. The producer refuses to keep anything larger.
-pub(crate) const MAX_TRACK_BYTES: u64 = 256 * 1024 * 1024;
-/// A `transient` track stops holding the latch open after this many passes.
-pub(crate) const TRANSIENT_ATTEMPTS: u32 = 3;
-/// Hex characters of the sha256 carried in a stored track's file name.
-const SHA_PREFIX_CHARS: usize = 16;
+#[cfg(test)]
+pub(crate) use plurxd_media::subtitle_source_storage::{STORE_DIR, TRANSIENT_ATTEMPTS};
+
 /// Local reconciliation has no separate byte allowance. Production disk
 /// admission and LRU eviction belong to the shared playback-cache budget.
 pub(crate) const MAX_STORE_BYTES: u64 = u64::MAX;
@@ -69,403 +64,6 @@ pub(crate) const SWEEP_PAGE: usize = 256;
 /// sweep treats it as abandoned. Generous, because the only writer that can
 /// leave one behind is a publish interrupted between its steps.
 const ABANDONED_GRACE: Duration = Duration::from_secs(60 * 60);
-
-/// The store root for a node's runtime cache — the same `<cache>/runtime` the
-/// fragment-index blobs live under (`fragment_index_cluster::cache_root`).
-pub(crate) fn store_root(runtime_cache: &Path) -> PathBuf {
-    runtime_cache.join(STORE_DIR)
-}
-
-/// One file's directory. Node-local, keyed by the file row's id.
-pub(crate) fn file_dir(root: &Path, file_id: i64) -> PathBuf {
-    root.join(format!("f{file_id}"))
-}
-
-/// A fixed, bounded table of locks shared by producers, hydrators and the
-/// sweeper. Hash collisions only serialize unrelated files; they cannot let
-/// two writers of one file swap its manifest concurrently.
-pub(crate) fn file_lock(root: &Path, file_id: i64) -> &'static tokio::sync::Mutex<()> {
-    const LOCKS: usize = 256;
-    static TABLE: std::sync::OnceLock<Vec<tokio::sync::Mutex<()>>> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| (0..LOCKS).map(|_| tokio::sync::Mutex::new(())).collect());
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    root.hash(&mut hash);
-    file_id.hash(&mut hash);
-    &table[(hash.finish() as usize) % LOCKS]
-}
-
-/// Merge a pass or one hydrated representation into the manifest currently
-/// on disk. Only incoming `(ordinal, format)` pairs replace old pairs.
-/// Caller holds `file_lock`; a different local inode discards all old rows.
-pub(crate) fn merge_manifest(mut incoming: Manifest, previous: Option<&Manifest>) -> Manifest {
-    let Some(previous) = previous.filter(|old| {
-        old.version == MANIFEST_VERSION
-            && old.file_id == incoming.file_id
-            && old.source == incoming.source
-    }) else {
-        return incoming;
-    };
-    for ordinal in &previous.ordinals {
-        if !incoming.ordinals.contains(ordinal) {
-            incoming.ordinals.push(*ordinal);
-        }
-    }
-    for old_track in &previous.tracks {
-        if let Some(new_track) = incoming
-            .tracks
-            .iter_mut()
-            .find(|track| track.ordinal == old_track.ordinal)
-        {
-            let old_reps = if old_track.representations.is_empty() {
-                old_track
-                    .representation(RepresentationFormat::Sup)
-                    .into_iter()
-                    .collect::<Vec<_>>()
-            } else {
-                old_track.representations.clone()
-            };
-            for representation in old_reps {
-                if !new_track
-                    .representations
-                    .iter()
-                    .any(|new| new.format == representation.format)
-                {
-                    new_track.representations.push(representation);
-                }
-            }
-            if let Some(primary) = new_track.representations.first() {
-                new_track.verdict = primary.verdict;
-                new_track.attempts = primary.attempts;
-                new_track.file = primary.file.clone();
-                new_track.sha256 = primary.sha256.clone();
-            }
-        } else {
-            incoming.tracks.push(old_track.clone());
-        }
-    }
-    incoming.ordinals.sort_unstable();
-    incoming.ordinals.dedup();
-    incoming.tracks.sort_by_key(|track| track.ordinal);
-    incoming
-}
-
-/// The content-named file a kept track is stored under:
-/// `s<ordinal>-<sha256 prefix>.sup`. Content naming means no field has to be
-/// parsed back out of a name, and a republish never overwrites bytes a reader
-/// may have open.
-#[cfg(test)]
-pub(crate) fn sup_file_name(ordinal: i64, sha256: &str) -> Option<String> {
-    (ordinal >= 0 && is_sha256(sha256))
-        .then(|| format!("s{ordinal}-{}.sup", &sha256[..SHA_PREFIX_CHARS]))
-}
-
-/// Content-named artefact for one representation. The legacy `.sup` spelling
-/// is deliberately retained so manifests written before text support remain
-/// readable without moving their files.
-pub(crate) fn representation_file_name(
-    ordinal: i64,
-    format: RepresentationFormat,
-    sha256: &str,
-) -> Option<String> {
-    (ordinal >= 0 && is_sha256(sha256)).then(|| {
-        format!(
-            "s{ordinal}-{}.{}",
-            &sha256[..SHA_PREFIX_CHARS],
-            format.extension()
-        )
-    })
-}
-
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-/// What one pass concluded about one track.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Verdict {
-    /// The track's `.sup` is complete and stored.
-    Kept,
-    /// A real track with no cues at all.
-    Empty,
-    /// The pass saw the track and it was not intact. Final for this source.
-    Malformed,
-    /// The pass could not tell — an OS error on a slave, or no evidence at
-    /// all. Retried on a later pass until [`TRANSIENT_ATTEMPTS`].
-    Transient,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum TrackKind {
-    #[default]
-    Pgs,
-    Text,
-    TextStyled,
-}
-
-impl TrackKind {
-    pub(crate) fn representations(self) -> &'static [RepresentationFormat] {
-        match self {
-            Self::Pgs => &[RepresentationFormat::Sup],
-            Self::Text => &[RepresentationFormat::Webvtt],
-            Self::TextStyled => &[RepresentationFormat::Webvtt, RepresentationFormat::Matroska],
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RepresentationFormat {
-    Sup,
-    Webvtt,
-    Matroska,
-}
-
-impl RepresentationFormat {
-    pub(crate) fn publication_name(self) -> &'static str {
-        match self {
-            Self::Sup => "sup",
-            Self::Webvtt => "webvtt",
-            Self::Matroska => "matroska",
-        }
-    }
-
-    pub(crate) fn from_publication_name(name: &str) -> Option<Self> {
-        match name {
-            "sup" => Some(Self::Sup),
-            "webvtt" => Some(Self::Webvtt),
-            "matroska" => Some(Self::Matroska),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RepresentationOrigin {
-    #[default]
-    Extracted,
-    Hydrated,
-}
-
-impl RepresentationFormat {
-    pub(crate) fn extension(self) -> &'static str {
-        match self {
-            Self::Sup => "sup",
-            Self::Webvtt => "vtt",
-            Self::Matroska => "mks",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RepresentationEntry {
-    pub(crate) format: RepresentationFormat,
-    #[serde(default)]
-    pub(crate) origin: RepresentationOrigin,
-    pub(crate) verdict: Verdict,
-    pub(crate) attempts: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sha256: Option<String>,
-    #[serde(default)]
-    pub(crate) bytes: u64,
-}
-
-impl RepresentationEntry {
-    pub(crate) fn settled(&self) -> bool {
-        settled_verdict(self.verdict, self.attempts)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct TrackEntry {
-    /// The track's subtitle ordinal — the `N` in `-map 0:s:N`, the same index
-    /// both consumers are asked for.
-    pub(crate) ordinal: i64,
-    #[serde(default)]
-    pub(crate) kind: TrackKind,
-    #[serde(default)]
-    pub(crate) representations: Vec<RepresentationEntry>,
-    pub(crate) verdict: Verdict,
-    /// Passes that have tried this track for this source identity.
-    pub(crate) attempts: u32,
-    /// The stored file's name, for a `kept` track.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) file: Option<String>,
-    /// The stored file's full sha256, for a `kept` track.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sha256: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Manifest {
-    pub(crate) version: u32,
-    pub(crate) file_id: i64,
-    /// The source identity the pass read: size and mtime for everyone,
-    /// `(dev, ino)` for the burn path.
-    pub(crate) source: SourceStamp,
-    /// The PGS subtitle ordinals the held-fd probe found on the file.
-    pub(crate) ordinals: Vec<i64>,
-    pub(crate) tracks: Vec<TrackEntry>,
-}
-
-/// Only the version, read first, so a manifest from a future layout is a miss
-/// by its version rather than by whatever field it renamed.
-#[derive(Deserialize)]
-struct VersionOnly {
-    version: u32,
-}
-
-/// Which identity a consumer holds the store to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Consumer {
-    /// `pgs_overlay::prepare_stage`: size + mtime, as its own generation key.
-    Overlay,
-    /// `subtitles::ensure_burn_file`: size + mtime + `(dev, ino)` of the file
-    /// the session holds open. Never ctime.
-    Burn,
-    /// The VTT-keyed whole-track sidecar, with the overlay's live stamp rule.
-    Vtt,
-}
-
-impl Consumer {
-    const ALL: [Self; 3] = [Self::Overlay, Self::Burn, Self::Vtt];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Overlay => "overlay",
-            Self::Burn => "burn",
-            Self::Vtt => "vtt",
-        }
-    }
-
-    fn index(self) -> usize {
-        self as usize
-    }
-}
-
-impl TrackEntry {
-    /// Nothing more to do for this track: `kept`, `empty` or `malformed`, or
-    /// `transient` with its attempts used.
-    pub(crate) fn settled(&self) -> bool {
-        if self.representations.is_empty() {
-            settled_verdict(self.verdict, self.attempts)
-        } else {
-            self.representations
-                .iter()
-                .all(RepresentationEntry::settled)
-        }
-    }
-
-    pub(crate) fn representation(
-        &self,
-        format: RepresentationFormat,
-    ) -> Option<RepresentationEntry> {
-        if let Some(representation) = self
-            .representations
-            .iter()
-            .find(|entry| entry.format == format)
-        {
-            return Some(representation.clone());
-        }
-        (self.kind == TrackKind::Pgs
-            && self.representations.is_empty()
-            && format == RepresentationFormat::Sup)
-            .then(|| RepresentationEntry {
-                format,
-                origin: RepresentationOrigin::Extracted,
-                verdict: self.verdict,
-                attempts: self.attempts,
-                file: self.file.clone(),
-                sha256: self.sha256.clone(),
-                bytes: 0,
-            })
-    }
-}
-
-fn settled_verdict(verdict: Verdict, attempts: u32) -> bool {
-    match verdict {
-        Verdict::Kept | Verdict::Empty | Verdict::Malformed => true,
-        Verdict::Transient => attempts >= TRANSIENT_ATTEMPTS,
-    }
-}
-
-/// Coverage is per eligible ordinal and comes only from a finished source
-/// extraction. A hydrated row can serve peers but cannot suppress a missing
-/// whole-track read for another ordinal.
-pub(crate) fn extracted_ordinal_covered(rows: &[SubtitleSourcePublication], ordinal: i64) -> bool {
-    rows.iter().any(|row| {
-        row.ordinal == ordinal
-            && row.origin == "extracted"
-            && match row.verdict.as_str() {
-                "kept" | "empty" | "malformed" => true,
-                "transient" => row.attempts >= i64::from(TRANSIENT_ATTEMPTS),
-                _ => false,
-            }
-    })
-}
-
-impl Manifest {
-    pub(crate) fn track(&self, ordinal: i64) -> Option<&TrackEntry> {
-        self.tracks.iter().find(|track| track.ordinal == ordinal)
-    }
-
-    /// Whether this manifest's source is the file `live` describes, by the
-    /// rule `consumer` holds it to.
-    pub(crate) fn source_matches(&self, live: &SourceStamp, consumer: Consumer) -> bool {
-        if self.source.size != live.size || self.source.mtime != live.mtime {
-            return false;
-        }
-        match consumer {
-            Consumer::Overlay | Consumer::Vtt => true,
-            // A platform with no `(dev, ino)` (the Windows port) falls back to
-            // size + mtime. Where the live file has one, the manifest must
-            // carry the same one: a manifest without it cannot vouch for the
-            // inode, and the burn path does not guess.
-            Consumer::Burn => match (live.dev, live.ino) {
-                (Some(dev), Some(ino)) => {
-                    self.source.dev == Some(dev) && self.source.ino == Some(ino)
-                }
-                _ => true,
-            },
-        }
-    }
-
-    /// Every probed track has a settled verdict: `kept`, `empty` or
-    /// `malformed`, or `transient` that has used its attempts.
-    #[cfg(test)]
-    pub(crate) fn latched(&self) -> bool {
-        self.ordinals
-            .iter()
-            .all(|ordinal| self.track(*ordinal).is_some_and(TrackEntry::settled))
-    }
-
-    /// The design's *current*: this build's version, this file, a source
-    /// that matches a live `fstat` by the consumer's rule, and a settled
-    /// verdict for every probed track.
-    #[cfg(test)]
-    pub(crate) fn is_current(&self, file_id: i64, live: &SourceStamp, consumer: Consumer) -> bool {
-        self.version == MANIFEST_VERSION
-            && self.file_id == file_id
-            && self.source_matches(live, consumer)
-            && self.latched()
-    }
-}
-
-/// Parse a manifest, or say why it is not one this build can use.
-pub(crate) fn parse_manifest(bytes: &[u8]) -> Result<Manifest, MissReason> {
-    let version: VersionOnly = serde_json::from_slice(bytes).map_err(|_| MissReason::Stale)?;
-    if version.version != MANIFEST_VERSION {
-        return Err(MissReason::Stale);
-    }
-    serde_json::from_slice(bytes).map_err(|_| MissReason::Stale)
-}
 
 /// What the stored-source consumers need from the background job queue:
 /// the foreground request a playback lookup files, the operator's queue
@@ -674,7 +272,7 @@ impl Live<'_> {
             #[cfg(test)]
             Self::Stamp(stamp) => return Some(stamp),
         };
-        Some(crate::fragment_index_cluster::source_stamp(&metadata))
+        Some(source_stamp(&metadata))
     }
 }
 
@@ -696,67 +294,6 @@ pub(crate) async fn enabled(store: &dyn plurx_core::store::Store) -> bool {
             tracing::debug!(%error, "reading the stored-subtitle switch; ignoring the store");
             false
         }
-    }
-}
-
-/// Why a lookup fell through to today's extraction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MissReason {
-    /// No directory, no manifest, no entry for this ordinal, or an entry
-    /// whose verdict left nothing to use (`malformed`, `transient`), or a
-    /// stored file that is gone by the time it is opened.
-    Absent,
-    /// A manifest exists and is not current: another source identity, another
-    /// format version, an unreadable document, or a latch still open.
-    Stale,
-    /// The switch is off.
-    Disabled,
-    /// A burn of an MPEG-TS source: the ride-along has no `-copyts`, and a
-    /// discontinuous transport stream was never shown to agree.
-    Mpegts,
-    /// The stored bytes do not hash to the manifest's sha256.
-    HashMismatch,
-    /// No directory, and this node holds no fragment index for the file's
-    /// current source: the pass that fills the store has never run here.
-    NeverIndexed,
-    /// No directory, and every fragment index this node holds for the file's
-    /// current source was built by another node — a location row for this
-    /// node whose `built_by_node_id` is a peer. The node hydrated the index,
-    /// so the pass that keeps PGS tracks never ran here (§6.6).
-    HydratedOnly,
-    /// The overlay asked about a track the store holds as `empty`. The burn
-    /// path can answer "nothing to burn" from that; the overlay cannot, so it
-    /// demuxes the source as before and the lookup is a fall-through.
-    EmptyForOverlay,
-}
-
-impl MissReason {
-    const ALL: [Self; 8] = [
-        Self::Absent,
-        Self::Stale,
-        Self::Disabled,
-        Self::Mpegts,
-        Self::HashMismatch,
-        Self::NeverIndexed,
-        Self::HydratedOnly,
-        Self::EmptyForOverlay,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Absent => "absent",
-            Self::Stale => "stale",
-            Self::Disabled => "disabled",
-            Self::Mpegts => "mpegts",
-            Self::HashMismatch => "hash_mismatch",
-            Self::NeverIndexed => "never_indexed",
-            Self::HydratedOnly => "hydrated_only",
-            Self::EmptyForOverlay => "empty_track",
-        }
-    }
-
-    fn index(self) -> usize {
-        self as usize
     }
 }
 
@@ -917,7 +454,7 @@ pub(crate) async fn hydrate_from_peers(
     let Ok(metadata) = plurx_core::media_io::fstat(&attested.handle) else {
         return false;
     };
-    let bound = crate::fragment_index_cluster::source_stamp(&metadata);
+    let bound = source_stamp(&metadata);
     if bound.size != file.size as u64 || bound.mtime != file.mtime {
         return false;
     }
@@ -1216,11 +753,11 @@ async fn hydration_source_still_bound(
 ) -> bool {
     let held_after = plurx_core::media_io::fstat(held)
         .ok()
-        .map(|metadata| crate::fragment_index_cluster::source_stamp(&metadata));
+        .map(|metadata| source_stamp(&metadata));
     let path_after = tokio::fs::metadata(path)
         .await
         .ok()
-        .map(|metadata| crate::fragment_index_cluster::source_stamp(&metadata));
+        .map(|metadata| source_stamp(&metadata));
     held_after == Some(bound) && path_after == Some(bound)
 }
 
@@ -1416,11 +953,6 @@ pub(crate) async fn record_access(dir: &Path) {
     crate::pgs_overlay::record_access(dir).await;
 }
 
-enum Opened {
-    Verified(std::fs::File),
-    Miss(MissReason),
-}
-
 /// Open a kept track and verify its bytes against the manifest's sha256.
 ///
 /// The handle returned is the one that was hashed, rewound to its start, so
@@ -1597,75 +1129,6 @@ async fn finish_open(kept: &KeptTrack, opened: Opened) -> Option<std::fs::File> 
             None
         }
     }
-}
-
-fn open_and_hash(path: &Path, expected: &str, copy_to: Option<(&Path, u64)>) -> Opened {
-    use std::io::{Read, Seek, Write};
-
-    let mut file = match plurx_core::fs_secure::open_read_nofollow_blocking(path) {
-        Ok(file) => file,
-        // Swept or republished between the manifest read and this open, or
-        // never there: a miss either way, never an error.
-        Err(_) => return Opened::Miss(MissReason::Absent),
-    };
-    let Ok(metadata) = file.metadata() else {
-        return Opened::Miss(MissReason::Absent);
-    };
-    // A stored track that is not a bounded, non-empty regular file cannot be
-    // the bytes the manifest hashed.
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_TRACK_BYTES {
-        return Opened::Miss(MissReason::HashMismatch);
-    }
-    let copy_limit = copy_to
-        .map(|(_, limit)| limit)
-        .unwrap_or(MAX_TRACK_BYTES)
-        .min(MAX_TRACK_BYTES);
-    if metadata.len() > copy_limit {
-        return Opened::Miss(MissReason::HashMismatch);
-    }
-    let mut copy = match copy_to {
-        Some((target, _)) => match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(target)
-        {
-            Ok(copy) => Some(copy),
-            Err(_) => return Opened::Miss(MissReason::Absent),
-        },
-        None => None,
-    };
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0_u8; 256 * 1024];
-    let mut total = 0_u64;
-    loop {
-        let read = match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(_) => return Opened::Miss(MissReason::Absent),
-        };
-        total = total.saturating_add(read as u64);
-        if total > copy_limit {
-            return Opened::Miss(MissReason::HashMismatch);
-        }
-        hash.update(&buffer[..read]);
-        if let Some(copy) = copy.as_mut() {
-            if copy.write_all(&buffer[..read]).is_err() {
-                return Opened::Miss(MissReason::Absent);
-            }
-        }
-    }
-    if hex::encode(hash.finalize()) != expected {
-        return Opened::Miss(MissReason::HashMismatch);
-    }
-    if let Some(copy) = copy.as_mut() {
-        if copy.flush().is_err() {
-            return Opened::Miss(MissReason::Absent);
-        }
-    }
-    if file.rewind().is_err() {
-        return Opened::Miss(MissReason::Absent);
-    }
-    Opened::Verified(file)
 }
 
 // ---------------------------------------------------------------------------
@@ -2001,40 +1464,6 @@ async fn list_file_dirs(root: &Path) -> std::io::Result<Vec<i64>> {
     Ok(ids)
 }
 
-pub(crate) async fn read_manifest(dir: &Path) -> Option<Manifest> {
-    let bytes =
-        plurx_core::fs_secure::read_bounded_regular(&dir.join(MANIFEST_NAME), MAX_MANIFEST_BYTES)
-            .await
-            .ok()?;
-    parse_manifest(&bytes).ok()
-}
-
-async fn write_manifest_atomic(dir: &Path, manifest: &Manifest) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-
-    let bytes = serde_json::to_vec(manifest).map_err(std::io::Error::other)?;
-    let temporary = dir.join(format!(
-        ".{MANIFEST_NAME}.{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let result = async {
-        let mut staged = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .await?;
-        staged.write_all(&bytes).await?;
-        staged.sync_all().await?;
-        drop(staged);
-        tokio::fs::rename(&temporary, dir.join(MANIFEST_NAME)).await
-    }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(temporary).await;
-    }
-    result
-}
-
 /// Remove `.sup` files the manifest does not name and that are older than
 /// the abandonment grace — never a young one, which may be a publish between
 /// its rename and its manifest swap. Returns how many went.
@@ -2306,7 +1735,8 @@ pub(crate) mod testing {
     /// Store `bytes` as `ordinal`'s kept track and return its entry.
     pub(crate) fn kept(dir: &Path, ordinal: i64, bytes: &[u8]) -> TrackEntry {
         let sha256 = hex::encode(Sha256::digest(bytes));
-        let name = sup_file_name(ordinal, &sha256).expect("valid name");
+        let name = representation_file_name(ordinal, RepresentationFormat::Sup, &sha256)
+            .expect("valid name");
         std::fs::create_dir_all(dir).expect("store directory");
         std::fs::write(dir.join(&name), bytes).expect("stored track");
         TrackEntry {
@@ -2334,7 +1764,7 @@ pub(crate) mod testing {
 
     /// The live stamp of a real file, as a consumer would take it.
     pub(crate) fn stamp_of(path: &Path) -> SourceStamp {
-        crate::fragment_index_cluster::source_stamp(&std::fs::metadata(path).expect("source"))
+        source_stamp(&std::fs::metadata(path).expect("source"))
     }
 
     pub(crate) fn write_manifest(
@@ -2651,7 +2081,12 @@ impl crate::playback_cache::CacheOwner for SubtitleCacheOwner {
         let Some((parent, name)) = binding else {
             return Ok(false);
         };
-        crate::subtitles::evict_playback_sidecar(&candidate.path, &parent, &name).await
+        plurxd_media::subtitle_sidecars::flights::evict_playback_sidecar(
+            &candidate.path,
+            &parent,
+            &name,
+        )
+        .await
     }
 }
 
@@ -2695,37 +2130,6 @@ mod tests {
             bytes: if verdict == "kept" { 12 } else { 0 },
             published_at_ms: 1,
         }
-    }
-
-    #[test]
-    fn old_pgs_only_manifest_does_not_count_as_text_coverage() {
-        let mut pgs = publication(0, "extracted", "kept", 1);
-        pgs.kind = "pgs".into();
-        pgs.format = "sup".into();
-        assert!(extracted_ordinal_covered(&[pgs.clone()], 0));
-        assert!(!extracted_ordinal_covered(&[pgs], 1));
-        assert!(!extracted_ordinal_covered(
-            &[publication(1, "hydrated", "kept", 1)],
-            1
-        ));
-    }
-
-    #[test]
-    fn malformed_empty_and_exhausted_transient_verdicts_take_their_documented_paths() {
-        for verdict in ["malformed", "empty"] {
-            assert!(extracted_ordinal_covered(
-                &[publication(2, "extracted", verdict, 1)],
-                2
-            ));
-        }
-        assert!(!extracted_ordinal_covered(
-            &[publication(2, "extracted", "transient", 2)],
-            2
-        ));
-        assert!(extracted_ordinal_covered(
-            &[publication(2, "extracted", "transient", 3)],
-            2
-        ));
     }
 
     #[tokio::test]
@@ -2782,7 +2186,7 @@ mod tests {
         let path = base.path().join("source.mkv");
         std::fs::write(&path, b"first").expect("first");
         let held = std::fs::File::open(&path).expect("held source");
-        let bound = crate::fragment_index_cluster::source_stamp(&held.metadata().expect("fstat"));
+        let bound = source_stamp(&held.metadata().expect("fstat"));
         assert!(hydration_source_still_bound(&held, &path, bound).await);
         let replacement = base.path().join("replacement.mkv");
         std::fs::write(&replacement, b"first").expect("replacement");
@@ -3210,48 +2614,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn legacy_pgs_manifest_reads_unchanged() {
-        let json = r#"{"version":1,"file_id":7,"source":{"size":10,"mtime":20,"dev":null,"ino":null},"ordinals":[0],"tracks":[{"ordinal":0,"verdict":"empty","attempts":1}]}"#;
-        let manifest = parse_manifest(json.as_bytes()).expect("legacy manifest");
-        let track = manifest.track(0).expect("PGS track");
-        assert_eq!(track.kind, TrackKind::Pgs);
-        assert!(track.representations.is_empty());
-        assert_eq!(
-            track
-                .representation(RepresentationFormat::Sup)
-                .expect("legacy sup")
-                .verdict,
-            Verdict::Empty
-        );
-    }
-
-    #[test]
-    fn text_entry_misses_for_legacy_reader() {
-        // A pre-M1 reader ignores the new fields and can only open the
-        // legacy `.sup` name. A text entry carries no such name.
-        let entry = TrackEntry {
-            ordinal: 1,
-            kind: TrackKind::Text,
-            representations: vec![RepresentationEntry {
-                format: RepresentationFormat::Webvtt,
-                origin: RepresentationOrigin::Extracted,
-                verdict: Verdict::Kept,
-                attempts: 1,
-                file: Some("s1-0123456789abcdef.vtt".into()),
-                sha256: Some("0".repeat(64)),
-                bytes: 8,
-            }],
-            verdict: Verdict::Kept,
-            attempts: 1,
-            file: None,
-            sha256: None,
-        };
-        let legacy: serde_json::Value = serde_json::to_value(&entry).expect("serialize");
-        assert!(legacy.get("file").is_none());
-        assert!(entry.representation(RepresentationFormat::Sup).is_none());
-    }
-
     #[tokio::test]
     async fn partial_styled_vtt_kept_mks_malformed_serves_vtt_not_burn() {
         let base = crate::test_tempdir().expect("store");
@@ -3347,130 +2709,6 @@ mod tests {
             dev,
             ino,
         }
-    }
-
-    #[test]
-    fn a_manifest_round_trips_and_an_unknown_version_is_a_miss() {
-        let manifest = Manifest {
-            version: MANIFEST_VERSION,
-            file_id: 42,
-            source: stamp(10, 20, Some(1), Some(2)),
-            ordinals: vec![0, 3],
-            tracks: vec![
-                TrackEntry {
-                    ordinal: 0,
-                    kind: TrackKind::Pgs,
-                    representations: Vec::new(),
-                    verdict: Verdict::Kept,
-                    attempts: 1,
-                    file: Some(sup_file_name(0, &"a".repeat(64)).expect("name")),
-                    sha256: Some("a".repeat(64)),
-                },
-                settled(3, Verdict::Empty),
-            ],
-        };
-        let bytes = serde_json::to_vec(&manifest).expect("encode");
-        assert_eq!(parse_manifest(&bytes), Ok(manifest.clone()));
-        let text = String::from_utf8(bytes).expect("utf8");
-        assert!(text.contains("\"verdict\":\"kept\""), "{text}");
-        assert!(
-            text.contains("\"file\":\"s0-aaaaaaaaaaaaaaaa.sup\""),
-            "{text}"
-        );
-
-        // A future layout is a miss by its version, whatever else it changed.
-        let future = serde_json::json!({"version": MANIFEST_VERSION + 1, "entirely": "different"});
-        assert_eq!(
-            parse_manifest(future.to_string().as_bytes()),
-            Err(MissReason::Stale)
-        );
-        let mut older = serde_json::to_value(&manifest).expect("value");
-        older["version"] = serde_json::json!(0);
-        assert_eq!(
-            parse_manifest(older.to_string().as_bytes()),
-            Err(MissReason::Stale)
-        );
-        assert_eq!(parse_manifest(b"{"), Err(MissReason::Stale));
-        assert_eq!(parse_manifest(b""), Err(MissReason::Stale));
-    }
-
-    #[test]
-    fn current_needs_the_source_and_a_settled_verdict_for_every_probed_track() {
-        let live = stamp(10, 20, Some(1), Some(2));
-        let mut manifest = Manifest {
-            version: MANIFEST_VERSION,
-            file_id: 42,
-            source: live,
-            ordinals: vec![0, 1, 2],
-            tracks: vec![
-                settled(0, Verdict::Empty),
-                settled(1, Verdict::Malformed),
-                TrackEntry {
-                    attempts: TRANSIENT_ATTEMPTS - 1,
-                    ..settled(2, Verdict::Transient)
-                },
-            ],
-        };
-        assert!(
-            !manifest.is_current(42, &live, Consumer::Overlay),
-            "a transient track with attempts left holds the latch open"
-        );
-        manifest.tracks[2].attempts = TRANSIENT_ATTEMPTS;
-        assert!(manifest.is_current(42, &live, Consumer::Overlay));
-        assert!(manifest.is_current(42, &live, Consumer::Burn));
-
-        assert!(
-            !manifest.is_current(43, &live, Consumer::Overlay),
-            "another file"
-        );
-        let mut missing = manifest.clone();
-        missing.tracks.pop();
-        assert!(
-            !missing.is_current(42, &live, Consumer::Overlay),
-            "a probed track with no verdict is not settled"
-        );
-        let mut versioned = manifest.clone();
-        versioned.version += 1;
-        assert!(!versioned.is_current(42, &live, Consumer::Overlay));
-
-        for moved in [
-            stamp(11, 20, Some(1), Some(2)),
-            stamp(10, 21, Some(1), Some(2)),
-        ] {
-            assert!(!manifest.is_current(42, &moved, Consumer::Overlay));
-            assert!(!manifest.is_current(42, &moved, Consumer::Burn));
-        }
-    }
-
-    /// The burn path holds the inode, the overlay does not — and neither
-    /// looks at ctime, which a hardlink or `chmod` moves without touching a
-    /// byte.
-    #[test]
-    fn an_inode_change_is_stale_for_burn_but_current_for_the_overlay() {
-        let manifest = Manifest {
-            version: MANIFEST_VERSION,
-            file_id: 42,
-            source: stamp(10, 20, Some(1), Some(2)),
-            ordinals: vec![0],
-            tracks: vec![settled(0, Verdict::Empty)],
-        };
-        for replaced in [
-            stamp(10, 20, Some(1), Some(3)),
-            stamp(10, 20, Some(9), Some(2)),
-        ] {
-            assert!(manifest.is_current(42, &replaced, Consumer::Overlay));
-            assert!(!manifest.is_current(42, &replaced, Consumer::Burn));
-        }
-        // A platform with no inode identity falls back to size + mtime.
-        assert!(manifest.is_current(42, &stamp(10, 20, None, None), Consumer::Burn));
-        // A manifest that cannot vouch for the inode is not taken on trust
-        // by the burn path where the live file has one.
-        let unvouched = Manifest {
-            source: stamp(10, 20, None, None),
-            ..manifest.clone()
-        };
-        assert!(!unvouched.is_current(42, &stamp(10, 20, Some(1), Some(2)), Consumer::Burn));
-        assert!(unvouched.is_current(42, &stamp(10, 20, Some(1), Some(2)), Consumer::Overlay));
     }
 
     #[tokio::test]

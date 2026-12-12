@@ -1,11 +1,22 @@
 //! Split-track projection for an already-authored rolling copy.
 
-use plurx_core::fmp4::{self, Init};
+use plurx_core::fmp4::{self, Init, SegmentCounts};
 use plurx_core::transcode::CopyVideoOptions;
 
+#[cfg(unix)]
+mod picture_clock;
 mod presentation;
+mod split;
 
-pub use presentation::{init_object_name, is_init_object, RollingHlsLayout};
+#[cfg(unix)]
+pub use picture_clock::{
+    CopyPicturePipe, NativeCraResume, RollingCopySourceClock, COPY_PICTURE_LIMIT,
+};
+pub use presentation::{init_object_name, is_init_object, Hdr10Discontinuities, RollingHlsLayout};
+pub use split::{
+    NativeSplitAuthor, NativeSplitInitIds, NativeSplitSegment, RollingSplitAuthor,
+    RollingSplitVideoFacts,
+};
 
 pub fn selected_split_eac3_channels(
     delivery: &plurx_core::playback::audio::AudioDelivery,
@@ -215,4 +226,32 @@ pub fn rolling_copy_video_options(
     } else {
         options
     }
+}
+
+/// The end-of-session line `scripts/perf-report` greps.
+///
+/// One line, one session, every number the cut policy produced — including the
+/// ones that are bad news. A ceiling cut still costs the leading picture, and
+/// a residual nobody counts is a residual nobody fixes.
+pub fn summary(counts: &SegmentCounts) -> String {
+    format!(
+        "copy segmenter: segments {} · clean cuts {} · ceiling cuts {} · \
+         fragments {} · unparseable {} · repaired joins {}",
+        counts.segments,
+        counts.clean_cuts,
+        counts.ceiling_cuts,
+        counts.fragments,
+        counts.unparseable,
+        counts.tfdt_adjustments,
+    )
+}
+
+/// Whether the segmenter can be attempted for a source at all.
+///
+/// The classifier reads HEVC and H.264 keyframes; anything else would be
+/// `Unparseable` on every fragment, which works (nothing is ever cut in front
+/// of an unparseable fragment) but would spend every session running the byte
+/// ceiling. Better to not start.
+pub fn supports(video_codec: Option<&str>) -> bool {
+    matches!(video_codec, Some("hevc" | "h265" | "h264" | "avc"))
 }

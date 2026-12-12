@@ -646,7 +646,7 @@ impl AcceptedDriverRegistry {
         {
             return Err(());
         }
-        let now = crate::media_sessions::unix_ms();
+        let now = plurxd_playback::playback_control::unix_ms();
         let remaining = request.deadline_unix_ms.saturating_sub(now);
         if !(1..=315_000).contains(&remaining) {
             return Err(());
