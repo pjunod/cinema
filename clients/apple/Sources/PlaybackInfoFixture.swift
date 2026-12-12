@@ -38,6 +38,9 @@ enum PlaybackInfoFixture: String, CaseIterable {
     case starting
     case buffering
     case failed
+    /// A transcode whose last status poll failed: the server's readings are
+    /// its last answer, with their age, and Data availability says why.
+    case staleStatus = "stale-status"
 
     static var requested: PlaybackInfoFixture? {
         argument("-playback-info-fixture").flatMap(PlaybackInfoFixture.init(rawValue:))
@@ -62,7 +65,7 @@ enum PlaybackInfoFixture: String, CaseIterable {
         switch self {
         case .directPlay: return .directPlay
         case .directStream, .failed: return .directStream
-        case .transcode, .starting, .buffering: return .transcode
+        case .transcode, .starting, .buffering, .staleStatus: return .transcode
         case .cachedTranscode: return .cachedTranscode
         case .live, .liveNoReception: return .liveTv
         case .offline: return .offline
@@ -116,7 +119,7 @@ enum PlaybackInfoFixture: String, CaseIterable {
                               container: V(value: "fmp4", basis: .planned),
                               video: .init(action: V(value: "copy", basis: .planned)),
                               audio: .init(action: V(value: "copy", basis: .planned), sourceIndex: V(value: 1, basis: .planned)))
-        case .transcode, .cachedTranscode:
+        case .transcode, .cachedTranscode, .staleStatus:
             let basis: SentStream.Basis = self == .cachedTranscode ? .sampled : .planned
             return SentStream(session: .init(kind: "hls", id: "s-7f2c"), packaging: V(value: "hls", basis: basis),
                               container: V(value: "fmp4", basis: basis),
@@ -210,6 +213,10 @@ enum PlaybackInfoFixture: String, CaseIterable {
             all = all.filter { !["observed_rate", "stream_rate", "transferred", "requests"].contains($0.key) }
             all["transport"] = Self.r("Downloaded file · Apple AVPlayer")
         }
+        if self == .staleStatus {
+            for id in PlayerPlaybackInfoSource.statusReadings { all[id]?.ageSeconds = 14 }
+            all.removeValue(forKey: "status_age")
+        }
         if self == .starting {
             return all.filter { ["method", "reason", "build", "transport", "player_state", "source_resolution",
                                  "source_video", "source_audio", "container", "source_bitrate"].contains($0.key) }
@@ -221,6 +228,9 @@ enum PlaybackInfoFixture: String, CaseIterable {
     var snapshot: PlaybackInfoSnapshot {
         var absences = [String: PlaybackInfoAbsence]()
         if self == .liveNoReception { absences["reception"] = .unsupported("this tuner reports no signal data") }
+        if self == .staleStatus {
+            absences["server_status"] = .failed("the server's status request failed; the values shown are its last answer")
+        }
         return PlaybackInfoSnapshot(kind: kind, title: title, state: state,
                                     method: MarqueePlaybackMethod.classify(methodLabel),
                                     readings: readings, absences: absences, source: source, sent: sent)

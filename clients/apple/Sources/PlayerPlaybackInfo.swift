@@ -1,5 +1,37 @@
 import SwiftUI
 
+/// The HLS status poll as the Playback info panel sees it (design §2.7). A
+/// failed poll keeps the last sample for this session, now stale, so the
+/// panel can show it with its age and say the request failed; a success
+/// replaces it, and a different session starts from nothing. Playback's own
+/// recovery reads `PlayerController.sessionStatus` and is unaffected.
+struct PanelStatusPoll {
+    let sessionId: String
+    /// The last successful response for `sessionId`.
+    var sample: PlaybackSessionStatus?
+    var sampledAt: Date?
+    /// The latest poll failed.
+    var failed = false
+
+    static func next(_ current: PanelStatusPoll?, session: String, status: PlaybackSessionStatus?,
+                     now: Date) -> PanelStatusPoll {
+        if let status {
+            return PanelStatusPoll(sessionId: session, sample: status, sampledAt: now, failed: false)
+        }
+        var poll = current?.sessionId == session ? current! : PanelStatusPoll(sessionId: session)
+        poll.failed = true
+        return poll
+    }
+
+    /// The incumbent's state when a prepared switch is undone.
+    static func restored(session: String?, latest: PlaybackSessionStatus?, lastSample: PlaybackSessionStatus?,
+                         sampledAt: Date?) -> PanelStatusPoll? {
+        guard let session, lastSample != nil || latest != nil else { return nil }
+        return PanelStatusPoll(sessionId: session, sample: latest ?? lastSample,
+                               sampledAt: sampledAt, failed: latest == nil)
+    }
+}
+
 /// Adapts the attached on-demand player into the page model's snapshot. It
 /// reads what the player and the server report and never computes a stand-in:
 /// a reading this client does not have is absent (design §2.7).
@@ -31,7 +63,7 @@ struct PlayerPlaybackInfoSource {
             return SentStreamKey(kind: "direct_file", id: String(decision.fileId)).accept(decision.sentStream)
         case .directStream, .transcode, .cachedTranscode:
             guard let session = controller.currentSessionId,
-                  let status = controller.sessionStatus, status.id == session else { return nil }
+                  let status = polledStatus, status.id == session else { return nil }
             return SentStreamKey(kind: "hls", id: session, audioSourceIndex: controller.selectedAudio)
                 .accept(status.sentStream)
         case .liveTv, .offline:
@@ -56,9 +88,15 @@ struct PlayerPlaybackInfoSource {
         for field in PlaybackInfoModel.offered(kind) {
             if let reading = reading(field.id) { readings[field.id] = reading }
         }
+        // Apple plays only HLS sessions and direct files (a remux decision
+        // opens an HLS copy session), so there is no progressive status to
+        // miss. A failed status poll is the one reason listed for the server's
+        // readings, with or without an older sample on screen.
         var absences = [String: PlaybackInfoAbsence]()
-        if kind.hasServerSession, controller.currentSessionId == nil, kind == .directStream {
-            absences["sent_stream"] = .unsupported("this progressive stream's status is not read by this player")
+        if kind.hasServerSession, let poll = currentPoll, poll.failed {
+            absences["server_status"] = .failed(poll.sample == nil
+                ? "the server's status request failed"
+                : "the server's status request failed; the values shown are its last answer")
         }
         let decisionSource = controller.decision?.source
         let track = selectedAudioTrack
@@ -80,19 +118,52 @@ struct PlayerPlaybackInfoSource {
 
     // MARK: - Readings
 
+    /// The panel's view of the poll, only for the session being played; a
+    /// late answer for an earlier session is ignored.
+    private var currentPoll: PanelStatusPoll? {
+        guard let poll = controller.panelStatusPoll, poll.sessionId == controller.currentSessionId else { return nil }
+        return poll
+    }
+
+    /// The last status sample for this session, fresh or stale.
+    private var polledStatus: PlaybackSessionStatus? {
+        currentPoll?.sample.flatMap { $0.id == controller.currentSessionId ? $0 : nil }
+    }
+
+    /// The sample's age: from the moment a poll fails (stale), else once it
+    /// is older than its refresh interval.
     private var statusAge: Int? {
-        guard let ms = controller.sessionStatusAgeMs, ms > 10_000 else { return nil }
-        return ms / 1_000
+        guard let poll = currentPoll, poll.sample != nil, let sampledAt = poll.sampledAt else { return nil }
+        let seconds = max(0, Int(now.timeIntervalSince(sampledAt)))
+        if poll.failed { return seconds }
+        return seconds > 10 ? seconds : nil
     }
 
     private var producerCompleted: Bool {
-        ["completed", "complete", "done", "finished"].contains(controller.sessionStatus?.producerState?.lowercased() ?? "")
+        ["completed", "complete", "done", "finished"].contains(polledStatus?.producerState?.lowercased() ?? "")
+    }
+
+    /// Readings built from the server's status sample. Once a poll fails they
+    /// show that sample with its age, so a memory never reads as a measurement.
+    static let statusReadings: Set<String> = [
+        "ahead_bytes", "delivered", "delivery_idle", "delivery_rate", "dv_refit", "encode_speed", "encoder",
+        "fetch_reserve", "fetched_end", "http_wait", "last_request", "later_ready", "pacing", "playlist",
+        "produced", "producer_state", "production_actual", "production_target", "published_end",
+        "ready_anchor", "ready_end", "request_idle", "server_ready", "status", "suspend_count",
+    ]
+
+    func reading(_ id: String) -> PlaybackInfoReading? {
+        guard var reading = freshReading(id) else { return nil }
+        if Self.statusReadings.contains(id), currentPoll?.failed == true, !reading.final, reading.ageSeconds == nil {
+            reading.ageSeconds = statusAge
+        }
+        return reading
     }
 
     // swiftlint:disable:next cyclomatic_complexity function_body_length
-    func reading(_ id: String) -> PlaybackInfoReading? {
+    private func freshReading(_ id: String) -> PlaybackInfoReading? {
         let snapshot = controller.currentDiagnosticSnapshot
-        let status = controller.sessionStatus.flatMap { $0.id == controller.currentSessionId ? $0 : nil }
+        let status = polledStatus
         let source = controller.decision?.source
         switch id {
         case "method":
@@ -232,7 +303,8 @@ struct PlayerPlaybackInfoSource {
         case "delivery_idle":
             return status?.deliveredIdleMs.map { PlaybackInfoReading(value: "\($0) ms") }
         case "status_age":
-            return controller.sessionStatusAgeMs.map { PlaybackInfoReading(value: "\($0) ms") }
+            guard polledStatus != nil, let sampledAt = currentPoll?.sampledAt else { return nil }
+            return PlaybackInfoReading(value: "\(max(0, Int(now.timeIntervalSince(sampledAt) * 1_000))) ms")
         case "started_in":
             return controller.lastTTFFMs.map { PlaybackInfoReading(value: String(format: "%.1f s", Double($0) / 1_000)) }
         case "status":

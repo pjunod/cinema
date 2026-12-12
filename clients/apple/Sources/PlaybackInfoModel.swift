@@ -608,7 +608,12 @@ enum PlaybackInfoModel {
 
         // Live TV (§2.5)
         var liveGroups = [PlaybackInfoGroup]()
-        if let edge = row("live_edge") { liveGroups.append(PlaybackInfoGroup(id: "live.edge", title: "Live edge", rows: [edge])) }
+        // Seekable end minus position: the distance to the newest media, not
+        // the broadcast delay, which no one measures (web and Android say the same).
+        if let edge = row("live_edge", label: "Behind the live edge",
+                          note: "Distance to the newest media. Broadcast delay is unknown.") {
+            liveGroups.append(PlaybackInfoGroup(id: "live.edge", title: "Live edge", rows: [edge]))
+        }
         let reception = [row("reception_strength"), row("reception_quality"), row("reception_symbol_quality")].compactMap { $0 }
         if !reception.isEmpty { liveGroups.append(PlaybackInfoGroup(id: "live.reception", title: "Reception", rows: reception)) }
         content[.live] = liveGroups
@@ -638,7 +643,11 @@ enum PlaybackInfoModel {
             availability.append(.init(id: "reception", label: "Reception",
                                       reason: snapshot.absences["reception"]?.reason ?? "this tuner reports no signal data"))
         }
-        if snapshot.sentExpected, snapshot.sent == nil, !snapshot.state.isStarting {
+        // A failed status poll is one reason for every server reading, the
+        // missing Sent column included.
+        if let reason = snapshot.absences["server_status"]?.reason {
+            availability.append(.init(id: "server_status", label: "Server status", reason: reason))
+        } else if snapshot.sentExpected, snapshot.sent == nil, !snapshot.state.isStarting {
             availability.append(.init(id: "sent_stream", label: "Sent",
                                       reason: snapshot.absences["sent_stream"]?.reason ?? "the server has not described this session"))
         }
@@ -712,7 +721,7 @@ enum PlaybackInfoModel {
                                             symbol: buffering ? "exclamationmark.triangle.fill" : nil))
         }
         if kind == .liveTv, !liveGroups.isEmpty {
-            let line = [reading("live_edge").map { "\($0.value) behind live" },
+            let line = [reading("live_edge").map { "\($0.value) behind the live edge" },
                         reading("reception_quality").map { "quality \($0.value)" }].compactMap { $0 }.joined(separator: " · ")
             topics.append(PlaybackInfoTopic(page: .live, title: "Live edge and reception", line: line.isEmpty ? nil : line))
         }

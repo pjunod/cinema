@@ -395,4 +395,77 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertTrue(document.availability.contains { $0.id == "reception" })
         XCTAssertFalse(drawnRows(document).contains { $0.value == "Not reported" || $0.value == "Unavailable" })
     }
+
+    func testTheLiveEdgeRowSaysWhatItMeasures() {
+        let document = PlaybackInfoModel.build(snapshot(.liveTv, readings: ["live_edge"]))
+        let row = document.groups(.live).flatMap(\.rows).first { $0.id == "live_edge" }
+        XCTAssertEqual(row?.label, "Behind the live edge")
+        XCTAssertEqual(row?.note, "Distance to the newest media. Broadcast delay is unknown.")
+    }
+
+    // MARK: Failed status polls (§2.7), through the production adapter
+
+    private func status(_ session: String, producer: String = "running") throws -> PlaybackSessionStatus {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let wire = #"{"id":"\#(session)","producer_state":"\#(producer)","delivered_bytes":1000}"#
+        return try decoder.decode(PlaybackSessionStatus.self, from: Data(wire.utf8))
+    }
+
+    func testAFailedStatusPollShowsTheLastSampleStaleWithOneReason() throws {
+        let controller = PlayerController()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        func source(at seconds: TimeInterval) -> PlayerPlaybackInfoSource {
+            PlayerPlaybackInfoSource(controller: controller, title: "T", openedAt: t0, now: t0.addingTimeInterval(seconds))
+        }
+        controller.attachSessionForTesting("s1")
+
+        // A fresh sample: drawn without an age, nothing listed.
+        controller.publishStatusPollForTesting(try status("s1"), session: "s1", now: t0)
+        XCTAssertNotNil(source(at: 2).reading("status"))
+        XCTAssertNil(source(at: 2).reading("status")?.ageSeconds)
+        XCTAssertNil(source(at: 2).snapshot().absences["server_status"])
+
+        // The poll fails: playback's status clears as before, the panel keeps
+        // the sample, stale with its age at once, and lists one reason.
+        controller.publishStatusPollForTesting(nil, session: "s1", now: t0.addingTimeInterval(4))
+        XCTAssertNil(controller.sessionStatus, "playback's own reading is unchanged")
+        XCTAssertEqual(source(at: 5).reading("status")?.ageSeconds, 5)
+        XCTAssertEqual(source(at: 5).reading("delivered")?.ageSeconds, 5)
+        let failed = PlaybackInfoModel.build(source(at: 5).snapshot())
+        XCTAssertEqual(failed.availability.filter { $0.id == "server_status" }.count, 1)
+        XCTAssertFalse(failed.availability.contains { $0.id == "sent_stream" }, "one reason, not one per reading")
+        XCTAssertTrue(failed.availability.first { $0.id == "server_status" }?.reason.contains("last answer") == true)
+
+        // The next success clears it.
+        controller.publishStatusPollForTesting(try status("s1"), session: "s1", now: t0.addingTimeInterval(6))
+        XCTAssertNil(source(at: 7).reading("status")?.ageSeconds)
+        XCTAssertNil(source(at: 7).snapshot().absences["server_status"])
+
+        // A new session starts from nothing; a late answer for the old one is ignored.
+        controller.attachSessionForTesting("s2")
+        XCTAssertNil(controller.panelStatusPoll)
+        controller.publishStatusPollForTesting(try status("s1"), session: "s1", now: t0.addingTimeInterval(8))
+        XCTAssertNil(controller.panelStatusPoll)
+        XCTAssertNil(source(at: 8).reading("status"))
+
+        // A failure with no sample: the reason alone, no rows.
+        controller.publishStatusPollForTesting(nil, session: "s2", now: t0.addingTimeInterval(9))
+        XCTAssertNil(source(at: 9).reading("status"))
+        XCTAssertEqual(source(at: 9).snapshot().absences["server_status"], .failed("the server's status request failed"))
+    }
+
+    func testThePanelPollTransitions() throws {
+        let t0 = Date(timeIntervalSince1970: 0)
+        let ok = PanelStatusPoll.next(nil, session: "a", status: try status("a"), now: t0)
+        XCTAssertFalse(ok.failed)
+        let stale = PanelStatusPoll.next(ok, session: "a", status: nil, now: t0.addingTimeInterval(2))
+        XCTAssertTrue(stale.failed)
+        XCTAssertEqual(stale.sampledAt, t0, "a failure keeps the sample's own time")
+        XCTAssertNotNil(stale.sample)
+        let other = PanelStatusPoll.next(stale, session: "b", status: nil, now: t0.addingTimeInterval(3))
+        XCTAssertNil(other.sample, "another session never inherits a sample")
+        XCTAssertNil(PanelStatusPoll.restored(session: "a", latest: nil, lastSample: nil, sampledAt: nil))
+        XCTAssertEqual(PanelStatusPoll.restored(session: "a", latest: nil, lastSample: try status("a"), sampledAt: t0)?.failed, true)
+    }
 }
