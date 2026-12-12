@@ -291,7 +291,9 @@ test deliberately_skipped ... ignored
                          proof.selected_preflight_projection(previous))
         wal = proof.job_body(current, 'cluster_wal', 'cluster_daemon')
         daemon = proof.job_body(current, 'cluster_daemon', 'web_layout')
+        covered = daemon.split(b'Run real-daemon contracts with coverage', 1)[1]
         for job, original, altered in (
+            (covered, b'RUST_MIN_STACK: "8388608"', b'RUST_MIN_STACK: "8388609"'),
             (wal, b'export TMPDIR="$wal_scratch"', b'export TMPDIR=/tmp'),
             (daemon, b'timeout-minutes: 75', b'timeout-minutes: 76'),
         ):
