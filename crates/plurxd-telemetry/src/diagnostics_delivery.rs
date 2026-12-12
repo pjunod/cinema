@@ -12,13 +12,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 
-pub(crate) struct Publisher {
+pub struct Publisher {
     config: SupportConfig,
     client: Option<reqwest::Client>,
     permits: tokio::sync::Semaphore,
 }
 impl Publisher {
-    pub(crate) fn new(config: SupportConfig) -> Self {
+    pub fn new(config: SupportConfig) -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
@@ -30,7 +30,7 @@ impl Publisher {
             permits: tokio::sync::Semaphore::new(4),
         }
     }
-    pub(crate) fn capabilities(&self) -> Value {
+    pub fn capabilities(&self) -> Value {
         json!({"configured": self.config.configured(), "origin": self.config.origin, "enrollment_revocation_delay_ms":86400000})
     }
     async fn request(
@@ -124,7 +124,7 @@ fn principal(user: &User, installation: &str, publisher: &str) -> Result<String,
         .as_bytes(),
     )))
 }
-pub(crate) async fn grant(store: &Arc<dyn Store>, body: &[u8]) -> Result<Value, StatusCode> {
+pub async fn grant(store: &Arc<dyn Store>, body: &[u8]) -> Result<Value, StatusCode> {
     let value = strict_json(body, 16384).map_err(|_| StatusCode::BAD_REQUEST)?;
     let o = value.as_object().ok_or(StatusCode::BAD_REQUEST)?;
     if o.len() != 4
@@ -159,7 +159,7 @@ pub(crate) async fn grant(store: &Arc<dyn Store>, body: &[u8]) -> Result<Value, 
         .await?;
     Ok(json!({"origin":publisher.config.origin,"grant":result}))
 }
-pub(crate) async fn installation(
+pub async fn installation(
     store: &Arc<dyn Store>,
     user: &User,
     body: &[u8],

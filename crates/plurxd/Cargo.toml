@@ -37,6 +37,7 @@ cluster-integration-tests = ["plurxd-playback/cluster-integration-tests"]
 
 [dependencies]
 plurxd-playback = { path = "../plurxd-playback" }
+plurxd-telemetry = { path = "../plurxd-telemetry" }
 # Leaf modules and the build stamp, split out of this crate (E-C93C62BED1 S1b).
 plurxd-base = { path = "../plurxd-base" }
 # The cluster layer (serving fence, cluster feature visibility, offline WAL
@@ -141,6 +142,7 @@ sha2 = { workspace = true }
 [dev-dependencies]
 plurxd-base = { path = "../plurxd-base", features = ["test-support"] }
 plurxd-playback = { path = "../plurxd-playback", features = ["test-support"] }
+plurxd-telemetry = { path = "../plurxd-telemetry", features = ["test-support"] }
 # The cluster layer's cfg(test) helpers this crate's tests call
 # (ServingFence::validation_set_ready and friends). Dev-only.
 plurxd-cluster = { path = "../plurxd-cluster", features = ["test-support"] }

@@ -679,7 +679,7 @@ preparation is not a promise of immediate playback. Never relabel remux as
 video transcoding or silently allow rolling recovery.
 
 **Bounded transient startup:** classify actual codes from `START_NOT_YET_CODES`
-in [playstart.rs](../../crates/plurxd/src/playstart.rs). Only retry capacity,
+in [playstart.rs](../../crates/plurxd-telemetry/src/playstart.rs). Only retry capacity,
 owner-transition, startup-timeout and encoded engine-attestation outcomes
 that can clear within the measured budget,
 under one deadline and the same native claim. Index generation takes longer

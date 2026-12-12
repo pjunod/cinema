@@ -187,3 +187,39 @@ to = "crates/plurxd-base/src/delivery.rs"
 [[moves]]
 from = "crates/plurxd/src/produce.rs"
 to = "crates/plurxd-base/src/produce.rs"
+
+[[moves]]
+from = "crates/plurxd/src/diagnostics.rs"
+to = "crates/plurxd-telemetry/src/diagnostics.rs"
+
+[[moves]]
+from = "crates/plurxd/src/diagnostics_delivery.rs"
+to = "crates/plurxd-telemetry/src/diagnostics_delivery.rs"
+
+[[moves]]
+from = "crates/plurxd/src/media_io.rs"
+to = "crates/plurxd-telemetry/src/media_io.rs"
+
+[[moves]]
+from = "crates/plurxd/src/session_correlation.rs"
+to = "crates/plurxd-telemetry/src/session_correlation.rs"
+
+[[moves]]
+from = "crates/plurxd/src/telemetry.rs"
+to = "crates/plurxd-telemetry/src/telemetry.rs"
+
+[[moves]]
+from = "crates/plurxd/src/telemetry/writer_pressure.rs"
+to = "crates/plurxd-telemetry/src/telemetry/writer_pressure.rs"
+
+[[moves]]
+from = "crates/plurxd/src/state/clock.rs"
+to = "crates/plurxd-base/src/clock.rs"
+
+[[moves]]
+from = "crates/plurxd/src/diagnostics_snapshot_tests.rs"
+to = "crates/plurxd/src/diagnostics/snapshot_lifecycle_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/playstart.rs"
+to = "crates/plurxd-telemetry/src/playstart.rs"

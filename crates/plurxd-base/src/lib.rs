@@ -9,6 +9,7 @@
 
 pub mod admitted_work;
 pub mod cli_exit;
+pub mod clock;
 pub mod delivery;
 pub mod dvpipe;
 pub mod job_lease;

@@ -131,7 +131,7 @@ impl StartNotifier {
 /// or a refusal before it counts as `cancelled`: above the top
 /// `plurx_ttff_ms` bucket (120 s), so a start slow enough to land in that
 /// bucket still resolves as `ok` rather than being given up on first.
-pub(crate) const START_DEADLINE: Duration = Duration::from_secs(180);
+pub const START_DEADLINE: Duration = Duration::from_secs(180);
 
 /// How long a play that reached its first frame may go with no sign of its
 /// viewer and still have a media request for it join it outright. Every
@@ -144,14 +144,14 @@ pub(crate) const START_DEADLINE: Duration = Duration::from_secs(180);
 /// ([`StartPhase::Pending`] with `after_play`), which only an explicit start
 /// signal turns into an attempt. The same window [`START_DEDUP`] gives a
 /// Trakt announcement.
-pub(crate) const PLAY_QUIET: Duration = START_DEDUP;
+pub const PLAY_QUIET: Duration = START_DEDUP;
 
 /// How long a play is remembered at all with no sign of its viewer: long
 /// enough that a native player left paused overnight still resumes into the
 /// play it was, rather than into a start nobody reports a first frame for.
 /// Forgetting it at [`PLAY_QUIET`] made every native pause past five minutes
 /// a phantom start (#559 review, finding 2).
-pub(crate) const PLAY_FORGET: Duration = Duration::from_secs(24 * 60 * 60);
+pub const PLAY_FORGET: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The `code`s a start request is refused with that mean "not yet, ask
 /// again": exactly the `create_503_not_yet` row of
@@ -160,7 +160,7 @@ pub(crate) const PLAY_FORGET: Duration = Duration::from_secs(24 * 60 * 60);
 /// the web answers for `vod_index_pending` by falling back to a progressive
 /// remux. Such a refusal does not end the attempt: it keeps it pending, so
 /// the retry or the fallback that follows joins it (#559 review, finding 1).
-pub(crate) const START_NOT_YET_CODES: [&str; 7] = [
+pub const START_NOT_YET_CODES: [&str; 7] = [
     "startup_timeout",
     "media_owner_transition",
     "vod_index_pending",
@@ -192,7 +192,7 @@ const START_LEDGER_CAP: usize = 4_096;
 /// `playback_error`, Apple's `avplayer_item_failed`. Each is a failure of a
 /// *start* only while the attempt it belongs to is still pending; the same
 /// event after a first frame is a mid-play failure and is not counted here.
-pub(crate) const START_FAILURE_EVENTS: [&str; 6] = [
+pub const START_FAILURE_EVENTS: [&str; 6] = [
     "playback_failed",
     "stream_rejected",
     "hls_fatal",
@@ -202,7 +202,7 @@ pub(crate) const START_FAILURE_EVENTS: [&str; 6] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StartPhase {
+pub enum StartPhase {
     /// Media was requested and nothing has settled the attempt yet.
     ///
     /// `not_yet`: the server's last answer to it was one of
@@ -323,7 +323,7 @@ pub struct StartAttempts {
     sessions: Mutex<HashMap<String, PendingStart>>,
     /// This ledger's own resolutions, for tests that must not read the
     /// process-wide counters every other test is also moving.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     local: Mutex<HashMap<(&'static str, &'static str), u64>>,
 }
 
@@ -347,14 +347,14 @@ impl StartAttempts {
         StartAttempts {
             entries: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             local: Mutex::new(HashMap::new()),
         }
     }
 
     fn resolve(&self, method: &'static str, outcome: &'static str) {
         crate::telemetry::record_start_outcome(method, outcome);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Ok(mut local) = self.local.lock() {
             *local.entry((method, outcome)).or_default() += 1;
         }
@@ -362,7 +362,7 @@ impl StartAttempts {
 
     fn unpaired(&self, outcome: &'static str) {
         crate::telemetry::record_start_unpaired(outcome);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Ok(mut local) = self.local.lock() {
             *local.entry(("unpaired", outcome)).or_default() += 1;
         }
@@ -410,7 +410,7 @@ impl StartAttempts {
     /// Media was requested for `file_id`: open an attempt, or join the one in
     /// flight, or refresh the play it belongs to, or (for a play quiet for
     /// [`PLAY_QUIET`]) hold a possible resume of it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn opened(
         &self,
         user_id: i64,
@@ -781,8 +781,8 @@ impl StartAttempts {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn count(&self, method: &str, outcome: &str) -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn count(&self, method: &str, outcome: &str) -> u64 {
         self.local
             .lock()
             .ok()
@@ -795,16 +795,16 @@ impl StartAttempts {
             .unwrap_or(0)
     }
 
-    #[cfg(test)]
-    pub(crate) fn phase(&self, user_id: i64, file_id: i64) -> Option<StartPhase> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn phase(&self, user_id: i64, file_id: i64) -> Option<StartPhase> {
         self.entries
             .lock()
             .ok()
             .and_then(|entries| entries.get(&(user_id, file_id)).map(|entry| entry.phase))
     }
 
-    #[cfg(test)]
-    pub(crate) fn last_seen(&self, user_id: i64, file_id: i64) -> Option<Instant> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn last_seen(&self, user_id: i64, file_id: i64) -> Option<Instant> {
         self.entries.lock().ok().and_then(|entries| {
             entries
                 .get(&(user_id, file_id))
@@ -818,7 +818,7 @@ impl StartAttempts {
 /// the boundary that logs the create's read budget is two calls up. A
 /// task-local carries them out without widening the create's signature.
 #[derive(Debug, Default)]
-pub(crate) struct CreateNote {
+pub struct CreateNote {
     attempt: Option<String>,
     owner_node: Option<String>,
 }
@@ -826,17 +826,17 @@ pub(crate) struct CreateNote {
 impl CreateNote {
     /// The note a create fills and the boundary that spawned it reads; shared
     /// because the create runs as its own task that outlives a viewer.
-    pub(crate) fn shared() -> Arc<Mutex<CreateNote>> {
+    pub fn shared() -> Arc<Mutex<CreateNote>> {
         Arc::default()
     }
     /// What the create has said so far.
-    pub(crate) fn take(note: &Arc<Mutex<CreateNote>>) -> CreateNote {
+    pub fn take(note: &Arc<Mutex<CreateNote>>) -> CreateNote {
         std::mem::take(&mut *note.lock().unwrap_or_else(|e| e.into_inner()))
     }
-    pub(crate) fn attempt(&self) -> Option<&str> {
+    pub fn attempt(&self) -> Option<&str> {
         self.attempt.as_deref()
     }
-    pub(crate) fn owner_node(&self) -> Option<&str> {
+    pub fn owner_node(&self) -> Option<&str> {
         self.owner_node.as_deref()
     }
 }
@@ -848,7 +848,7 @@ tokio::task_local! {
 /// Run one create with the [`CreateNote`] it can fill. The caller keeps the
 /// handle, so a create that times out, or whose viewer goes away, still
 /// reports the attempt it had reached.
-pub(crate) async fn scope_create_note<F: std::future::Future>(
+pub async fn scope_create_note<F: std::future::Future>(
     note: Arc<Mutex<CreateNote>>,
     create: F,
 ) -> F::Output {
@@ -856,29 +856,29 @@ pub(crate) async fn scope_create_note<F: std::future::Future>(
 }
 
 /// [`scope_create_note`] with a fresh note, returned with the output.
-#[cfg(test)]
-pub(crate) async fn with_create_note<F: std::future::Future>(create: F) -> (F::Output, CreateNote) {
+#[cfg(any(test, feature = "test-support"))]
+pub async fn with_create_note<F: std::future::Future>(create: F) -> (F::Output, CreateNote) {
     let note = CreateNote::shared();
     let output = scope_create_note(Arc::clone(&note), create).await;
     (output, CreateNote::take(&note))
 }
 
 /// The create claimed its durable admission row under `attempt`.
-pub(crate) fn note_create_attempt(attempt: &str) {
+pub fn note_create_attempt(attempt: &str) {
     let _ = CREATE_NOTE.try_with(|note| {
         note.lock().unwrap_or_else(|e| e.into_inner()).attempt = Some(attempt.to_owned());
     });
 }
 
 /// The node that owns the session this create published.
-pub(crate) fn note_create_owner(owner_node: &str) {
+pub fn note_create_owner(owner_node: &str) {
     let _ = CREATE_NOTE.try_with(|note| {
         note.lock().unwrap_or_else(|e| e.into_inner()).owner_node = Some(owner_node.to_owned());
     });
 }
 
 /// One create, as the node-local telemetry sidecar keeps it (G1).
-pub(crate) struct StartAttemptRecord {
+pub struct StartAttemptRecord {
     pub at_unix_ms: i64,
     pub user_id: i64,
     pub file_id: i64,
@@ -902,7 +902,7 @@ pub(crate) struct StartAttemptRecord {
 }
 
 /// `name:12ms/1a/2l/0w,…` (the create's read-budget phases) as rows.
-pub(crate) fn parse_phases(rendered: &str) -> Vec<serde_json::Value> {
+pub fn parse_phases(rendered: &str) -> Vec<serde_json::Value> {
     rendered
         .split(',')
         .filter_map(|phase| {
@@ -929,7 +929,7 @@ fn clip_text(value: &str, max: usize) -> String {
 }
 
 impl StartAttemptRecord {
-    pub(crate) fn into_event(self) -> plurx_core::domain::PlaybackEvent {
+    pub fn into_event(self) -> plurx_core::domain::PlaybackEvent {
         let extra = serde_json::json!({
             "phases": parse_phases(&self.phases),
             "authority_reads": self.authority_reads,
@@ -961,7 +961,7 @@ impl StartAttemptRecord {
 
 /// The first-frame row for a create the client's `ttff` report settled; `ms`
 /// is the report's own time to first frame.
-pub(crate) fn presented_event(
+pub fn presented_event(
     attempt: &str,
     (user_id, file_id): (i64, i64),
     raw_session_id: Option<&str>,
@@ -985,13 +985,13 @@ pub(crate) fn presented_event(
 }
 
 /// Services retained by the detached playback-start notification.
-pub(crate) struct PlaystartDeps {
-    pub(crate) store: Arc<dyn plurx_core::store::Store>,
-    pub(crate) node_id: String,
-    pub(crate) start_attempts: Arc<StartAttempts>,
-    pub(crate) starts: Arc<StartNotifier>,
-    pub(crate) direct_plays: Arc<crate::delivery::DirectPlays>,
-    pub(crate) trakt: Arc<plurxd_base::trakt::TraktManager>,
+pub struct PlaystartDeps {
+    pub store: Arc<dyn plurx_core::store::Store>,
+    pub node_id: String,
+    pub start_attempts: Arc<StartAttempts>,
+    pub starts: Arc<StartNotifier>,
+    pub direct_plays: Arc<crate::delivery::DirectPlays>,
+    pub trakt: Arc<plurxd_base::trakt::TraktManager>,
 }
 
 /// Note that a viewer has actually started receiving media for `file_id`.
@@ -1007,7 +1007,7 @@ pub(crate) struct PlaystartDeps {
 /// `playback_id` is the client's own id for its player, where it sends one. It
 /// is not a capability and is trusted for nothing but grouping — the worst a
 /// guessed id does is merge two of the guesser's own rows.
-pub(crate) fn note_playback_started(
+pub fn note_playback_started(
     deps: PlaystartDeps,
     user_id: i64,
     user_name: &str,
@@ -1032,7 +1032,7 @@ pub(crate) fn note_playback_started(
 /// that fell back from HLS (`vod_index_pending` → progressive remux) shows
 /// as the second start it is. `client_build` is the request's own label.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn note_request_started(
+pub fn note_request_started(
     deps: PlaystartDeps,
     user_id: i64,
     user_name: &str,
@@ -1059,7 +1059,7 @@ pub(crate) fn note_request_started(
 /// same request published -- a retry that joined its owner, on this ingress
 /// or another. Tagged as the publishing create is, so the client's first
 /// frame, which names that session, settles this create here.
-pub(crate) fn note_replayed_create(
+pub fn note_replayed_create(
     deps: PlaystartDeps,
     user: &plurx_core::domain::User,
     file_id: i64,
@@ -1093,7 +1093,7 @@ pub(crate) fn note_replayed_create(
 
 /// A request's client label for its start row: the `User-Agent` (clipped
 /// where the row is written), or `unknown`.
-pub(crate) fn request_client_build(headers: &axum::http::HeaderMap) -> String {
+pub fn request_client_build(headers: &axum::http::HeaderMap) -> String {
     headers
         .get(axum::http::header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -1219,7 +1219,8 @@ mod tests {
 
     #[tokio::test]
     async fn availability_caches_presence_but_never_absence() {
-        let dir = crate::test_tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(std::env::temp_dir()).expect("canonical tempdir");
+        let dir = tempfile::tempdir_in(root).expect("tempdir");
         let present = dir.path().join("here.mkv");
         tokio::fs::write(&present, b"x").await.expect("write");
         let missing = dir.path().join("gone.mkv");

@@ -360,7 +360,6 @@ const STAYS: &[&str] = &[
     "source_probe/",
     "state.rs",
     "state/job_manager.rs",
-    "telemetry.rs",
     "transcode.rs",
     "transcode/",
     "transcoder_optimization.rs",
@@ -1144,12 +1143,13 @@ fn the_plan_slot_survives_cfg_gated_arguments() {
     );
 }
 
-/// Both lower crates must stay independent of the daemon's applied view.
+/// Lower crates must stay independent of the daemon's applied view.
 #[test]
 fn plurxd_cluster_never_reads_the_applied_settings_view() {
     for (root, sentinel) in [
         ("../plurxd-cluster/src", "serving_fence.rs"),
         ("../plurxd-playback/src", "playback_control.rs"),
+        ("../plurxd-telemetry/src", "telemetry.rs"),
     ] {
         let sources = sources_under(&Path::new(env!("CARGO_MANIFEST_DIR")).join(root));
         assert!(

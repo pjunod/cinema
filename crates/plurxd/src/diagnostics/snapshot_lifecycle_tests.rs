@@ -1,5 +1,5 @@
 //! Real SQLite-backed diagnostic snapshot ownership and retention regressions.
-use super::*;
+use super::{snapshot_support::*, Recorder};
 use crate::dirs::Dirs;
 use crate::http::{
     diagnostics::{capabilities, create, eligible, erase, peer, read},
@@ -7,13 +7,20 @@ use crate::http::{
 };
 use crate::state::AppState;
 use axum::{
+    body::Bytes,
+    http::{header, StatusCode},
+    response::Response,
+};
+use axum::{
     extract::{Path, State},
     http::{HeaderMap, Method},
 };
+use plurx_core::domain::{MediaSessionRoute, PlaybackEvent, User};
 use plurx_core::{
     domain::MediaSessionActivation, playback_principal::PlaybackPrincipal, store::SqliteStore,
 };
 use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -141,14 +148,7 @@ impl Fixture {
         self.state.shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if self
-                    .recorder()
-                    .jobs
-                    .lock()
-                    .expect("jobs")
-                    .entries
-                    .is_empty()
-                {
+                if self.recorder().jobs_empty() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -252,7 +252,7 @@ async fn snapshots_collect_only_the_owner_and_delete_retires_the_owned_job() {
         StatusCode::NOT_FOUND,
     )
     .await;
-    let job = owned_job(&f.recorder(), &f.user, &id).expect("retained exact owner");
+    let job = f.recorder().retain_job(&f.user, &id);
     assert_eq!(
         erase(
             AuthUser(f.user.clone()),
@@ -264,7 +264,7 @@ async fn snapshots_collect_only_the_owner_and_delete_retires_the_owned_job() {
         .status(),
         StatusCode::NO_CONTENT
     );
-    assert!(job.cancel.is_cancelled());
+    assert!(job.is_cancelled());
     status(
         read(AuthUser(f.user.clone()), State(f.state.clone()), Path(id)).await,
         StatusCode::NOT_FOUND,
@@ -324,22 +324,7 @@ async fn correlation_requires_durable_route_receipt_and_missing_workers_are_expl
         event: "session_start".into(),
         ..Default::default()
     });
-    assert_eq!(
-        recorder
-            .receipt_nodes(f.user.id, Some(&correlation))
-            .expect_err("beacon is not ownership"),
-        StatusCode::NOT_FOUND
-    );
-    recorder.route(&route);
-    recorder.route(&route);
-    assert_eq!(
-        recorder.history.lock().expect("history").receipts.len(),
-        1,
-        "repeated durable observation is deduplicated"
-    );
-    assert!(recorder
-        .receipt_nodes(f.other.id, Some(&correlation))
-        .is_err());
+    recorder.assert_receipt_isolation(&f.user, &f.other, &correlation, &route);
     let mut body = request();
     body["correlation"] = correlation.clone().into();
     let id = document(f.start(&f.user, body).await.expect("correlated request")).await["id"]
@@ -382,14 +367,7 @@ async fn snapshot_quotas_are_per_user_and_expired_jobs_cancel_without_releasing_
     )
     .await;
     let recorder = f.recorder();
-    let ids: Vec<_> = recorder
-        .jobs
-        .lock()
-        .expect("jobs")
-        .entries
-        .keys()
-        .cloned()
-        .collect();
+    let ids = recorder.snapshot_ids();
     for id in ids {
         erase(AuthUser(f.user.clone()), State(f.state.clone()), Path(id))
             .await
@@ -414,25 +392,7 @@ async fn snapshot_quotas_are_per_user_and_expired_jobs_cancel_without_releasing_
     f.start(&f.other, request())
         .await
         .expect("another viewer has its own quota");
-    let expired = Arc::new(Job {
-        user: f.user.id,
-        generation: generation(&f.user),
-        created: Instant::now() - JOB_TTL - Duration::from_secs(1),
-        cancel: CancellationToken::new(),
-        result: Mutex::new(None),
-    });
-    let token = expired.cancel.clone();
-    let mut jobs = Jobs {
-        entries: HashMap::from([("expired".into(), expired)]),
-        starts: VecDeque::from([
-            (f.user.id, Instant::now() - Duration::from_secs(301)),
-            (f.other.id, Instant::now()),
-        ]),
-    };
-    Recorder::cleanup(&mut jobs);
-    assert!(jobs.entries.is_empty());
-    assert!(token.is_cancelled());
-    assert_eq!(jobs.starts.len(), 1);
+    assert_expiry(&f.user, &f.other);
     f.finish().await;
 }
 
@@ -448,40 +408,14 @@ async fn local_projection_prunes_age_and_prefers_important_events_under_pressure
     });
     f.event(&f.user, "control_terminal");
     assert_eq!(
-        recorder.history.lock().expect("history").rows.len(),
+        recorder.history_len(),
         1,
         "expired event removed before insertion"
     );
     for _ in 0..9000 {
         f.event(&f.user, "ttff");
     }
-    let scope = PeerScope {
-        user_id: f.user.id,
-        generation: generation(&f.user),
-        since_ms: unix_ms() - 1000,
-        until_ms: unix_ms() + 1000,
-        correlation: None,
-    };
-    {
-        let h = recorder.history.lock().expect("history");
-        assert!(h.bytes <= HISTORY_BYTES);
-        assert!(h.rows.len() <= 8000);
-        assert!(h.rows.iter().any(|r| r.important));
-        assert!(h.losses[&f.user.id] > 0);
-    }
-    let projection = recorder.local(&scope).expect("bounded local projection");
-    assert!(projection.events.len() <= 2000);
-    assert_ne!(projection.dropped_events, "0");
-    let before = recorder.dropped.load(Ordering::Relaxed);
-    recorder.observe(&PlaybackEvent {
-        user_id: None,
-        ..Default::default()
-    });
-    assert_eq!(
-        recorder.dropped.load(Ordering::Relaxed),
-        before,
-        "unattributed events never enter history"
-    );
+    recorder.assert_pressure_projection(&f.user);
     f.finish().await;
 }
 

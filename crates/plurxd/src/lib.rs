@@ -33,8 +33,7 @@ mod backup;
 mod cachekeep;
 mod channel_subjects;
 mod chapter_markers;
-#[path = "state/clock.rs"]
-mod clock;
+pub(crate) use plurxd_base::clock;
 mod clock_offset;
 pub(crate) use plurxd_cluster::cluster;
 #[cfg(test)]
@@ -53,7 +52,7 @@ pub(crate) use plurxd_base::delivery;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod desktop_control;
 mod diagnostics;
-mod diagnostics_delivery;
+pub(crate) use plurxd_telemetry::diagnostics_delivery;
 #[path = "state/dirs.rs"]
 mod dirs;
 mod discovery;
@@ -62,8 +61,8 @@ mod dv_refit_serving;
 #[cfg(unix)]
 mod dv_segment;
 mod dv_tools;
-mod session_correlation;
 pub(crate) use plurxd_base::dvpipe;
+pub(crate) use plurxd_telemetry::session_correlation;
 mod ffmpeg;
 mod ffmpeg_support;
 mod fontenv;
@@ -87,7 +86,7 @@ mod logbuf;
 mod macos_video;
 pub(crate) use plurxd_base::manifest_cache;
 mod m7_copy;
-mod media_io;
+pub(crate) use plurxd_telemetry::media_io;
 mod media_pool;
 mod media_sessions;
 mod media_tools;
@@ -102,7 +101,7 @@ mod playback_cache;
 pub(crate) use plurxd_playback::playback_control;
 #[path = "state/playback_viewer_demand.rs"]
 mod playback_viewer_demand;
-mod playstart;
+pub(crate) use plurxd_telemetry::playstart;
 mod process_control;
 pub(crate) use plurxd_base::prodexec;
 mod prodrun;

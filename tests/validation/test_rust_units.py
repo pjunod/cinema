@@ -1427,6 +1427,46 @@ class RepositoryContractTests(unittest.TestCase):
         cls.keys = ru.Keys(ru.Tree("HEAD", ROOT), cls.config)
         cls.workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
 
+    def test_daemon_edits_only_invalidate_dependents_and_source_guards(self):
+        keys = self.keys
+        baseline = {name: (keys.key(name, False), keys.key(name)) for name in keys.units}
+        for path, expected in [
+            ("crates/plurxd-playback/src/playback_control.rs", {"plurxd-playback", "plurxd"}),
+            ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd"}),
+            ("crates/plurxd/src/http/mod.rs", {"plurxd"}),
+        ]:
+            with self.subTest(path=path):
+                entries = keys.tree.entries
+                mode, oid = entries[path]
+                try:
+                    entries[path] = mode, "0" * len(oid)
+                    full = {n for n in keys.units if keys.key(n, False) != baseline[n][0]}
+                    due = {n for n in keys.units if keys.key(n) != baseline[n][1]}
+                    self.assertEqual(full, expected)
+                    self.assertEqual(due - full, {"plurx-core", "plurxd-base"})
+                finally:
+                    entries[path] = mode, oid
+
+    def test_tray_edit_keeps_both_daemon_cluster_checks(self):
+        path = "crates/plurx-tray/src/core.rs"
+        self.assertNotIn(path, self.keys.inputs("plurxd", False))
+        self.assertIn(path, self.keys.dynamic_inputs("plurxd"))
+        due = self.keys.dynamic_tests("plurxd")
+        self.assertIn("cluster_census::reach_arounds_match_the_pinned_census", due)
+        self.assertIn("cluster_census::every_dependency_source_parses", due)
+
+    def test_sql_censuses_cover_each_source_root_and_both_tables(self):
+        site, = [s for s in self.config.dynamic if s["function"] == "sql_source_roots"]
+        self.assertEqual(site["crate"], "plurx-core")
+        source = (ROOT / site["file"]).read_text().split("fn sql_source_roots()", 1)[1].split(".into_iter()", 1)[0]
+        roots = re.findall(r'"(plurx[a-z-]+)"', source)
+        self.assertIn("plurxd-playback", roots)
+        self.assertEqual(sorted(site["reads"]), sorted(f"crates/{name}/src/**" for name in roots))
+        for table in ("settings", "files"):
+            for test in (f"{table}_trigger_tables_name_every_trigger_that_writes_{table}",
+                         f"every_{table}_writer_is_floored_or_writes_no_replicated_row"):
+                self.assertIn("store::applied_view::tests::" + test, site["tests"])
+
     def test_every_run_time_workspace_walk_is_declared(self):
         undeclared, stale = ru.dynamic_site_drift(self.keys)
         self.assertEqual(undeclared, [], "declare what these read in validation/rust-unit-inputs.toml")
