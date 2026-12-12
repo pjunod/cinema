@@ -207,15 +207,15 @@ pub(crate) trait SourcePublication: Sync {
     );
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) type RepublishedObserver = (
+    Box<dyn SourcePublicationGuard>,
+    futures_util::future::BoxFuture<'static, Result<(), String>>,
+);
+
 pub(crate) trait SourcePublicationGuard: Send + Sync {
     #[cfg(target_os = "linux")]
-    fn republish(
-        &self,
-        observer: SourceObserver,
-    ) -> Option<(
-        Box<dyn SourcePublicationGuard>,
-        futures_util::future::BoxFuture<'static, Result<(), String>>,
-    )>;
+    fn republish(&self, observer: SourceObserver) -> Option<RepublishedObserver>;
 }
 
 pub(crate) struct SourceInput {

@@ -63,10 +63,7 @@ impl SourcePublicationGuard for SourceObserverPublication {
     fn republish(
         &self,
         observer: crate::source_custody::SourceObserver,
-    ) -> Option<(
-        Box<dyn SourcePublicationGuard>,
-        futures_util::future::BoxFuture<'static, Result<(), String>>,
-    )> {
+    ) -> Option<crate::source_input::RepublishedObserver> {
         let (publication, update) = SourceObserverPublication::republish(self, observer)?;
         Some((Box::new(publication), Box::pin(update)))
     }

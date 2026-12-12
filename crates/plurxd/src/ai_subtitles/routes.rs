@@ -579,7 +579,7 @@ async fn operation(
             )
         }
         IntentRoute::Text => {
-            let row = crate::subtitle_text_translation::api::job(&state, producer()?).await?;
+            let row = crate::subtitle_text_translation::api::job(state, producer()?).await?;
             let track = row["result"]["downloaded_subtitle_id"]
                 .as_str()
                 .and_then(|id| stored_track(file, id));
