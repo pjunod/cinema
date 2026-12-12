@@ -38,7 +38,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
         makefile = (release.workspace.ROOT / "Makefile").read_text()
         recipe = makefile.split("\nci-rust-gate: ", 1)[1].split("\n\n", 1)[0]
         prerequisites, run, restart = recipe.splitlines()
-        self.assertEqual(prerequisites.split("##", 1)[0].split(), list(release.PREREQUISITES))
+        self.assertEqual(prerequisites.split("#", 1)[0].split(), list(release.PREREQUISITES))
         self.assertEqual(run.strip().split()[2:], [*release.workspace.WORKSPACE, "--no-fail-fast"])
         self.assertEqual(restart.strip().split()[1], release.RESTART_CHECK)
 
