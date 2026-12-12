@@ -301,7 +301,7 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
             ..crate::transcode::rolling_start_event(
                 "s-slow",
                 9,
-                crate::transcode::LiveRecoveryReason::IndexPending,
+                "vod_index_pending",
                 Some("no fragment index matches this copy recipe"),
             )
         },
@@ -309,6 +309,10 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
         // published: the start's own is the earlier.
         first_publication("s-slow", now - 78_000, 51_000, 60_000_000, 6.4),
         first_publication("s-slow", now - 40_000, 16_000, 20_000_000, 1.0),
+        PlaybackEvent {
+            at_unix_ms: now - 41_000,
+            ..crate::transcode::rolling_start_event("s-silent", 9, "preferred_native_fel", None)
+        },
     ];
     state
         .store
@@ -363,6 +367,11 @@ async fn the_local_page_joins_creates_with_what_the_client_reported() {
         None,
         "a session that never published has no server share"
     );
+    assert_eq!(
+        by("silent").rolling_reason.as_deref(),
+        Some("preferred_native_fel")
+    );
+    assert_eq!(by("silent").rolling_detail, None);
     assert_eq!(
         by("silent").engine,
         None,

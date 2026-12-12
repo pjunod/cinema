@@ -134,7 +134,9 @@ BUILD_SPECS = {
     # contract to cluster-wal-check; no native recipe changes.
     # plurx#1988 renames that helper to scripts/shared-image and rewords the
     # docker-up comment; no native recipe changes.
-    'Makefile': '22ce209fccdcabd6fcb657072a4966e0adb405e4babe70546afc525045a395d0',
+    # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
+    # native recipe changes.
+    'Makefile': '65a940267964bc7652db4141370dc5e97061b72830a509cacc28e240cfc00275',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

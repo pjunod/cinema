@@ -1838,6 +1838,9 @@ mod tests {
             // v158 carries the whole retention rule in the history sweep; the
             // source-tail rewind restores the version-1 trigger and marker.
             "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)",
+            // v159 adds the Activity later-run indexes; the source-tail
+            // rewind drops both.
+            "CREATE INDEX IF NOT EXISTS background_jobs_later_run",
         ];
 
         assert!(

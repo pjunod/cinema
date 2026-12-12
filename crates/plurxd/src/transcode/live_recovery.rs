@@ -224,15 +224,13 @@ pub(super) fn record_live_recovery(reason: LiveRecoveryReason) {
 /// The event name of [`rolling_start_event`].
 pub(crate) const ROLLING_START_EVENT: &str = "rolling_start";
 
-/// Why this one session is on the retained engine, as a row beside its
-/// `session_start`. The counter above says how often each reason happened
-/// since the process started; this says which start it happened to, so
-/// Activity → Starts can put the reason on the start it slowed. `detail` is
-/// the VOD refusal's own sentence (which identity was missing, which proof).
+/// Why this session uses the retained engine, beside its `session_start`.
+/// This also records preferred rolling routes that do not increment the
+/// fallback counter. `detail` carries the VOD refusal when there was one.
 pub(crate) fn rolling_start_event(
     session_id: &str,
     file_id: i64,
-    reason: LiveRecoveryReason,
+    reason: &str,
     detail: Option<&str>,
 ) -> plurx_core::domain::PlaybackEvent {
     plurx_core::domain::PlaybackEvent {
@@ -240,7 +238,7 @@ pub(crate) fn rolling_start_event(
         session_id: Some(session_log_id(session_id)),
         file_id: Some(file_id),
         event: ROLLING_START_EVENT.to_owned(),
-        reason: Some(reason.label().to_owned()),
+        reason: Some(reason.to_owned()),
         detail: detail.map(|detail| {
             detail
                 .chars()

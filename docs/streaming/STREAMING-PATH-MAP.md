@@ -16,9 +16,10 @@ Take the reading again with:
 PLURX_ADMIN_TOKEN=… scripts/start-matrix --base http://media1:32400 --days 14
 ```
 
-`--save FILE` keeps a reading and `--compare FILE` prints every path against a
-saved one. A change to the start path cites both ([AGENTS.md](../../AGENTS.md)),
-so a faster path cannot quietly cost another one.
+`--save FILE` keeps a reading and its fleet coverage. `--compare FILE` prints
+each path against a saved reading and flags missing nodes on either side.
+Each start-path change cites the before and expected after readings
+([AGENTS.md](../../AGENTS.md)).
 
 ## 1. The short version
 
@@ -66,7 +67,7 @@ A start is four choices in a row. Each row of the tables is one choice and what 
 | Engine | Picked when | What must exist before the first picture |
 |---|---|---|
 | Indexed copy (`vod`) | a fragment index matches this source and this output recipe | nothing; the whole playlist exists, first segment is cut on request |
-| Rolling copy | the index attempt declined: `vod_index_pending`, `hevc_configuration_unverified`, `vod_index_unavailable`, `vod_source_unsupported`, cadence or geometry unknown | produced media: 16 s for hls.js, **48 s for every native player** (Apple app, Android app, Safari native) |
+| Rolling copy | an explicit live request, a preferred native FEL or browser HDR10 split route, or an index attempt that declined (`vod_index_pending`, `hevc_configuration_unverified`, `vod_index_unavailable`, `vod_source_unsupported`, cadence or geometry unknown) | produced media: 16 s for hls.js, **48 s for every native player** (Apple app, Android app, Safari native) |
 | Indexed encode | transcode verdict, encoded-VOD available | first 2 s segment; a 5 s held-source probe is paid per start |
 | Rolling encode | encoded-VOD declined | 2 segments and 4 s of media; hardware start has 12 s before software takes over |
 | Completed cache | an identical finished encode exists | nothing |
