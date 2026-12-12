@@ -3132,8 +3132,8 @@ id = "namespaced-task-spawn"
 # PR913: +2 joined source_actor monitor-failure fixture tasks, no detached owner.
 # Shared H2 drain: the accepted driver moves to JoinSet.spawn; two finite
 # regression drivers are explicitly stopped and joined (+1 net).
-# Durable queue: background_jobs.rs adds one ActiveJob-owned heartbeat (joined
-# before retirement), plus two joined race/process fixtures; ffmpeg.rs adds a
+# Admission owns the ActiveJob heartbeat and joins it before retirement.
+# The joined process fixture remains in daemon_tests.rs. ffmpeg.rs adds a
 # joined cancellation fixture. main.rs starts the daemon-owned consumer loop.
 # state.rs removes two domain heartbeats and adds guarded upkeep (-1 net).
 pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
@@ -3184,6 +3184,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurx-core/src/scan/tests.rs" = 1
 "crates/plurx-core/src/scan/tests/original_keeper.rs" = 1
 "crates/plurxd-admission/src/admission.rs" = 17
+"crates/plurxd-admission/src/background_jobs.rs" = 1
 "crates/plurxd-admission/src/waitpool.rs" = 1
 "crates/plurxd-base/src/admitted_work.rs" = 1
 "crates/plurxd-base/src/job_lease.rs" = 1
@@ -3206,7 +3207,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Main 7dfcde82b merge: main's copy-memory pool and its fixtures (4 -> 18).
 "crates/plurxd/src/admission/tests.rs" = 1
 "crates/plurxd/src/availability.rs" = 1
-"crates/plurxd/src/background_jobs.rs" = 2
+"crates/plurxd/src/background_jobs/daemon_tests.rs" = 1
 "crates/plurxd/src/backup.rs" = 1
 "crates/plurxd/src/cachekeep.rs" = 4
 # Two awaited blocking owners scan the held spool and materialize verified fragments.
@@ -5050,9 +5051,9 @@ id = "namespaced-time-constructor"
 # The accepted driver owns monitors through their join; no polling owner is added.
 # Shared H2 drain: retirement bounds its actual writer join without treating
 # timeout as closure; two finite regression waits bound frame and socket evidence.
-# Durable queue: background_jobs.rs adds four claim/heartbeat lease timers and
-# three bounded fixture waits (+7); ffmpeg replaces timeout with sleep and adds
-# three fixture waits (+3); fragindex removes two outer waits in favor of the
+# Durable queue: admission owns four claim/heartbeat lease timers and
+# daemon_tests.rs keeps three bounded fixture waits (+7). ffmpeg replaces
+# timeout with sleep and adds three fixture waits (+3); fragindex removes two outer waits in favor of the
 # cancellable collector and awaited reap (-2). Developer observations add two
 # bounded read timeouts (+2). state replaces two heartbeat timers with two
 # consumer pacing sleeps and one cancellation poll (+1). produce adds one
@@ -5119,6 +5120,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurx-core/src/scan/tests/original_keeper.rs" = 2
 "crates/plurxd-admission/src/admission.rs" = 20
 "crates/plurxd-admission/src/admission/playback_trial.rs" = 1
+"crates/plurxd-admission/src/background_job_controller_tests.rs" = 1
+"crates/plurxd-admission/src/background_jobs.rs" = 14
+"crates/plurxd-admission/src/background_jobs/source.rs" = 8
 "crates/plurxd-admission/src/waitpool.rs" = 1
 "crates/plurxd-base/src/admitted_work/tests.rs" = 2
 "crates/plurxd-base/src/job_lease.rs" = 3
@@ -5146,10 +5150,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/admission/tests.rs" = 1
 "crates/plurxd/src/artifact_integrity.rs" = 1
 "crates/plurxd/src/availability.rs" = 2
-"crates/plurxd/src/background_job_controller_tests.rs" = 1
-"crates/plurxd/src/background_jobs.rs" = 17
 "crates/plurxd/src/background_jobs/analysis_reconcile.rs" = 1
-"crates/plurxd/src/background_jobs/source.rs" = 10
+"crates/plurxd/src/background_jobs/daemon_tests.rs" = 3
+"crates/plurxd/src/background_jobs/source_tests.rs" = 2
 "crates/plurxd/src/backup.rs" = 7
 "crates/plurxd/src/channel_subjects.rs" = 2
 "crates/plurxd/src/chapter_markers.rs" = 2
@@ -7202,7 +7205,8 @@ pattern = "(?<![:.\\w])(?:sleep|sleep_until|interval|interval_at|timeout|timeout
 [[module_structures]]
 id = "tokio-time-import"
 # Durable queue imports Instant in background_jobs.rs for the monotonic claim
-# deadline. It does not introduce a separate timer or recovery authority.
+# deadline. The admission tests also import Instant explicitly. Neither
+# import introduces a separate timer or recovery authority.
 pattern = "use\\s+tokio::time"
 # E1 cache copies: one daemon consumer owns joined transfer/cancellation;
 # request/body deadlines and pressure polling are bounded by that consumer.
@@ -7223,11 +7227,11 @@ pattern = "use\\s+tokio::time"
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
 "crates/plurxd-admission/src/admission.rs" = 1
+"crates/plurxd-admission/src/background_jobs.rs" = 2
 "crates/plurxd-base/src/progress.rs" = 1
 # The production import follows the moved meter. The daemon tests keep their import.
 "crates/plurxd-media/src/copyrange/meter.rs" = 1
 "crates/plurxd/src/availability.rs" = 1
-"crates/plurxd/src/background_jobs.rs" = 1
 "crates/plurxd/src/copyrange/meter.rs" = 1
 "crates/plurxd/src/dv_segment/stage_clock.rs" = 1
 "crates/plurxd/src/http/hls/tests/authority_recovery.rs" = 1
@@ -7254,8 +7258,8 @@ id = "process-command-construction"
 # testfixtures::run waits and reaps it before exact box/profile/RPU assertions.
 # Main PR915: +2 VOD fixture children (sleep and true), owned by the real
 # registered ChildJob and settled writers before their admission is released.
-# Durable queue adds two test-only shell children, in background_jobs.rs and
-# ffmpeg.rs. Both run through the production cancellable collector; tests await
+# Durable queue adds two test-only shell children, in background_jobs/daemon_tests.rs
+# and ffmpeg.rs. Both run through the production cancellable collector; tests await
 # the collector and verify ESRCH before releasing their retained admission.
 pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # +2: the two HDR10 boot probes in `ffmpeg.rs`
@@ -7774,7 +7778,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
 "crates/plurxd-media/src/pipeprobe.rs" = 3
 "crates/plurxd-media/src/subtitle_sidecars.rs" = 2
-"crates/plurxd/src/background_jobs.rs" = 1
+"crates/plurxd/src/background_jobs/daemon_tests.rs" = 1
 "crates/plurxd/src/chapter_markers.rs" = 1
 "crates/plurxd/src/copy_analysis/gap_fill_tests.rs" = 2
 "crates/plurxd/src/copyseg.rs" = 3
@@ -8987,12 +8991,12 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurx-core/src/process/spawn_faults.rs" = 4
 "crates/plurx-core/src/scan/probe.rs" = 2
 "crates/plurxd-admission/src/admission.rs" = 3
+"crates/plurxd-admission/src/background_jobs.rs" = 2
 "crates/plurxd-admission/src/waitpool.rs" = 31
 "crates/plurxd-base/src/mkv_sparse.rs" = 4
 "crates/plurxd-cluster/src/cluster.rs" = 1
 "crates/plurxd-playback/src/playback_control.rs" = 2
 "crates/plurxd-playback/src/playback_control/tests.rs" = 9
-"crates/plurxd/src/background_jobs.rs" = 2
 "crates/plurxd/src/cachekeep.rs" = 10
 "crates/plurxd/src/chapter_markers.rs" = 5
 "crates/plurxd/src/copyseg.rs" = 1
@@ -9379,8 +9383,8 @@ id = "free-or-ufcs-process-lifecycle"
 # Only the unreaped owned leader pins the PGID generation for SIGKILL; no
 # signal or group lookup follows reap. The declaration is not another action.
 # Durable queue adds two test-only libc::kill(pid, 0) observations, one in
-# background_jobs.rs and one in ffmpeg.rs. They send no signal; ESRCH proves
-# the production collector reaped the child before returning capacity.
+# background_jobs/daemon_tests.rs and one in ffmpeg.rs. Neither sends a
+# signal. ESRCH proves the collector reaped the child before releasing capacity.
 pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3|wait4|exec|execl|execle|execlp|execv|execve|execvp|execvpe)|(?<![:.\\w])(?:kill|signal|raise|wait|waitpid|waitid|wait3|wait4|exec|execl|execle|execlp|execv|execve|execvp|execvpe))\\s*\\("
 # 32 -> 33 with M1: `libc::kill` targets the negative process-group id on
 # cancellation or timeout so descendants inheriting the held media descriptor
@@ -9466,7 +9470,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurx-core/src/scan/probe.rs" = 1
 "crates/plurxd-admission/src/waitpool.rs" = 2
 "crates/plurxd-playback/src/playback_control.rs" = 2
-"crates/plurxd/src/background_jobs.rs" = 1
+"crates/plurxd/src/background_jobs/daemon_tests.rs" = 1
 "crates/plurxd/src/dv_segment.rs" = 1
 "crates/plurxd/src/dv_segment/window_run.rs" = 2
 "crates/plurxd/src/ffmpeg/tests.rs" = 2

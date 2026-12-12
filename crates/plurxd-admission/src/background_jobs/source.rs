@@ -5,6 +5,7 @@ use plurx_core::store::{
     background_jobs_resources::{BackgroundSourceOwner, BackgroundSourceServiceGrant},
     Store,
 };
+use plurxd_base::clock::clock_ms;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -68,7 +69,7 @@ struct PacingState {
 /// Physical read, mutex contention, unavailable authority and grant RPC time
 /// are never entered in this clock and still consume active execution budget.
 #[derive(Clone, Default)]
-pub(crate) struct SourcePacingClock {
+pub struct SourcePacingClock {
     state: Arc<Mutex<PacingState>>,
     changed: Arc<tokio::sync::Notify>,
 }
@@ -105,11 +106,12 @@ impl SourcePacingClock {
             state.waiters != 0,
         )
     }
-    pub(crate) async fn scope<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+    pub async fn scope<T>(&self, work: impl std::future::Future<Output = T>) -> T {
         let result = PACING_CLOCK.scope(self.clone(), work).await;
         let paced = self.elapsed().0;
         if !paced.is_zero() {
             tracing::debug!(
+                target: "plurxd::background_jobs::source",
                 source_paced_ms = paced.as_millis(),
                 timing_class = "source_paced",
                 "original-media hash timing includes deliberate finite service holds"
@@ -119,7 +121,7 @@ impl SourcePacingClock {
     }
     /// Replaces the operation's existing active timeout. The finite wall-age
     /// bound remains active budget plus eighteen hours, including paced time.
-    pub(crate) async fn deadline(&self, active_budget: Duration) {
+    pub async fn deadline(&self, active_budget: Duration) {
         let started = tokio::time::Instant::now();
         let baseline = self.elapsed().0;
         let wall = started + active_budget.saturating_add(Duration::from_secs(18 * 60 * 60));
@@ -166,7 +168,7 @@ impl Drop for PacingWait<'_> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) struct SourcePauseBinding(Arc<SourceReadBudget>);
+pub struct SourcePauseBinding(Arc<SourceReadBudget>);
 #[cfg(target_os = "linux")]
 impl Drop for SourcePauseBinding {
     fn drop(&mut self) {
@@ -178,16 +180,16 @@ impl Drop for SourcePauseBinding {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(feature = "test-support", target_os = "linux"))]
 #[derive(Clone, Debug)]
-struct SourcePauseAckObservation {
-    revision: u64,
-    phase: plurx_core::process::bounded::SourcePausePhase,
-    quota_waiters: usize,
-    credited_before_ack: Duration,
+pub struct SourcePauseAckObservation {
+    pub revision: u64,
+    pub phase: plurx_core::process::bounded::SourcePausePhase,
+    pub quota_waiters: usize,
+    pub credited_before_ack: Duration,
 }
 
-pub(crate) struct SourceReadBudget {
+pub struct SourceReadBudget {
     store: Arc<dyn Store>,
     owner: BackgroundSourceOwner,
     analysis_phase: Option<plurx_core::store::analysis_coordination::AnalysisPhysicalPhase>,
@@ -201,11 +203,11 @@ pub(crate) struct SourceReadBudget {
     #[cfg(target_os = "linux")]
     native_probes: AtomicUsize,
     pause_controller: Mutex<Option<plurx_core::process::bounded::SourcePauseController>>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
     test_pause_acks: Mutex<Vec<SourcePauseAckObservation>>,
 }
 impl SourceReadBudget {
-    pub(crate) fn new(
+    pub fn new(
         store: Arc<dyn Store>,
         owner: BackgroundSourceOwner,
         cancel: CancellationToken,
@@ -215,7 +217,7 @@ impl SourceReadBudget {
     /// The supervisor cancels this phase budget after its children join and
     /// before settling its exact receipt. The next physical phase gets a new
     /// budget, UUID and sequence; owner-only construction cannot obtain service.
-    pub(crate) fn from_analysis_phase(
+    pub fn from_analysis_phase(
         store: Arc<dyn Store>,
         phase: plurx_core::store::analysis_coordination::AnalysisPhysicalPhase,
         cancel: CancellationToken,
@@ -241,7 +243,7 @@ impl SourceReadBudget {
             #[cfg(target_os = "linux")]
             native_probes: AtomicUsize::new(0),
             pause_controller: Mutex::new(None),
-            #[cfg(all(test, target_os = "linux"))]
+            #[cfg(all(feature = "test-support", target_os = "linux"))]
             test_pause_acks: Mutex::new(Vec::new()),
         })
     }
@@ -255,7 +257,7 @@ impl SourceReadBudget {
     /// The existing operation supervisor retains this exact receipt and must
     /// release it explicitly after every read/bridge joins. The budget owns no
     /// cleanup actor and never treats Drop or lease expiry as completion.
-    pub(crate) fn from_existing_custody(
+    pub fn from_existing_custody(
         store: Arc<dyn Store>,
         custody: &plurx_core::store::background_jobs_resources::BackgroundSourceCustodyToken,
         cancel: CancellationToken,
@@ -263,16 +265,16 @@ impl SourceReadBudget {
         Self::new(store, custody.owner.clone(), cancel)
     }
     #[cfg(target_os = "linux")]
-    pub(crate) async fn source_may_continue(&self) -> Result<bool, String> {
+    pub async fn source_may_continue(&self) -> Result<bool, String> {
         if let Some(phase) = &self.analysis_phase {
             return self
                 .store
-                .analysis_source_phase_current(phase, crate::clock::clock_ms())
+                .analysis_source_phase_current(phase, clock_ms())
                 .await
                 .map_err(|error| format!("source phase observation: {error}"));
         }
         self.store
-            .background_source_may_continue(self.owner.clone(), crate::clock::clock_ms())
+            .background_source_may_continue(self.owner.clone(), clock_ms())
             .await
             .map_err(|error| format!("source authority observation: {error}"))
     }
@@ -280,33 +282,33 @@ impl SourceReadBudget {
     /// settlement. Only the exact Job fence has a replicated release/resume
     /// transition; analysis/offline/read owners keep their custody charged.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn pause_verified(&self) -> Result<bool, String> {
+    pub async fn pause_verified(&self) -> Result<bool, String> {
         match &self.owner {
             BackgroundSourceOwner::Job { token } => self
                 .store
-                .pause_background_source(token.clone(), crate::clock::clock_ms())
+                .pause_background_source(token.clone(), clock_ms())
                 .await
                 .map_err(|error| format!("source pause authority: {error}")),
             _ => Ok(true),
         }
     }
     #[cfg(target_os = "linux")]
-    pub(crate) async fn resume_verified(&self) -> Result<bool, String> {
+    pub async fn resume_verified(&self) -> Result<bool, String> {
         match &self.owner {
             BackgroundSourceOwner::Job { token } => self
                 .store
-                .resume_background_source(token.clone(), crate::clock::clock_ms())
+                .resume_background_source(token.clone(), clock_ms())
                 .await
                 .map_err(|error| format!("source resume authority: {error}")),
             _ => self.source_may_continue().await,
         }
     }
-    pub(crate) async fn wait_pressure(&self) {
+    pub async fn wait_pressure(&self) {
         loop {
             if self.cancel.is_cancelled()
                 || !self
                     .store
-                    .background_source_may_continue(self.owner.clone(), crate::clock::clock_ms())
+                    .background_source_may_continue(self.owner.clone(), clock_ms())
                     .await
                     .unwrap_or(false)
             {
@@ -314,13 +316,13 @@ impl SourceReadBudget {
             }
             tokio::select! {
                 ()=self.cancel.cancelled()=>return,
-                ()=crate::source_custody::source_pressure_changed().notified()=>{},
+                ()=crate::source_budget::source_pressure_changed().notified()=>{},
                 ()=tokio::time::sleep(Duration::from_millis(250))=>{},
             }
         }
     }
 
-    pub(crate) fn invalidate_grant(&self) {
+    pub fn invalidate_grant(&self) {
         self.invalidated
             .store(true, std::sync::atomic::Ordering::Release);
         self.changed.notify_waiters();
@@ -329,11 +331,11 @@ impl SourceReadBudget {
     /// A finite receipt was successfully issued and exhausted. This is not
     /// an I/O stop acknowledgement: the owned controller must still verify
     /// every process thread and await actual daemon reads before releasing IO.
-    pub(crate) fn pacing_waiters(&self) -> usize {
+    pub fn pacing_waiters(&self) -> usize {
         self.pacing_waiters.load(Ordering::Acquire)
     }
     #[cfg(target_os = "linux")]
-    pub(crate) fn bind_pause_controller(
+    pub fn bind_pause_controller(
         self: &Arc<Self>,
         controller: plurx_core::process::bounded::SourcePauseController,
     ) -> SourcePauseBinding {
@@ -350,8 +352,8 @@ impl SourceReadBudget {
     }
     // Called only after the real pause_source RPC acknowledged a verified
     // aggregate stop, before any subsequent finite-slot credit confirmation.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn record_test_pause_ack(
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    pub fn record_test_pause_ack(
         &self,
         control: &plurx_core::process::bounded::SourcePauseController,
         revision: u64,
@@ -406,18 +408,18 @@ impl SourceReadBudget {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn begin_native_probe(&self) {
+    pub fn begin_native_probe(&self) {
         self.native_probes
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn finish_native_probe(&self) {
+    pub fn finish_native_probe(&self) {
         self.native_probes
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 
-    pub(crate) fn native_probes_joined(&self) -> bool {
+    pub fn native_probes_joined(&self) -> bool {
         #[cfg(target_os = "linux")]
         return self
             .native_probes
@@ -427,10 +429,10 @@ impl SourceReadBudget {
         true
     }
 
-    pub(crate) fn cancellation(&self) -> CancellationToken {
+    pub fn cancellation(&self) -> CancellationToken {
         self.cancel.clone()
     }
-    pub(crate) async fn allowance(&self, max: usize) -> Result<usize, String> {
+    pub async fn allowance(&self, max: usize) -> Result<usize, String> {
         let operation =
             plurx_core::process::bounded::cancellation().unwrap_or_else(|| self.cancel.clone());
         self.allowance_cancellable(max, &operation).await
@@ -465,7 +467,7 @@ impl SourceReadBudget {
             {
                 *cached = None;
             }
-            let now = crate::clock::clock_ms();
+            let now = clock_ms();
             if let Some(grant) = cached.as_ref() {
                 if let Some(count) = reserve(grant, max, now)? {
                     return Ok(count);
@@ -481,41 +483,52 @@ impl SourceReadBudget {
                     granted=self.claim_service(now)=>granted.map_err(|error|format!("source byte grant: {error}"))?,
                 };
                 if let Some(grant) = cached.as_ref() {
-                    if let Some(count) = reserve(grant, max, crate::clock::clock_ms())? {
+                    if let Some(count) = reserve(grant, max, clock_ms())? {
                         return Ok(count);
                     }
                 }
             }
             let wait = cached.as_ref().map_or(250, |grant| {
-                grant
-                    .expires_at_ms
-                    .saturating_sub(crate::clock::clock_ms())
-                    .clamp(1, 250)
+                grant.expires_at_ms.saturating_sub(clock_ms()).clamp(1, 250)
             });
             // Enter only after a successful finite receipt with no bytes
             // left. Drop the hold before any next Store RPC or physical read.
             // None/unlimited/error paths must consume ordinary active time.
             let _pacing = cached
                 .as_ref()
-                .filter(|grant| {
-                    grant.byte_allowance.is_some() && crate::clock::clock_ms() < grant.expires_at_ms
-                })
+                .filter(|grant| grant.byte_allowance.is_some() && clock_ms() < grant.expires_at_ms)
                 .map(|_| self.pacing_wait());
             tokio::select! {
                 ()=cancel.cancelled()=>return Err("source read cancelled".into()),
                 ()=self.cancel.cancelled()=>return Err("source owner cancelled".into()),
                 ()=self.changed.notified()=>{},
-                ()=crate::source_custody::source_pressure_changed().notified()=>{},
+                ()=crate::source_budget::source_pressure_changed().notified()=>{},
                 ()=tokio::time::sleep(Duration::from_millis(wait as u64))=>{},
             }
         }
     }
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) async fn install_test_service_grant(&self, grant: BackgroundSourceServiceGrant) {
-        *self.grant.lock().await = Some(grant);
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    pub fn test_pause_acks(&self) -> Vec<SourcePauseAckObservation> {
+        self.test_pause_acks.lock().expect("pause ACKs").clone()
     }
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) async fn current_reserved_test_bytes(&self) -> Option<u64> {
+
+    #[cfg(feature = "test-support")]
+    pub async fn install_test_service_grant(&self, grant: BackgroundSourceServiceGrant) {
+        self.install_test_service_grant_with(|| grant).await;
+    }
+
+    /// Start a timed receipt only after acquiring the allocator lock.
+    #[cfg(feature = "test-support")]
+    pub async fn install_test_service_grant_with(
+        &self,
+        make_grant: impl FnOnce() -> BackgroundSourceServiceGrant,
+    ) {
+        let mut grant = self.grant.lock().await;
+        *grant = Some(make_grant());
+    }
+
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
+    pub async fn current_reserved_test_bytes(&self) -> Option<u64> {
         let grant = self.grant.lock().await;
         let receipt = &grant.as_ref()?.receipt_id;
         SPENT
@@ -527,7 +540,7 @@ impl SourceReadBudget {
 
     /// Blocking sparse read workers retain their operation cancellation and
     /// use this same asynchronous allocator through the captured runtime.
-    pub(crate) fn allowance_blocking(
+    pub fn allowance_blocking(
         &self,
         max: usize,
         cancel: &CancellationToken,
@@ -539,7 +552,7 @@ impl SourceReadBudget {
 
 /// This runs inside the pre-existing read owner, never in Drop or a new actor.
 /// Close-before-resolve fences delayed registration/renewal acknowledgements.
-pub(crate) async fn settle_read_lease(
+pub async fn settle_read_lease(
     store: &Arc<dyn plurx_core::store::Store>,
     owner: &plurx_core::store::background_jobs_resources::BackgroundSourceOwner,
     mut receipt: Option<plurx_core::store::background_jobs_resources::BackgroundSourceCustodyToken>,
@@ -547,12 +560,12 @@ pub(crate) async fn settle_read_lease(
 ) {
     loop {
         match store
-            .close_read_attestation_source_lease(owner.clone(), crate::clock::clock_ms())
+            .close_read_attestation_source_lease(owner.clone(), clock_ms())
             .await
         {
             Ok(_) => break,
             Err(error) => {
-                tracing::warn!(%error,"source read lease settlement pending");
+                tracing::warn!(target: "plurxd::background_jobs::source", %error, "source read lease settlement pending");
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
@@ -560,15 +573,15 @@ pub(crate) async fn settle_read_lease(
     loop {
         if let Some(held) = receipt.take() {
             if physical_joined {
-                crate::background_jobs::settle_joined_source_custody(store, held).await;
+                super::settle_joined_source_custody(store, held).await;
             } else {
-                crate::background_jobs::release_unread_source_lease(store, held).await;
+                super::release_unread_source_lease(store, held).await;
             }
             return;
         } else {
             use plurx_core::store::background_jobs_resources::BackgroundSourceRegistration;
             match store
-                .register_background_source_custody(owner.clone(), crate::clock::clock_ms())
+                .register_background_source_custody(owner.clone(), clock_ms())
                 .await
             {
                 Ok(BackgroundSourceRegistration::Registered(held)) => {
@@ -579,7 +592,9 @@ pub(crate) async fn settle_read_lease(
                     BackgroundSourceRegistration::LostOwnership
                     | BackgroundSourceRegistration::NotRequired,
                 ) => return,
-                Err(error) => tracing::warn!(%error,"resolving source read lease receipt"),
+                Err(error) => {
+                    tracing::warn!(target: "plurxd::background_jobs::source", %error, "resolving source read lease receipt")
+                }
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -594,7 +609,7 @@ impl crate::source_budget::SourceBudget for SourceReadBudget {
 }
 
 tokio::task_local! { static SOURCE_BUDGET: Arc<SourceReadBudget>; }
-pub(crate) async fn budgeted<T>(
+pub async fn budgeted<T>(
     budget: Arc<SourceReadBudget>,
     work: impl std::future::Future<Output = T>,
 ) -> T {
@@ -604,7 +619,7 @@ pub(crate) async fn budgeted<T>(
         .scope(budget, crate::source_budget::scope(read_budget, work))
         .await
 }
-pub(crate) fn source_budget() -> Option<Arc<SourceReadBudget>> {
+pub fn source_budget() -> Option<Arc<SourceReadBudget>> {
     SOURCE_BUDGET.try_with(Arc::clone).ok()
 }
 
@@ -612,7 +627,7 @@ impl super::JobFence {
     /// Whether this claim registered physical source custody. A job whose
     /// resources name no `source_io` key (a contract v2 targeted probe) has
     /// none, and the source service grants bytes only to a custody owner.
-    pub(crate) fn holds_source_custody(&self) -> bool {
+    pub fn holds_source_custody(&self) -> bool {
         self.0.source_custody.is_some()
     }
 }
@@ -644,227 +659,6 @@ mod tests {
         assert!(source_budget().is_none());
         assert!(crate::source_budget::current().is_none());
         active.finish().await;
-    }
-
-    #[cfg(target_os = "linux")]
-    #[derive(Clone, Copy, Debug)]
-    struct QuotaChildTiming {
-        completed: Duration,
-        elapsed: Duration,
-        credited: Duration,
-        active_elapsed: Duration,
-        active_credited: Duration,
-        active_charged: Duration,
-        used_elapsed: Duration,
-        used_credited: Duration,
-        used_charged: Duration,
-    }
-    #[cfg(target_os = "linux")]
-    async fn quota_held_scanner(retain_read_activity: bool) -> (Duration, QuotaChildTiming) {
-        use plurx_core::{
-            process::bounded,
-            transcode::{EncoderCaps, Pipeline},
-        };
-        let (store, _job, active) = crate::background_jobs::tests::active().await;
-        let fence = active.fence();
-        let budget = fence.source_budget();
-        let directory = crate::test_tempdir().expect("create source test temp directory");
-        let manager = crate::transcode::TranscodeManager::new(
-            store,
-            directory.path().into(),
-            EncoderCaps::default(),
-            Pipeline::Cpu,
-        );
-        let admission = Arc::new(
-            manager
-                .admit_fragment()
-                .await
-                .expect("admit quota-pacing probe"),
-        );
-        let cancel = CancellationToken::new();
-        let shutdown = CancellationToken::new();
-        let started = tokio::time::Instant::now();
-        let child_finished = Arc::new(Mutex::new(None));
-        let finished = Arc::clone(&child_finished);
-        let result = tokio::time::timeout(
-            Duration::from_secs(12),
-            crate::source_probe::run_source_admitted_probe(
-                &manager,
-                &admission,
-                &cancel,
-                &shutdown,
-                None,
-                &fence,
-                || async { true },
-                async {
-                    let control =
-                        bounded::source_pause_controller().expect("create source pause controller");
-                    // This is the exact guard held by an outstanding daemon AVIO
-                    // worker. Retaining it forbids aggregate stopped proof even
-                    // when the child's own threads have accepted SIGSTOP.
-                    let activity = if retain_read_activity {
-                        Some(
-                            control
-                                .enlist(&cancel)
-                                .await
-                                .expect("register outstanding daemon source read"),
-                        )
-                    } else {
-                        None
-                    };
-                    let child = async {
-                        let child_started = tokio::time::Instant::now();
-                        let credited_before = control.paused_duration();
-                        let result = bounded::output(
-                            "/bin/sh",
-                            &["-c", "exec sleep 60"],
-                            Duration::from_millis(1200),
-                            1024,
-                            plurx_core::process::ChildWork::background(
-                                "quota-held scanner regression",
-                            ),
-                        )
-                        .await;
-                        let observations = control.test_child_active_timeouts();
-                        let [timeout] = observations.as_slice() else {
-                            panic!(
-                                "one actual child active deadline before reap: {observations:?}"
-                            );
-                        };
-                        assert_eq!(
-                            timeout.child_id,
-                            u64::from(retain_read_activity),
-                            "exact scoped child: {timeout:?}"
-                        );
-                        assert!(timeout.process_id > 0, "{timeout:?}");
-                        assert_eq!(
-                            timeout.active_budget,
-                            Duration::from_millis(1200),
-                            "{timeout:?}"
-                        );
-                        *finished.lock().expect("lock child completion timestamp") =
-                            Some(QuotaChildTiming {
-                                completed: started.elapsed(),
-                                elapsed: child_started.elapsed(),
-                                credited: control.paused_duration().saturating_sub(credited_before),
-                                active_elapsed: timeout.elapsed,
-                                active_credited: timeout.credited,
-                                active_charged: timeout.charged,
-                                used_elapsed: timeout.used_elapsed,
-                                used_credited: timeout.used_credited,
-                                used_charged: timeout.used_charged,
-                            });
-                        result
-                    };
-                    let allowance = async {
-                        // Start the finite hold with the read, after fragment
-                        // admission and the initial source-authority check.
-                        // Their latency must not consume this test receipt.
-                        let mut grant = budget.grant.lock().await;
-                        let now = crate::clock::clock_ms();
-                        *grant = Some(BackgroundSourceServiceGrant {
-                            receipt_id: uuid::Uuid::new_v4().to_string(),
-                            epoch_id: now / 5000,
-                            expires_at_ms: now + 3000,
-                            byte_allowance: Some(0),
-                            resource_keys: vec!["source_io".into()],
-                        });
-                        drop(grant);
-                        budget.allowance(1).await
-                    };
-                    let (child, allowance) = tokio::join!(child, allowance);
-                    drop(activity);
-                    allowance.expect("source allowance resolves after the quota hold");
-                    child
-                },
-            ),
-        )
-        .await
-        .expect("bounded source probe finishes at its deadline");
-        let elapsed = started.elapsed();
-        assert_eq!(
-            result
-                .expect_err("probe must stop after its child deadline")
-                .kind(),
-            std::io::ErrorKind::TimedOut
-        );
-        let child_finished = child_finished
-            .lock()
-            .expect("lock child completion timestamp")
-            .expect("child completion is recorded before probe returns");
-        assert_eq!(budget.pacing_waiters(), 0);
-        let acks = budget.test_pause_acks.lock().expect("pause ACKs").clone();
-        if !retain_read_activity {
-            let first = acks.first().expect("actual verified-stop Store pause ACK");
-            assert!(first.revision > 0, "{first:?}");
-            assert_eq!(first.phase, bounded::SourcePausePhase::Paused, "{first:?}");
-            // The ACK may precede a finite waiter during a pressure hold;
-            // the real controller still requires a live waiter for credit.
-            assert_eq!(
-                first.credited_before_ack,
-                Duration::ZERO,
-                "credit before first Store ACK: {first:?}; quota_waiters_at_ack={}",
-                first.quota_waiters
-            );
-            assert!(
-                !child_finished.active_credited.is_zero(),
-                "no confirmed finite hold: {child_finished:?}; ACKs={acks:?}"
-            );
-        } else {
-            assert_eq!(
-                child_finished.active_credited,
-                Duration::ZERO,
-                "live daemon read cannot earn aggregate credit: {child_finished:?}; ACKs={acks:?}"
-            );
-        }
-        active.finish().await;
-        (elapsed, child_finished)
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn finite_quota_held_scanner_preserves_active_budget_after_verified_stop() {
-        let (elapsed, child_finished) = quota_held_scanner(false).await;
-        assert!(
-            child_finished.active_charged >= Duration::from_millis(1200),
-            "actual run_group timeout must retain 1200ms charged active allowance before kill/reap: total={elapsed:?}, child={child_finished:?}"
-        );
-        assert_eq!(
-            child_finished.used_charged,
-            child_finished
-                .used_elapsed
-                .saturating_sub(child_finished.used_credited),
-            "used-decision diagnostic, separate from actual pre-error clock: {child_finished:?}"
-        );
-        assert_eq!(
-            child_finished.active_charged,
-            child_finished
-                .active_elapsed
-                .saturating_sub(child_finished.active_credited),
-            "actual internal timer observation: {child_finished:?}"
-        );
-        assert!(
-            child_finished.elapsed >= child_finished.active_elapsed,
-            "output contains the actual child wait: {child_finished:?}"
-        );
-        assert!(
-            child_finished.credited >= child_finished.active_credited,
-            "output credit contains child credit: {child_finished:?}"
-        );
-        assert!(
-            elapsed >= child_finished.completed,
-            "total={elapsed:?}, child={child_finished:?}"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn outstanding_daemon_read_still_spends_active_budget_despite_quota_hold() {
-        let (_elapsed, child_finished) = quota_held_scanner(true).await;
-        assert!(
-            child_finished.completed < Duration::from_millis(2400),
-            "a live daemon read is not aggregate source quiescence: {child_finished:?}"
-        );
     }
 
     #[cfg(target_os = "linux")]
@@ -918,7 +712,8 @@ mod tests {
         // Neither an actual read nor a refused budget request enters the
         // quota-wait clock. They remain ordinary active execution time.
         assert!(budget.allowance(0).await.is_err());
-        let directory = crate::test_tempdir().expect("create source test temp directory");
+        let root = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp directory");
+        let directory = tempfile::tempdir_in(root).expect("create source test temp directory");
         let source = directory.path().join("active-read.bin");
         tokio::fs::write(&source, vec![1u8; 4096])
             .await
@@ -936,94 +731,9 @@ mod tests {
         active.finish().await;
     }
 
-    #[tokio::test]
-    async fn source_bridges_share_actual_byte_service_and_keep_cloned_descriptor_ranges_independent(
-    ) {
-        let (_store, _job, active) = crate::background_jobs::tests::active().await;
-        let budget = active.fence().source_budget();
-        let now = crate::clock::clock_ms();
-        // Inject only the allocator's issued receipt. Core Store tests cover
-        // allocation/conjunction; this case exercises the real HTTP and file
-        // hooks. A generous fixture expiry isolates byte limits from timing.
-        *budget.grant.lock().await = Some(BackgroundSourceServiceGrant {
-            receipt_id: uuid::Uuid::new_v4().to_string(),
-            epoch_id: now / 5000,
-            expires_at_ms: now + 60_000,
-            byte_allowance: Some(4096),
-            resource_keys: vec!["source_io".into()],
-        });
-        let directory = tempfile::tempdir().expect("source bridge fixture");
-        let path = directory.path().join("positioned.bin");
-        let bytes: Vec<u8> = (0..8192).map(|index| ((index / 2048) * 53) as u8).collect();
-        tokio::fs::write(&path, &bytes)
-            .await
-            .expect("source fixture");
-        let held = std::fs::File::open(&path).expect("held source");
-        let a = crate::source_input::SourceInput::open_background_held(
-            crate::fragment_index_cluster::SourceFence::clone_current_held(&held)
-                .expect("first capability"),
-            "application/octet-stream",
-            budget.clone(),
-        )
-        .await
-        .expect("first bridge");
-        let b = crate::source_input::SourceInput::open_background_held(
-            crate::fragment_index_cluster::SourceFence::clone_current_held(&held)
-                .expect("same open description"),
-            "application/octet-stream",
-            budget.clone(),
-        )
-        .await
-        .expect("second bridge");
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("loopback client");
-        async fn range(client: &reqwest::Client, url: &str, from: u64) -> Vec<u8> {
-            client
-                .get(url)
-                .header(
-                    reqwest::header::RANGE,
-                    format!("bytes={from}-{}", from + 2047),
-                )
-                .send()
-                .await
-                .expect("range request")
-                .error_for_status()
-                .expect("range status")
-                .bytes()
-                .await
-                .expect("range body")
-                .to_vec()
-        }
-        let (first, second) =
-            tokio::join!(range(&client, a.url(), 0), range(&client, b.url(), 4096));
-        assert_eq!(first, &bytes[..2048]);
-        assert_eq!(second, &bytes[4096..6144]);
-        let response = client
-            .get(a.url())
-            .header(reqwest::header::RANGE, "bytes=0-0")
-            .send()
-            .await
-            .expect("exhausted request headers");
-        {
-            let body = response.bytes();
-            tokio::pin!(body);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), &mut body)
-                    .await
-                    .is_err(),
-                "two helpers spent the one 4096-byte receipt; neither may start an extra source byte"
-            );
-        }
-        a.close_and_wait().await.expect("first source cleanup");
-        b.close_and_wait().await.expect("second source cleanup");
-        active.finish().await;
-    }
-
     #[test]
     fn renewing_permission_inside_the_same_epoch_never_forgets_spent_bytes() {
-        let epoch = crate::clock::clock_ms() / 5000;
+        let epoch = clock_ms() / 5000;
         let now = epoch * 5000;
         let mut grant = BackgroundSourceServiceGrant {
             receipt_id: uuid::Uuid::new_v4().to_string(),
@@ -1049,7 +759,7 @@ mod tests {
 
     #[test]
     fn replayed_epoch_receipts_share_spend_and_never_reset_finite_allowance() {
-        let now = crate::clock::clock_ms();
+        let now = clock_ms();
         let grant = BackgroundSourceServiceGrant {
             receipt_id: uuid::Uuid::new_v4().to_string(),
             epoch_id: now / 5000,

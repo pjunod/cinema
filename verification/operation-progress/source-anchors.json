@@ -1,43 +1,43 @@
 [
   {
     "table": "01 candidate admission",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "pub(crate) async fn claim_library(",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "02 claim ambiguity deadline",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "async fn claim_with_resolution_inner(",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "03 queue heartbeat lock",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "async fn renew(&self) -> Result<bool, StoreError> {",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "04 bind queue owner",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "pub(crate) async fn bind_library(",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "05 complete queue owner",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "pub(crate) async fn complete_library(",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "06 queue heartbeat retirement",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "pub(crate) async fn finish_original_controller(&self) -> BackgroundControllerClosed {",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "07 queue retirement lock",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },

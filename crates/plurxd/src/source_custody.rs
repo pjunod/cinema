@@ -121,33 +121,7 @@ const LEASE_MS: i64 = 30_000;
 pub(crate) const SERVICE_EPOCH_MS: i64 = 5_000;
 pub(crate) const BACKGROUND_QUANTUM: u64 = 1_048_576;
 
-/// The revision lets an owner detect a pressure transition that arrived
-/// while it was awaiting a Store RPC, when a Notify subscription was absent.
-pub(crate) struct SourcePressureSignal {
-    changed: tokio::sync::Notify,
-    revision: std::sync::atomic::AtomicU64,
-}
-impl SourcePressureSignal {
-    pub(crate) fn notified(&self) -> impl std::future::Future<Output = ()> + '_ {
-        self.changed.notified()
-    }
-    pub(crate) fn notify_waiters(&self) {
-        self.revision
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.changed.notify_waiters();
-    }
-    #[cfg(target_os = "linux")]
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision.load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-pub(crate) fn source_pressure_changed() -> &'static SourcePressureSignal {
-    static CHANGED: OnceLock<SourcePressureSignal> = OnceLock::new();
-    CHANGED.get_or_init(|| SourcePressureSignal {
-        changed: tokio::sync::Notify::new(),
-        revision: std::sync::atomic::AtomicU64::new(0),
-    })
-}
+pub(crate) use plurxd_admission::source_budget::source_pressure_changed;
 
 #[derive(Clone)]
 pub(crate) struct SourceIdentity {

@@ -1446,6 +1446,8 @@ class RepositoryContractTests(unittest.TestCase):
             ("crates/plurxd-media/src/pipeprobe.rs", {"plurxd-media", "plurxd"}),
             ("crates/plurxd-media/src/pipeprobe/signal.rs", {"plurxd-media", "plurxd"}),
             ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd"}),
+            ("crates/plurxd-admission/src/background_jobs.rs", {"plurxd-admission", "plurxd"}),
+            ("crates/plurxd/src/background_jobs/daemon_tests.rs", {"plurxd"}),
             ("crates/plurxd/src/http/mod.rs", {"plurxd"}),
         ]:
             with self.subTest(path=path):

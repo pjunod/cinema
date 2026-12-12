@@ -5,6 +5,7 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::background_jobs::JobFence;
 use plurx_core::domain::MediaFile;
 use plurx_core::error::StoreError;
 use plurx_core::segplan::FragmentIndex;
@@ -52,6 +53,21 @@ pub(crate) trait CheckpointLease: Sync {
     async fn checkpoint(&self, checkpoint: serde_json::Value) -> Result<bool, StoreError>;
     async fn live(&self) -> bool;
     async fn source_checkpoint_artifacts(&self, node_id: &str) -> Result<Vec<String>, StoreError>;
+}
+
+#[async_trait::async_trait]
+impl CheckpointLease for JobFence {
+    async fn checkpoint(&self, checkpoint: serde_json::Value) -> Result<bool, StoreError> {
+        JobFence::checkpoint(self, checkpoint).await
+    }
+
+    async fn live(&self) -> bool {
+        self.snapshot().await.is_some()
+    }
+
+    async fn source_checkpoint_artifacts(&self, node_id: &str) -> Result<Vec<String>, StoreError> {
+        JobFence::source_checkpoint_artifacts(self, node_id).await
+    }
 }
 
 pub(crate) const PEER_PATH_PREFIX: &str = "/internal/media/fragment-index/";

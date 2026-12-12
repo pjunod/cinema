@@ -67,7 +67,7 @@ mod ffmpeg;
 mod ffmpeg_support;
 mod fontenv;
 mod fragindex;
-mod fragment_admission;
+pub(crate) use plurxd_admission::fragment_admission;
 mod fragment_index_cluster;
 mod fs_space;
 mod hdr10plus_copy_serving;
@@ -131,7 +131,7 @@ mod sharing_host;
 mod sharing_network;
 #[cfg(test)]
 mod sharing_protocol_fixture;
-mod source_budget;
+pub(crate) use plurxd_admission::source_budget;
 mod source_custody;
 mod source_fence;
 mod source_generation;

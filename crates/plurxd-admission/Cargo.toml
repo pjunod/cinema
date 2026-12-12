@@ -14,6 +14,9 @@ doctest = false
 test-support = []
 
 [dependencies]
+plurxd-base = { path = "../plurxd-base" }
+sha2.workspace = true
+uuid.workspace = true
 plurx-core = { path = "../plurx-core", features = ["hiqlite-store"] }
 plurxd-cluster = { path = "../plurxd-cluster" }
 plurxd-telemetry = { path = "../plurxd-telemetry" }
@@ -29,6 +32,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 plurxd-telemetry = { path = "../plurxd-telemetry", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 

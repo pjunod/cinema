@@ -5,21 +5,21 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-pub(crate) const CLAIM: u8 = 1;
-pub(crate) const RENEW: u8 = 2;
-pub(crate) const PUBLISH: u8 = 4;
-pub(crate) const COMPLETE: u8 = 8;
+pub const CLAIM: u8 = 1;
+pub const RENEW: u8 = 2;
+pub const PUBLISH: u8 = 4;
+pub const COMPLETE: u8 = 8;
 // Generic settlement and completion discard the same final Store reply.
 pub(super) const SETTLE: u8 = COMPLETE;
-pub(crate) const SOURCE_REGISTER: u8 = 16;
-pub(crate) const SOURCE_RELEASE: u8 = 32;
+pub const SOURCE_REGISTER: u8 = 16;
+pub const SOURCE_RELEASE: u8 = 32;
 struct Replies {
     pending: AtomicU8,
     dropped: AtomicU8,
 }
 tokio::task_local! { static REPLIES: Arc<Replies>; }
 
-pub(crate) fn after_commit<T>(point: u8, result: Result<T, StoreError>) -> Result<T, StoreError> {
+pub fn after_commit<T>(point: u8, result: Result<T, StoreError>) -> Result<T, StoreError> {
     if result.is_ok()
         && REPLIES
             .try_with(|replies| {
@@ -38,7 +38,7 @@ pub(crate) fn after_commit<T>(point: u8, result: Result<T, StoreError>) -> Resul
     result
 }
 
-pub(crate) async fn dropping<F: Future>(points: u8, future: F) -> (F::Output, u8) {
+pub async fn dropping<F: Future>(points: u8, future: F) -> (F::Output, u8) {
     let replies = Arc::new(Replies {
         pending: AtomicU8::new(points),
         dropped: AtomicU8::new(0),
@@ -52,14 +52,14 @@ pub(crate) async fn dropping<F: Future>(points: u8, future: F) -> (F::Output, u8
 /// or `Pressure` stalls an arm that has already been selected. The task-local
 /// deliberately does not flow into spawned heartbeat tasks; those transitions
 /// remain covered by storage schedules or explicitly unchecked.
-#[cfg(test)]
-pub(crate) mod worker {
+#[cfg(any(test, feature = "test-support"))]
+pub mod worker {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tokio::sync::{mpsc, oneshot, Mutex};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub(crate) enum Point {
+    pub enum Point {
         Claimed,
         DomainUnavailable,
         DomainAcquired,
@@ -82,19 +82,19 @@ pub(crate) mod worker {
     }
 
     #[derive(Debug, Clone)]
-    pub(crate) struct Event {
-        pub(crate) worker: String,
-        pub(crate) point: Point,
-        pub(crate) signals: Option<Signals>,
+    pub struct Event {
+        pub worker: String,
+        pub point: Point,
+        pub signals: Option<Signals>,
     }
 
     #[derive(Debug, Clone)]
-    pub(crate) struct Signals {
-        pub(crate) queue_loss: tokio_util::sync::CancellationToken,
-        pub(crate) domain_loss: tokio_util::sync::CancellationToken,
+    pub struct Signals {
+        pub queue_loss: tokio_util::sync::CancellationToken,
+        pub domain_loss: tokio_util::sync::CancellationToken,
     }
 
-    pub(crate) struct Scope {
+    pub struct Scope {
         worker: String,
         observe: mpsc::UnboundedSender<Event>,
         pause: Mutex<Option<(Point, oneshot::Receiver<()>)>>,
@@ -122,7 +122,7 @@ pub(crate) mod worker {
 
     tokio::task_local! { static CURRENT: Arc<Scope>; }
 
-    pub(crate) fn scope(
+    pub fn scope(
         worker: impl Into<String>,
         observe: mpsc::UnboundedSender<Event>,
         pause: Option<(Point, oneshot::Receiver<()>)>,
@@ -137,18 +137,18 @@ pub(crate) mod worker {
         })
     }
 
-    pub(crate) fn on_pause_end(scope: &Scope, observe: impl FnOnce() + Send + 'static) {
+    pub fn on_pause_end(scope: &Scope, observe: impl FnOnce() + Send + 'static) {
         *scope
             .on_pause_end
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(observe));
     }
 
-    pub(crate) async fn at(point: Point) {
+    pub async fn at(point: Point) {
         at_with_signals(point, None).await;
     }
 
-    pub(crate) async fn at_with_signals(point: Point, signals: Option<Signals>) {
+    pub async fn at_with_signals(point: Point, signals: Option<Signals>) {
         let Some(scope) = CURRENT.try_with(Arc::clone).ok() else {
             return;
         };
@@ -174,17 +174,17 @@ pub(crate) mod worker {
         }
     }
 
-    pub(crate) fn force_pressure() -> bool {
+    pub fn force_pressure() -> bool {
         CURRENT
             .try_with(|scope| scope.force_pressure.load(Ordering::Acquire))
             .unwrap_or(false)
     }
 
-    pub(crate) fn set_force_pressure(scope: &Scope, forced: bool) {
+    pub fn set_force_pressure(scope: &Scope, forced: bool) {
         scope.force_pressure.store(forced, Ordering::Release);
     }
 
-    pub(crate) async fn run<F: std::future::Future>(scope: Arc<Scope>, future: F) -> F::Output {
+    pub async fn run<F: std::future::Future>(scope: Arc<Scope>, future: F) -> F::Output {
         CURRENT.scope(scope, future).await
     }
 }

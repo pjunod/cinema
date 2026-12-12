@@ -4069,13 +4069,17 @@ dependencies = [
  "futures-util",
  "http-body",
  "plurx-core",
+ "plurxd-base",
  "plurxd-cluster",
  "plurxd-telemetry",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

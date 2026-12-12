@@ -234,6 +234,11 @@ before that transaction; an uncommitted orphan cannot become a current result.
 The queue bounds active work, request receipts and attempt history. Its SQL
 contract and numerical limits live in
 [`background_jobs.rs`](../crates/plurx-core/src/store/background_jobs.rs).
+The [admission controller](../crates/plurxd-admission/src/background_jobs.rs)
+owns claim renewal and the job fence. Its [source read budget](../crates/plurxd-admission/src/background_jobs/source.rs)
+tracks how many bytes each lease owner can still spend. The
+[daemon adapter](../crates/plurxd/src/background_jobs.rs) exposes the controller
+alongside analysis reconciliation.
 Idle consumers poll with local jitter and make no empty-queue writes. Metrics
 read cached observations; Activity exposes paged work and attempt history.
 Developer prerequisites are advisory and never veto saving enable preferences.

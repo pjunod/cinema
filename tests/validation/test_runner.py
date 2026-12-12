@@ -141,6 +141,19 @@ class CatalogCase(unittest.TestCase):
                     f"{relative} must run the three-voter Store contract",
                 )
 
+    def test_fragment_admission_still_selects_both_cluster_and_playback_contracts(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        path = "crates/plurxd-admission/src/fragment_admission.rs"
+        selection = select_points(catalog, (path,))
+        for point in (
+            "cluster.membership",
+            "cluster.media-observation",
+            "playback.pipeline",
+            "playback.translation",
+        ):
+            with self.subTest(point=point):
+                self.assertIn(f"path:{path}", selection.reasons.get(point, ()))
+
     def test_gitignore_changes_select_the_validation_framework(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
         selection = select_points(catalog, (".gitignore",))
