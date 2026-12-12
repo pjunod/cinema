@@ -1,0 +1,1 @@
+- **2026-12-12 · Configured soundtrack language.** Owner Codex. The audio selector honors the configured language and falls back to the container default. The regression checks the track layout of Masters of the Universe (2026) and verifies that item details, playback decisions, offline options, and live sessions agree.

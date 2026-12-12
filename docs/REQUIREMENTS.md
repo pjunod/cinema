@@ -31,7 +31,7 @@ The defining requirement: **the server gets out of the way**.
 - **REQ-PLAY-5 — 4K HDR10 / Dolby Vision first-class.** HDR10 direct play wherever hardware allows; DV profile detection (P5/P7/P8) stored per file; sane fallbacks per device (HDR10 base layer where valid, tone-mapped SDR otherwise). No washed-out purple playback, ever.
 - **REQ-PLAY-6 — Lossless audio first-class.** TrueHD/Atmos and DTS-HD MA passthrough where the device chain supports it; clean codec fallback (EAC3/AC3/AAC downmix) where it doesn't, with per-device audio policies in the same profile system.
 - **REQ-SUB-1 — Baseline subtitles.** SRT/VTT (text) and PGS/VobSub (image) supported at launch; image subs burn in when the target can't render them.
-- **REQ-SUB-2 — Styled subs (ASS/SSA).** Full styling — fonts, positioning, karaoke — via libass on clients that can, burn-in during transcode elsewhere. May ship as a fast-follow to v1, but track selection defaults for dual-audio anime (prefer-original + subs vs. dub) are v1 data-model requirements.
+- **REQ-SUB-2 — Styled subs (ASS/SSA).** Full styling — fonts, positioning, karaoke — via libass on clients that can, burn-in during transcode elsewhere. May ship as a fast-follow to v1, but selecting original audio with subtitles or a dubbed track on dual-audio anime is a v1 data-model requirement.
 - **REQ-PLAY-7 — Trickplay/seek.** Accurate seeking in all modes (direct, remux, transcode); chapter support; resume from watch state on any client.
 
 ## 3a. Live TV (one HDHomeRun tuner)

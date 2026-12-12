@@ -19,9 +19,7 @@ use plurx_core::domain::{
     CachedTranscode, NewOfflinePackage, OfflineCreateOutcome, OfflineLeaseOutcome, OfflinePackage,
 };
 use plurx_core::store::keys;
-use plurx_core::tracks::{
-    is_native_text_subtitle, prefers_original_audio, select_tracks, LangPrefs, SubMode,
-};
+use plurx_core::tracks::{is_native_text_subtitle, select_tracks, SubMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -134,7 +132,7 @@ pub struct OfflineOptions {
 }
 
 pub async fn options(
-    _user: AuthUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
     AxPath(file_id): AxPath<i64>,
     Query(query): Query<OptionsQuery>,
@@ -179,17 +177,17 @@ pub async fn options(
         })
         .collect();
 
-    let prefs = LangPrefs {
-        audio_lang: query.audio_lang.unwrap_or_else(|| "eng".to_owned()),
-        sub_lang: query.subtitle_lang.unwrap_or_else(|| "eng".to_owned()),
-        sub_mode: SubMode::parse(query.subtitle_mode.as_deref().unwrap_or("auto")),
-    };
-    let selected = select_tracks(
-        &file.audio_streams,
-        &file.subtitle_streams,
-        prefers_original_audio(&file.audio_streams),
-        &prefs,
-    );
+    let mut prefs = crate::ai_subtitles::preferences::playback(&state, Some(&user)).await;
+    if let Some(audio_lang) = query.audio_lang {
+        prefs.audio_lang = audio_lang;
+    }
+    if let Some(subtitle_lang) = query.subtitle_lang {
+        prefs.sub_lang = subtitle_lang;
+    }
+    if let Some(mode) = query.subtitle_mode {
+        prefs.sub_mode = SubMode::parse(&mode);
+    }
+    let selected = select_tracks(&file.audio_streams, &file.subtitle_streams, &prefs);
     let recommended_subtitle_index = selected.subtitle_index.filter(|index| {
         file.subtitle_streams
             .iter()
@@ -2471,6 +2469,28 @@ mod tests {
         assert_eq!(available.audio.len(), 2);
         assert_eq!(available.subtitles[0].offline_mode, "native");
         assert_eq!(available.subtitles[1].offline_mode, "unavailable");
+
+        fixture
+            .state
+            .store
+            .put_setting(keys::AUDIO_LANG, "jpn")
+            .await
+            .expect("configure Japanese audio");
+        let inherited = options(
+            AuthUser(fixture.user.clone()),
+            State(fixture.state.clone()),
+            AxPath(fixture.file.id),
+            Query(OptionsQuery {
+                audio_lang: None,
+                subtitle_lang: None,
+                subtitle_mode: None,
+            }),
+        )
+        .await
+        .expect("options with server defaults")
+        .0;
+        assert_eq!(inherited.recommended_audio_index, Some(1));
+        assert_eq!(inherited.recommended_subtitle_index, Some(4));
 
         fixture
             .state

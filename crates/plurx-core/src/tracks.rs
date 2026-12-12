@@ -1,19 +1,10 @@
 //! Default audio/subtitle track selection.
 //!
-//! Two forces pick the defaults, in order:
-//! 1. **Anime dual-audio** (REQ-SUB-2, `prefer_original`): original (usually
-//!    Japanese) audio paired with full subtitles in the preferred subtitle
-//!    language — never the English dub. Subs are the point here, so the
-//!    subtitle mode is ignored on this path.
-//! 2. **Server-wide language preferences** (Settings → Playback defaults):
-//!    prefer the configured audio language when the file carries it, and
-//!    auto-select subtitles per the configured mode — `Auto` shows full subs
-//!    only when the chosen audio isn't the preferred subtitle language
-//!    (foreign audio → subs on), `Always` always picks one, `Off` selects
-//!    none. Forced-only overlay subs remain the floor everywhere.
+//! Prefer the configured audio language when it is tagged on a track.
+//! Otherwise, use the container's default or first track. Subtitle selection
+//! follows the configured mode and the selected audio language.
 //!
-//! Pure functions, shared by the transcode pipeline (burn-in choice) and the
-//! `/decision` endpoint (the clients' default-track flags).
+//! Shared by item detail, playback decisions, delivery, and offline options.
 
 use crate::domain::{AudioStream, SubtitleStream};
 
@@ -144,29 +135,6 @@ pub fn lang_matches(code: &Option<String>, pref: &str) -> bool {
     LANG_ALIASES
         .iter()
         .any(|group| group.contains(&c.as_str()) && group.contains(&p.as_str()))
-}
-
-const JAPANESE: &[&str] = &["jpn", "ja", "jp"];
-
-fn lang_is(code: &Option<String>, targets: &[&str]) -> bool {
-    match code {
-        Some(c) => {
-            let c = c.to_lowercase();
-            targets.iter().any(|t| c == *t)
-        }
-        None => false,
-    }
-}
-
-/// Whether the shared cold-start policy should prefer original-language audio.
-///
-/// Today that policy is the dual-audio anime rule: a Japanese track alongside
-/// at least one alternative selects Japanese and pairs it with subtitles. Keep
-/// the predicate beside [`select_tracks`] so detail responses, `/decision`, and
-/// delivery endpoints cannot grow subtly different definitions of "anime
-/// original".
-pub fn prefers_original_audio(audio: &[AudioStream]) -> bool {
-    audio.len() > 1 && audio.iter().any(|track| lang_is(&track.language, JAPANESE))
 }
 
 /// How a subtitle codec's cues can reach a viewer at all.
@@ -382,10 +350,9 @@ fn forced_or_default(
 pub fn select_tracks(
     audio: &[AudioStream],
     subs: &[SubtitleStream],
-    prefer_original: bool,
     prefs: &LangPrefs,
 ) -> TrackSelection {
-    select_tracks_with(audio, subs, prefer_original, prefs, |_| true)
+    select_tracks_with(audio, subs, prefs, |_| true)
 }
 
 /// Choose default tracks, skipping subtitles this delivery cannot show.
@@ -406,27 +373,10 @@ pub fn select_tracks(
 pub fn select_tracks_with(
     audio: &[AudioStream],
     subs: &[SubtitleStream],
-    prefer_original: bool,
     prefs: &LangPrefs,
     eligible: impl Fn(&SubtitleStream) -> bool,
 ) -> TrackSelection {
     let eligible: &dyn Fn(&SubtitleStream) -> bool = &eligible;
-    if prefer_original {
-        // Prefer Japanese audio; if present, pair it with full subs in the
-        // preferred subtitle language (mode is ignored — subs are the point).
-        if let Some(jp) = audio.iter().find(|a| lang_is(&a.language, JAPANESE)) {
-            let sub = sub_in_lang(subs, &prefs.sub_lang, eligible)
-                .or_else(|| subs.iter().find(|s| eligible(s) && s.default))
-                .or_else(|| subs.iter().find(|s| eligible(s) && !s.forced))
-                .or_else(|| subs.iter().find(|s| eligible(s)));
-            return TrackSelection {
-                audio_index: Some(jp.index),
-                subtitle_index: sub.map(|s| s.index),
-            };
-        }
-        // No Japanese track — fall through to the preference behavior.
-    }
-
     // Audio: the preferred language when the file has it (a preferred-language
     // track that is also the container default wins over an earlier match),
     // otherwise the container's default/first.
@@ -513,35 +463,28 @@ mod tests {
     }
 
     #[test]
-    fn anime_prefers_japanese_audio_and_preferred_subs() {
-        // Track 0 = English dub (default), Track 1 = Japanese.
-        let a = vec![audio(0, "eng", true), audio(1, "jpn", false)];
-        let s = vec![sub(0, "eng", false, false), sub(1, "eng", true, false)];
-        let sel = select_tracks(&a, &s, true, &LangPrefs::default());
-        assert_eq!(sel.audio_index, Some(1)); // Japanese, not the default dub
-        assert_eq!(sel.subtitle_index, Some(0)); // full English subs, not forced
-    }
+    fn a_japanese_dub_never_overrides_the_audio_preference() {
+        // Masters of the Universe (2026) remux, in audio stream order.
+        let languages = [
+            "eng", "eng", "fra", "fra", "deu", "ita", "spa", "jpn", "spa", "eng", "fra", "deu",
+        ];
+        let tracks: Vec<_> = languages
+            .iter()
+            .enumerate()
+            .map(|(index, language)| audio(index as i64, language, index == 0))
+            .collect();
+        let subs = [sub(0, "eng", false, false), sub(1, "eng", true, false)];
 
-    #[test]
-    fn original_audio_rule_requires_japanese_plus_an_alternative() {
-        assert!(!prefers_original_audio(&[]));
-        assert!(!prefers_original_audio(&[audio(0, "jpn", true)]));
-        assert!(!prefers_original_audio(&[
-            audio(0, "eng", true),
-            audio(1, "fre", false),
-        ]));
-        assert!(prefers_original_audio(&[
-            audio(0, "eng", true),
-            audio(1, "ja", false),
-        ]));
-    }
+        let english = select_tracks(&tracks, &subs, &LangPrefs::default());
+        assert_eq!(english.audio_index, Some(0));
+        assert_eq!(english.subtitle_index, Some(1));
 
-    #[test]
-    fn anime_without_japanese_falls_back() {
-        let a = vec![audio(0, "eng", true)];
-        let sel = select_tracks(&a, &[], true, &LangPrefs::default());
-        assert_eq!(sel.audio_index, Some(0));
-        assert_eq!(sel.subtitle_index, None);
+        let japanese = select_tracks(&tracks, &subs, &prefs("jpn", "eng", SubMode::Auto));
+        assert_eq!(japanese.audio_index, Some(7));
+        assert_eq!(japanese.subtitle_index, Some(0));
+
+        let unmatched = select_tracks(&tracks, &subs, &prefs("nld", "eng", SubMode::Auto));
+        assert_eq!(unmatched.audio_index, Some(0));
     }
 
     #[test]
@@ -549,7 +492,7 @@ mod tests {
         // French flagged default, but the server prefers English.
         let a = vec![audio(0, "eng", false), audio(1, "fre", true)];
         let s = vec![sub(0, "eng", false, false), sub(1, "eng", true, false)];
-        let sel = select_tracks(&a, &s, false, &LangPrefs::default());
+        let sel = select_tracks(&a, &s, &LangPrefs::default());
         assert_eq!(sel.audio_index, Some(0)); // English wins
         assert_eq!(sel.subtitle_index, Some(1)); // audio = sub lang → forced only
     }
@@ -557,7 +500,7 @@ mod tests {
     #[test]
     fn two_letter_tags_match_three_letter_preference() {
         let a = vec![audio(0, "de", true), audio(1, "en", false)];
-        let sel = select_tracks(&a, &[], false, &prefs("ger", "eng", SubMode::Auto));
+        let sel = select_tracks(&a, &[], &prefs("ger", "eng", SubMode::Auto));
         assert_eq!(sel.audio_index, Some(0));
     }
 
@@ -566,7 +509,7 @@ mod tests {
         // Only French audio; English subs available → subs auto-select.
         let a = vec![audio(0, "fre", true)];
         let s = vec![sub(0, "fre", false, false), sub(1, "eng", false, false)];
-        let sel = select_tracks(&a, &s, false, &LangPrefs::default());
+        let sel = select_tracks(&a, &s, &LangPrefs::default());
         assert_eq!(sel.audio_index, Some(0));
         assert_eq!(sel.subtitle_index, Some(1)); // full English subs
     }
@@ -575,7 +518,7 @@ mod tests {
     fn auto_subs_stay_off_for_preferred_audio() {
         let a = vec![audio(0, "eng", true)];
         let s = vec![sub(0, "eng", false, false)];
-        let sel = select_tracks(&a, &s, false, &LangPrefs::default());
+        let sel = select_tracks(&a, &s, &LangPrefs::default());
         assert_eq!(sel.subtitle_index, None); // no forced subs → nothing
     }
 
@@ -588,7 +531,7 @@ mod tests {
             sub(2, "eng", true, false),
             sub(3, "eng", false, false),
         ];
-        let sel = select_tracks(&a, &s, false, &LangPrefs::default());
+        let sel = select_tracks(&a, &s, &LangPrefs::default());
         assert_eq!(
             sel.subtitle_index,
             Some(2),
@@ -600,16 +543,16 @@ mod tests {
     fn always_and_off_modes() {
         let a = vec![audio(0, "eng", true)];
         let s = vec![sub(0, "eng", false, false), sub(1, "eng", true, false)];
-        let always = select_tracks(&a, &s, false, &prefs("eng", "eng", SubMode::Always));
+        let always = select_tracks(&a, &s, &prefs("eng", "eng", SubMode::Always));
         assert_eq!(always.subtitle_index, Some(0)); // full sub, even on eng audio
-        let off = select_tracks(&a, &s, false, &prefs("eng", "eng", SubMode::Off));
+        let off = select_tracks(&a, &s, &prefs("eng", "eng", SubMode::Off));
         assert_eq!(off.subtitle_index, None); // even the forced one stays off
     }
 
     #[test]
     fn no_preference_match_falls_back_to_container_default() {
         let a = vec![audio(0, "fre", false), audio(1, "ita", true)];
-        let sel = select_tracks(&a, &[], false, &LangPrefs::default());
+        let sel = select_tracks(&a, &[], &LangPrefs::default());
         assert_eq!(sel.audio_index, Some(1)); // container default
     }
 
@@ -804,7 +747,6 @@ mod tests {
         let sel = select_tracks_with(
             &a,
             &s,
-            false,
             &prefs("eng", "eng", SubMode::Always),
             eligible_on(false, true),
         );
@@ -819,13 +761,7 @@ mod tests {
     fn an_hdr_base_with_only_a_forced_bitmap_track_selects_nothing() {
         let a = vec![audio(0, "fre", true)];
         let s = vec![coded(0, "hdmv_pgs_subtitle", "eng", true, false)];
-        let sel = select_tracks_with(
-            &a,
-            &s,
-            false,
-            &LangPrefs::default(),
-            eligible_on(false, true),
-        );
+        let sel = select_tracks_with(&a, &s, &LangPrefs::default(), eligible_on(false, true));
         assert_eq!(
             sel.subtitle_index, None,
             "no subtitle beats a notice the viewer never asked for"
@@ -838,13 +774,7 @@ mod tests {
         // forced track is signage the viewer needs to follow the film.
         let a = vec![audio(0, "fre", true)];
         let s = vec![coded(0, "hdmv_pgs_subtitle", "eng", true, false)];
-        let sel = select_tracks_with(
-            &a,
-            &s,
-            false,
-            &LangPrefs::default(),
-            eligible_on(false, false),
-        );
+        let sel = select_tracks_with(&a, &s, &LangPrefs::default(), eligible_on(false, false));
         assert_eq!(sel.subtitle_index, Some(0));
     }
 
@@ -855,7 +785,6 @@ mod tests {
         let sel = select_tracks_with(
             &a,
             &s,
-            false,
             &prefs("eng", "eng", SubMode::Always),
             eligible_on(true, true),
         );
@@ -870,7 +799,6 @@ mod tests {
             select_tracks_with(
                 &a,
                 &vob,
-                false,
                 &prefs("eng", "eng", SubMode::Always),
                 eligible_on(true, true)
             )
@@ -892,7 +820,6 @@ mod tests {
         let sel = select_tracks_with(
             &a,
             &s,
-            false,
             &prefs("eng", "eng", SubMode::Always),
             eligible_on(false, false),
         );
@@ -900,9 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn anime_original_audio_skips_a_bitmap_default_for_the_text_track() {
-        // `prefer_original` has its own four-deep fallback chain, including a
-        // bare `subs.first()`. Missing one of them is how this case fails.
+    fn preferred_japanese_audio_skips_a_bitmap_default_for_the_text_track() {
         let a = vec![audio(0, "eng", true), audio(1, "jpn", false)];
         let s = vec![
             coded(0, "hdmv_pgs_subtitle", "jpn", false, true),
@@ -911,8 +836,7 @@ mod tests {
         let sel = select_tracks_with(
             &a,
             &s,
-            true,
-            &LangPrefs::default(),
+            &prefs("jpn", "eng", SubMode::Auto),
             eligible_on(false, true),
         );
         assert_eq!(sel.audio_index, Some(1));
@@ -924,13 +848,12 @@ mod tests {
             select_tracks_with(
                 &a,
                 &bitmap_only,
-                true,
-                &LangPrefs::default(),
+                &prefs("jpn", "eng", SubMode::Auto),
                 eligible_on(false, true)
             )
             .subtitle_index,
             None,
-            "the prefer_original fallbacks must not readmit what the rules skipped"
+            "subtitle fallback respects deliverability"
         );
     }
 
@@ -943,13 +866,7 @@ mod tests {
             coded(0, "hdmv_pgs_subtitle", "eng", true, false),
             coded(1, "subrip", "eng", true, false),
         ];
-        let sel = select_tracks_with(
-            &a,
-            &s,
-            false,
-            &LangPrefs::default(),
-            eligible_on(false, true),
-        );
+        let sel = select_tracks_with(&a, &s, &LangPrefs::default(), eligible_on(false, true));
         assert_eq!(sel.subtitle_index, Some(1));
     }
 
@@ -987,7 +904,7 @@ mod tests {
         let a = vec![audio(0, "eng", true)];
         let s = vec![coded(0, "hdmv_pgs_subtitle", "eng", false, true)];
         assert_eq!(
-            select_tracks(&a, &s, false, &prefs("eng", "eng", SubMode::Always)).subtitle_index,
+            select_tracks(&a, &s, &prefs("eng", "eng", SubMode::Always)).subtitle_index,
             Some(0)
         );
     }

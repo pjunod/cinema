@@ -271,8 +271,8 @@ answer"; nothing below re-derives it.
 - The server's own picks — `playback_defaults.audio.selected_index` and
   `.subtitle.selected_index` — carry a **Default** chip, and each list is
   followed by one sentence for its `preferred_language_status`. All five states
-  are distinct: `selected` ("English audio."), `available` ("English audio
-  available — Japanese plays by default.", the dual-audio anime case),
+  are distinct: `selected` ("English audio."), `available` ("English subtitles
+  available — off by default."),
   `missing` ("No English subtitles."), `unknown` ("Can't tell whether this has
   English subtitles — a track has no language tag.") and `no_tracks`. `unknown`
   is never folded into `missing`; a status this build does not recognize, and a

@@ -1162,12 +1162,6 @@ impl TranscodeManager {
         Self::select_tracks_with_prefs(file, audio_override, subtitle_override, &prefs, base_is_hdr)
     }
 
-    /// `base_is_hdr` is whether the session this request would build delivers
-    /// HDR **without** a subtitle burn — see
-    /// [`plurx_core::playback::burn_would_discard_hdr`]. It is what stops the
-    /// implicit anime pick below tone-mapping a Dolby Vision remux to draw a
-    /// subtitle nobody selected: the viewer never asked, so they never get the
-    /// choice the clients' own HDR guard would have given them.
     pub(super) fn select_tracks_with_prefs(
         file: &plurx_core::domain::MediaFile,
         audio_override: Option<i64>,
@@ -1175,55 +1169,51 @@ impl TranscodeManager {
         prefs: &plurx_core::tracks::LangPrefs,
         base_is_hdr: bool,
     ) -> Tracks {
-        // Prefer original (Japanese) audio + subs when the file is dual-audio
-        // anime-style (REQ-SUB-2), and honour the server-wide language
-        // preferences otherwise. Native WebVTT-capable tracks remain media
-        // renditions; only bitmap/styled fallbacks are drawn into the video.
-        // The same predicate item detail, `/decision` and the offline quote
-        // use. It folds language-tag case, which an inline copy here did not:
-        // scanning stores `tags.language` exactly as the container wrote it,
-        // so a `JPN` dual-audio file was advertised as Japanese by all three
-        // of those surfaces and then played as English by this one.
-        let prefer_original = plurx_core::tracks::prefers_original_audio(&file.audio_streams);
-        // Unfiltered, deliberately. `deliverable_as_default` answers "would the
-        // viewer see cues *without* a burn", and this is the one caller whose
-        // job is to burn — REQ-SUB-2's whole point is that a dual-audio anime
-        // release carries one ASS track and the server draws it. Handing that
-        // predicate to the pick here would make `subtitle_index` skip every
-        // ASS/SSA track, and the `subtitle_requires_burn` filter below would
-        // strip whatever was left, so the anime rule would silently select
-        // Japanese audio and no subtitles at all.
-        let selection = plurx_core::tracks::select_tracks(
-            &file.audio_streams,
-            &file.subtitle_streams,
-            prefer_original,
-            prefs,
-        );
-        // A viewer's explicit choice wins over the automatic one, and is the
-        // only way a bitmap subtitle is ever burned: the automatic rule exists
-        // for dual-audio anime, where burning is a guess at what somebody
-        // wants. Burning a subtitle nobody asked for is a picture they cannot
-        // turn off.
-        let burn_index = subtitle_override.filter(|i| *i >= 0).or_else(|| {
-            prefer_original
-                .then_some(selection.subtitle_index)
-                .flatten()
-                .filter(|idx| {
-                    file.subtitle_streams
-                        .get(*idx as usize)
-                        .is_some_and(|s| plurx_core::tracks::subtitle_requires_burn(&s.codec))
+        use plurx_core::tracks::{
+            is_native_text_subtitle, lang_matches, select_tracks, select_tracks_with,
+            subtitle_kind, SubtitleKind,
+        };
+
+        let audio_index =
+            audio_override.or_else(|| select_tracks(&file.audio_streams, &[], prefs).audio_index);
+        let burn_index = match subtitle_override {
+            Some(index) => Some(index).filter(|index| *index >= 0),
+            // A styled dialogue track can fill in for missing text renditions
+            // on SDR when the selected audio is in another language.
+            None if !base_is_hdr => file
+                .audio_streams
+                .iter()
+                .find(|track| Some(track.index) == audio_index)
+                .filter(|track| {
+                    track.language.is_some() && !lang_matches(&track.language, &prefs.sub_lang)
                 })
-                // The guess may not cost the viewer their dynamic range. An
-                // implicit burn on a delivery that would otherwise be HDR is
-                // the M1 defect in this second place: nobody asked for the
-                // subtitle, so nobody gets the choice the clients' own HDR
-                // guard would have offered. Refused means no subtitle, never a
-                // downgrade. An explicit override above is untouched — that
-                // one the viewer did ask for, and session creation judges it.
-                .filter(|_| !base_is_hdr)
-        });
+                .and_then(|audio| {
+                    let subtitles = &file.subtitle_streams;
+                    let preferred_styled = |track: &plurx_core::domain::SubtitleStream| {
+                        subtitle_kind(&track.codec) == SubtitleKind::StyledText
+                            && lang_matches(&track.language, &prefs.sub_lang)
+                    };
+                    let selection = select_tracks_with(
+                        std::slice::from_ref(audio),
+                        subtitles,
+                        prefs,
+                        |track| is_native_text_subtitle(&track.codec),
+                    );
+                    if selection.subtitle_index.is_some() {
+                        return None;
+                    }
+                    select_tracks_with(
+                        std::slice::from_ref(audio),
+                        subtitles,
+                        prefs,
+                        preferred_styled,
+                    )
+                    .subtitle_index
+                }),
+            None => None,
+        };
         Tracks {
-            audio_index: audio_override.or(selection.audio_index),
+            audio_index,
             // An undeliverable selection plans no burn: session creation
             // refuses it plainly (`vod_subtitle_undeliverable`) rather than
             // this plan building a graph nothing can decode.

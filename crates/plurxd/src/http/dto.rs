@@ -8,8 +8,7 @@ use plurx_core::domain::{
 };
 use plurx_core::mediafacts::MediaFacts;
 use plurx_core::tracks::{
-    deliverable_as_default, lang_matches, prefers_original_audio, select_tracks_with, LangPrefs,
-    TrackSelection,
+    deliverable_as_default, lang_matches, select_tracks_with, LangPrefs, TrackSelection,
 };
 use serde::{Deserialize, Serialize};
 
@@ -508,9 +507,8 @@ pub struct FileDto {
 /// How the configured preferred language relates to one file's tracks and the
 /// policy-selected track.
 ///
-/// `available` is intentionally distinct from `selected`: the dual-audio anime
-/// rule can select Japanese original audio even when the configured audio
-/// language is also present. `missing` means every track is tagged and none
+/// `available` includes subtitles that exist but are left off by the current
+/// subtitle mode. `missing` means every track is tagged and none
 /// matches; `unknown` means an untagged track prevents that claim; `no_tracks`
 /// lets a detail screen say "no subtitles" instead.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -581,13 +579,9 @@ pub(super) fn playback_defaults(
     // the caller's `subtitle_overlays` claim), the honest answer needs a
     // capabilities document, and item detail has none. Too narrow for a
     // capable client is a missing convenience; confidently wrong is a lie.
-    let selected = select_tracks_with(
-        audio,
-        subtitles,
-        prefers_original_audio(audio),
-        prefs,
-        |track| deliverable_as_default(&track.codec, track.forced, false, false),
-    );
+    let selected = select_tracks_with(audio, subtitles, prefs, |track| {
+        deliverable_as_default(&track.codec, track.forced, false, false)
+    });
     defaults_from_selection(audio, subtitles, prefs, selected)
 }
 

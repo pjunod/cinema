@@ -19049,14 +19049,10 @@ async fn season_detail_children_include_batched_resolution_and_hdr_facts() {
     );
 }
 
-/// ffprobe reports a container's language tag verbatim, and muxers write
-/// `JPN` as readily as `jpn`. Every surface that answers "which audio
-/// track" must therefore fold case identically, or the server advertises a
-/// default on the detail screen that playback then declines to use. The
-/// shared predicate exists precisely so these cannot drift apart; this
-/// test is what fails when a caller reintroduces its own inline match.
+/// A Japanese dub must not override an explicit English preference on any
+/// surface. Use uppercase English tags to also exercise case-insensitive matching.
 #[tokio::test]
-async fn an_uppercase_language_tag_selects_the_same_audio_on_every_surface() {
+async fn a_japanese_dub_respects_the_preferred_audio_on_every_surface() {
     use plurx_core::domain::{AudioStream, ProbeResult, SubtitleStream};
 
     let (app, state) = test_state();
@@ -19084,16 +19080,15 @@ async fn an_uppercase_language_tag_selects_the_same_audio_on_every_surface() {
                         index: 0,
                         codec: "aac".into(),
                         channels: Some(2),
-                        language: Some("eng".into()),
-                        default: true,
+                        language: Some("ENG".into()),
                         ..Default::default()
                     },
                     AudioStream {
                         index: 1,
                         codec: "aac".into(),
                         channels: Some(2),
-                        // Upper case on purpose: this is the whole test.
-                        language: Some("JPN".into()),
+                        language: Some("jpn".into()),
+                        default: true,
                         ..Default::default()
                     },
                 ],
@@ -19112,9 +19107,7 @@ async fn an_uppercase_language_tag_selects_the_same_audio_on_every_surface() {
         .await
         .expect("uppercase-tag file");
 
-    // The shared original-audio rule fires on `JPN`, so every surface must
-    // land on the Japanese track paired with the English subtitle — never
-    // on the container-default English audio with subtitles off.
+    // English wins even when the container marks Japanese as its default.
     let (status, detail) = call(
         &app,
         get(&format!("/api/v1/items/{}", seeded.movie), Some(&admin)),
@@ -19128,11 +19121,12 @@ async fn an_uppercase_language_tag_selects_the_same_audio_on_every_surface() {
         .find(|f| f["filename"] == "Shouty Tags.mp4")
         .unwrap_or_else(|| panic!("missing uppercase-tag file: {detail}"));
     assert_eq!(
-        shouty["playback_defaults"]["audio"]["selected_index"], 1,
+        shouty["playback_defaults"]["audio"]["selected_index"], 0,
         "{shouty}"
     );
     assert_eq!(
-        shouty["playback_defaults"]["subtitle"]["selected_index"], 0,
+        shouty["playback_defaults"]["subtitle"]["selected_index"],
+        Value::Null,
         "{shouty}"
     );
 
@@ -19186,12 +19180,7 @@ async fn an_uppercase_language_tag_selects_the_same_audio_on_every_surface() {
         "{offline}"
     );
 
-    // The fourth surface, and the only one that actually plays the file.
-    // The other three merely describe it, so a session that disagreed with
-    // them would advertise Japanese and then deliver English — the failure
-    // this whole test exists to catch. Compared against the advertised
-    // default rather than a literal `1`, so a later change to the policy
-    // moves all four together or fails here.
+    // Verify the track chosen by session planning as well as the HTTP responses.
     let session_audio = state
         .transcode
         .session_audio_index(
@@ -19399,19 +19388,23 @@ async fn item_detail_reports_policy_defaults_and_language_match_states() {
         "{none}"
     );
 
-    let anime = named("Dual Audio.mp4");
-    assert_eq!(anime["playback_defaults"]["audio"]["selected_index"], 1);
+    let dual_audio = named("Dual Audio.mp4");
     assert_eq!(
-        anime["playback_defaults"]["audio"]["preferred_language_status"], "available",
-        "English is present, but the shared original-audio rule selects Japanese: {anime}"
+        dual_audio["playback_defaults"]["audio"]["selected_index"],
+        0
     );
     assert_eq!(
-        anime["playback_defaults"]["subtitle"]["selected_index"], 0,
-        "{anime}"
+        dual_audio["playback_defaults"]["audio"]["preferred_language_status"], "selected",
+        "{dual_audio}"
     );
     assert_eq!(
-        anime["playback_defaults"]["subtitle"]["preferred_language_status"], "selected",
-        "{anime}"
+        dual_audio["playback_defaults"]["subtitle"]["selected_index"],
+        Value::Null,
+        "{dual_audio}"
+    );
+    assert_eq!(
+        dual_audio["playback_defaults"]["subtitle"]["preferred_language_status"], "available",
+        "{dual_audio}"
     );
 
     let untagged = named("Untagged Tracks.mp4");

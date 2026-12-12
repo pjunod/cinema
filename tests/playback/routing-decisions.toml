@@ -131,7 +131,7 @@ id = "server.track-selection"
 source = "crates/plurx-core/src/tracks.rs"
 source_anchor = "pub fn select_tracks("
 test = "crates/plurx-core/src/tracks.rs"
-test_anchor = "anime_prefers_japanese_audio_and_preferred_subs"
+test_anchor = "a_japanese_dub_never_overrides_the_audio_preference"
 
 [[decisions]]
 id = "server.subtitle-classification"
