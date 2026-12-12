@@ -81,7 +81,12 @@ const SETTINGS_ENDPOINTS={
   plexAccount:()=>api("/plex/account"),
   aiSubtitles:()=>api("/ai-subtitles/settings"),
   https:()=>api("/system/https"),
-  analysis:()=>api("/analysis/summary"),
+  // The analysis summary, joined with the Analysis group's Run/Drain/Pause state
+  // from the jobs overview. An overview that fails leaves the state unknown.
+  analysis:()=>Promise.all([api("/analysis/summary"),api("/cluster/jobs/overview").catch(error=>{
+    if(error&&(error.status===401||error.staleAuth)) throw error;
+    return {error:(error&&error.message)||"request failed"};
+  })]).then(([summary,overview])=>({...summary,group:(overview.groups||[]).find(group=>group.id==="analysis")||null,allState:overview.state_all||null,groupError:overview.error||null})),
   playbackEvents:()=>api(`/system/playback-events?since=${Date.now()-7*24*60*60*1000}&limit=2000`),
   cluster:()=>api("/cluster/nodes").catch(error=>{
     if(error&&error.status===401) throw error;

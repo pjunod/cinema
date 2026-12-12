@@ -173,10 +173,10 @@ impl SqliteStore {
 fn delete_user_and_settle_plex(
     conn: &rusqlite::Connection,
     delete: &str,
-    id: i64,
+    bindings: impl rusqlite::Params,
 ) -> Result<bool, StoreError> {
     let tx = conn.unchecked_transaction()?;
-    let deleted = tx.execute(delete, params![id])? > 0;
+    let deleted = tx.execute(delete, bindings)? > 0;
     let now_s = crate::store::sharing::wall_clock_ms()?.div_euclid(1000);
     tx.execute(
         crate::store::plex_accounts::PLEX_SWITCH_OFF_IF_UNLINKED,
@@ -285,7 +285,7 @@ impl UserStore for SqliteStore {
 
     async fn delete_user(&self, id: i64) -> Result<bool, StoreError> {
         self.with_conn(move |conn| {
-            delete_user_and_settle_plex(conn, "DELETE FROM users WHERE id = ?1", id)
+            delete_user_and_settle_plex(conn, "DELETE FROM users WHERE id = ?1", params![id])
         })
         .await
     }
@@ -305,7 +305,7 @@ impl UserStore for SqliteStore {
                      SELECT 1 FROM users AS other
                      WHERE other.is_admin = 1 AND other.id != ?1
                    ))",
-                id,
+                params![id],
             )
         })
         .await

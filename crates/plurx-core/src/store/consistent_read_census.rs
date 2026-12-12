@@ -77,7 +77,7 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Access tokens (personal access tokens, key end dates) check shape and marker: two more.
     // Apply-path indexes check their shape and marker: two more.
     // The terminal history sweep checks its shape and marker: two more.
-    ("hiqlite.rs", 110),
+    ("hiqlite.rs", 111),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -596,6 +596,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("access_tokens_schema_version", STARTUP),
     ("analysis_history_sweep_schema_version", STARTUP),
     ("apply_indexes_schema_version", STARTUP),
+    ("later_run_index_count", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_m7_attempt_schema", STARTUP),
@@ -703,6 +704,10 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     (
         "sharing_read",
         "sharing `Backend` read, shared with SQLite; not a playback path",
+    ),
+    (
+        "sharing_local_read",
+        "sharing `Backend` read of local replica hints for the Plex session sweep",
     ),
     (
         "sharing_txn",

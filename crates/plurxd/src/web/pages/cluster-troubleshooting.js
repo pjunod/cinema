@@ -452,11 +452,11 @@ async function settingsTick(generation=PAGE_RENDER_GENERATION,tab=settingsTab())
       if(JSON.stringify(t)!==JSON.stringify(TRAKT)){ cacheTrakt(t); paintTrakt(); }
     }
     if(tab==="analysis"){
-      const snapshot=await api("/analysis/summary");
+      const snapshot=await SETTINGS_ENDPOINTS.analysis();
       if(!settingsCurrent(generation,tab)) return;
       SETTINGS_DATA.analysis=snapshot; SETTINGS_LOADED.add("analysis");
       const mount=document.getElementById("analysis-settings-summary");
-      if(mount) mount.innerHTML=analysisSummaryCard(snapshot,"settings");
+      if(mount) mount.innerHTML=analysisSummaryCard(snapshot);
     }
     if(tab==="cluster"){
       const current=SETTINGS_DATA.cluster;

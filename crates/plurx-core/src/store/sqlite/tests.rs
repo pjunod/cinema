@@ -890,12 +890,13 @@ async fn v6_rebuild_preserves_everything() {
     // v156 drives F+ curve retention from the expired tables.
     // v157 lets AI subtitles bind a provisional node-local source proof.
     // v158 carries the whole terminal-history retention rule in the sweep.
-    // v159 links a Plex account per user (Plex source connector); v160 and
-    // v161 record Plex imports and Plex playback sessions; v162 keeps each
-    // Plex server's catalogue epoch; v163-v165 add the Plex session's player
+    // v159 indexes the Activity view's later-run lookups.
+    // v160 links a Plex account per user (Plex source connector); v161 and
+    // v162 record Plex imports and Plex playback sessions; v163 keeps each
+    // Plex server's catalogue epoch; v164-v166 add the Plex session's player
     // key, predecessor and playing account.
     assert_eq!(
-        version, 165,
+        version, 166,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

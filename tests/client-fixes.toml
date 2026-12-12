@@ -2,6 +2,338 @@ version = 1
 enforce_after = "e8a910f"
 
 [[fixes]]
+id = "android.finite-hls-clock"
+commits = ["62801cf8224ee6876aa9832629c51289d113e46d", "bf55d726086f3d51d1e1c99a9f5ea7b05d88ac16"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/MediaOrigin.kt"
+source_anchor = "internal fun positionInRollingPeriodMs("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/MediaOriginTest.kt"
+test_anchor = "fun slidingHlsReportsFilmTimeAndSeeksInTheCurrentWindow()"
+
+[[fixes]]
+id = "android.google-tv-play-compatibility"
+commits = ["35676f0e"]
+source = "clients/android/app/src/main/AndroidManifest.xml"
+source_anchor = 'android:name="android.hardware.screen.portrait" android:required="false"'
+test = "tests/operations/test_android_tv_play_compatibility.py"
+test_anchor = "test_features_google_tvs_lack_are_declared_not_required"
+
+[[fixes]]
+id = "android.live-tv-hidden-controls-return"
+commits = ["82fe27c52a775733b2b22566247f4341dd398052", "6cb5788bc3ec5d4bf1c5d0b31a49a5f2ca2646c4"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "val pictureHoldsFocus = liveTvPictureHoldsFocus(television, fullscreen, overlayVisible, isInPip)"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvInputPolicyTest.kt"
+test_anchor = "fun aRemotePressBringsHiddenControlsBack()"
+
+[[fixes]]
+id = "android.live-tv-stop-is-a-main-control"
+commits = ["f6295d1eeb8fb535545d82110ee2bdbdc2e32881"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag(\"live-tv-leave\"))"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvStopControlsTest.kt"
+test_anchor = "fun theWideBrowserLeadsWithLeaveAndStop()"
+
+[[fixes]]
+id = "android.marquee-remote-order-follows-drawn-order"
+commits = ["22c8eef2da30032fb5b927440eb726d5ee67706a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/DetailScreen.kt"
+source_anchor = "internal fun detailRemoteKeys(marquee: Boolean"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/DetailRemoteOrderTest.kt"
+test_anchor = "fun marqueePutsThePickersLastBecauseItDrawsThemLast()"
+
+[[fixes]]
+id = "android.prepared-fel-initial-rendezvous"
+commits = ["f6432eac69a85b9128c7bc0c810ba92aacab1624"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "val lead = if (privateVod) PROCESSED_VOD_INITIAL_LEAD_MS else RENDEZVOUS_LEAD_MS"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RendezvousModelTest.kt"
+test_anchor = "fun optionalVodMakesRoomForTheFirstColdSeekWithoutExtendingRetries()"
+
+[[fixes]]
+id = "android.retry-resume-destination"
+commits = ["42feb47a8b9c27220068bd1afae5be10b8b886cf", "9a3977c5d5d12589be387d38645d01d393020543", "b2a5080dd107546576e5d93f6742913d2a141cd2", "6e437e0ef2f971d95fe04543ce5c1f859aabd8ca"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "playbackIntent.positionForPlaybackIntent(realPosition(), openingDestinationMs)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackIntentTest.kt"
+test_anchor = "fun retryPreservesAnUnpresentedResumeAndHonorsANewerSeek()"
+
+[[fixes]]
+id = "android.live-tv-fullscreen-hides-shell-chrome"
+commits = ["1dd81b36535f06f0196fb19e4430c088e75b0cfe"]
+source = "clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt"
+source_anchor = "tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/ImmersiveChromeTest.kt"
+test_anchor = "fun liveTvFullScreenHidesTheShellChrome()"
+
+[[fixes]]
+id = "android.live-tv-guide-programme-tiles"
+commits = ["4f16718e141e1308f9e81f847b27b0f357811285"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuideUi.kt"
+source_anchor = "val style = liveTvTileStyle(cell.airing, past, playing)"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTileStyleTest.kt"
+test_anchor = "fun everyProgrammeSitsOnATile()"
+
+[[fixes]]
+id = "android.library-single-toolbar-row"
+commits = ["376558f86b5b440a809f26cf774f8711aa8516ae"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"
+source_anchor = "if (!compact) chipRow(Modifier.weight(1f))"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/LibraryToolbarTest.kt"
+test_anchor = "fun theChipsScrollSidewaysOnEveryFormFactor()"
+
+[[fixes]]
+id = "android.tab-press-follows-back-stack"
+commits = ["63cdac4673a83703d3d9c29d9a82136fe6b1ac8e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
+source_anchor = "internal fun NavController.navigatePrimary(target: String, primaries: Collection<String>)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
+test_anchor = "fun homeLeavesSettingsThatWasOpenedOverHome()"
+
+[[fixes]]
+id = "android.tab-press-keeps-shown-screen"
+commits = ["04b209fe28e2cbd063e331a67dc820f4b835fc39"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
+source_anchor = "pages().lastOrNull { primaryOf(it.destination.route, primaries) == target }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
+test_anchor = "fun pressingLiveTvOpenedFromHomeKeepsThatScreen()"
+
+[[fixes]]
+id = "android.library-toolbar-one-pinned-instance"
+commits = ["3e43689e899b623ca9d35caaebfc24b3898d441f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"
+source_anchor = "val chipRow: @Composable (Modifier) -> Unit = { modifier ->"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/LibraryToolbarTest.kt"
+test_anchor = "fun theToolbarIsOneInstanceOutsideTheTitles()"
+
+[[fixes]]
+id = "android.live-tv-guide-tiles-on-panels"
+commits = ["1c2c25384d957b03e735e3792a50a60c542abf83"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuideUi.kt"
+source_anchor = "internal enum class LiveTvTileFill(val tint: Float)"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTileStyleTest.kt"
+test_anchor = "fun tilesStandOffThePageAndTheGuidePanelsInEveryTheme()"
+
+[[fixes]]
+id = "android.tv-posters-fit-the-screen"
+commits = ["cfea2182a0efc319e2c47ca82e91a4bdba6e2ccd"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/Layout.kt"
+source_anchor = "FormFactor.Television -> 0.575f"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TelevisionPosterSizeTest.kt"
+test_anchor = "fun aSmallPosterTakesAboutAQuarterOfTheTelevisionScreen()"
+
+[[fixes]]
+id = "android.narrow-poster-badges-fit"
+commits = ["113a1f09367bd31c944e02093f45c30034fec8c1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "internal fun posterBadgeMetrics(width: Dp): PosterBadgeMetrics ="
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TelevisionPosterSizeTest.kt"
+test_anchor = "fun narrowTelevisionPostersUseCompactBadges()"
+
+[[fixes]]
+id = "apple.home-resume-capability-snapshot"
+commits = ["7b4a18531257f80eab590cca640cb41aeb13c242"]
+source = "clients/apple/Sources/TvHomeLayout.swift"
+source_anchor = "func requestPlay(_ itemID: Int, capabilities: CapabilitySnapshot?)"
+test = "clients/apple/Tests/TvHomeLayoutTests.swift"
+test_anchor = "func testTheaterPlayStartCancelsTheFeaturePreparation()"
+
+[[fixes]]
+id = "apple.resume-first-frame"
+commits = ["91e704be718f48e40df967e9c940ee5217f83494"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "func startupVideoFrameMatches(positionMs: Int, clockMs: Int, destinationMs: Int)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testSavedStartupFrameRetiresBlockingAtStationaryClock()"
+
+[[fixes]]
+id = "apple.resume-retry-capability-snapshot"
+commits = ["5bb5dfb9d34b09bd168008f1ab2d1a57fa8c02cf"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "request.quality, request.capabilities)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testRetryBeforeFirstDecisionKeepsTheCapabilitiesCapturedAtPlay()"
+
+[[fixes]]
+id = "apple.resume-dolby-vision-display-switch"
+commits = ["25d7215f15b237023bc61fcfa3e47bd3f5c0dc7c"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "func isExternalDisplayFailure(_ error: NSError?)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testDisplaySwitchFailureRecognizesTheExternalDisplayErrorInTheChain()"
+
+[[fixes]]
+id = "apple.resume-display-retry-ownership"
+commits = ["e744f50ba42d00126118a340a6f4e12556ce2b6d"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "func recoverDolbyVisionAfterDisplaySwitch("
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testObservedDisplaySwitchRetrySeeksAndReconcilesTracksOnTheReplacement()"
+
+[[fixes]]
+id = "apple.hls-hevc-capability"
+commits = ["be0b56d487c54167101ba7f0b03d70191e387e77"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = 'guard isPlayable("application/vnd.apple.mpegurl") else { return [] }'
+test = "clients/apple/Tests/SharedDecisionClientTests.swift"
+test_anchor = "func testHlsHevcProbeChecksPlaylistAndFragmentedMp4Separately()"
+
+[[fixes]]
+id = "apple.marquee-phone-unavailable-file-notice"
+commits = ["11c08ea7ea99c349728dff147ccd57bc45744bb6"]
+source = "clients/apple/Sources/DetailView.swift"
+source_anchor = "static func marqueePhoneFile(in detail: ItemDetail"
+test = "clients/apple/Tests/MarqueePhoneDetailTests.swift"
+test_anchor = "func testMarqueePhonePageTellsTheViewerTheFileIsUnavailable()"
+
+[[fixes]]
+id = "apple.marquee-tv-shell-cancels-reserved-tab-band"
+commits = ["4517b250c10fac92c31bae5394727abe1d44aa5e"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = "private func cancelReservedTabBarBand(in tabs: UITabBarController, marquee: Bool)"
+test = "clients/apple/Tests/MarqueeShellTests.swift"
+test_anchor = "func testRealShellPlacesFirstRowUnderThePillAndKeepsCopyInsideTheSafeArea()"
+
+[[fixes]]
+id = "apple.prepared-fel-auto-binding"
+commits = ["6f188c1eefdef430800b59357c3fcf4e83cd8079"]
+source = "clients/apple/Sources/PlayerControllerSupport.swift"
+source_anchor = "transition.predecessorCandidateId == expected && installedCandidateId == expected"
+test = "clients/apple/Tests/AutoPreparedCandidateBindingTests.swift"
+test_anchor = "func testVerifiedProcessedSuccessorBindsToInstalledNamedAutoCandidate() throws"
+
+[[fixes]]
+id = "apple.prepared-fel-auto-settlement"
+commits = ["d34389695fbaaf08054c1487f651c38ad9cea9f4"]
+source = "clients/apple/Sources/PlayerControllerSupport.swift"
+source_anchor = "desired?.id == transition.predecessorCandidateId ? nil : desired"
+test = "clients/apple/Tests/AutoPreparedCandidateBindingTests.swift"
+test_anchor = "func testCommittedProcessingAsksForTheInstalledSuccessorAndPreservesNewerIntent()"
+
+[[fixes]]
+id = "apple.shared-start-typed-refusals"
+commits = ["bdfe61693eb352de6da3962eebb5738928f780a3", "b703f85f050d84a6e38636f46469c3e068e71d17"]
+source = "clients/apple/Sources/SharedDecisionClient.swift"
+source_anchor = "static func error(status: Int, body: Data) -> APIError"
+test = "clients/apple/Tests/SharedPlaybackControlTests.swift"
+test_anchor = "func testFixtureStartRefusalsKeepBsTypedAnswerAndOnlyTheSharedClassRetries()"
+
+[[fixes]]
+id = "apple.shared-start-not-yet-ladder"
+commits = []
+supplements = "apple.shared-start-typed-refusals"
+source = "clients/apple/Sources/SharedPlayerController.swift"
+source_anchor = "media = try await SharedStartRetry.run("
+test = "clients/apple/Tests/SharedPlaybackControlTests.swift"
+test_anchor = "func testSharedStartLadderIsBoundedAndReusesTheSameRequest()"
+
+[[fixes]]
+id = "apple.sharing-import-unmanaged-rows"
+commits = []
+supplements = "apple.shared-start-typed-refusals"
+source = "clients/apple/Sources/SharedSharingManagementClient.swift"
+source_anchor = "struct Reply: Decodable { let imports: [SharedSharingImportRow] }"
+test = "clients/apple/Tests/SharedSharingManagementTests.swift"
+test_anchor = "func testImportListKeepsRowsTheAppCannotManageReadOnly()"
+
+[[fixes]]
+id = "android.shared-start-typed-refusals"
+commits = []
+supplements = "apple.shared-start-typed-refusals"
+source = "clients/android/app/src/main/java/tv/plurx/app/data/SharedDecisionClient.kt"
+source_anchor = "internal fun typedRefusal(status: Int, body: okhttp3.ResponseBody?): Exception"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SharedDecisionClientTest.kt"
+test_anchor = "fun fixtureStartRefusalsKeepBsTypedAnswerAndOnlyTheSharedClassRetries()"
+
+[[fixes]]
+id = "android.shared-start-not-yet-ladder"
+commits = []
+supplements = "apple.shared-start-typed-refusals"
+source = "clients/android/app/src/main/java/tv/plurx/app/player/SharedPlaybackOwner.kt"
+source_anchor = "val ladder = if (previous == null) SharedStartLadder(clock) else null"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SharedDecisionClientTest.kt"
+test_anchor = "fun sharedStartLadderIsBoundedAndReusesTheSameRequest()"
+
+[[fixes]]
+id = "android.sharing-import-unmanaged-rows"
+commits = []
+supplements = "apple.shared-start-typed-refusals"
+source = "clients/android/app/src/main/java/tv/plurx/app/data/SharedSharingManagementClient.kt"
+source_anchor = "unmanaged += SharedSharingUnmanagedImport.from(row)"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SharedSharingManagementTest.kt"
+test_anchor = "fun importListKeepsRowsTheAppCannotManageReadOnly()"
+
+[[fixes]]
+id = "desktop.macos-polled-upgrade-transition"
+commits = []
+supplements = "desktop.macos-quiet-upgrade-results"
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "let changed = snapshot.update?.state != update.state"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "testPolledFailureIsShownOnEachTransitionAndEachTransaction"
+
+[[fixes]]
+id = "desktop.macos-upgrade-failure-once-per-transaction"
+commits = []
+supplements = "desktop.macos-quiet-upgrade-results"
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "|| snapshot.update?.transactionId != update.transactionId"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "func testPollingAnUnchangedFailureDoesNotRepresentTheWindow()"
+
+[[fixes]]
+id = "desktop.tray-core-upgrade-failure-once-per-transaction"
+commits = []
+supplements = "desktop.macos-quiet-upgrade-results"
+source = "crates/plurx-tray/src/core.rs"
+source_anchor = "|| previous.map(|u| &u.transaction_id) != Some(&update.transaction_id);"
+test = "crates/plurx-tray/src/tests.rs"
+test_anchor = "fn polled_failure_is_announced_once_per_transaction()"
+
+# PR #2239: the upgrade poll announces a failure once instead of re-presenting
+# the window (and taking focus) every cycle, and once more for a new transaction.
+[[fixes]]
+id = "desktop.macos-upgrade-poll-no-repeat-window"
+commits = []
+supplements = "desktop.macos-quiet-upgrade-results"
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "let changed = snapshot.update?.state != update.state"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "testPollingAnUnchangedFailureDoesNotRepresentTheWindow"
+
+[[fixes]]
+id = "desktop.macos-upgrade-poll-announce-per-transaction"
+commits = []
+supplements = "desktop.macos-quiet-upgrade-results"
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "|| snapshot.update?.transactionId != update.transactionId"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "testPolledFailureIsShownOnEachTransitionAndEachTransaction"
+
+[[fixes]]
+id = "linux-player.cinema-muxed-source-audio"
+commits = ["26e131d5e34588ae41dfea66d3c37f62638a9e46"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def muxed_source_audio_codec(self):"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_muxed_hls_requests_copy_for_the_selected_soundtrack(self):"
+
+[[fixes]]
+id = "linux-player.decision-declares-start-transport"
+commits = ["4239cc93f23099c72f73e358f6e9cf4421f54206"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "query = [f\"force={force}\", \"transport=mpv\"]"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_dolby_vision_conversion_declares_the_same_transport_in_plan_and_start(self):"
+
+[[fixes]]
+id = "web.enhancement-handoff-status"
+commits = ["9484deae46d149d29e1f5f900f132ce6ccf8df9a"]
+source = "crates/plurxd/src/web/player/prepared-replacement.js"
+source_anchor = "const enhancesPicture=!!state.enhancementStatus&&state.enhancementIntent===(p.controlIntentGeneration||0);"
+test = "tests/playback/prepared-control-ownership.test.js"
+test_anchor = """test("an incumbent FEL receipt cannot settle the prepared successor's enhancement chip""""
+
+[[fixes]]
 id = "android.optional-fel-retry-runway"
 commits = ["f5eb17be9a1e47a970da0513b1635f9d45d87681"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"

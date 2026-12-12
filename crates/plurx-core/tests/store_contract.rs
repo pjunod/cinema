@@ -944,6 +944,12 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "pin_background_job",
     "job_overview",
     "list_job_rows",
+    // Activity later runs, request-only failures and drain continuations:
+    // activity_later_runs_request_failures_and_continuations_agree (both
+    // backends) and store::background_jobs_activity_tests (SQLite).
+    "latest_job_run",
+    "analysis_request_failures",
+    "enqueue_continuation",
     "claim_job",
     // The same claim, reporting proposed / settled / skipped on the local
     // verdict: tests/claim_local_verdict.rs drives it on both backends.
@@ -14845,9 +14851,10 @@ async fn drop_post_v39_extension_schema(client: &Client) -> Vec<(String, String)
     triggers
 }
 
-/// The apply-path index extension and the terminal history sweep sit on
-/// `analysis_requests` and the fragment tables the historical downgrade
-/// rebuilds. Remove both whole (the indexes and marker; the cursor, its
+/// The apply-path index extension, the terminal history sweep and the
+/// Activity later-run indexes sit on `analysis_requests`, `background_jobs`
+/// and the fragment tables the historical downgrade rebuilds. Remove them
+/// whole (the indexes and marker; the cursor, its
 /// marker and the replacement trigger, restoring the trigger the v47 step
 /// published) so the reopen finds neither half-present and reinstalls both.
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -14890,6 +14897,14 @@ async fn rewind_apply_path_extensions(client: &Client) {
             ),
             (
                 "DROP TABLE analysis_history_sweep_schema".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX background_jobs_later_run".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX analysis_requests_later_run".to_owned(),
                 hiqlite::params!(),
             ),
         ])
@@ -23480,16 +23495,22 @@ fn contract_inventory_matches_every_store_method() {
     // local revision key) and `discard_provisional_translation_sources`
     // (retire a dead boot's unpromoted local proofs), both on the
     // background-job store beside `bind_translation_source`.
-    // 686 -> 692: the new `PlexAccountStore` supertrait (Plex source
+    // 686 -> 689: the Activity gap batch adds `latest_job_run` (a failure's
+    // newest later run), `analysis_request_failures` (request-only failures
+    // a cause retry acts on) and `enqueue_continuation` (a follow-on a drain
+    // never declines). Named in BACKGROUND_JOB_METHODS, covered on both
+    // backends by activity_later_runs_request_failures_and_continuations_agree.
+    // No new trait or supertrait of `Store`.
+    // 689 -> 695: the new `PlexAccountStore` supertrait (Plex source
     // connector): get, list, put, delete, compare-and-set delete and the
     // compare-and-set check stamp. Named in PLEX_ACCOUNT_METHODS and covered
     // on both backends by plex_account_contract_runs_through_dyn_store.
-    // 692 -> 693: `MediaSessionStore`'s `activate_plex_media_session`, the
+    // 695 -> 696: `MediaSessionStore`'s `activate_plex_media_session`, the
     // Plex twin of the receiver activation (Plex playback design §3). Named
     // in MEDIA_SESSION_METHODS and covered by
     // plex_session_contract_runs_through_dyn_store. The Plex session writers
     // live on `PlexSessionStore`, outside this inventory, like Cinema's.
-    assert_eq!(declared.len(), 693, "review the Store method count");
+    assert_eq!(declared.len(), 696, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -45231,6 +45252,53 @@ async fn subtitle_backfill_never_selects_active_or_unexpired_terminal_request() 
             expired.iter().map(|row| row.file_id).collect::<Vec<_>>(),
             vec![terminal],
             "{backend}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn subtitle_backfill_queued_counts_only_unclaimed_background_requests() {
+    for_each_backend(|store, backend| async move {
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("empty"),
+            0,
+            "{backend}"
+        );
+        for prefix in ["backfill-depth-a", "backfill-depth-b"] {
+            let id = seed_backfill_file(&store, prefix, &["subrip"]).await;
+            store
+                .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(id), "normal", 10)
+                .await
+                .expect("background enqueue")
+                .expect("request");
+        }
+        let viewer = seed_backfill_file(&store, "backfill-depth-viewer", &["ass"]).await;
+        store
+            .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(viewer), "foreground", 10)
+            .await
+            .expect("foreground enqueue")
+            .expect("request");
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("queued"),
+            2,
+            "{backend}: a viewer's request is not backfill"
+        );
+        let claimed = seed_backfill_file(&store, "backfill-depth-claimed", &["subrip"]).await;
+        let request = store
+            .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(claimed), "normal", 10)
+            .await
+            .expect("background enqueue")
+            .expect("request");
+        store
+            .claim_subtitle_fixture(&request.request_id, "node-a", 11, 1000)
+            .await
+            .expect("claim")
+            .expect("running");
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("queued"),
+            2,
+            "{backend}: a claimed request no longer waits"
         );
     })
     .await;

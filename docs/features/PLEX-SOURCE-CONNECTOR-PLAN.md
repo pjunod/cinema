@@ -1,7 +1,7 @@
 # Plex source connector — import Plex servers as shared libraries
 
-**Status:** open — revision 5: T2 takes the §3.3 fallback (separate Plex producer) after a Fable consult; PF-18/PF-19 superseded (dispositions in [the review log](PLEX-SOURCE-CONNECTOR-REVIEW.md)); T1 in review, T2 in progress.
-**Updated:** 2026-12-03 · **Owner:** Claude (effort `E-F9EFF0DDC0`).
+**Status:** built on `effort/plex-source`. Promotion PR #2384 awaits qualification and landing.
+**Updated:** 2026-12-12 · **Owner:** Codex (effort `E-F9EFF0DDC0`).
 
 ## At a glance
 
@@ -16,7 +16,8 @@
     (§3.3), with a synthetic import row (§3.4) and a per-kind switch (§11).
   - T0 is measured (§14, F1-F15); T6 measured Plex's watched state (F20-F24).
   - Owner decision D3 (PF-25) is taken.
-  - T5 is in review (native half split to `main`).
+  - T5 and T6 are implemented. The promotion needs the requested lane and
+    exact-tree qualification after the main sync.
 - **Read further only for:**
   - owner decisions still open: `### 2.1 Owner decisions`
   - the architecture: `## 3. Architecture — Plex is a second source kind behind the shared viewer contract`
@@ -266,7 +267,7 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   The token in it is the same never-stored server token. The sweep and a
   superseding Start's End may use a viewer's token for that **viewer's own**
   session only: the row records the Plex account it played as
-  (`playing_account_uuid`, v165), and a token is fetched for it only while
+  (`playing_account_uuid`, v166), and a token is fetched for it only while
   the viewer's current link is still that account; otherwise no stop is
   sent and the row settles `expired`. This is still the viewer's own
   playback, so the "own requests only" rule below holds.
