@@ -175,7 +175,13 @@ class CatalogCase(unittest.TestCase):
         for path, required in (
             ("crates/plurxd-media/src/copyseg.rs", rolling),
             ("crates/plurxd-media/src/copyseg/presentation.rs", rolling),
+            ("crates/plurxd-media/src/copyseg/picture_clock.rs", rolling),
+            ("crates/plurxd-media/src/copyseg/split.rs", rolling),
             ("crates/plurxd/src/source_fence.rs", (*rolling, "sharing.authority")),
+            (
+                "crates/plurxd-media/src/subtitle_source_storage.rs",
+                (*rolling, "sharing.authority"),
+            ),
             (
                 "crates/plurxd/src/copy_analysis/lease.rs",
                 ("cluster.media-observation", "library.channels", "playback.pipeline"),

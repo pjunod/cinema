@@ -5,7 +5,6 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::background_jobs::JobFence;
 use plurx_core::domain::MediaFile;
 use plurx_core::error::StoreError;
 use plurx_core::segplan::FragmentIndex;
@@ -14,6 +13,7 @@ use plurx_core::store::{
     decode_cluster_fragment_index_blob, ClusterFragmentIndexArtifact, ClusterFragmentIndexLocation,
     FragmentIndexSourceObservation, Store, MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES,
 };
+use plurxd_admission::background_jobs::JobFence;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
