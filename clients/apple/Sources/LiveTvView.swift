@@ -1144,17 +1144,13 @@ struct LiveTvStreamInfoPanel: View {
         return rows
     }
 
-    private var rows: [LiveTvStreamInfoRow] {
-        Self.rows(
-            programme: programme,
-            channel: channel,
-            status: status,
-            delivery: delivery,
-            player: player
-        )
-    }
-
-    private var facts: [PlaybackInfoFact] {
+    static func facts(
+        programme: LiveTvAiring,
+        channel: LiveTvChannel,
+        status: LiveTvStatus?,
+        delivery: LiveTvDelivery?,
+        player: LiveTvPlayerFacts
+    ) -> [PlaybackInfoFact] {
         let plan = status?.delivery ?? delivery
         let picture = LiveTvPictureInfo(delivery: plan, channel: channel)
         func seconds(_ value: Double?) -> String { value.map { String(format: "%.1f s", $0) } ?? "Not reported" }
@@ -1163,15 +1159,15 @@ struct LiveTvStreamInfoPanel: View {
             status?.signal?.qualityPercent.map { "Quality \($0)%" },
             status?.signal?.symbolQualityPercent.map { "Symbol \($0)%" },
         ].compactMap { $0 }.joined(separator: " · ")
+        // `LiveTvPictureInfo` says "Unavailable" where it has nothing to work
+        // from. An aspect or comparison row is drawn only with a reading.
+        func measured(_ id: String, _ label: String, _ value: String, note: String? = nil) -> PlaybackInfoFact? {
+            value == "Unavailable" ? nil : PlaybackInfoFact(id: id, label: label, value: value, note: note)
+        }
         var facts = [
             PlaybackInfoFact(id: "decode_resolution", label: "Player display size", value: player.resolution ?? "Unavailable", note: "AVPlayerItem presentation size"),
             PlaybackInfoFact(id: "source_resolution", label: "Source frame", value: picture.sourceFrame, note: picture.sourceNote),
-            PlaybackInfoFact(id: "source_pixel_aspect", label: "Source pixel aspect", value: picture.sourcePixelAspect),
-            PlaybackInfoFact(id: "source_display_aspect", label: "Source display aspect", value: picture.sourceDisplayAspect, note: "Derived from source frame and pixel aspect"),
             PlaybackInfoFact(id: "stream_frame", label: "Stream frame", value: picture.streamFrame, note: picture.streamNote),
-            PlaybackInfoFact(id: "stream_pixel_aspect", label: "Stream pixel aspect", value: "Not measured"),
-            PlaybackInfoFact(id: "frame_comparison", label: "Frame comparison", value: picture.frameComparison),
-            PlaybackInfoFact(id: "aspect_comparison", label: "Aspect comparison", value: "Not verified", note: "Output pixel aspect and compatible aperture are not reported."),
             PlaybackInfoFact(id: "stream_format", label: "Stream format", value: plan?.videoDescription ?? "Not reported", note: "Codec, scan and cadence; dimensions are in Stream frame."),
             PlaybackInfoFact(id: "reason", label: "Reason", value: picture.reason, group: "Server work"),
             PlaybackInfoFact(id: "method", label: "Method", value: plan?.playbackMethod ?? "Not reported", group: "Server work"),
@@ -1183,18 +1179,27 @@ struct LiveTvStreamInfoPanel: View {
             PlaybackInfoFact(id: "client_loaded", label: "Buffered on device", value: seconds(player.bufferedSeconds), note: playbackInfoExplanation("client_loaded"), group: "Buffer & delivery"),
             PlaybackInfoFact(id: "live_edge", label: "Behind stream live edge", value: seconds(player.behindEdgeSeconds), note: "Behind latest available media; not broadcast delay.", group: "Live stream & reception"),
             PlaybackInfoFact(id: "reception", label: "Tuner reception", value: reception.isEmpty ? "Not reported" : reception, group: "Live stream & reception"),
-            PlaybackInfoFact(id: "stalls", label: "Buffering interruptions", value: player.stalls.map(String.init) ?? "Not reported", note: playbackInfoExplanation("stalls"), group: "Buffer & delivery"),
             PlaybackInfoFact(id: "observed_rate", label: "Observed download rate", value: player.observedBitrate.map { String(format: "%.1f Mb/s", $0 / 1_000_000) } ?? "Not reported", note: playbackInfoExplanation("observed_rate"), group: "Buffer & delivery"),
             PlaybackInfoFact(id: "sample", label: "Player sampled", value: player.asOf.formatted(date: .omitted, time: .standard), group: "Session & history"),
         ]
-        facts += rows.map { row in
+        facts += [
+            measured("source_pixel_aspect", "Source pixel aspect", picture.sourcePixelAspect),
+            measured("source_display_aspect", "Source display aspect", picture.sourceDisplayAspect,
+                     note: "Derived from source frame and pixel aspect"),
+            measured("frame_comparison", "Frame comparison", picture.frameComparison),
+        ].compactMap { $0 }
+        if let stalls = player.stalls {
+            facts.append(PlaybackInfoFact(id: "stalls", label: "Buffering interruptions", value: String(stalls), note: playbackInfoExplanation("stalls"), group: "Buffer & delivery"))
+        }
+        facts += rows(programme: programme, channel: channel, status: status,
+                      delivery: delivery, player: player).map { row in
             PlaybackInfoFact(id: "live-" + row.id, label: row.label, value: row.value,
-                group: row.section == .signal ? "Live stream & reception" : row.section == .delivery ? "Server work" : "Session & history", diagnosticOnly: true)
+                group: row.section == .signal ? "Live stream & reception" : row.section == .delivery ? "Server work" : "Session & history", modes: [.debug])
         }
         if let reasons = plan?.reasons, !reasons.isEmpty {
             facts.append(PlaybackInfoFact(id: "delivery_reasons", label: "Delivery reasons",
                 value: reasons.map { "\($0.code ?? "unknown"): \($0.explanation ?? "")" }.joined(separator: " · "),
-                group: "Session & history", diagnosticOnly: true))
+                group: "Session & history", modes: [.debug]))
         }
         return facts
     }
@@ -1202,7 +1207,9 @@ struct LiveTvStreamInfoPanel: View {
     var body: some View {
         PlaybackInfoPanel(
             title: programme.now?.title ?? channel.title,
-            facts: facts, mode: $mode, isLive: true, onClose: onClose
+            facts: Self.facts(programme: programme, channel: channel, status: status,
+                              delivery: delivery, player: player),
+            mode: $mode, isLive: true, onClose: onClose
         )
         .frame(maxWidth: 1100, maxHeight: .infinity, alignment: .top)
         .padding(20)
