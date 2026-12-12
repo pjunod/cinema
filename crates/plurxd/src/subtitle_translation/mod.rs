@@ -480,6 +480,18 @@ pub(crate) async fn source_worker(node_id: &str, file: &MediaFile) -> Result<Str
     Ok(node_id.to_owned())
 }
 
+pub(crate) fn execution(state: &AppState) -> runtime::Execution<'_> {
+    runtime::Execution {
+        store: state.store.as_ref(),
+        translation: &state.subtitle_models.translation,
+        worker: state.transcode.as_ref(),
+        #[cfg(unix)]
+        model_root: &state.subtitle_models.root,
+        #[cfg(unix)]
+        cache_root: &state.runtime_cache_dir,
+    }
+}
+
 pub(crate) struct ReadServices<'a> {
     pub(crate) store: &'a Arc<dyn plurx_core::store::Store>,
     pub(crate) runtime: &'a Runtime,

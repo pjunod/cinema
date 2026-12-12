@@ -580,7 +580,15 @@ async fn execute(
         }
         None => {
             let verified = Arc::new(
-                runtime::verify_source(state, &file, &revision, fence, admission, cancel).await?,
+                runtime::verify_source(
+                    crate::subtitle_translation::execution(state),
+                    &file,
+                    &revision,
+                    fence,
+                    admission,
+                    cancel,
+                )
+                .await?,
             );
             state
                 .subtitle_models
@@ -621,7 +629,7 @@ async fn execute(
                 .max_by_key(|demand| number(&demand["expires_at_ms"]))
                 .and_then(|demand| number(&demand["position_ms"]));
                 let detection = runtime::detect_spoken_language(
-                    state,
+                    crate::subtitle_translation::execution(state),
                     &file,
                     &held,
                     runtime::LanguageProbe {
@@ -702,7 +710,15 @@ async fn execute(
                 return Err(StoreError::Task("artifact_changed".into()));
             }
             let segment = runtime::translate_range(
-                state, &file, &held, recipe, &engine, &model, fence, admission, cancel,
+                crate::subtitle_translation::execution(state),
+                &file,
+                &held,
+                recipe,
+                &engine,
+                &model,
+                fence,
+                admission,
+                cancel,
             )
             .await?;
             if cancel.is_cancelled() {

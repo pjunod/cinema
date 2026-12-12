@@ -10,7 +10,6 @@ use crate::{
     background_jobs::JobFence,
     fragment_admission::FragmentAdmission,
     fragment_index_cluster::{open_source_playback_fence, SourceFence},
-    state::AppState,
     subtitle_models::artifacts::{Engine, ManagedModel},
 };
 use plurx_core::{
@@ -37,6 +36,18 @@ use std::{
 #[cfg(unix)]
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
+
+/// Borrow only the catalog, verification cache and admitted worker used by
+/// the attempt. The manager retains ownership of the fence and admission.
+pub(crate) struct Execution<'a> {
+    pub(super) store: &'a dyn plurx_core::store::Store,
+    pub(super) translation: &'a super::Runtime,
+    pub(super) worker: &'a dyn crate::fragment_admission::FragmentWorker,
+    #[cfg(unix)]
+    pub(super) model_root: &'a Path,
+    #[cfg(unix)]
+    pub(super) cache_root: &'a Path,
+}
 
 #[cfg(unix)]
 const RATE: i64 = 16_000;
@@ -676,7 +687,7 @@ fn is_interruption(error: &StoreError) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn verify_source(
-    state: &AppState,
+    execution: Execution<'_>,
     file: &MediaFile,
     expected: &SourceRevision,
     fence: &JobFence,
@@ -695,12 +706,9 @@ pub(crate) async fn verify_source(
         use plurx_core::store::background_jobs_transcription::SubtitlePhase;
         expected.validate()?;
         interrupted(&cancel)?;
-        check_revision(state.store.as_ref(), file, expected, &cancel).await?;
+        check_revision(execution.store, file, expected, &cancel).await?;
         phase(fence, SubtitlePhase::CheckingSource, &cancel).await?;
-        let resumed = state
-            .subtitle_models
-            .translation
-            .resume_verification(expected);
+        let resumed = execution.translation.resume_verification(expected);
         let (source, identity, hash) = match resumed {
             Some(resumed) => (resumed.fence, resumed.identity, Some(resumed.hash)),
             None => {
@@ -751,15 +759,12 @@ pub(crate) async fn verify_source(
         let (sha256, finished) = match (sha256, hash) {
             (Ok(sha256), Some(hash)) => (sha256, hash),
             (Err(error), Some(hash)) if paused(&error) => {
-                state
-                    .subtitle_models
-                    .translation
-                    .park_verification(PausedVerification {
-                        revision: expected.clone(),
-                        fence: source,
-                        identity,
-                        hash,
-                    });
+                execution.translation.park_verification(PausedVerification {
+                    revision: expected.clone(),
+                    fence: source,
+                    identity,
+                    hash,
+                });
                 return Err(error);
             }
             (Ok(_), None) => return Err(failure("worker_source_unavailable")),
@@ -771,7 +776,7 @@ pub(crate) async fn verify_source(
             revision: expected.clone(),
             sha256,
         };
-        match verified.recheck(state.store.as_ref(), file, &cancel).await {
+        match verified.recheck(execution.store, file, &cancel).await {
             Ok(()) => Ok(verified),
             // A hash at the end of the source finalizes again on resume, so
             // an interrupted recheck never discards the completed digest.
@@ -782,15 +787,12 @@ pub(crate) async fn verify_source(
                     revision,
                     ..
                 } = verified;
-                state
-                    .subtitle_models
-                    .translation
-                    .park_verification(PausedVerification {
-                        revision,
-                        fence,
-                        identity,
-                        hash: finished,
-                    });
+                execution.translation.park_verification(PausedVerification {
+                    revision,
+                    fence,
+                    identity,
+                    hash: finished,
+                });
                 Err(error)
             }
             Err(error) => Err(error),
@@ -804,7 +806,7 @@ pub(crate) async fn verify_source(
             pausing.store(true, std::sync::atomic::Ordering::Relaxed);
             cancel.cancel(); operation.await
         },
-        () = crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(), admission) => {
+        () = crate::subtitle_transcription::watch_speech_capacity(execution.worker, admission) => {
             pausing.store(true, std::sync::atomic::Ordering::Relaxed);
             cancel.cancel();
             match operation.await {
@@ -1358,7 +1360,7 @@ fn language_probe_windows(
 
 #[cfg(unix)]
 pub(crate) async fn detect_spoken_language(
-    state: &AppState,
+    execution: Execution<'_>,
     file: &MediaFile,
     source: &VerifiedSource,
     probe: LanguageProbe,
@@ -1383,13 +1385,13 @@ pub(crate) async fn detect_spoken_language(
     let engine = artifacts::inspect_engine()
         .await
         .map_err(StoreError::Task)?;
-    let model = artifacts::open_model_cancellable(&state.subtitle_models.root, spec, cancel)
+    let model = artifacts::open_model_cancellable(execution.model_root, spec, cancel)
         .await
         .map_err(StoreError::Task)?;
     let vad = if use_vad {
         Some(
             artifacts::open_model_cancellable(
-                &state.subtitle_models.root,
+                execution.model_root,
                 &super::profile::vad_spec(),
                 cancel,
             )
@@ -1407,7 +1409,7 @@ pub(crate) async fn detect_spoken_language(
         cancel,
     )
     .await?;
-    let root = state.runtime_cache_dir.join("subtitle-translation");
+    let root = execution.cache_root.join("subtitle-translation");
     let _reservation = crate::playback_cache::reserve(&root, scratch_allowance(&engine, 0))
         .await
         .map_err(|_| failure("output_invalid"))?;
@@ -1424,7 +1426,7 @@ pub(crate) async fn detect_spoken_language(
         clock.duration_ms,
         playhead_ms,
     ) {
-        source.recheck(state.store.as_ref(), file, cancel).await?;
+        source.recheck(execution.store, file, cancel).await?;
         phase(fence, SubtitlePhase::Decoding, cancel).await?;
         let decoded = decode_window(
             &source.fence.handle,
@@ -1471,7 +1473,7 @@ pub(crate) async fn detect_spoken_language(
             return Err(failure("artifact_changed"));
         }
         crate::subtitle_transcription::managed_artifacts_unchanged(&engine, &model)?;
-        source.recheck(state.store.as_ref(), file, cancel).await?;
+        source.recheck(execution.store, file, cancel).await?;
         if vad.is_some() && vad_reports_no_speech(&output.stderr) {
             continue;
         }
@@ -1489,14 +1491,14 @@ pub(crate) async fn detect_spoken_language(
             }
         }
     }
-    source.recheck(state.store.as_ref(), file, cancel).await?;
+    source.recheck(execution.store, file, cancel).await?;
     hint.or_else(|| best.map(|(language, _)| language))
         .ok_or_else(|| failure("spoken_language_unknown"))
 }
 
 #[cfg(not(unix))]
 pub(crate) async fn detect_spoken_language(
-    _state: &AppState,
+    _execution: Execution<'_>,
     _file: &MediaFile,
     _source: &VerifiedSource,
     _probe: LanguageProbe,
@@ -1632,7 +1634,7 @@ async fn infer_window(
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn translate_range(
-    state: &AppState,
+    execution: Execution<'_>,
     file: &MediaFile,
     source: &VerifiedSource,
     recipe: &RangeRecipe,
@@ -1663,7 +1665,7 @@ pub(crate) async fn translate_range(
             return Err(failure("packaged_engine_unqualified"));
         }
         crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
-        source.recheck(state.store.as_ref(), file, &cancel).await?;
+        source.recheck(execution.store, file, &cancel).await?;
         phase(fence, SubtitlePhase::Decoding, &cancel).await?;
         let clock = selected_clock(
             source,
@@ -1673,10 +1675,9 @@ pub(crate) async fn translate_range(
             &cancel,
         )
         .await?;
-        let catalog =
-            super::selected_file_capability(state.store.as_ref(), file, recipe.audio_index)
-                .await
-                .map_err(failure)?;
+        let catalog = super::selected_file_capability(execution.store, file, recipe.audio_index)
+            .await
+            .map_err(failure)?;
         if clock.origin_samples != catalog.origin_samples
             || clock.audio_start_samples != catalog.audio_start_samples
             || clock.duration_ms != recipe.duration_ms
@@ -1686,7 +1687,7 @@ pub(crate) async fn translate_range(
         let (core_begin, core_end) = recipe.core_bounds()?;
         let begin = (core_begin - i64::from(recipe.profile.left_context_ms)).max(0);
         let end = (core_end + i64::from(recipe.profile.right_context_ms)).min(recipe.duration_ms);
-        let root = state.runtime_cache_dir.join("subtitle-translation");
+        let root = execution.cache_root.join("subtitle-translation");
         let _scratch_reservation =
             crate::playback_cache::reserve(&root, scratch_allowance(engine, 0))
                 .await
@@ -1713,11 +1714,11 @@ pub(crate) async fn translate_range(
             &cancel,
         )
         .await?;
-        source.recheck(state.store.as_ref(), file, &cancel).await?;
+        source.recheck(execution.store, file, &cancel).await?;
         let vad = if super::profile::uses_vad(&recipe.profile) {
             Some(
                 artifacts::open_model_cancellable(
-                    &state.subtitle_models.root,
+                    execution.model_root,
                     &super::profile::vad_spec(),
                     &cancel,
                 )
@@ -1749,7 +1750,7 @@ pub(crate) async fn translate_range(
         if local_file_identity(&decoded.file).ok() != Some(decoded.identity) {
             return Err(failure("output_invalid"));
         }
-        source.recheck(state.store.as_ref(), file, &cancel).await?;
+        source.recheck(execution.store, file, &cancel).await?;
         let token = tokio::select! {
             () = cancel.cancelled() => return Err(failure("worker_interrupted")),
             result = tokio::time::timeout(Duration::from_secs(2), fence.snapshot()) => {
@@ -1788,7 +1789,7 @@ pub(crate) async fn translate_range(
     tokio::pin!(operation);
     tokio::select! {
         result = &mut operation => result,
-        () = crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(), admission) => {
+        () = crate::subtitle_transcription::watch_speech_capacity(execution.worker, admission) => {
             cancel.cancel();
             operation.await
         }
@@ -1798,7 +1799,7 @@ pub(crate) async fn translate_range(
 #[cfg(not(unix))]
 #[allow(clippy::too_many_arguments, unused_variables)]
 pub(crate) async fn translate_range(
-    state: &AppState,
+    execution: Execution<'_>,
     file: &MediaFile,
     source: &VerifiedSource,
     recipe: &RangeRecipe,
@@ -1821,7 +1822,7 @@ pub(crate) async fn translate_range(
 /// publisher's words. Its success is the one model receipt that both speech
 /// tasks and whole-file transcription accept.
 pub(crate) async fn self_test_translation(
-    state: &AppState,
+    execution: Execution<'_>,
     engine: &Engine,
     model: &ManagedModel,
     spec: &crate::subtitle_models::artifacts::CatalogModel,
@@ -1849,7 +1850,7 @@ pub(crate) async fn self_test_translation(
         if selected::self_test_notice().len() > 64 * 1024 {
             return Err(failure("model_self_test_failed"));
         }
-        let root = state.runtime_cache_dir.join("subtitle-translation");
+        let root = execution.cache_root.join("subtitle-translation");
         let _scratch_reservation = crate::playback_cache::reserve(
             &root,
             scratch_allowance(engine, selected::SELF_TEST_FIXTURE.len() as u64),
@@ -1916,7 +1917,7 @@ pub(crate) async fn self_test_translation(
         {
             Some(
                 artifacts::open_model_cancellable(
-                    &state.subtitle_models.root,
+                    execution.model_root,
                     &selected::vad_spec(),
                     &cancel,
                 )
@@ -1960,7 +1961,7 @@ pub(crate) async fn self_test_translation(
     tokio::pin!(operation);
     tokio::select! {
         result = &mut operation => result,
-        () = crate::subtitle_transcription::watch_speech_capacity(state.transcode.as_ref(), admission) => {
+        () = crate::subtitle_transcription::watch_speech_capacity(execution.worker, admission) => {
             cancel.cancel();
             operation.await
         }
@@ -1970,7 +1971,7 @@ pub(crate) async fn self_test_translation(
 #[cfg(not(unix))]
 #[allow(clippy::too_many_arguments, unused_variables)]
 pub(crate) async fn self_test_translation(
-    state: &AppState,
+    execution: Execution<'_>,
     engine: &Engine,
     model: &ManagedModel,
     spec: &crate::subtitle_models::artifacts::CatalogModel,

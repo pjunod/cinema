@@ -1393,7 +1393,7 @@ pub(crate) async fn worker_pass(
                             state, &engine, &model, &fence, &admission, &cancel,
                         ).await?,
                         SelfTest::GermanToEnglish => crate::subtitle_translation::runtime::self_test_translation(
-                            state, &engine, &model, spec,
+                            crate::subtitle_translation::execution(state), &engine, &model, spec,
                             plurx_core::store::subtitle_translation::SpeechTask::TranslateToEnglish,
                             &fence, &admission, &cancel,
                         ).await?,
