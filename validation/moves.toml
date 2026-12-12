@@ -219,3 +219,7 @@ to = "crates/plurxd-base/src/clock.rs"
 [[moves]]
 from = "crates/plurxd/src/diagnostics_snapshot_tests.rs"
 to = "crates/plurxd/src/diagnostics/snapshot_lifecycle_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/playstart.rs"
+to = "crates/plurxd-telemetry/src/playstart.rs"
