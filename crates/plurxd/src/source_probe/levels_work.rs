@@ -18,8 +18,8 @@ use plurx_core::store::background_jobs::{
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use super::ProbeDeps;
 use crate::source_input::SourceInput;
-use crate::state::AppState;
 
 use super::dv_title::{selected_video_index, source_read, SourceRead, TitleScanError};
 
@@ -52,7 +52,7 @@ impl LevelsTask {
     /// Starts at most one read, after the title and F+ lanes found nothing to
     /// run. `after` walks the DV sources lacking a record across ticks.
     pub(super) async fn start(
-        state: &AppState,
+        state: &ProbeDeps,
         after: &mut i64,
         boot: &str,
     ) -> Result<Option<Self>, StoreError> {
@@ -162,7 +162,7 @@ impl LevelsTask {
     }
 
     /// An ordinary probe or loss of voter authority preempts a levels read.
-    pub(super) async fn should_yield(&mut self, state: &AppState) -> Result<bool, StoreError> {
+    pub(super) async fn should_yield(&mut self, state: &ProbeDeps) -> Result<bool, StoreError> {
         if !state
             .jobs
             .execution_authority()
@@ -507,7 +507,7 @@ mod tests {
             .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "1")
             .await
             .expect("budget");
-        let mut state = AppState::new(
+        let mut state = crate::state::AppState::new(
             "test".into(),
             Arc::clone(&store),
             crate::dirs::Dirs {
@@ -596,7 +596,7 @@ mod tests {
             .await
             .expect("the competing title admission");
         let mut after = 0;
-        assert!(LevelsTask::start(&state, &mut after, &boot)
+        assert!(LevelsTask::start(&state.probe_deps(), &mut after, &boot)
             .await
             .expect("start")
             .is_none());
@@ -608,7 +608,7 @@ mod tests {
         tokio::fs::rename(&path, &elsewhere)
             .await
             .expect("hide local source");
-        assert!(LevelsTask::start(&state, &mut after, &boot)
+        assert!(LevelsTask::start(&state.probe_deps(), &mut after, &boot)
             .await
             .expect("missing local source")
             .is_none());
@@ -625,7 +625,7 @@ mod tests {
             .expect("restore local source");
         after = 0;
 
-        let task = LevelsTask::start(&state, &mut after, &boot)
+        let task = LevelsTask::start(&state.probe_deps(), &mut after, &boot)
             .await
             .expect("start")
             .expect("an admitted levels read");

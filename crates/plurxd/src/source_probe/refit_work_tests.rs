@@ -4,6 +4,7 @@
 //! through `execute`, and the durable terminal outcome.
 use super::super::dv_refit::{classify, settle_child, spawn, HelperRun, RunError, Spool};
 use super::*;
+use crate::state::AppState;
 use plurx_core::{
     domain::{
         DolbyVisionFacts, ItemKind, LibraryKind, MediaFile, NewItem, NewLibrary, ProbeResult,
@@ -638,7 +639,7 @@ async fn demand_runs_only_while_a_platform_switch_is_on() {
     }
     assert!(!enabled(state.store.as_ref()).await.expect("settings"));
     let mut after = 0;
-    assert!(RefitTask::start(&state, "boot", &mut after)
+    assert!(RefitTask::start(&state.probe_deps(), "boot", &mut after)
         .await
         .expect("start")
         .is_none());
@@ -1291,7 +1292,7 @@ async fn a_preempted_fit_resumes_and_equals_an_uninterrupted_one() {
     let (job, active) = attempt(&fx.store, &src).await;
     let shutdown = CancellationToken::new();
     let work = tokio::spawn(execute(
-        state.clone(),
+        state.probe_deps(),
         file.clone(),
         src.clone(),
         Arc::clone(&tools),
@@ -1352,7 +1353,7 @@ async fn a_preempted_fit_resumes_and_equals_an_uninterrupted_one() {
     assert_eq!(again.queued.as_ref().map(|q| &q.job_id), Some(&job.id));
     let (job, active) = attempt(&fx.store, &src).await;
     let published = execute(
-        state.clone(),
+        state.probe_deps(),
         file.clone(),
         src.clone(),
         Arc::clone(&tools),
@@ -1403,7 +1404,7 @@ async fn a_cancelled_fit_publishes_nothing_and_stays_terminal() {
         .await
         .expect("admit the original fit reservation");
     let work = tokio::spawn(execute(
-        state.clone(),
+        state.probe_deps(),
         file.clone(),
         src.clone(),
         Arc::clone(&tools),
@@ -1491,13 +1492,16 @@ async fn disabling_all_platforms_yields_active_catalogue_work_until_reenabled() 
         probe_pipeline: "probe".into(),
         probe_after: None,
     };
-    assert!(task.should_yield(&state).await.expect("disabled"));
+    assert!(task
+        .should_yield(&state.probe_deps())
+        .await
+        .expect("disabled"));
     fx.store
         .put_setting(plurx_core::store::keys::DV_REFIT_PLATFORMS[0], "1")
         .await
         .expect("enable");
     assert!(!task
-        .should_yield(&state)
+        .should_yield(&state.probe_deps())
         .await
         .expect("enabled without preempting probes"));
 }

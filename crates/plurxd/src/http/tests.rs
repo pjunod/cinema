@@ -19891,7 +19891,7 @@ async fn seeded_write_surface() {
     // daemon runs (main.rs) so that job executes as it would in production.
     let probe_shutdown = tokio_util::sync::CancellationToken::new();
     let probe_worker = tokio::spawn(crate::source_probe::run(
-        state.clone(),
+        state.probe_deps(),
         probe_shutdown.clone(),
     ));
     let (st, report) = call(

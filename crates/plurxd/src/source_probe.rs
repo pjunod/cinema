@@ -84,7 +84,7 @@ pub(crate) use dv_title::launch_scanner;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use dv_title::{publish_title_for_control, publish_title_with_tools_for_control};
 
-use crate::{analysis_progress::AnalysisProgressSink, state::AppState};
+use crate::analysis_progress::AnalysisProgressSink;
 use plurx_core::store::background_jobs_probe::{ProbeOutput, MAX_PROBE_RESULT_BYTES};
 use plurx_core::{
     error::{ProbeError, StoreError},
@@ -99,6 +99,23 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::background_work::box_background_work;
+
+/// The services kept alive by the source-probe scheduler and its owned attempts.
+#[derive(Clone)]
+pub(crate) struct ProbeDeps {
+    pub(crate) store: Arc<dyn plurx_core::store::Store>,
+    pub(crate) node_id: String,
+    pub(crate) jobs: Arc<crate::job_manager::JobManager>,
+    pub(crate) transcode: Arc<crate::transcode::TranscodeManager>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) runtime_cache_dir: std::path::PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) m7_experiment_dir: Option<std::path::PathBuf>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) ffmpeg: String,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) renditions: &'static dyn rendition::RenditionFactory,
+}
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -156,7 +173,7 @@ async fn drive_playback_admission<T>(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn prioritized_enhancement_page(
-    state: &AppState,
+    state: &ProbeDeps,
     after: &str,
 ) -> Result<
     Vec<plurx_core::store::background_jobs::PrioritizedEnhancementJob>,
@@ -176,7 +193,7 @@ async fn prioritized_enhancement_page(
     Ok(jobs)
 }
 
-pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
+pub(crate) async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     #[cfg(target_os = "linux")]
     title_work::initialize_native_fel_backend(&state).await;
     let boot = uuid::Uuid::new_v4().to_string();
@@ -565,7 +582,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
 }
 
 async fn pass(
-    state: &AppState,
+    state: &ProbeDeps,
     boot: &str,
     cursor: &mut Option<CandidateCursor>,
     shutdown: &CancellationToken,
@@ -1558,7 +1575,7 @@ mod tests {
         use plurx_core::store::background_jobs_probe::{generation, ProbeCoordinator};
         let dir = crate::test_tempdir().expect("scratch");
         let root = dir.path();
-        let state = AppState::new(
+        let state = crate::state::AppState::new(
             "test".into(),
             Arc::new(SqliteStore::open_in_memory().expect("store")),
             crate::dirs::Dirs {
@@ -1735,11 +1752,14 @@ mod tests {
             assert!(state.transcode.original_legacy_drain_counts().1);
             original
         };
-        assert!(
-            !pass(&state, "boot", &mut cursor, &CancellationToken::new())
-                .await
-                .expect("refused")
-        );
+        assert!(!pass(
+            &state.probe_deps(),
+            "boot",
+            &mut cursor,
+            &CancellationToken::new()
+        )
+        .await
+        .expect("refused"));
         assert_eq!(serde_json::to_value(&cursor).expect("cursor"), before);
         assert!(state
             .store

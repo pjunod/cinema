@@ -13,8 +13,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) struct RenditionDirs;
+
 #[async_trait::async_trait]
-impl RenditionFactory for super::AppState {
+impl RenditionFactory for RenditionDirs {
     async fn create_rendition(&self, root: &Path) -> Result<Box<dyn RenditionInit>, String> {
         let dir = RenditionDir::new(root);
         dir.create().await.map_err(|e| e.to_string())?;
