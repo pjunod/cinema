@@ -26,7 +26,7 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::store::fragment_index_cluster::{
-    analysis_backoff_ms, cluster_fragment_index_generation_key,
+    analysis_backoff_ms, cluster_fragment_index_generation_key, ANALYSIS_SUMMARY_CTE,
 };
 use crate::store::SettingsStore;
 
@@ -109,7 +109,93 @@ async fn analysis_projections_use_the_result_key_history_index() {
             }),
             "{name} must probe standalone jobs by result cache key: {details:?}"
         );
+        if name == "summary" {
+            assert!(
+                details.iter().any(|detail| {
+                    detail.contains("SEARCH newer") && detail.contains("result_cache_key=?")
+                }),
+                "summary must seek newer requests by cache key: {details:?}"
+            );
+            assert!(
+                details.iter().any(|detail| {
+                    detail.contains("SEARCH fallback") && detail.contains("request_id=?")
+                }),
+                "summary must seek fallback request IDs: {details:?}"
+            );
+        }
     }
+}
+
+#[tokio::test]
+async fn analysis_summary_preserves_request_ranking_and_attention_ties() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    // Seed legacy rows directly to exercise cache-key collisions and negative timestamps.
+    store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO cluster_fragment_index_jobs
+                      (cache_key, file_id, source_size, source_mtime, source_sha256,
+                       pipeline_sha256, target_node_id, state, fence, attempts, not_before_ms,
+                       last_error_code, created_at_ms, updated_at_ms)
+                     VALUES ('collision', 1, 100, 10, 'source', 'pipeline', 'node-a',
+                             'failed', 1, 1, 0, 'source_deleted', 0, 100),
+                            ('shared', 1, 100, 10, 'source', 'pipeline', 'node-a',
+                             'running', 1, 0, 0, '', 0, 20),
+                            ('', 2, 100, 20, 'source', 'pipeline', 'node-a',
+                             'failed', 1, 1, 0, 'empty_key', 0, 40);
+                 INSERT INTO analysis_requests
+                      (request_id, file_id, source_size, source_mtime, component,
+                       force_rebuild, target_node_id, state, fence, attempts, not_before_ms,
+                       result_cache_key, last_error_code, created_at_ms, updated_at_ms)
+                     VALUES ('collision', 1, 100, 10, 'fragment_index', 0,
+                             'node-a', 'failed', 1, 1, 0, NULL, 'legacy', 0, -1),
+                            ('linked', 1, 100, 11, 'fragment_index', 1,
+                             'node-a', 'submitted', 1, 0, 0, 'collision', '', 0, -2),
+                            ('a-tie', 1, 100, 12, 'fragment_index', 1,
+                             'node-a', 'submitted', 1, 0, 0, 'shared', '', 0, 10),
+                            ('z-tie', 1, 100, 13, 'fragment_index', 1,
+                             'node-a', 'submitted', 1, 0, 0, 'shared', '', 0, 10),
+                            ('empty', 1, 100, 14, 'fragment_index', 1,
+                             'node-a', 'submitted', 1, 0, 0, '', '', 0, 30);",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed summary history");
+
+    store
+        .with_read(|conn| {
+            let sql = format!(
+                "{ANALYSIS_SUMMARY_CTE}
+                 SELECT state, updated_at_ms FROM summary_canonical WHERE row_key = ?1"
+            );
+            let mut statement = conn.prepare(&sql)?;
+            for (key, state, time) in [
+                ("request:collision", "failed", None),
+                ("request:linked", "submitted", Some(-2)),
+                ("request:a-tie", "submitted", Some(10)),
+                ("request:z-tie", "running", Some(20)),
+                ("request:empty", "failed", Some(40)),
+            ] {
+                let row: (String, Option<i64>) =
+                    statement.query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                assert_eq!(row, (state.to_owned(), time), "{key}");
+            }
+            Ok(())
+        })
+        .await
+        .expect("summary request rows");
+
+    let summary = store.analysis_status_summary().await.expect("summary");
+    assert_eq!(summary.total, 6);
+    assert_eq!(summary.working, 3);
+    assert_eq!(summary.attention, 3);
+    assert_eq!(summary.latest_error_code, "empty_key");
+    // The empty-key job and its request tie on timestamp and error code.
+    // The job's row key sorts first, so the summary reports the job's file ID.
+    assert_eq!(summary.latest_error_file_id, 2);
+    assert_eq!(summary.latest_error_updated_at_ms, 40);
 }
 
 #[tokio::test]
