@@ -273,7 +273,7 @@ mod tests {
     }
 
     /// A v164 replicated store (the player key, no predecessor) takes the
-    /// one v165 step, keeps its rows, and is then exact.
+    /// v165 and v166 steps, keeps its rows, and is then exact.
     #[test]
     fn the_v164_session_table_upgrades_to_the_exact_current_shape() {
         let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
