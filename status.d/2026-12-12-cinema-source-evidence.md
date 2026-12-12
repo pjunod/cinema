@@ -1,0 +1,1 @@
+- **2026-12-12 · Cinema source metadata and seeks** — Codex, E-EFC7AF4022. The [offline probe and replay tests](tools/dv_processing/diagnostics/source_evidence/README.md) cover missing records, corrupt RPUs and preceding Matroska layer keyframes. Scanner and dual-track playback integration remain open.
