@@ -59,14 +59,14 @@ impl<L: Clone + Send + Sync + Unpin + 'static> http_body::Body for ProtectedBody
 /// The original lifetimes that follow a relayed response on this node.
 #[derive(Clone, Default)]
 pub(crate) struct RelayLifetime {
-    restart: Option<std::sync::Arc<crate::serving_fence::RestartAdmission>>,
+    restart: Option<std::sync::Arc<plurxd_cluster::serving_fence::RestartAdmission>>,
     #[cfg(target_os = "linux")]
     playback: Option<std::sync::Arc<crate::admission::ProtectedPlaybackLane>>,
 }
 
 impl RelayLifetime {
     pub(crate) fn new(
-        restart: Option<std::sync::Arc<crate::serving_fence::RestartAdmission>>,
+        restart: Option<std::sync::Arc<plurxd_cluster::serving_fence::RestartAdmission>>,
         #[cfg(target_os = "linux")] playback: Option<
             std::sync::Arc<crate::admission::ProtectedPlaybackLane>,
         >,

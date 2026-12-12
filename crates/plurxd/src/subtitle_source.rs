@@ -510,7 +510,7 @@ pub(crate) struct StoreAccess {
     /// request path. Without it such a miss is `absent`.
     node_id: Option<String>,
     calls: Option<PeerTransport>,
-    directory: Option<crate::cluster::Directory>,
+    directory: Option<plurxd_cluster::cluster::Directory>,
     jobs: Option<std::sync::Arc<dyn JobsPort>>,
 }
 
@@ -573,7 +573,7 @@ impl StoreAccess {
     pub(crate) fn with_cluster(
         mut self,
         calls: PeerTransport,
-        directory: crate::cluster::Directory,
+        directory: plurxd_cluster::cluster::Directory,
     ) -> Self {
         self.calls = Some(calls);
         self.directory = Some(directory);
@@ -585,7 +585,7 @@ impl StoreAccess {
         self
     }
 
-    pub(crate) fn directory(&self) -> Option<&crate::cluster::Directory> {
+    pub(crate) fn directory(&self) -> Option<&plurxd_cluster::cluster::Directory> {
         self.directory.as_ref()
     }
 
@@ -921,7 +921,10 @@ pub(crate) async fn hydrate_from_peers(
     if bound.size != file.size as u64 || bound.mtime != file.mtime {
         return false;
     }
-    let peers = match directory.peers(crate::cluster::Purpose::MediaWorkers).await {
+    let peers = match directory
+        .peers(plurxd_cluster::cluster::Purpose::MediaWorkers)
+        .await
+    {
         Ok(peers) => peers,
         Err(error) => {
             tracing::debug!(file_id = file.id, %error, "listing subtitle-source peers");
@@ -997,7 +1000,7 @@ pub(crate) async fn hydrate_from_peers(
     if asked == 0 {
         return false;
     }
-    let responses = crate::cluster::calls::race_holders(requests, deadline);
+    let responses = plurxd_cluster::cluster::calls::race_holders(requests, deadline);
     futures_util::pin_mut!(responses);
     while let Some(candidate) = responses.next().await {
         let Some((row, body)) = candidate else {
@@ -1010,18 +1013,18 @@ pub(crate) async fn hydrate_from_peers(
             crate::telemetry::record_subtitle_source(
                 crate::telemetry::SubtitleSourceMetric::LookupHydrated,
             );
-            crate::cluster_features::record_peer(
-                crate::cluster_features::Feature::SharedSubtitles,
-                crate::cluster_features::Reason::Served,
+            plurxd_cluster::cluster_features::record_peer(
+                plurxd_cluster::cluster_features::Feature::SharedSubtitles,
+                plurxd_cluster::cluster_features::Reason::Served,
                 "",
                 &row.node_id,
             );
             return true;
         }
     }
-    crate::cluster_features::record(
-        crate::cluster_features::Feature::SharedSubtitles,
-        crate::cluster_features::Reason::Failed,
+    plurxd_cluster::cluster_features::record(
+        plurxd_cluster::cluster_features::Feature::SharedSubtitles,
+        plurxd_cluster::cluster_features::Reason::Failed,
         &format!("no holder of {asked} served a valid subtitle track"),
     );
     false

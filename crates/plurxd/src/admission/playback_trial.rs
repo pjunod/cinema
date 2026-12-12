@@ -1,7 +1,7 @@
 //! Protected playback admission for the node's shared finite trial lane.
 use super::{Admissions, PermitOwner, PermitState, SwPermit};
-use crate::serving_fence::TrialServingGeneration;
 use plurx_core::store::{DvrTrialExclusion, DvrTrialInvalidation};
+use plurxd_cluster::serving_fence::TrialServingGeneration;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},

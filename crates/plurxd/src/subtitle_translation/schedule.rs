@@ -219,7 +219,7 @@ async fn sweep(state: &AppState, shutdown: &CancellationToken) -> Result<(), Sto
 
 pub(crate) async fn sweep_with_lease<F: std::future::Future<Output = Result<(), ApiError>>>(
     state: &AppState,
-    lease: &crate::job_lease::ActiveJobLease,
+    lease: &plurxd_base::job_lease::ActiveJobLease,
     shutdown: &CancellationToken,
     settings: &Settings,
     search: impl Fn(i64) -> F,

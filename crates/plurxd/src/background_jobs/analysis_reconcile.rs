@@ -21,7 +21,7 @@ use crate::api_error::ApiError;
 pub(crate) struct ReconcileContext<'a> {
     pub(crate) store: &'a dyn Store,
     pub(crate) node_id: &'a str,
-    pub(crate) jobs: Option<&'a crate::cluster::Jobs>,
+    pub(crate) jobs: Option<&'a plurxd_cluster::cluster::Jobs>,
     pub(crate) peers: Option<&'a dyn PeerEngines>,
 }
 
