@@ -3648,6 +3648,7 @@ assert.equal(context.ACT_TIMER, null);
         stack = re.search(r'RUST_MIN_STACK: "[0-9]+"', full_test).group()
         steps = (
             ("cluster_daemon", "Run real-daemon activation and activity contracts"),
+            ("cluster_daemon", "Run real-daemon contracts with coverage"),
             ("web_layout", "Check every affected web layout"),
         )
         for job, name in steps:

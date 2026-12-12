@@ -1619,6 +1619,8 @@ jobs:
       - name: Run real-daemon contracts with coverage
         if: needs.scope.outputs.measure_coverage == 'true'
         shell: bash
+        env:
+          RUST_MIN_STACK: "8388608"
         run: |
           set -euo pipefail
           # The instrumented real-daemon fixture has the same custody requirement.
