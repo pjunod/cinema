@@ -5,3 +5,11 @@ source = "clients/linux-player/plurx_player/playback.py"
 source_anchor = 'status.get("producer_state") == "complete"'
 test = "clients/linux-player/tests/test_cinema_controls.py"
 test_anchor = "def test_failed_producer_near_end_does_not_advance(self):"
+
+[[fixes]]
+id = "linux-player.confirmed-rolling-progress"
+commits = ["f0df1d90b0c5907c654f10fe95bb230fa4f6838d"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = 'self.opening_target_ms = target_ms'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_eof_before_reopen_plays_never_reports_the_requested_position(self):"
