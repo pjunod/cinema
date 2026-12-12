@@ -442,6 +442,21 @@ impl TranscodeManager {
             Some(first) => SourceActivationRefusal::store(SourceWorkerError::Unresolved, first),
             None => error,
         };
+        let ensure_replay_allowed = |first: &plurx_core::error::StoreError| {
+            if Instant::now() >= deadline
+                || owner
+                    .state
+                    .lock()
+                    .expect("Source worker state")
+                    .retirement_requested
+            {
+                return Err(SourceActivationRefusal::store(
+                    SourceWorkerError::Unresolved,
+                    first,
+                ));
+            }
+            Ok(())
+        };
         loop {
             let error = match self
                 .store
@@ -463,21 +478,10 @@ impl TranscodeManager {
                     ))
                 }
             };
-            let first = unknown.get_or_insert(error);
+            let first = &*unknown.get_or_insert(error);
             // Still unknown at the start's deadline, or the owner is being
             // retired: the outcome stays unresolved, as it truly is.
-            if Instant::now() >= deadline
-                || owner
-                    .state
-                    .lock()
-                    .expect("Source worker state")
-                    .retirement_requested
-            {
-                return Err(SourceActivationRefusal::store(
-                    SourceWorkerError::Unresolved,
-                    first,
-                ));
-            }
+            ensure_replay_allowed(first)?;
             tracing::warn!(
                 target: "plurxd::transcode",
                 incarnation_id = %activation.incarnation_id,
@@ -515,6 +519,9 @@ impl TranscodeManager {
                     ))
                 }
             };
+            // Refreshing membership and authority can consume the remaining
+            // Start budget or race retirement. Check again before the write.
+            ensure_replay_allowed(first)?;
             authority = current;
             let now = crate::fragment_index_cluster::unix_ms();
             activation.now_ms = now;
