@@ -6,6 +6,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +48,7 @@ import tv.plurx.app.ui.theme.PlurxTheme
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], application = android.app.Application::class)
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 class PlaybackInfoScreenshotTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
@@ -220,6 +224,13 @@ class PlaybackInfoScreenshotTest {
                 val shot = shown ?: return@setContent
                 val density = LocalDensity.current
                 key(shot) {
+                    // A television is a keyboard-mode device, where a clickable row
+                    // can take focus; Robolectric starts in touch mode, which would
+                    // draw a TV panel with nothing focused.
+                    if (shot.surface == InfoSurface.Television) {
+                        val inputMode = LocalInputModeManager.current
+                        SideEffect { inputMode.requestInputMode(InputMode.Keyboard) }
+                    }
                     CompositionLocalProvider(LocalDensity provides Density(density.density, shot.fontScale ?: density.fontScale)) {
                         PlurxTheme(shot.theme, Appearance.Dark) {
                             Frame {

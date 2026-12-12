@@ -69,6 +69,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -504,7 +505,7 @@ private fun OverviewTopics(
         topics.forEachIndexed { index, topic ->
             val requester = if (topic.page == navigator.returnTopic && topic.title != "Subtitles") focus[topic.page] else null
             TopicRow(
-                topic, tv, colors, first = index == 0,
+                topic, tv, colors,
                 focusRequester = requester ?: if (index == 0) firstFocus else null,
             ) { navigator.open(topic.page) }
         }
@@ -519,7 +520,6 @@ private fun TopicRow(
     topic: InfoLine.Topic,
     tv: Boolean,
     colors: ViewerColors,
-    first: Boolean,
     focusRequester: FocusRequester?,
     onOpen: () -> Unit,
 ) {
@@ -535,7 +535,10 @@ private fun TopicRow(
     val ink = if (focused) FocusInk else colors.text
     val inkSecondary = if (focused) FocusInkSecondary else colors.muted
     Column(Modifier.fillMaxWidth()) {
-        if (!first && !focused) HorizontalHairline(colors.outline)
+        // A hairline above every topic row, the first included: it parts the
+        // reason sentence from the topics (design §2.1). A focused row's fill
+        // replaces it.
+        if (!focused) HorizontalHairline(colors.outline)
         Row(
             Modifier.fillMaxWidth()
                 .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
@@ -756,6 +759,10 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
     var chunkCount by remember { mutableIntStateOf(0) }
     var subPages by remember { mutableIntStateOf(1) }
     var focusLast by remember { mutableStateOf(false) }
+    // Which group of a topic page takes focus on entry. The group requests it
+    // itself once composed: the page's groups are composed during layout, so a
+    // request from here could run before the group's requester is attached.
+    var groupEntry by remember { mutableStateOf<TvGroupEntry?>(null) }
     val page = info.page(navigator.page) ?: info.pages.first()
     val index = info.pages.indexOf(page) + 1
     val sub = navigator.subPage(page.page).coerceAtMost((subPages - 1).coerceAtLeast(0))
@@ -770,8 +777,7 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
                     val back = navigator.returnTopic?.let { topicFocus[it] }
                     (back?.takeIf { runCatching { it.requestFocus() }.isSuccess } ?: firstRow).requestFocus()
                 }
-                focusLast -> lastGroup.requestFocus()
-                else -> firstGroup.requestFocus()
+                else -> groupEntry = TvGroupEntry((groupEntry?.token ?: 0) + 1, last = focusLast)
             }
         }
         focusLast = false
@@ -835,6 +841,7 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
                     onPages = { subPages = it },
                     onChunks = { chunkCount = it },
                     firstGroup = firstGroup, lastGroup = lastGroup,
+                    entry = groupEntry,
                 )
             }
         }
@@ -873,6 +880,7 @@ private fun TvPagedGroups(
     onChunks: (Int) -> Unit,
     firstGroup: FocusRequester,
     lastGroup: FocusRequester,
+    entry: TvGroupEntry?,
 ) {
     // Each group already carries 8 dp of focus padding above and below.
     val gap = 8.dp
@@ -935,6 +943,7 @@ private fun TvPagedGroups(
                 TvGroupFocus(
                     chunk,
                     requester = when (c) { 0 -> firstGroup; shown.lastIndex -> lastGroup; else -> null },
+                    entryToken = entry?.takeIf { if (it.last) c == shown.lastIndex else c == 0 }?.token,
                 )
             }.map { it.measure(loose) }
         }
@@ -948,10 +957,19 @@ private fun TvPagedGroups(
     }
 }
 
+/** A request for focus to enter a topic page at its first group, or at its last after paging up. */
+private data class TvGroupEntry(val token: Int, val last: Boolean)
+
 /** One focus stop per group (Marquee §5): ring, shadow and a 1.02 scale. Rows stay readable to TalkBack. */
 @Composable
-private fun TvGroupFocus(chunk: TvChunk, requester: FocusRequester?) {
+private fun TvGroupFocus(chunk: TvChunk, requester: FocusRequester?, entryToken: Int?) {
     var focused by remember { mutableStateOf(false) }
+    LaunchedEffect(entryToken) {
+        if (entryToken != null && requester != null) {
+            withFrameNanos { }
+            runCatching { requester.requestFocus() }
+        }
+    }
     val colors = VideoChrome
     val title = chunk.group.title?.let { if (chunk.parts > 1) "$it, part ${chunk.part} of ${chunk.parts}" else it }
     val shape = RoundedCornerShape(4.dp)
