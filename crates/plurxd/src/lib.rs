@@ -4307,8 +4307,27 @@ fn spawn_background_loops(
         state.clone(),
         background_shutdown.clone(),
     ));
+    let dvr_scan_jobs = std::sync::Arc::clone(&state.jobs);
     tokio::spawn(crate::live_tv::dvr::dvr_library_loop(
-        state.clone(),
+        std::sync::Arc::clone(&state.store),
+        state.applied.clone(),
+        state.node_id.clone(),
+        move |library_id, path| {
+            let jobs = std::sync::Arc::clone(&dvr_scan_jobs);
+            async move {
+                jobs.request_scan(crate::job_manager::ScanRequest {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    library_id,
+                    path,
+                    ids: None,
+                    book: None,
+                    correlation_id: None,
+                    source: Some("dvr".to_owned()),
+                })
+                .await
+                .map(|_| ())
+            }
+        },
         background_shutdown.clone(),
     ));
     tokio::spawn(crate::live_tv::dvr::dvr_progress_loop(
