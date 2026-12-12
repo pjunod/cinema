@@ -2,12 +2,13 @@
 
 pub(crate) use crate::clock::clock_ms;
 pub use crate::dirs::Dirs;
+pub(crate) use crate::system_info::node_hwaccel_key;
 pub use crate::system_info::SystemInfo;
 
 pub(crate) use crate::job_manager::{
     analysis_completed_prometheus, dv_title_stage, fragment_index_validation_prometheus,
-    fragment_index_video_identity_options, wake_fragment_analysis, AnalysisProgressGuard,
-    AnalysisRuntimeMetrics, LeaseHeartbeat, OriginalDisposableSourceRead,
+    fragment_index_video_identity_options, AnalysisProgressGuard, AnalysisRuntimeMetrics,
+    OriginalDisposableSourceRead,
 };
 pub use crate::job_manager::{
     AnalysisProgress, BookHints, DvDiskMode, EnrichOutcome, IdHints, IntegrationMetrics,
@@ -34,9 +35,7 @@ use crate::offline::OfflineManager;
 use crate::trakt::TraktManager;
 use crate::transcode::TranscodeManager;
 
-pub(crate) fn node_hwaccel_key(node_id: &str) -> String {
-    format!("node.{node_id}.transcode.hwaccel")
-}
+pub(crate) mod transcode_deps;
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SubtitleBackfillStatus {
@@ -725,6 +724,7 @@ pub struct AppState {
     pub jobs: Arc<JobManager>,
     pub(crate) backup: Arc<crate::backup::BackupManager>,
     pub transcode: Arc<TranscodeManager>,
+    pub(crate) source_http_starts: Arc<crate::http::shared_source_playback::SourceStartRegistry>,
     pub offline: Arc<OfflineManager>,
     /// Short-lived, revision-bound EPUB resource capabilities. Publication
     /// markup receives one of these, never the user's reusable API token.
@@ -804,6 +804,26 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn source_start_compactor(&self) -> Box<dyn Fn() + Send + Sync> {
+        let registry = Arc::clone(&self.source_http_starts);
+        Box::new(move || registry.reconcile_direct_applications())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_transcode_for_test(&mut self, transcode: Arc<TranscodeManager>) {
+        if !Arc::ptr_eq(&self.transcode, &transcode) {
+            self.source_http_starts = Arc::default();
+        }
+        self.transcode = transcode;
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn reconcile_source_direct_for_test(&self) {
+        self.source_http_starts.reconcile_direct_applications();
+        self.transcode.reconcile_source_direct_tasks();
+    }
+
     /// Whether PGS subtitle tracks are served through the `pgs-v1` overlay.
     ///
     /// Read at the request boundary rather than latched at boot, so an
@@ -1334,6 +1354,7 @@ impl AppState {
             jobs,
             backup,
             transcode,
+            source_http_starts: Arc::default(),
             offline,
             publications: crate::http::publication::PublicationSessions::new(),
             remote: Arc::new(crate::http::remote::Hub::default()),

@@ -315,7 +315,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         vaapi_driver: Some("Mesa Gallium driver for AMD fixture (radeonsi)".into()),
         ..Default::default()
     };
-    state.transcode = Arc::new(
+    state.replace_transcode_for_test(Arc::new(
         crate::transcode::TranscodeManager::new(
             Arc::clone(&store),
             dir.path().join("live-runtime"),
@@ -323,7 +323,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
             plurx_core::transcode::Pipeline::Cpu,
         )
         .with_hdr10_passthrough_vaapi(true),
-    );
+    ));
     let envelope = plurx_core::transcode::EnhancementRateEnvelope::resolve(
         90_000,
         plurx_core::transcode::EnhancementRateProvenance::ContainerAverageVideoUpperBound,
@@ -584,7 +584,7 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
         Arc::new(crate::logbuf::LogBuffer::new(16)),
     );
     let passthrough = crate::ffmpeg::has_hdr10_passthrough_vaapi(caps.vaapi_hdr_policy).await;
-    state.transcode = Arc::new(
+    state.replace_transcode_for_test(Arc::new(
         crate::transcode::TranscodeManager::new(
             Arc::clone(&store),
             dir.join("runtime"),
@@ -592,7 +592,7 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
             plurx_core::transcode::Pipeline::Cpu,
         )
         .with_hdr10_passthrough_vaapi(passthrough),
-    );
+    ));
     std::fs::create_dir_all(dir.join("runtime")).expect("runtime");
     assert!(state.transcode.fel_qualification_capable());
     for key in [

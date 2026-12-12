@@ -124,7 +124,7 @@ pub(crate) const INITIAL_HARDWARE_BACKGROUND_YIELD: Duration = Duration::from_se
 pub(crate) mod adaptive_attempts;
 #[path = "transcode/deps.rs"]
 mod deps;
-pub(crate) use deps::TranscodeDeps;
+pub(crate) use deps::{TranscodeAppHooks, TranscodeDeps};
 #[cfg(target_os = "linux")]
 #[path = "transcode/adaptive_planning.rs"]
 mod adaptive_planning;
@@ -807,7 +807,6 @@ pub struct TranscodeManager {
     source_workers: source_actor::SourceWorkerRegistry,
     #[cfg(target_os = "linux")]
     local_direct_owners: local_direct::LocalDirectOwners,
-    pub(crate) source_http_starts: crate::http::shared_source_playback::SourceStartRegistry,
     store: Arc<dyn Store>,
     work_dir: PathBuf,
     #[cfg(target_os = "linux")]

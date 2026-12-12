@@ -2103,8 +2103,24 @@ async fn reap_loop_finishes_a_dropped_retirement_with_truthful_cause_and_cleanup
         .await
         .contains(&session_id));
 
-    let reaper = tokio::spawn(Arc::clone(&fixture.state.transcode).reap_loop());
+    #[cfg(target_os = "linux")]
+    let compacted = Arc::new(tokio::sync::Notify::new());
+    #[cfg(target_os = "linux")]
+    let compact_source_starts = {
+        let compact = fixture.state.source_start_compactor();
+        let compacted = Arc::clone(&compacted);
+        Box::new(move || {
+            compact();
+            compacted.notify_one();
+        })
+    };
+    let reaper = tokio::spawn(Arc::clone(&fixture.state.transcode).reap_loop(
+        #[cfg(target_os = "linux")]
+        compact_source_starts,
+    ));
     tokio::time::timeout(Duration::from_secs(2), async {
+        #[cfg(target_os = "linux")]
+        compacted.notified().await;
         loop {
             let map_gone = !fixture
                 .state
@@ -2130,7 +2146,7 @@ async fn reap_loop_finishes_a_dropped_retirement_with_truthful_cause_and_cleanup
         }
     })
     .await
-    .expect("repair loop must finish map, child, and scratch teardown");
+    .expect("repair loop must finish compaction, map, child, and scratch teardown");
 
     let event = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -2991,7 +3007,7 @@ async fn active_sessions_do_not_refuse_an_eligible_media_offer() {
     .with_decoders(vec!["h264".into()]);
     manager.scratch_bytes_free.store(1_000_000_000, Relaxed);
     manager.scratch_sampled_at_unix_ms.store(unix_ms(), Relaxed);
-    state.transcode = Arc::new(manager);
+    state.replace_transcode_for_test(Arc::new(manager));
     let request =
         crate::media_pool::MediaOfferRequest::new(&file, 720, 0, None, None, false, false)
             .expect("valid offer request");

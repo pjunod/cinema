@@ -27,13 +27,16 @@ async fn direct_unpublished_open_failure_returns_original_ticket_and_releases_ow
         serde_json::from_slice(&fixture.request).expect("original complete direct request");
     let session: crate::http::hls::CreateSession =
         serde_json::from_value(value["session"].clone()).expect("actual direct session recipe");
+    let request_id = session
+        .request_id
+        .clone()
+        .expect("actual direct request identity");
     eprintln!("Direct unpublished fixture: before actual Direct preparation");
     let prepared =
         prepare_source_direct(&state, &fixture.headers, fixture.reference.clone(), session)
             .await
             .expect("actual current direct decision/preparation");
     eprintln!("Direct unpublished fixture: actual Direct preparation returned");
-    let request_id = prepared.request_id.clone();
     let mut prepared = PreparedSourceStart::Direct(Box::new(prepared));
     let (credential_hash, grant) =
         super::super::current_reference(&state, &fixture.headers, &fixture.reference)
@@ -129,7 +132,7 @@ async fn direct_unpublished_open_failure_returns_original_ticket_and_releases_ow
     eprintln!("Direct unpublished fixture: before original Direct factory");
     let actor = manager
         .start_source_direct_worker(
-            crate::transcode::TranscodeDeps::shared(&state),
+            crate::state::transcode_deps::shared(&state),
             assignment.clone(),
             *activation,
             permission,
@@ -193,7 +196,7 @@ async fn direct_unpublished_open_failure_returns_original_ticket_and_releases_ow
         loop {
             // Only the actual positive original worker join can install its
             // real native-closed ticket. No DTO or finished bit creates it.
-            manager.reconcile_source_direct_tasks();
+            state.reconcile_source_direct_for_test();
             let custody = manager.fixture_source_direct_restart_custody();
             if custody.1 == 1 {
                 assert_eq!(custody.0, 0);
@@ -239,7 +242,7 @@ async fn direct_unpublished_open_failure_returns_original_ticket_and_releases_ow
             assert_eq!(custody.0, 0);
             assert_eq!(custody.1, 1);
             if custody.2 == 1 {
-                manager.reconcile_source_direct_tasks();
+                state.reconcile_source_direct_for_test();
                 assert_eq!(manager.fixture_source_direct_restart_custody(), (0, 0, 0));
                 break;
             }

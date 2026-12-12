@@ -331,7 +331,6 @@ fn start_drain(
 ) {
     let incarnation = found.assignment().binding().incarnation_id();
     let mut drains = state
-        .transcode
         .source_http_starts
         .superseded_drains
         .lock()

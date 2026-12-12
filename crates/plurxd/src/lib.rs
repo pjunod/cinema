@@ -4281,7 +4281,10 @@ fn spawn_background_loops(
         background_shutdown.clone(),
     ));
     // Reap idle transcode sessions in the background.
-    tokio::spawn(std::sync::Arc::clone(&state.transcode).reap_loop());
+    tokio::spawn(std::sync::Arc::clone(&state.transcode).reap_loop(
+        #[cfg(target_os = "linux")]
+        state.source_start_compactor(),
+    ));
     tokio::spawn(std::sync::Arc::clone(&state.transcode).vod_maintain_loop());
     // Post-start complete-output queue publication; VOD create only hands off.
     tokio::spawn(std::sync::Arc::clone(&state.transcode).output_enqueue_loop(background_shutdown));

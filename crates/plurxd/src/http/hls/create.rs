@@ -967,7 +967,7 @@ async fn prepare_claimed_adaptive_origin(
             match state
                 .transcode
                 .begin_adaptive_prepare(
-                    crate::transcode::TranscodeDeps::owned(state.clone()),
+                    crate::state::transcode_deps::owned(state.clone()),
                     prepare.clone(),
                     deadline.into_std(),
                     admission,
@@ -9855,6 +9855,16 @@ mod funded_origin_response_tests {
     use axum::response::IntoResponse;
     use http_body_util::BodyExt;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn funded_origin_activation_frames_fit_the_coordinator_partition() {
+        let bytes = origin_activation_frame_bytes().expect("activation frame size");
+        let limit = plurx_core::adaptive_resources::runtime::attempt_root::COORDINATOR_BYTES;
+        assert!(
+            bytes <= limit,
+            "funded origin activation needs {bytes} bytes, budget is {limit} bytes",
+        );
+    }
 
     fn origin_recipe() -> RemoteStartRequest {
         RemoteStartRequest {

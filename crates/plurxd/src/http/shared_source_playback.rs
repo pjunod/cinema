@@ -1001,7 +1001,6 @@ async fn live_operation_owner(
     let viewer = viewer_hash(headers)?;
     let (hash, grant) = current_reference(state, headers, &input.start.reference).await?;
     let entry = state
-        .transcode
         .source_http_starts
         .current_entry(grant, &hash, &viewer, &input.start)
         .map_err(SourceStartFailure::response)?;
@@ -1179,14 +1178,13 @@ async fn status(
     let current = current_reference(&state, &headers, &input.start.reference).await;
     tracing::debug!(target: "plurx::sharing", stage = "source_status.current_reference", current_authority = current.is_ok(), "Source status authority observation");
     let entry = match current.as_ref() {
-        Ok((current_hash, current_grant)) => state.transcode.source_http_starts.current_entry(
+        Ok((current_hash, current_grant)) => state.source_http_starts.current_entry(
             *current_grant,
             current_hash,
             &viewer,
             &input.start,
         ),
         Err(_) => state
-            .transcode
             .source_http_starts
             .cleanup_entry(&hash, &viewer, &input.start),
     };
@@ -1361,7 +1359,6 @@ async fn end(
     // Cleanup authenticates only the exact previously owned obligation. It
     // grants no resource/status content permission and reads no expired grant.
     let entry = match state
-        .transcode
         .source_http_starts
         .cleanup_entry(&hash, &viewer, &input.start)
     {
@@ -1944,7 +1941,6 @@ async fn resources(
     let (hash, grant) =
         current_reference(&state, &headers, &input.operation.start.reference).await?;
     let entry = state
-        .transcode
         .source_http_starts
         .current_entry(grant, &hash, &viewer, &input.operation.start)
         .map_err(SourceStartFailure::response)?;
@@ -2229,7 +2225,6 @@ async fn start(
     receiver_presentation::require_receiver_for_start(&input, &headers)
         .map_err(refusal("receiver_presentation"))?;
     let (entry, new) = state
-        .transcode
         .source_http_starts
         .register(grant, &viewer, &input, &authenticated_hash)
         .map_err(|failure| clock.refusal(failure))
@@ -2527,7 +2522,6 @@ async fn own_start(
     .await?;
     #[cfg(test)]
     state
-        .transcode
         .source_http_starts
         .preparation_finished_pause
         .hold()
@@ -2953,7 +2947,7 @@ fn fixture_start_diagnostic(
         return serde_json::json!({"request_id":input.request_id,"identity":"unparsed","entries":[]});
     };
     let recipe_hash: [u8; 32] = sha2::Sha256::digest(&input.canonical_recipe).into();
-    let registry = &state.transcode.source_http_starts;
+    let registry = &state.source_http_starts;
     // Separate, non-coherent diagnostic snapshots: no registry lock remains
     // held while inspecting an entry or its authentication/task observations.
     let active = registry
@@ -4353,9 +4347,7 @@ async fn build_real_source_start_fixture(
         } else {
             manager
         };
-    Arc::get_mut(&mut state)
-        .expect("sole State before listeners")
-        .transcode = Arc::new(
+    let manager = Arc::new(
         manager
             .with_source_identity(
                 state.node_id.clone(),
@@ -4372,6 +4364,9 @@ async fn build_real_source_start_fixture(
                 SourceFixtureMode::DolbyVisionProfile5Encoded
             )),
     );
+    Arc::get_mut(&mut state)
+        .expect("sole State before listeners")
+        .replace_transcode_for_test(manager);
     // The global playback budget the daemon's state registers over every
     // regenerable namespace, with this manager as an owner; finite encoded
     // output reserves its operator quota from it.

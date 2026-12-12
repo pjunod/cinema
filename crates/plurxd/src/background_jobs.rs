@@ -2924,7 +2924,7 @@ async fn fragment_candidate_compatible(
     if file.size != *source_size || file.mtime != *source_mtime {
         return Ok(true); // Let the claimed handler settle globally stale input.
     }
-    let identities = crate::state::fragment_index_video_identity_options(
+    let identities = crate::job_manager::fragment_index_video_identity_options(
         store,
         &file,
         worker.have_dovi,
@@ -3910,7 +3910,7 @@ pub(crate) mod tests {
         };
         let mut keys = Vec::new();
         for file in &files {
-            let identities = crate::state::fragment_index_video_identity_options(
+            let identities = crate::job_manager::fragment_index_video_identity_options(
                 store.as_ref(),
                 file,
                 true,

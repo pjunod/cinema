@@ -16,7 +16,7 @@ use crate::http::{
     stream::{file_range_head, plan_file_range, FileRangePlan},
 };
 use crate::transcode::source_actor::{
-    direct::{SourceDirectFile, SourceDirectPayload},
+    direct::{PreparedSourceDirect, SourceDirectPayload},
     SourceViewerActor,
 };
 use plurx_core::playback_principal::PlaybackPrincipal;
@@ -77,59 +77,6 @@ fn admitted_source_body(
         },
     );
     axum::body::Body::from_stream(stream)
-}
-
-/// Prepared by current Source authority and the actual decision engine with
-/// the player's real capabilities. No wire constructor; carries no admission.
-pub(crate) struct PreparedSourceDirect {
-    target: SourcePlaybackTarget,
-    principal: PlaybackPrincipal,
-    playback_id: String,
-    request_id: String,
-    fingerprint: String,
-    invocation_fingerprint: Option<String>,
-    file: plurx_core::domain::MediaFile,
-    object_version: Option<String>,
-    length: u64,
-    mime: &'static str,
-    recipe_json: String,
-}
-impl PreparedSourceDirect {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn persistent_direct_heap_bytes(&self) -> Option<usize> {
-        self.file
-            .requested_heap_bytes()?
-            .checked_add(self.recipe_json.capacity())
-    }
-    #[cfg(target_os = "linux")]
-    pub(crate) fn source_file(&self) -> &plurx_core::domain::MediaFile {
-        &self.file
-    }
-    pub(crate) fn matches_assignment(
-        &self,
-        assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
-    ) -> bool {
-        let binding = assignment.binding();
-        binding.principal() == &self.principal
-            && binding.source_server_id() == self.target.server_id
-            && binding.catalogue_epoch() == self.target.catalogue_epoch
-            && binding.library_id() == &self.target.library_id
-            && binding.item_id() == &self.target.item_id
-            && binding.file_id() == &self.target.file_id
-            && binding.file_revision() == &self.target.revision
-            && binding.playback_id() == self.playback_id
-            && binding.request_id() == self.request_id
-            && self.invocation_fingerprint.as_deref() == Some(binding.request_fingerprint())
-    }
-    pub(crate) fn into_direct_file(self) -> SourceDirectFile {
-        SourceDirectFile::new(
-            self.file,
-            self.object_version,
-            self.length,
-            self.mime,
-            self.recipe_json,
-        )
-    }
 }
 
 /// The Source durable request identity of a direct start: a distinct domain
@@ -304,19 +251,18 @@ pub(super) async fn prepare_source_direct(
         &serde_json::json!({"presentation":DIRECT_PRESENTATION,"session":&session}),
     )
     .map_err(|_| refused)?;
-    Ok(PreparedSourceDirect {
+    Ok(PreparedSourceDirect::new(
         target,
         principal,
-        playback_id: session.playback_id.clone(),
-        request_id: session.request_id.clone().ok_or(refused)?,
+        session.playback_id.clone(),
+        session.request_id.clone().ok_or(refused)?,
         fingerprint,
-        invocation_fingerprint: None,
         file,
         object_version,
         length,
         mime,
         recipe_json,
-    })
+    ))
 }
 
 /// One prepared Source start of either presentation. The claim, assignment
@@ -338,45 +284,27 @@ impl PreparedSourceStart {
             Self::Hls(prepared) => prepared
                 .bind_source_invocation(binding, presentation)
                 .map_err(|_| SourceStartFailure::Unresolved),
-            Self::Direct(prepared) => {
-                if presentation != crate::http::hls::SourceCopyPresentation::FullVod {
-                    return Err(SourceStartFailure::Unresolved);
-                }
-                let target = &prepared.target;
-                if binding.request_id() != prepared.request_id
-                    || binding.source_server_id() != target.server_id
-                    || binding.catalogue_epoch() != target.catalogue_epoch
-                    || binding.library_id() != &target.library_id
-                    || binding.item_id() != &target.item_id
-                    || binding.file_id() != &target.file_id
-                    || binding.file_revision() != &target.revision
-                {
-                    return Err(SourceStartFailure::Unresolved);
-                }
-                prepared.invocation_fingerprint = Some(binding.request_fingerprint().to_owned());
-                Ok(())
-            }
+            Self::Direct(prepared) => prepared
+                .bind_source_invocation(binding, presentation)
+                .map_err(|_| SourceStartFailure::Unresolved),
         }
     }
     pub(super) fn principal(&self) -> &PlaybackPrincipal {
         match self {
             Self::Hls(prepared) => prepared.principal(),
-            Self::Direct(prepared) => &prepared.principal,
+            Self::Direct(prepared) => prepared.principal(),
         }
     }
     pub(super) fn fingerprint(&self) -> &str {
         match self {
             Self::Hls(prepared) => prepared.fingerprint(),
-            Self::Direct(prepared) => prepared
-                .invocation_fingerprint
-                .as_deref()
-                .unwrap_or(&prepared.fingerprint),
+            Self::Direct(prepared) => prepared.fingerprint(),
         }
     }
     pub(super) fn playback_id(&self) -> &str {
         match self {
             Self::Hls(prepared) => &prepared.request().playback_id,
-            Self::Direct(prepared) => &prepared.playback_id,
+            Self::Direct(prepared) => prepared.playback_id(),
         }
     }
 }
@@ -440,7 +368,7 @@ pub(super) async fn start_prepared_worker(
         PreparedSourceStart::Hls(prepared) => {
             manager
                 .start_source_worker(
-                    crate::transcode::TranscodeDeps::shared(&state),
+                    crate::state::transcode_deps::shared(&state),
                     assignment,
                     activation,
                     ingress,
@@ -452,7 +380,7 @@ pub(super) async fn start_prepared_worker(
         PreparedSourceStart::Direct(prepared) => {
             manager
                 .start_source_direct_worker(
-                    crate::transcode::TranscodeDeps::shared(&state),
+                    crate::state::transcode_deps::shared(&state),
                     assignment,
                     activation,
                     ingress,
@@ -600,7 +528,6 @@ pub(super) async fn direct_bytes(
     let viewer = viewer_hash(&headers)?;
     let (hash, grant) = current_reference(&state, &headers, &input.start.reference).await?;
     let entry = state
-        .transcode
         .source_http_starts
         .current_entry(grant, &hash, &viewer, &input.start)
         .map_err(SourceStartFailure::response)?;
