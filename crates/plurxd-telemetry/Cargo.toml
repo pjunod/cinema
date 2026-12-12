@@ -18,6 +18,7 @@ plurx-core = { path = "../plurx-core", features = ["hiqlite-store"] }
 plurxd-base = { path = "../plurxd-base" }
 plurxd-cluster = { path = "../plurxd-cluster" }
 plurxd-version = { path = "../plurxd-version" }
+async-trait.workspace = true
 axum.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util.workspace = true
