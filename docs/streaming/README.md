@@ -6,19 +6,19 @@ Start owners: [plan §6](PLAYBACK-START-PLAN.md#6-lane-status).
 
 | File | Answers | |
 |---|---|---|
-| [Split HLS as the default](SPLIT-HLS-DEFAULT-INVENTORY.md) | Supported split layouts, muxed fallback and playback qualification. | live |
-| [Split HLS contract](SPLIT-HLS-RENDITION-CONTRACT.md) | One writer for split masters, the split capability, protocol 13. | building |
-| [Native split muxed readers](NATIVE-SPLIT-MUXED-READERS.md) | Muxed readers and split-only writes. | open |
-| [One video for two VOD soundtracks](SHARED-VIDEO-MULTILINGUAL-VOD.md) | How to share indexed copy video across language tracks and prove continuous pictures and a single stored video. | open |
+| [Split HLS as the default](SPLIT-HLS-DEFAULT-INVENTORY.md) | Layouts, muxed fallback and qualification. | live |
+| [Split HLS contract](SPLIT-HLS-RENDITION-CONTRACT.md) | Master writer and protocol 13 capability. | building |
+| [Native split muxed readers](NATIVE-SPLIT-MUXED-READERS.md) | Reads before split-only writes. | open |
+| [One video for two VOD soundtracks](SHARED-VIDEO-MULTILINGUAL-VOD.md) | Continuous playback across languages with one stored video. | open |
 | [MPV startup](MPV-LIVE-STARTUP.md) | MPV admission. | open |
 | [Fleet acceptance](PLAYBACK-START-FLEET-ACCEPTANCE-2026-11-13.md) | Hour runs and attribution. | done |
 | [CM4 trim fidelity](CM4-TRIM-FIDELITY.md) | Gamut hue and L8 controls. | built |
 | [CM4 table helpers](CM4-TABLE-HELPERS.md) | How CM4 PQ helpers stay within 1 ULP, fast. | built |
 | [CM29 gamut](CM29-MEASURED-GAMUT.md) | Gamut vertex qualification. | built |
-| [PLAYBACK-START-STATUS.md](PLAYBACK-START-STATUS.md) | Ownership and acceptance. | open |
-| [PLAYBACK-START-BUILD.md](PLAYBACK-START-BUILD.md) | Phase 1’s nine lanes. | open |
-| [PLAYBACK-START-A1-B1-BUILD.md](PLAYBACK-START-A1-B1-BUILD.md) | A1/B1 build contract. | open |
-| [LOCAL-COPY-ENGINE-BUILD.md](LOCAL-COPY-ENGINE-BUILD.md) | Item 6 remainder: build plan. | open |
+| [Startup status](PLAYBACK-START-STATUS.md) | Ownership and acceptance. | open |
+| [Startup build](PLAYBACK-START-BUILD.md) | Phase 1’s nine lanes. | open |
+| [Startup A1/B1](PLAYBACK-START-A1-B1-BUILD.md) | A1/B1 build contract. | open |
+| [Local copy](LOCAL-COPY-ENGINE-BUILD.md) | Item 6 plan. | open |
 | [PLAYBACK-START-E1-BUILD.md](PLAYBACK-START-E1-BUILD.md) | E1 contract; build record: [PLAYBACK-START-E1-RECORD.md](PLAYBACK-START-E1-RECORD.md). | open |
 | [PLAYBACK-START-D3-BUILD.md](PLAYBACK-START-D3-BUILD.md) | D3 contract; records: [PLAYBACK-START-D3-RECORD.md](PLAYBACK-START-D3-RECORD.md), [PLAYBACK-START-D3CDE-RECORD.md](PLAYBACK-START-D3CDE-RECORD.md). | open |
 | [PLAYBACK-START-D3B-RECORD.md](PLAYBACK-START-D3B-RECORD.md) | D3b build record. | open |
