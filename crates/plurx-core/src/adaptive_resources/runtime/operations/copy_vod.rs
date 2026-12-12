@@ -32,7 +32,7 @@ pub(super) struct CopyLaunch {
     pub(super) command: CopyPipeCommand,
     pub(super) native_plan: Option<super::super::finite_native::FiniteNativePlan>,
     pub(super) native_factory: Option<super::super::finite_native::NativeFactoryRef>,
-    pub(super) native_arm_prior_sequence: Option<u64>,
+    pub(super) native_arm_prior_sequence: Option<i64>,
     pub(super) work: Option<CopyWork>,
     pub(super) entered: bool,
     pub(super) root_observed_committed: bool,
