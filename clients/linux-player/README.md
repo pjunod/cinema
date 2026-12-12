@@ -18,6 +18,51 @@ clients/linux-player/plurx-player 'plurx-player://play?server=http%3A%2F%2Fmedia
 
 The package (`debian/`, see below) installs the code under `/usr/lib/plurx-player`, the launcher as `/usr/bin/plurx-player`, and `plurx-player.desktop` with `MimeType=x-scheme-handler/plurx-player;`. dpkg's `update-desktop-database` trigger registers the scheme. There is deliberately no `xdg-mime` call in `postinst`: that runs as root and would edit root's associations, not the user's.
 
+## Check speakers and picture
+
+Open **Cinema Setup** from the Linux application menu or run
+`plurx-player --check-setup`. Select a clip, read the cue, and press
+**Play check**. Start at low volume. Each clip ends automatically. Choose
+what you saw or heard, **Unsure**, or skip the question. After a failed
+check, select the intended output and retry from the beginning.
+
+| Check | What to look or listen for |
+|---|---|
+| Stereo, 5.1 or 7.1 FLAC | Three quiet seconds for receiver lock, then one chime per channel, clockwise from front left, bass last on surround |
+| E-AC-3 5.1 | Same timing as six-channel FLAC. Check the player output for PCM or encoded audio. This clip contains no Atmos objects. |
+| SDR levels | Six near-black steps, a continuous ramp and six near-white steps |
+| SDR alignment | Red, green and blue grid with square cells and a complete white perimeter |
+| PQ windows | Six source luminances from 100 to 2000 nits. Tone mapping can merge steps. |
+| Profile 7 | A bright plus exists only in the enhancement picture. Base-only playback is flat. Check the native layer report separately from RPU metadata. |
+
+The guide runs the packaged clips through Cinema's selected mpv, controls,
+private configuration and current PipeWire codec policy. It makes no server
+request and changes no playback preferences. A local clip does not exercise
+server delivery or object rendering. **Advertised** describes the default
+sink and build marker. **Player** samples mpv's output, which can use another
+device if configured. **Transmitted** stays unmeasured unless you enter an
+independent analyzer reading for that run. **Viewer** is your own observation.
+A TV or receiver badge cannot establish FEL reconstruction or Atmos rendering.
+
+**Display measurements** stores peak and black in nits, gamut and display
+or projector mode by your local nickname. Use separate names for different
+picture modes. To remove one profile, select its name and **Reset this display**.
+These meter notes stay in `display-measurements.json` in the player's config
+directory. They do not change tone mapping or advertise a display peak.
+
+**Record mode changes** adds up to six recent output samples when the mode
+changes during subsequent checks. **Review or save results** previews up to
+eight runs. Only saving to a new file exports the text. No sink or display
+name, profile, raw log, path or account data is included. Closing setup
+discards the session history.
+
+Maintainers can regenerate the bundled media with
+`python3 packaging/make-setup-clips.py` from this directory in a full checkout
+(FFmpeg with libx265 and the repository's libdovi-authored P7 fixture).
+`python3 packaging/check-setup-clips.py` checks the decoded channels, timing,
+enhancement pattern and clip playback using FFmpeg, FFprobe and mpv with
+null outputs. Physical HDMI and visible output require a separate attended check.
+
 ## mpv configuration
 
 The launcher runs mpv with `--config-dir=$XDG_CONFIG_HOME/plurx-player/mpv` (by default `~/.config/plurx-player/mpv`), so plurx Player has its own optional mpv configuration and never reads the general `~/.config/mpv`: a stray `vo=` or `tone-mapping=` there would silently defeat the closed-form mapping. The directory does not exist by default; an `mpv.conf`, `input.conf` or script placed there applies to plurx Player only. For a qualified renderer that implements them, Dolby Vision options belong there: `dv-brightness=absolute` maps for the panel's real luminance (Dolby's absolute rendering) instead of the default `relative`, which follows the desktop's HDR brightness setting; `dv-cm4-trims=no` / `dv-cm29-trims=no` turn off each family's creative trims. Cinema's bundled on-screen controls work without it (the launcher does not pass `--no-config`). The options the player depends on (`--vo=gpu-next --gpu-api=vulkan --hwdec=auto-safe --target-colorspace-hint=yes`, the IPC socket, `--idle=yes --keep-open=yes`) are on the command line, which mpv applies over any config file. `--ytdl=no` is always passed: the player only opens plurx URLs from an allowed server, and mpv's ytdl hook would otherwise run `yt-dlp` on anything else. mpv also starts without `LD_LIBRARY_PATH`, `LD_PRELOAD` or `LD_AUDIT`, which would otherwise override system library selection or inject code into it (see [Packaging](#packaging)).

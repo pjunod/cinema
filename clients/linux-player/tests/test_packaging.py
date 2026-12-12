@@ -351,6 +351,8 @@ class PrivateBuild(unittest.TestCase):
             "plurx-player usr/bin/",
             "plurx-player.desktop usr/share/applications/",
             "plurx_player/scripts/*.lua usr/lib/plurx-player/plurx_player/scripts/",
+            "plurx-setup.desktop usr/share/applications/",
+            "plurx_player/checks/* usr/lib/plurx-player/plurx_player/checks/",
         ])
         verify = read("packaging/verify-in-container.sh")
         self.assertIn('dpkg-query -L plurx-player', verify)
