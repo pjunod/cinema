@@ -233,6 +233,12 @@ pub struct SessionInfo {
     /// path. Process-private: the public `sessions` array never carries it.
     #[serde(skip)]
     pub placement: SessionPlacement,
+    /// What this session sends (API §9.7), from the plan it recorded when it
+    /// was built. Set only on the `/hls/{session}/status` answer
+    /// (`rolling_sent_stream`); the activity listing and control responses
+    /// leave it out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_stream: Option<plurx_core::playback::sent_stream::SentStream>,
 }
 
 /// How a session came to run on this node (CLUSTER-FEATURE-VISIBILITY.md,

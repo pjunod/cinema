@@ -16,6 +16,9 @@ mod attempt_settlement;
 #[path = "tests/rolling_grid_campaign.rs"]
 mod rolling_grid_campaign;
 
+#[path = "tests/rolling_sent_stream.rs"]
+mod rolling_sent_stream;
+
 // TRANSCODE-DECOMPOSITION-PLAN §7 Q3: the syn pass over test-only seams.
 #[path = "tests/seam_census.rs"]
 mod seam_census;

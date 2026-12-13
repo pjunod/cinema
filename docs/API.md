@@ -2553,7 +2553,9 @@ presentation, and its arm carries `producer_state`, `producer_hold`,
 `fetched_end_ms`, `ahead_seconds`, `materialized_segments`/`_bytes`,
 `planned_segments`/`_bytes`, `working_set_bytes` and its budget, `admitted`,
 `delivered_bytes`, `delivered_bps`, `suspended`, `final`, and `sent_stream`
-(§9.7), the session's description of what it sends.
+(§9.7), the session's description of what it sends. The rolling
+(`presentation: live-recovery`) arm carries the same `sent_stream` once the
+session has recorded its plan.
 
 Selected finite software producers also expose optional `resource_service`:
 `generation`, `phase`, `unit`, `completed`, `units_per_second`, `interval_ms`,
@@ -2746,13 +2748,14 @@ column of Playback info from it and from nothing else. It is carried by:
 | Response | When present | `session.kind` / `session.id` |
 |---|---|---|
 | `GET /hls/{session}/status`, VOD arm (§9.3) | Every VOD session, encode or copy | `hls` / the session id |
+| `GET /hls/{session}/status`, rolling live-recovery arm | Once the session has recorded its plan (every session a start builds) | `hls` / the session id |
 | `GET /stream/{id}/status` (§8.3) | Once the remux's plan is recorded | `progressive` / the `?stream=` id (see below) |
 | `GET /live-tv/sessions/{capability}/status` (§17.4) | Once the delivery plan exists | `live_tv` / the session id |
 | `GET`/`POST /files/{id}/decision` (§7) | Only for `delivery.mode = direct` | `direct_file` / the body's `file_id` as a decimal string |
 
 A remux or transcode decision carries none: its session does not exist yet,
-and the session's status describes it. The rolling live-recovery arm of the
-HLS status does not carry it yet.
+and the session's status describes it. On the HLS status the rolling arm and
+the VOD arm carry the same object; the activity listing does not.
 
 ```json
 "sent_stream": {
@@ -2811,9 +2814,9 @@ Rules a reader can rely on:
   is sent as the file has it: draw the source track ("Original track") for
   every value the copy leaves unchanged, and expect no codec, size, rate or
   channel values for it. A video copy can still change its signalling — strip
-  Dolby Vision to its HDR10 base, convert Profile 7 to 8.1, refit it — so VOD
-  and progressive copies carry the planned `dynamic_range` and, when Dolby
-  Vision survives, `dolby_vision_profile`. Draw those instead of the source's.
+  Dolby Vision to its HDR10 base, convert Profile 7 to 8.1, refit it — so VOD,
+  rolling and progressive copies carry the planned `dynamic_range` and, when
+  Dolby Vision survives, `dolby_vision_profile`. Draw those instead of the source's.
   `packaging: file` (direct play) means the whole file is sent unchanged;
   there are no `video` or `audio` objects.
 - `source_index` and `language` identify the selected audio track, so they
@@ -2834,11 +2837,16 @@ What each producer fills today:
 | VOD encode | video codec, profile, width, height, dynamic range (the delivered grade: a Dolby Vision plan to SDR reads `sdr`, one to Profile 8.1 reads `dolby_vision` / 8), bitrate, frame rate; audio from the typed delivery | planned |
 | VOD copy | video `copy` with dynamic range and Dolby Vision profile; audio from the typed delivery, else `copy` or `encode` with codec `aac` | planned |
 | VOD split soundtrack | the default soundtrack's own recipe: `encode` AAC with channels and bitrate, or `copy` for a prepared source or TrueHD copy | planned |
+| Rolling HLS encode | video codec (the sample-entry family the master's CODECS name), width and height (the master's planned output size), dynamic range (the delivered grade, as Start reports it); audio from the typed delivery, else `encode` AAC when the producer runs the legacy AAC arguments | planned |
+| Rolling HLS copy | container `fmp4`; video `copy` with dynamic range and Dolby Vision profile (the served copy flags, as Start's badge); audio from the typed delivery, else `copy` or `encode` AAC | planned |
 | Progressive remux | video `copy` with the decision's dynamic range and Dolby Vision profile; audio from the typed delivery, the AAC 2.0 256 kb/s fallback, or `copy`; no `audio` when the requested track does not exist | planned |
 | Live TV | container; encoded video codec, plus width and height when the plan scales; encoded audio codec | planned |
 | Direct play | `packaging: file` | planned |
 
-Live TV omits an encoded track's channel count (the plan holds a ceiling the
+A rolling encode omits the video bitrate, profile, frame rate and container:
+the session does not record them, and a retry may change the muxer. Its audio
+is absent when the session records neither a typed delivery nor the legacy
+AAC encode. Live TV omits an encoded track's channel count (the plan holds a ceiling the
 encoder may lower), an encode's dynamic range, the frame rate (no filter fixes
 it) and an unscaled encode's frame size (the tuner's, only probed). The older
 `stream_format` object on the VOD status stays unchanged for existing

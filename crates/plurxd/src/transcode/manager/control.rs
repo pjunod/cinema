@@ -532,7 +532,7 @@ impl TranscodeManager {
         let producer_attempt = session.control.current_producer_attempt();
         let limits = self.ahead_limits().await;
         let (global_live_bytes, global_ahead_bytes) = self.global_flow_bytes().await;
-        let status = session_info(
+        let mut status = session_info(
             session_id,
             &session,
             limits,
@@ -540,6 +540,7 @@ impl TranscodeManager {
             global_ahead_bytes,
         )
         .await;
+        status.sent_stream = rolling_sent_stream(session_id, &session);
         Some(VodResponsePublication {
             result: Ok(HlsSessionInfo::Live(Box::new(status))),
             owner: MediaResponseOwner(MediaResponseOwnerKind::Rolling {
