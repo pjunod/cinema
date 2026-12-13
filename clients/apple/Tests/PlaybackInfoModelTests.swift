@@ -742,6 +742,22 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertNil(PlaybackInfoPager.rowFocus(nil, previous: rows, current: ["diagnostics"]))
     }
 
+    func testLeftFromTheFirstTopicReturnsToTheRowOfThePageItLeaves() {
+        let topics = [PlaybackInfoTopic(page: .picture, title: "Player picture"),
+                      PlaybackInfoTopic(page: .audio, title: "Audio"),
+                      PlaybackInfoTopic(page: .audio, title: "Subtitles", group: "Subtitles"),
+                      PlaybackInfoTopic(page: .diagnostics, title: "Diagnostics")]
+        // Opened Audio, stepped Right and back Left to Picture, then Left:
+        // the Picture row, not the Audio row first opened.
+        XCTAssertEqual(PlaybackInfoPager.returnRow(leaving: .picture, opened: "audio", topics: topics), "picture")
+        // The row opened is kept when it belongs to the page being left.
+        XCTAssertEqual(PlaybackInfoPager.returnRow(leaving: .audio, opened: "audio.Subtitles", topics: topics),
+                       "audio.Subtitles")
+        XCTAssertEqual(PlaybackInfoPager.returnRow(leaving: .audio, opened: "diagnostics", topics: topics), "audio")
+        // A page with no row of its own keeps the row opened.
+        XCTAssertEqual(PlaybackInfoPager.returnRow(leaving: .health, opened: "audio", topics: topics), "audio")
+    }
+
     func testAPageChangeEndsOnItsFirstGroupInEitherOrder() {
         let old = ["p.1", "p.2", "p.3"]
         let groups = [PlaybackInfoGroup(id: "q.1", title: "One", rows: []), PlaybackInfoGroup(id: "q.2", title: "Two", rows: [])]

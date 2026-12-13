@@ -256,7 +256,8 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         remote.press(.right)
         XCTAssertEqual(pagePosition(position).page, pages, "Right at the last page stays there")
 
-        // Left back through every page to Overview, landing on the opener row.
+        // Left back through every page to Overview, landing on the row of the
+        // page it leaves (the first topic page), not the row first opened.
         while page > 2 {
             remote.press(.left)
             let previous = page - 1
@@ -266,10 +267,10 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
             page = previous
             _ = focusedGroup(in: app, context: "Left page \(page)")
         }
-        XCTAssertLessThanOrEqual(opened, pages)
+        XCTAssertGreaterThan(opened, 2, "The opener is past the first topic page, so the return row tells the two apart")
         remote.press(.left)
         waitUntil("Left from the first topic returns to Overview", app: app, timeout: 5) { !position.exists }
-        assertFocus(opener, in: app, context: "tv-sim-focus-overview-return-row")
+        assertFocus(identified(rowIDs[0], in: app), in: app, context: "tv-sim-focus-overview-return-row")
 
         // Back closes from any depth and gives focus back to Info.
         remote.press(.select)

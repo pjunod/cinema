@@ -53,6 +53,16 @@ enum PlaybackInfoPager {
         return retarget(focused, previous: previous, current: current)
     }
 
+    /// The Overview row Left returns to from the first topic page (§3:
+    /// returning from a topic puts focus back on that topic's row): the row
+    /// of the page being left, which is the row the viewer opened when it is
+    /// on that page (Subtitles rather than Audio), else the page's first row.
+    static func returnRow(leaving page: PlaybackInfoPage, opened: String?, topics: [PlaybackInfoTopic]) -> String? {
+        let rows = topics.filter { $0.page == page }.map(\.id)
+        if let opened, rows.contains(opened) { return opened }
+        return rows.first ?? opened
+    }
+
     /// A new page's focus: the group the topic named, else its first group.
     static func firstFocus(_ groups: [PlaybackInfoGroup], preferring title: String?) -> String? {
         groups.first { $0.title == title }?.id ?? groups.first?.id
@@ -282,7 +292,10 @@ struct PlaybackInfoTelevisionPanel: View {
         case .left, .right:
             let next = PlaybackInfoPager.step(navigation.page, by: direction == .left ? -1 : 1, pages: document.pages)
             guard next != navigation.page else { return }
-            navigation = PlaybackInfoNavigation(page: next, returnTopic: navigation.returnTopic)
+            let returnTopic = next == .overview
+                ? PlaybackInfoPager.returnRow(leaving: navigation.page, opened: navigation.returnTopic, topics: document.topics)
+                : navigation.returnTopic
+            navigation = PlaybackInfoNavigation(page: next, returnTopic: returnTopic)
             screen = 0
         case .down, .up:
             guard let next = PlaybackInfoPager.vertical(down: direction == .down, screen: screen,
