@@ -1713,38 +1713,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_verified_range_uses_the_ordinary_vod_plan_and_attested_eof() {
-        use std::sync::atomic::AtomicBool;
-
-        let film = film().await;
-        let regular = MemSink::default();
-        assert!(matches!(
-            run(&film.feed[..], generation(&film, 0), &regular, "reference").await,
-            Outcome::Ran { .. }
-        ));
-        let mut reader = FragmentReader::new();
-        reader.push(&film.feed);
-        let mut verified = Vec::new();
-        while let Some(unit) = reader.next_unit().expect("the fixture parses") {
-            match unit {
-                Unit::Init(init) => verified.extend(init.bytes),
-                Unit::Fragment(fragment) => verified.extend(fragment.bytes),
-                Unit::Trailer => {}
-            }
-        }
-        assert!(verified.len() < film.feed.len());
-        let sink = MemSink::default();
-        assert!(matches!(
-            run_with_verified_input(
-                verified.as_slice(), generation(&film, 0), &sink, "verified",
-                &AtomicBool::new(true),
-            ).await,
-            Outcome::Ran { produced_through: Some(last) } if last as usize + 1 == film.plan.len()
-        ));
-        assert_eq!(sink.taken(), regular.taken());
-    }
-
-    #[tokio::test]
     async fn completed_output_notification_requires_real_trailer_and_successful_tail_writes() {
         use std::sync::atomic::{AtomicU32, Ordering};
         #[derive(Default)]

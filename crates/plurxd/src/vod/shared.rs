@@ -2528,8 +2528,6 @@ impl Shared {
             wake: Notify::new(),
             hooks: Box::new(NoopRenditionHooks),
             gen_epoch: AtomicU64::new(generation_epoch),
-            #[cfg(unix)]
-            indexed_fallback: AtomicBool::new(false),
             last_child_pid: AtomicU32::new(0),
             // Creation can be cancelled after the rendition is installed but
             // before a session reader attaches. Start it as dormant so that

@@ -69,7 +69,7 @@ impl VodGenerationOwner {
                     self.at,
                     self.epoch,
                     registration.retirement(),
-                    GenerationInput::Ordinary(self.landing_probe),
+                    self.landing_probe,
                 )
                 .await;
                 // Sink cancellation is not blocking-I/O completion. Join the

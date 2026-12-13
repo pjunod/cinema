@@ -5,14 +5,9 @@ use crate::fragment_index_cluster::HeldSource as _;
 mod owner;
 use owner::{GenerationOutput, GenerationResources, VodGenerationOwner};
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 #[path = "indexed_generation.rs"]
-mod indexed;
-
-#[cfg(unix)]
-pub(super) fn report_indexed_split_fallback(file_id: i64) {
-    indexed::report_split(file_id);
-}
+mod indexed_generation_tests;
 
 /// Spawn a real generation positioned at plan entry `at` and hand its stdout
 /// to [`run_generation`].
@@ -32,15 +27,6 @@ pub(super) async fn spawn_generation(
     // so an epoch move in between cannot strand resume custody unjoined.
     let generation_epoch = rendition.gen_epoch.load(Relaxed);
     let resume_work = rendition.resume_preparation_for_epoch(generation_epoch);
-    #[cfg(unix)]
-    if permit.is_none() && resume_work.is_none() && !rendition.indexed_fallback.swap(false, AcqRel)
-    {
-        match indexed::try_spawn(shared, rendition, at, generation_epoch).await {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(refusal) => refusal.report(rendition, at),
-        }
-    }
     let mut source_custody = None;
     spawn_generation_with_input(
         shared,
@@ -726,7 +712,7 @@ async fn spawn_generation_with_input(
             at,
             epoch,
             retirement,
-            GenerationInput::Ordinary(None),
+            None,
         )
         .await;
         let trailer_complete = completed.is_some();
@@ -1771,12 +1757,6 @@ async fn run_hdr10plus_read(
 
 /// Read one generation to its end: establish or verify the init identity,
 /// then let [`vodgen::run`] cut the plan's entries into the sink.
-enum GenerationInput {
-    Ordinary(Option<LandingProbe>),
-    #[cfg(unix)]
-    Indexed(Arc<AtomicBool>),
-}
-
 async fn run_generation(
     shared: Arc<Shared>,
     rendition: Arc<Rendition>,
@@ -1784,13 +1764,8 @@ async fn run_generation(
     at: u32,
     epoch: u64,
     retirement: tokio_util::sync::CancellationToken,
-    input: GenerationInput,
+    landing_probe: Option<LandingProbe>,
 ) -> (Option<Outcome>, Option<(RenditionSink, bool)>) {
-    let (landing_probe, verified_eof): (_, Option<Arc<AtomicBool>>) = match input {
-        GenerationInput::Ordinary(probe) => (probe, None),
-        #[cfg(unix)]
-        GenerationInput::Indexed(eof) => (None, Some(eof)),
-    };
     let mut stdout = stdout;
     let need_pre_read = {
         let identity = rendition.identity.lock().await;
@@ -1948,13 +1923,7 @@ async fn run_generation(
         retirement,
     };
     let completion = DeferredCompletionSink::new(&sink);
-    let outcome = match verified_eof {
-        Some(eof) => {
-            vodgen::run_with_verified_input(src, generation, &completion, &rendition.key, &eof)
-                .await
-        }
-        None => vodgen::run(src, generation, &completion, &rendition.key).await,
-    };
+    let outcome = vodgen::run(src, generation, &completion, &rendition.key).await;
     let completed = completion.completed.load(Acquire);
     let all_fresh = completion.all_fresh();
     (Some(outcome), completed.then_some((sink, all_fresh)))

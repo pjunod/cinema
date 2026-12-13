@@ -2997,10 +2997,6 @@ impl VodServe {
             Vec::new()
         };
 
-        #[cfg(unix)]
-        if current_split && split && fences.viewer.is_some() {
-            crate::vodserve::generation::report_indexed_split_fallback(file.id);
-        }
         let _split_cache_pins = if let Some(deadline) = split_deadline {
             let pins = std::iter::once(&rendition)
                 .chain(&split_renditions)
@@ -3602,13 +3598,6 @@ impl VodServe {
         let mut authority = prepared_authority.1;
         authority.authority_only = replacement.retained_output.is_some()
             || replacement.children.iter().any(|child| child.controlled);
-        #[cfg(unix)]
-        if replacement.children.is_empty() && !split && !continuous {
-            authority.indexed_copy_owner = fences
-                .viewer
-                .as_ref()
-                .and_then(|viewer| crate::copy_analysis::LocalPlaybackOwner::of(viewer).ok());
-        }
         authority.admission_priority = admission_priority;
         authority.nonpreemptive_trial = nonpreemptive_trial;
         authority.initial_hardware = initial_hardware.map(|permit| (start_entry, permit));
