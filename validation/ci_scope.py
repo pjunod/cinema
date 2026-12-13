@@ -154,7 +154,7 @@ ANDROID_JVM_PATHS = (
 # the `web.experience` point's compiled surface, minus prose.
 WEB_LAYOUT_PATHS = (
     "brand/tokens.css",
-    "crates/plurxd/src/http/web.rs",
+    "crates/plurxd-http/src/http/web.rs",
     "crates/plurxd/src/web/**",
     "scripts/contrast-*",
     "scripts/control-reporter-browser-check",
@@ -240,6 +240,7 @@ RELEASE_BUILD_PATHS = (
     "**/build.rs",
     # build.rs includes these with #[path]; `**/build.rs` alone misses them.
     "crates/plurxd/build_support/**",
+    "crates/plurxd-version/build_support/**",
     "Dockerfile",
     "Dockerfile.media-runtime",
     "scripts/media-runtime",

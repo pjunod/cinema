@@ -20,7 +20,10 @@ COMPLETE_CORPUS = [
     "default-workspace", "ignored-cgnat-sharing", "augmented-core",
     "augmented-full-integrations", "vodencode-restart-check",
 ]
-MAX_PROFILE_SIZE = 64 * 1024 * 1024
+# A sanity bound on one line profile, not a quality gate. The parser streams,
+# so this caps disk and transfer only; 64 MiB was calibrated on one plurxd crate
+# and the split workspace's daemon profile now spans ~22 crates.
+MAX_PROFILE_SIZE = 256 * 1024 * 1024
 
 
 def read_profile(path, allowed_files, roots, files):
@@ -67,10 +70,14 @@ def read_profile(path, allowed_files, roots, files):
     receipts.require(filename is None and records, f"Empty or truncated line profile: {path}")
 
 
+def profile_size(path):
+    return path.stat().st_size if path.is_file() and not path.is_symlink() else None
+
+
 def profile_digest(path):
-    receipts.require(path.is_file() and not path.is_symlink()
-                     and 0 < path.stat().st_size <= MAX_PROFILE_SIZE,
-                     f"Missing or oversized profile: {path}")
+    size = profile_size(path)
+    receipts.require(size is not None and 0 < size <= MAX_PROFILE_SIZE,
+                     f"Missing or oversized profile ({size} bytes, bound {MAX_PROFILE_SIZE}): {path}")
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 

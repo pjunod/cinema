@@ -42,7 +42,7 @@ RUN --mount=type=cache,id=plurx-dv-cargo-registry,sharing=locked,target=/usr/loc
 COPY tools/dv_processing/dependency-inputs.sh .
 RUN sh /build-inputs/dependency-inputs.sh > /opt/dv-dependencies/build-inputs.sha256
 
-# dovi_tool for the disk conversion (crates/plurxd/src/dv_disk.rs), built from
+# dovi_tool for the disk conversion (crates/plurxd-media-core/src/dv_disk.rs), built from
 # the same prepared parser source as libdovi rather than taken from an
 # upstream release whose parser drops unknown extension levels. Before it
 # ships it must keep the SYNTHETIC CM4+ vectors' untyped blocks byte for byte
@@ -95,7 +95,7 @@ RUN --mount=type=bind,source=scripts/configure-debian-snapshot,target=/tmp/confi
     && rm -rf /var/lib/apt/lists/*
 COPY scripts/build-subtitle-engine scripts/subtitle-engine-manifest.json /src/scripts/
 COPY licenses/whisper.cpp.LICENSE.txt licenses/whisper-models.LICENSE.txt /src/licenses/
-COPY crates/plurxd/src/subtitle_models/self-test.wav /src/crates/plurxd/src/subtitle_models/
+COPY crates/plurxd-media-core/src/subtitle_models/self-test.wav /src/crates/plurxd-media-core/src/subtitle_models/
 RUN python3 /src/scripts/build-subtitle-engine --output /opt/subtitle-engine --jobs 2 \
     && python3 /src/scripts/build-subtitle-engine --verify /opt/subtitle-engine
 

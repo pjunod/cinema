@@ -747,16 +747,17 @@ fn fragment_index_readiness_requires_the_exact_published_file() {
 }
 
 fn write_av_fixture(path: &Path) {
-    write_av_fixture_sized(
-        path,
-        30,
-        "96x64",
-        &["libx264", "-preset", "ultrafast", "-g", "4"],
-    );
+    write_av_fixture_secs(path, 30);
 }
 
 fn write_av_fixture_secs(path: &Path, seconds: u32) {
-    write_av_fixture_sized(path, seconds, "96x64", &["libx264", "-preset", "ultrafast"]);
+    // At 2 fps this gives rolling stream copy a keyframe every two seconds.
+    write_av_fixture_sized(
+        path,
+        seconds,
+        "96x64",
+        &["libx264", "-preset", "ultrafast", "-g", "4"],
+    );
 }
 
 fn write_av_fixture_sized(path: &Path, seconds: u32, size: &str, video_codec: &[&str]) {
@@ -2646,6 +2647,64 @@ fn create_budget_line_parser_reads_the_corrected_fields() {
     assert!(parse_methods("").is_empty());
 }
 
+// A generation change after worker startup invalidates this measurement.
+// Require evidence from this request's time window, not a startup outage.
+fn rolling_measurement_interrupted(status: StatusCode, text: &str, log: &str) -> bool {
+    let Ok(error) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && error["code"] == "media_owner_transition"
+        && error["message"]
+            == "media serving authority is unavailable: the local worker lost authority before shared-cache pinning"
+        && log
+            .split_once("serving authority expired; mutable media is self-fenced")
+            .is_some_and(|(_, after)| {
+                after.contains("serving authority recovered from a fresh quorum watermark")
+            })
+}
+
+#[test]
+fn rolling_measurement_requires_a_confirmed_generation_change() {
+    let mut error = json!({
+        "code": "media_owner_transition",
+        "message": "media serving authority is unavailable: the local worker lost authority before shared-cache pinning"
+    });
+    let lost = "serving authority expired; mutable media is self-fenced";
+    let back = "serving authority recovered from a fresh quorum watermark";
+    let log = format!("{lost}\n{back}");
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let text = error.to_string();
+    assert!(rolling_measurement_interrupted(unavailable, &text, &log));
+    for missing in ["", lost, back, &format!("{back}\n{lost}")] {
+        assert!(!rolling_measurement_interrupted(
+            unavailable,
+            &text,
+            missing
+        ));
+    }
+    assert!(!rolling_measurement_interrupted(
+        StatusCode::BAD_GATEWAY,
+        &text,
+        &log
+    ));
+    assert!(!rolling_measurement_interrupted(
+        unavailable,
+        "not JSON",
+        &log
+    ));
+    for field in ["code", "message"] {
+        let original = error[field].take();
+        error[field] = json!("other");
+        assert!(!rolling_measurement_interrupted(
+            unavailable,
+            &error.to_string(),
+            &log
+        ));
+        error[field] = original;
+    }
+}
+
 /// Post one create to `base` and return the budget line of the create that
 /// succeeded. The fixture can see the joined voter's serving fence still
 /// refreshing, which answers 503 and is retried; every attempt logs its own
@@ -2657,11 +2716,11 @@ async fn create_and_measure(
     token: &str,
     file_id: i64,
     body: Value,
-) -> (Value, CreateBudgetLine) {
-    let before = create_budget_lines(&daemon.diagnostics()).len();
+) -> Result<(Value, CreateBudgetLine), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let response = loop {
+    let (response, before) = loop {
         daemon.assert_running("creating a measured session");
+        let prior = daemon.diagnostics();
         let response = client
             .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
             .bearer_auth(token)
@@ -2672,7 +2731,18 @@ async fn create_and_measure(
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if status.is_success() {
-            break serde_json::from_str::<Value>(&text).expect("create response JSON");
+            break (
+                serde_json::from_str::<Value>(&text).expect("create response JSON"),
+                create_budget_lines(&prior).len(),
+            );
+        }
+        if body["playback_id"] == "create-path-rolling" {
+            let log = daemon.diagnostics();
+            if let Some(recent) = log.strip_prefix(&prior) {
+                if rolling_measurement_interrupted(status, &text, recent) {
+                    return Err(format!("rolling create interrupted: {text}\n{recent}"));
+                }
+            }
         }
         let retryable = status == StatusCode::SERVICE_UNAVAILABLE
             && text.contains("local media worker has no serving authority");
@@ -2692,7 +2762,7 @@ async fn create_and_measure(
                 line.phases.contains("worker:"),
                 "create {body} did not run on the ingress node's local worker: {line:?}"
             );
-            return (response, line);
+            return Ok((response, line));
         }
         assert!(
             Instant::now() < deadline,
@@ -2813,6 +2883,17 @@ async fn release_measured_session(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn create_path_store_operations_are_pinned_per_shape() {
+    // The interrupted rolling attempt already wrote to the Store. Start
+    // with two fresh voters so those writes cannot warm a measured path.
+    if let Err(interruption) = measure_create_shapes().await {
+        eprintln!("{interruption}");
+        measure_create_shapes()
+            .await
+            .expect("rolling create interrupted twice");
+    }
+}
+
+async fn measure_create_shapes() -> Result<(), String> {
     let root = canonical_tempdir();
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
@@ -3043,7 +3124,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         indexed_file,
         json!({"playback_id":"create-path-first","copy":true}),
     )
-    .await;
+    .await?;
     assert_eq!(
         first["vod"],
         true,
@@ -3059,7 +3140,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         indexed_file,
         json!({"playback_id":"create-path-first","copy":true,"start":10.0}),
     )
-    .await;
+    .await?;
     assert_ne!(
         reopen["session_id"], first["session_id"],
         "a reopen at a new position is a new session"
@@ -3074,7 +3155,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         encode_file,
         json!({"playback_id":"create-path-encode"}),
     )
-    .await;
+    .await?;
     assert_eq!(
         encode["vod"], true,
         "an Auto encode is a VOD session: {encode}"
@@ -3093,7 +3174,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         unindexed_file,
         json!({"playback_id":"create-path-rolling","copy":true}),
     )
-    .await;
+    .await?;
     assert_ne!(
         rolling["vod"], true,
         "an index miss falls back to rolling: {rolling}"
@@ -3142,7 +3223,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
             }
         }),
     )
-    .await;
+    .await?;
     assert_eq!(
         with_intent["vod"], true,
         "a caps-v2 Auto create is a VOD session: {with_intent}"
@@ -3495,6 +3576,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
 
     drop(node_b);
     drop(node_a);
+    Ok(())
 }
 
 /// A single voter with media placement enabled publishes its local route and
@@ -3625,20 +3707,8 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         false,
     )
     .await;
-    // VOD refuses to start until the fragment index is durable.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !node.diagnostics().lines().any(|line| {
-        let line = strip_ansi_csi(line);
-        line.contains("fragment indexing pass finished") && line.contains("built=1")
-    }) {
-        node.assert_running("waiting for the fragment index");
-        assert!(
-            Instant::now() < deadline,
-            "fragment index was not built:\n{}",
-            node.diagnostics()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // VOD refuses to start until the fixture's fragment index is durable.
+    wait_for_fragment_index(&client, &mut node, &base, &token, file_id).await;
 
     // Wait for a usable local software offer for the rendition height.
     // With no media peer probing the library roots, the playback decision

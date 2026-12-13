@@ -33,7 +33,7 @@ Only the underlying book paragraph is extracted; line breaks were joined.
 No Project Gutenberg branding or license is applied to the underlying text.
 Verify applicable rights outside the USA. LibriVox audio is not redistributed.
 
-JFK input remains in crates/plurxd/src/subtitle_models/self-test.wav with its
+JFK input remains in crates/plurxd-media-core/src/subtitle_models/self-test.wav with its
 adjacent self-test.provenance.json and the upstream MIT notice in licenses/.
 Derived noise/silence/repetition recipes introduce no other external content.
 Driver, tests and provenance metadata retain the repository source-code terms.

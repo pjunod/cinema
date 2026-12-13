@@ -891,8 +891,9 @@ async fn v6_rebuild_preserves_everything() {
     // v157 lets AI subtitles bind a provisional node-local source proof.
     // v158 carries the whole terminal-history retention rule in the sweep.
     // v159 indexes the Activity view's later-run lookups.
+    // v160 expands command-family dispatch.
     assert_eq!(
-        version, 159,
+        version, 160,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

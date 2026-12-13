@@ -24,7 +24,7 @@ time, at about 3.3 lane runs per landing.
 
 ```bash
 ci-fleet compile submit --units 'plurxd plurx-core' --wait
-ci-fleet compile submit --units plurxd --units-filter 'test(/fel_requalification/)' --wait
+ci-fleet compile submit --units plurxd-media-core --units-filter 'test(/the_stale_fel_pass_is_due_once_per_interval/)' --wait
 ci-fleet compile submit --units plurxd --units-scope workspace --wait
 ```
 
