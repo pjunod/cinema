@@ -1423,7 +1423,7 @@ fn constrained_avc_decision_does_not_admit_the_broader_profile() {
     source.width = Some(1920);
     source.height = Some(1080);
     source.bit_depth = Some(8);
-    let decide = |source| {
+    let decide = |source: &plurx_core::domain::MediaFile| {
         capability_verdict(
             source,
             &caps,
