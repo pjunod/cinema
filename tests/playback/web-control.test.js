@@ -174,7 +174,7 @@ function fullOpenHarness() {
     "function askDecision(file,force,selection,signal){return new Promise(resolve=>decisions.push({file,selection:selection&&{...selection},signal,resolve}));}",
     "function openSession(file,opts,signal,requestId){return new Promise((resolve,reject)=>sessions.push({file,opts,signal,requestId,reject,resolve(info={}){resolve({...info,session_id:info.session_id||'session-'+sessions.length,opts});}}));}",
     "function attachSession(v,p,info,pos){p.sessionId=info.session_id;p.offset=0;p.vod=true;media.push({attached:info.opts});markPlaybackControlSeekExecuted(p,pos);return pos;}",
-    "function stopPlayerTimers(){} function releaseSession(id){released.push(id);} function teardownHls(){} function clearSubs(){}",
+    "function stopPlayerTimers(){if(PLAYER)PLAYER.controlReporter=null;} function releaseSession(id){released.push(id);} function teardownHls(){} function clearSubs(){}",
     // M5's create-retry owner is shipped code, so the harness runs it rather
     // than a copy: `requestIds` is what pins that a sequence replays ONE
     // identity instead of minting a create per attempt.
@@ -378,6 +378,37 @@ test("a refused cold start keeps its player identity and can close", async()=>{
   await h.closePlayer();
   assert.equal(h.isOpen(),false);
  }
+});
+
+test("only an open same-title replacement inherits playback control ordering", async()=>{
+  const decision={method:"remux",source:{video_codec:"hevc",duration_ms:600000},
+    delivery:{requires_hls:true},audio:[{index:0,codec:"truehd",default:true}],subtitles:[]};
+  const cases=[
+    {close:false,resumeMs:50000,expectedFloor:19},
+    {close:true,resumeMs:50000,expectedFloor:0},
+    {close:true,resumeMs:0,expectedFloor:0,supersede:true},
+  ];
+  for(const {close,resumeMs,expectedFloor,supersede} of cases){
+    const h=fullOpenHarness();
+    h.attach({fileId:7,started:true,offset:0,knownDur:600000,source:decision.source,
+      curSub:-1,controlSequenceFloor:17,controlReporter:{sequence:19},controlIntentGeneration:7});
+    if(close) await h.closePlayer();
+
+    const start=()=>h.play(7,"Breaking Dawn Part 2",resumeMs,600000,{});
+    const firstOpening=start();
+    const opening=supersede?start():firstOpening;
+    if(supersede){
+      h.decisions[0].resolve(decision);
+      await firstOpening;
+    }
+    h.decisions.at(-1).resolve(decision);
+    for(let turn=0;turn<20&&!h.sessions.length;turn++) await flush();
+    assert.equal(h.sessions.length,1);
+    assert.equal(h.sessions[0].opts.start,resumeMs/1000);
+    assert.equal(h.current().controlSequenceFloor,expectedFloor);
+    h.sessions[0].resolve({});
+    await opening;
+  }
 });
 
 function snapshot(position = 1_000, render = "rendering") {
