@@ -46,12 +46,12 @@ task per client for the same reason.
 | D · Apple repairs | §6 items 3, 4, 5, 7, 8 | `clients/apple/Sources/PlayerView.swift`, `PlaybackInfoPanel.swift`, `LiveTvView.swift`, `clients/apple/Tests/` | the fixture, server, web |
 | E · Android repairs | §6 items 1, 2, 4, 5, 7, 8 | `clients/android/.../player/PlayerScreen.kt`, `PlaybackInfoPanel.kt`, `OfflinePlayerScreen.kt`, `livetv/LiveTvScreen.kt`, `clients/android/app/src/test/` | the fixture, server, web |
 | F · Server | §6 items 9, 10, 11 | `crates/plurxd/src/` except `web/`, `crates/plurx-core/` response types, `docs/API.md` | clients, the fixture |
-| G · Contract removals | §5: remove `always` and `unavailable_rendering`, the folds, the six reading states of §2.7 | the fixture and every reader of the removed keys, in all clients | layout |
+| G · Contract removals | §5: remove the forced-row flag and the single absent-reading rule, the folds, the six reading states of §2.7 | the fixture and every reader of the removed keys, in all clients | layout |
 | H · Clients read the stream description | §2.2, §2.3 Sent column | the three clients' row builders | server |
 | I, J, K · Layout | §3, §3.1, §4 | one client each | the other clients |
 
 The additive part of the contract (B) is split from the removals (G) on
-purpose. Adding keys breaks no reader. Removing `always` changes what three
+purpose. Adding keys breaks no reader. Removing the forced rows changes what three
 clients draw, and those are the same files C, D and E are repairing.
 
 ## 4. Rules that hold for every task
@@ -70,7 +70,7 @@ clients draw, and those are the same files C, D and E are repairing.
 
 | Milestone (design §9) | Closed by | Check |
 |---|---|---|
-| 1 · Contract | B, then G | `node --test tests/playback/player-input-contract.test.js` passes; after G, `always` and `unavailable_rendering` appear nowhere in the tree |
+| 1 · Contract | B, then G | `node --test tests/playback/player-input-contract.test.js` passes; after G, neither removed key appears in the fixture or any reader, and the test "no playback-info field is forced on screen" holds that (closed 2026-12-13) |
 | 2 · Client repairs | C, D, E | Per client, a transcode, a direct play, a download and a Live TV session show no constant, placeholder or invented value |
 | 3 · Server | F, then H | A 4K to 1080p transcode shows Sent 1920×1080 on all three clients from the server's value; the master playlist no longer carries the source size |
 | 4 · Layout | I, J, K | The six surfaces match design §3; the navigation path in design §9 item 4 works with pointer, touch, keyboard and both remotes; the pre-merge checklist of [UI-DESIGN-REFERENCE.md](UI-DESIGN-REFERENCE.md) §8 passes |

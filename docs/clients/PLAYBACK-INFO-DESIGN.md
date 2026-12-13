@@ -342,8 +342,8 @@ values from one title never appear under the next.
 | Add `home` to every field, with `group` on Diagnostics | One place per field, checkable |
 | Add `summary` where a field may repeat on Overview or the strip | Repetition becomes a listed exception, not a habit |
 | Add `applies_to` (D R T C L O) to every field | Clients stop drawing Live TV rows on library playback and the reverse |
-| Remove `always` | It forced empty rows. Player picture's startup rule replaces it |
-| Replace `unavailable_rendering` with the six states in §2.7 | "Unavailable" was one word for four different situations |
+| Remove the per-field flag that kept a row on screen without a value (done 2026-12-13) | It forced empty rows. Player picture's startup rule replaces it |
+| Replace the single top-level rule for drawing an absent reading with the six states in §2.7 (done 2026-12-13) | "Unavailable" was one word for four different situations |
 | Keep `source_read`, home Data availability | The ID stays reserved; no empty metric is drawn |
 | Fold `presentation` into `player_state`, `ready_state` into `server_ready`, `held` and `hold_reason` into `status` | Each pair is one reading shown twice today |
 | `method` is drawn with the badge's words; `status` is drawn with the suite's job words (§3.1). Stored values do not change. A client that names local playback differently today maps it to Offline where it builds the row. A cached transcode stays Transcode; it is never shown as Offline | One vocabulary across the badge, the panel and the operator screens |
@@ -445,9 +445,10 @@ use today does not report them; both are corrected here.
 
 ## 9. Milestones and their checks
 
-1. **Contract.** Fixture carries `home`, `summary`, `applies_to`; `always`
-   and `unavailable_rendering` gone. *Check:* the fixture tests in
-   `tests/playback/player-input-contract.test.js` pass.
+1. **Contract.** Fixture carries `home`, `summary`, `applies_to`; the
+   forced-row flag and the single absent-reading rule are gone (2026-12-13).
+   *Check:* the fixture tests in `tests/playback/player-input-contract.test.js`
+   pass, including the one that fails if either key comes back.
 2. **Client repairs 1–8.** *Check:* on each client, for the combinations it
    supports, a transcode, a direct play, a download and a Live TV session
    show no constant, placeholder or invented value on any page.
