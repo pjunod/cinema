@@ -118,9 +118,28 @@ class PlaybackInfoModelTest {
         assertEquals("Data availability", group.title)
         val failed = buildPlaybackInfo(rich.copy(statusFailed = true, statusAgeMs = 20_000))
         assertTrue(failed.dataAvailability.any { it.first == "Server status" })
-        // Readings this client never exposes are named, not drawn as rows.
+        // Readings this client never exposes are named, not drawn as rows;
+        // never one a page draws under the same name, and F+ curves only for
+        // a Dolby Vision source.
+        val drawn = checkNotNull(transcode.page(InfoPage.Picture)).groups.flatMap { it.lines }
+            .mapNotNull { (it as? InfoLine.Compare)?.label ?: (it as? InfoLine.Pair)?.label }.toSet()
         PlaybackInfoFields.filter { !it.onAndroid && SessionKind.Transcode in it.appliesTo && it.home != InfoPage.Diagnostics }
-            .forEach { field -> assertTrue(field.id, transcode.dataAvailability.any { it.first == field.label }) }
+            .forEach { field ->
+                val expected = field.label !in drawn && (field.id != "dv_refit" || rich.source?.range?.startsWith("dolby") == true)
+                assertEquals(field.id, expected, transcode.dataAvailability.any { it.first == field.label })
+            }
+        val dolby = buildPlaybackInfo(rich.copy(source = rich.source?.copy(range = "dolby_vision", dolbyVisionProfile = 8)))
+        assertTrue(dolby.dataAvailability.any { it.first == "F+ curves" })
+        // A copy or encode with no description of what is sent says why its
+        // Sent column is missing; while starting that is pending, not missing.
+        val undescribed = buildPlaybackInfo(rich.copy(sentStream = null, sentStreamAnswered = true))
+        assertTrue(undescribed.dataAvailability.contains("Sent stream" to "Not reported by the server for this session"))
+        // Playing, but no status has answered yet (a remux's or Live TV's
+        // first moments): pending, not listed.
+        val pending = buildPlaybackInfo(rich.copy(sentStream = null, sentStreamAnswered = false))
+        assertFalse(pending.dataAvailability.any { it.first == "Sent stream" })
+        val liveFirstMoments = buildPlaybackInfo(rich.copy(kind = SessionKind.LiveTv, sentStream = null, sentStreamAnswered = false))
+        assertFalse(liveFirstMoments.dataAvailability.any { it.first == "Sent stream" })
     }
 
     @Test
@@ -266,5 +285,100 @@ class PlaybackInfoModelTest {
         assertEquals("Transcode", strip.first().text)
         assertTrue(strip.filter { it.droppable }.isNotEmpty())
         assertTrue(strip.takeWhile { !it.droppable }.size >= 2)
+    }
+
+    @Test
+    fun withoutASentTrackAudioShowsWhatThePlayerGetsNotTheSource() {
+        // TrueHD 7.1 transcoded to AAC stereo, with no description of the sent
+        // track (an older server, a status without sent_stream): the Overview
+        // row and the strip show what reaches the player, never the source.
+        val details = PlaybackInfoDetails(
+            kind = SessionKind.Transcode,
+            title = "Fixture",
+            phase = InfoPhase.Playing,
+            sourceAudio = SourceAudioTrack(index = 1, codec = "truehd", channels = 8, language = "eng"),
+            playerAudio = "AAC · Stereo · English",
+        )
+        val info = buildPlaybackInfo(details)
+        val audio = info.pages.first().groups.first().lines.filterIsInstance<InfoLine.Topic>().first { it.title == "Audio" }
+        assertEquals("AAC · Stereo · English", audio.reading)
+        assertNull("no sent track, so no change line", audio.second)
+        assertTrue(info.strip.map { it.text }.toString(), info.strip.any { it.text == "AAC · Stereo · English" })
+        assertFalse(info.strip.map { it.text }.toString(), info.strip.any { "TrueHD" in it.text })
+
+        // The server's delivered_audio report comes before the decoded format.
+        val delivered = buildPlaybackInfo(
+            details.copy(deliveredAudio = tv.plurx.app.data.DeliveredAudio("encode", "aac", 2, 192, "This player cannot take TrueHD")),
+        )
+        val deliveredAudio = delivered.pages.first().groups.first().lines.filterIsInstance<InfoLine.Topic>().first { it.title == "Audio" }
+        assertEquals("Encode · AAC · 2 ch · 192 kb/s", deliveredAudio.reading)
+        assertTrue(delivered.strip.any { it.text == "Encode · AAC · 2 ch · 192 kb/s" })
+
+        // Before the player reports a decoded format and with nothing else
+        // known, there is no audio reading: never the source track.
+        val unknown = buildPlaybackInfo(details.copy(playerAudio = null))
+        val unknownAudio = unknown.pages.first().groups.first().lines.filterIsInstance<InfoLine.Topic>().firstOrNull { it.title == "Audio" }
+        assertNull("no reading, no row", unknownAudio)
+        assertFalse(unknown.strip.map { it.text }.toString(), unknown.strip.any { "TrueHD" in it.text || "English" in it.text })
+    }
+
+    @Test
+    fun anAudioChangeComparesOnlyWhatBothSidesReport() {
+        // Live TV: the source reports only channels, the sent track only a codec.
+        val details = PlaybackInfoDetails(
+            kind = SessionKind.LiveTv,
+            title = "Fixture",
+            phase = InfoPhase.Playing,
+            sourceAudio = SourceAudioTrack(index = 1, codec = null, channels = 6, language = null),
+            sentStream = SentStream(
+                session = SentSession("live_tv", "s"),
+                audio = SentAudio(codec = SentValue("aac", "planned")),
+            ),
+        )
+        val audio = buildPlaybackInfo(details).pages.first().groups.first().lines.filterIsInstance<InfoLine.Topic>().first { it.title == "Audio" }
+        assertNull("5.1 against AAC is no change", audio.second)
+        assertNull(audio.previous)
+    }
+
+    @Test
+    fun aTopicWhosePageIsAbsentOpensNothing() {
+        // Starting with no picture readings: Player picture says "Not reported"
+        // but there is no Picture page to open (§4).
+        val info = buildPlaybackInfo(PlaybackInfoDetails(kind = SessionKind.LiveTv, title = "Fixture", phase = InfoPhase.Starting))
+        val topics = info.pages.first().groups.first().lines.filterIsInstance<InfoLine.Topic>()
+        val picture = topics.first { it.page == InfoPage.Picture }
+        assertEquals("Not reported", picture.reading)
+        assertFalse(picture.opens)
+        val pages = info.pages.map { it.page }.toSet()
+        topics.filter { it.opens }.forEach { assertTrue("${it.title} opens ${it.page}", it.page in pages) }
+    }
+
+    @Test
+    fun aPreviousSessionsStatusIsNotAnAnswerForThisOne() {
+        // After a session switch the old status, or the old poll's failure,
+        // is still held until this session's poll begins: neither answers
+        // for the new session, so "Not reported" waits (§2.7, §4).
+        assertFalse(sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = "session-1", failedSessionId = null, progressiveAnswered = false))
+        assertFalse("the previous session's poll failed", sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = "session-1", failedSessionId = "session-1", progressiveAnswered = false))
+        assertTrue(sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = "session-2", failedSessionId = null, progressiveAnswered = false))
+        assertTrue("this session's poll failed", sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = null, failedSessionId = "session-2", progressiveAnswered = false))
+        assertFalse(sentStreamAnswered(SessionKind.DirectStream, null, statusSessionId = null, failedSessionId = null, progressiveAnswered = false))
+        assertTrue(sentStreamAnswered(SessionKind.DirectStream, null, statusSessionId = null, failedSessionId = null, progressiveAnswered = true))
+    }
+
+    @Test
+    fun everyPageHasAGroupSoATelevisionPageAlwaysHasAFocusStop() {
+        // Nothing links to an empty page (§4); on a television a page with no
+        // group would have no stop for focus to enter, leaving it on a turn
+        // node. A session with no readings and nothing missing has no
+        // Diagnostics page; its Overview row is drawn but opens nothing.
+        val bare = PlaybackInfoDetails(kind = SessionKind.DirectPlay, title = "Bare", phase = InfoPhase.Playing)
+        val samples = listOf(bare, bare.copy(kind = SessionKind.Transcode), bare.copy(kind = SessionKind.LiveTv), bare.copy(phase = InfoPhase.Starting))
+        samples.forEach { details ->
+            val info = buildPlaybackInfo(details)
+            info.pages.forEach { page -> assertTrue("${details.kind} ${details.phase}: ${page.page} has a group", page.groups.isNotEmpty()) }
+            val diagnosticsRow = info.page(InfoPage.Overview)!!.groups.single().lines.filterIsInstance<InfoLine.Topic>().single { it.page == InfoPage.Diagnostics }
+            assertEquals(InfoPage.Diagnostics in info.topics, diagnosticsRow.opens)
+        }
     }
 }

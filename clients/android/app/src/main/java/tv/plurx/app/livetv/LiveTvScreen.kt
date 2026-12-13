@@ -50,6 +50,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -187,7 +188,7 @@ fun LiveTvScreen(
     val formFactor = currentFormFactor()
     val television = formFactor == FormFactor.Television
     val liveInfo = state.watching?.takeIf { showingInfo || liveStripPinned }?.let { channel ->
-        rememberLiveTvPlaybackInfo(channel, state.status, state.statusSession, controller.player, state.paused)
+        rememberLiveTvPlaybackInfo(channel, state.status, state.statusSession, controller.player, state.paused, state.statusObservedAtMs)
     }
     LaunchedEffect(state.watching?.id) { liveStripPinned = false }
     // Full screen and picture-in-picture are full-bleed video: the shell hides
@@ -546,9 +547,15 @@ fun LiveTvScreen(
     DisposableEffect(remoteClient, remoteOwnerToken) { onDispose { remoteClient?.playback?.detach(remoteOwnerToken) } }
     if (isInPip || showingInfo || showingMore || showingCaptions || searchOpen || recordingsOpen || stopRecordingFor != null || deleteFileFor != null) RemoteRestricted()
     if (remoteCaptions) RemoteChoiceDialog("Captions", captionOptions().map { option -> RemoteChoice(option.id, option.label, option.selected, activate = option.choose) }) { remoteCaptions = false; lastInteraction += 1 }
-    // Each host builds its own PlayerView; see LiveTvPlayerSurface.
-    val playerSurface: @Composable () -> Unit = remember(controller) {
-        { LiveTvPlayerSurface(controller) }
+    // Each host builds its own PlayerView; see LiveTvPlayerSurface. With the
+    // panel open over the fullscreen picture, the phone sheet refits the
+    // picture above it and the television panel moves captions out from under
+    // it, as in the library player (design §3.1: captions are never covered).
+    val liveInfoOver = showingInfo && fullscreen && !isInPip
+    val livePictureInsets = tv.plurx.app.player.playbackInfoPictureInsets(liveInfoOver)
+    val liveCaptionInsets = tv.plurx.app.player.playbackInfoCaptionInsets(liveInfoOver)
+    val playerSurface: @Composable () -> Unit = {
+        LiveTvPlayerSurface(controller, livePictureInsets, liveCaptionInsets)
     }
 
     val touchRecordingsPanel: @Composable (Modifier) -> Unit = { panelModifier ->
@@ -2545,7 +2552,11 @@ private fun LiveTvOverlay(
  * covers that case and is a no-op on every other API level.
  */
 @Composable
-private fun LiveTvPlayerSurface(controller: LiveTvPlayer) {
+private fun LiveTvPlayerSurface(
+    controller: LiveTvPlayer,
+    pictureInsets: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(),
+    captionInsets: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(),
+) {
     val state by controller.state.collectAsStateWithLifecycle()
     AndroidView(
         factory = { context ->
@@ -2566,12 +2577,16 @@ private fun LiveTvPlayerSurface(controller: LiveTvPlayer) {
         update = { view ->
             view.player = controller.player
             view.keepScreenOn = state.playing
+            val captionEnd = kotlin.math.round(
+                captionInsets.calculateEndPadding(androidx.compose.ui.unit.LayoutDirection.Ltr).value * view.resources.displayMetrics.density,
+            ).toInt()
+            view.subtitleView?.let { if (it.paddingEnd != captionEnd) it.setPaddingRelative(0, 0, captionEnd, 0) }
         },
         // Unbinding clears this view's surface from the player only while it
         // is still the player's output (ExoPlayer ignores a clear for any
         // other holder), so it cannot blank the box that took over.
         onRelease = { view -> view.player = null },
-        modifier = Modifier.fillMaxSize().background(Color.Black),
+        modifier = Modifier.fillMaxSize().background(Color.Black).padding(pictureInsets),
     )
 }
 
@@ -2710,8 +2725,10 @@ internal fun liveTvPlaybackDetails(
     statusSession: String?,
     player: LiveTvPlayerReadings,
     build: String? = null,
+    statusAgeMs: Long? = null,
 ): PlaybackInfoDetails = PlaybackInfoDetails(
     kind = SessionKind.LiveTv,
+    statusAgeMs = statusAgeMs,
     title = channel.title,
     phase = player.phase,
     liveCopiesBothTracks = status?.delivery?.let { it.video_action == "copy" && it.audio_action == "copy" } == true,
@@ -2734,6 +2751,7 @@ internal fun liveTvPlaybackDetails(
     sessionId = statusSession,
     liveServerState = status?.state,
     sentStream = statusSession?.let { session -> SentStream.fromJson(status?.sent_stream)?.forSession("live_tv", session) },
+    sentStreamAnswered = status != null,
     live = LiveReadings(
         liveEdgeMs = player.liveEdgeMs?.takeIf { it >= 0 },
         signalStrength = status?.signal?.strength_percent,
@@ -2751,6 +2769,7 @@ private fun rememberLiveTvPlaybackInfo(
     statusSession: String?,
     player: androidx.media3.exoplayer.ExoPlayer?,
     paused: Boolean,
+    statusObservedAtMs: Long? = null,
 ): PlaybackInfo {
     var sample by remember(player) { mutableLongStateOf(0L) }
     LaunchedEffect(player) {
@@ -2760,7 +2779,7 @@ private fun rememberLiveTvPlaybackInfo(
     // The sample only exists while the panel is composed; it never polls or
     // renews a tuner lease. A replaced player creates a fresh observation set.
     val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
-    return remember(player, channel, status, statusSession, paused, sample) {
+    return remember(player, channel, status, statusSession, paused, sample, statusObservedAtMs) {
         val attached = player?.takeIf { it.currentMediaItem != null }
         val picture = liveTvPictureInfo(status?.delivery, { player?.videoSize }, channel,
             format = player?.videoFormat,
@@ -2774,7 +2793,11 @@ private fun rememberLiveTvPlaybackInfo(
             paused || !attached.isPlaying -> InfoPhase.Paused
             else -> InfoPhase.Playing
         }
-        buildPlaybackInfo(liveTvPlaybackDetails(channel, picture, status, statusSession, LiveTvPlayerReadings(
+        // Status refreshes only while the watchdog sees frames: during a stall
+        // its readings age and are drawn with their age (design §2.7, Stale).
+        val statusAgeMs = statusObservedAtMs?.takeIf { status != null }
+            ?.let { (android.os.SystemClock.elapsedRealtime() - it).coerceAtLeast(0) }
+        buildPlaybackInfo(liveTvPlaybackDetails(channel, picture, status, statusSession, statusAgeMs = statusAgeMs, player = LiveTvPlayerReadings(
             phase = phase,
             startingElapsedMs = (android.os.SystemClock.elapsedRealtime() - openedAt).takeIf { phase == InfoPhase.Starting },
             playerSize = attached?.let { pictureReadings(it.videoSize).playerSize },

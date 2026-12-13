@@ -145,6 +145,11 @@ internal data class PlaybackInfoDetails(
     val liveServerState: String? = null,
     /** Already checked against the session being played; see [SentStream.forSession]. */
     val sentStream: SentStream? = null,
+    /**
+     * The status a description comes from has answered (or its request
+     * failed). Until then a missing description is pending, not missing.
+     */
+    val sentStreamAnswered: Boolean = false,
     /** Why no description is drawn, when one should exist; listed under Data availability. */
     val sentStreamGap: String? = null,
     val control: String? = null,
@@ -276,9 +281,10 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
         "switch_audio" -> details.preparedSwitch?.audio to null
         "switch_visible_in" -> details.preparedSwitch?.visibleIn to null
         "live_edge" -> live?.liveEdgeMs?.takeIf { it >= 0 }?.let { formatSeconds(it / 1_000.0) } to null
-        "reception_strength" -> live?.signalStrength?.let { "$it%" } to null
-        "reception_quality" -> live?.signalQuality?.let { "$it%" } to null
-        "reception_symbol_quality" -> live?.symbolQuality?.let { "$it%" } to null
+        // Reception comes from the server status: it ages like any server reading.
+        "reception_strength" -> server(live?.signalStrength?.let { "$it%" }) to null
+        "reception_quality" -> server(live?.signalQuality?.let { "$it%" }) to null
+        "reception_symbol_quality" -> server(live?.symbolQuality?.let { "$it%" }) to null
         else -> null to null
     }
     return PlaybackInfoFields
@@ -313,6 +319,8 @@ internal sealed interface InfoLine {
         val status: InfoStatus? = null,
         val previous: String? = null,
         override val fields: List<String> = emptyList(),
+        /** False when the topic's page does not exist: the row is drawn but opens nothing (§4). */
+        val opens: Boolean = true,
     ) : InfoLine
 
     /** A label and its value, with an optional note under the value. */
@@ -524,7 +532,16 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
     if (audioGroups.isNotEmpty()) pages += InfoPageContent(InfoPage.Audio, audioGroups)
     if (kind != SessionKind.Offline && healthGroups.isNotEmpty()) pages += InfoPageContent(InfoPage.Health, healthGroups)
     if (kind == SessionKind.LiveTv && liveGroups.isNotEmpty()) pages += InfoPageContent(InfoPage.Live, liveGroups)
-    pages += InfoPageContent(InfoPage.Diagnostics, diagnosticsGroups)
+    // Diagnostics too: with no reading and nothing missing, it is absent.
+    if (diagnosticsGroups.isNotEmpty()) pages += InfoPageContent(InfoPage.Diagnostics, diagnosticsGroups)
+    // Nothing links to an empty page (§4): a topic whose page is absent, such
+    // as Player picture while starting, is drawn but opens nothing.
+    val present = pages.map { it.page }.toSet()
+    pages[0] = pages[0].copy(
+        groups = pages[0].groups.map { group ->
+            group.copy(lines = group.lines.map { line -> if (line is InfoLine.Topic && line.page !in present) line.copy(opens = false) else line })
+        },
+    )
 
     val strip = buildList {
         add(InfoStripItem(method.label, methodStatus(method)))
@@ -648,7 +665,8 @@ private val FileKinds = setOf(SessionKind.DirectPlay, SessionKind.Offline)
 internal fun pictureComparison(details: PlaybackInfoDetails): PictureComparison? {
     val source = details.source
     val sent = details.sentStream
-    val sourceRange = source?.range ?: source?.let { if (it.codec != null) "sdr" else null }
+    // Only a range the client was given: an unprobed file is not assumed SDR.
+    val sourceRange = source?.range
     val sourceCells = mapOf(
         "Resolution" to source?.let { resolution(it.width, it.height) },
         "Range" to sourceRange?.let { rangeLabel(it, source?.dolbyVisionProfile) },
@@ -771,12 +789,23 @@ internal fun audioComparison(details: PlaybackInfoDetails): AudioComparison? {
         )
     }
     val sentSummary = listOfNotNull(sentCells["Codec"], sentCells["Channels"]).joinToString(" ").ifEmpty { null }
-    val reading = listOfNotNull(sentCells["Language"] ?: sourceCells["Language"], sentSummary ?: sourceSummary)
-        .joinToString(" · ").ifEmpty { null }
-    val change = if (sourceSummary != null && sentSummary != null && !sameValue(sourceSummary, sentSummary)) "$sourceSummary → $sentSummary" else null
+    // The row shows what is sent (§2.1). Without a description of the sent
+    // track: what the player reports was delivered, then what it decodes;
+    // never the source track standing in for it.
+    val reading = sentSummary?.let { listOfNotNull(sentCells["Language"], it).joinToString(" · ") }
+        ?: details.deliveredAudio?.takeIf { it.kind in DeliveredKinds }?.summary ?: details.playerAudio
+    // A change compares only what both sides report: "5.1 → AAC" compares
+    // nothing (a channel count against a codec).
+    val shared = listOf("Codec", "Channels").filter { sourceCells[it] != null && sentCells[it] != null }
+    val from = shared.joinToString(" ") { sourceCells.getValue(it)!! }.ifEmpty { null }
+    val to = shared.joinToString(" ") { sentCells.getValue(it)!! }.ifEmpty { null }
+    val change = if (from != null && to != null && !sameValue(from, to)) "$from → $to" else null
     if (group == null && reading == null) return null
-    return AudioComparison(group, reading, change, sourceSummary)
+    return AudioComparison(group, reading, change, from)
 }
+
+/** Delivered-audio kinds that name what is sent; any other reads "Unavailable" and is no reading. */
+private val DeliveredKinds = setOf("copy", "encode", "none")
 
 /** One spelling of a value, for comparison: case and punctuation do not make a change. */
 private fun sameValue(a: String, b: String): Boolean =
@@ -790,6 +819,12 @@ internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<St
     // Reserved in the contract; no measurement exists anywhere.
     if (kind in PlaybackInfoFieldsById.getValue("source_read").appliesTo) add("Source read" to "No measurement exists")
     details.sentStreamGap?.let { add("Sent stream" to it) }
+    // A copy or encode with no description of what is sent explains its
+    // missing Sent column, once its status has answered without one or
+    // failed; before that it is pending, not missing (§2.7).
+    if (details.sentStreamGap == null && details.sentStream == null && kind !in FileKinds && details.sentStreamAnswered) {
+        add("Sent stream" to "Not reported by the server for this session")
+    }
     if (details.statusFailed) add("Server status" to "The last request failed")
     if (kind == SessionKind.Transcode && methodReason(details) == null) add("Reason" to "The server gave none")
     if (kind == SessionKind.LiveTv) {
@@ -799,8 +834,19 @@ internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<St
         }
         if (details.stalls == null) add("Buffering interruptions" to "Not counted by the Live TV player")
     }
-    // Readings the contract lists for this kind that no Android player exposes.
+    // Readings the contract lists for this kind that no Android player exposes;
+    // never one a page already draws under the same name (the file's and the
+    // sent frame rate), and F+ curves only for a Dolby Vision source.
+    val drawnOnPicture = pictureComparison(details)?.group?.lines.orEmpty().mapNotNull { line ->
+        when (line) {
+            is InfoLine.Compare -> line.label
+            is InfoLine.Pair -> line.label
+            else -> null
+        }
+    }.toSet()
     PlaybackInfoFields.filter { !it.onAndroid && kind in it.appliesTo && it.home != InfoPage.Diagnostics }
+        .filter { it.label !in drawnOnPicture }
+        .filter { it.id != "dv_refit" || details.source?.range?.startsWith("dolby") == true }
         .forEach { add(it.label to "Not exposed by this player") }
 }
 
