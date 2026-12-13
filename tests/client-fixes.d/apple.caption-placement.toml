@@ -29,3 +29,11 @@ source = "clients/apple/Sources/PGSAppearance.swift"
 source_anchor = "images[key, default: []].insert(cue.objects[0].image)"
 test = "clients/apple/Tests/CaptionPlacementTests.swift"
 test_anchor = "func testReusedImagesAtTwoBaselinesKeepBothPositionsInEitherOrder() throws {"
+
+[[fixes]]
+id = "apple.packed-caption-bars"
+commits = ["fd6bdf5e45e172ec2bd31569523088c5d719cbee"]
+source = "clients/apple/Sources/CaptionBars.swift"
+source_anchor = "guard row[offset + 3] == 255 else { return 0 }"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testPackedPQBarsRequireOpaqueNeutralEdgesAndWithdrawOnExpansion() throws {"
