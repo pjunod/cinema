@@ -4009,7 +4009,6 @@ dependencies = [
  "plurx-compat-plex",
  "plurx-core",
  "plurx-desktop-control",
- "plurx-notification-broker",
  "plurx-worker-control",
  "plurxd-admission",
  "plurxd-app",
