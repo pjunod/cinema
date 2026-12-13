@@ -89,15 +89,29 @@ struct Daemon {
     log: PathBuf,
 }
 
+enum SchedulerCadence {
+    Production,
+    Accelerated,
+}
+
 impl Daemon {
     fn spawn(config: &Path, log: PathBuf, hostname: &str) -> Self {
+        Self::spawn_with_scheduler(config, log, hostname, SchedulerCadence::Production)
+    }
+
+    fn spawn_with_scheduler(
+        config: &Path,
+        log: PathBuf,
+        hostname: &str,
+        cadence: SchedulerCadence,
+    ) -> Self {
         let output = File::create(&log).expect("daemon log");
         let errors = output.try_clone().expect("clone daemon log");
-        let child = Command::new(env!("CARGO_BIN_EXE_plurxd"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_plurxd"));
+        command
             .args(["--config", config.to_str().expect("config path"), "run"])
             // Keep captured daemon diagnostics readable in CI failure output.
             .env("NO_COLOR", "1")
-            .env("PLURX_TEST_SCHEDULER_TICK_MS", "250")
             // Both daemons share one machine, so without this they would share
             // one machine name — and on a container runner they would have
             // none at all, because `short_hostname` rejects a Docker container
@@ -106,9 +120,15 @@ impl Daemon {
             .env("PLURX_NODE_HOSTNAME", hostname)
             .stdin(Stdio::null())
             .stdout(Stdio::from(output))
-            .stderr(Stdio::from(errors))
-            .spawn()
-            .expect("spawn plurxd");
+            .stderr(Stdio::from(errors));
+        // Membership cases need the ordinary background workload while voters
+        // join and probe their media runtime. Media cases that wait on scheduled
+        // work can opt into the shorter tick.
+        match cadence {
+            SchedulerCadence::Production => command.env_remove("PLURX_TEST_SCHEDULER_TICK_MS"),
+            SchedulerCadence::Accelerated => command.env("PLURX_TEST_SCHEDULER_TICK_MS", "250"),
+        };
+        let child = command.spawn().expect("spawn plurxd");
         Self { child, log }
     }
 
@@ -889,7 +909,12 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     a_http.release();
     a_raft.release();
     a_api.release();
-    let mut node_a = Daemon::spawn(&a_config, root.path().join("node-a.log"), "plurx-node-a");
+    let mut node_a = Daemon::spawn_with_scheduler(
+        &a_config,
+        root.path().join("node-a.log"),
+        "plurx-node-a",
+        SchedulerCadence::Accelerated,
+    );
     wait_ready(&client, &mut node_a, a_http_port).await;
     let a_base = format!("http://127.0.0.1:{a_http_port}");
     let setup = client
@@ -947,7 +972,12 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     b_http.release();
     b_raft.release();
     b_api.release();
-    let mut node_b = Daemon::spawn(&b_config, root.path().join("node-b.log"), "plurx-node-b");
+    let mut node_b = Daemon::spawn_with_scheduler(
+        &b_config,
+        root.path().join("node-b.log"),
+        "plurx-node-b",
+        SchedulerCadence::Accelerated,
+    );
     wait_ready(&client, &mut node_b, b_http_port).await;
     let roster = wait_for_voters(&client, &mut node_a, &a_base, &token, 2).await;
     let local_node = roster["local_node_id"].as_str().expect("local node id");
@@ -2858,7 +2888,12 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     a_http.release();
     a_raft.release();
     a_api.release();
-    let mut node_a = Daemon::spawn(&a_config, root.path().join("node-a.log"), "plurx-node-a");
+    let mut node_a = Daemon::spawn_with_scheduler(
+        &a_config,
+        root.path().join("node-a.log"),
+        "plurx-node-a",
+        SchedulerCadence::Accelerated,
+    );
     wait_ready(&client, &mut node_a, a_http_port).await;
     let a_base = format!("http://127.0.0.1:{a_http_port}");
     let setup = client
@@ -2915,7 +2950,12 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     b_http.release();
     b_raft.release();
     b_api.release();
-    let mut node_b = Daemon::spawn(&b_config, root.path().join("node-b.log"), "plurx-node-b");
+    let mut node_b = Daemon::spawn_with_scheduler(
+        &b_config,
+        root.path().join("node-b.log"),
+        "plurx-node-b",
+        SchedulerCadence::Accelerated,
+    );
     wait_ready(&client, &mut node_b, b_http_port).await;
     wait_for_voters(&client, &mut node_a, &a_base, &token, 2).await;
     let b_base = format!("http://127.0.0.1:{b_http_port}");
@@ -3582,7 +3622,12 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     http.release();
     raft.release();
     api.release();
-    let mut node = Daemon::spawn(&config, root.path().join("node-a.log"), "plurx-node-a");
+    let mut node = Daemon::spawn_with_scheduler(
+        &config,
+        root.path().join("node-a.log"),
+        "plurx-node-a",
+        SchedulerCadence::Accelerated,
+    );
     wait_ready(&client, &mut node, port).await;
     let base = format!("http://127.0.0.1:{port}");
     let setup = client
