@@ -3132,7 +3132,8 @@ test("the shipped player adapter applies state precedence and preview-then-commi
     modal: { classList: makeClasses("open") },
     player: { classList: makeClasses(), contains: () => true },
     ploading: { classList: makeClasses() },
-    statsov: { classList: makeClasses(), dataset: { mode: "standard" }, querySelectorAll: () => [] },
+    statsov: { classList: makeClasses(), dataset: { mode: "standard" }, querySelectorAll: () => [], modal: "false",
+      getAttribute(name) { return name === "aria-modal" ? this.modal : null; }, contains: () => false },
     pmenu: { classList: makeClasses("on"), querySelectorAll: () => [] },
     pseek: control("pseek"),
     pbplay: control("pbplay"),
@@ -3157,6 +3158,7 @@ test("the shipped player adapter applies state precedence and preview-then-commi
     "setTimeout", "clearTimeout",
     [
       "let PLAYER_REPEAT_KEY=null; let PLAYER_REPEAT_COUNT=0; let NUDGE_T=null; const WATCH=null;",
+      shippedSource("playerPanelOutcome"),
       shippedSource("watchRouteInput"),
       "const PLAYER_SEEK_GESTURE=PlaybackPolicy.createHeldKeyCommitter({"+
         "delayMs:PlaybackPolicy.contractTiming('desktop_hotkey_coalesce_ms'),"+
@@ -3222,7 +3224,16 @@ test("the shipped player adapter applies state precedence and preview-then-commi
   assert.equal(player._seekPending, null);
   assert.equal(calls.stats, 0);
   assert.equal(calls.close, 0);
+  // `info` is focus inside the panel (contract §1): on the timeline beside a
+  // docked panel the state is the timeline's, and Back still closes the
+  // panel before it leaves the player. A sheet is modal and is `info`.
+  assert.equal(adapter.playerInputState(), "timeline");
+  adapter.handlePlayerKeydown(key("Escape"));
+  assert.equal(calls.stats, 1, "Back closes the docked panel first");
+  assert.equal(calls.close, 0, "and does not leave the player");
+  elements.statsov.modal = "true";
   assert.equal(adapter.playerInputState(), "info");
+  elements.statsov.modal = "false";
   elements.statsov.classList.remove("on");
 
   // A pointer drag is a scrub even though the keyboard set nothing.
@@ -3292,7 +3303,10 @@ test("the shipped player adapter applies state precedence and preview-then-commi
   assert.equal(adapter.playerInputState(), "transport");
   model.surface = null;
   elements.statsov.classList.add("on");
-  assert.equal(adapter.playerInputState(), "info");
+  elements.statsov.contains = (node) => node === elements.pbplay;
+  document.activeElement = elements.pbplay;
+  assert.equal(adapter.playerInputState(), "info", "focus inside the panel");
+  elements.statsov.contains = () => false;
   elements.statsov.classList.remove("on");
   elements.player.classList.add("idle");
   assert.equal(adapter.playerInputState(), "hidden");

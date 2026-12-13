@@ -619,6 +619,16 @@ disables the user's enable control.
 
 The expanded panel is the `info` state of §2: Back closes it, focus returns
 to the Info button, and playback chrome does not auto-hide underneath it.
+
+On the web the panel takes two forms. A sheet covers the player's controls
+and is modal: `info` holds whenever it is open, and Tab cycles inside it. The
+docked panel sits beside the picture and is not modal: `info` holds only while
+focus is inside it (the state's definition in the fixture), Tab walks out of
+it, and with focus on the transport or timeline beside it the arrows seek as
+they do without it. Wherever focus is, an open panel keeps two things: Back
+closes it before it can leave the player (§2.2's scrub → menu → info
+precedence), and the chrome does not hide beside it. The Live TV panel follows
+the same rule.
 TV disclosure buttons and observation rows are focusable so the remote can
 reach every row in the scroll view. Phone rows stack; wider displays keep
 source and player measurements beside each other.

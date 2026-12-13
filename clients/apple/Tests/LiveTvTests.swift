@@ -1844,7 +1844,7 @@ final class LiveTvTests: XCTestCase {
         XCTAssertEqual(readings["observed_rate"], "8.0 Mb/s")
         XCTAssertEqual(readings["stalls"], "3", "the access log's stalls are summed")
         XCTAssertEqual(readings["encoder"], "nvenc on media1")
-        XCTAssertEqual(readings["status"], "Active")
+        XCTAssertEqual(readings["status"], "Running", "the suite's job words, not the session phase")
         XCTAssertEqual(readings["session"], "lt-9")
         XCTAssertEqual(readings["device_audio"], "HDMI · 6 channels")
         XCTAssertEqual(info.method.kind, .transcode)
@@ -1876,6 +1876,45 @@ final class LiveTvTests: XCTestCase {
         }
         XCTAssertNotNil(sparse.absences["reception"])
         #endif
+    }
+
+    func testLiveTvBeforeItsFirstStatusClaimsNothing() {
+        let player = LiveTvPlayerFacts.from(events: [], behindEdgeSeconds: nil, bufferedSeconds: nil,
+                                            attachedAt: nil, asOf: Date(timeIntervalSince1970: 1_700_000_000))
+        let info = LiveTvPlaybackInfoSource(channel: channel, programmeTitle: nil, sessionId: "lt-1", status: nil,
+                                            delivery: nil, player: player, state: .playing, audioRoute: nil)
+        let snapshot = info.snapshot()
+        XCTAssertEqual(info.method.kind, .pending, "no plan yet is no Direct Stream")
+        XCTAssertEqual(info.method.label, "Waiting for the server")
+        XCTAssertEqual(snapshot.absences["reception"], .pending)
+        let document = PlaybackInfoModel.build(snapshot)
+        XCTAssertFalse(document.availability.contains { $0.id == "reception" },
+                       "no status yet says nothing about the tuner")
+        if let picture = document.groups(.picture).compactMap(\.comparison).first {
+            XCTAssertEqual(picture.provenance, .sourceOnly)
+            XCTAssertNil(picture.provenance.line)
+        }
+    }
+
+    func testLiveTvServerStateUsesTheJobWords() {
+        let player = LiveTvPlayerFacts.from(events: [], behindEdgeSeconds: nil, bufferedSeconds: nil,
+                                            attachedAt: nil, asOf: Date(timeIntervalSince1970: 1_700_000_000))
+        func state(_ phase: String) -> String? {
+            let status = LiveTvStatus(state: phase, channel: channel, ownerNodeId: "", encoder: "", outputHeight: 0,
+                                      signal: nil)
+            return LiveTvPlaybackInfoSource(channel: channel, programmeTitle: nil, sessionId: "lt-1", status: status,
+                                            delivery: nil, player: player, state: .playing, audioRoute: nil)
+                .reading("status")?.value
+        }
+        XCTAssertEqual(state("starting"), "Queued")
+        XCTAssertEqual(state("provisional"), "Running")
+        XCTAssertEqual(state("active"), "Running")
+        XCTAssertEqual(state("failed"), "Failed")
+        // A status with no signal data is the tuner's answer, and it is listed.
+        let status = LiveTvStatus(state: "active", channel: channel, ownerNodeId: "", encoder: "", outputHeight: 0, signal: nil)
+        let snapshot = LiveTvPlaybackInfoSource(channel: channel, programmeTitle: nil, sessionId: "lt-1", status: status,
+                                                delivery: nil, player: player, state: .playing, audioRoute: nil).snapshot()
+        XCTAssertEqual(snapshot.absences["reception"], .unsupported("this tuner reports no signal data"))
     }
 
     func testLiveTvOwnsThePlaybackAudioSessionForItsSeparatePlayer() async {

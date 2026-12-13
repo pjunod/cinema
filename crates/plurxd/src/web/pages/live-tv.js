@@ -1,7 +1,7 @@
 "use strict";
 // Live TV owns its own media element and capability. It never enters PLAYER,
 // file progress, playback-control, watched state, autoskip, or Trakt.
-const LIVE_TV={channels:[],serial:0,hls:null,timer:null,guideTimer:null,polling:false,lastChannel:null,hint:null,protocols:null,lineupRead:false,resumed:false,unplayedSince:null,lastPosition:0,starting:null,status:null,compatibility:null,compatibilityRetried:false};
+const LIVE_TV={channels:[],serial:0,tune:null,hls:null,timer:null,guideTimer:null,polling:false,lastChannel:null,hint:null,protocols:null,lineupRead:false,resumed:false,unplayedSince:null,lastPosition:0,starting:null,status:null,compatibility:null,compatibilityRetried:false};
 // What the DVR says about the guide on screen: the status (tuner slots), the
 // fortnight's schedule and this viewer's reminders. Read once per guide load
 // and again after every mutation — never polled, because nothing here changes
@@ -351,6 +351,9 @@ function liveTvSetMode(mode){
   host.hidden=false;
   if(mode==="slot") liveTvTrackSlot();
   liveTvPaint();
+  // Fullscreen, the page slot and the dock each hold the panel differently;
+  // an open panel follows the picture or it is left outside it, unseen.
+  updateLiveTvStats();
 }
 // Leaving the route no longer tears the stream down: it moves the picture into
 // a dock. Stopping stays explicit — the stop button here, on the overlay, or
@@ -524,7 +527,6 @@ function liveTvHasAttachedMedia(){
   const video=/** @type {HTMLVideoElement|null} */ (document.getElementById("live-tv-video"));
   return !!LIVE_TV_LEASE.current&&!!video&&!!(video.currentSrc||video.src);
 }
-const LIVE_TV_INFO_STARTED=new WeakMap();
 function liveTvPercent(value){
   return Number.isFinite(value)&&value>=0&&value<=100?`${Math.round(value)}%`:null;
 }
@@ -555,8 +557,10 @@ function liveTvPlaybackInfoReadings(){
   const sent=sessionId?playbackInfoSentStream(status?.sent_stream,{kind:"live_tv",id:sessionId}):null;
   const action=sent?.video?.action||plan?.video_action||null;
   const methodKind=action==="copy"?"R":action?"T":null;
-  if(!LIVE_TV_INFO_STARTED.has(current)) LIVE_TV_INFO_STARTED.set(current,performance.now());
-  const elapsed=(performance.now()-LIVE_TV_INFO_STARTED.get(current))/1000;
+  // Counted from the tune press (live-tv-controls.js), not from when this
+  // panel first looked; a session recovered without a press has no count.
+  const tune=LIVE_TV.tune&&LIVE_TV.tune.serial===LIVE_TV.serial?LIVE_TV.tune:null;
+  const elapsed=tune?Math.max(0,(performance.now()-tune.at)/1000):null;
   const started=v.readyState>=2||v.currentTime>0;
   const state=v.error||status?.state==="failed"?"failed":!started?"starting":v.ended?"ended":v.paused?"paused"
     :v.readyState<3?"buffering":"playing";
@@ -586,6 +590,11 @@ function liveTvPlaybackInfoReadings(){
   if(values.frames==null) unsupported.frames="Not exposed by this browser";
   if(LIVE_TV.hls?.bandwidthEstimate){ values.observed_rate=fmtMbps(LIVE_TV.hls.bandwidthEstimate); notes.observed_rate="Player estimate"; }
   if(level?.bitrate) values.stream_rate=fmtMbps(level.bitrate);
+  if(values.observed_rate==null) unsupported.observed_rate="The player has no estimate yet";
+  if(values.stream_rate==null) unsupported.stream_rate="The playing rendition declares no rate";
+  if(tune&&tune.startedIn!=null) values.started_in=`${(tune.startedIn/1000).toFixed(1)} s`;
+  else if(started) unsupported.started_in=tune?"The first frame came before the time was taken":"This session was resumed, so the tune time is unknown";
+  unsupported.stalls="This page does not count interruptions for Live TV";
   values.subtitles=selectedCaption?liveTvCaptionTrackLabel(selectedCaption.track,selectedCaption.index):"Off";
   if(selectedCaption) notes.subtitles="Text appears when this broadcast supplies cues";
   values.status=liveTvServerJob(status);
@@ -633,7 +642,10 @@ function liveTvStatsOpener(){
 function liveTvStatsMount(){
   const panel=document.getElementById("live-tv-stats"); if(!panel) return;
   const parent=liveTvStatsParent();
+  // Moving a node drops its focus; the viewer keeps their place in the panel.
+  const focused=panel.contains(document.activeElement)?/** @type {HTMLElement} */(document.activeElement):null;
   if(panel.parentElement!==parent) parent.append(panel);
+  if(focused&&focused.isConnected&&document.activeElement!==focused) focused.focus({preventScroll:true});
   panel.classList.toggle("pi-fixed",parent===document.body);
 }
 const PI_LIVE=createPlaybackInfoView({
@@ -1241,6 +1253,7 @@ function wireLiveTvStatsKeys(panel){
     if(event.key==="Escape"||event.key==="BrowserBack"||event.key==="GoBack"){
       event.preventDefault(); event.stopPropagation(); playbackInfoClose(PI_LIVE); return;
     }
+    // A sheet keeps Tab inside; Tab walks out of the docked panel.
     if(event.key==="Tab"){ piCycleTab(panel,event); event.stopPropagation(); return; }
     const step=event.key==="ArrowDown"||event.key==="ArrowRight"?1:event.key==="ArrowUp"||event.key==="ArrowLeft"?-1:0;
     if(step){
@@ -1255,7 +1268,12 @@ function wireLiveTvStatsKeys(panel){
   });
 }
 function liveTvKeydown(event){
-  if(document.getElementById("live-tv-stats")) return;
+  // Keys inside the panel are its own. A sheet covers the controls and keeps
+  // them; beside a docked panel the hotkeys and arrows work, and Escape
+  // closes the panel before it leaves the picture.
+  const stats=document.getElementById("live-tv-stats");
+  if(stats&&(stats.getAttribute("aria-modal")==="true"||stats.contains(/** @type {Node} */(event.target)))) return;
+  if(stats&&event.key==="Escape"&&PI_LIVE.open){ event.preventDefault(); playbackInfoClose(PI_LIVE); return; }
   const state=liveTvInputState();
   if(state===null) return;
   LIVE_TV.controlsInput="keyboard";

@@ -860,6 +860,9 @@ struct SourceSummary: Codable {
     var hdrFormat: String?
     var bitrate: Int?
     var durationMs: Int?
+    /// The Dolby Vision profile from the configuration record (`dv_profile`);
+    /// absent for a non-DV file and before the server's backfill reached it.
+    var dvProfile: Int? = nil
 }
 
 struct AudioTrack: Codable, Identifiable {
