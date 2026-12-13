@@ -1875,6 +1875,8 @@ struct PlaybackSessionStatus: Codable {
     var productionAheadSeconds: Int?
     var productionTargetSeconds: Int?
     var producerState: String?
+    /// VOD arm: the session holds an admitted place in the title store (docs/API.md §9.5).
+    var admitted: Bool?
     var aheadSeconds: Int?
     var aheadBytes: Int?
     var holdReason: String?

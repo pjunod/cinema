@@ -10,6 +10,30 @@ extension DeliveredAudio {
     }
 }
 
+/// Whether each HLS session plays a finished conversion (design §2.7): a
+/// whole-file (VOD) encode is a cached transcode only when its session's
+/// first status answer is already a finished, admitted encode. VOD says how
+/// the server encodes, not that it has finished. Decided once per session id
+/// and kept across a new session, so a transcode that finishes while it plays
+/// stays a transcode, a session reads as one before its first answer, and a
+/// rolled-back predecessor keeps its own decision. The web and Android decide
+/// the same way.
+struct CachedTranscodeDecisions: Equatable {
+    private var finishedAtFirstAnswer: [String: Bool] = [:]
+
+    /// The server answered for `session`: only its first answer decides.
+    mutating func answered(session: String, status: PlaybackSessionStatus) {
+        guard finishedAtFirstAnswer[session] == nil else { return }
+        finishedAtFirstAnswer[session] = status.producerState == "complete" && status.admitted == true
+    }
+
+    /// A whole-file encode whose session's first answer was finished and admitted.
+    func isCached(session: String?, isVOD: Bool) -> Bool {
+        guard isVOD, let session else { return false }
+        return finishedAtFirstAnswer[session] == true
+    }
+}
+
 /// The HLS status poll as the Playback info panel sees it (design §2.7). A
 /// failed poll keeps the last sample for this session, now stale, so the
 /// panel can show it with its age and say the request failed; a success
@@ -61,7 +85,7 @@ struct PlayerPlaybackInfoSource {
         case .directPlay: return .directPlay
         case .directStream: return .directStream
         // `classify` never answers pending: the player always has a verdict.
-        case .transcode, .pending: return controller.isVOD ? .cachedTranscode : .transcode
+        case .transcode, .pending: return controller.isCachedTranscode ? .cachedTranscode : .transcode
         }
     }
 
