@@ -232,9 +232,11 @@ class RouteMonitor:
         self._run_once = run
         self._proc = None
         self._thread = None
+        self._stopping = threading.Event()
 
     def start(self):
         """Read the route now, then follow it. False when it cannot be followed."""
+        self._stopping.clear()
         self.current = read_route(self._pw_dump, self._run_once)
         try:
             self._proc = self._popen([self._pw_dump, "--monitor", "--no-colors"],
@@ -273,12 +275,18 @@ class RouteMonitor:
         try:
             for update in _frames(self._proc.stdout):
                 for obj in update if isinstance(update, list) else [update]:
+                    if self._stopping.is_set():
+                        return
                     if not isinstance(obj, dict) or "id" not in obj:
                         continue
                     if obj.get("info") is None and "metadata" not in obj:
                         state.pop(obj["id"], None)
                     else:
                         state[obj["id"]] = self._update(state.get(obj["id"]), obj)
+                # stop() can race a one-shot snapshot. Discard its result
+                # and any remaining events buffered by the monitor.
+                if self._stopping.is_set():
+                    return
                 self._publish(route_from_dump(list(state.values())))
         except (OSError, ValueError, AttributeError, TypeError):
             # The last route is no longer trustworthy if monitoring fails.
@@ -287,6 +295,7 @@ class RouteMonitor:
             self._publish(NO_ROUTE)
 
     def stop(self):
+        self._stopping.set()
         if self._proc is not None and self._proc.poll() is None:
             self._proc.terminate()
             try:

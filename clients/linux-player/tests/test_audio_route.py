@@ -3,6 +3,7 @@
 import io
 import json
 import subprocess
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -134,6 +135,36 @@ class RouteReading(unittest.TestCase):
         self.assertEqual(decode.call_count, len(frames))
         self.assertEqual(seen, [RECEIVER, NO_ROUTE])
 
+    def test_monitor_stop_discards_inflight_snapshot_and_queued_updates(self):
+        initial = [metadata("hdmi"), sink(6, "hdmi", [RAW_8, IEC]), sink(5, "speakers", [RAW_2])]
+        delta = {"id": 1, "metadata": []}
+        frames = [initial, [delta, delta], delta]
+        proc = Mock(stdout=io.StringIO("".join(json.dumps(frame) for frame in frames)))
+        proc.poll.return_value = None
+        reading = threading.Event()
+        released = threading.Event()
+        proc.terminate.side_effect = released.set
+
+        def snapshot(*args, **kwargs):
+            reading.set()
+            if not released.wait(3):
+                raise subprocess.TimeoutExpired("pw-dump", 3)
+            return subprocess.CompletedProcess([], 0, json.dumps([metadata("speakers")]), "")
+
+        seen = []
+        read = Mock(side_effect=snapshot)
+        monitor = RouteMonitor(seen.append, run=read)
+        monitor._proc = proc
+        monitor._thread = threading.Thread(target=monitor._run)
+        monitor._thread.start()
+        try:
+            self.assertTrue(reading.wait(3))
+        finally:
+            monitor.stop()
+        self.assertFalse(monitor._thread.is_alive())
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(seen, [RECEIVER, NO_ROUTE])
+
     def test_monitor_reports_each_change_once(self):
         frames = [[metadata("speakers"), sink(5, "speakers", [RAW_2]), sink(6, "hdmi", [RAW_8, IEC])],
                   [{"id": 5, "type": "PipeWire:Interface:Node", "info": {"params": {"EnumFormat": [RAW_2]}}}],
@@ -150,6 +181,7 @@ class RouteReading(unittest.TestCase):
         once = lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "")  # noqa: E731
         monitor = RouteMonitor(seen.append, popen=lambda *a, **k: Proc(), run=once)
         self.assertTrue(monitor.start())
+        monitor._thread.join(timeout=3)
         monitor.stop()
         self.assertEqual(seen, [SPEAKERS, RECEIVER, NO_ROUTE])
         self.assertIs(monitor.current, NO_ROUTE)
