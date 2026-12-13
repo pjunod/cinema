@@ -13,3 +13,11 @@ source = "clients/linux-player/plurx_player/title_controls.py"
 source_anchor = 'elif p.mode == "direct" and self.editions:'
 test = "clients/linux-player/tests/test_cinema_controls.py"
 test_anchor = "def test_title_missing_edition_list_cannot_alias_cut_zero_during_refresh(self):"
+
+[[fixes]]
+id = "linux-player.active-edition"
+commits = ["bf4a086d311ec8be19a5a6da9e66887add997d9f"]
+source = "clients/linux-player/plurx_player/title_controls.py"
+source_anchor = 'edition = self.player.mpv.get("current-edition")'
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_title_auto_edition_uses_active_cut_and_resets_before_next(self):"
