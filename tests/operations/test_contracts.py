@@ -254,7 +254,7 @@ class OperationsContractCase(unittest.TestCase):
             self.assertEqual(list(Path(temporary).iterdir()), [])
 
     def test_decoder_artifact_hash_opens_once_and_enforces_the_stream_ceiling(self):
-        source = read("crates/plurxd/src/decoder_health.rs")
+        source = read("crates/plurxd-media/src/decoder_health.rs")
         digest = source.split("async fn file_digest", 1)[1].split(
             "async fn run", 1
         )[0]
@@ -286,7 +286,7 @@ class OperationsContractCase(unittest.TestCase):
         self.assertEqual(checkout_count, credential_drop_count)
 
     def test_live_tv_ffmpeg_clears_inherited_environment(self):
-        live_tv = read("crates/plurxd/src/live_tv.rs")
+        live_tv = read("crates/plurxd-media-core/src/live_tv.rs")
         command = live_tv.split("fn live_ffmpeg_command(", 1)[1].split(
             "fn live_probe_args", 1
         )[0]
@@ -1489,7 +1489,8 @@ assert.equal(context.ACT_TIMER, null);
             "SOURCE_DATE_EPOCH=${{ needs.resolve.outputs.source_date_epoch }}", release
         )
 
-        build_rs = read("crates/plurxd/build.rs")
+        # The source date is stamped by the build stamp crate split out of plurxd.
+        build_rs = read("crates/plurxd-version/build.rs")
         self.assertIn("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH", build_rs)
         self.assertIn('std::env::var("SOURCE_DATE_EPOCH")', build_rs)
 
@@ -2505,6 +2506,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("timeout-minutes: 240", measure)
         self.assertIn("needs.scope.outputs.measure_coverage == 'true'", measure)
         self.assertIn("scripts/unit-coverage --qualification", measure)
+        # Coverage selects the cache on the host before launching the pinned image.
+        self.assertLess(measure.index("rust-toolchain@"), measure.index("uses: ./.github/actions/cargo-cache"))
         self.assertIn('lane: coverage', measure)
         image_digest = re.search(r"plurx-ci@sha256:[0-9a-f]{64}", jobs["check"])[0]
         self.assertIn(image_digest, measure)
@@ -3348,16 +3351,6 @@ assert.equal(context.ACT_TIMER, null);
             "slow_public_probe_cannot_discard_completed_private_transport",
             "identity_mismatch_discards_peer_local_state",
             "public_transport_fallback_requires_matching_observer_identity",
-            "unresolved_exact_release_keeps_admissions_fenced_past_the_lease_deadline",
-            "restart_cancellation_cannot_clear_a_maintenance_owned_fence",
-            "delayed_same_owner_cleanup_cannot_clear_a_successor_generation",
-            "overlapping_cleanup_tokens_are_resolved_independently",
-            "confirmed_release_resolves_latch_but_preserves_timed_fence",
-            "confirmed_current_restart_cancel_resolves_a_preexisting_exact_latch",
-            "confirmed_current_restart_cancel_resolves_an_expired_exact_latch",
-            "confirmed_maintenance_exit_resolves_an_expired_exact_latch",
-            "confirmed_maintenance_exit_preserves_a_restart_owned_latch",
-            "stuck_restart_admission_cannot_outlive_the_exact_fence",
             "mutation_preflight_ages_local_transport_across_peer_collection",
             "restart_preparation_claims_and_releases_the_replicated_outage_slot",
             "cancelled_waiter_keeps_the_serialized_operation_gate_with_its_owner",
@@ -3378,11 +3371,27 @@ assert.equal(context.ACT_TIMER, null);
             "stuck_automatic_activation_does_not_block_membership_refresh_or_shutdown",
             "automatic_activation_checks_the_permanent_marker_before_taking_the_gate",
         )
-        for test_name in daemon_transport_tests:
+        serving_fence_tests = (
+            "unresolved_exact_release_keeps_admissions_fenced_past_the_lease_deadline",
+            "restart_cancellation_cannot_clear_a_maintenance_owned_fence",
+            "delayed_same_owner_cleanup_cannot_clear_a_successor_generation",
+            "overlapping_cleanup_tokens_are_resolved_independently",
+            "confirmed_release_resolves_latch_but_preserves_timed_fence",
+            "confirmed_current_restart_cancel_resolves_a_preexisting_exact_latch",
+            "confirmed_current_restart_cancel_resolves_an_expired_exact_latch",
+            "confirmed_maintenance_exit_resolves_an_expired_exact_latch",
+            "confirmed_maintenance_exit_preserves_a_restart_owned_latch",
+            "stuck_restart_admission_cannot_outlive_the_exact_fence",
+        )
+        for test_name in daemon_transport_tests + serving_fence_tests:
             matching = [command for command in wal_commands if test_name in command]
             self.assertEqual(len(matching), 1, test_name)
             command = matching[0]
-            self.assertIn("cargo test --locked -p plurxd --bin plurxd", command)
+            if test_name in serving_fence_tests:
+                self.assertIn("cargo test --locked -p plurxd-cluster --lib", command)
+                self.assertIn(f"serving_fence::tests::{test_name}", command)
+            else:
+                self.assertIn("cargo test --locked -p plurxd-http --lib", command)
             self.assertIn("-- --exact", command)
 
         core_snapshot_tests = (
@@ -6377,6 +6386,10 @@ assert.equal(context.ACT_TIMER, null);
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         checked = set()
         for name, block in jobs.items():
+            # Only job containers execute native dependency actions. The coverage
+            # host passes the same image to scripts/unit-coverage instead.
+            if not re.search(r"(?m)^    container:", block):
+                continue
             if "/noirr/plurx-ci@sha256:" not in block:
                 continue
             # The image is also the environment of the general lane's policy,

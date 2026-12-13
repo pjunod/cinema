@@ -1116,6 +1116,186 @@ class VerdictTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
+    def test_merge_base_filter_matches_a_renamed_binary_under_either_id(self):
+        # Split S0 renamed the daemon harness `plurxd::bin/plurxd` -> `plurxd`.
+        # nextest rejects a binary_id matching nothing, so an exact head id
+        # cannot run at a merge-base from before (or after) the rename.
+        self.assertEqual(ru.either_binary("plurxd"), r"binary_id(/^(?:plurxd|plurxd::bin\/plurxd)$/)")
+        self.assertEqual(ru.either_binary("plurx-core"), "binary_id(=plurx-core)")
+        pattern = re.compile(r"\^\(\?:(.*)\)\$").search(ru.either_binary("plurxd")).group(1).replace("\\/", "/")
+        for binary in ("plurxd", "plurxd::bin/plurxd"):
+            self.assertRegex(binary, "^(?:" + pattern + ")$")
+        for binary in ("plurxd::sharing_daemon_restart", "plurxd::bin/plurxd2", "xplurxd"):
+            self.assertNotRegex(binary, "^(?:" + pattern + ")$")
+        # Head-side planning stays exact.
+        self.assertEqual(ru.filter_expressions(["plurxd a::b"], {}), ["binary_id(=plurxd) & (test(=a::b))"])
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd": ["plurxd a::b"], "plurx-core": ["plurx-core c::d"]}}))
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures)]), 0)
+            self.assertEqual(out.getvalue().splitlines(), [
+                r"binary_id(=plurx-core) & (test(=c::d)) | "
+                r"binary_id(/^(?:plurxd|plurxd::bin\/plurxd)$/) & (test(=a::b))"])
+
+    def test_classification_reads_a_pre_rename_merge_base_under_the_head_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd": ["plurxd t::old", "plurxd t::new"]}}))
+            output = Path(directory, "merge-base.log")
+            output.write_text("        FAIL [   0.010s] plurxd::bin/plurxd t::old\n"
+                              "        PASS [   0.010s] plurxd::bin/plurxd t::new\n")
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                status = ru.main(["classify", "--failures", str(failures), "--log", str(output)])
+                result = json.loads(Path("target/rust-units/classification.json").read_text())
+            finally:
+                os.chdir(previous)
+            self.assertEqual(status, 1)
+            self.assertEqual(result["pre_existing"], {"plurxd": ["plurxd t::old"]})
+            self.assertEqual(result["new"], {"plurxd": ["plurxd t::new"]})
+
+    @staticmethod
+    def base_listing(directory, binaries):
+        path = Path(directory, "merge-base-listing.json")
+        path.write_text(json.dumps({"rust-suites": {b: {"testcases": {}} for b in binaries}}))
+        return path
+
+    def test_merge_base_filter_leaves_out_binaries_the_merge_base_does_not_build(self):
+        # A crate new at head (S1b's plurxd-base) has no merge-base binary;
+        # one such filter makes nextest reject the whole invocation (exit 94).
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd": ["plurxd a::b"], "plurx-core": ["plurx-core c::d"],
+                "plurxd-base": ["plurxd-base e::f"]}}))
+            listing = self.base_listing(directory, ["plurx-core", "plurxd::bin/plurxd", "plurxd::sharing"])
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                          "--base-listing", str(listing)]), 0)
+            self.assertEqual(out.getvalue().splitlines(), [
+                "binary_id(=plurx-core) & (test(=c::d)) | binary_id(=plurxd::bin/plurxd) & (test(=a::b))"])
+            # After the rename the merge-base has the new id itself.
+            listing = self.base_listing(directory, ["plurxd"])
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                ru.main(["baseline-filter", "--failures", str(failures), "--base-listing", str(listing)])
+            self.assertEqual(out.getvalue().splitlines(), ["binary_id(=plurxd) & (test(=a::b))"])
+            # Nothing the merge-base builds: no filter, so the step runs nothing.
+            listing = self.base_listing(directory, ["unrelated"])
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                          "--base-listing", str(listing)]), 0)
+            self.assertEqual(out.getvalue(), "")
+
+    def test_merge_base_listing_must_be_readable_and_name_binaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40,
+                                            "failures": {"plurxd": ["plurxd a::b"]}}))
+            listing = Path(directory, "merge-base-listing.json")
+            for content, message in (("{not json", "unreadable"),
+                                     (json.dumps({"rust-suites": {}}), "names no test binaries"),
+                                     (json.dumps({"suites": {}}), "rust-suites object")):
+                with self.subTest(content=content):
+                    listing.write_text(content)
+                    with mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                            mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                        self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                                  "--base-listing", str(listing)]), 1)
+                    self.assertIn(message, err.getvalue())
+                    self.assertEqual(out.getvalue(), "")
+
+    def test_partial_http_move_resolves_each_failure_by_qualified_base_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            moved = "startup_tests::cold_start"
+            retained = "tests::runtime_owner"
+            unmapped = "http::tests::added"
+            existing = "http::tests::existing"
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd": [f"plurxd {retained}"],
+                "plurxd-http": [f"plurxd-http {case}" for case in (moved, unmapped, existing)],
+            }}))
+            listing = Path(directory, "merge-base-listing.json")
+            listing.write_text(json.dumps({"rust-suites": {
+                "plurxd": {"testcases": {case: {"ignored": False} for case in (moved, retained)}},
+                "plurxd-http": {"testcases": {existing: {"ignored": False}}},
+            }}))
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                          "--base-listing", str(listing)]), 0)
+            self.assertEqual(out.getvalue().splitlines(), [
+                f"binary_id(=plurxd) & (test(={moved}) | test(={retained})) | "
+                f"binary_id(=plurxd-http) & (test(={existing}))",
+            ])
+            log = Path(directory, "merge-base.log")
+            log.write_text(f"        FAIL [   0.010s] plurxd {moved}\n"
+                           f"        PASS [   0.010s] plurxd {retained}\n"
+                           f"        FAIL [   0.010s] plurxd-http {existing}\n")
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                self.assertEqual(ru.main(["classify", "--failures", str(failures), "--log", str(log),
+                                          "--base-listing", str(listing)]), 1)
+                classified = json.loads(Path("target/rust-units/classification.json").read_text())
+            finally:
+                os.chdir(previous)
+            self.assertCountEqual(classified["pre_existing"]["plurxd-http"],
+                                  [f"plurxd-http {moved}", f"plurxd-http {existing}"])
+            self.assertEqual(classified["new"], {
+                "plurxd": [f"plurxd {retained}"], "plurxd-http": [f"plurxd-http {unmapped}"],
+            })
+
+    def test_the_merge_base_step_fails_when_the_filter_command_fails(self):
+        step = Path(".forgejo/workflows/rust-units.yml").read_text()
+        self.assertNotIn("mapfile -t filters < <(", step)
+        self.assertIn('> "$RUST_UNITS_TOOLS/merge-base-filters.txt"', step)
+        self.assertIn('if [ "${#args[@]}" -eq 0 ]; then', step)
+
+    def test_classification_names_a_binary_new_at_head(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd-base": ["plurxd-base e::f"], "plurxd": ["plurxd a::b"]}}))
+            output = Path(directory, "merge-base.log")
+            output.write_text("        FAIL [   0.010s] plurxd::bin/plurxd a::b\n")
+            listing = self.base_listing(directory, ["plurxd::bin/plurxd"])
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                with mock.patch.object(ru, "summarize") as summary:
+                    status = ru.main(["classify", "--failures", str(failures), "--log", str(output),
+                                      "--base-listing", str(listing)])
+                result = json.loads(Path("target/rust-units/classification.json").read_text())
+            finally:
+                os.chdir(previous)
+            self.assertEqual(status, 1)
+            self.assertEqual(result["pre_existing"], {"plurxd": ["plurxd a::b"]})
+            self.assertEqual(result["new"], {"plurxd-base": ["plurxd-base e::f"]})
+            self.assertIn("- NEW failure (`plurxd-base`, new at head: its test binary is absent at the merge-base):"
+                          " `plurxd-base e::f`", summary.call_args.args[0])
+
+    def test_classification_refuses_a_test_logged_under_both_binary_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40,
+                                            "failures": {"plurxd": ["plurxd a::b"]}}))
+            output = Path(directory, "merge-base.log")
+            output.write_text("        FAIL [   0.010s] plurxd::bin/plurxd a::b\n"
+                              "        PASS [   0.010s] plurxd a::b\n")
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(ru.main(["classify", "--failures", str(failures), "--log", str(output)]), 1)
+                self.assertIn("under both its old and new binary id", err.getvalue())
+                self.assertFalse(Path("target/rust-units/classification.json").exists())
+            finally:
+                os.chdir(previous)
+
     def test_log_status_lines_parse_with_timestamps_and_counters(self):
         log = ("2026-11-12T10:00:00.1234567Z         PASS [   0.012s] plurxd::bin/plurxd a::b\n"
                "2026-11-12T10:00:00.1234567Z         FAIL [   1.500s] (3/9) plurx-core c::d\n"
@@ -1307,6 +1487,91 @@ class RepositoryContractTests(unittest.TestCase):
         cls.keys = ru.Keys(ru.Tree("HEAD", ROOT), cls.config)
         cls.workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
 
+    def test_daemon_edits_only_invalidate_dependents_and_source_guards(self):
+        keys = self.keys
+        baseline = {name: (keys.key(name, False), keys.key(name)) for name in keys.units}
+        for path, expected in [
+            ("crates/plurxd-app/src/watched.rs", {"plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-playback/src/playback_control.rs", {"plurxd-playback", "plurxd-app", "plurxd-media-core", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd-admission", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/decoder_health.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/media_tools.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-catalog-http/src/reading.rs", {"plurxd-catalog-http", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-catalog-http/src/items.rs", {"plurxd-catalog-http", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-catalog-http/src/libraries.rs", {"plurxd-catalog-http", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_models.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_ranges.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/playlist_text.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/hls_codecs.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_names.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/pipeprobe.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/pipeprobe/signal.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-admission/src/background_jobs.rs", {"plurxd-admission", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd/src/resource_runtime.rs", {"plurxd"}),
+            ("crates/plurxd-http/src/background_jobs/daemon_tests.rs", {"plurxd-http", "plurxd"}),
+            ("crates/plurxd-http/src/http/mod.rs", {"plurxd-http", "plurxd"}),
+            ("crates/plurxd-media-core/src/media_sessions.rs", {"plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media-core/src/dv_runtime.rs", {"plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-http/src/http/hls/create.rs", {"plurxd-http", "plurxd"}),
+        ]:
+            with self.subTest(path=path):
+                entries = keys.tree.entries
+                mode, oid = entries[path]
+                try:
+                    entries[path] = mode, "0" * len(oid)
+                    full = {n for n in keys.units if keys.key(n, False) != baseline[n][0]}
+                    due = {n for n in keys.units if keys.key(n) != baseline[n][1]}
+                    self.assertEqual(full, expected)
+                    self.assertEqual(due - full, {"plurx-core", "plurxd-base", "plurxd-http", "plurxd-media-core"} - full)
+                finally:
+                    entries[path] = mode, oid
+
+    def test_media_source_guards_follow_cross_crate_edits_at_run_time(self):
+        keys = self.keys
+        self.assertIn("crates/plurxd-media-core/src/dv_runtime.rs", keys.dynamic_inputs("plurx-core"))
+        self.assertIn("transcode::dv_processing::display_target::tests::"
+                      "reconstructed_master_keeps_mastering_and_omits_base_layer_light_levels",
+                      keys.dynamic_tests("plurx-core"))
+        self.assertIn("crates/plurxd-http/src/http/mod.rs", keys.dynamic_inputs("plurxd-media-core"))
+        due = keys.dynamic_tests("plurxd-media-core")
+        # The HTTP package hosts the route census and depends on the media core.
+        http = keys.inputs("plurxd-http")
+        self.assertIn("tests/support/media_session_route_read_guard.rs", http)
+        self.assertIn("crates/plurxd-http/src/http/mod.rs", http)
+        self.assertIn("crates/plurxd-media-core/src/media_sessions.rs", http)
+        self.assertIn("transcode::tests::every_vod_refusal_code_is_classified", due)
+
+    def test_decoder_contract_is_compiled_into_media_http_and_the_daemon(self):
+        path = "tests/playback/decoder-health/diagnostic-contracts.toml"
+        keys = self.keys
+        self.assertIn(path, keys.tree.entries)
+        self.assertEqual({name for name in keys.units if path in keys.inputs(name, False)},
+                         {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"})
+        self.assertIn(path, keys.dynamic_inputs("plurx-core"))
+        self.assertIn("transcode::tests::shipped_ffmpeg_deinterlace_fixture_matrix",
+                      keys.dynamic_tests("plurx-core"))
+
+    def test_tray_edit_keeps_both_http_cluster_checks(self):
+        path = "crates/plurx-tray/src/core.rs"
+        self.assertNotIn(path, self.keys.inputs("plurxd-http", False))
+        self.assertIn(path, self.keys.dynamic_inputs("plurxd-http"))
+        due = self.keys.dynamic_tests("plurxd-http")
+        self.assertIn("cluster_census::reach_arounds_match_the_pinned_census", due)
+        self.assertIn("cluster_census::every_dependency_source_parses", due)
+
+    def test_sql_censuses_cover_each_source_root_and_both_tables(self):
+        site, = [s for s in self.config.dynamic if s["function"] == "sql_source_roots"]
+        self.assertEqual(site["crate"], "plurx-core")
+        source = (ROOT / site["file"]).read_text().split("fn sql_source_roots()", 1)[1].split(".into_iter()", 1)[0]
+        roots = re.findall(r'"(plurx[a-z-]+)"', source)
+        self.assertIn("plurxd-playback", roots)
+        self.assertEqual(sorted(site["reads"]), sorted(f"crates/{name}/src/**" for name in roots))
+        for table in ("settings", "files"):
+            for test in (f"{table}_trigger_tables_name_every_trigger_that_writes_{table}",
+                         f"every_{table}_writer_is_floored_or_writes_no_replicated_row"):
+                self.assertIn("store::applied_view::tests::" + test, site["tests"])
+
     def test_every_run_time_workspace_walk_is_declared(self):
         undeclared, stale = ru.dynamic_site_drift(self.keys)
         self.assertEqual(undeclared, [], "declare what these read in validation/rust-unit-inputs.toml")
@@ -1319,7 +1584,7 @@ class RepositoryContractTests(unittest.TestCase):
     def test_serial_ignored_tests_are_the_ones_make_unit_runs(self):
         makefile = (ROOT / "Makefile").read_text()
         recipe = makefile.split("\nvodencode-restart-check:", 1)[1].split("\n\n", 1)[0]
-        self.assertEqual(sorted(self.config.serial_ignored["plurxd"]),
+        self.assertEqual(sorted(self.config.serial_ignored["plurxd-media-core"]),
                          sorted(re.findall(r"(vodserve::tests::\w+)", recipe)))
 
     def test_one_pinned_nextest_version(self):
@@ -1485,7 +1750,7 @@ class TestDiskTests(unittest.TestCase):
              0, 0, 0, 0, 255))
 
     def test_the_floor_is_the_playback_caches_own(self):
-        source = (ROOT / "crates/plurxd/src/playback_cache.rs").read_text()
+        source = (ROOT / "crates/plurxd-media/src/playback_cache.rs").read_text()
         self.assertIn("const GIB: u64 = 1024 * 1024 * 1024;", source)
         self.assertIn("GIB.max(self.total / 50)", source)
         self.assertEqual(ru.CACHE_FLOOR_MIN_BYTES, 1024 ** 3)

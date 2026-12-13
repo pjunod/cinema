@@ -1235,7 +1235,11 @@ mod tests {
         );
         // The runtime has no title-wide proof of identity reshaping, so it
         // never claims one.
-        let runtime = include_str!("../../../../plurxd/src/dv_runtime.rs");
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace crates");
+        let runtime = std::fs::read_to_string(crates.join("plurxd-media-core/src/dv_runtime.rs"))
+            .expect("read the media runtime");
         assert!(runtime.contains(".for_processed(self.mode, false)"));
         assert!(!runtime.contains(".for_processed(self.mode, true)"));
     }

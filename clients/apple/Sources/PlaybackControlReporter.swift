@@ -511,7 +511,7 @@ struct EffectiveSelection: Codable, Equatable {
     static let dynamicRanges = ["dolby_vision", "hdr10", "hlg", "sdr"]
 
     /// The mirror of `EffectiveSelection::is_valid` in
-    /// `crates/plurxd/src/playback_control.rs`. Height starts at zero because
+    /// `crates/plurxd-playback/src/playback_control.rs`. Height starts at zero because
     /// zero is what a source delivery reports.
     var isValid: Bool {
         let offset = PlaybackControl.maximumAudioOffsetMs
