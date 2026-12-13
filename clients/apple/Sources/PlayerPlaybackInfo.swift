@@ -223,10 +223,8 @@ struct PlayerPlaybackInfoSource {
             guard let raw = controller.decision?.delivery?.url ?? controller.decision?.playUrl else { return nil }
             return PlaybackInfoReading(value: raw.removingPercentEncoding ?? raw)
         case "av_offset":
-            // An offset the server did not report is unknown, never zero (§2.7).
-            guard let decision = controller.decision, let applied = decision.audioOffsetMs else { return nil }
-            let note = decision.declaredOffsetMs.flatMap { $0 != applied ? "Container declared \($0) ms" : nil }
-            return PlaybackInfoReading(value: "\(applied) ms", note: note)
+            return Self.avOffsetReading(applied: controller.decision?.audioOffsetMs,
+                                        declared: controller.decision?.declaredOffsetMs)
         case "decode_resolution":
             let size = controller.presentationSize
             return PlaybackInfoFormat.resolution(Int(size.width), Int(size.height)).map { PlaybackInfoReading(value: $0) }
@@ -399,6 +397,13 @@ struct PlayerPlaybackInfoSource {
     }
 
     // MARK: - Shared values
+
+    /// An offset the server did not report is unknown, never zero (§2.7).
+    static func avOffsetReading(applied: Int?, declared: Int?) -> PlaybackInfoReading? {
+        guard let applied else { return nil }
+        let note = declared.flatMap { $0 != applied ? "Container declared \($0) ms" : nil }
+        return PlaybackInfoReading(value: "\(applied) ms", note: note)
+    }
 
     /// A surface fault now, or one recorded earlier in this playback.
     private var surfaceEventSeen: Bool {

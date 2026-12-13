@@ -36,6 +36,37 @@ enum PlaybackInfoPager {
         return current[min(position, current.count - 1)]
     }
 
+    /// The new focus target when the visible groups change, or nil to leave
+    /// it: a target already on the new screen was chosen on purpose (paging
+    /// with Up and Down, or a new page's first group) and is never replaced.
+    static func retarget(_ target: String?, previous: [String], current: [String]) -> String? {
+        if let target, current.contains(target) { return nil }
+        return refocus(target, previous: previous, current: current)
+    }
+
+    /// A new page's focus: the group the topic named, else its first group.
+    static func firstFocus(_ groups: [PlaybackInfoGroup], preferring title: String?) -> String? {
+        groups.first { $0.title == title }?.id ?? groups.first?.id
+    }
+
+    /// Up or Down on a topic page: the next group on this screen, else the
+    /// first group of the next screen (Down) or the last of the previous one
+    /// (Up). Nil at either end.
+    static func vertical(down: Bool, screen: Int, screens: [[String]], focused: String?) -> (screen: Int, target: String?)? {
+        guard !screens.isEmpty else { return nil }
+        let index = max(0, min(screen, screens.count - 1))
+        let visible = screens[index]
+        let position = visible.firstIndex { $0 == focused } ?? 0
+        if down {
+            if position + 1 < visible.count { return (index, visible[position + 1]) }
+            if index + 1 < screens.count { return (index + 1, screens[index + 1].first) }
+        } else {
+            if position > 0 { return (index, visible[position - 1]) }
+            if index > 0 { return (index - 1, screens[index - 1].last) }
+        }
+        return nil
+    }
+
     static func height(_ group: PlaybackInfoGroup) -> CGFloat {
         var total: CGFloat = group.title == nil ? 0 : groupTitle
         if let comparison = group.comparison {
@@ -211,8 +242,7 @@ struct PlaybackInfoTelevisionPanel: View {
         .onAppear { focusFirst(of: visible, preferring: navigation.group) }
         // A group that disappears or is split again must not take focus with it.
         .onChange(of: visible.map(\.id)) { previous, current in
-            guard let target = PlaybackInfoPager.refocus(focusedGroup ?? focusTarget, previous: previous, current: current),
-                  target != focusTarget || focusedGroup != target else { return }
+            guard let target = PlaybackInfoPager.retarget(focusTarget, previous: previous, current: current) else { return }
             setFocus(target)
         }
         .onChange(of: navigation.page) { _, _ in
@@ -223,35 +253,26 @@ struct PlaybackInfoTelevisionPanel: View {
     }
 
     private func focusFirst(of groups: [PlaybackInfoGroup], preferring title: String?) {
-        let target = groups.first { $0.title == title }?.id ?? groups.first?.id
+        let target = PlaybackInfoPager.firstFocus(groups, preferring: title)
         focusTarget = target
         Task { @MainActor in await Task.yield(); focusedGroup = target }
     }
 
     private func move(_ direction: MoveCommandDirection, screens: [[PlaybackInfoGroup]]) {
-        let index = max(0, min(screen, screens.count - 1))
-        let visible = screens[index]
-        let position = visible.firstIndex { $0.id == focusedGroup } ?? 0
         switch direction {
         case .left, .right:
             let next = PlaybackInfoPager.step(navigation.page, by: direction == .left ? -1 : 1, pages: document.pages)
             guard next != navigation.page else { return }
             navigation = PlaybackInfoNavigation(page: next, returnTopic: navigation.returnTopic)
             screen = 0
-        case .down:
-            if position + 1 < visible.count {
-                setFocus(visible[position + 1].id)
-            } else if index + 1 < screens.count {
-                screen = index + 1
-                setFocus(screens[index + 1].first?.id)
-            }
-        case .up:
-            if position > 0 {
-                setFocus(visible[position - 1].id)
-            } else if index > 0 {
-                screen = index - 1
-                setFocus(screens[index - 1].last?.id)
-            }
+        case .down, .up:
+            guard let next = PlaybackInfoPager.vertical(down: direction == .down, screen: screen,
+                                                        screens: screens.map { $0.map(\.id) },
+                                                        focused: focusedGroup ?? focusTarget) else { return }
+            // Target first, so the id-list change the new screen causes finds
+            // it already on screen and leaves it.
+            setFocus(next.target)
+            screen = next.screen
         @unknown default:
             break
         }

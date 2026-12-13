@@ -584,13 +584,12 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertNil(source.reading("surface_class"))
     }
 
-    func testTheWaitingLineIsSpoken() {
+    func testTheWaitingLineIsSpoken() throws {
         var snap = snapshot(.transcode, state: .starting(elapsedSeconds: 3, awaiting: nil))
         snap.readings = [:]
         let document = PlaybackInfoModel.build(snap)
-        if let waiting = document.waiting {
-            XCTAssertTrue(PlaybackInfoSpeech.methodPhrase(document).contains(waiting))
-        }
+        let waiting = try XCTUnwrap(document.waiting, "a starting session has a waiting line")
+        XCTAssertTrue(PlaybackInfoSpeech.methodPhrase(document).contains(waiting))
         let other = PlaybackInfoModel.build(snapshot(.transcode))
         XCTAssertTrue(PlaybackInfoSpeech.methodPhrase(other).hasPrefix("Transcode"))
     }
@@ -680,5 +679,63 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertTrue(line([], kind: .directPlay)?.contains("TrueHD") ?? false, "a file sent unchanged sends its source")
         let document = PlaybackInfoModel.build(snapshot(.transcode, readings: [], source: source))
         XCTAssertFalse(document.strip.contains { $0.id == "audio" }, "nor in the strip")
+    }
+
+    func testAnUnreportedAVOffsetIsNoRow() {
+        XCTAssertNil(PlayerPlaybackInfoSource.avOffsetReading(applied: nil, declared: nil))
+        XCTAssertNil(PlayerPlaybackInfoSource.avOffsetReading(applied: nil, declared: 40), "never a zero for unknown")
+        XCTAssertEqual(PlayerPlaybackInfoSource.avOffsetReading(applied: 0, declared: 40)?.value, "0 ms")
+        XCTAssertEqual(PlayerPlaybackInfoSource.avOffsetReading(applied: 0, declared: 40)?.note, "Container declared 40 ms")
+    }
+
+    func testTelevisionPagingKeepsTheGroupItChose() {
+        let screens = [["a", "b", "c"], ["d", "e"], ["f"]]
+        // Down from the last group of screen 0: the first group of screen 1.
+        let down = try? XCTUnwrap(PlaybackInfoPager.vertical(down: true, screen: 0, screens: screens, focused: "c"))
+        XCTAssertEqual(down?.screen, 1)
+        XCTAssertEqual(down?.target, "d")
+        // The new screen's id-list change, with focus still on "c", leaves it.
+        XCTAssertNil(PlaybackInfoPager.retarget(down?.target, previous: screens[0], current: screens[1]))
+        // Up from the first group of screen 2: the last group of screen 1.
+        let up = PlaybackInfoPager.vertical(down: false, screen: 2, screens: screens, focused: "f")
+        XCTAssertEqual(up?.screen, 1)
+        XCTAssertEqual(up?.target, "e", "the last group, not the one at the old index")
+        XCTAssertNil(PlaybackInfoPager.retarget(up?.target, previous: screens[2], current: screens[1]))
+        // Up from the first group of screen 1 lands on the last of screen 0.
+        XCTAssertEqual(PlaybackInfoPager.vertical(down: false, screen: 1, screens: screens, focused: "d")?.target, "c")
+        // Within a screen, and at both ends.
+        XCTAssertEqual(PlaybackInfoPager.vertical(down: true, screen: 0, screens: screens, focused: "a")?.target, "b")
+        XCTAssertNil(PlaybackInfoPager.vertical(down: true, screen: 2, screens: screens, focused: "f"))
+        XCTAssertNil(PlaybackInfoPager.vertical(down: false, screen: 0, screens: screens, focused: "a"))
+        // A group that really went away still moves focus.
+        XCTAssertEqual(PlaybackInfoPager.retarget("b", previous: ["a", "b", "c"], current: ["a", "c"]), "c")
+    }
+
+    func testAPageChangeEndsOnItsFirstGroupInEitherOrder() {
+        let old = ["p.1", "p.2", "p.3"]
+        let groups = [PlaybackInfoGroup(id: "q.1", title: "One", rows: []), PlaybackInfoGroup(id: "q.2", title: "Two", rows: [])]
+        let new = groups.map(\.id)
+        let first = PlaybackInfoPager.firstFocus(groups, preferring: nil)
+        // Page handler first, then the id-list change: the id change leaves it.
+        XCTAssertEqual(first, "q.1")
+        XCTAssertNil(PlaybackInfoPager.retarget(first, previous: old, current: new))
+        // Id-list change first (focus still on the old page), then the page
+        // handler, which runs last and wins.
+        XCTAssertNotNil(PlaybackInfoPager.retarget("p.3", previous: old, current: new))
+        XCTAssertEqual(PlaybackInfoPager.firstFocus(groups, preferring: nil), "q.1")
+        XCTAssertEqual(PlaybackInfoPager.firstFocus(groups, preferring: "Two"), "q.2", "the topic's own group")
+    }
+
+    func testTheStripPinClearsWithTheFile() throws {
+        // View state (`@State stripPinned` in PlayerView): no model or
+        // controller holds it, so the handler itself is checked.
+        let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let source = try String(contentsOf: tests.appendingPathComponent("../Sources/PlayerView.swift").standardizedFileURL,
+                                encoding: .utf8)
+        let handler = try XCTUnwrap(source.range(of: ".onChange(of: fileId) { _, _ in"))
+        let body = source[handler.upperBound...].prefix(400)
+        let end = try XCTUnwrap(body.range(of: "\n        }"))
+        XCTAssertTrue(body[..<end.lowerBound].contains("stripPinned = false"))
+        XCTAssertTrue(source.contains("        showStats = false\n        stripPinned = false"), "and at teardown")
     }
 }

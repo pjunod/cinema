@@ -8308,11 +8308,11 @@ final class PlayerController: ObservableObject {
         #if os(iOS)
         if offlineId != nil { return }
         #endif
-        let firstOutput = PlaybackFirstOutputEvidence.observed(
+        let outputEvidence = PlaybackFirstOutputEvidence.observed(
             hasVideoSource: decision?.source.map { $0.videoCodec != nil },
             localTargetExpected: localVideoTargetExpected(evidence), evidence: evidence)
         guard let ms = ttffMeasurement.observe(positionMs: positionMs, playing: playing,
-            evidence: firstOutput, seekPending: seekState.pendingMs != nil) else {
+            evidence: outputEvidence, seekPending: seekState.pendingMs != nil) else {
             return
         }
         lastTTFFMs = ms
@@ -8331,7 +8331,7 @@ final class PlayerController: ObservableObject {
             sessionId: sessionId,
             attempt: playbackAttemptId,
             reason: ttffReason,
-            evidence: firstOutput.label
+            evidence: outputEvidence.label
         ))
     }
 
