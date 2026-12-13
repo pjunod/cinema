@@ -282,6 +282,20 @@ test deliberately_skipped ... ignored
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(changed)
 
+    def test_covered_daemon_stack_preserves_reviewed_preflight(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        daemon = proof.job_body(current, 'cluster_daemon', 'web_layout')
+        covered_step = b"      - name: Run real-daemon contracts with coverage\n"
+        setup, covered = daemon.split(covered_step)
+        stack = b'        env:\n          RUST_MIN_STACK: "8388608"\n'
+        self.assertEqual(covered.count(stack), 1)
+        previous = current.replace(daemon, setup + covered_step + covered.replace(stack, b''), 1)
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        changed = setup + covered_step + covered.replace(stack, stack.replace(b'8388608', b'8388609'))
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(current.replace(daemon, changed, 1))
+
     def test_release_cluster_resources_preserve_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         previous = proof.retention.git_bytes(
