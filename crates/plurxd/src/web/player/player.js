@@ -104,6 +104,7 @@
  * @property {any} [health]                the session's last health report
  * @property {number} [healthObservedAt]   performance.now() the health report arrived
  * @property {() => boolean} [healthPollFailed]   whether the failed poll still belongs to this attachment
+ * @property {Map<string,boolean>} [cachedTranscodeSessions] per session: its first status sample was already complete
  * @property {any} [decisionSentStream]     the play decision's sent_stream (direct play)
  * @property { {value:string,session?:string|null,stream?:string|null,attachment:any} } [_lastEncodeSpeed]    the last encode speed sample, kept as the final one
  * @property {string|null} [attemptId]     `a<n>`, one per open attempt (stats and telemetry)

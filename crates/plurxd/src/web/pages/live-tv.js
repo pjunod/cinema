@@ -1,7 +1,7 @@
 "use strict";
 // Live TV owns its own media element and capability. It never enters PLAYER,
 // file progress, playback-control, watched state, autoskip, or Trakt.
-const LIVE_TV={channels:[],serial:0,hls:null,timer:null,guideTimer:null,polling:false,lastChannel:null,hint:null,protocols:null,lineupRead:false,resumed:false,unplayedSince:null,lastPosition:0,starting:null,status:null,compatibility:null,compatibilityRetried:false};
+const LIVE_TV={channels:[],serial:0,tune:null,hls:null,timer:null,guideTimer:null,polling:false,lastChannel:null,hint:null,protocols:null,lineupRead:false,resumed:false,unplayedSince:null,lastPosition:0,starting:null,status:null,compatibility:null,compatibilityRetried:false};
 // What the DVR says about the guide on screen: the status (tuner slots), the
 // fortnight's schedule and this viewer's reminders. Read once per guide load
 // and again after every mutation — never polled, because nothing here changes
@@ -524,7 +524,6 @@ function liveTvHasAttachedMedia(){
   const video=/** @type {HTMLVideoElement|null} */ (document.getElementById("live-tv-video"));
   return !!LIVE_TV_LEASE.current&&!!video&&!!(video.currentSrc||video.src);
 }
-const LIVE_TV_INFO_STARTED=new WeakMap();
 function liveTvPercent(value){
   return Number.isFinite(value)&&value>=0&&value<=100?`${Math.round(value)}%`:null;
 }
@@ -555,8 +554,10 @@ function liveTvPlaybackInfoReadings(){
   const sent=sessionId?playbackInfoSentStream(status?.sent_stream,{kind:"live_tv",id:sessionId}):null;
   const action=sent?.video?.action||plan?.video_action||null;
   const methodKind=action==="copy"?"R":action?"T":null;
-  if(!LIVE_TV_INFO_STARTED.has(current)) LIVE_TV_INFO_STARTED.set(current,performance.now());
-  const elapsed=(performance.now()-LIVE_TV_INFO_STARTED.get(current))/1000;
+  // Counted from the tune press (live-tv-controls.js), not from when this
+  // panel first looked; a session recovered without a press has no count.
+  const tune=LIVE_TV.tune&&LIVE_TV.tune.serial===LIVE_TV.serial?LIVE_TV.tune:null;
+  const elapsed=tune?Math.max(0,(performance.now()-tune.at)/1000):null;
   const started=v.readyState>=2||v.currentTime>0;
   const state=v.error||status?.state==="failed"?"failed":!started?"starting":v.ended?"ended":v.paused?"paused"
     :v.readyState<3?"buffering":"playing";
@@ -586,6 +587,11 @@ function liveTvPlaybackInfoReadings(){
   if(values.frames==null) unsupported.frames="Not exposed by this browser";
   if(LIVE_TV.hls?.bandwidthEstimate){ values.observed_rate=fmtMbps(LIVE_TV.hls.bandwidthEstimate); notes.observed_rate="Player estimate"; }
   if(level?.bitrate) values.stream_rate=fmtMbps(level.bitrate);
+  if(values.observed_rate==null) unsupported.observed_rate="The player has no estimate yet";
+  if(values.stream_rate==null) unsupported.stream_rate="The playing rendition declares no rate";
+  if(tune&&tune.startedIn!=null) values.started_in=`${(tune.startedIn/1000).toFixed(1)} s`;
+  else if(started) unsupported.started_in=tune?"The first frame came before the time was taken":"This session was resumed, so the tune time is unknown";
+  unsupported.stalls="This page does not count interruptions for Live TV";
   values.subtitles=selectedCaption?liveTvCaptionTrackLabel(selectedCaption.track,selectedCaption.index):"Off";
   if(selectedCaption) notes.subtitles="Text appears when this broadcast supplies cues";
   values.status=liveTvServerJob(status);

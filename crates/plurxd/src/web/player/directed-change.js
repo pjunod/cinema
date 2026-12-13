@@ -1269,6 +1269,9 @@ function attachSession(v, t, info, wantSec){
   t.controlObservationOverride=null;
   t.offset=Number.isSafeInteger(info.media_origin_ms)?info.media_origin_ms/1000:(Number.isFinite(info.start_seconds)?info.start_seconds:0);
   t.encoder=info.encoder||null;
+  // Another session's sample does not describe this one: Playback info and
+  // the server rows wait for this session's first answer.
+  t.health=null; t.healthObservedAt=null; delete t.healthPollFailed;
   t.sessionId=info.session_id||null;
   t.deliveredAudio=info.delivered_audio&&typeof info.delivered_audio==='object'?info.delivered_audio:null;
   if(t.fileContext&&playbackFileContext(t.fileContext).source_ref.kind!=="local"){

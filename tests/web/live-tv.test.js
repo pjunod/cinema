@@ -2304,10 +2304,11 @@ async function main() {
   });
   await test("Live TV draws no interruption row without a measurement", () => {
     // Live TV has no stall counter: its readings carry no stalls value, so the
-    // page model draws no row (tests/web/playback-info-panel.test.js runs the
-    // producer itself).
+    // page model draws no row, and Data availability says why
+    // (tests/web/playback-info-panel.test.js runs the producer itself).
     const producer=shipped("liveTvPlaybackInfoReadings");
-    assert.doesNotMatch(producer,/stalls/);
+    assert.doesNotMatch(producer,/values\.stalls/);
+    assert.match(producer,/unsupported\.stalls="This page does not count interruptions for Live TV"/);
     assert.match(producer,/values\.client_loaded=`\$\{bufferRunway\(v\)\.toFixed\(1\)\} s`/);
   });
   // The complete web gate and the preflight journal both execute this family.
