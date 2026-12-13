@@ -8,7 +8,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -23,6 +25,7 @@ import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteractionCollection
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
@@ -60,6 +63,14 @@ import tv.plurx.app.ui.theme.PlurxTheme
  * Runs in the `android_device` lane on its Android TV emulator. The panel is
  * drawn in its television layout whatever the device, so it is meaningful on
  * any emulator; larger text is applied through the density, not settings.
+ *
+ * Nothing here assumes text metrics: expected rows and groups come from the
+ * model, sub-pages from the panel's own "page N of M", and a scenario that
+ * needs paging uses a fixture that pages with room to spare on a television's
+ * 960 by 540 dp (checked under Robolectric with real text: Overview two pages
+ * with its first row on screen, Diagnostics three), and first checks that it
+ * did page. The marker skip chip is not part of this harness: that it is not
+ * drawn while a panel is open is `PlayerScreen`'s gate, covered by reading.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 class PlaybackInfoTvKeysTest {
@@ -95,6 +106,37 @@ class PlaybackInfoTvKeysTest {
     )
     private var info by mutableStateOf(buildPlaybackInfo(details))
 
+    /** Overview rows in order, from the model. */
+    private val rows get() = info.page(InfoPage.Overview)!!.groups.single().lines.filterIsInstance<InfoLine.Topic>()
+
+    /** A reason long enough that Overview pages at the normal text size. */
+    private val longOverview = details.copy(
+        reasons = listOf(
+            "This display cannot show the source's HDR10 picture, so the server tone maps it to SDR. " +
+                "This player cannot decode the TrueHD 7.1 soundtrack, so the server encodes it as stereo AAC. " +
+                "The network could not carry the source's 48 Mbit/s, so the server encodes the picture at a lower rate. " +
+                "The English subtitles are an image format this player cannot draw, so the server burns them into the picture. " +
+                "Together these make this session a transcode rather than a copy of the file.",
+        ),
+    )
+
+    /** A full server status: Diagnostics pages at text size 1.3. */
+    private val longDiagnostics = details.copy(
+        sessionStatus = PlaybackSessionStatus(
+            id = "session-42", encoder = "nvenc", recent_speed = 1.25, speed = 1.31, producer_state = "Producing",
+            out_time_ms = 1_864_000, progress_idle_ms = 120, startup_state = "Playing", produced_end_ms = 1_900_000, served_end_ms = 1_880_000,
+            staged_bytes = 48_000_000, playlist_target_ms = 6_000, served_revision = 812, last_segment_advanced_idle_ms = 900,
+            next_publication_in_ms = 1_200, publication_deadline_remaining_ms = 4_000, maintenance_state = "Idle",
+            rate_estimate_source = "Measured", estimate_active_speed = 1.28, advertised_bytes = 52_000_000, grace_bytes = 4_000_000,
+            reserved_bytes = 8_000_000, live_bytes = 44_000_000, published_end_ms = 1_890_000, fetched_end_ms = 1_870_000,
+            fetched_segment = 311, first_retained_segment = 290, playlist_shape = "Sliding", control_demand = "Normal", reported_position_ms = 1_864_000,
+        ),
+    )
+
+    private fun assertPages(what: String) {
+        assertTrue("premise: $what pages (the panel reports page ${subPage().first} of ${subPage().second})", subPage().second >= 2)
+    }
+
     private fun host(fontScale: Float = 1f, opening: InfoPage = InfoPage.Overview) {
         navigator = PlaybackInfoNavigator(opening)
         panelOpen = true
@@ -102,6 +144,10 @@ class PlaybackInfoTvKeysTest {
             val inputMode = LocalInputModeManager.current
             SideEffect { inputMode.requestInputMode(InputMode.Keyboard) }
             val infoButton = remember { FocusRequester() }
+            // As PlayerScreen does (its focus ticket): Info takes focus once
+            // the closed panel has left the composition, not during the key.
+            var focusInfo by remember { mutableIntStateOf(0) }
+            LaunchedEffect(focusInfo) { if (focusInfo > 0) infoButton.requestFocus() }
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) {
                 PlurxTheme(ThemeId.Classic, Appearance.Dark) {
                     Box(
@@ -112,7 +158,7 @@ class PlaybackInfoTvKeysTest {
                                 when (outcome) {
                                     PlayerInputOutcome.CloseInfo -> {
                                         panelOpen = false
-                                        infoButton.requestFocus()
+                                        focusInfo += 1
                                         true
                                     }
                                     // menu_focus, activate, focus_row: the focus engine
@@ -185,7 +231,9 @@ class PlaybackInfoTvKeysTest {
         host()
         val topics = info.topics.filter { it != InfoPage.Overview }
         assertTrue("the fixture has topics to step through", topics.size >= 3)
-        assertTrue(oneFocused("opened").startsWith("Player picture"))
+        val firstRow = rows.first()
+        assertEquals("premise: the first row opens the first topic", topics.first(), firstRow.page)
+        assertTrue(oneFocused("opened").startsWith(firstRow.title))
 
         // On Overview, Left and Right do nothing and focus stays in the panel.
         press(Key.DirectionRight)
@@ -217,7 +265,7 @@ class PlaybackInfoTvKeysTest {
         }
         press(Key.DirectionLeft)
         assertEquals(InfoPage.Overview, navigator.page)
-        assertTrue("focus is on the row of the topic left", oneFocused("Left to Overview").startsWith("Player picture"))
+        assertTrue("focus is on the row of the topic left", oneFocused("Left to Overview").startsWith(firstRow.title))
     }
 
     @Test
@@ -242,10 +290,10 @@ class PlaybackInfoTvKeysTest {
 
     @Test
     fun downAndUpPageALongTopicAndLandOnItsFirstAndLastGroup() {
-        // Larger text splits Diagnostics into sub-pages on any TV size.
-        host(fontScale = 1.6f, opening = InfoPage.Diagnostics)
+        info = buildPlaybackInfo(longDiagnostics)
+        host(fontScale = 1.3f, opening = InfoPage.Diagnostics)
+        assertPages("Diagnostics")
         val (_, pages) = subPage()
-        assertTrue("Diagnostics splits at this text size (page 1 of $pages)", pages >= 2)
         oneFocused("opened Diagnostics")
 
         var current = 1
@@ -303,10 +351,11 @@ class PlaybackInfoTvKeysTest {
     }
 
     @Test
-    fun overviewPagesAtLargeTextAndEveryRowIsReachable() {
-        host(fontScale = 1.6f)
+    fun aPagedOverviewHasEveryRowReachable() {
+        info = buildPlaybackInfo(longOverview)
+        host()
+        assertPages("Overview")
         val (_, pages) = subPage()
-        assertTrue("Overview pages at this text size (page 1 of $pages)", pages >= 2)
         var guard = 0
         while (oneFocused("Overview Down") != "Stats strip" && guard++ < 30) press(Key.DirectionDown)
         assertEquals("Down reaches the last row, Stats strip", "Stats strip", oneFocused("last row"))
@@ -319,8 +368,9 @@ class PlaybackInfoTvKeysTest {
 
     @Test
     fun upFromPageTwosFirstRowLandsOnPageOnesLastRow() {
-        host(fontScale = 1.4f)
-        assertTrue("Overview pages at this text size", subPage().second >= 2)
+        info = buildPlaybackInfo(longOverview)
+        host()
+        assertPages("Overview")
         var lastOnFirst = oneFocused("opened")
         var guard = 0
         while (subPage().first == 1 && guard++ < 20) {
@@ -335,34 +385,59 @@ class PlaybackInfoTvKeysTest {
     }
 
     @Test
-    fun selectAudioThenAnImmediateDownStaysOnAudio() {
+    fun selectASecondRowThenAnImmediateDownStaysOnItsTopic() {
         host()
+        val row = rows[1]
+        assertTrue("premise: the second row opens a topic", row.opens)
         press(Key.DirectionDown)
-        assertTrue(oneFocused("Down to Audio").startsWith("Audio"))
-        // Both keys in one burst: Down arrives before the Audio page's first
-        // group has taken focus.
-        compose.onRoot().performKeyInput {
-            pressKey(Key.DirectionCenter)
-            pressKey(Key.DirectionDown)
-        }
+        assertTrue(oneFocused("Down to ${row.title}").startsWith(row.title))
+        // Select, one frame for the topic page to compose, then Down before
+        // its first group has taken focus.
+        compose.mainClock.autoAdvance = false
+        compose.onRoot().performKeyInput { pressKey(Key.DirectionCenter) }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onRoot().performKeyInput { pressKey(Key.DirectionDown) }
+        compose.mainClock.autoAdvance = true
         compose.waitForIdle()
-        assertEquals("still on Audio, not Picture", InfoPage.Audio, navigator.page)
+        assertEquals("still on ${row.page}", row.page, navigator.page)
         oneFocused("Select then Down")
+        val stops = compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Focused) and hasAnyAncestor(hasTestTag(PANEL))).fetchSemanticsNodes()
+        assertEquals(
+            "the Down went to the page's first group, not past it",
+            stops.minOf { it.boundsInRoot.top },
+            focusedInPanel().fetchSemanticsNodes().single().boundsInRoot.top,
+        )
     }
 
     @Test
     fun aGroupAppearingAboveTheFocusedOneLeavesFocusAlone() {
-        info = buildPlaybackInfo(details.copy(sessionId = null, transport = null, build = null, decoder = null, encoder = null, sessionStatus = null))
-        // Diagnostics: Session, Player, Data availability.
+        // Before the server's status first answers, Diagnostics has no
+        // Production group; the answer adds it above the page's last group.
+        val before = buildPlaybackInfo(details.copy(sessionStatus = null))
+        val after = buildPlaybackInfo(details)
+        val beforeGroups = before.page(InfoPage.Diagnostics)!!.groups.map { it.title }
+        val afterGroups = after.page(InfoPage.Diagnostics)!!.groups.map { it.title }
+        val target = beforeGroups.last()!!
+        val added = afterGroups.filter { it !in beforeGroups }
+        assertTrue(
+            "premise: a group appears above $target ($beforeGroups, then $afterGroups)",
+            added.isNotEmpty() && added.all { afterGroups.indexOf(it) < afterGroups.indexOf(target) },
+        )
+        info = before
         host(opening = InfoPage.Diagnostics)
+        assertEquals("premise: Diagnostics fits on one page", 1, subPage().second)
         var guard = 0
-        while (oneFocused("Down to Data availability") != "Data availability" && guard++ < 6) press(Key.DirectionDown)
-        assertEquals("Data availability", oneFocused("focused"))
-        // The server's readings arrive: a Production group appears above it.
-        compose.runOnIdle { info = buildPlaybackInfo(details) }
+        while (oneFocused("Down to $target") != target && guard++ < 8) press(Key.DirectionDown)
+        assertEquals(target, oneFocused("focused"))
+        compose.runOnIdle { info = after }
         compose.waitForIdle()
-        compose.onNode(androidx.compose.ui.test.hasContentDescription("Production")).assertExists()
-        assertEquals("focus stayed where the viewer put it", "Data availability", oneFocused("after Production appeared"))
+        assertEquals("focus stayed where the viewer put it", target, oneFocused("after $added appeared"))
+        // The new group is drawn above it, or the page split and it sits on
+        // the sub-page before (the one focus is on stays shown).
+        assertTrue(
+            "$added drawn, or on another sub-page",
+            added.all { compose.onAllNodes(androidx.compose.ui.test.hasContentDescription(it!!)).fetchSemanticsNodes().isNotEmpty() } || subPage().second >= 2,
+        )
     }
 
     @Test
@@ -384,8 +459,9 @@ class PlaybackInfoTvKeysTest {
 
     @Test
     fun backOnALaterSubPageClosesThePanelAndFocusesInfo() {
-        host(fontScale = 1.6f, opening = InfoPage.Diagnostics)
-        assertTrue(subPage().second >= 2)
+        info = buildPlaybackInfo(longDiagnostics)
+        host(fontScale = 1.3f, opening = InfoPage.Diagnostics)
+        assertPages("Diagnostics")
         var guard = 0
         while (subPage().first == 1 && guard++ < 20) press(Key.DirectionDown)
         assertTrue("on a later sub-page", subPage().first >= 2)
