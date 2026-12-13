@@ -126,6 +126,24 @@ public repository before updating source. Publish publicly first, then commit
 the source update. A missing base fails at image resolution; application builds
 never fall back to rebuilding it.
 
+## Jellyfin FFmpeg 8.1.3-2 with Dolby feature flags — 2026-12-13
+
+Forgejo run 14816 built `fd54708cd50c1b39f8d45eec66f9ba5952bcb109` after
+the remux change in #2458. Both platform checks passed. The installed amd64
+muxer preserved the Dolby feature flags in direct and Matroska round trips
+and removed the configuration when stripping Dolby Vision. The remux test
+covers amd64 only. Anonymous pulls verified the index and both manifests
+after the digest-preserving copy to GHCR. The DV dependency pin stayed fixed.
+
+| Platform | Digest |
+|---|---|
+| Public runtime index | `sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2` |
+| linux/amd64 | `sha256:758bc597a6a0f7b8ce430bd184d8b3a3c1716f45ca55228abea1032454f386e5` |
+| linux/arm64 | `sha256:03c7a9c429368e303fe101ff48397131cda244483e457ff6e364a05c1ffec748` |
+
+The December 11 build remains available for rollback. It predates #2458,
+so check the source revision and digest even when the package versions match.
+
 ## Jellyfin FFmpeg 8.1.3-2 — 2026-12-11
 
 Forgejo run 14335 built commit `4aa0c7b98b9d04c67e4efab59b1a52a8c2a8689b` with the
