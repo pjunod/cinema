@@ -6638,13 +6638,21 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
         );
         assert!(constrained_rung.width <= 1920);
         assert_eq!(
-            crate::transcode::source_playback::exact_manual_encode_candidate(&constrained_rows, 720, false)
-                .map(|candidate| candidate.id),
+            crate::transcode::source_playback::exact_manual_encode_candidate(
+                &constrained_rows,
+                720,
+                false
+            )
+            .map(|candidate| candidate.id),
             Some(constrained_rung.id)
         );
         assert!(
-            crate::transcode::source_playback::exact_manual_encode_candidate(&constrained_rows, 1080, false)
-                .is_none()
+            crate::transcode::source_playback::exact_manual_encode_candidate(
+                &constrained_rows,
+                1080,
+                false
+            )
+            .is_none()
         );
         let mut constrained_context = TranscodeManager::candidate_context(constrained_rung);
         constrained_context.bind_canonical_caps(constrained);
