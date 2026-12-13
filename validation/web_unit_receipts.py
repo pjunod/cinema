@@ -50,7 +50,10 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # rewords its comment; no web command changes.
 # PR #2328 adds the Activity gap-fix Node test to web-unit-check.
 # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
-MAKEFILE_SHA256 = '6645b66a8cdf9dd3606ee9f70f704f2e0b15c11b5cbedb14abdf4ad39a19609b'
+# Playback info adds its page-model Node test to web-unit-check and the
+# separate playback-info-browser-check target, whose fixture lives in a
+# private mktemp directory.
+MAKEFILE_SHA256 = '31e1bd1ffa55e76ea7a1a5a271ff5856d8f4a551254992567a3d8b917caaf9d7'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
