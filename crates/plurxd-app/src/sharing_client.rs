@@ -149,7 +149,7 @@ pub enum SourceFailure {
 impl SourceFailure {
     /// Every wire value, for docs, fixtures and the closed-set tests.
     #[cfg(test)]
-    pub const ALL: [SourceFailure; 4] = [
+    pub(crate) const ALL: [SourceFailure; 4] = [
         SourceFailure::Unreachable,
         SourceFailure::CredentialsRejected,
         SourceFailure::AccessRefused,

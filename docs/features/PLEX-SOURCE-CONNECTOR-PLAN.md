@@ -114,7 +114,7 @@ Cinema-peer-only). T2 records the change there.
 
 ### 3.2 Catalogue seam
 
-Dispatch inside `read_catalogue_inner` (`crates/plurxd/src/sharing.rs`
+Dispatch inside `read_catalogue_inner` (`crates/plurxd-http/src/sharing.rs`
 ~2586) between the existing peer calls and a Plex reader. Everything around
 it stays common: admission, import load, `state == active`, the assignment
 check, the post-read assignment re-filter (~2717-2777), and the 30 s reply
@@ -544,7 +544,7 @@ paths it relies on.
 | Task | Scope | Owns | Focused regression |
 |---|---|---|---|
 | T0 | Spike against a real PMS + plex.tv (done: scrubbed fixtures, §14) | `crates/plurx-plex/tests/fixtures/` | fixtures committed; plan updated |
-| T1 | `plurx-plex` plex.tv client; account manager, store (both backends), sealing, account routes, web link card | `crates/plurx-plex/`, `plurx-core/src/secrets.rs` (plex fns), `store/*` plex_accounts, `plurxd/src/plex_account.rs`, `http/plex_account.rs`, `web/pages/plex-settings.js` | `cargo test -p plurx-plex`; `cargo test -p plurx-core --features hiqlite-store --lib plex`; `cargo test -p plurxd --lib plex_account`; `node --test tests/web/plex-settings.test.js` |
+| T1 | `plurx-plex` plex.tv client; account manager, store (both backends), sealing, account routes, web link card | `crates/plurx-plex/`, `plurx-core/src/secrets.rs` (plex fns), `store/*` plex_accounts, `plurxd-app/src/plex_account.rs`, `plurxd-http/src/http/plex_account.rs`, `web/pages/plex-settings.js` | `cargo test -p plurx-plex`; `cargo test -p plurx-core --features hiqlite-store --lib plex`; `cargo test -p plurxd-app --lib plex_account`; `node --test tests/web/plex-settings.test.js` |
 | T2 | Cinema goldens first; `sharing_plex_imports`/`sharing_plex_sessions` adjuncts; `PlexSource` floor; `ImportKind`; Plex import insert; Cinema loops skip Plex; `kind_enabled` + `plex_source_enabled`; catalogue/art/asset/scope dispatch scaffold; `plex_source` recipe kind (local exclusions, typed ingress refusal); record the SHARED-LIBRARIES §7 change | `store/plex_*`, `cluster/membership.rs` (floor), `store/sharing.rs` (summary, insert, restore fence), `sharing.rs`, `shared_receiver_ingress.rs`, session stores | Cinema goldens (SQL text, v1 capsule bytes) and shared-library/receiver suites unchanged; floor refusal; census with a Plex row; switch matrix |
 | T3a | Plex imports, connections, catalogue reader, art variant, admin routes | `plex_source/{mod,catalogue,reader,art}.rs`; `http/sharing.rs`, `shared_artwork.rs` (after T2 lands) | fake PMS (axum on 127.0.0.1:0, T0 fixtures) |
 | T3b | Playback in slices T3b-1/2/2b/3 ([PLAYBACK](PLEX-SOURCE-CONNECTOR-PLAYBACK.md) §1): session store, decision gate, synthesized Start/status/control, HLS normalisation, forwarding, direct proxy, successors, burn-only subtitles, End, sweep, assets (T3b-3a/3b: built except what captures T0-D1/D2/S1/S2 decide) | `plex_source/{playback,hls,control}.rs`, Plex media middleware | fake-PMS playback + Start validated by the web validator under node and by Android/Apple decoder unit tests |

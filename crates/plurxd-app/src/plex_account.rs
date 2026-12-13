@@ -1,6 +1,6 @@
 //! Linking a Cinema user to their own Plex account (plan §4.2).
 //!
-//! One instance on [`crate::state::AppState`]. A link is a plex.tv PIN the
+//! One instance, on the daemon's `AppState` (plurxd-http). A link is a plex.tv PIN the
 //! user enters at `plex.tv/link`; a background task polls it every two
 //! seconds until it is claimed or expires. The account token is sealed to
 //! the user and the Plex account before it is stored, and is used only for
@@ -1056,9 +1056,9 @@ mod tests {
 }
 
 /// Why a viewer's own Plex account cannot read a shared server's
-/// catalogue. Carried by [`crate::sharing_client::PeerError::ViewerAccount`]
-/// and answered with the decision's and Start's codes: all 409 but plex.tv
-/// being unreachable, never 401/403 (A-C7792419).
+/// catalogue. Carried by [`crate::sharing_client::PeerError::ViewerAccount`].
+/// plurxd-http's `ViewerAccountAnswer` maps it to the decision's and Start's
+/// codes: all 409 but plex.tv being unreachable, never 401/403 (A-C7792419).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerAccountRefusal {
     /// No link, or a link whose resources do not list the server.
