@@ -377,6 +377,159 @@ impl From<&crate::http::hls::CopyHeadRefusal> for SourceWorkerError {
     }
 }
 
+/// Why the one Source activation write refused: its class, and the Store's
+/// own words when the Store gave the reason.
+struct SourceActivationRefusal {
+    class: SourceWorkerError,
+    reason: Option<String>,
+}
+
+impl SourceActivationRefusal {
+    fn class(class: SourceWorkerError) -> Self {
+        Self {
+            class,
+            reason: None,
+        }
+    }
+    fn store(class: SourceWorkerError, error: &plurx_core::error::StoreError) -> Self {
+        Self {
+            class,
+            reason: Some(error.to_string()),
+        }
+    }
+}
+
+impl TranscodeManager {
+    /// The Source activation write, resolved exactly when its outcome is
+    /// unknown.
+    ///
+    /// A replicated write that times out may still commit behind the answer
+    /// ([`plurx_core::error::StoreError::is_commit_unknown`]). The activation
+    /// is an exact-identity guarded write: replaying the same incarnation,
+    /// session, fingerprint, recipe and response either commits it or, if it
+    /// already committed, reads back that exact route. So an unknown outcome
+    /// is resolved by replaying it, never reported as a refusal. Each replay
+    /// re-observes the members and re-derives the authority, so every
+    /// custody, ownership, grant and member-floor guard is evaluated again,
+    /// on current state, in the same transaction; only the observation time
+    /// and the lease it proposes are new. The committed route keeps whatever
+    /// lease it was written with, and the worker reads it from the outcome.
+    ///
+    /// This is the store's exact-state contract, not a retry of a known
+    /// failure: only a commit-unknown answer replays. A refusal (`Ok(None)`)
+    /// or any other error ends the start exactly as before. The start's own
+    /// deadline and retirement bound it; nothing here adds a timer.
+    ///
+    /// Returns the outcome with the authority that produced it, which the
+    /// caller's freshness check must use.
+    async fn activate_source_exactly(
+        &self,
+        owner: &SourceViewerInner,
+        deadline: Instant,
+        mut authority: Box<SourceSessionWriteAuthority>,
+        mut activation: MediaSessionActivation,
+    ) -> Result<
+        (
+            plurx_core::domain::MediaSessionActivationOutcome,
+            Box<SourceSessionWriteAuthority>,
+        ),
+        SourceActivationRefusal,
+    > {
+        // Once an answer was commit-unknown, the activation may exist: every
+        // later exit is still unresolved, carrying that first unknown answer.
+        let mut unknown: Option<plurx_core::error::StoreError> = None;
+        let unresolved = |unknown: &Option<plurx_core::error::StoreError>, error| match unknown {
+            Some(first) => SourceActivationRefusal::store(SourceWorkerError::Unresolved, first),
+            None => error,
+        };
+        let ensure_replay_allowed = |first: &plurx_core::error::StoreError| {
+            if Instant::now() >= deadline
+                || owner
+                    .state
+                    .lock()
+                    .expect("Source worker state")
+                    .retirement_requested
+            {
+                return Err(SourceActivationRefusal::store(
+                    SourceWorkerError::Unresolved,
+                    first,
+                ));
+            }
+            Ok(())
+        };
+        loop {
+            let error = match self
+                .store
+                .activate_source_media_session(&authority, &activation)
+                .await
+            {
+                Ok(Some(outcome)) => return Ok((outcome, authority)),
+                Ok(None) => {
+                    return Err(unresolved(
+                        &unknown,
+                        SourceActivationRefusal::class(SourceWorkerError::Unavailable),
+                    ))
+                }
+                Err(error) if error.is_commit_unknown() => error,
+                Err(error) => {
+                    return Err(unresolved(
+                        &unknown,
+                        SourceActivationRefusal::store(SourceWorkerError::Unresolved, &error),
+                    ))
+                }
+            };
+            let first = &*unknown.get_or_insert(error);
+            // Still unknown at the start's deadline, or the owner is being
+            // retired: the outcome stays unresolved, as it truly is.
+            ensure_replay_allowed(first)?;
+            tracing::warn!(
+                target: "plurxd::transcode",
+                incarnation_id = %activation.incarnation_id,
+                "Source activation outcome unknown after a replicated store timeout; resolving it exactly under current authority"
+            );
+            let members = match owner.gate.source_members.observe().await {
+                Ok(Some(members)) => members,
+                Ok(None) | Err(_) => {
+                    return Err(unresolved(
+                        &unknown,
+                        SourceActivationRefusal::class(SourceWorkerError::Unavailable),
+                    ))
+                }
+            };
+            let current = match self
+                .store
+                .prepare_source_activation_authority(
+                    &owner.assignment,
+                    &owner.gate.master,
+                    &members,
+                )
+                .await
+            {
+                Ok(SourceWriteAuthorityRead::Ready(current)) => current,
+                Ok(_) => {
+                    return Err(unresolved(
+                        &unknown,
+                        SourceActivationRefusal::class(SourceWorkerError::Unavailable),
+                    ))
+                }
+                Err(error) => {
+                    return Err(unresolved(
+                        &unknown,
+                        SourceActivationRefusal::store(SourceWorkerError::Unresolved, &error),
+                    ))
+                }
+            };
+            // Refreshing membership and authority can consume the remaining
+            // Start budget or race retirement. Check again before the write.
+            ensure_replay_allowed(first)?;
+            authority = current;
+            let now = crate::fragment_index_cluster::unix_ms();
+            activation.now_ms = now;
+            activation.lease_expires_at_ms = now.saturating_add(SOURCE_SESSION_LEASE_MS);
+        }
+    }
+}
+
 /// Whether a refusal to serve a live Source session can pass on its own.
 ///
 /// Status, control and resources all ask the actor to open its live response,
@@ -2318,18 +2471,27 @@ impl TranscodeManager {
         Ok(())
     }
 
-    /// The local VOD sessions that serve a sharing source viewer. Their
-    /// cluster path (which node accepted the share) is not recorded here, so
-    /// the Activity page must not call them local.
-    pub(crate) fn source_session_ids(&self) -> std::collections::HashSet<String> {
+    /// The local VOD sessions that serve a sharing source viewer, each with
+    /// the node that accepted the share when this node's start registry
+    /// still records it. Without that node the Activity page claims no path.
+    pub(crate) fn source_session_ingress(
+        &self,
+    ) -> std::collections::HashMap<String, Option<String>> {
+        let ingress = self.source_http_starts.ingress_nodes();
         let entries = self.source_workers.entries.lock().expect("Source workers");
         entries
             .iter()
             .filter_map(|owner| {
-                let current = owner.state.lock().expect("Source worker state");
-                (!current.finished)
-                    .then(|| current.planned_session.clone())
-                    .flatten()
+                let session = {
+                    let current = owner.state.lock().expect("Source worker state");
+                    (!current.finished)
+                        .then(|| current.planned_session.clone())
+                        .flatten()?
+                };
+                let node = ingress
+                    .get(&owner.assignment.binding().incarnation_id())
+                    .cloned();
+                Some((session, node))
             })
             .collect()
     }
@@ -3066,12 +3228,10 @@ impl TranscodeManager {
                     .expect("Source worker state")
                     .planned_session = Some(session_id.clone());
                 startup_stage = "activation_write";
-                let outcome = self
-                    .store
-                    .activate_source_media_session(&authority, &activation)
+                let (outcome, authority) = self
+                    .activate_source_exactly(&owner, deadline, authority, activation)
                     .await
-                    .map_err(|_| SourceWorkerError::Unresolved)?
-                    .ok_or(SourceWorkerError::Unavailable)?;
+                    .map_err(|refusal| refusal.class)?;
                 if outcome.route.session_id != session_id {
                     return Err(SourceWorkerError::Conflict);
                 }

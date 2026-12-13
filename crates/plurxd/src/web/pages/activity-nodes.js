@@ -68,10 +68,10 @@ function activityMentionsPath(text,path){
   }
   return false;
 }
-function activityReadersMini(id){const r=activityNodeReaders(id);return r.roots.length?activityMini(r.used,r.limit):'<span class="muted">—</span>';}
+function activityReadersMini(id){const r=activityNodeReaders(id);if(activitySourceRecovery(ACTIVITY_DATA.detail||{})===null)return '<span class="muted">unknown</span>';return r.roots.length?activityMini(r.used,r.limit):'<span class="muted">—</span>';}
 function activityNodeDetailHtml(f,local){
   const W=["25%","18%","15%","20%","10%","12%"],admin=activityAdmin(),id=f.id;
-  if(!f.answered)return actBox(`<div class="act-dempty">${esc(activityNodeName(id))} did not answer (${esc(activityNodeStatusText(f.status.status))}). What it is running is unknown, not idle.</div>`+actFoot("",`<button onclick="activityShowNodeWork(${esc(JSON.stringify(id))})">This node’s queue →</button>`));
+  if(!f.answered)return actBox(`<div class="act-dempty">${esc(activityNodeName(id))} did not answer (${esc(activityNodeStatusText(f.status.status))}). What it is running is unknown, not idle.</div>`+actFoot("",activityNodeQueueButton(id)));
   const doing=[];
   for(const x of f.watchers){
     if(x.live){const r=x.live,sid=String(r.stop_id||"");doing.push([`<b>${esc(r.channel_number?`${r.channel_number} · ${r.programme_title||r.channel_name}`:r.channel_name)}</b>`,"Live TV",esc(r.user||""),esc(`watching ${actSpan((r.age_seconds||0)*1000)}`),actState("good","Playing"),admin&&sid?`<button class="danger" onclick='activityStopStream(${esc(JSON.stringify(id))},"live",${esc(JSON.stringify(sid))},${esc(JSON.stringify(r.channel_name||""))})'>Stop</button>`:""]);continue;}
@@ -87,25 +87,35 @@ function activityNodeDetailHtml(f,local){
   if(per.producing){const p=per.producing;doing.push([`<b>${esc(p.title)}</b>`,"Pre-transcode",esc(p.reason||""),actPbar(p.percent||0,`${p.percent!=null?p.percent+"% · ":""}${p.index} of ${p.total}`),actState("acc","Running"),admin?activityProducerActs({...p,node_id:p.node_id||id},false):""]);}
   for(const ow of (per.offline||[])){const send=ow.kind==="send",pct=send&&ow.bytes_total?Math.round(ow.bytes_sent/ow.bytes_total*100):ow.percent||0;
     doing.push([`<b>${esc(ow.title)}</b>`,esc(`Offline download · ${ow.target_height}p`),esc(ow.user),actPbar(pct,send?`${pct}% · ${fmtBytes(ow.bytes_sent)||"0 B"} of ${fmtBytes(ow.bytes_total)||"?"}`:`${pct}%`),actState("acc",send?"Sending":"Preparing"),admin?`<button onclick='activityStopOffline(${esc(JSON.stringify(ow.node_id||id))},${esc(JSON.stringify(ow.id))})'>Stop</button>`:""]);}
-  const procs=(per.processes||[]).map(p=>[esc(p.purpose),esc(p.program),esc(String(p.pid)),esc(`${p.class==="realtime"?"Playback":"Background"}${p.observed&&p.observed.nice!=null?` · nice ${p.observed.nice}`:""}${p.observed&&p.observed.io_level!=null?` · I/O ${p.observed.io_level}`:""}${p.applied===false?" · priority not applied":""}`),esc(actSpan(Date.now()-p.started_at_ms)),admin&&p.stoppable?`<button class="danger" onclick='activityStopProcess(${esc(JSON.stringify(id))},${esc(JSON.stringify(p.pid))},${esc(JSON.stringify(p.purpose))})'>Stop</button>`:""]);
+  // Each process says why it runs and how readily the kernel kills it under
+  // memory pressure (its OOM score adjustment).
+  const procs=(per.processes||[]).map(p=>[`${esc(p.purpose)}${p.reason?`<div class="muted" style="font-size:12px">${esc(p.reason)}</div>`:""}`,esc(p.program),esc(String(p.pid)),esc(`${p.class==="realtime"?"Playback":"Background"}${p.observed&&p.observed.nice!=null?` · nice ${p.observed.nice}`:""}${p.observed&&p.observed.io_level!=null?` · I/O ${p.observed.io_level}`:""}${p.observed&&p.observed.oom_score_adj!=null?` · OOM ${p.observed.oom_score_adj}`:""}${p.applied===false?" · priority not applied":""}`),esc(actSpan(Date.now()-p.started_at_ms)),admin&&p.stoppable?`<button class="danger" onclick='activityStopProcess(${esc(JSON.stringify(id))},${esc(JSON.stringify(p.pid))},${esc(JSON.stringify(p.purpose))})'>Stop</button>`:""]);
   const kept=(per.retained_output||[]).map(r=>[esc(r.title||"(unknown)"),esc(String(r.state||"").replace(/^./,c=>c.toUpperCase())),esc(fmtBytes(r.bytes)||"0 B"),esc(r.attached?"Being read by a stream":"Not in use"),"",admin&&r.state!=="releasing"?`<button${r.attached?' disabled title="A stream is reading this output"':""} onclick='activityReleaseRetained(${esc(JSON.stringify(id))},${esc(JSON.stringify(r.nonce))})'>Release</button>`:""]);
   const rd=activityNodeReaders(id),byRoot=new Map();
   for(const h of rd.mine){const k=h.resource_key;if(!byRoot.has(k))byRoot.set(k,{bg:0,live:0});const e=byRoot.get(k);if(h.priority==="foreground"||h.priority==="viewer")e.live++;else e.bg++;}
   const unread=(per.scans||[]).filter(sc=>sc.status&&sc.status.phase==="queued"&&sc.status.error);
   const readers=rd.roots.map(r=>{const e=byRoot.get(`source_io:root/${r.root_id}`)||{bg:0,live:0},bad=unread.find(sc=>activityMentionsPath(String(sc.status.error),r.root_path));
-    return bad?[`<span class="warn">${esc(r.library_name||"Library")}</span>`,esc(r.root_path||""),`<span class="warn">Unreadable from this node</span>`,"—",admin?'<a class="act-btn" href="#/settings/libraries">Review locations</a>':""]
+    return bad?[`<span class="warn">${esc(r.library_name||"Library")}</span>`,esc(r.root_path||""),`<span class="warn">Unreadable from ${esc(activityPlace())}</span>`,"—",admin?'<a class="act-btn" href="#/settings/libraries">Review locations</a>':""]
       :[esc(r.library_name||"Library"),esc(r.root_path||""),activityMini(e.bg,Number(r.readers)||0),esc(String(e.live)),""];});
   const w=f.w,taking=!w?"capacity unknown":!w.accepting_work?"not taking new work":w.heavy_available?"taking work":"taking work, heavy slots full so new heavy jobs wait";
   const status=ACTIVITY_CLUSTER.status&&(ACTIVITY_CLUSTER.status.nodes||[]).find(n=>n.membership&&n.membership.node_id===id);
   const build=status&&status.status&&status.status.build||ACTIVITY_DATA.detail.build||"";
-  const intake=admin&&w?`<button${activityBusy("intake:"+id)} onclick='activityNodeIntake(${esc(JSON.stringify(id))},${!w.accepting_work})'>${w.accepting_work?"Stop taking new work":"Take new work again"}</button>`:"";
-  return actBox(actSection("Doing now",doing.length,[["What",W[0]],["Kind",W[1]],["For",W[2]],["Progress",W[3]],["State",W[4]],["",W[5],"r"]],doing,"Nothing running on this node.")
-    +actSection("Processes",procs.length,[["Purpose",W[0]],["Program",W[1]],["PID",W[2],"mono"],["Priority",W[3]],["Running for",W[4]],["",W[5],"r"]],procs,f.per?"No child processes.":"Not reported by this node.")
-    +actSection("Kept output",fmtBytes((per.retained_output||[]).reduce((n,r)=>n+(Number(r.bytes)||0),0))||"0 B",[["Title",W[0]],["State",W[1]],["Size",W[2],"mono"],["In use",W[3]],["",W[4]],["",W[5],"r"]],kept,"Nothing kept on this node.")
-    +actSection("Readers",actPlural(readers.length,"folder"),[["Library",W[0]],["Folder","33%","mono"],["Background readers",W[3]],["Live readers",W[4]],["",W[5],"r"]],readers,"No library folders.")
-    +actFoot(`${build?`Build ${build} · `:""}seen ${w?actAgo(w.observed_at_ms):"—"} · ${taking}`,`<button onclick="activityShowNodeWork(${esc(JSON.stringify(id))})">This node’s queue →</button>${intake}`));
+  // Stopping intake hands new work to other nodes, so only a cluster offers it;
+  // a standalone server pauses its work on the Work tab instead.
+  const intake=admin&&w&&activityClustered()?`<button${activityBusy("intake:"+id)} onclick='activityNodeIntake(${esc(JSON.stringify(id))},${!w.accepting_work})'>${w.accepting_work?"Stop taking new work":"Take new work again"}</button>`:"";
+  // Memory and probing limits the worker reports for its own copies and scans.
+  const limits=w?[w.probe_batch_limit!=null?`probes ${w.probe_batch_limit} files at a time`:"",w.copy_memory_limit!=null?`copy memory ${fmtBytes(w.copy_memory_used||0)||"0 B"} of ${fmtBytes(w.copy_memory_limit)}`:""].filter(Boolean):[];
+  // The overview lists a sample of running jobs; the node's own count is whole.
+  const unlisted=Math.max(0,f.jobCount-f.jobs.length);
+  const readersUnknown=activitySourceRecovery(ACTIVITY_DATA.detail||{})===null;
+  return actBox(actSection("Doing now",unlisted?`${doing.length} · ${actPlural(unlisted,"more job")} not listed`:doing.length,[["What",W[0]],["Kind",W[1]],["For",W[2]],["Progress",W[3]],["State",W[4]],["",W[5],"r"]],doing,unlisted?"":`Nothing running on ${activityPlace()}.`)+(unlisted?`<div class="act-pad muted" data-key="unlisted:${esc(id)}">${esc(actPlural(unlisted,"more running job"))} not listed here. <a href="#/activity" onclick='activityShowNodeWork(${esc(JSON.stringify(id))});return false'>See them in the queue →</a></div>`:"")
+    +actSection("Processes",procs.length,[["Purpose",W[0]],["Program",W[1]],["PID",W[2],"mono"],["Priority",W[3]],["Running for",W[4]],["",W[5],"r"]],procs,f.per?"No child processes.":`Not reported by ${activityPlace()}.`)
+    +actSection("Kept output",fmtBytes((per.retained_output||[]).reduce((n,r)=>n+(Number(r.bytes)||0),0))||"0 B",[["Title",W[0]],["State",W[1]],["Size",W[2],"mono"],["In use",W[3]],["",W[4]],["",W[5],"r"]],kept,`Nothing kept on ${activityPlace()}.`)
+    +actSection("Readers",readersUnknown?"source capacity unknown":actPlural(readers.length,"folder"),[["Library",W[0]],["Folder","33%","mono"],["Background readers",W[3]],["Live readers",W[4]],["",W[5],"r"]],readersUnknown?[]:readers,readersUnknown?"Source capacity unknown: the store has not reported reader leases recently, so who holds a library folder is not known.":"No library folders.")
+    +actFoot(`${build?`Build ${build} · `:""}seen ${w?actAgo(w.observed_at_ms):"—"} · ${[taking,...limits].join(" · ")}`,`${activityNodeQueueButton(id)}${intake}`));
 }
-function activityShowNodeWork(id){Object.assign(ACTIVITY_UI.work,{group:"all",state:"active",node:activityClustered()?id:"",q:""});activitySetTab("work");}
+function activityNodeQueueButton(id){return `<button onclick="activityShowNodeWork(${esc(JSON.stringify(id))})">${activityClustered()?"This node’s queue →":"Its queue →"}</button>`;}
+function activityShowNodeWork(id){Object.assign(ACTIVITY_UI.work,{group:"all",state:"active",node:activityClustered()?id:"",q:"",cause:null});ACTIVITY_DATA.workAt=0;activitySetTab("work");}
 function activityClusterStripHtml(){
   const s=ACTIVITY_CLUSTER.status;
   if(!s)return `<div class="act-strip" style="margin-top:16px" data-key="cstrip"><div><div class="act-k">Cluster</div><div class="v">${ACTIVITY_CLUSTER.error?"Unknown":"…"}</div><div class="s">${esc(ACTIVITY_CLUSTER.error||"reading cluster status")}</div></div></div>`;

@@ -54,6 +54,10 @@ pub struct SessionInfo {
     /// chain. `default` is the documented policy assumption, not source truth.
     pub tone_map_peak_nits: Option<u32>,
     pub tone_map_peak_source: Option<&'static str>,
+    /// The delivered picture is tone-mapped: HDR input, SDR output, on any
+    /// pipeline. The peak above is optional detail that only some graphs
+    /// expose; clients show tone mapping from this flag.
+    pub tone_mapped: bool,
     pub started_unix: i64,
     pub idle_seconds: u64,
     /// Last capability-authenticated resource this viewer requested. A stalled
@@ -1014,6 +1018,27 @@ pub(crate) fn session_transport_is_valid(transport: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
 }
 
+/// Whether a Dolby Vision conversion copy may start as native FEL split
+/// output. Planning, the worker and intent identity all ask this one question
+/// before the audio carrier is chosen, so a muxed soundtrack claim admitted
+/// at planning matches the route the worker takes.
+///
+/// `split_audio` is the normalized request value: HTTP reads omission as the
+/// client's split capability, and an explicit false is a split-capable
+/// client's muxed retry. Tokenless `hev1` clients keep the legacy admission
+/// rule, which does not consult the split flag.
+pub(crate) fn native_fel_eligible(
+    caps: &plurx_core::playback::DeviceCaps,
+    transport: Option<&str>,
+    automatic: bool,
+    split_audio: bool,
+) -> bool {
+    transport.filter(|value| session_transport_is_valid(value)) == Some("native")
+        && automatic
+        && (split_audio || !caps.plays_split_av())
+        && caps.accepts_in_band_hevc_hls()
+}
+
 /// The retired object promise, shared between the session and its cleanup
 /// owner so an exact same-viewer release can shorten it — once.
 pub(super) struct RetiredRelease {
@@ -1224,22 +1249,17 @@ impl SessionKind {
 
 impl SessionRequest {
     pub(crate) fn native_fel_split_requested(&self) -> bool {
-        self.transport.as_deref() == Some("native")
-            && self.automatic
-            && self
-                .candidate_context
-                .as_deref()
-                .and_then(|context| context.canonical_caps.as_ref())
-                .is_some_and(|caps| {
-                    // For a split-capable client, HTTP normalizes omission to true.
-                    // A false value is its muxed retry. Tokenless HEV1 clients
-                    // still use the legacy native FEL admission rule.
-                    (self.split_audio || !caps.plays_split_av())
-                        && caps
-                            .hls_hevc_sample_entries
-                            .as_ref()
-                            .is_some_and(|entries| entries.iter().any(|entry| entry == "hev1"))
-                })
+        self.candidate_context
+            .as_deref()
+            .and_then(|context| context.canonical_caps.as_ref())
+            .is_some_and(|caps| {
+                native_fel_eligible(
+                    caps,
+                    self.transport.as_deref(),
+                    self.automatic,
+                    self.split_audio,
+                )
+            })
     }
 
     /// The browser's HLS decoder and display capabilities for a PQ video

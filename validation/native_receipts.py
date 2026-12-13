@@ -134,9 +134,10 @@ BUILD_SPECS = {
     # contract to cluster-wal-check; no native recipe changes.
     # plurx#1988 renames that helper to scripts/shared-image and rewords the
     # docker-up comment; no native recipe changes.
-    # The Plex source connector adds the Plex settings Node test to
+    # PR #2328 and the Plex source connector add their Node tests to
     # web-unit-check; no native recipe changes.
-    'Makefile': '1541f7024fb016e1b737f7287955f2ce5ddcae63ff4cffb44e1e0a8e361f5436',
+    # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
+    'Makefile': '5cda78e4e5654ffe8262d31feafb8f32e5445c4b4b60ae2b0ef1d9683128c5fc',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

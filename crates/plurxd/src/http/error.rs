@@ -354,6 +354,32 @@ impl From<serde_json::Error> for ApiError {
     }
 }
 
+/// The typed code of a refusal while a job group is draining: queued and
+/// running work continues, new work of the group is declined.
+pub(crate) const GROUP_DRAINING: &str = "group_draining";
+
+impl ApiError {
+    /// The 409 a route answers when its work's group is draining.
+    pub(crate) fn group_draining(group: &str) -> Self {
+        let name = match group {
+            "library" => "Library work",
+            "analysis" => "Analysis",
+            "dv" => "Dolby Vision work",
+            "prep" => "Media preparation",
+            "subtitles" => "Subtitle work",
+            "housekeeping" => "Housekeeping",
+            _ => "Background work",
+        };
+        ApiError::Typed {
+            status: StatusCode::CONFLICT,
+            code: GROUP_DRAINING,
+            message: format!(
+                "{name} is draining: queued work continues, new requests are declined"
+            ),
+        }
+    }
+}
+
 impl From<StoreError> for ApiError {
     fn from(err: StoreError) -> Self {
         use plurx_core::error::AnalysisAdmissionRefusal::*;
@@ -367,6 +393,7 @@ impl From<StoreError> for ApiError {
             PredictionExpired => (StatusCode::CONFLICT, "analysis_prediction_stale"),
             GenerationConflict => (StatusCode::CONFLICT, "analysis_generation_conflict"),
             StateChanged => (StatusCode::CONFLICT, "analysis_state_changed"),
+            Draining => (StatusCode::CONFLICT, GROUP_DRAINING),
         };
         ApiError::Typed {
             status,

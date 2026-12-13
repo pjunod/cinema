@@ -1838,18 +1838,21 @@ mod tests {
             // v158 carries the whole retention rule in the history sweep; the
             // source-tail rewind restores the version-1 trigger and marker.
             "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)",
-            // v159–v161: the Plex accounts and the Plex import/session
+            // v159 adds the Activity later-run indexes; the source-tail
+            // rewind drops both.
+            "CREATE INDEX IF NOT EXISTS background_jobs_later_run",
+            // v160–v162: the Plex accounts and the Plex import/session
             // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
-            // v162: Plex server epochs, also dropped while empty.
+            // v163: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
-            // v163: the Plex session player key, dropped with its table.
+            // v164: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
-            // v164: the Plex session predecessor, dropped with its table.
+            // v165: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
-            // v165: the Plex session's playing account, dropped with its table.
+            // v166: the Plex session's playing account, dropped with its table.
             "ADD COLUMN playing_account_uuid",
         ];
 

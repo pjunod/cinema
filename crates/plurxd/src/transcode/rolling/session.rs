@@ -254,6 +254,9 @@ pub(super) struct Session {
     /// copy delivery and GPU graphs, which do not consume this CPU-chain fact.
     pub(super) tone_map_peak_nits: Option<u32>,
     pub(super) tone_map_peak_source: Option<&'static str>,
+    /// HDR input delivered as SDR on whatever graph runs; see
+    /// `SessionInfo::tone_mapped`.
+    pub(super) tone_mapped: bool,
     /// The encoder actually running *now*. Mutable because the
     /// hardware->software fallback replaces the process inside one session,
     /// and an activity page still naming the hardware encoder after that is
@@ -954,7 +957,18 @@ impl Session {
                         %reason,
                         "rolling publication clock retired an invalid presentation"
                     );
-                    session.fail(if reason.starts_with("rolling_insufficient_capacity:") {
+                    let insufficient_capacity =
+                        reason.starts_with("rolling_insufficient_capacity:");
+                    // Short capacity is this node's own verdict on the
+                    // generation, and a fresh create may be placed where
+                    // there is room. The clock's other errors (an output
+                    // that is closing, a playlist read under a removed
+                    // directory) can be a close racing it, so they leave the
+                    // route to the ordinary settlement.
+                    if insufficient_capacity {
+                        session.record_terminal_producer_failure();
+                    }
+                    session.fail(if insufficient_capacity {
                         PlaylistError::InsufficientCapacity(reason)
                     } else {
                         PlaylistError::SessionFailed(reason)
@@ -1903,6 +1917,43 @@ impl Session {
                 && !recovery.incarnation_id.is_empty()
                 && !recovery.recovery_epoch.is_empty()
         })
+    }
+
+    /// The durable route generation this worker serves: a takeover's
+    /// claimed epoch, otherwise the original owner's, which is always the
+    /// first (`rolling_session_for_owner` relies on the same fact). `None`
+    /// when no durable route names this worker.
+    fn durable_route_generation(&self) -> Option<(&str, i64)> {
+        match &self.takeover {
+            Some(takeover) => Some((takeover.incarnation_id.as_str(), takeover.owner_epoch)),
+            None => self
+                .recovery
+                .as_ref()
+                .filter(|recovery| !recovery.incarnation_id.is_empty())
+                .map(|recovery| (recovery.incarnation_id.as_str(), 1)),
+        }
+    }
+
+    /// The one sink for a producer failure that is final for this
+    /// generation: the owner's lease loop then ends the durable route rather
+    /// than holding it for a takeover ([`TerminalProducerFailures`]).
+    ///
+    /// Only this node's own verdict counts. A failure while serving authority
+    /// is lost, or once the process drains (the ledger refuses it then), is
+    /// the node loss a takeover exists for, and is not recorded.
+    pub(super) fn record_terminal_producer_failure(&self) {
+        let (Some(context), Some((incarnation_id, owner_epoch))) = (
+            self.retirement_context.as_ref(),
+            self.durable_route_generation(),
+        ) else {
+            return;
+        };
+        if context.serving_authority.admit().is_none() {
+            return;
+        }
+        context
+            .terminal_producer_failures
+            .record(incarnation_id, owner_epoch);
     }
 
     pub(super) fn compatibility_producer_attempt(&self) -> u64 {
@@ -3446,6 +3497,7 @@ pub(super) async fn session_info_owned(
         encoder: *s.encoder_label.lock().await,
         tone_map_peak_nits: s.tone_map_peak_nits,
         tone_map_peak_source: s.tone_map_peak_source,
+        tone_mapped: s.tone_mapped,
         started_unix: s.started_unix,
         idle_seconds,
         last_request: last_request_kind,
@@ -3601,6 +3653,7 @@ pub(super) fn vod_delivery_session_info(info: crate::vodserve::VodDeliveryInfo) 
         encoder: "vod",
         tone_map_peak_nits: None,
         tone_map_peak_source: None,
+        tone_mapped: info.tone_mapped,
         started_unix: info.started_unix,
         idle_seconds: info.idle_seconds,
         last_request: "vod",
@@ -3721,6 +3774,7 @@ mod activity_vod_tests {
             user_name: "viewer".into(),
             client: None,
             target_height: 720,
+            tone_mapped: false,
             started_unix: 1,
             idle_seconds: 0,
             delivered_bytes: 0,

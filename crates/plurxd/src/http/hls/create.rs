@@ -1529,20 +1529,28 @@ fn candidate_refusal_reason(
     "encode_route_unavailable"
 }
 
-/// Auto's choice when the displayed aspect is unknown, so
-/// `select_quality_candidate` cannot run: the Encode candidate at the resolved
-/// `height`.
+/// Auto's choice when `select_quality_candidate` gives none: the displayed
+/// aspect is unknown, or no row is playable yet (the compatible rungs are
+/// neither cached nor proven sustainable). It is the highest decoder-compatible
+/// Encode candidate at or below the resolved `height`.
+///
+/// `height` is the automatic height: the source height clamped to the encode
+/// ceiling, never to the device's decoder. An exact row at `height` the device
+/// cannot decode (a 2160 rung on a 1080 decoder) therefore yields to the
+/// highest compatible rung below it rather than refusing with
+/// `candidate_decoder_incompatible`; no compatible rung at any height still
+/// refuses.
 ///
 /// `unnarrowed` is the catalog before the measured-Link verdict removed its
 /// starved rungs, and is `Some` only when the verdict removed something.
 /// `height` is resolved without that verdict, so it can name a rung the
-/// narrowed `catalog` no longer holds; the fallback then takes the highest
-/// Encode candidate at or below `height` that the narrowed catalog does hold,
-/// and only when it holds none, the same choice from `unnarrowed`. The verdict
+/// narrowed `catalog` no longer holds; only when the narrowed catalog holds no
+/// candidate at or below `height` does `unnarrowed` answer. The verdict
 /// narrows Auto; it never turns into a `candidate_encode_route_unavailable`
 /// refusal. Among candidates of one height the catalog's own order decides,
-/// as before.
-pub(super) fn auto_encode_fallback<'a>(
+/// as before. `/decision` applies the same rule through this function, without
+/// the create's Link-verdict and cold-bootstrap inputs.
+pub(crate) fn auto_encode_fallback<'a>(
     catalog: &'a [plurx_core::playback::candidate::QualityCandidate],
     unnarrowed: Option<&'a [plurx_core::playback::candidate::QualityCandidate]>,
     height: i64,
@@ -1559,9 +1567,6 @@ pub(super) fn auto_encode_fallback<'a>(
         list.iter()
             .find(|candidate| encode(candidate) && i64::from(candidate.target_height) == height)
     }
-    let Some(unnarrowed) = unnarrowed else {
-        return at_height(catalog, height);
-    };
     let at_or_below = |list: &'a [plurx_core::playback::candidate::QualityCandidate]| {
         list.iter()
             .filter(|candidate| encode(candidate) && i64::from(candidate.target_height) <= height)
@@ -1569,7 +1574,7 @@ pub(super) fn auto_encode_fallback<'a>(
             .max()
             .and_then(|best| at_height(list, best))
     };
-    at_or_below(catalog).or_else(|| at_or_below(unnarrowed))
+    at_or_below(catalog).or_else(|| unnarrowed.and_then(at_or_below))
 }
 
 /// Cold ordinary output may acquire its first bounded window. Processed output
@@ -2209,6 +2214,25 @@ impl CreateSession {
             self.audio_offset_ms.unwrap_or(0),
             split_requested,
             copy_scope,
+            self.native_fel_eligible(caps),
+        )
+    }
+
+    /// Viewer intent when the client states it; otherwise the old
+    /// wire-presence inference, which is right for every client that has no
+    /// separate quality answer to give.
+    fn automatic(&self) -> bool {
+        self.quality_auto.unwrap_or(self.height.is_none())
+    }
+
+    /// The worker's native FEL admission, asked with this body's normalized
+    /// transport, quality mode and split choice.
+    fn native_fel_eligible(&self, caps: &plurx_core::playback::DeviceCaps) -> bool {
+        crate::transcode::native_fel_eligible(
+            caps,
+            self.transport.as_deref(),
+            self.automatic(),
+            self.split_audio.unwrap_or_else(|| caps.plays_split_av()),
         )
     }
 
@@ -2234,13 +2258,19 @@ impl CreateSession {
         for sink in &mut sinks {
             sink.sample_rates_hz.sort_unstable();
         }
-        Some(serde_json::json!([
-            entries,
-            decoders,
-            sinks,
-            self.split_audio.unwrap_or_else(|| caps.plays_split_av()),
-            self.transport,
-        ]))
+        let mut intent = vec![
+            serde_json::json!(entries),
+            serde_json::json!(decoders),
+            serde_json::json!(sinks),
+            serde_json::json!(self.split_audio.unwrap_or_else(|| caps.plays_split_av())),
+            serde_json::json!(self.transport),
+        ];
+        // The in-band video entry can change the audio carrier for a Dolby
+        // Vision copy. Keep the prior fingerprint where that claim is absent.
+        if self.preserve_dolby_vision == Some(true) && self.native_fel_eligible(caps) {
+            intent.push(serde_json::json!("hev1"));
+        }
+        Some(serde_json::Value::Array(intent))
     }
 
     pub(super) fn candidate_auto_policy(&self) -> bool {
@@ -2265,10 +2295,7 @@ impl CreateSession {
         height: i64,
     ) -> crate::transcode::SessionRequest {
         use crate::transcode::SessionKind;
-        // Viewer intent when the client states it; otherwise the old
-        // wire-presence inference, which is right for every client that has
-        // no separate quality answer to give.
-        let automatic = self.quality_auto.unwrap_or(self.height.is_none());
+        let automatic = self.automatic();
         let kind = if self.copy == Some(true) {
             SessionKind::Copy {
                 aac: self.aac == Some(true),
@@ -2555,16 +2582,24 @@ pub(crate) fn muxed_catalog_audio_claim(
     offset_ms: i64,
     split_requested: bool,
     copy_scope: Option<(bool, bool)>,
+    native_fel: bool,
 ) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
     use plurx_core::playback::audio::AudioClaim;
 
     caps.validate_hls_audio()?;
-    // Dolby Vision conversion can negotiate native FEL without the basic
-    // split flag. Decision preview has no per-start transport to prove muxed.
-    if !matches!(copy_scope, Some((_, false))) || split_requested {
-        return AudioClaim::from_caps(caps);
+    // Ordinary split copy never carries Dolby Vision conversion. The only
+    // split option for conversion is native FEL; `native_fel` is the shared
+    // admission (`crate::transcode::native_fel_eligible`) the worker applies.
+    let muxed = match copy_scope {
+        Some((_, true)) => !native_fel,
+        Some((_, false)) => !split_requested,
+        None => false,
+    };
+    if muxed {
+        AudioClaim::for_muxed_copy(caps, selected_copy_audio(file, audio_index), offset_ms)
+    } else {
+        AudioClaim::from_caps(caps)
     }
-    AudioClaim::for_muxed_copy(caps, selected_copy_audio(file, audio_index), offset_ms)
 }
 
 fn selected_copy_audio(
@@ -2605,9 +2640,25 @@ pub(crate) fn reconcile_request_audio(
     source: Option<&MediaFile>,
     request: &mut crate::transcode::SessionRequest,
 ) {
+    use crate::transcode::SessionKind;
     use plurx_core::playback::audio::AudioClaim;
 
-    let copy = matches!(request.kind, crate::transcode::SessionKind::Copy { .. });
+    // A qualified muxed claim for conversion already ruled out native FEL.
+    // Retire the generic split preference before resolving the actual recipe.
+    if matches!(
+        request.kind,
+        SessionKind::Copy {
+            convert_dolby_vision: true,
+            ..
+        }
+    ) && request
+        .audio_claim
+        .as_ref()
+        .is_some_and(|claim| claim.muxed_copy.is_some())
+    {
+        request.split_audio = false;
+    }
+    let copy = matches!(request.kind, SessionKind::Copy { .. });
     if request.split_audio || !copy {
         request.audio_claim = request
             .audio_claim
@@ -3944,7 +3995,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
                         .iter()
                         .filter(|entry| source.video_codec.as_deref() == Some(entry.codec.as_str()))
                         .any(|entry| {
-                            entry.geometry_admission(width, height, rate) != Some(false)
+                            caps.video_geometry_admission(entry, width, height, rate) != Some(false)
                                 && (entry.max_frame_rate.is_none() || rate.is_some())
                         });
                     if !fits {
@@ -10550,8 +10601,12 @@ fn validate_prepared_copy_head(
     if !caps.video.iter().any(|entry| {
         entry.codec == codec
             && (entry.profiles.is_empty() || entry.profiles.iter().any(|claim| claim == profile))
-            && entry.geometry_admission(u32::from(facts.width), u32::from(facts.height), None)
-                != Some(false)
+            && caps.video_geometry_admission(
+                entry,
+                u32::from(facts.width),
+                u32::from(facts.height),
+                None,
+            ) != Some(false)
             && match dolby_vision_profile {
                 Some(delivered) => entry.dv_profiles.contains(&delivered),
                 None => actual_transfer.is_some_and(|actual| entry.present.contains(&actual)),

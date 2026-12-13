@@ -1291,24 +1291,24 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
-/// Rewind the Plex source connector tables (v159 accounts, v160 imports, v161
-/// sessions, v162 server epochs, v163 the session player key, v164 the
-/// session predecessor and v165 its playing account, which go with their
+/// Rewind the Plex source connector tables (v160 accounts, v161 imports, v162
+/// sessions, v163 server epochs, v164 the session player key, v165 the
+/// session predecessor and v166 its playing account, which go with their
 /// table). They are newest and
 /// independent of every older extension, so the fixture drops them only when
 /// they are empty.
-fn rewind_empty_plex_to_v158(conn: &rusqlite::Connection) {
+fn rewind_empty_plex_to_v159(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("Plex ordinal");
-    if !(159..=165).contains(&version) {
+    if !(160..=166).contains(&version) {
         return;
     }
     let tables = [
-        (162, "plex_server_epochs"),
-        (161, "sharing_plex_sessions"),
-        (160, "sharing_plex_imports"),
-        (159, "plex_accounts"),
+        (163, "plex_server_epochs"),
+        (162, "sharing_plex_sessions"),
+        (161, "sharing_plex_imports"),
+        (160, "plex_accounts"),
     ];
     within_fixture_savepoint(conn, || {
         for (introduced, table) in tables {
@@ -1322,9 +1322,26 @@ fn rewind_empty_plex_to_v158(conn: &rusqlite::Connection) {
             conn.execute_batch(&format!("DROP TABLE {table};"))
                 .expect("drop Plex table");
         }
-        conn.pragma_update(None, "user_version", 158)
+        conn.pragma_update(None, "user_version", 159)
             .expect("Plex rewind ordinal");
     });
+}
+
+/// Remove the v159 Activity later-run indexes: two indexes over tables that
+/// stay, with no marker of their own. Indexes hold no data.
+fn rewind_later_run_indexes_to_v158(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("later-run index ordinal");
+    if version != 159 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP INDEX background_jobs_later_run; \
+         DROP INDEX analysis_requests_later_run; \
+         PRAGMA user_version=158;",
+    )
+    .expect("remove later-run indexes");
 }
 
 /// Step v158 (terminal history sweep version 2) back to the published
@@ -1792,17 +1809,17 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
     // Rewind appended extensions in reverse order: the Plex tables
-    // (v159-v165) are the newest, then terminal history sweep version 2
+    // (v160-v166), then the Activity later-run indexes (v159), then terminal history sweep version 2
     // (v158), then provisional subtitle source proofs (v157), then F+
-    // retention by key (v156),
-    // then the terminal history sweep (v155), then the
+    // retention by key (v156), then the terminal history sweep (v155), then the
     // apply-path indexes (v154), then per-job required resources (v153), then
     // access tokens (v152), then the title Prepare request (v151), then the
     // AI authority overlay and older ones.
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
-        rewind_empty_plex_to_v158(conn);
+        rewind_empty_plex_to_v159(conn);
+        rewind_later_run_indexes_to_v158(conn);
         rewind_history_sweep_v2_to_v157(conn);
         rewind_empty_provisional_proof_to_v156(conn);
         rewind_dv_refit_v2_to_v155(conn);

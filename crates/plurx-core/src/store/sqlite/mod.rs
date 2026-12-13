@@ -70,23 +70,23 @@ pub(crate) const OFFLINE_AUDIO_RECIPE_COLUMN: &str =
     "ALTER TABLE offline_packages ADD COLUMN audio_recipe TEXT;";
 pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
 pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
-/// The Plex session player key (v163); an older source has none, which the
+/// The Plex session player key (v164); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 163;
+pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 164;
 const _: () = assert!(migration_is(
     PLEX_PLAYER_KEY_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
 ));
-/// The Plex session predecessor (v164); an older source has none, which the
+/// The Plex session predecessor (v165); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 164;
+pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 165;
 const _: () = assert!(migration_is(
     PLEX_PREDECESSOR_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
 ));
-/// The Plex session's playing account uuid (v165); an older source has
+/// The Plex session's playing account uuid (v166); an older source has
 /// none, which the Hiqlite import projects as NULL.
-pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 165;
+pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 166;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNT_UUID_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
@@ -1455,19 +1455,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v158: the terminal history sweep carries the whole retention rule; the
     // hourly prune that ranked all terminal history is gone.
     super::analysis_history_sweep::MIGRATION_V2,
-    // v159: linked Plex accounts (Plex source connector).
+    // v159: indexes for the Activity view's later-run lookups.
+    super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
+    // v160: linked Plex accounts (Plex source connector).
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
-    // v160: Plex imports beside their sharing_imports rows.
+    // v161: Plex imports beside their sharing_imports rows.
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
-    // v161: Plex playback sessions.
+    // v162: Plex playback sessions.
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
-    // v162: each Plex server's durable catalogue epoch.
+    // v163: each Plex server's durable catalogue epoch.
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
-    // v163: the viewer's player on each Plex session row.
+    // v164: the viewer's player on each Plex session row.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
-    // v164: the predecessor a make-before-break Plex successor names.
+    // v165: the predecessor a make-before-break Plex successor names.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
-    // v165: the Plex account a session plays as, under a user's own link.
+    // v166: the Plex account a session plays as, under a user's own link.
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
 ];
 

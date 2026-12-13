@@ -1849,6 +1849,43 @@ async fn drain_bounded(
         Ok(bytes)
     }
 }
+
+/// A stage's stderr as a failure detail that leads with its own verdict.
+///
+/// The helpers end with one `Segment refused: …` or `Probe failed: …` line,
+/// but FFmpeg's demuxer warnings (for example "Could not find codec
+/// parameters" for the soundtrack streams the helper discards) come first.
+/// Every consumer of the detail is bounded -- the enhancement status keeps
+/// 512 characters -- so leading with the log hid the cause behind noise.
+/// The verdict goes first and the remaining lines follow, one per `|`, so
+/// the log is still there for whoever reads the full detail. Every `stage`
+/// goes through this; a stage without a verdict line (the FFmpeg encoder and
+/// muxer) keeps its lines in order, trimmed and joined the same way.
+fn helper_failure_detail(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let verdict = lines.iter().rposition(|line| {
+        line.starts_with("Segment refused: ") || line.starts_with("Probe failed: ")
+    });
+    let Some(verdict) = verdict else {
+        return lines.join(" | ");
+    };
+    let log: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != verdict)
+        .map(|(_, line)| *line)
+        .collect();
+    if log.is_empty() {
+        lines[verdict].to_owned()
+    } else {
+        format!("{}; helper log: {}", lines[verdict], log.join(" | "))
+    }
+}
+
 async fn stage<R: Send + Sync + 'static>(
     spawned: Spawned,
     resources: Arc<R>,
@@ -1935,7 +1972,7 @@ async fn stage_with<R: Send + Sync + 'static>(
         tokio::select! {
             result = completed => result.and_then(|(status,(stdout,stderr))| {
                 if status.success() { Ok(stdout) } else {
-                    let stderr = crate::scratch_put::redact(&String::from_utf8_lossy(&stderr));
+                    let stderr = crate::scratch_put::redact(&helper_failure_detail(&String::from_utf8_lossy(&stderr)));
                     Err(helper_exit_error(name, status.code(), &stderr))
                 }
             }),
@@ -3540,6 +3577,35 @@ mod tests {
             "returns only after registered child reap and writers ended"
         );
     }
+    #[test]
+    fn a_helper_failure_leads_with_its_own_verdict() {
+        // The Man with the Bag on a cluster node: two soundtrack warnings came
+        // before the renderer's verdict, and the 512-character status showed
+        // only the warnings.
+        let stderr = "[matroska,webm @ 0x1] Could not find codec parameters for stream 1 (Audio: eac3, 48000 Hz, 6 channels): unspecified sample format\n\
+            Consider increasing the value for the 'analyzeduration' (1000000) and 'probesize' (1048576) options\n\
+            [matroska,webm @ 0x1] Could not find codec parameters for stream 2 (Audio: eac3, 48000 Hz, 6 channels): unspecified sample format\n\
+            Probe failed: bounded decoder-derived base metadata mapping\n";
+        let detail = helper_failure_detail(stderr);
+        assert!(
+            detail.starts_with("Probe failed: bounded decoder-derived base metadata mapping; helper log: [matroska,webm"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("sample format | Consider"),
+            "lines stay apart: {detail}"
+        );
+        assert_eq!(
+            helper_failure_detail("Segment refused: not FEL\n"),
+            "Segment refused: not FEL"
+        );
+        assert_eq!(
+            helper_failure_detail("first\n\nsecond\n"),
+            "first | second",
+            "a log without a verdict keeps its order"
+        );
+    }
+
     #[tokio::test]
     async fn refusal_deadline_and_diagnostic_overflow_retire_owned_children() {
         let cache = tempfile::tempdir().expect("runtime cache");
