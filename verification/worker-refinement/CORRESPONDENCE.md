@@ -109,7 +109,7 @@ review awaiting an independent check, not execution evidence.
 
 | T4 behaviour (source) | Model action or property | Still holds? | Model change |
 |---|---|---|---|
-| `scan_request` joins the request record with its v2 sidecar (`waiting_on`, `files`); `scan_request_creator` reads the creating key ([`library_work.rs`](../../crates/plurxd/src/library_work.rs)) | None; read-only observation by the HTTP caller | Yes: reads only; no queue, domain, binding or publication state changes | None |
+| `scan_request` joins the request record with its v2 sidecar (`waiting_on`, `files`); `scan_request_creator` reads the creating key ([`library_work.rs`](../../crates/plurxd-app/src/library_work.rs)) | None; read-only observation by the HTTP caller | Yes: reads only; no queue, domain, binding or publication state changes | None |
 | The status projection reports `running` for a pending request whose job holds a live claim, and `code: path_unreadable` for a failed request whose error says so ([`library_work.rs`](../../crates/plurxd-app/src/library_work.rs)) | None; derived from the durable record | Yes: pure projection of existing fields | None |
 
 Whole-file pins only are refreshed; models, configurations and properties are
@@ -125,9 +125,9 @@ adds typed path outcomes, `request_key` replay, `wait_ms` and
 
 | T3 behaviour (source) | Model action or property | Still holds? | Model change |
 |---|---|---|---|
-| `request_scan_v2`: admission through `enqueue_library_work_v2` (reviewed with T1); a colliding `request_key` answers with the existing request; an advisory `queue_position:<n>` write when the request joins a running targeted job ([`library_work.rs`](../../crates/plurxd/src/library_work.rs)) | None in the worker models: each starts with one selected durable request already admitted | Yes: admission creates or joins demand through the unchanged `ENQUEUE_SQL`; the replay read and the advisory write change no queue, domain, binding or publication state | None |
+| `request_scan_v2`: admission through `enqueue_library_work_v2` (reviewed with T1); a colliding `request_key` answers with the existing request; an advisory `queue_position:<n>` write when the request joins a running targeted job ([`library_work.rs`](../../crates/plurxd-app/src/library_work.rs)) | None in the worker models: each starts with one selected durable request already admitted | Yes: admission creates or joins demand through the unchanged `ENQUEUE_SQL`; the replay read and the advisory write change no queue, domain, binding or publication state | None |
 | `await_scan_request`: the HTTP caller waits on a per-request local `Notify` with a bounded re-read of the durable record, then forgets the signal | None; caller-side waiting outside the worker | Yes: the worker's completion transaction and its waiter settlement are unchanged; the durable record stays the authority | None |
-| A target under a root that cannot be read becomes `TargetError::Unreadable`, recorded as the request's failed result; a target outside every root stays `OutsideRoots` ([`library_work.rs`](../../crates/plurxd/src/library_work.rs), [`scan/mod.rs`](../../crates/plurx-core/src/scan/mod.rs), new `scan/containment.rs`) | Durable jobs `ApplyPublication` (none happens); operation progress `CompleteSend`/`StoreApply` (`complete_library_work` records the per-request result); worker refinement `CompleteSend` | Yes: the scan publishes nothing for that target and completes the request through the same fenced `complete_library_work` path that already recorded `OutsideRoots` failures | None |
+| A target under a root that cannot be read becomes `TargetError::Unreadable`, recorded as the request's failed result; a target outside every root stays `OutsideRoots` ([`library_work.rs`](../../crates/plurxd-app/src/library_work.rs), [`scan/mod.rs`](../../crates/plurx-core/src/scan/mod.rs), new `scan/containment.rs`) | Durable jobs `ApplyPublication` (none happens); operation progress `CompleteSend`/`StoreApply` (`complete_library_work` records the per-request result); worker refinement `CompleteSend` | Yes: the scan publishes nothing for that target and completes the request through the same fenced `complete_library_work` path that already recorded `OutsideRoots` failures | None |
 | `ScanAdmission` re-export ([`state.rs`](../../crates/plurxd-http/src/state.rs)) | None | Yes | None |
 
 Whole-file pins only are refreshed; models, configurations and properties are
@@ -153,10 +153,10 @@ library.
 | `claim_library` accepts the targeted generation beside `library-work-v1`, through main's dispatch-turn readiness ([`background_jobs.rs`](../../crates/plurxd-admission/src/background_jobs.rs)) | Operation progress `ProbeReturn`, `Admission`, `ClaimSend`; worker refinement `Admission`/`ClaimSend` (eligibility over-approximated) | Yes: same `claim_with_resolution`, `ActiveBackgroundJob` and shared library driver; an unknown generation is still skipped | None |
 | Probe-only admission: no heavy permit and no CPU/GPU bundle; `fragment_worker_idle` is always true for it, so heavy-lane occupancy never raises pressure ([`construct.rs`](../../crates/plurxd/src/transcode/manager/construct.rs)) | Operation progress `Admission`, `DropAdmission`, `AdmissionUntilJoined`, `AttemptCleanup`; durable jobs `PauseSource`/`ResumeSource`; worker refinement boundary `select.admission_pressure` | Yes: the admission is still one owned object, held in the environment's `Arc` through `JoinWork` and dropped after release. Removing heavy-lane pressure only removes optional pause and pressure schedules; a subset of the modeled schedules keeps S8 and the safety results. Foreground source pressure still reaches the Linux source driver. Operation progress's `Admission` premise (try-only) describes the `library-work-v1` path; the targeted path skips `admit_fragment` and `Tick` pressure cancel and does not instantiate it | None |
 | A targeted candidate this node does not claim: skipped before the claim while playback protection is set (`background_yield_reason()`) or this node may not run cluster jobs (`may_run_cluster_jobs`), or refused by `CLAIM_SQL` at the two-holder provider cap or on a lost race. While the job is still queued (protection, the provider cap), `refresh_targeted_wait` rewrites `waiting_on` to `full_scan:<library>` when its own fence's lease is visibly live, otherwise to empty ([`background_jobs.rs`](../../crates/plurxd-admission/src/background_jobs.rs) `claim_library`, `library_candidate_readiness`) | No modeled transition: operation progress `StoreApply` claims unconditionally and has no claim-refused outcome | Yes: the job holds no claim, domain or binding; the probe-only admission is dropped at `continue`. The lease read is a local hint (`lease_expiry_hint`) and the write is advisory sidecar state, holding no lock | None |
-| Fence refusal of a targeted job: advisory `waiting_on = full_scan:<library>`, yield with not-before `min(driver, now+250 ms)`; acquired fence clears `waiting_on`; a non-targeted release wakes the local library loop ([`env.rs`](../../crates/plurxd/src/library_work/env.rs)) | Durable jobs `AcquireDomain`, `RefusalRelease`, `RefusalSettle` (`notBefore = sample + YieldMs`); operation progress `PeerAcquire`, `CallerReturn` (domain refused), `Wake`; worker refinement `DomainSend`/`DomainApply`, `Wake` | Yes: the refusal still releases nothing it does not own and yields with a positive not-before. `YieldMs` (2) is an abstract positive delay; the model keeps no duration ratio (its `LeaseMs` is 1). The concrete 5 s and 250 ms both map to it. The local wake only shortens polling, a fairness premise | None; the bind-refusal row now names both delays |
-| Targeted scan with `expected_files`: forced probe of the named files and per-file placed reports written to the sidecar ([`library_work.rs`](../../crates/plurxd/src/library_work.rs), [`scan/mod.rs`](../../crates/plurx-core/src/scan/mod.rs) `scan_path_targeted`) | Durable jobs `BindAttempt` → `FacadePrecheck`/`Submit`/`ApplyPublication`; operation progress `ScanStart`…`ScanFinish`, `ItemSend`, `CompleteSend`; worker refinement `ScanStart`, `ItemSend` | Yes: it publishes through the same bound `PublicationStore` and `insert_item_fenced` after binding (bind-before-work unchanged). The report write is advisory sidecar state | None |
+| Fence refusal of a targeted job: advisory `waiting_on = full_scan:<library>`, yield with not-before `min(driver, now+250 ms)`; acquired fence clears `waiting_on`; a non-targeted release wakes the local library loop ([`env.rs`](../../crates/plurxd-app/src/library_work/env.rs)) | Durable jobs `AcquireDomain`, `RefusalRelease`, `RefusalSettle` (`notBefore = sample + YieldMs`); operation progress `PeerAcquire`, `CallerReturn` (domain refused), `Wake`; worker refinement `DomainSend`/`DomainApply`, `Wake` | Yes: the refusal still releases nothing it does not own and yields with a positive not-before. `YieldMs` (2) is an abstract positive delay; the model keeps no duration ratio (its `LeaseMs` is 1). The concrete 5 s and 250 ms both map to it. The local wake only shortens polling, a fairness premise | None; the bind-refusal row now names both delays |
+| Targeted scan with `expected_files`: forced probe of the named files and per-file placed reports written to the sidecar ([`library_work.rs`](../../crates/plurxd-app/src/library_work.rs), [`scan/mod.rs`](../../crates/plurx-core/src/scan/mod.rs) `scan_path_targeted`) | Durable jobs `BindAttempt` → `FacadePrecheck`/`Submit`/`ApplyPublication`; operation progress `ScanStart`…`ScanFinish`, `ItemSend`, `CompleteSend`; worker refinement `ScanStart`, `ItemSend` | Yes: it publishes through the same bound `PublicationStore` and `insert_item_fenced` after binding (bind-before-work unchanged). The report write is advisory sidecar state | None |
 | Local completion signals for `wait_ms` and the targeted scan returning placed reports ([`library_work.rs`](../../crates/plurxd-app/src/library_work.rs)) | None; caller-side waiting outside the worker | Yes: node-local `Notify`; the durable request record stays the authority | None |
-| At the start of a targeted pass, `process_library_requests` clears the requests' `waiting_on` ([`library_work.rs`](../../crates/plurxd/src/library_work.rs)) | None; inside `ScanStart`'s bound work, before any publication | Yes: a plain sidecar write through the Store, not the publisher; it holds no queue-token or publication lock across the await and changes no authority state | None |
+| At the start of a targeted pass, `process_library_requests` clears the requests' `waiting_on` ([`library_work.rs`](../../crates/plurxd-app/src/library_work.rs)) | None; inside `ScanStart`'s bound work, before any publication | Yes: a plain sidecar write through the Store, not the publisher; it holds no queue-token or publication lock across the await and changes no authority state | None |
 
 **Isolation from a running scan.** The targeted job requires no source
 reader, so `CLAIM_SQL`'s second-reader clause never refuses it. Beside a
@@ -235,7 +235,7 @@ refreshed.
 ## Scan stack and canonical bootstrap — scoped source audit on 2026-11-04
 
 Codex agent `/root/recovery_design_audit` reviewed the frozen
-[library environment](../../crates/plurxd/src/library_work/env.rs) correction
+[library environment](../../crates/plurxd-app/src/library_work/env.rs) correction
 against `460d8e6d3ec494f2335ed4bbdfa6601f54bfa380`. All 13 prior environment
 fingerprints match the base, and retained anchors remain unique. Refresh those
 13 existing action/boundary source pins and the containing correspondence
@@ -319,7 +319,7 @@ without a local completion bound. Thus `FinishRetire` retains its existing
 queue meaning; its source anchor also contains an additional unmodeled wait
 before `DropAdmission`. A model cleanup result does not prove this wait ends.
 
-[The environment](../../crates/plurxd/src/library_work/env.rs) retains the
+[The environment](../../crates/plurxd-app/src/library_work/env.rs) retains the
 physical admission `Arc` in the awaited work future. Work join still precedes
 domain release, queue retirement and physical admission drop. Linux source
 pressure now uses verified pause and durable source-slot reacquisition inside
@@ -331,7 +331,7 @@ Additional core claim eligibility and paused-reservation renewal states also
 remain outside the model. Neither selected lock facts nor existing filesystem,
 backend and runtime premises establish progress through these new mechanisms.
 
-[The library entry file](../../crates/plurxd/src/library_work.rs) only adds
+[The library entry file](../../crates/plurxd-app/src/library_work.rs) only adds
 the probe-input module declaration; its selected bodies and test schedules
 are unchanged. [The storage schedules](../../crates/plurx-core/tests/store_contract/formal_publication.rs)
 only gate an `Arc` import by their existing feature. These source edits add
@@ -478,7 +478,7 @@ contention.
 ## Event projection — selected orders, not complete traces
 
 The test-only task-local observer in
-[`library_work.rs`](../../crates/plurxd/src/library_work.rs) reports these
+[`library_work.rs`](../../crates/plurxd-app/src/library_work.rs) reports these
 events from the real `work_library_queue` path:
 
 `Claimed`, `DomainUnavailable`, `DomainAcquired`, `Bound`, `Processing`,
@@ -584,12 +584,12 @@ rustup run 1.97.1 cargo fmt --all --check
 After final review, the focused unit commands are:
 
 ```bash
-rustup run 1.97.1 cargo test -p plurxd library_worker_ -- --nocapture
+rustup run 1.97.1 cargo test --locked -p plurxd-app --lib library_worker_ -- --nocapture
 rustup run 1.97.1 cargo test --locked -p plurx-core --features hiqlite-contract-tests --test store_contract formal_publication_library_ -- --nocapture
 ```
 
-The first filter selects the five `library_worker_*` tests. The second selects
-the two new library publication schedules against the contract backends,
+The first filter selects library worker tests. The second selects
+two library publication schedules against the contract backends,
 including the Hiqlite contract backend. Neither unit command nor any model
 configuration has been run in this phase. The source tests and model configs
 are conformance evidence for selected schedules and assumptions; they do not

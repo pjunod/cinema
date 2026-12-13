@@ -1813,7 +1813,7 @@ Run the fast playback policy checks without FFmpeg or a browser.
 ```bash
 cargo test -p plurx-core playback
 cargo test --locked -p plurxd-http --lib http::stream::tests::every_verdict_has_one_server_owned_execution_plan
-cargo test --locked -p plurxd-media-core --lib media_sessions::tests::
+cargo test --locked -p plurxd-media-core -p plurxd-http --lib media_sessions::tests::
 node tests/playback/web-policy.test.js   # shipped browser policy
 make apple-test                          # Apple transport/fallback/subtitles
 make android-test                        # Android caps/fallback/subtitles

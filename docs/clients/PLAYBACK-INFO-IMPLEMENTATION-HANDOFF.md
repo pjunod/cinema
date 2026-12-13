@@ -593,17 +593,15 @@ cargo check -p plurxd --all-targets --locked
 cargo clippy -p plurxd --all-targets --locked -- -D warnings
 ```
 
-Add targeted behavioral tests with a common discoverable name such as
-`playback_info_stream_format`, then verify the filter executes the expected
-tests rather than zero cases:
+Run the stream format tests in the media core package. Check that the
+filter finds the expected cases.
 
 ```bash
-cargo test -p plurxd --bin plurxd --locked playback_info_stream_format
+cargo test --locked -p plurxd-media-core --lib playback_info_stream_format
 ```
 
-That name is a proposed test prefix, not a currently existing test. Run the
-broader package loop required by the repository workflow before final
-qualification; do not represent a filter-only run as the unit suite.
+Run the broader package checks before final qualification. Record
+the filtered results separately.
 
 ```bash
 make apple-build                               # Existing iOS/tvOS compile target.

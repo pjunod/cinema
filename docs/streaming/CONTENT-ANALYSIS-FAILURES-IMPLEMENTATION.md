@@ -683,10 +683,9 @@ address findings, then mark ready to start the fast lane; merging does not deplo
 Where the supplied AGENTS rules additionally require effort/promotion
 evidence, satisfy those applicable gates too. Do not use CI as the compiler.
 
-Run these on the exact candidate in the pinned compiler environment. These
-are implementation commands, **not checks claimed run while writing this
-document**. `content_analysis_` tests are to be added by the packages above;
-zero matched tests is a failure of the validation command, not a pass.
+Run these checks on the exact candidate using the pinned compiler.
+Treat zero matched tests as a failed check. These commands document
+the intended validation procedure.
 
 ```bash
 rustup run 1.97.1 rustc --version
@@ -695,9 +694,9 @@ rustup run 1.97.1 cargo check -p plurxd --all-targets --locked
 rustup run 1.97.1 cargo clippy -p plurxd --all-targets --locked -- -D warnings
 rustup run 1.97.1 cargo test -p plurx-core --locked content_analysis_
 rustup run 1.97.1 cargo test -p plurx-core --locked --features hiqlite-contract-tests content_analysis_
-rustup run 1.97.1 cargo test -p plurxd --bin plurxd --locked content_analysis_
-rustup run 1.97.1 cargo test -p plurxd --bin plurxd --locked fragindex::tests
-rustup run 1.97.1 cargo test -p plurxd --bin plurxd --locked a_seek_into_the_audio_tail
+rustup run 1.97.1 cargo test --locked -p plurxd-media-core -p plurxd-http --lib content_analysis_
+rustup run 1.97.1 cargo test --locked -p plurxd-media-core --lib fragindex::tests
+rustup run 1.97.1 cargo test --locked -p plurxd-media-core --lib a_seek_into_the_audio_tail
 node --test tests/web/content-analysis-failures.test.js
 python3 tests/operations/test_docs_index.py
 ```
