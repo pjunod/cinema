@@ -73,6 +73,35 @@ const geometry=page=>page.evaluate(()=>{const v=document.getElementById("video")
     active:document.activeElement?.id||document.activeElement?.dataset?.piTab||document.activeElement?.dataset?.piAction||document.activeElement?.tagName};});
 const shot=async(page,name)=>{if(output)await page.screenshot({path:path.join(output,`${name}.png`)});};
 
+test("playback text meets 4.5 to 1 in every shipped palette and appearance",async()=>{
+  const {browser,page}=await openPlayer({width:1440,height:810});
+  try{
+    const failures=await page.evaluate(()=>{
+      const hex=rgb=>"#"+rgb.match(/\d+/g).slice(0,3).map(v=>Number(v).toString(16).padStart(2,"0")).join("");
+      const failures=[];
+      for(const theme of Object.keys(THEMES))for(const mode of ["dark","light"]){
+        if(!THEMES[theme][mode])continue;
+        localStorage.setItem("plurx_theme",theme);
+        localStorage.setItem("plurx_appearance",mode);
+        applyTheme();
+        for(const id of ["statsov","pistrip"]){
+          const host=document.getElementById(id),bg=hex(getComputedStyle(host).backgroundColor);
+          for(const role of ["strong","neutral","info","ok","warn","bad","accent"]){
+            const probe=document.createElement("span");
+            probe.className="pi-"+role;
+            host.append(probe);
+            const fg=hex(getComputedStyle(probe).color);
+            probe.remove();
+            if(themeContrast(fg,bg)<4.5)failures.push({theme,mode,id,role,fg,bg});
+          }
+        }
+      }
+      return failures;
+    });
+    assert.deepEqual(failures,[]);
+  }finally{await browser.close();}
+});
+
 test("keyboard: Info opens the docked panel, Tab walks out of it, the arrows beside it seek, Escape returns to Info without pausing or seeking",async()=>{
   const {browser,page,errors,decisions}=await openPlayer({width:1440,height:810});
   try{
@@ -383,5 +412,30 @@ test("Live TV: the open panel follows the picture into fullscreen and back to th
     const docked=await where();
     assert.equal(docked.parent,"body");
     assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
+test("the pinned strip keeps the complete picture and buffer beside both buttons at narrow widths",async()=>{
+  const {browser,page}=await openPlayer({width:390,height:810});
+  try{
+    await page.evaluate(()=>{playerActivity();document.getElementById("statsbtn").click();});
+    await page.locator('#statsov [data-pi-action="pin"]').click();
+    for(const width of [320,360,390,430,561,701,800,1024]){
+      await page.setViewportSize({width,height:810});
+      const fit=await page.evaluate(()=>{
+        const strip=document.getElementById("pistrip");
+        strip.innerHTML=playbackInfoStripHtml({strip:[
+          {id:"method",strong:"Direct Stream",glyph:"swap",role:"info"},
+          {id:"picture",text:"3840×2160",range:"Dolby Vision 8.1"},
+          {id:"buffer",label:"Buffer",strong:"119.8 s"},
+          {id:"audio",text:"English · Dolby TrueHD 7.1",optional:true},
+          {id:"rate",text:"110.4 Mbps",optional:true}]});
+        const items=strip.querySelector(".pi-strip-items");
+        return {overflow:items.scrollWidth-items.clientWidth,
+          visible:[...items.children].slice(0,3).every(el=>el.offsetWidth>0),
+          targets:[...strip.querySelectorAll("button")].filter(el=>el.offsetWidth>=44&&el.offsetHeight>=44).length};
+      });
+      assert.deepEqual(fit,{overflow:0,visible:true,targets:2},`strip at ${width}px`);
+    }
   }finally{await browser.close();}
 });

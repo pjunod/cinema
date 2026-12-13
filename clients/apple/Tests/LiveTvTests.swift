@@ -1899,17 +1899,22 @@ final class LiveTvTests: XCTestCase {
     func testLiveTvServerStateUsesTheJobWords() {
         let player = LiveTvPlayerFacts.from(events: [], behindEdgeSeconds: nil, bufferedSeconds: nil,
                                             attachedAt: nil, asOf: Date(timeIntervalSince1970: 1_700_000_000))
-        func state(_ phase: String) -> String? {
+        func state(_ phase: String) -> PlaybackInfoReading? {
             let status = LiveTvStatus(state: phase, channel: channel, ownerNodeId: "", encoder: "", outputHeight: 0,
                                       signal: nil)
             return LiveTvPlaybackInfoSource(channel: channel, programmeTitle: nil, sessionId: "lt-1", status: status,
                                             delivery: nil, player: player, state: .playing, audioRoute: nil)
-                .reading("status")?.value
+                .reading("status")
         }
-        XCTAssertEqual(state("starting"), "Queued")
-        XCTAssertEqual(state("provisional"), "Running")
-        XCTAssertEqual(state("active"), "Running")
-        XCTAssertEqual(state("failed"), "Failed")
+        XCTAssertEqual(state("starting")?.value, "Queued")
+        XCTAssertEqual(state("provisional")?.value, "Running")
+        XCTAssertEqual(state("active")?.value, "Running")
+        XCTAssertEqual(state("failed")?.value, "Failed")
+        XCTAssertEqual(state("provisional")?.note, "Plan not yet confirmed")
+        XCTAssertNil(state("active")?.note)
+        XCTAssertNil(state(""))
+        XCTAssertNil(state("inactive"))
+        XCTAssertNil(state("restart_requested"))
         // A status with no signal data is the tuner's answer, and it is listed.
         let status = LiveTvStatus(state: "active", channel: channel, ownerNodeId: "", encoder: "", outputHeight: 0, signal: nil)
         let snapshot = LiveTvPlaybackInfoSource(channel: channel, programmeTitle: nil, sessionId: "lt-1", status: status,

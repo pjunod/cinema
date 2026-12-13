@@ -598,7 +598,10 @@ function liveTvPlaybackInfoReadings(){
   values.subtitles=selectedCaption?liveTvCaptionTrackLabel(selectedCaption.track,selectedCaption.index):"Off";
   if(selectedCaption) notes.subtitles="Text appears when this broadcast supplies cues";
   values.status=liveTvServerJob(status);
-  if(status?.encoder) values.encoder=status.encoder;
+  // An encoder is drawn only for a stream the sent description, or else the
+  // plan, says is encoded, and only once the server names it; a copied
+  // channel or a pending encoder has none.
+  if(action==="encode"&&typeof status?.encoder==="string"&&status.encoder&&status.encoder!=="pending") values.encoder=status.encoder;
   if(sessionId) values.session=sessionId;
   if(plan?.reasons?.length) values.reason=plan.reasons.map(r=>[r.code,r.explanation].filter(Boolean).join(": ")).join(" · ");
   // Reception exactly as the tuner reports it; a tuner that reports none

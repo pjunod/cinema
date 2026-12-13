@@ -76,7 +76,7 @@ internal val PlaybackInfoFields: List<InfoField> = listOf(
     InfoField("source_bitrate", "Source bitrate", InfoPage.Picture, null, "DRTCLO", setOf()),
     InfoField("container", "Container", InfoPage.Picture, null, "DRTCLO", setOf()),
     InfoField("source_audio", "Source audio track", InfoPage.Audio, null, "DRTCLO", setOf(SummaryPlace.Overview)),
-    InfoField("source_file", "File", InfoPage.Diagnostics, "Session", "DRTCO", setOf()),
+    InfoField("source_file", "File", InfoPage.Diagnostics, "Session", "DRTC", setOf()),
     InfoField("av_offset", "AV offset", InfoPage.Diagnostics, "Player", "DRTCLO", setOf()),
     InfoField("decode_resolution", "Player display size", InfoPage.Picture, null, "DRTCLO", setOf(SummaryPlace.Overview, SummaryPlace.Strip)),
     InfoField("stream_frame", "Stream frame", InfoPage.Picture, null, "RTCL", setOf(SummaryPlace.Overview)),

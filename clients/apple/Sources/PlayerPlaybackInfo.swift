@@ -10,6 +10,30 @@ extension DeliveredAudio {
     }
 }
 
+/// Whether each HLS session plays a finished conversion (design §2.7): a
+/// whole-file (VOD) encode is a cached transcode only when its session's
+/// first status answer is already a finished, admitted encode. VOD says how
+/// the server encodes, not that it has finished. Decided once per session id
+/// and kept across a new session, so a transcode that finishes while it plays
+/// stays a transcode, a session reads as one before its first answer, and a
+/// rolled-back predecessor keeps its own decision. The web and Android decide
+/// the same way.
+struct CachedTranscodeDecisions: Equatable {
+    private var finishedAtFirstAnswer: [String: Bool] = [:]
+
+    /// The server answered for `session`: only its first answer decides.
+    mutating func answered(session: String, status: PlaybackSessionStatus) {
+        guard finishedAtFirstAnswer[session] == nil else { return }
+        finishedAtFirstAnswer[session] = status.producerState == "complete" && status.admitted == true
+    }
+
+    /// A whole-file encode whose session's first answer was finished and admitted.
+    func isCached(session: String?, isVOD: Bool) -> Bool {
+        guard isVOD, let session else { return false }
+        return finishedAtFirstAnswer[session] == true
+    }
+}
+
 /// The HLS status poll as the Playback info panel sees it (design §2.7). A
 /// failed poll keeps the last sample for this session, now stale, so the
 /// panel can show it with its age and say the request failed; a success
@@ -61,7 +85,7 @@ struct PlayerPlaybackInfoSource {
         case .directPlay: return .directPlay
         case .directStream: return .directStream
         // `classify` never answers pending: the player always has a verdict.
-        case .transcode, .pending: return controller.isVOD ? .cachedTranscode : .transcode
+        case .transcode, .pending: return controller.isCachedTranscode ? .cachedTranscode : .transcode
         }
     }
 
@@ -157,7 +181,7 @@ struct PlayerPlaybackInfoSource {
     }
 
     private var producerCompleted: Bool {
-        ["completed", "complete", "done", "finished"].contains(polledStatus?.producerState?.lowercased() ?? "")
+        ["completed", "complete", "done", "finished", "vod"].contains(polledStatus?.producerState?.lowercased() ?? "")
     }
 
     /// Readings built from the server's status sample. Once a poll fails they
@@ -219,9 +243,6 @@ struct PlayerPlaybackInfoSource {
             let text = [track.codec.uppercased(), PlaybackInfoFormat.channels(track.channels),
                         track.language?.uppercased(), track.title].compactMap { $0 }.joined(separator: " · ")
             return PlaybackInfoReading(value: text + (extra > 0 ? " · +\(extra) tracks" : ""))
-        case "source_file":
-            guard let raw = controller.decision?.delivery?.url ?? controller.decision?.playUrl else { return nil }
-            return PlaybackInfoReading(value: raw.removingPercentEncoding ?? raw)
         case "av_offset":
             return Self.avOffsetReading(applied: controller.decision?.audioOffsetMs,
                                         declared: controller.decision?.declaredOffsetMs)
@@ -329,7 +350,7 @@ struct PlayerPlaybackInfoSource {
             guard let status else { return nil }
             var reading = PlaybackServerJobState.reading(producerState: status.producerState,
                                                          suspended: status.suspended, holdReason: status.holdReason)
-            reading.ageSeconds = statusAge
+            reading?.ageSeconds = statusAge
             return reading
         case "encoder":
             return (status?.encoder ?? controller.encoder).map { PlaybackInfoReading(value: $0) }
@@ -478,9 +499,15 @@ enum PlaybackStatsReadings {
 /// Queued · Running · Paused (with the hold reason) · Completed · Stalled ·
 /// Failed, each with its glyph. `held` and `hold_reason` fold in here.
 enum PlaybackServerJobState {
-    static func reading(producerState: String?, suspended: Bool?, holdReason: String?) -> PlaybackInfoReading {
+    static func reading(producerState: String?, suspended: Bool?, holdReason: String?) -> PlaybackInfoReading? {
         let raw = producerState?.lowercased().replacingOccurrences(of: "_", with: " ") ?? ""
-        if suspended == true || raw.contains("hold") || raw.contains("paus") || raw.contains("suspend") {
+        if raw == "failed" {
+            return PlaybackInfoReading(value: "Failed", tone: .danger, symbol: "xmark.octagon.fill")
+        }
+        if raw == "complete" || raw == "vod" {
+            return PlaybackInfoReading(value: "Completed", tone: .ok, symbol: "checkmark.circle.fill")
+        }
+        if suspended == true || raw == "held" || raw.contains("hold") || raw.contains("paus") || raw.contains("suspend") {
             let reason = holdReason.map { " · holding: \(holdDescription($0))" } ?? ""
             return PlaybackInfoReading(value: "Paused\(reason)", tone: .info, symbol: "pause.circle.fill")
         }
@@ -493,8 +520,10 @@ enum PlaybackServerJobState {
             return PlaybackInfoReading(value: "Completed", tone: .ok, symbol: "checkmark.circle.fill")
         case let s where s.contains("queue") || s.contains("pending") || s.contains("start") || s.contains("wait"):
             return PlaybackInfoReading(value: "Queued", tone: .info, symbol: "clock")
-        default:
+        case "running", "producing":
             return PlaybackInfoReading(value: "Running", tone: .ok, symbol: "play.circle.fill")
+        default:
+            return nil
         }
     }
 

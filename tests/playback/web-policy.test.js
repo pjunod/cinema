@@ -1017,9 +1017,12 @@ test("VOD diagnostics describe the server's job in the suite's words, never a ca
   assert.equal(job(vod, { producer_state: "failed" }), "Failed");
   assert.equal(job(vod, { producer_state: "waiting" }), "Queued");
   assert.doesNotMatch(job(vod, { producer_state: "complete" }), /cache/i);
-  // A rolling session: held is Paused, a long idle delivery is Stalled.
+  // A viewer can stop requesting segments while the producer is idle or
+  // already finished. Only infer a stall for a known running producer.
   assert.equal(job({}, { suspended: true, hold_reason: "time" }), "Paused · holding a time window");
-  assert.equal(job({}, { delivered_idle_ms: 25_000 }), "Stalled");
+  assert.equal(job({}, { delivered_idle_ms: 25_000 }), null);
+  assert.equal(job({}, { producer_state: "running", delivered_idle_ms: 25_000 }), "Stalled");
+  assert.equal(job({}, { producer_state: "complete", delivered_idle_ms: 25_000 }), "Completed");
   assert.equal(job({}, { final: true }), "Completed");
 });
 

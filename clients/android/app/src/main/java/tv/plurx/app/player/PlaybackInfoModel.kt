@@ -189,7 +189,7 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
     val sent = details.sentStream
     val activeSpeed = status?.active_encode_milli_realtime?.let { it / 1_000.0 }
     val speed = activeSpeed ?: status?.recent_speed ?: status?.speed
-    val final = details.kind == SessionKind.CachedTranscode
+    val final = serverProducerCompleted(details)
     val fetchReserveNote = buildList {
         if (status?.suspended == true) add("Holding buffer")
         status?.resume_below_seconds?.let { add("releases below $it s") }
@@ -254,7 +254,7 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
         "started_in" -> details.startedIn to null
         "status" -> server(serverJobState(details)?.word) to null
         "encoder" -> (status?.encoder ?: details.encoder)?.takeIf { it.isNotBlank() && it != "pending" } to null
-        "encode_speed" -> server(speed?.let { String.format(Locale.US, "%.2f×", it) + if (final) " · final" else "" }) to
+        "encode_speed" -> speed?.let { String.format(Locale.US, "%.2f×", it) + if (final) " · final" else stale } to
             if (activeSpeed == null && status?.recent_speed == null && status?.speed != null) "average" else null
         "production_actual" -> server(status?.production_ahead_seconds?.let { formatSeconds(it.toDouble()) }) to null
         "production_target" -> status?.production_target_seconds?.let { formatSeconds(it.toDouble()) } to status?.production_policy
@@ -615,6 +615,12 @@ internal fun methodReason(details: PlaybackInfoDetails): String? {
 }
 
 /** The server's state in the suite's job words (reference §5). */
+private fun serverProducerCompleted(details: PlaybackInfoDetails): Boolean =
+    when (details.sessionStatus?.producer_state?.lowercase(Locale.US)) {
+        "complete", "vod" -> true
+        else -> false
+    }
+
 internal fun serverJobState(details: PlaybackInfoDetails): InfoStatus? {
     if (details.kind == SessionKind.LiveTv) {
         val state = details.liveServerState?.lowercase(Locale.US) ?: return null
@@ -627,13 +633,17 @@ internal fun serverJobState(details: PlaybackInfoDetails): InfoStatus? {
         }
     }
     val status = details.sessionStatus ?: return null
+    val state = status.producer_state?.lowercase(Locale.US)
     return when {
-        status.suspended == true -> InfoStatus(
+        state == "failed" -> InfoStatus("Failed", InfoGlyph.Error, InfoTone.Bad)
+        serverProducerCompleted(details) -> InfoStatus("Completed", InfoGlyph.Check, InfoTone.Ok)
+        state == "waiting" -> InfoStatus("Queued", InfoGlyph.Clock, InfoTone.Muted)
+        state == "held" || status.suspended == true -> InfoStatus(
             listOfNotNull("Paused", status.hold_reason?.takeIf { it.isNotBlank() }).joinToString(" · "),
             InfoGlyph.Pause, InfoTone.Warn,
         )
-        details.kind == SessionKind.CachedTranscode -> InfoStatus("Completed", InfoGlyph.Check, InfoTone.Ok)
-        else -> InfoStatus("Running", InfoGlyph.Play, InfoTone.Ok)
+        state == "running" || state == "producing" -> InfoStatus("Running", InfoGlyph.Play, InfoTone.Ok)
+        else -> null
     }
 }
 

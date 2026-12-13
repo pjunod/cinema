@@ -38,6 +38,27 @@ function playbackInfo(extra = {}) {
 }
 
 const pi = playbackInfo();
+
+test("rolling and VOD jobs use the producer state even while the viewer is playing", () => {
+  const ctx = vm.createContext({ playbackInfoJob: pi.playbackInfoJob });
+  vm.runInContext(stats.slice(stats.indexOf("function playbackInfoServerJob("),
+    stats.indexOf("function playbackInfoPlayerReason(")), ctx);
+  for (const vod of [false, true]) {
+    const job = (producer_state, extra = {}) => ctx.playbackInfoServerJob({ vod }, { producer_state, ...extra });
+    assert.equal(job("failed", { suspended: true }).text, "Failed");
+    assert.equal(job("complete", { delivered_idle_ms: 21000 }).text, "Completed");
+    assert.equal(job("vod").text, "Completed");
+    assert.equal(job("held", { producer_hold: "ahead" }).text, "Paused · holding ahead of playback");
+    assert.equal(job("waiting").text, "Queued");
+    assert.equal(job("running").text, "Running");
+    assert.equal(job(undefined), null);
+    assert.equal(job(undefined, { delivered_idle_ms: 21000 }), null);
+    assert.equal(job(undefined, { suspended: true }).text, "Paused");
+    assert.equal(job("running", { delivered_idle_ms: 21000 }).text, vod ? "Running" : "Stalled");
+    assert.equal(job("unknown"), null);
+    assert.equal(job("exited"), null);
+  }
+});
 // Values made in the script's realm, compared as plain data.
 const plain = (value) => (value === undefined ? value : JSON.parse(JSON.stringify(value)));
 const deepEqual = (actual, expected, ...message) => assert.deepEqual(plain(actual), plain(expected), ...message);
@@ -305,7 +326,7 @@ test("status is a glyph and a word, and every glyph is hidden from screen reader
 });
 
 // ---- Live TV: the shipped readings producer against a stubbed page ----
-function liveReadings({ signal, state = "active", sent = true, seekable = true }) {
+function liveReadings({ signal, state = "active", sent = true, seekable = true, edit = () => {} }) {
   const start = liveTvPage.indexOf("function liveTvPercent(");
   const end = liveTvPage.indexOf("// Full presentation docks the panel");
   const video = { videoWidth: 1920, videoHeight: 1080, readyState: 4, currentTime: 100, paused: false, ended: false,
@@ -320,6 +341,7 @@ function liveReadings({ signal, state = "active", sent = true, seekable = true }
       video: { action: { value: "encode", basis: "planned" }, codec: { value: "h264", basis: "planned" },
         width: { value: 1920, basis: "planned" }, height: { value: 1080, basis: "planned" } },
       audio: { action: { value: "encode", basis: "planned" }, codec: { value: "aac", basis: "planned" }, channels: { value: 2, basis: "planned" } } } : undefined };
+  edit(status);
   const context = vm.createContext({ ...vm.runInContext("this", vm.createContext({})), console });
   const host = playbackInfo();
   Object.assign(context, {
@@ -380,6 +402,31 @@ test("Live TV with no reception data has no Reception group and one availability
   assert.ok(rows.some((r) => r.label === "Sent" && r.value === "The server has not described this session"));
   const html = model.tabs.map((page) => playbackInfo().playbackInfoPanelHtml(model, page, "dock")).join("");
   assert.doesNotMatch(html, />(Not reported|Unavailable|Not measured)</);
+});
+
+test("Live TV draws the Encoder only while the stream is encoded and the encoder is known", () => {
+  const read = (edit, sent = true) => liveReadings({ signal: null, sent, edit }).readings;
+  const encoderRow = (readings) => playbackInfo().playbackInfoModel(readings).pages
+    .flatMap((p) => p.groups).flatMap((g) => g.rows || []).find((r) => r.label === "Encoder");
+  const encoded = read(() => {});
+  assert.equal(encoded.values.encoder, "libx264");
+  assert.equal(encoderRow(encoded)?.value, "libx264");
+  const cases = {
+    "a copied channel": [(s) => { s.delivery.video_action = "copy"; }, false],
+    "the sent stream says copy over an encode plan": [(s) => { s.sent_stream.video.action.value = "copy"; }],
+    "the encoder is still pending": [(s) => { s.encoder = "pending"; }],
+    "the encoder is empty": [(s) => { s.encoder = ""; }],
+    "neither a plan nor a sent stream": [(s) => { delete s.delivery; }, false],
+  };
+  for (const [name, [edit, sent]] of Object.entries(cases)) {
+    const readings = read(edit, sent);
+    assert.equal(readings.values.encoder ?? null, null, name);
+    assert.equal(encoderRow(readings), undefined, name);
+  }
+  assert.equal(read((s) => { s.delivery.video_action = "copy"; }).values.encoder, "libx264",
+    "the sent stream's encode wins over a copy plan");
+  // Live TV has no encode-speed reading at all, so it cannot appear for a copy either.
+  for (const readings of [encoded, read(cases["a copied channel"][0], false)]) assert.equal(readings.values.encode_speed ?? null, null);
 });
 
 test("the Live TV page has no placeholder readings left", () => {
@@ -482,6 +529,44 @@ test("a seek before the first frame does not leave the header at Starting", () =
   const cold = playerReadings({ ...p, presentationAdvancedAt: null }, { readyState: 1, currentTime: 0, paused: false, ended: false });
   assert.equal(cold.state, "starting");
   assert.ok(!availability(cold).some(([label]) => label === "Started in"));
+});
+
+test("a decoded first frame ends Starting even when the picture is paused at zero", () => {
+  // An autoplay refusal: the first frame is decoded and on screen, the clock
+  // has not moved, nothing has played, and no first-frame time was taken.
+  const p = { method: "transcode", sessionId: "s-1", ttffMs: null, playStartedAt: 4000, presentationAdvancedAt: null,
+    source: {}, reasons: [] };
+  const refused = playerReadings(p, { readyState: 2, currentTime: 0, paused: true, ended: false });
+  assert.equal(refused.state, "paused");
+  assert.notEqual(refused.reason, "Waiting for the first video frame.");
+  assert.equal(pi.playbackInfoModel(refused).state.word, "Paused");
+  // The start time is still owed, not lost to a seek: no row, and no
+  // Data availability line blaming one.
+  assert.ok(!availability(refused).some(([label]) => label === "Started in"));
+  // Without a decoded frame it is still starting.
+  const cold = playerReadings(p, { readyState: 1, currentTime: 0, paused: true, ended: false });
+  assert.equal(cold.state, "starting");
+});
+
+test("a remux draws no encoder or encode speed, even when its status carries a speed", () => {
+  // A copy's producer may report ffmpeg's speed; nothing is encoded, so the
+  // contract offers neither row for kind R (applies_to T C L).
+  for (const field of ["encoder", "encode_speed"]) {
+    assert.ok(!contract.fields.find((f) => f.id === field).applies_to.includes("R"), field);
+  }
+  const telemetry = { encode_speed: "31.20×", encoder: "copy" };
+  const sentCopy = { session: { kind: "hls", id: "s-1" }, video: { action: { value: "copy", basis: "planned" } } };
+  for (const p of [
+    { method: "remux", copyHls: true, sessionId: "s-1", health: { id: "s-1", recent_speed: 31.2, sent_stream: sentCopy } },
+    { method: "remux", copyHls: true, sessionId: "s-1", health: { id: "s-1", recent_speed: 31.2 } },
+    { method: "remux", streamId: "x-1", health: { recent_speed: 31.2 } },
+  ]) {
+    const readings = playerReadings({ ttffMs: 500, source: {}, reasons: [], ...p },
+      { readyState: 4, currentTime: 30, paused: false, ended: false }, { telemetry });
+    assert.equal(readings.kind, "R");
+    const rows = pi.playbackInfoModel(readings).pages.flatMap((page) => page.groups.flatMap((group) => group.rows));
+    assert.ok(!rows.some((row) => row.id === "encode_speed" || row.id === "encoder"), JSON.stringify(p));
+  }
 });
 
 test("the Overview audio line and the strip never present the source track as what is sent", () => {

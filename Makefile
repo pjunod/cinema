@@ -1610,8 +1610,8 @@ subtitle-generation-browser-check: # Run subtitle setup and attached playback re
 		PLAYWRIGHT_MODULE="$$pw_module" WATCH_MEDIA="$$fixture_dir/watch.mp4" "$$pw_node" --test --test-concurrency=1 tests/web/subtitle-generation.browser.cjs tests/web/watch-subtitle-generation.browser.cjs tests/web/subtitle-translation.browser.cjs
 
 # Playback info over real local playback: the keyboard, pointer, strip and
-# docking path (PLAYBACK-INFO-DESIGN.md §9 item 4). The fixture is one bounded
-# file under TMPDIR, rewritten on each run.
+# docking path (PLAYBACK-INFO-DESIGN.md §9 item 4). The bounded fixture lives
+# in a private mktemp directory under TMPDIR that is removed on exit.
 .PHONY: playback-info-browser-check
 playback-info-browser-check: # Run Playback info's keyboard, pointer, strip and docking path in provisioned Chromium
 	@set -eu; \
@@ -1624,7 +1624,9 @@ playback-info-browser-check: # Run Playback info's keyboard, pointer, strip and 
 		fi; \
 		[ -x "$$pw_node" ] || { echo 'playback info browser check: PLAYWRIGHT_NODE must name an executable runtime' >&2; exit 2; }; \
 		command -v ffmpeg >/dev/null 2>&1 || { echo 'playback info browser check requires provisioned FFmpeg with the libx264 encoder' >&2; exit 2; }; \
-		fixture="$${TMPDIR:-/tmp}/plurx-playback-info-browser.mp4"; \
+		fixture_dir="$$(mktemp -d "$${TMPDIR:-/tmp}/plurx-playback-info-browser.XXXXXX")"; \
+		trap 'rm -rf "$$fixture_dir"' EXIT HUP INT TERM; \
+		fixture="$$fixture_dir/watch.mp4"; \
 		ffmpeg -nostdin -v error -y -f lavfi -i 'testsrc2=s=1280x720:r=24:d=120' -f lavfi -i 'sine=frequency=440:sample_rate=48000' -shortest -t 120 -c:a aac -b:a 64k -c:v libx264 -preset veryfast -crf 38 -g 48 -pix_fmt yuv420p -movflags +faststart "$$fixture" || { echo 'playback info browser check could not generate its bounded H.264 fixture' >&2; exit 2; }; \
 		PLAYWRIGHT_MODULE="$$pw_module" WATCH_MEDIA="$$fixture" "$$pw_node" --test --test-concurrency=1 tests/web/playback-info-panel.browser.cjs
 

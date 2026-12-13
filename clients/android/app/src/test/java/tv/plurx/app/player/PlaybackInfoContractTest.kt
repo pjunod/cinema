@@ -245,7 +245,8 @@ class PlaybackInfoContractTest {
         assertEquals("average", row(bare.copy(speed = 1.25)).note)
         assertNull(row(bare).value)
         // A cached transcode shows the finished encode's speed as final.
-        assertEquals("1.20× · final", row(bare.copy(recent_speed = 1.2), SessionKind.CachedTranscode).value)
+        assertEquals("1.20×", row(bare.copy(recent_speed = 1.2), SessionKind.CachedTranscode).value)
+        assertEquals("1.20× · final", row(bare.copy(recent_speed = 1.2, producer_state = "complete"), SessionKind.CachedTranscode).value)
     }
 
     @Test

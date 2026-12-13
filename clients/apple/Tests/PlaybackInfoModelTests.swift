@@ -46,6 +46,14 @@ final class PlaybackInfoModelTests: XCTestCase {
         }
     }
 
+    /// No playback response carries a file name and a playback URL is not
+    /// one, so the File row is offered on no session kind here.
+    func testFileRowIsNotOfferedOnApple() {
+        for kind in PlaybackSessionKind.allCases {
+            XCTAssertFalse(PlaybackInfoModel.offered(kind).contains { $0.id == "source_file" }, "\(kind)")
+        }
+    }
+
     func testNoRowWithoutAValueAndNoPlaceholderWords() {
         for kind in PlaybackSessionKind.allCases {
             let document = PlaybackInfoModel.build(snapshot(kind, readings: []))
@@ -398,6 +406,21 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertFalse(drawnRows(document).contains { $0.value == "Not reported" || $0.value == "Unavailable" })
     }
 
+    func testServerJobReadsTheWireStateWhileTheMoviePlays() {
+        for (state, label) in [("held", "Paused"), ("waiting", "Queued"), ("running", "Running"),
+                               ("complete", "Completed"), ("vod", "Completed"), ("failed", "Failed")] {
+            let reading = PlaybackServerJobState.reading(producerState: state, suspended: nil, holdReason: nil)
+            XCTAssertEqual(reading?.value, label)
+        }
+    }
+
+    func testMissingProducerStateDoesNotImplyRunning() {
+        for state: String? in [nil, "", "unknown", "exited", "absent", "producer_ended_with_proposal"] {
+            XCTAssertNil(PlaybackServerJobState.reading(producerState: state, suspended: false, holdReason: nil))
+        }
+        XCTAssertEqual(PlaybackServerJobState.reading(producerState: nil, suspended: true, holdReason: nil)?.value, "Paused")
+    }
+
     func testTheLiveEdgeRowSaysWhatItMeasures() {
         let document = PlaybackInfoModel.build(snapshot(.liveTv, readings: ["live_edge"]))
         let row = document.groups(.live).flatMap(\.rows).first { $0.id == "live_edge" }
@@ -709,6 +732,99 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertNil(PlaybackInfoPager.vertical(down: false, screen: 0, screens: screens, focused: "a"))
         // A group that really went away still moves focus.
         XCTAssertEqual(PlaybackInfoPager.retarget("b", previous: ["a", "b", "c"], current: ["a", "c"]), "c")
+    }
+
+    func testALostOverviewRowHandsFocusToTheNearestRow() {
+        let rows = ["picture", "audio", "audio.Subtitles", "health", "diagnostics"]
+        // The next row, then the previous one: never the first row.
+        XCTAssertEqual(PlaybackInfoPager.rowFocus("audio.Subtitles", previous: rows,
+                                                  current: ["picture", "audio", "health", "diagnostics"]), "health")
+        XCTAssertEqual(PlaybackInfoPager.rowFocus("diagnostics", previous: ["picture", "audio", "diagnostics"],
+                                                  current: ["picture", "audio"]), "audio")
+        // The same answer the topic page gives a lost group.
+        XCTAssertEqual(PlaybackInfoPager.rowFocus("audio", previous: rows, current: ["picture", "health"]),
+                       PlaybackInfoPager.retarget("audio", previous: rows, current: ["picture", "health"]))
+        // A row still there, the Stats strip row and no focus stay put.
+        XCTAssertNil(PlaybackInfoPager.rowFocus("health", previous: rows, current: ["health", "diagnostics"]))
+        XCTAssertNil(PlaybackInfoPager.rowFocus("strip", previous: rows, current: ["diagnostics"]))
+        XCTAssertNil(PlaybackInfoPager.rowFocus(nil, previous: rows, current: ["diagnostics"]))
+    }
+
+    func testLeftFromTheFirstTopicReturnsToTheRowOfThePageItLeaves() {
+        let topics = [PlaybackInfoTopic(page: .picture, title: "Player picture"),
+                      PlaybackInfoTopic(page: .audio, title: "Audio"),
+                      PlaybackInfoTopic(page: .audio, title: "Subtitles", group: "Subtitles"),
+                      PlaybackInfoTopic(page: .diagnostics, title: "Diagnostics")]
+        // Opened Audio, stepped Right and back Left to Picture, then Left:
+        // the Picture row, not the Audio row first opened.
+        XCTAssertEqual(PlaybackInfoPager.returnRow(leaving: .picture, opened: "audio", topics: topics), "picture")
+        // The row opened is kept when it belongs to the page being left.
+        XCTAssertEqual(PlaybackInfoPager.returnRow(leaving: .audio, opened: "audio.Subtitles", topics: topics),
+                       "audio.Subtitles")
+        XCTAssertEqual(PlaybackInfoPager.returnRow(leaving: .audio, opened: "diagnostics", topics: topics), "audio")
+        // A page with no row of its own keeps the row opened.
+        XCTAssertEqual(PlaybackInfoPager.returnRow(leaving: .health, opened: "audio", topics: topics), "audio")
+    }
+
+    private func sessionStatus(_ json: String) throws -> PlaybackSessionStatus {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(PlaybackSessionStatus.self, from: Data(json.utf8))
+    }
+
+    func testOnlyAnAdmittedFinishedWholeFileEncodeIsCached() throws {
+        let finished = try sessionStatus(#"{"id":"s1","producer_state":"complete","admitted":true}"#)
+        XCTAssertEqual(finished.admitted, true, "the VOD arm's admitted is read")
+        var decisions = CachedTranscodeDecisions()
+        decisions.answered(session: "s1", status: finished)
+        XCTAssertTrue(decisions.isCached(session: "s1", isVOD: true))
+        XCTAssertFalse(decisions.isCached(session: "s1", isVOD: false), "only a whole-file encode is cached")
+        for (session, json) in [("s2", #"{"id":"s2","producer_state":"complete"}"#),
+                                ("s3", #"{"id":"s3","producer_state":"complete","admitted":false}"#),
+                                ("s4", #"{"id":"s4","producer_state":"running","admitted":true}"#)] {
+            decisions.answered(session: session, status: try sessionStatus(json))
+            XCTAssertFalse(decisions.isCached(session: session, isVOD: true), json)
+        }
+    }
+
+    func testAVodSessionReadsAsATranscodeUntilItsFirstAnswer() {
+        let decisions = CachedTranscodeDecisions()
+        XCTAssertFalse(decisions.isCached(session: "s1", isVOD: true))
+        XCTAssertFalse(decisions.isCached(session: nil, isVOD: true))
+        // The badge and the panel's method say so too.
+        let label = PlayerController.onlinePlaybackMethodLabel(
+            selectedHeight: nil, subtitleBurned: false, fallbackMode: "transcode",
+            cachedTranscode: decisions.isCached(session: "s1", isVOD: true), pgsOverlay: false,
+            activeCandidateId: nil, candidates: nil, sessionHeight: nil, isDirectPlayback: false)
+        XCTAssertEqual(label, "Transcode")
+        XCTAssertNil(MarqueePlaybackMethod.classify(label).reason)
+    }
+
+    func testATranscodeThatFinishesWhileItPlaysIsNotRelabelledAsACachedOne() throws {
+        var decisions = CachedTranscodeDecisions()
+        decisions.answered(session: "s1", status: try sessionStatus(#"{"id":"s1","producer_state":"running","admitted":true}"#))
+        decisions.answered(session: "s1", status: try sessionStatus(#"{"id":"s1","producer_state":"complete","admitted":true}"#))
+        XCTAssertFalse(decisions.isCached(session: "s1", isVOD: true))
+    }
+
+    func testAPreviousSessionsAnswerNeverDecidesTheKind() throws {
+        var decisions = CachedTranscodeDecisions()
+        decisions.answered(session: "old", status: try sessionStatus(#"{"id":"old","producer_state":"complete","admitted":true}"#))
+        XCTAssertTrue(decisions.isCached(session: "old", isVOD: true))
+        // A new session has no answer of its own yet: a transcode.
+        XCTAssertFalse(decisions.isCached(session: "new", isVOD: true))
+        decisions.answered(session: "new", status: try sessionStatus(#"{"id":"new","producer_state":"running","admitted":true}"#))
+        // Rolled back: the earlier session keeps the decision its own first answer made.
+        XCTAssertTrue(decisions.isCached(session: "old", isVOD: true))
+        XCTAssertFalse(decisions.isCached(session: "new", isVOD: true))
+    }
+
+    func testATranscodeStillEncodingOffersItsProductionRows() {
+        // What a still-encoding session gains by reading as a transcode: rows
+        // that apply to a transcode and not to a cached one.
+        let transcode = Set(PlaybackInfoModel.offered(.transcode).map(\.id))
+        let cached = Set(PlaybackInfoModel.offered(.cachedTranscode).map(\.id))
+        XCTAssertFalse(transcode.subtracting(cached).isEmpty)
     }
 
     func testAPageChangeEndsOnItsFirstGroupInEitherOrder() {

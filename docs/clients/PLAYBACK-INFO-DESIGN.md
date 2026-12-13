@@ -154,6 +154,11 @@ televisions have no such button. A group that still outgrows a television
 page is split at a row boundary, and each part keeps the group's accessible
 name ("Session, part 1 of 2").
 
+With no group to show, Diagnostics is absent on Android, topic row and page
+both, for the same reason as any empty page. The web and Apple always offer
+it; on the web it is never empty in practice, because Data availability
+always lists the audio route the browser does not report.
+
 **Data availability** lists each reading that should exist for this session
 and does not, with the reason: "Source read — no measurement exists",
 "Dropped frames — not exposed by this player", "Reception — this tuner
@@ -188,10 +193,14 @@ field has none, has a group its page lacks, or names an unknown session kind.
 | Surface | Container | Moving between pages | Closing |
 |---|---|---|---|
 | Web | Panel docked on the right, 456 px, when at least 900 px of player remains; otherwise the phone sheet | Tab row: Overview, Picture, Audio, Health, Live, Diagnostics. Overview rows also open their topic. A tab appears only once its page has a reading | `i`, Escape, close button. Focus returns to Info |
-| iPad | Docked inspector, 440 pt, in regular width; phone sheet in compact width | Same tab row | Close button, Escape on a keyboard |
+| iPad | Docked inspector, 440 pt, in regular width when at least 480 pt of picture remains beside it (920 pt of width); otherwise the phone's bottom sheet, which is what portrait gets on every iPad narrower than 920 pt | Same tab row | Close button, Escape on a keyboard |
 | iPhone and Android phone, portrait | Bottom sheet with a grabber below the picture | Overview row opens a topic; the on-screen chevron returns to Overview | Swipe down, close button. System Back closes the sheet from any depth |
 | Phones, short landscape | Side sheet, 364 pt | Same as portrait | Same as portrait |
 | Apple TV and Google TV | Trailing panel, 40% of the width, full height. Content stays inside the safe area: 60 pt top and bottom and 80 pt at the side on tvOS, 27 dp and 48 dp on Android TV | Select opens a topic. Inside a topic, Left and Right step through the pages, Up and Down move between groups and page long content | Back closes from any depth and returns focus to Info |
+
+**iPad portrait keeps the bottom sheet, on purpose (2026-12-13).** Docked
+on an 834 pt screen the picture would be under 400 pt wide; below it, the
+sheet keeps it full width. Only a 13-inch iPad (1024 pt) docks in portrait.
 
 **Docking refits the viewport and nothing else.** The player keeps its aspect
 ratio, its attachment, its quality level, its position and its telemetry. The
@@ -210,6 +219,19 @@ header reads "2 of 5 · page 1 of 2". The strip itself takes no focus, so
 pinning and unpinning both go through the panel: press Info, which opens
 Overview whether or not the strip is showing, and toggle the Stats strip row.
 
+**Television paging, as built (2026-12-13).** No page scrolls. Google TV
+pages Overview too ("Playback info · page 1 of 2"); Apple TV pages topics
+only. A focused stop that goes passes focus to the nearest one left (on
+Apple TV an Overview row passes it to the first row). Back closes from any
+depth; Left from the first topic returns to Overview on a topic row (Google
+TV: the topic just left; Apple TV: the one first opened). TalkBack on Google
+TV gets Next and Previous page and topic actions, since unshown pages are not
+composed and could not be reached otherwise.
+
+**Marker skip chip.** Android hides it while any panel is open, so it cannot
+cover the panel or take focus from it. The web and Apple still draw it (on
+Apple TV disabled behind the modal panel).
+
 **Stats strip.** One pinned line: method, player picture, device buffer,
 audio, download rate. Narrow widths drop audio and download rate first. On
 pointer and touch surfaces it carries Expand and Close. Its background is
@@ -226,6 +248,11 @@ it sits inside the safe area and clear of captions; and it moves a few
 points once a minute, as a cut, not an animation, when Reduce Motion is on.
 The shift lessens burn-in and does not remove it. Pinning stays reachable
 through Info.
+
+On an Android phone's Live TV browse page the strip draws only in
+fullscreen, so Pin closes the sheet, pins the strip for the channel and moves
+the picture to fullscreen. That is current behaviour; whether it should stay
+on the page is open with the owner. Apple's Live TV panel has no pin.
 
 **Stored setting.** The four stored values in
 `docs/clients/PLAYER-INPUT-CONTRACT.md` §7 stay. Compact pins the strip on
@@ -342,8 +369,8 @@ values from one title never appear under the next.
 | Add `home` to every field, with `group` on Diagnostics | One place per field, checkable |
 | Add `summary` where a field may repeat on Overview or the strip | Repetition becomes a listed exception, not a habit |
 | Add `applies_to` (D R T C L O) to every field | Clients stop drawing Live TV rows on library playback and the reverse |
-| Remove `always` | It forced empty rows. Player picture's startup rule replaces it |
-| Replace `unavailable_rendering` with the six states in §2.7 | "Unavailable" was one word for four different situations |
+| Remove the per-field flag that kept a row on screen without a value (done 2026-12-13) | It forced empty rows. Player picture's startup rule replaces it |
+| Replace the single top-level rule for drawing an absent reading with the six states in §2.7 (done 2026-12-13) | "Unavailable" was one word for four different situations |
 | Keep `source_read`, home Data availability | The ID stays reserved; no empty metric is drawn |
 | Fold `presentation` into `player_state`, `ready_state` into `server_ready`, `held` and `hold_reason` into `status` | Each pair is one reading shown twice today |
 | `method` is drawn with the badge's words; `status` is drawn with the suite's job words (§3.1). Stored values do not change. A client that names local playback differently today maps it to Offline where it builds the row. A cached transcode stays Transcode; it is never shown as Offline | One vocabulary across the badge, the panel and the operator screens |
@@ -392,9 +419,18 @@ corrections to Fable's first audit are in §8.
 9. One optional stream description shared by every response that can carry
    it, keyed by the session it belongs to, each value marked planned or
    sampled. Clients draw what is present. Producers that never observe a
-   value do not send a made-up one.
-10. The master playlist advertises the file's size as the output size
-    (`http/hls/playlist_text.rs:560`). Advertise the real output or omit it.
+   value do not send a made-up one. *Landed:* `sent_stream`
+   ([API.md §9.7](../API.md)). The rolling (live-recovery) HLS status carries
+   it too, once the session has recorded its plan, so a rolling session draws
+   a Planned column like any other. A rolling encode omits the video bitrate,
+   profile and frame rate and the container, because the session does not
+   record them or a retry may change them; those Planned cells stay empty
+   and the row shows its Source value alone, never a guess.
+10. *Repaired:* the master playlist used to advertise the file's frame size
+    as the output's. It now advertises the planned output size, or no
+    `RESOLUTION` at all when the source was never probed, on both the rolling
+    and the encoded-VOD paths
+    (`hls_master_advertises_the_output_frame_size_or_omits_it`).
 11. A readable name for each audio rendition (language, codec, channels).
 
 **Not a gate.** Client repairs ship without waiting for the server work; a
@@ -414,6 +450,9 @@ availability.
 - **No application code in this document.** The owner selected the design on
   2026-12-12; what is built, in what order and by which task is in
   [PLAYBACK-INFO-IMPLEMENTATION.md](PLAYBACK-INFO-IMPLEMENTATION.md).
+
+Gaps the build left on purpose are listed in
+[PLAYBACK-INFO-IMPLEMENTATION.md §7](PLAYBACK-INFO-IMPLEMENTATION.md#7-known-and-accepted).
 
 ## 8. Where each part came from, and what was corrected
 
@@ -445,9 +484,10 @@ use today does not report them; both are corrected here.
 
 ## 9. Milestones and their checks
 
-1. **Contract.** Fixture carries `home`, `summary`, `applies_to`; `always`
-   and `unavailable_rendering` gone. *Check:* the fixture tests in
-   `tests/playback/player-input-contract.test.js` pass.
+1. **Contract.** Fixture carries `home`, `summary`, `applies_to`; the
+   forced-row flag and the single absent-reading rule are gone (2026-12-13).
+   *Check:* the fixture tests in `tests/playback/player-input-contract.test.js`
+   pass, including the one that fails if either key comes back.
 2. **Client repairs 1–8.** *Check:* on each client, for the combinations it
    supports, a transcode, a direct play, a download and a Live TV session
    show no constant, placeholder or invented value on any page.
@@ -470,6 +510,14 @@ use today does not report them; both are corrected here.
    such, not tested. Long translated labels, large type, VoiceOver, TalkBack,
    long captions beside the television panel, and a stable quality level
    while docking. *Check:* each on a real device, recorded per surface.
+   The television remote paths (open, topic paging with Left, Right, Up and
+   Down, Back from any depth, focus kept by the native focus engine) are
+   covered in CI on simulators:
+   `TVPlaybackNavigationTests/testPlaybackInfoTopicsPagingAndBackKeepNativeFocus`
+   on the Apple TV simulator (`make apple-tv-navigation-test`) and
+   `PlaybackInfoTvKeysTest` on the Android TV emulator (the `android_device`
+   job). Those runs are not the device check: the same paths on a physical
+   Apple TV and Google TV are still owed (2026-12-13).
 
 ## 10. Limits of this document
 
