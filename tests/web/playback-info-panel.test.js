@@ -326,7 +326,7 @@ test("status is a glyph and a word, and every glyph is hidden from screen reader
 });
 
 // ---- Live TV: the shipped readings producer against a stubbed page ----
-function liveReadings({ signal, state = "active", sent = true, seekable = true }) {
+function liveReadings({ signal, state = "active", sent = true, seekable = true, edit = () => {} }) {
   const start = liveTvPage.indexOf("function liveTvPercent(");
   const end = liveTvPage.indexOf("// Full presentation docks the panel");
   const video = { videoWidth: 1920, videoHeight: 1080, readyState: 4, currentTime: 100, paused: false, ended: false,
@@ -341,6 +341,7 @@ function liveReadings({ signal, state = "active", sent = true, seekable = true }
       video: { action: { value: "encode", basis: "planned" }, codec: { value: "h264", basis: "planned" },
         width: { value: 1920, basis: "planned" }, height: { value: 1080, basis: "planned" } },
       audio: { action: { value: "encode", basis: "planned" }, codec: { value: "aac", basis: "planned" }, channels: { value: 2, basis: "planned" } } } : undefined };
+  edit(status);
   const context = vm.createContext({ ...vm.runInContext("this", vm.createContext({})), console });
   const host = playbackInfo();
   Object.assign(context, {
@@ -401,6 +402,31 @@ test("Live TV with no reception data has no Reception group and one availability
   assert.ok(rows.some((r) => r.label === "Sent" && r.value === "The server has not described this session"));
   const html = model.tabs.map((page) => playbackInfo().playbackInfoPanelHtml(model, page, "dock")).join("");
   assert.doesNotMatch(html, />(Not reported|Unavailable|Not measured)</);
+});
+
+test("Live TV draws the Encoder only while the stream is encoded and the encoder is known", () => {
+  const read = (edit, sent = true) => liveReadings({ signal: null, sent, edit }).readings;
+  const encoderRow = (readings) => playbackInfo().playbackInfoModel(readings).pages
+    .flatMap((p) => p.groups).flatMap((g) => g.rows || []).find((r) => r.label === "Encoder");
+  const encoded = read(() => {});
+  assert.equal(encoded.values.encoder, "libx264");
+  assert.equal(encoderRow(encoded)?.value, "libx264");
+  const cases = {
+    "a copied channel": [(s) => { s.delivery.video_action = "copy"; }, false],
+    "the sent stream says copy over an encode plan": [(s) => { s.sent_stream.video.action.value = "copy"; }],
+    "the encoder is still pending": [(s) => { s.encoder = "pending"; }],
+    "the encoder is empty": [(s) => { s.encoder = ""; }],
+    "neither a plan nor a sent stream": [(s) => { delete s.delivery; }, false],
+  };
+  for (const [name, [edit, sent]] of Object.entries(cases)) {
+    const readings = read(edit, sent);
+    assert.equal(readings.values.encoder ?? null, null, name);
+    assert.equal(encoderRow(readings), undefined, name);
+  }
+  assert.equal(read((s) => { s.delivery.video_action = "copy"; }).values.encoder, "libx264",
+    "the sent stream's encode wins over a copy plan");
+  // Live TV has no encode-speed reading at all, so it cannot appear for a copy either.
+  for (const readings of [encoded, read(cases["a copied channel"][0], false)]) assert.equal(readings.values.encode_speed ?? null, null);
 });
 
 test("the Live TV page has no placeholder readings left", () => {
