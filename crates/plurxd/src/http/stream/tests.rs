@@ -1413,7 +1413,7 @@ fn constrained_avc_decision_does_not_admit_the_broader_profile() {
                 "video": [{"codec": "h264", "profiles": ["constrainedhigh"],
                            "max_height": 1080, "max_width": 1920, "present": ["sdr"]}]
             }))
-            .unwrap(),
+            .expect("valid Constrained High decoder caps"),
         ),
         ..Default::default()
     };
