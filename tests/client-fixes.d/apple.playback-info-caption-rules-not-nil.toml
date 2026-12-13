@@ -1,0 +1,10 @@
+# Closing Playback info set the player item's text style rules to nil,
+# which MediaToolbox dereferenced as an array and crashed the app. The
+# native journey that found it is a Regression-Test line in the PR.
+[[fixes]]
+id = "apple.playback-info-caption-rules-not-nil"
+commits = ["6fcb2a7d389ca6b9d35dc60048618b5c7e2090ad"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = "static func textStyleRules(visibleFraction: CGFloat) -> [AVTextStyleRule] {"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testClosingThePanelClearsCaptionRulesWithAnEmptyList()"
