@@ -747,16 +747,17 @@ fn fragment_index_readiness_requires_the_exact_published_file() {
 }
 
 fn write_av_fixture(path: &Path) {
-    write_av_fixture_sized(
-        path,
-        30,
-        "96x64",
-        &["libx264", "-preset", "ultrafast", "-g", "4"],
-    );
+    write_av_fixture_secs(path, 30);
 }
 
 fn write_av_fixture_secs(path: &Path, seconds: u32) {
-    write_av_fixture_sized(path, seconds, "96x64", &["libx264", "-preset", "ultrafast"]);
+    // At 2 fps this gives rolling stream copy a keyframe every two seconds.
+    write_av_fixture_sized(
+        path,
+        seconds,
+        "96x64",
+        &["libx264", "-preset", "ultrafast", "-g", "4"],
+    );
 }
 
 fn write_av_fixture_sized(path: &Path, seconds: u32, size: &str, video_codec: &[&str]) {
@@ -3625,20 +3626,8 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         false,
     )
     .await;
-    // VOD refuses to start until the fragment index is durable.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !node.diagnostics().lines().any(|line| {
-        let line = strip_ansi_csi(line);
-        line.contains("fragment indexing pass finished") && line.contains("built=1")
-    }) {
-        node.assert_running("waiting for the fragment index");
-        assert!(
-            Instant::now() < deadline,
-            "fragment index was not built:\n{}",
-            node.diagnostics()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // VOD refuses to start until the fixture's fragment index is durable.
+    wait_for_fragment_index(&client, &mut node, &base, &token, file_id).await;
 
     // Wait for a usable local software offer for the rendition height.
     // With no media peer probing the library roots, the playback decision

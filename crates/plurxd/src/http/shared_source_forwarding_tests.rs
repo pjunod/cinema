@@ -985,6 +985,37 @@ async fn actual_nonowner_forwarding(
     end.wait(Instant::now() + Duration::from_secs(15))
         .await
         .expect("actual owner closure and durable ACK");
+    // This fixture pauses periodic owner heartbeats. Publish once more after
+    // settlement so the new connection can reach the same eligible owner.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let membership = worker.state.cluster.test_membership();
+        membership.heartbeat().await.expect("publish settled owner");
+        let owner_applied = membership
+            .local_db_raft_metrics()
+            .expect("actual owner applied progress")
+            .snapshot()
+            .last_applied_index
+            .expect("committed owner heartbeat");
+        let directory = ingress.cluster.directory();
+        loop {
+            if progress
+                .snapshot()
+                .last_applied_index
+                .is_some_and(|index| index >= owner_applied)
+                && directory
+                    .peers(crate::cluster::Purpose::MediaWorkers)
+                    .await
+                    .expect("actual ingress media directory")
+                    .find(owned.assignment.owner_node_id())
+                    .is_some()
+            {
+                break;
+            }
+            assert!(progress.wait_for_change().await, "ingress progress closed");
+        }
+    })
+    .await
+    .expect("ingress observes the settled owner as an eligible media worker");
     let response = tests::actual_resource_request(
         ingress_address,
         false,

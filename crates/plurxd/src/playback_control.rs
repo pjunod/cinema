@@ -7087,6 +7087,8 @@ pub(crate) struct RollingProducerCompletionEvidence {
     pub end_list: bool,
     pub final_segment: Option<i64>,
     pub final_end_ms: Option<i64>,
+    /// The native split publication clock can still be serving a prefix.
+    pub retain_published_frontier: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7181,6 +7183,21 @@ pub struct RollingProducerOperationalSnapshot {
     /// it has (`has_terminal_prepublication_failure`). Never serialized.
     #[serde(skip)]
     pub(crate) terminal_prepublication_failure: Option<&'static str>,
+}
+
+#[cfg(target_os = "linux")]
+impl RollingProducerOperationalSnapshot {
+    pub(crate) fn verified_completion_matches(
+        &self,
+        attempt: u64,
+        last_segment: i64,
+        end_ms: i64,
+    ) -> bool {
+        self.completion == "complete_verified_duration"
+            && self.completion_attempt == Some(attempt)
+            && self.completion_final_segment == Some(last_segment)
+            && self.completion_final_end_ms == Some(end_ms)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -12151,19 +12168,6 @@ impl RollingControlActor {
                         .is_none_or(|published| *final_end_ms >= published)
             },
         );
-        if let Some((final_segment, final_end_ms)) = frontier {
-            self.delivery.playlist_ready |= evidence.end_list;
-            self.delivery.published_segment = Some(
-                self.delivery
-                    .published_segment
-                    .map_or(final_segment, |current| current.max(final_segment)),
-            );
-            self.delivery.published_end_ms = Some(
-                self.delivery
-                    .published_end_ms
-                    .map_or(final_end_ms, |current| current.max(final_end_ms)),
-            );
-        }
         let completion =
             frontier
                 .filter(|_| evidence.end_list)
@@ -12189,6 +12193,21 @@ impl RollingControlActor {
                         )),
                     },
                 );
+        if let Some((final_segment, final_end_ms)) =
+            frontier.filter(|_| !evidence.retain_published_frontier)
+        {
+            self.delivery.playlist_ready |= evidence.end_list;
+            self.delivery.published_segment = Some(
+                self.delivery
+                    .published_segment
+                    .map_or(final_segment, |current| current.max(final_segment)),
+            );
+            self.delivery.published_end_ms = Some(
+                self.delivery
+                    .published_end_ms
+                    .map_or(final_end_ms, |current| current.max(final_end_ms)),
+            );
+        }
 
         let control = self
             .prepublication
