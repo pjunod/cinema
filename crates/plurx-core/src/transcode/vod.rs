@@ -3417,7 +3417,7 @@ mod tests {
 
     #[test]
     fn constrained_avc_emitted_init_matches_selected_profile() {
-        use crate::fmp4::{avc_rfc6381_codec, FragmentReader, Unit};
+        use crate::fmp4::{copy_video_sample_entry_facts, FragmentReader, Unit, VideoCodec};
         use crate::transcode::*;
         use std::process::Command;
 
@@ -3490,16 +3490,17 @@ mod tests {
         let Some(Unit::Init(init)) = reader.next_unit().expect("parse emitted init") else {
             panic!("production output must begin with init");
         };
-        let codec = avc_rfc6381_codec(&init)
-            .expect("AVC codec")
-            .expect("AVC video");
-        let level = codec
-            .strip_prefix("avc1.42c0")
-            .and_then(|value| u8::from_str_radix(value, 16).ok())
-            .expect("Constrained Baseline with the actual encoded level");
+        let avc = copy_video_sample_entry_facts(&init).expect("valid AVC sample entry");
+        assert_eq!(avc.codec, VideoCodec::H264);
+        assert_eq!(avc.profile_idc, 66);
+        assert_ne!(
+            avc.avc_profile_compatibility.expect("AVC constraint flags") & 0x40,
+            0,
+            "the SPS should declare its Baseline constraints"
+        );
         assert!(
-            level < 40,
-            "the small rendition should signal a lower level: {codec}"
+            avc.level_idc < 40,
+            "the small rendition should signal a lower level: {avc:?}"
         );
     }
 
