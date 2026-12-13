@@ -307,13 +307,16 @@ object Caps {
                     val admits = media3Admits(info, advertisedType, capabilities, hardware)
                     val sizes = VIDEO_PROBE_SIZES.filter { hardware || it.second <= SOFTWARE_VIDEO_MAX_HEIGHT }
                     val levels = capabilities.profileLevels.toList()
-                    // Preserve unknown profile as unknown, with no new geometry claim.
+                    // Preserve unknown profile as unknown. The measured rectangle
+                    // is still a geometry claim: without its width the server
+                    // reads any width as admissible at this height.
                     if (levels.isEmpty()) {
-                        val height = sizes.firstOrNull { (width, height) ->
+                        val size = sizes.firstOrNull { (width, height) ->
                             runCatching { video.areSizeAndRateSupported(width, height, 30.0) }.getOrDefault(false) &&
                                 admits(width, height, 30.0)
-                        }?.second ?: return@typeLoop
-                        add(VideoDecoderLimit(codec, height, hardware))
+                        } ?: return@typeLoop
+                        add(VideoDecoderLimit(codec, size.second, hardware,
+                            maxWidth = widestAdmittedWidth(video, null, size, 30.0, admits)))
                     }
                     levels.forEach levelLoop@{ level ->
                         val profile = videoProfileName(codec, level.profile)
@@ -353,15 +356,51 @@ object Caps {
                                 }
                             }.getOrNull()
                         } else { null }
+                        // The width is measured for every level, mapped profile or
+                        // not, rate or not: it bounds the rectangle this decoder
+                        // admits (a 1920x1080 Constrained High level must not admit
+                        // a 2592x1080 scope rung). Only the rate depends on a
+                        // mapped profile.
                         add(VideoDecoderLimit(
                             codec = codec, maxHeight = size.second, hardwareAccelerated = hardware,
                             profiles = profile?.let(::listOf).orEmpty(),
-                            maxWidth = size.first.takeIf { rate != null }, maxFrameRate = rate,
+                            maxWidth = widestAdmittedWidth(video, profileVideo, size,
+                                rate?.let { it.numerator.toDouble() / it.denominator } ?: 30.0, admits),
+                            maxFrameRate = rate,
                         ))
                     }
                 }
             }
         }
+
+    /**
+     * The widest coded width this component (and profile level) decodes at the
+     * measured height and cadence. The probe sizes are 16:9, so their width
+     * understates a decoder that also opens 2048x1080 or 4096x2160; the
+     * platform's width range at that height, verified by the same checks the
+     * probe used, is the claim. Any doubt keeps the probe's own width.
+     */
+    private fun widestAdmittedWidth(
+        video: MediaCodecInfo.VideoCapabilities,
+        profileVideo: MediaCodecInfo.VideoCapabilities?,
+        size: Pair<Int, Int>,
+        cadence: Double,
+        admits: (Int, Int, Double) -> Boolean,
+    ): Int = runCatching {
+        val (probeWidth, height) = size
+        val upper = minOf(
+            video.getSupportedWidthsFor(height).upper,
+            profileVideo?.getSupportedWidthsFor(height)?.upper ?: Int.MAX_VALUE,
+        )
+        val alignment = video.widthAlignment.coerceAtLeast(1)
+        val width = upper - upper % alignment
+        width.takeIf {
+            it > probeWidth &&
+                video.areSizeAndRateSupported(it, height, cadence) &&
+                (profileVideo?.areSizeAndRateSupported(it, height, cadence) ?: true) &&
+                admits(it, height, cadence)
+        }
+    }.getOrNull() ?: size.first
 
     /**
      * Media3's verdict on a rectangle and rate for this component

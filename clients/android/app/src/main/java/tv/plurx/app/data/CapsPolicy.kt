@@ -208,6 +208,9 @@ internal data class VideoDecoderLimit(
  */
 internal const val SOFTWARE_VIDEO_MAX_HEIGHT = 1080
 
+/** The width of the same ordinary-HD rectangle [SOFTWARE_VIDEO_MAX_HEIGHT] bounds. */
+internal const val SOFTWARE_VIDEO_MAX_WIDTH = 1920
+
 internal data class VideoCodecCaps(
     val codecs: List<String>,
     val maxHeights: Map<String, Int>,
@@ -392,12 +395,20 @@ internal fun videoCodecCaps(limits: Iterable<VideoDecoderLimit>): VideoCodecCaps
             minOf(limit.maxHeight, SOFTWARE_VIDEO_MAX_HEIGHT)
         }
         maxima[codec] = maxOf(maxima[codec] ?: 0, effectiveHeight)
+        val clamped = effectiveHeight != limit.maxHeight
         entries += limit.copy(
             codec = codec,
             maxHeight = effectiveHeight,
-            // A legacy/software-clamped ceiling has no measured rectangle/rate.
-            maxWidth = limit.maxWidth.takeIf { effectiveHeight == limit.maxHeight && limit.profiles.isNotEmpty() },
-            maxFrameRate = limit.maxFrameRate.takeIf { effectiveHeight == limit.maxHeight && limit.profiles.isNotEmpty() },
+            // The measured width always travels: an entry without one admits
+            // any width at its height, so a profile-less 1080 entry would admit
+            // a 2592x1080 rung the decoder cannot open. A software-clamped
+            // ceiling clamps its width to the same HD rectangle.
+            maxWidth = limit.maxWidth?.let { width ->
+                if (clamped) minOf(width, SOFTWARE_VIDEO_MAX_WIDTH) else width
+            },
+            // A rate is measured only for a mapped profile at the measured
+            // rectangle; a clamped ceiling has none.
+            maxFrameRate = limit.maxFrameRate.takeIf { !clamped && limit.profiles.isNotEmpty() },
         )
     }
     val ordered = listOf("h264", "hevc", "av1", "vp9", "mpeg2video").filter(maxima::containsKey)
