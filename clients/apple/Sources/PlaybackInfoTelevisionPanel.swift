@@ -1,0 +1,300 @@
+import SwiftUI
+
+/// Splits a page's groups into screens for a television (design §3: pages
+/// never scroll; a page shows whole groups; a group that outgrows a screen is
+/// split at a row boundary and each part keeps the group's name).
+enum PlaybackInfoPager {
+    /// Estimated heights at the tvOS sizes (29 pt body, 23 pt secondary).
+    static let groupTitle: CGFloat = 44
+    static let row: CGFloat = 58
+    static let rowLine: CGFloat = 30
+    static let comparisonHeader: CGFloat = 44
+    static let groupGap: CGFloat = 24
+
+    static func height(_ group: PlaybackInfoGroup) -> CGFloat {
+        var total: CGFloat = group.title == nil ? 0 : groupTitle
+        if let comparison = group.comparison {
+            total += comparisonHeader + CGFloat(comparison.rows.count) * row
+            if comparison.provenance.line != nil { total += rowLine + 8 }
+        }
+        for item in group.rows {
+            total += row + CGFloat(item.lines.count + (item.note == nil ? 0 : 1)) * rowLine
+        }
+        if group.warning != nil { total += rowLine + 8 }
+        return total + 16
+    }
+
+    static func screens(_ groups: [PlaybackInfoGroup], height available: CGFloat) -> [[PlaybackInfoGroup]] {
+        guard available > 0 else { return [groups] }
+        var pieces = [PlaybackInfoGroup]()
+        for group in groups {
+            guard height(group) > available, group.rows.count > 1, group.comparison == nil else {
+                pieces.append(group); continue
+            }
+            // Split at a row boundary.
+            var parts = [[PlaybackInfoRow]](), current = [PlaybackInfoRow](), used = groupTitle
+            for item in group.rows {
+                let h = row + CGFloat(item.lines.count + (item.note == nil ? 0 : 1)) * rowLine
+                if used + h > available, !current.isEmpty { parts.append(current); current = []; used = groupTitle }
+                current.append(item); used += h
+            }
+            if !current.isEmpty { parts.append(current) }
+            let base = group.title ?? ""
+            for (index, part) in parts.enumerated() {
+                pieces.append(PlaybackInfoGroup(id: "\(group.id).part\(index)",
+                                                title: "\(base), part \(index + 1) of \(parts.count)",
+                                                rows: part, warning: index == parts.count - 1 ? group.warning : nil))
+            }
+        }
+        var screens = [[PlaybackInfoGroup]](), current = [PlaybackInfoGroup](), used: CGFloat = 0
+        for piece in pieces {
+            let h = height(piece) + (current.isEmpty ? 0 : groupGap)
+            if used + h > available, !current.isEmpty { screens.append(current); current = []; used = 0 }
+            current.append(piece); used += height(piece) + (current.count > 1 ? groupGap : 0)
+        }
+        if !current.isEmpty { screens.append(current) }
+        return screens.isEmpty ? [[]] : screens
+    }
+
+    /// "2 of 5 · page 1 of 2".
+    static func position(page: PlaybackInfoPage, pages: [PlaybackInfoPage], screen: Int, screens: Int) -> String {
+        let index = (pages.firstIndex(of: page) ?? 0) + 1
+        let base = "\(index) of \(pages.count)"
+        return screens > 1 ? "\(base) · page \(screen + 1) of \(screens)" : base
+    }
+
+    /// Left and Right step through the pages (Overview included).
+    static func step(_ page: PlaybackInfoPage, by delta: Int, pages: [PlaybackInfoPage]) -> PlaybackInfoPage {
+        guard let index = pages.firstIndex(of: page) else { return .overview }
+        return pages[max(0, min(pages.count - 1, index + delta))]
+    }
+}
+
+#if os(tvOS)
+/// Apple TV (design §3): Select opens a topic; inside a topic Left and Right
+/// step through the pages, Up and Down move between groups and page long
+/// content. Each group is one focus stop. Back closes from any depth through
+/// the player's input contract (`info × back → close_info`).
+struct PlaybackInfoTelevisionPanel: View {
+    let document: PlaybackInfoDocument
+    @Binding var navigation: PlaybackInfoNavigation
+    let stripPinned: Bool
+    let onTogglePin: (() -> Void)?
+
+    @FocusState private var focusedTopic: String?
+    @FocusState private var focusedGroup: String?
+    @State private var screen = 0
+    /// The one group allowed to take focus, so the focus engine never moves
+    /// on its own and every move goes through `move(_:)`.
+    @State private var focusTarget: String?
+
+    var body: some View {
+        GeometryReader { geometry in
+            VStack(alignment: .leading, spacing: 0) {
+                if navigation.page == .overview {
+                    overview
+                } else {
+                    topic(available: geometry.size.height - 64 - 64)
+                }
+                Spacer(minLength: 0)
+                footer
+            }
+            // Content stops 28 pt short of the trailing safe edge: the room a
+            // focused row grows into (design §3.1).
+            .padding(.trailing, 28)
+        }
+    }
+
+    // MARK: Overview
+
+    private var overview: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Playback info").font(PlaybackInfoStyle.secondaryStrong).foregroundStyle(PlaybackInfoStyle.text2)
+                .padding(.bottom, PlaybackInfoStyle.space24)
+            PlaybackInfoStateLine(state: document.state, title: document.title)
+                .padding(.bottom, PlaybackInfoStyle.space8)
+            PlaybackInfoMethodBlock(document: document)
+                .padding(.bottom, PlaybackInfoStyle.space24)
+            ForEach(document.topics) { topic in
+                Button { open(topic) } label: {
+                    HStack(spacing: PlaybackInfoStyle.space8) {
+                        PlaybackInfoTopicText(topic: topic)
+                        Image(systemName: "chevron.right").font(PlaybackInfoStyle.secondary)
+                    }
+                }
+                .buttonStyle(PlaybackInfoTVRowStyle())
+                .focused($focusedTopic, equals: topic.id)
+                .accessibilityLabel(topic.spokenPhrase)
+            }
+            if let onTogglePin {
+                Button(action: onTogglePin) {
+                    HStack {
+                        Text("Stats strip").font(PlaybackInfoStyle.body)
+                        Spacer()
+                        Text(stripPinned ? "On" : "Off").font(PlaybackInfoStyle.body)
+                    }
+                }
+                .buttonStyle(PlaybackInfoTVRowStyle())
+                .focused($focusedTopic, equals: "strip")
+                .accessibilityLabel("Stats strip, \(stripPinned ? "on" : "off")")
+                .accessibilityAddTraits(stripPinned ? .isSelected : [])
+            }
+        }
+        .onAppear {
+            // Focus opens on the first Overview row, or on the row of the
+            // topic the viewer is returning from.
+            let target = navigation.returnTopic.flatMap { id in document.topics.contains { $0.id == id } ? id : nil }
+                ?? document.topics.first?.id
+            Task { @MainActor in await Task.yield(); focusedTopic = target }
+        }
+        .onChange(of: document.topics.map(\.id)) { _, ids in
+            // A focused row that disappears hands focus to the nearest one.
+            if let current = focusedTopic, current != "strip", !ids.contains(current) {
+                focusedTopic = ids.first
+            }
+        }
+    }
+
+    private func open(_ topic: PlaybackInfoTopic) {
+        navigation = PlaybackInfoNavigation(page: topic.page, returnTopic: topic.id, group: topic.group)
+        screen = 0
+    }
+
+    // MARK: Topic pages
+
+    private func topic(available: CGFloat) -> some View {
+        let screens = PlaybackInfoPager.screens(document.groups(navigation.page), height: max(200, available - 40))
+        let index = min(screen, screens.count - 1)
+        let visible = screens[max(0, index)]
+        return VStack(alignment: .leading, spacing: PlaybackInfoStyle.space24) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(navigation.page.label).font(PlaybackInfoStyle.title)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Text(PlaybackInfoPager.position(page: navigation.page, pages: document.pages,
+                                                screen: index, screens: screens.count))
+                    .font(PlaybackInfoStyle.secondary).foregroundStyle(PlaybackInfoStyle.text2)
+            }
+            ForEach(visible) { group in
+                PlaybackInfoGroupView(group: group, compactLabels: true)
+                    .padding(PlaybackInfoStyle.space12)
+                    .modifier(PlaybackInfoTVGroupFocus(focused: focusedGroup == group.id))
+                    .focusable(focusTarget == group.id || focusTarget == nil)
+                    .focused($focusedGroup, equals: group.id)
+                    .accessibilityLabel(group.title ?? navigation.page.label)
+            }
+        }
+        .onMoveCommand { direction in move(direction, screens: screens) }
+        .onAppear { focusFirst(of: visible, preferring: navigation.group) }
+        .onChange(of: navigation.page) { _, _ in
+            screen = 0
+            let first = PlaybackInfoPager.screens(document.groups(navigation.page), height: max(200, available - 40)).first ?? []
+            focusFirst(of: first, preferring: navigation.group)
+        }
+    }
+
+    private func focusFirst(of groups: [PlaybackInfoGroup], preferring title: String?) {
+        let target = groups.first { $0.title == title }?.id ?? groups.first?.id
+        focusTarget = target
+        Task { @MainActor in await Task.yield(); focusedGroup = target }
+    }
+
+    private func move(_ direction: MoveCommandDirection, screens: [[PlaybackInfoGroup]]) {
+        let index = max(0, min(screen, screens.count - 1))
+        let visible = screens[index]
+        let position = visible.firstIndex { $0.id == focusedGroup } ?? 0
+        switch direction {
+        case .left, .right:
+            let next = PlaybackInfoPager.step(navigation.page, by: direction == .left ? -1 : 1, pages: document.pages)
+            guard next != navigation.page else { return }
+            navigation = PlaybackInfoNavigation(page: next, returnTopic: navigation.returnTopic)
+            screen = 0
+        case .down:
+            if position + 1 < visible.count {
+                setFocus(visible[position + 1].id)
+            } else if index + 1 < screens.count {
+                screen = index + 1
+                setFocus(screens[index + 1].first?.id)
+            }
+        case .up:
+            if position > 0 {
+                setFocus(visible[position - 1].id)
+            } else if index > 0 {
+                screen = index - 1
+                setFocus(screens[index - 1].last?.id)
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    private func setFocus(_ id: String?) {
+        focusTarget = id
+        Task { @MainActor in await Task.yield(); focusedGroup = id }
+    }
+
+    private var footer: some View {
+        HStack(spacing: PlaybackInfoStyle.space32) {
+            if navigation.page == .overview {
+                hint("▲▼", "Move"); hint("Select", "Open")
+            } else {
+                hint("◀▶", "Topic"); hint("▲▼", "Section")
+            }
+            hint("Back", "Close")
+        }
+        .font(PlaybackInfoStyle.secondary)
+        .accessibilityHidden(true)
+    }
+
+    private func hint(_ key: String, _ action: String) -> some View {
+        HStack(spacing: PlaybackInfoStyle.space8) {
+            Text(key).fontWeight(.semibold)
+            Text(action).foregroundStyle(PlaybackInfoStyle.text2)
+        }
+    }
+}
+
+/// A focused topic row: white fill (87%), 1.05 scale and a drop shadow
+/// (Marquee §5, design §3.1). The row's own colours invert with it.
+struct PlaybackInfoTVRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Row(configuration: configuration) }
+
+    private struct Row: View {
+        let configuration: ButtonStyle.Configuration
+        @Environment(\.isFocused) private var focused
+
+        var body: some View {
+            VStack(spacing: 0) {
+                configuration.label
+                    .padding(.horizontal, PlaybackInfoStyle.space12)
+                    .padding(.vertical, PlaybackInfoStyle.space16)
+                    .frame(maxWidth: .infinity, minHeight: PlaybackInfoStyle.target, alignment: .leading)
+                    .foregroundStyle(focused ? Color.black : PlaybackInfoStyle.text)
+                    .environment(\.colorScheme, focused ? .light : .dark)
+                    .background(focused ? Color.white.opacity(0.87) : .clear,
+                                in: RoundedRectangle(cornerRadius: PlaybackInfoStyle.radius))
+                    .shadow(color: .black.opacity(focused ? 0.5 : 0), radius: 18, y: 8)
+                    .scaleEffect(focused ? 1.05 : (configuration.isPressed ? 0.98 : 1))
+                    .animation(.easeOut(duration: 0.15), value: focused)
+                Rectangle().fill(PlaybackInfoStyle.border).frame(height: 1).opacity(focused ? 0 : 1)
+            }
+        }
+    }
+}
+
+/// A focused group: a 4 pt ring, a drop shadow and a 1.02 scale; the stated
+/// exception to 1.05, which would push a full-width group out of the safe area.
+struct PlaybackInfoTVGroupFocus: ViewModifier {
+    let focused: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(RoundedRectangle(cornerRadius: PlaybackInfoStyle.radius)
+                .stroke(Color.white.opacity(focused ? 0.87 : 0), lineWidth: 4))
+            .shadow(color: .black.opacity(focused ? 0.5 : 0), radius: 18, y: 8)
+            .scaleEffect(focused ? 1.02 : 1)
+            .animation(.easeOut(duration: 0.15), value: focused)
+            .focusEffectDisabled()
+    }
+}
+#endif

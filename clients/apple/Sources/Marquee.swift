@@ -154,10 +154,24 @@ struct MarqueePlaybackMethod: Equatable {
 struct MarqueePlaybackMethodBadge: View {
     let method: MarqueePlaybackMethod
     var fontSize: CGFloat = MarqueeTVMetrics.secondary
+    /// Opens Playback info (design §3.1: where a layout shows the badge,
+    /// activating it opens the panel). Nil draws the badge as a label: the
+    /// tvOS player header is not in the remote's focus map.
+    var onActivate: (() -> Void)? = nil
 
     var body: some View {
+        if let onActivate {
+            Button(action: onActivate) { badge }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens Playback info")
+        } else {
+            badge
+        }
+    }
+
+    private var badge: some View {
         let tint = StatusPalette.onScrim(method.role)
-        Label(method.label, systemImage: method.symbol)
+        return Label(method.label, systemImage: method.symbol)
             .font(.system(size: fontSize, weight: .semibold))
             .lineLimit(1)
             .fixedSize()
