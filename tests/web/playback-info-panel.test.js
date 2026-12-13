@@ -50,6 +50,10 @@ test("rolling and VOD jobs use the producer state even while the viewer is playi
     assert.equal(job("held", { producer_hold: "ahead" }).text, "Paused · holding ahead of playback");
     assert.equal(job("waiting").text, "Queued");
     assert.equal(job("running").text, "Running");
+    assert.equal(job(undefined), null);
+    assert.equal(job(undefined, { delivered_idle_ms: 21000 }), null);
+    assert.equal(job(undefined, { suspended: true }).text, "Paused");
+    assert.equal(job("running", { delivered_idle_ms: 21000 }).text, vod ? "Running" : "Stalled");
     assert.equal(job("unknown"), null);
     assert.equal(job("exited"), null);
   }

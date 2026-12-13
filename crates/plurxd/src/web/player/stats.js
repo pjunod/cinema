@@ -1073,7 +1073,6 @@ function playbackInfoServerJob(p,h){
     case "failed": return playbackInfoJob("failed");
     case "complete": case "vod": return playbackInfoJob("completed");
     case "waiting": return playbackInfoJob("queued");
-    case "absent": case "unknown": case "exited": case "producer_ended_with_proposal": return null;
   }
   if(h.final) return playbackInfoJob("completed");
   if(h.suspended||h.producer_state==="held"){
@@ -1081,8 +1080,8 @@ function playbackInfoServerJob(p,h){
       no_room:"no room on the server"})[h.producer_hold];
     return playbackInfoJob("paused",reason||(h.hold_reason==="time"?"holding a time window":h.hold_reason?`holding · ${h.hold_reason}`:null));
   }
-  if(p.vod) return h.producer_state==="running"?playbackInfoJob("running"):null;
-  if(h.delivered_idle_ms!=null&&h.delivered_idle_ms>20000) return playbackInfoJob("stalled");
+  if(h.producer_state!=="running"&&h.producer_state!=="producing") return null;
+  if(!p.vod&&h.delivered_idle_ms!=null&&h.delivered_idle_ms>20000) return playbackInfoJob("stalled");
   return playbackInfoJob("running");
 }
 function playbackInfoPlayerReason(p,kind,state,elapsed,h){
