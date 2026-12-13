@@ -231,16 +231,22 @@ fun TvTextButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     compact: Boolean = false,
+    /** The button's and its focus ring's shape; a pill unless the caller draws a tile. */
+    shape: Shape = MaterialTheme.shapes.extraLarge,
+    /**
+     * A painted surface (a guide tile's fill and edge). It goes inside the
+     * focus ring, so it scales with the ring instead of sitting still under it.
+     */
+    surface: Modifier = Modifier,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val shape = MaterialTheme.shapes.extraLarge
     TightTvButtonFocusBounds {
         TextButton(
             onClick = onClick,
             modifier = if (compact) {
-                modifier.tvFocusRing(shape).defaultMinSize(minHeight = TvCompactMinHeight)
+                modifier.tvFocusRing(shape).then(surface).defaultMinSize(minHeight = TvCompactMinHeight)
             } else {
-                modifier.tvFocusRing(shape)
+                modifier.tvFocusRing(shape).then(surface)
             },
             enabled = enabled,
             shape = shape,

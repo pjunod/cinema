@@ -974,6 +974,7 @@ impl TranscodeManager {
         owner: &Arc<SourceViewerInner>,
         direct: &SourceDirectFile,
         unowned_existing: &mut bool,
+        deadline: Instant,
     ) -> Result<SourceDirectStart, SourceWorkerError> {
         let incarnation = owner.assignment.binding().incarnation_id().to_string();
         if self
@@ -1042,12 +1043,10 @@ impl TranscodeManager {
             .lock()
             .expect("Source worker state")
             .planned_session = Some(session_id.clone());
-        let outcome = self
-            .store
-            .activate_source_media_session(&authority, &activation)
+        let (outcome, authority) = self
+            .activate_source_exactly(owner, deadline, authority, activation)
             .await
-            .map_err(|_| SourceWorkerError::Unresolved)?
-            .ok_or(SourceWorkerError::Unavailable)?;
+            .map_err(|refusal| refusal.class)?;
         if outcome.route.session_id != session_id {
             return Err(SourceWorkerError::Conflict);
         }
@@ -1127,7 +1126,7 @@ impl TranscodeManager {
             Box::pin(async {
                 #[cfg(target_os = "linux")]
                 self.open_admitted_source_direct(&direct, deadline).await?;
-                self.publish_source_direct(&owner, &direct, &mut unowned_existing)
+                self.publish_source_direct(&owner, &direct, &mut unowned_existing, deadline)
                     .await
             }),
         )

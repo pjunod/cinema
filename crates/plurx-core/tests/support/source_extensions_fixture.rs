@@ -1291,6 +1291,23 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
+/// Remove the v159 Activity later-run indexes: two indexes over tables that
+/// stay, with no marker of their own. Indexes hold no data.
+fn rewind_later_run_indexes_to_v158(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("later-run index ordinal");
+    if version != 159 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP INDEX background_jobs_later_run; \
+         DROP INDEX analysis_requests_later_run; \
+         PRAGMA user_version=158;",
+    )
+    .expect("remove later-run indexes");
+}
+
 /// Step v158 (terminal history sweep version 2) back to the published
 /// version-1 trigger and marker. The index and the insert trim hold no data
 /// of their own; requests and the cursor stay.
@@ -1755,16 +1772,17 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: terminal history sweep
-    // version 2 (v158) is the newest, then provisional subtitle source
-    // proofs (v157), then F+ retention by key (v156),
-    // then the terminal history sweep (v155), then the
+    // Rewind appended extensions in reverse order: the Activity later-run
+    // indexes (v159) are the newest, then terminal history sweep version 2
+    // (v158), then provisional subtitle source proofs (v157), then F+
+    // retention by key (v156), then the terminal history sweep (v155), then the
     // apply-path indexes (v154), then per-job required resources (v153), then
     // access tokens (v152), then the title Prepare request (v151), then the
     // AI authority overlay and older ones.
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
+        rewind_later_run_indexes_to_v158(conn);
         rewind_history_sweep_v2_to_v157(conn);
         rewind_empty_provisional_proof_to_v156(conn);
         rewind_dv_refit_v2_to_v155(conn);

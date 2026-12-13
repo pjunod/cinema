@@ -56,6 +56,10 @@ struct SourceStartEntry {
     ending: std::sync::Mutex<Option<std::sync::Arc<SourceEndOwner>>>,
     end_deadline: std::sync::OnceLock<std::time::Instant>,
     local_custody: std::sync::Mutex<Vec<ingress::LocalCustody>>,
+    /// The node the durable ingress ledger first recorded as this share's
+    /// ingress: the forwarding node, or this node when nothing forwarded it.
+    /// Display only (the Activity path); never custody or routing authority.
+    ingress_node: std::sync::OnceLock<String>,
     registration_gate: std::sync::Arc<ingress::RegistrationGate>,
     changed: tokio::sync::Notify,
     result: std::sync::Mutex<Option<Result<SourceStartOwned, SourceStartFailure>>>,
@@ -421,6 +425,7 @@ impl SourceStartRegistry {
             ending: std::sync::Mutex::new(None),
             end_deadline: std::sync::OnceLock::new(),
             local_custody: Default::default(),
+            ingress_node: std::sync::OnceLock::new(),
             registration_gate: Default::default(),
             changed: tokio::sync::Notify::new(),
             result: std::sync::Mutex::new(None),
@@ -802,6 +807,36 @@ impl SourceStartEntry {
         });
         *owner.task.lock().expect("Source End task owner") = Some(handle);
         owner
+    }
+}
+impl SourceStartRegistry {
+    /// Each live start's ingress node, keyed by the incarnation it was
+    /// assigned. A start whose ledger recorded no ingress yet is absent.
+    pub(crate) fn ingress_nodes(&self) -> std::collections::HashMap<Uuid, String> {
+        let entries = self.entries.lock().expect("Source HTTP starts");
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let node = entry.ingress_node.get()?.clone();
+                let owned = entry
+                    .result
+                    .lock()
+                    .expect("Source start result")
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .map(|owned| owned.assignment.binding().incarnation_id());
+                let incarnation = match owned {
+                    Some(incarnation) => incarnation,
+                    None => entry
+                        .task
+                        .stage
+                        .lock()
+                        .expect("Source owned start stage")
+                        .incarnation()?,
+                };
+                Some((incarnation, node))
+            })
+            .collect()
     }
 }
 #[cfg(test)]
@@ -2619,7 +2654,8 @@ async fn own_start(
             tracing::warn!(target: "plurx::sharing", stage = "source_start.ledger_sealed", "Source initial admission refused");
             return Err(SourceStartFailure::Unresolved);
         }
-        if ledger.state.open().next().is_some() {
+        if let Some(registration) = ledger.state.open().next() {
+            let _ = entry.ingress_node.set(registration.node_id.clone());
             break;
         }
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), changed)

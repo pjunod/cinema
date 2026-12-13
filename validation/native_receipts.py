@@ -134,9 +134,12 @@ BUILD_SPECS = {
     # contract to cluster-wal-check; no native recipe changes.
     # plurx#1988 renames that helper to scripts/shared-image and rewords the
     # docker-up comment; no native recipe changes.
+    # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
+    # native recipe changes.
+    # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
     # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
     # library (`-p plurxd --lib`); no native recipe changes.
-    'Makefile': '55676ce87f38a0877798978baad81d3ce06164568324b46d4bb15e55ea57a610',
+    'Makefile': '390fecf53e8a0f7b50440d497c8e094f090d743678a864fe990204a0c8bf16e0',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

@@ -644,8 +644,12 @@ pub(crate) fn validate_prepared_copy_head(
     if !caps.video.iter().any(|entry| {
         entry.codec == codec
             && (entry.profiles.is_empty() || entry.profiles.iter().any(|claim| claim == profile))
-            && entry.geometry_admission(u32::from(facts.width), u32::from(facts.height), None)
-                != Some(false)
+            && caps.video_geometry_admission(
+                entry,
+                u32::from(facts.width),
+                u32::from(facts.height),
+                None,
+            ) != Some(false)
             && match dolby_vision_profile {
                 Some(delivered) => entry.dv_profiles.contains(&delivered),
                 None => actual_transfer.is_some_and(|actual| entry.present.contains(&actual)),

@@ -1690,6 +1690,60 @@ impl TranscodeManager {
         ids
     }
 
+    /// Whether `session_id` names a rolling worker that still holds lease
+    /// authority (registered and not retired).
+    pub(crate) async fn rolling_worker_is_renewable(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|session| !session.control.is_retired())
+    }
+
+    /// Rolling route generations whose producer failed for good while this
+    /// owner was alive and serving, as incarnation to owner epoch
+    /// ([`TerminalProducerFailures`]).
+    pub(crate) fn rolling_terminal_failures(&self) -> HashMap<String, i64> {
+        self.terminal_producer_failures.snapshot()
+    }
+
+    /// The verdict's worker is still renewable; restart its clock.
+    pub(crate) fn refresh_rolling_terminal_failure(&self, incarnation_id: &str, owner_epoch: i64) {
+        self.terminal_producer_failures
+            .refresh(incarnation_id, owner_epoch);
+    }
+
+    /// The process has begun to drain: no producer failure from here on is
+    /// a verdict on its route ([`TerminalProducerFailures::begin_drain`]).
+    pub(crate) fn begin_process_drain(&self) {
+        self.terminal_producer_failures.begin_drain();
+    }
+
+    pub(crate) fn rolling_generation_failed_terminally(
+        &self,
+        incarnation_id: &str,
+        owner_epoch: i64,
+    ) -> bool {
+        self.terminal_producer_failures
+            .matches(incarnation_id, owner_epoch)
+    }
+
+    /// The durable route generation the verdict named is settled.
+    pub(crate) fn settle_rolling_terminal_failure(&self, incarnation_id: &str, owner_epoch: i64) {
+        self.terminal_producer_failures
+            .settle(incarnation_id, owner_epoch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_rolling_terminal_failure_for_test(
+        &self,
+        incarnation_id: &str,
+        owner_epoch: i64,
+    ) {
+        self.terminal_producer_failures
+            .record(incarnation_id, owner_epoch);
+    }
+
     /// Make a set of sessions immediately unservable without waiting for
     /// process teardown or recursive scratch cleanup. The detached cleanup
     /// path later takes `child_transition`, removes the registry entries, and
