@@ -14,13 +14,24 @@ const now=Date.now();
 const lc=(id,name,title,fileId)=>({id,name,enabled:true,favourite:false,can_edit:false,revision:1,
   now:{channel_id:id,title,item_id:fileId-100,file_id:fileId,starts_at_ms:now-60000,ends_at_ms:now+3540000},next:null});
 const channels=[lc("lc-1","Coastline","Beyond the horizon",120),{...lc("lc-2","Harbour","Open water",121),can_edit:true}];
-test("a Library channel play keeps a page stage that Smaller returns to",async()=>{
+test("a Library channel play keeps a page stage that Smaller returns to",{timeout:60000},async()=>{
   const browser=await chromium.launch({headless:true});
   const page=await browser.newPage({viewport:{width:1440,height:1000}});
   const errors=[];page.on("pageerror",e=>errors.push(e.message));
+  let holdFirstDecision=null,beforeSecondResolve=null,releaseFirstDecision=()=>{};
   await page.addInitScript(()=>{localStorage.setItem("plurx_token","fixture");localStorage.setItem("plurx_layout","classic");localStorage.setItem("plurx_watch_player_size","compact");});
   await page.route("http://watch.test/**",async route=>{
     const u=new URL(route.request().url()),p=u.pathname,k=p.replace("/api/v1","");
+    if(holdFirstDecision&&k.includes("/files/120/")&&k.endsWith("/decision")){
+      const canReply=holdFirstDecision;
+      holdFirstDecision=null;
+      await canReply;
+    }
+    if(beforeSecondResolve&&k==="/library-channels/lc-2/resolve"){
+      const beforeReply=beforeSecondResolve;
+      beforeSecondResolve=null;
+      await beforeReply();
+    }
     if(p==="/")return route.fulfill({contentType:"text/html",body:fs.readFileSync(path.join(root,"index.html"))});
     if(p.startsWith("/assets/")){const f=path.join(root,p.slice(8));return fs.existsSync(f)?route.fulfill({contentType:p.endsWith(".css")?"text/css":"text/javascript",body:fs.readFileSync(f)}):route.fulfill({status:404,body:""});}
     if(p==="/fixture.mp4")return route.fulfill({contentType:"video/mp4",headers:{"accept-ranges":"bytes"},body:media});
@@ -112,14 +123,27 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
     s=await state();
     assert.equal(s.stage,false,"closing gives the page its space back");
 
-    // Tune in, then another channel: the same stage, not a collapse and remount.
-    await page.evaluate(()=>{libraryChannelTune("lc-1");});
+    // Let the first tune finish while the second is still resolving.
+    holdFirstDecision=new Promise(resolve=>{releaseFirstDecision=resolve;});
+    const firstDecisionRequested=page.waitForRequest(request=>{
+      const path=new URL(request.url()).pathname;
+      return path.includes("/files/120/")&&path.endsWith("/decision");
+    });
+    await page.evaluate(()=>{window.firstChannelTune=libraryChannelTune("lc-1");});
+    await firstDecisionRequested;
     await page.waitForFunction(()=>WATCH?.channel?.following&&document.getElementById("lc-stage"));
     const stageBefore=await page.evaluateHandle(()=>document.getElementById("lc-stage"));
     s=await state();
     assert.deepEqual([s.mode,s.full],["slot",false],"Tune in plays in the page stage");
-    await page.evaluate(()=>{libraryChannelTune("lc-2");});
-    await page.waitForFunction(()=>WATCH?.channel?.name==="Harbour");
+    beforeSecondResolve=async()=>{
+      releaseFirstDecision();
+      await page.evaluate(()=>window.firstChannelTune);
+    };
+    await page.evaluate(()=>libraryChannelTune("lc-2"));
+    assert.equal(await page.evaluate(()=>WATCH?.channel?.name),"Harbour",
+      "finishing the first tune leaves the newer tune active");
+    assert.equal(await page.evaluate(()=>PLAYER?.libraryChannel?.channel_id),"lc-2",
+      "the player attaches to the newer channel");
     assert.equal(await page.evaluate(before=>before===document.getElementById("lc-stage"),stageBefore),true,
       "a re-tune keeps the same stage node");
     assert.equal((await state()).mode,"slot","and the new tune is in it");
@@ -161,5 +185,8 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
     assert.deepEqual([s.mode,s.larger],["full",null],"a slotless play does not offer Smaller");
     await page.evaluate(()=>closePlayer());
     assert.deepEqual(errors,[],"no page errors");
-  }finally{await browser.close();}
+  }finally{
+    releaseFirstDecision();
+    await browser.close();
+  }
 });

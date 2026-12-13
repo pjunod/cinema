@@ -546,7 +546,12 @@ async function libraryChannelTune(channelId){
       {title:tune.title,overview:`Following ${channel.name||'Library channel'}. Channel viewing doesn't change your watch history.`,runtime_ms:resolved.ends_at_ms-resolved.starts_at_ms,
         libraryChannelHost:{following:true,name:channel.name,programme:tune.title,starts_at_ms:resolved.starts_at_ms,ends_at_ms:resolved.ends_at_ms}});
     if(!LIBRARY_CHANNEL_TUNE.current(intent)){
-      if(PLAYER&&PLAYER.libraryChannel&&PLAYER.libraryChannel.tune_sequence===intent.sequence)closePlayer();
+      // A newer tune owns the replacement and the page stage. Closing the
+      // old player here would stop that tune while its resolve is in flight.
+      if(LIBRARY_CHANNEL_TUNE.mode!=="following"&&
+        PLAYER?.libraryChannel?.tune_sequence===intent.sequence&&!PLAYER.libraryChannelReplacing){
+        closePlayer();
+      }
       return;
     }
     setTimeout(()=>libraryChannelReconcile(intent).catch(()=>{}),30000);
