@@ -46,7 +46,7 @@ use plurx_core::segplan::{
     AnnotationKind, FragmentIndex, PlanEntryKind, SegmentPlan, SourceIdentity, TrackDurations,
 };
 use plurx_core::store::Store;
-use plurx_core::transcode::{CopyVideoOptions, Pacing, COPY_SEGMENT_MAX_BYTES};
+use plurx_core::transcode::{CopyVideoOptions, Pacing};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Mutex, Notify, Semaphore};

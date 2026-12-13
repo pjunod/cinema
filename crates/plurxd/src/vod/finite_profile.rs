@@ -8,7 +8,7 @@ use plurx_core::adaptive_resources::runtime::finite_vod::{
 };
 use plurx_core::adaptive_resources::{ResourceCapacity, ResourceVector, WorkloadDemand};
 use plurx_core::process::observation::Metric;
-use plurx_core::transcode::{Pacing, TranscodeExecution};
+use plurx_core::transcode::{Pacing, TranscodeExecution, COPY_SEGMENT_MAX_BYTES};
 use plurx_core::vod_generation::GenerationMemoryLimits;
 use std::ffi::OsString;
 

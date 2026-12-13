@@ -6167,7 +6167,9 @@ pub struct Delivery {
 /// answer onto the other. Here, in an async handler, both can simply be read.
 async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Vec<Delivery>) {
     let sessions = state.transcode.list_deliveries().await;
-    let sharing_sources = state.transcode.source_session_ingress();
+    let sharing_sources = state
+        .transcode
+        .source_session_ingress(&state.source_http_starts.ingress_nodes());
     let mut out: Vec<Delivery> = sessions
         .iter()
         .map(|(s, method)| Delivery {

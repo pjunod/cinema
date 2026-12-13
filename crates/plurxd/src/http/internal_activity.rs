@@ -1721,7 +1721,9 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
         .map(|detail| (detail.0.id.clone(), detail))
         .collect::<HashMap<_, _>>();
     let mut deliveries = Vec::with_capacity(candidates.len());
-    let sharing_sources = state.transcode.source_session_ingress();
+    let sharing_sources = state
+        .transcode
+        .source_session_ingress(&state.source_http_starts.ingress_nodes());
     let titles = candidate_titles(&candidates, |ids| async move {
         state.store.item_titles(&ids).await
     })

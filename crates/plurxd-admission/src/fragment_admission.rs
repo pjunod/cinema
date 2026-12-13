@@ -15,7 +15,11 @@ use std::time::Duration;
 pub const PRODUCER_POLL: Duration = Duration::from_millis(250);
 
 /// Recheck whether an existing admission may keep running as demand changes.
+#[async_trait::async_trait]
 pub trait FragmentWorker: Sync {
+    fn background_park_refused(&self) -> bool;
+    fn park_fragment(&self, admission: &FragmentAdmission) -> bool;
+    async fn try_unpark_fragment(&self, admission: &FragmentAdmission) -> bool;
     fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool;
     fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool;
 }
@@ -65,7 +69,8 @@ pub struct FragmentAdmission {
     extension: std::sync::Mutex<Option<FragmentExtension>>,
     // Release resources before handing the shared gate to the next waiter.
     // Both are absent only for a probe admission.
-    _permit: Option<crate::admission::TranscodePermit>,
+    // A parked admission keeps its heavy lane while lending the CPU bundle.
+    _permit: std::sync::Mutex<Option<crate::admission::TranscodePermit>>,
     _heavy: Option<tokio::sync::OwnedSemaphorePermit>,
     // Last: release original physical permits before the admission barrier.
     _restart_admission: plurxd_cluster::serving_fence::RestartAdmission,
@@ -86,6 +91,12 @@ pub struct FragmentExtension {
     _permit: Box<dyn Send + Sync>,
 }
 
+fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl FragmentAdmission {
     /// A heavy-lane admission holding `permit` and `heavy`.
     pub fn admitted(
@@ -103,7 +114,7 @@ impl FragmentAdmission {
             threads,
             coexist,
             extension: std::sync::Mutex::new(None),
-            _permit: Some(permit),
+            _permit: Some(permit).into(),
             _heavy: Some(heavy),
             _restart_admission: restart_admission,
         }
@@ -126,7 +137,9 @@ impl FragmentAdmission {
     pub fn register_disposable_background(
         &self,
     ) -> Option<Arc<crate::admission::DisposableBackground>> {
-        self._permit.as_ref()?.register_disposable_background()
+        locked(&self._permit)
+            .as_ref()?
+            .register_disposable_background()
     }
 
     /// The admission a targeted library request runs under: `stat` and
@@ -142,7 +155,7 @@ impl FragmentAdmission {
             playback_qualification: false,
             maintenance: false,
             extension: std::sync::Mutex::new(None),
-            _permit: None,
+            _permit: std::sync::Mutex::new(None),
             _heavy: None,
             _restart_admission: restart_admission,
         }
@@ -157,6 +170,32 @@ impl FragmentAdmission {
         self._heavy.is_none()
     }
 
+    /// Whether this admission is parked (see [`Self::park`]): it holds the
+    /// heavy lane without its CPU permit.
+    pub fn is_parked(&self) -> bool {
+        self._heavy.is_some() && locked(&self._permit).is_none()
+    }
+
+    /// Give this job's CPU permit back while its children are verified
+    /// stopped, so a viewer gets the capacity without the job losing what it
+    /// has read. The heavy lane stays held: a stopped scanner is still the
+    /// node's one resident heavy worker, and no other background job may
+    /// start into the capacity lent to the viewer, so this job resumes
+    /// first. Refused for a probe admission and while an extension (a GPU
+    /// step) is installed, whose permit a child may share.
+    pub fn park(&self) -> bool {
+        if self.is_probe_only() || locked(&self.extension).is_some() {
+            return false;
+        }
+        drop(locked(&self._permit).take());
+        true
+    }
+
+    /// Reinstall the CPU permit a parked admission gave up.
+    pub fn unpark(&self, permit: crate::admission::TranscodePermit) {
+        *locked(&self._permit) = Some(permit);
+    }
+
     /// A batch shares the already-reserved CPU budget and heavy permit.
     pub fn probe_parallelism(&self) -> usize {
         self.threads.clamp(1, 2)
@@ -165,6 +204,9 @@ impl FragmentAdmission {
     /// The hardware slots and CPU threads this job holds, its extension
     /// included.
     pub fn claimed(&self) -> (usize, usize) {
+        if self.is_parked() {
+            return (0, 0);
+        }
         let extension = self
             .extension
             .lock()

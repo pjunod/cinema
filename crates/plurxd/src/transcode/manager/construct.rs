@@ -8,7 +8,20 @@ impl Drop for HeavyTurnWait<'_> {
     }
 }
 
+#[async_trait::async_trait]
 impl crate::fragment_admission::FragmentWorker for TranscodeManager {
+    fn background_park_refused(&self) -> bool {
+        TranscodeManager::background_park_refused(self)
+    }
+
+    fn park_fragment(&self, admission: &FragmentAdmission) -> bool {
+        TranscodeManager::park_fragment(self, admission)
+    }
+
+    async fn try_unpark_fragment(&self, admission: &FragmentAdmission) -> bool {
+        TranscodeManager::try_unpark_fragment(self, admission).await
+    }
+
     fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool {
         TranscodeManager::fragment_worker_idle(self, admission)
     }

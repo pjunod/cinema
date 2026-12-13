@@ -2488,8 +2488,8 @@ impl TranscodeManager {
     /// still records it. Without that node the Activity page claims no path.
     pub(crate) fn source_session_ingress(
         &self,
+        ingress: &std::collections::HashMap<uuid::Uuid, String>,
     ) -> std::collections::HashMap<String, Option<String>> {
-        let ingress = self.source_http_starts.ingress_nodes();
         let entries = self.source_workers.entries.lock().expect("Source workers");
         entries
             .iter()
