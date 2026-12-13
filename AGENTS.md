@@ -93,7 +93,8 @@ cases:
   through a merge.
 - You are using an exact-tree proof. Three paths bind the `main` they ran
   against and require it in the head: `scripts/land --source-gate-run`, an
-  effort's `ci.yml` qualification and `publish-qualified-main`. A moved `main`
+  effort's `ci.yml` qualification (`scripts/land --qualification-run`) and
+  `publish-qualified-main`. A moved `main`
   voids those, and only those
   ([DEVELOPMENT_PIPELINE.md §5](docs/DEVELOPMENT_PIPELINE.md#5-qualify-once--freeze-sync-fan-out-record)).
 
@@ -119,7 +120,12 @@ A merge goes through `scripts/land <pr> --head <sha>`, never the raw merge
 API. `<sha>` is the full 40-character head you reviewed. The script refuses a
 draft, a moved head, a head with no green `Main promotion gate`
 (`--accept-untested '<reason>'` only when the owner ordered a direct merge;
-the reason is recorded in the landing commit), a `Regression-Test:` line
+the reason is recorded in the landing commit), an `effort/` or
+`integration/*-into-main` head that does not name, with
+`--qualification-run <run>`, the `ci.yml` run whose
+`effort-qualification-<pr>` receipt binds that head and the current `main`
+(`--accept-untested` is again the owner's only override, recorded the same
+way), a `Regression-Test:` line
 that does not resolve in the merge's tree, and a landing commit whose
 corrective history (anchor rows, mappings, landing lines) has an error the
 `main` it lands on does not; it merges with the description as
@@ -165,7 +171,11 @@ pushing and what reruns.
 A start-path change — anything under `crates/plurxd/src/http/hls/`,
 `transcode/`, `vod/`, `playstart.rs`, or the client players — cites in its
 pull request a before reading from `/metrics` and names the after reading it
-expects, so the next reader can compare the fleet against the claim.
+expects, so the next reader can compare the fleet against the claim. The
+reading by path is `scripts/start-matrix` (`--save` before, `--compare` after):
+it shows every engine, media kind and client at once, so a change that speeds
+one path up cannot slow another unseen
+([path map](docs/streaming/STREAMING-PATH-MAP.md)).
 
 ## Where the documents are
 
@@ -270,10 +280,10 @@ Apply the test-reuse rule above when following either guide.
 ## Cluster questions go through `state.cluster`
 
 Feature code asks the cluster through the facade in
-`crates/plurxd/src/cluster.rs` — may this node serve, what is its role, which
+`crates/plurxd-cluster/src/cluster.rs` — may this node serve, what is its role, which
 peers can help — not through `state.membership`, `state.replication`,
 `state.serving`, a cloned `MembershipManager`, raw Raft metrics, `hiqlite::`
-or a new `PeerTransport::new`. `cluster::census` pins each production file's
+or a new `PeerTransport::new`. `cluster_census` pins each production file's
 remaining reach-arounds by class and fails a new one; a change that removes
 one lowers its pin and `CEILING` in the same commit, and
 `tests/operations/test_cluster_facade_ratchet.py` refuses a `CEILING` above
@@ -331,7 +341,15 @@ the merge base's. The plan and the slice order are in
 - Merge only after `Main promotion gate` passes on the reviewed PR head and
   the qualification receipt exists. The receipt is an exact-tree proof: it
   binds the `main` it ran against, so a moved `main` voids it
-  (DEVELOPMENT_PIPELINE.md §5). The test-once rule in "Landing on main"
+  (DEVELOPMENT_PIPELINE.md §5). `scripts/land <pr> --head <sha>
+  --qualification-run <ci.yml run>` enforces both and refuses an effort head
+  without the receipt; a green requested lane alone is not "ready to land".
+- Clear every non-CI blocker (reviews, owner sign-off, device QA) before the
+  promotion takes the requested lane. The lane and the qualification belong
+  together at the end: request the lane and dispatch the qualification on the
+  same frozen head, then land at once. A lane spent while the PR still waits
+  on people is spent again when `main` moves and the effort has to merge it
+  for its receipt. The test-once rule in "Landing on main"
   governs everything else. A moved effort head is a new head and needs its own
   gate.
 

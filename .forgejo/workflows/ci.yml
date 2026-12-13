@@ -126,6 +126,7 @@ jobs:
       store_shard_timeout: ${{ steps.execution_mode.outputs.store_shard_timeout }}
       measure_coverage: ${{ steps.coverage.outputs.measure }}
       rust_matrix: ${{ steps.execution_mode.outputs.rust_matrix }}
+      rust_partitions: ${{ steps.execution_mode.outputs.rust_partitions }}
       promotion_binding: ${{ steps.promotion.outputs.promotion_binding }}
       promotion_pr: ${{ steps.promotion.outputs.promotion_pr }}
       promotion_base_sha: ${{ steps.promotion.outputs.promotion_base_sha }}
@@ -247,6 +248,7 @@ jobs:
           PROMOTION_BINDING: ${{ steps.promotion.outputs.promotion_binding }}
           PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
           MEASURE_COVERAGE: ${{ steps.coverage.outputs.measure }}
+          WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}
           OFFICIAL_IMAGE: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.promotion_pr == '' && inputs.promotion_head_sha == '' && inputs.promotion_base_sha == '' && steps.scope.outputs.qualification != 'true' }}
         run: |
           set -euo pipefail
@@ -271,9 +273,18 @@ jobs:
             *) echo "store_shard_timeout=40" >> "$GITHUB_OUTPUT" ;;
           esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          if [ "$mode" = official-image ] && [ "$MEASURE_COVERAGE" != true ]; then
-            echo 'rust_matrix={"partition":["core","store","daemon"]}' >> "$GITHUB_OUTPUT"
+          # The complete workspace suite exceeds the runners' 180-minute cap
+          # as one job (runs 13264, 13333 and 13361), so uninstrumented
+          # official images and PR-bound promotion qualifications use the
+          # bounded official partitions. A continuation, which executes just
+          # its missing outcomes, stays whole.
+          # Promotion partitions keep the stock-Docker label pair in `check`.
+          if [ "$MEASURE_COVERAGE" != true ] && { [ "$mode" = official-image ] ||
+               { [ "$mode" = promotion ] && [ -z "$WORKSPACE_RUST_EVIDENCE" ]; }; }; then
+            echo 'rust_matrix={"partition":["core","store","daemon-0","daemon-1","daemon-2"]}' >> "$GITHUB_OUTPUT"
+            echo 'rust_partitions=true' >> "$GITHUB_OUTPUT"
           else
+            echo 'rust_partitions=false' >> "$GITHUB_OUTPUT"
             # An empty include creates one job without a generated name suffix.
             echo 'rust_matrix={"include":[{}]}' >> "$GITHUB_OUTPUT"
           fi
@@ -603,9 +614,8 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Runs 13066 and 13073 reached the daemon's VOD tests at the 180-minute
-    # deadline after running about 6,000 of 6,247 cases. Leave up to one hour
-    # for the remaining cases on the same bounded workers.
+    # Run 13264 hit the runner's 180-minute execution cap before completing
+    # the daemon binary. Split its exact test inventory across bounded jobs.
     timeout-minutes: 240
     strategy:
       fail-fast: false
@@ -1396,9 +1406,9 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
     # Retained outcomes still require compiling the large current native targets.
     runs-on: [ci-nonvoter-heavy-amd64]
-    # Run 5447 passed 213 commands; the next feature target was still compiling
-    # at 30 minutes. Full completion time remains unmeasured.
-    timeout-minutes: 60
+    # Run 13264 passed 227 test result groups before the 60-minute limit
+    # interrupted compilation of the first Store promotion test.
+    timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
@@ -1438,10 +1448,18 @@ jobs:
         with:
           lane: cluster-wal
       - name: Run exact Hiqlite and WAL recovery regressions
+        shell: bash
         env:
           RETAIN_WAL_UNITS: ${{ needs.scope.outputs.retain_wal_units }}
           PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
         run: |
+          set -euo pipefail
+          # The runner workspace has its own disk reserve. Putting SQLite
+          # fixtures here avoids an exhausted root-volume /tmp.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          wal_scratch="$(mktemp -d -- "$workspace/.plurx-cluster-wal.XXXXXXXX")"
+          export TMPDIR="$wal_scratch"
+          trap 'rm -rf --one-file-system -- "$wal_scratch"' EXIT
           if [ "$RETAIN_WAL_UNITS" = true ]; then
             python3 -m validation.qualification_unit_continuation --compile-units wal
           else
@@ -1470,8 +1488,9 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Allow activation and all serial activity cases to finish on a cold runner.
-    timeout-minutes: 45
+    # A cold compile and activation took over 22 minutes in run 14564,
+    # before the 13 serial activity cases began.
+    timeout-minutes: 75
     env:
       CARGO_BUILD_JOBS: "1"
       # The pinned CI image has the static parser required for held-source planning.
@@ -1600,6 +1619,8 @@ jobs:
       - name: Run real-daemon contracts with coverage
         if: needs.scope.outputs.measure_coverage == 'true'
         shell: bash
+        env:
+          RUST_MIN_STACK: "8388608"
         run: |
           set -euo pipefail
           # The instrumented real-daemon fixture has the same custody requirement.
@@ -1954,7 +1975,24 @@ jobs:
           version: "1.62.0"
       - name: Build the exact server under test
         run: cargo build --locked -p plurxd
+      # The server under test opens resource custody in the harness runtime
+      # directory. The container's /tmp follows the host's Docker storage
+      # driver (overlay on most carriers), which custody refuses.
+      - name: Prepare durable storage for the server under test
+        id: vod-storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Custody refuses a non-canonical data directory.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d -- "$workspace/.plurx-vod.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          python3 -c 'import sys; from validation.workspace_rust_partitions import require_custody_filesystem; require_custody_filesystem(sys.argv[1])' "$scratch"
+          printf 'path=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
+          trap - EXIT
       - name: Run VOD browser acceptance
+        env:
+          TMPDIR: ${{ steps.vod-storage.outputs.path }}
         run: |
           mkdir -p target/playback-lab/acceptance
           chrome="$(python3 -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
@@ -1964,6 +2002,11 @@ jobs:
           # See docs/streaming/VOD-STEADY-ACCEPTANCE-HANDOFF.md,
           # docs/streaming/VOD-SEEK-STORM-ACCEPTANCE-HANDOFF.md, and
           # docs/streaming/VOD-STALL-ACCEPTANCE-HANDOFF.md for restoration prompts.
+      - name: Remove temporary VOD server storage
+        if: always() && steps.vod-storage.outputs.path != ''
+        env:
+          VOD_SCRATCH: ${{ steps.vod-storage.outputs.path }}
+        run: rm -rf --one-file-system -- "$VOD_SCRATCH"
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize
@@ -2868,6 +2911,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      # Five green partition legs alone do not prove that every compiled
+      # target ran; require the same exact receipts the main publisher checks.
+      - name: Download exact workspace Rust partition receipts
+        if: needs.scope.outputs.rust_partitions == 'true' && needs.check.result == 'success'
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          pattern: official-rust-*
+          path: target/validation/promotion-rust
+          merge-multiple: true
+      - name: Require all official workspace Rust partitions
+        if: needs.scope.outputs.rust_partitions == 'true' && needs.check.result == 'success'
+        run: python3 -m validation.workspace_rust_partitions --verify target/validation/promotion-rust
       - name: Resolve the current qualification refs
         if: needs.scope.outputs.qualification == 'true' && github.event_name == 'pull_request'
         env:
@@ -2957,6 +3012,8 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
+      # Cache setup reads rustc on the host to select its toolchain directory.
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:

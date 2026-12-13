@@ -310,6 +310,18 @@ WEB_RELEASE_BROWSER_BUDGET_WORKFLOW_SHA256 = '1704cca997b5e3ea685d84caa202fa23b7
 # The Rust job allows the full daemon suite to finish, and its official
 # partition step binds the static parser. The selected preflight is unchanged.
 OFFICIAL_DAEMON_FIXTURE_WORKFLOW_SHA256 = '74ceb09ad4ff5396a8d477d265063dd2d3a5f6249bc636d430bbaa2938e11bf8'
+# The separately run WAL job has more time for its cold serial compile.
+OFFICIAL_WAL_BUDGET_WORKFLOW_SHA256 = 'e6d5d74185089655820ce890621034e5eca31a8b30dea87f764f2446a2eed20f'
+# The official daemon shards run only in the official-image execution mode.
+OFFICIAL_DAEMON_SHARDS_WORKFLOW_SHA256 = 'ff8eb04842ad47f37fcaf19e0981697ed517920720241b3d23bbfb578bc1ee5f'
+# Full promotion qualification uses the official partitions, its gate verifies
+# their receipts, and VOD acceptance keeps its server on custody storage. The
+# check job and the selected preflight are unchanged.
+PROMOTION_PARTITIONS_WORKFLOW_SHA256 = '1058cc93c8f8654e4e1c2c97f36a3809304802d6514e8633b600b031ab0129ae'
+# The independent WAL job stores its fixtures on the workspace volume and the
+# independent daemon job gets a longer deadline. The continued Rust and Python
+# jobs keep their reviewed recipes.
+RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256 = 'b3ab1044856ebc1f731f4de6c28a9d0810f3172059fceea0c7846c884d9ab609'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
 COVERAGE_WORKFLOW_BASES = {
     # The fresh cluster daemon job uses the pinned static parser. These
@@ -362,6 +374,26 @@ COVERAGE_WORKFLOW_BASES = {
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     OFFICIAL_DAEMON_FIXTURE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    OFFICIAL_WAL_BUDGET_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    OFFICIAL_DAEMON_SHARDS_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    PROMOTION_PARTITIONS_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # Only the instrumented cluster-daemon step inherits the debug stack.
+    'a365175e8edf22e9fca313332866e31c47a01cd16f5afde4ae17e98eaebafbc1': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # Only the measured rust_coverage job installs Rust before cache setup.
+    'c6f51da478066568a9145eb2432fa0e85cae982f58b6a18b3e1af8a939fc3c3c': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }
@@ -532,6 +564,8 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
                      and run['prettyref'] == record['branch'] and inputs['promotion_head_sha'] == prior
                      and str(record['pr']) == str(inputs['promotion_pr']),
                      'Historical Rust promotion identity differs')
+    # Only a whole Rust job can seed a continuation. A partitioned promotion
+    # run has suffixed legs and is refused here; a failed leg means a fresh run.
     jobs = [j for j in api.pages(f'/actions/runs/{run_id}/jobs')
             if j['name'] == 'Rust unit and SQLite contracts']
     receipts.require(len(jobs) == 1 and jobs[0]['id'] == job_id and jobs[0]['run_id'] == run_id

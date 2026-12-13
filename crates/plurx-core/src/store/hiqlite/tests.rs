@@ -689,6 +689,7 @@ async fn takeover_authority_attribution_settings_pair_reaches_timed_client_retri
         let store = HiqliteAuthStore {
             media_session_projection: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             enhancement_admin_priority_schema: Arc::new(AtomicBool::new(false)),
+            source_service_dispatch: Default::default(),
             adaptive_attempt_tables_seen: Arc::new(AtomicBool::new(false)),
             client: TimedClient {
                 inner: TimedClientInner::InjectedConsistentRead(Arc::clone(&io)),

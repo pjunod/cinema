@@ -132,7 +132,18 @@ BUILD_SPECS = {
     # browser journey to the browser recipe; no native recipe changes.
     # The Store query-efficiency change adds the vendored writer page-cache
     # contract to cluster-wal-check; no native recipe changes.
-    'Makefile': '3e154bc31609b897504234ad0b5c6481b10c5e849b1708904fc54ad2a9ac6767',
+    # plurx#1988 renames that helper to scripts/shared-image and rewords the
+    # docker-up comment; no native recipe changes.
+    # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
+    # native recipe changes.
+    # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
+    # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+    # library (`-p plurxd --lib`); no native recipe changes.
+    # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+    # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
+    # HTTP extraction changes only the package for 64 cluster-wal-check tests.
+    # Only build stamp comments changed in the Makefile.
+    'Makefile': 'e98980ec3e02e4faa4659e6297a0328e1fe70f06f4bd9075a287c7fcf130215b',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

@@ -147,6 +147,18 @@ class CiCacheContractCase(unittest.TestCase):
         ):
             self.assertIn(f"lane: {lane}", workflow)
 
+    def test_host_workspace_coverage_sets_up_rust_before_cargo_cache(self):
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
+        job = workflow.split("\n  rust_coverage:\n", 1)[1].split(
+            "\n  rust_coverage_report:\n", 1
+        )[0]
+        self.assertRegex(
+            job,
+            r"(?s)uses: https://github\.com/dtolnay/rust-toolchain@[0-9a-f]{40}"
+            r"[^\n]*\n.*?uses: \./\.github/actions/cargo-cache\n"
+            r"        with:\n          lane: coverage\n",
+        )
+
     def test_cache_pruner_is_bounded_to_the_runner_tool_cache(self):
         script = ROOT / "scripts/ci-cache-prune"
         subprocess.run(["bash", "-n", str(script)], check=True)
@@ -1323,6 +1335,7 @@ class CiCacheContractCase(unittest.TestCase):
                 if "=" in line
             )
             self.assertEqual(outputs["local"], "true")
+            self.assertNotIn("compiler_cache_dir", outputs)
             # Unique per runner INSTANCE, not per host: media1 runs four runners
             # and lab5 five, and two sharing a Cargo root would prune each
             # other's target directories mid-build.
@@ -1382,6 +1395,11 @@ class CiCacheContractCase(unittest.TestCase):
                         self.assertIn(f"CARGO_HOME={tool_cache.resolve()}/", written)
                         self.assertIn(f"target_dir={target}\n", outputs)
                         self.assertIn("local=true\n", outputs)
+                        values = dict(line.split("=", 1) for line in outputs.splitlines())
+                        self.assertEqual(
+                            Path(values["compiler_cache_dir"]),
+                            Path(values["cache_root"]) / environment["CACHE_LANE"] / "target" / "sccache",
+                        )
 
     def test_the_buildkit_path_runs_without_a_RUNNER_NAME(self):
         block = self._composite_run_block(

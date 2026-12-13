@@ -36,8 +36,25 @@ harness = [
     ".config/nextest.toml",
     ".forgejo/workflows/rust-units.yml",
     ".forgejo/workflows/main-fast-lane.yml",
+    # A development check runs tests in the compile workflow's job
+    # (docs/ci/RUST-UNIT-FANOUT.md §4a); its receipts count only when the copy
+    # that ran is this one.
+    ".forgejo/workflows/compile.yml",
     ".github/actions/ffmpeg/**",
     ".github/actions/rust-native-deps/**",
+    # Run before the tests are built, in the archive job and the development
+    # check, so they can change what the tests are: the Cargo cache action and
+    # every script it or the build step runs.
+    ".github/actions/cargo-cache/**",
+    ".github/actions/cargo-cache-finalize/**",
+    "scripts/ci-cargo-cache-refresh",
+    "scripts/ci-cargo-jobs",
+    "scripts/ci-require-disk",
+    "scripts/ci-runner-cache-audit",
+    "scripts/ci-cache-prune",
+    "scripts/ci-cargo-cache-prepare",
+    "validation/__init__.py",
+    "validation/runner.py",
     "validation/rust_units.py",
     "validation/rust-unit-inputs.toml",
     # Runs a fanned-out plan's tests: the executor program, its VM image and the CI job's driver.
@@ -79,11 +96,93 @@ exempt = [
 # list; the archive job fails when a named test does not exist.
 [[dynamic]]
 crate = "plurx-core"
+file = "crates/plurx-core/src/store/applied_view.rs"
+function = "sql_source_roots"
+reads = [
+    "crates/plurx-core/src/**",
+    "crates/plurxd/src/**",
+    "crates/plurxd-app/src/**",
+    "crates/plurxd-http/src/**",
+    "crates/plurxd-base/src/**",
+    "crates/plurxd-cluster/src/**",
+    "crates/plurxd-playback/src/**",
+    "crates/plurxd-admission/src/**",
+    "crates/plurxd-catalog-http/src/**",
+    "crates/plurxd-media/src/**",
+    "crates/plurxd-media-core/src/**",
+    "crates/plurxd-telemetry/src/**",
+]
+tests = [
+    "store::applied_view::tests::settings_trigger_tables_name_every_trigger_that_writes_settings",
+    "store::applied_view::tests::files_trigger_tables_name_every_trigger_that_writes_files",
+    "store::applied_view::tests::every_files_writer_is_floored_or_writes_no_replicated_row",
+    "store::applied_view::tests::every_settings_writer_is_floored_or_writes_no_replicated_row",
+]
+reason = "The four SQL censuses inspect production code in the store and daemon crates."
+
+[[dynamic]]
+crate = "plurxd-http"
+file = "crates/plurxd-http/src/http/applied_settings_inventory.rs"
+function = "sources"
+reads = ["crates/plurxd/src/**", "crates/plurxd-app/src/**", "crates/plurxd-media-core/src/**"]
+tests = [
+    "http::applied_route_inventory::every_route_read_is_pinned_by_function_and_site",
+    "http::applied_route_inventory::every_caller_of_the_cached_route_lookups_is_pinned",
+    "http::applied_route_inventory::the_store_and_view_route_methods_are_called_from_one_place_each",
+    "http::applied_route_inventory::every_route_cache_entry_point_has_a_pinned_caller",
+    "http::applied_route_inventory::status_reads_the_view_first_and_keeps_its_quorum_bracket",
+    "http::applied_settings_inventory::every_settings_view_read_and_its_callers_are_pinned_by_function",
+    "http::applied_settings_inventory::every_plan_argument_is_pinned_by_call",
+    "http::applied_settings_inventory::every_applied_view_handle_is_named_applied",
+    "http::applied_settings_inventory::the_save_response_fences_and_admission_stay_quorum_reads",
+]
+reason = "Route and settings inventories still inspect daemon startup and its services after the HTTP move."
+
+[[dynamic]]
+crate = "plurxd-http"
+file = "crates/plurxd-http/src/cluster/census.rs"
+function = "census"
+reads = ["crates/plurxd/src/**", "crates/plurxd-app/src/**", "crates/plurxd-media-core/src/**"]
+tests = ["cluster_census::reach_arounds_match_the_pinned_census"]
+reason = "The HTTP cluster census walks sibling sources at run time, including the daemon startup and CLI."
+
+[[dynamic]]
+crate = "plurxd-http"
+file = "crates/plurxd-http/src/cluster/census.rs"
+function = "dependency_sources"
+reads = ["crates/*/src/**", "vendor/*/src/**", "crates/*/Cargo.toml", "vendor/*/Cargo.toml"]
+tests = [
+    "cluster_census::reach_arounds_match_the_pinned_census",
+    "cluster_census::every_dependency_source_parses",
+]
+reason = "The cluster census reads public fields in sibling and vendored packages, including unnameable types."
+
+[[dynamic]]
+crate = "plurxd"
+file = "crates/plurxd/tests/uncapped_node.rs"
+function = "an_uncapped_node_serves_direct_play_and_adaptive_creates"
+reads = []
+tests = []
+reason = "Uses the checkout volume for a new temporary directory. No workspace files are read."
+
+[[dynamic]]
+crate = "plurx-core"
 file = "crates/plurx-core/src/process/census.rs"
 function = "daemon_production_sources"
 reads = [
     "crates/plurx-core/src/**",
     "crates/plurxd/src/**",
+    "crates/plurxd-app/src/**",
+    "crates/plurxd-http/src/**",
+    "crates/plurxd-base/src/**",
+    "crates/plurxd-cluster/src/**",
+    "crates/plurxd-playback/src/**",
+    "crates/plurxd-admission/src/**",
+    "crates/plurxd-catalog-http/src/**",
+    "crates/plurxd-media/src/**",
+    "crates/plurxd-media-core/src/**",
+    "crates/plurxd-telemetry/src/**",
+    "crates/plurxd-version/src/**",
     "crates/plurx-pgs/src/**",
     "crates/plurx-compat-plex/src/**",
 ]
@@ -105,15 +204,38 @@ reason = "Builds expected paths for comparison; daemon_production_sources declar
 crate = "plurx-core"
 file = "crates/plurx-core/src/process/census.rs"
 function = "clippy_refuses_every_spawning_method_outside_tests"
-reads = ["clippy.toml"]
+reads = [
+    "clippy.toml",
+    "crates/plurx-core/src/lib.rs",
+    "crates/plurxd/src/lib.rs",
+    "crates/plurxd-app/src/lib.rs",
+    "crates/plurxd-http/src/lib.rs",
+    "crates/plurxd-media/src/lib.rs",
+    "crates/plurxd-media-core/src/lib.rs",
+    "spikes/*/Cargo.toml",
+    "spikes/*/clippy.toml",
+]
 tests = ["process::census::clippy_refuses_every_spawning_method_outside_tests"]
-reason = "Reads the workspace clippy.toml (an input of every crate already)."
+reason = "Checks workspace spawn policy, crate attributes and separate spike workspaces."
 
 [[dynamic]]
 crate = "plurxd"
 file = "crates/plurxd/src/media_io_guard_tests.rs"
 function = "media_identity_reads_go_through_media_io"
-reads = ["crates/plurxd/src/**", "crates/plurx-core/src/**"]
+reads = [
+    "crates/plurxd/src/**",
+    "crates/plurxd-app/src/**",
+    "crates/plurxd-http/src/**",
+    "crates/plurxd-base/src/**",
+    "crates/plurxd-cluster/src/**",
+    "crates/plurxd-playback/src/**",
+    "crates/plurxd-admission/src/**",
+    "crates/plurxd-catalog-http/src/**",
+    "crates/plurxd-media/src/**",
+    "crates/plurxd-media-core/src/**",
+    "crates/plurxd-telemetry/src/**",
+    "crates/plurx-core/src/**",
+]
 tests = ["media_io_guard_tests::media_identity_reads_go_through_media_io"]
 reason = "Walks the plurxd and plurx-core sources for direct std_file_identity calls on media descriptors."
 
@@ -121,9 +243,9 @@ reason = "Walks the plurxd and plurx-core sources for direct std_file_identity c
 crate = "plurx-core"
 file = "crates/plurx-core/src/process/mod.rs"
 function = "output_job_owned_call_sites_are_the_audited_set"
-reads = ["crates/plurxd/src/**"]
+reads = ["crates/plurxd/src/**", "crates/plurxd-app/src/**", "crates/plurxd-http/src/**", "crates/plurxd-media/src/**", "crates/plurxd-media-core/src/**"]
 tests = ["process::tests::output_job_owned_call_sites_are_the_audited_set"]
-reason = "Audits the plurxd call sites of the output helper."
+reason = "Audits the daemon, app, HTTP and media call sites of the output helper."
 
 [[dynamic]]
 crate = "plurx-core"
@@ -138,7 +260,10 @@ crate = "plurx-core"
 file = "crates/plurx-core/src/store/hiqlite_sessions/tests.rs"
 function = "walk"
 reads = ["crates/*/src/**"]
-tests = ["store::hiqlite_sessions::tests::the_assumed_layout_hook_has_no_caller_outside_the_store_contract"]
+tests = [
+    "store::hiqlite_sessions::tests::the_assumed_layout_hook_has_no_caller_outside_the_store_contract",
+    "store::hiqlite_sessions::tests::the_lost_activation_answer_seam_has_no_caller_outside_tests",
+]
 reason = "The outer test walks every crate src tree; the scanner sees its preceding nested walk helper."
 
 [[dynamic]]
@@ -158,26 +283,66 @@ tests = ["transcode::tests::shipped_ffmpeg_deinterlace_fixture_matrix"]
 reason = "Runs tests/playback/interlace-fixtures.sh (not exempt, so already an input)."
 
 [[dynamic]]
-crate = "plurxd"
-file = "crates/plurxd/src/store_result.rs"
+crate = "plurxd-base"
+file = "crates/plurxd-base/src/store_result.rs"
 function = "production_store_results_never_use_bare_let_underscore"
-reads = ["crates/plurx-core/src/store/**"]
+reads = ["crates/*/src/**"]
 tests = ["store_result::tests::production_store_results_never_use_bare_let_underscore"]
-reason = "Derives Store method names from the plurx-core Store traits."
+reason = "Derives Store method names from the plurx-core Store traits and scans every workspace crate's src tree for discarded Store results."
 
 [[dynamic]]
-crate = "plurxd"
-file = "crates/plurxd/src/transcode/tests/seam_census.rs"
+crate = "plurx-core"
+file = "crates/plurx-core/src/transcode/dv_processing/display_target.rs"
+function = "reconstructed_master_keeps_mastering_and_omits_base_layer_light_levels"
+reads = ["crates/plurxd-media-core/src/dv_runtime.rs"]
+tests = ["transcode::dv_processing::display_target::tests::reconstructed_master_keeps_mastering_and_omits_base_layer_light_levels"]
+reason = "Verify the runtime's reshaping policy without compiling the media runtime into core tests."
+
+[[dynamic]]
+crate = "plurxd-media-core"
+file = "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs"
+function = "refusal_source_roots"
+reads = ["crates/plurxd/src/**", "crates/plurxd-app/src/**", "crates/plurxd-http/src/**"]
+tests = ["transcode::tests::every_vod_refusal_code_is_classified"]
+reason = "The refusal code census checks the media implementation and the daemon, app and HTTP callers."
+
+[[dynamic]]
+crate = "plurxd-media-core"
+file = "crates/plurxd-media-core/src/transcode/tests/seam_census.rs"
 function = "seam_census_of_the_workspace"
 reads = ["crates/*/src/**"]
 tests = ["transcode::tests::seam_census::seam_census_of_the_workspace"]
 reason = "The seam census parses every crate's production sources."
 
+[[dynamic]]
+crate = "plurxd-media-core"
+file = "crates/plurxd-media-core/src/availability.rs"
+function = "the_playback_start_path_never_reads_the_cache"
+reads = ["crates/plurxd-http/src/http/mod.rs", "crates/plurxd-http/src/http/playback_handoffs.rs", "crates/plurxd-http/src/http/stream.rs"]
+tests = ["availability::tests::the_playback_start_path_never_reads_the_cache"]
+reason = "Check the daemon HTTP implementation without compiling its source into media tests."
+
+[[dynamic]]
+crate = "plurxd-media-core"
+file = "crates/plurxd-media-core/src/dv_runtime.rs"
+function = "every_catalog_start_is_offered_processing"
+reads = ["crates/plurxd-http/src/http/hls/create.rs"]
+tests = ["vodencode::dv_runtime::processed_selection_has_no_software_gates::every_catalog_start_is_offered_processing"]
+reason = "Check the daemon HTTP implementation without compiling its source into media tests."
+
+[[dynamic]]
+crate = "plurxd-media-core"
+file = "crates/plurxd-media-core/src/transcode/manager/candidates.rs"
+function = "every_setting_the_create_chain_reads_is_bound_or_excluded"
+reads = ["crates/plurxd-http/src/http/hls/create.rs"]
+tests = ["transcode::manager_candidates::tests::every_setting_the_create_chain_reads_is_bound_or_excluded"]
+reason = "Check the daemon HTTP implementation without compiling its source into media tests."
+
 # `make unit` also runs these ignored tests, serially, through
 # `make vodencode-restart-check`. The stage runs them with
 # `--run-ignored only --test-threads 1` whenever their crate is due.
 [[serial_ignored]]
-crate = "plurxd"
+crate = "plurxd-media-core"
 tests = [
     "vodserve::tests::encoded_vod_vfr_input_is_sampled_on_the_declared_rational_grid",
     "vodserve::tests::encoded_vod_bitmap_burn_restores_cues_that_predate_video_seek_landing",

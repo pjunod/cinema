@@ -112,8 +112,10 @@ pub enum RefitVerdict {
     /// Every scene serves identity curves, for the recorded reason.
     Identity,
     /// The helper refused the title for its content (exit 3, one stderr
-    /// line), recorded so the title is not decoded again until its identity
-    /// changes.
+    /// line), or because its layers do not pair (exit 4, a reason starting
+    /// `dv_el_pairing_refused: `), recorded so the title is not decoded again
+    /// until its identity changes. Only a content refusal lets a disk
+    /// conversion discard the enhancement layer.
     Refused,
 }
 
@@ -414,7 +416,7 @@ WITH input AS (SELECT json($1) AS body), observation AS (
  WHEN NOT owns THEN 'lost_ownership'
  ELSE 'published' END AS outcome FROM observation
 )
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
+INSERT INTO background_job_dv_refit_commands(id,operation,request_json,result_json)
 SELECT json_extract(body,'$.token.claim_id'),'publish_dv_refit',body,
  CASE WHEN outcome IN ('published','already_published') THEN json_object('outcome',outcome,'job_id',id,
  'result_ref',reference) ELSE json_object('outcome',outcome) END
@@ -536,7 +538,7 @@ async fn command<T: QueueSql>(
     body["operation"] = operation.into();
     store
         .queue_sql(
-            "INSERT INTO background_job_commands(id,operation,request_json,result_json)
+            "INSERT INTO background_job_dv_refit_commands(id,operation,request_json,result_json)
 SELECT json_extract($1,'$.id'),json_extract($1,'$.operation'),json($1),'{}' RETURNING 'true' AS result_json"
                 .into(),
             encode(&body)?,

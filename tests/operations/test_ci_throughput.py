@@ -74,6 +74,27 @@ class SupersededRunTests(unittest.TestCase):
         )
 
 
+class DevelopmentCheckAdoptionTests(unittest.TestCase):
+    """CI-THROUGHPUT.md §1b: a development check's passes count at merge, on an exact key only."""
+
+    def test_the_lane_adopts_compile_service_receipts_under_its_own_names(self):
+        sys.path.insert(0, str(ROOT))
+        try:
+            from validation import rust_units
+        finally:
+            sys.path.remove(str(ROOT))
+        compile_flow = (ROOT / rust_units.COMPILE_PATH).read_text(encoding="utf-8")
+        self.assertIn("name: rust-units-plurxd-${{ steps.units.outputs.key_plurxd }}", compile_flow)
+        self.assertEqual(rust_units.ARTIFACT_RECEIPT, "rust-units-{crate}-{key}")
+        self.assertEqual(rust_units.COMPILE_WORKFLOW, "compile.yml")
+        doc = (ROOT / "docs/ci/CI-THROUGHPUT.md").read_text(encoding="utf-8")
+        section = doc.split("### 1b. ", 1)[1].split("\n### ", 1)[0]
+        for claim in ("ci-fleet compile submit --units", "content key", "cancelled check publishes nothing",
+                      "command request never counts", "RUST-UNIT-DEV-CHECKS.md"):
+            self.assertIn(claim, section)
+        # A cancelled check publishes nothing: the receipts follow only a finished run step.
+        self.assertIn("steps.units-run.outcome == 'success'", compile_flow)
+
 class RustGateTests(unittest.TestCase):
     def test_every_rust_gate_lane_pins_one_published_image(self):
         image = load_script("rust-gate-image")

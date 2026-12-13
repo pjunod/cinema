@@ -78,23 +78,22 @@ use tokio::time::Instant as TokioInstant;
 // Compile the production daemon policy directly. This avoids a test-only
 // coalescer and keeps the already-governed plurxd source path as its sole home.
 #[allow(dead_code)] // Response fields are consumed by HTTP, not this load driver.
-#[path = "../../plurxd/src/progress.rs"]
+#[path = "../../plurxd-base/src/progress.rs"]
 mod production_progress;
 use production_progress::ProgressCoalescer;
 
 // Compile the production daemon lease lifecycle directly. A harness-only
 // heartbeat would not prove that a paused provider job self-fences in plurxd.
 #[allow(dead_code)] // Fixed production policy is used by plurxd; the harness injects a short one.
-#[path = "../../plurxd/src/job_lease.rs"]
+#[path = "../../plurxd-base/src/job_lease.rs"]
 mod production_job_lease;
 use production_job_lease::ActiveJobLease;
 
-// Compile the production daemon serving fence directly. The partition proof
-// below is a separate live process, but its readiness decision must remain the
-// exact projection used by plurxd rather than a harness imitation.
-#[allow(dead_code)]
-#[path = "../../plurxd/src/serving_fence.rs"]
-mod production_serving_fence;
+// Use the production daemon serving fence itself (plurxd-cluster, which
+// plurxd re-exports). The partition proof below is a separate live process,
+// but its readiness decision must remain the exact projection used by plurxd
+// rather than a harness imitation.
+use plurxd_cluster::serving_fence as production_serving_fence;
 use production_serving_fence::ServingFence;
 
 mod cluster_activity;

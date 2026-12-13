@@ -10,17 +10,34 @@ from validation import workspace_rust_partitions as release
 
 
 class OfficialWorkspaceRustTests(unittest.TestCase):
+    def test_large_server_library_stays_in_daemon_shards_after_http_extraction(self):
+        for name in release.DAEMON_PARTITIONS:
+            self.assertTrue(release.target_belongs_to("plurxd-http@src/lib.rs", name))
+            self.assertFalse(release.target_belongs_to("plurxd@src/lib.rs", name))
+        self.assertTrue(release.target_belongs_to("plurxd@src/lib.rs", "core"))
+        self.assertFalse(release.target_belongs_to("plurxd-http@src/lib.rs", "core"))
+
+    daemon_inventory = sorted(f"daemon::case_{index}" for index in range(30))
+    daemon_ignored = {daemon_inventory[0]}
+
+    def daemon_cases(self, name):
+        assigned = release.daemon_assignment(self.daemon_inventory, name)
+        return {"inventory": self.daemon_inventory, "ignored": sorted(self.daemon_ignored),
+                "outcomes": release.daemon_outcomes(assigned, self.daemon_ignored)}
+
     def fixture(self, directory):
         identity = {"run": "123", "sha": "4" * 40}
         inventory = sorted([
             "plurx_core@src/lib.rs",
-            "plurxd@src/main.rs",
+            release.DAEMON_TARGET,
             "store_contract@tests/store_contract.rs",
             "hiqlite_encoded_bootstrap@tests/hiqlite_encoded_bootstrap.rs",
         ])
         for name in release.PARTITIONS:
-            assigned = [target for target in inventory if release.partition(target) == name]
+            assigned = [target for target in inventory if release.target_belongs_to(target, name)]
             data = {**identity, "partition": name, "inventory": inventory, "passed": assigned}
+            if name in release.DAEMON_PARTITIONS:
+                data["daemon_cases"] = self.daemon_cases(name)
             (directory / f"official-rust-{name}.json").write_text(json.dumps(data))
         return identity
 
@@ -28,7 +45,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
         makefile = (release.workspace.ROOT / "Makefile").read_text()
         recipe = makefile.split("\nci-rust-gate: ", 1)[1].split("\n\n", 1)[0]
         prerequisites, run, restart = recipe.splitlines()
-        self.assertEqual(prerequisites.split("##", 1)[0].split(), list(release.PREREQUISITES))
+        self.assertEqual(prerequisites.split("#", 1)[0].split(), list(release.PREREQUISITES))
         self.assertEqual(run.strip().split()[2:], [*release.workspace.WORKSPACE, "--no-fail-fast"])
         self.assertEqual(restart.strip().split()[1], release.RESTART_CHECK)
 
@@ -56,11 +73,86 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     release.verify(directory)
 
+    def test_daemon_receipts_require_the_agreed_inventory_and_every_assigned_case(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            identity = self.fixture(directory)
+            name = release.DAEMON_PARTITIONS[1]
+            path = directory / f"official-rust-{name}.json"
+            correct = json.loads(path.read_text())
+            cases = correct["daemon_cases"]
+            assigned = dict(cases["outcomes"])
+            assigned.pop(next(iter(assigned)))
+            with patch.object(release, "identity", return_value=identity):
+                release.verify(directory)
+                for changes in (
+                    {"outcomes": assigned},
+                    {"inventory": cases["inventory"][:-1]},
+                    {"ignored": []},
+                    {"outcomes": {**cases["outcomes"], "unexpected": "ok"}},
+                ):
+                    with self.subTest(changes=changes):
+                        path.write_text(json.dumps({**correct, "daemon_cases": {**cases, **changes}}))
+                        with self.assertRaises(RuntimeError):
+                            release.verify(directory)
+                path.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    release.verify(directory)
+
+    def test_daemon_shard_requires_real_exact_libtest_outcomes(self):
+        name = release.DAEMON_PARTITIONS[0]
+        cases = self.daemon_cases(name)
+        expected_panic = next(case for case, outcome in cases["outcomes"].items() if outcome == "ok")
+        rows = [
+            f"test {case}{' - should panic' if case == expected_panic else ''} ... {outcome}\n"
+            for case, outcome in reversed(list(cases["outcomes"].items()))
+        ]
+        executable = "/test-daemon"
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            with patch.object(release, "OUTPUT", output), \
+                    patch.object(release.workspace, "list_body") as list_body, \
+                    patch.object(release.subprocess, "Popen") as spawn, \
+                    patch("builtins.print"):
+                process = spawn.return_value.__enter__.return_value
+                process.wait.return_value = 0
+                inventories = [set(cases["inventory"]), set(cases["ignored"]), set(cases["outcomes"])]
+                for invalid in ([], rows[:-1], rows[:-1] + rows[:1]):
+                    process.stdout = invalid
+                    list_body.side_effect = inventories
+                    with self.assertRaisesRegex(RuntimeError, "libtest outcomes"):
+                        release.run_daemon_shard(executable, name, {})
+                    self.assertFalse(output.joinpath("daemon-cases.json").exists())
+                process.stdout = rows
+                list_body.side_effect = inventories
+                release.run_daemon_shard(executable, name, {})
+                self.assertEqual(json.loads(output.joinpath("daemon-cases.json").read_text()), cases)
+                self.assertEqual(spawn.call_args.args[0],
+                                 [executable, "--exact", *cases["outcomes"], "--format=pretty"])
+
+    def test_discovery_and_execution_respect_disabled_binary_harness(self):
+        # Cargo --bins explicitly opts the daemon stub back in despite test=false.
+        workspace = release.workspace
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            metadata = {"packages": [{"id": "daemon", "manifest_path": str(root / "Cargo.toml")}]}
+            library = root / "daemon-0123456789abcdef"
+            library.touch()
+            event = {"reason": "compiler-artifact", "profile": {"test": True},
+                     "package_id": "daemon", "executable": str(library),
+                     "target": {"src_path": str(root / "src/lib.rs"), "kind": ["lib"]}}
+            with patch.object(workspace.subprocess, "run", return_value=Mock(stdout=json.dumps(event))) as run, \
+                    patch.object(workspace.subprocess, "check_output", return_value=json.dumps(metadata)):
+                self.assertEqual(workspace.compiled_targets(), {str(library): "daemon@src/lib.rs"})
+            command = ["cargo", "test", *workspace.WORKSPACE, "--no-fail-fast", "--tests"]
+            self.assertEqual(run.call_args.args[0], [*command, "--no-run", "--message-format=json"])
+            self.assertEqual(workspace.test_command(), command)
+
     def test_all_partitions_use_private_checkout_scratch(self):
         targets = {
             "core": "plurx_core@src/lib.rs",
             "store": "store_contract@tests/store_contract.rs",
-            "daemon": "plurxd@src/main.rs",
+            **dict.fromkeys(release.DAEMON_PARTITIONS, release.DAEMON_TARGET),
         }
         for name, target in targets.items():
             with self.subTest(partition=name):
@@ -76,7 +168,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
             identity = {"run": "123", "sha": "4" * 40}
             commands = []
             test = ["cargo", "test", *release.workspace.WORKSPACE, "--no-fail-fast"]
-            unit = [*test, "--lib", "--bins", "--tests"]
+            unit = [*test, "--tests"]
 
             def run(command, *, env, check, cwd=None):
                 commands.append(command)
@@ -99,6 +191,15 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                     else:
                         self.assertEqual(cwd, root)
 
+            def daemon(executable, partition, env):
+                commands.append([executable])
+                self.assertEqual(partition, name)
+                self.assertNotIn(release.workspace.RUNNER_VARIABLE, env)
+                scratch = Path(env["TMPDIR"])
+                self.assertEqual(scratch.parent, output)
+                scratch.joinpath("fixture").touch()
+                output.joinpath("daemon-cases.json").write_text(json.dumps(self.daemon_cases(name)))
+
             with patch.object(release.workspace, "ROOT", root), \
                     patch.object(release.workspace, "compiled_targets",
                                  return_value={str(binary): target}), \
@@ -107,6 +208,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                     patch.object(release, "require_custody_filesystem") as filesystem, \
                     patch.object(release.rust_units, "require_test_disk") as disk, \
                     patch.object(release.subprocess, "run", side_effect=run), \
+                    patch.object(release, "run_daemon_shard", side_effect=daemon), \
                     patch.dict("os.environ", {"TMPDIR": str(root), "RUST_TEST_THREADS": "2"}):
                 release.run_partition(name)
                 self.assertEqual(release.os.environ["TMPDIR"], str(root))
@@ -121,8 +223,10 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
             self.assertEqual(commands, expected)
             self.assertFalse(Path(disk.call_args.args[0]).exists())
             receipt = json.loads((output / f"official-rust-{name}.json").read_text())
-            self.assertEqual(receipt, {**identity, "partition": name,
-                                       "inventory": [target], "passed": [target]})
+            expected_receipt = {**identity, "partition": name, "inventory": [target], "passed": [target]}
+            if name in release.DAEMON_PARTITIONS:
+                expected_receipt["daemon_cases"] = self.daemon_cases(name)
+            self.assertEqual(receipt, expected_receipt)
 
     def test_unsupported_checkout_scratch_fails_before_cargo_and_cleans_up(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -173,13 +277,13 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
             daemon.touch()
             plan = output / "plan.json"
             plan.write_text(json.dumps({
-                "partition": "daemon",
-                "targets": {str(daemon.resolve()): "plurxd@src/main.rs"},
+                "partition": release.DAEMON_PARTITIONS[0],
+                "targets": {str(daemon.resolve()): release.DAEMON_TARGET},
             }))
             with patch.object(release, "OUTPUT", output), patch.object(release, "PLAN", plan), \
                     patch.object(release.sys, "platform", "linux"), \
                     patch.dict(sys.modules, {"resource": resource}), \
-                    patch.object(release.subprocess, "run") as run:
+                    patch.object(release, "run_daemon_shard") as run:
                 def check_launch(*_args, **_kwargs):
                     resource.setrlimit.assert_called_once_with(
                         resource.RLIMIT_NOFILE, (524288, 524288)

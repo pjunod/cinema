@@ -257,6 +257,77 @@ test deliberately_skipped ... ignored
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(current.replace(check, changed, 1))
 
+    def test_official_wal_budget_preserves_reviewed_preflight(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        previous = proof.retention.git_bytes(
+            '3ae585a00ff857198e8964655a60c2cb1b6cd756', '.forgejo/workflows/ci.yml',
+        )
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        wal = proof.job_body(current, 'cluster_wal', 'cluster_daemon')
+        self.assertIn(b'    timeout-minutes: 90\n', wal)
+        changed = wal.replace(b'    timeout-minutes: 90\n', b'    timeout-minutes: 91\n')
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(current.replace(wal, changed, 1))
+
+    def test_official_daemon_shards_preserve_reviewed_preflight(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        previous = proof.retention.git_bytes(
+            'aba57eaac85214531f6477d45b441e58b1ef9217', '.forgejo/workflows/ci.yml',
+        )
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        self.assertIn(b'"daemon-0","daemon-1","daemon-2"', current)
+        changed = current.replace(b'"daemon-0","daemon-1","daemon-2"', b'"daemon-0","daemon-1"')
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(changed)
+
+    def test_release_cluster_resources_preserve_reviewed_preflight(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        previous = proof.retention.git_bytes(
+            'c43d4bdc652dd59ec94b2b5927cadc100a08fc0b', '.forgejo/workflows/ci.yml',
+        )
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        wal = proof.job_body(current, 'cluster_wal', 'cluster_daemon')
+        daemon = proof.job_body(current, 'cluster_daemon', 'web_layout')
+        covered = daemon.split(b'Run real-daemon contracts with coverage', 1)[1]
+        for job, original, altered in (
+            (covered, b'RUST_MIN_STACK: "8388608"', b'RUST_MIN_STACK: "8388609"'),
+            (wal, b'export TMPDIR="$wal_scratch"', b'export TMPDIR=/tmp'),
+            (daemon, b'timeout-minutes: 75', b'timeout-minutes: 76'),
+        ):
+            self.assertEqual(job.count(original), 1)
+            changed = current.replace(job, job.replace(original, altered, 1), 1)
+            with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+                proof.selected_preflight_projection(changed)
+
+    def test_promotion_partitions_preserve_reviewed_preflight(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        previous = proof.retention.git_bytes(
+            'ce77e3f151f60692f9cba6a1a08c5cbb49d648a8', '.forgejo/workflows/ci.yml',
+        )
+        self.assertEqual(proof.job_body(current, 'check', 'cluster_store_legacy'),
+                         proof.job_body(previous, 'check', 'cluster_store_legacy'))
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        marker = b'{ [ "$mode" = promotion ] && [ -z "$WORKSPACE_RUST_EVIDENCE" ]; }'
+        self.assertIn(marker, current)
+        changed = current.replace(marker, b'{ [ "$mode" = promotion ]; }')
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(changed)
+
+    def test_coverage_toolchain_pin_drift_cannot_reuse_native_passes(self):
+        raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        proof.selected_preflight_projection(raw)
+        before, coverage = raw.split(b'\n  rust_coverage:\n', 1)
+        action = b'https://github.com/dtolnay/rust-toolchain@'
+        setup = coverage.split(b'      - id: cargo-cache', 1)[0]
+        self.assertEqual(setup.count(action), 1)
+        changed = coverage.replace(action, action + b'0', 1)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(before + b'\n  rust_coverage:\n' + changed)
+
     def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         projected = proof.selected_preflight_projection(raw)

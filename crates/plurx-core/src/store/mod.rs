@@ -108,6 +108,7 @@ pub mod access_tokens;
 pub use access_tokens::AccessTokenStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
+mod background_job_dispatch;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -4285,6 +4286,33 @@ pub(crate) const TOP_LEVEL_ITEM_PREDICATE: &str =
     "(kind IN ('movie','show','book','audiobook') OR \
      (kind IN ('folder','video','photo') AND parent_id IS NULL))";
 
+/// Read each library's exact total and select only its first preview page.
+/// The ordered library walk follows catalogue rows, including legacy IDs.
+fn home_preview_sql(item_columns: &str, limit_parameter: &str) -> String {
+    format!(
+        "WITH RECURSIVE library_ids(id) AS (
+             SELECT MIN(library_id) FROM items
+             UNION ALL
+             SELECT (SELECT MIN(library_id) FROM items WHERE library_id > library_ids.id)
+               FROM library_ids WHERE id IS NOT NULL
+         ), pages AS MATERIALIZED (
+             SELECT library_ids.id AS library_id,
+                    (SELECT COUNT(*) FROM items
+                      WHERE library_id = library_ids.id AND {TOP_LEVEL_ITEM_PREDICATE}) AS library_total
+               FROM library_ids WHERE id IS NOT NULL
+         )
+         SELECT {item_columns}, pages.library_total
+           FROM pages
+          CROSS JOIN items i
+          WHERE i.id IN (
+              SELECT id FROM items
+               WHERE library_id = pages.library_id AND {TOP_LEVEL_ITEM_PREDICATE}
+               ORDER BY added_at DESC, id DESC LIMIT {limit_parameter}
+          )
+          ORDER BY pages.library_id, i.added_at DESC, i.id DESC"
+    )
+}
+
 /// The `ORDER BY` for a library grid page, for every backend and every sort.
 ///
 /// **Every clause ends in `id`, and that is the point.** `sort_title` is not
@@ -6032,6 +6060,15 @@ pub trait MediaSessionStore: Send + Sync + 'static {
 
     /// Server-only, proof-bearing first Source activation. Backends without
     /// the candidate conditional writer remain unavailable.
+    ///
+    /// An exact-identity guarded write: an `Err` for which
+    /// [`StoreError::is_commit_unknown`] holds may have committed. The caller
+    /// resolves it by replaying the same incarnation, session, fingerprint,
+    /// recipe and response under authority re-derived from a current member
+    /// observation (its own new time and lease); the replay commits it or
+    /// reads back the committed exact route, and every guard is re-evaluated.
+    /// This is the second exact-state class beside the byte-for-byte
+    /// idempotent writes: identical identity, re-derived authority.
     async fn activate_source_media_session(
         &self,
         _authority: &crate::sharing_source_sessions::SourceSessionWriteAuthority,
