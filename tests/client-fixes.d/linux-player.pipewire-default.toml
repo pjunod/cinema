@@ -5,3 +5,11 @@ source = "clients/linux-player/plurx_player/audio_route.py"
 source_anchor = "def _sink_key(entry):"
 test = "clients/linux-player/tests/test_audio_route.py"
 test_anchor = "def test_stream_metadata_does_not_clear_the_default_sink(self):"
+
+[[fixes]]
+id = "linux-player.pipewire-stop"
+commits = ["1a12b023b510aa0094c4f576691623dda430f056"]
+source = "clients/linux-player/plurx_player/audio_route.py"
+source_anchor = "self._stopping.set()"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_monitor_stop_discards_inflight_snapshot_and_queued_updates(self):"
