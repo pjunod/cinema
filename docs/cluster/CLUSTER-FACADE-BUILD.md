@@ -278,7 +278,7 @@ Each is one commit; the fast lane only until the PR is together.
 
 **M1 — census and ratchet.** `d/cluster.rs` (module doc is the contract),
 `d/cluster/census.rs`, the ratchet test, `mod cluster;` in `main.rs`.
-*Accept:* `cargo test -p plurxd cluster::census` is green; with a
+*Accept:* `cargo test -p plurxd cluster_census` is green; with a
 scratch `state.membership.activity_peers()` added to `d/watched.rs` it
 fails naming file and class; `python3 -m unittest
 tests.operations.test_cluster_facade_ratchet` fails on a raised ceiling.
@@ -350,7 +350,7 @@ private, and the census is a ban with an empty table.
 - `AGENTS.md`: a short section, "Cluster questions go through
   `state.cluster`", naming the census and the ratchet. It has no such
   rule today.
-- `validation/points.toml`: `crates/plurxd/src/cluster.rs` and
+- `validation/points.toml`: `crates/plurxd-cluster/src/cluster.rs` and
   `crates/plurxd/src/cluster/**` beside `serving_fence` (`:750`) and
   under `cluster.membership`; `cluster/membership/**` (`:783`) already
   covers the new core file; map the ratchet test as its siblings in

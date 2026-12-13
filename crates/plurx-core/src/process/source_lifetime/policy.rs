@@ -545,10 +545,7 @@ fn check_fragment(value: &str, cwd: &Path, context: InputContext<'_>) -> Result<
         // a path, unless a file of that name really exists.
         let path_like = candidate.is_file()
             || (!numeric_ratio(path_value)
-                && (path_value.contains('/')
-                    || Path::new(path_value).is_absolute()
-                    || path_value.starts_with("./")
-                    || path_value.starts_with("../")));
+                && (path_value.contains('/') || Path::new(path_value).is_absolute()));
         if !path_like {
             continue;
         }

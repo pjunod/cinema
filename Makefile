@@ -1,4 +1,4 @@
-# plurx developer tasks. `make` or `make help` lists everything.
+# Cinema developer tasks. `make` or `make help` shows common workflows.
 # CI enters through `scripts/validate`, which composes the same Make targets a
 # developer runs. `make validate` is the ordinary local entry point; `make
 # check` remains the portable baseline inside it.
@@ -11,13 +11,22 @@ ANDROID_DATA_DIR ?=
 
 .DEFAULT_GOAL := help
 
+# Use ##@ for a menu heading and ## after a target to include it in help.
 .PHONY: help
-help: ## List available targets
-	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
-	  | sort \
-	  | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
+help:
+	@awk '/^##@ / { heading = substr($$0, 5); next } \
+	  /^[[:alnum:]_-]+:.* ## / { \
+	    if (heading != "") { \
+	      if (shown) print ""; \
+	      print heading; \
+	      heading = ""; \
+	      shown = 1; \
+	    } \
+	    description = index($$0, " ## "); \
+	    printf "  %-24s %s\n", substr($$0, 1, index($$0, ":") - 1), substr($$0, description + 4); \
+	  }' $(MAKEFILE_LIST)
 
-## ---- day to day --------------------------------------------------------
+##@ Development
 
 .PHONY: build
 build: ## Debug build of the whole workspace
@@ -37,11 +46,11 @@ fmt: ## Auto-format all code
 # feature unification cannot pull them into this target accidentally.
 # `--no-fail-fast` reports every failing target in one run.
 .PHONY: test-socket-permission-check unit unit-core test test-full
-test-socket-permission-check: ## Verify unit tests may bind loopback mock-server sockets
+test-socket-permission-check: # Verify unit tests may bind loopback mock-server sockets
 	@python3 -c 'import socket; listener = socket.socket(); listener.bind(("127.0.0.1", 0)); listener.close()' 2>/dev/null \
 		|| { echo >&2 "unit tests require permission to bind local loopback sockets; rerun outside the network-restricted sandbox or grant local-socket access"; exit 1; }
 
-unit: spike-lock-check test-socket-permission-check ## Run the fast Rust unit and SQLite contract lane
+unit: spike-lock-check test-socket-permission-check # Run the fast Rust unit and SQLite contract lane
 	$(CARGO) test --workspace --exclude plurx-cluster-check --no-fail-fast
 	$(MAKE) vodencode-restart-check CARGO="$(CARGO_RAW)"
 
@@ -49,20 +58,20 @@ unit: spike-lock-check test-socket-permission-check ## Run the fast Rust unit an
 # workspace lane above gets it through feature unification from `plurxd`; a
 # bare `cargo test -p plurx-core --lib` does not.
 unit-core: override CARGO := PLURX_EXPECT_TEST_COUNT_AT_LEAST=$${PLURX_EXPECT_TEST_COUNT_AT_LEAST:-1100} scripts/require-test-count $(CARGO_RAW)
-unit-core: ## Run plurx-core with replicated-store tests and enforce the count floor
+unit-core: # Run plurx-core with replicated-store tests and enforce the count floor
 	$(CARGO) test --locked -p plurx-core --features hiqlite-store --lib
 
 # Shared diagnostics wire, strict privacy schema and hostile-archive regressions.
 .PHONY: unit-diagnostics
-unit-diagnostics: ## Run focused diagnostics schema/archive and web wire tests
+unit-diagnostics: # Run focused diagnostics schema/archive and web wire tests
 	$(CARGO) test --locked -p plurx-core --features hiqlite-store --lib diagnostics::
 	node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js
 
 .PHONY: unit-broker
-unit-broker: test-socket-permission-check ## Run focused notification broker security and provider contracts
+unit-broker: test-socket-permission-check # Run focused notification broker security and provider contracts
 	$(CARGO) test --locked -p plurx-notification-broker
 
-test: unit ## Run the fast Rust test lane
+test: unit ## Run the fast Rust unit and SQLite contract tests
 
 test-full: test-socket-permission-check ## Run every Rust test, including replicated and daemon contracts
 	$(CARGO) test --workspace \
@@ -74,7 +83,7 @@ test-full: test-socket-permission-check ## Run every Rust test, including replic
 # Keep the same package selection as `unit`: selecting only plurxd changes
 # dependency feature unification and rebuilds the already-tested daemon. The
 # exact filters still execute only the two resource-heavy restart regressions.
-vodencode-restart-check: ## Run resource-heavy real-FFmpeg restart regressions serially
+vodencode-restart-check: # Run resource-heavy real-FFmpeg restart regressions serially
 	$(CARGO) test --locked --workspace --exclude plurx-cluster-check \
 	  vodserve::tests::encoded_vod_vfr_input_is_sampled_on_the_declared_rational_grid \
 	  -- --exact --ignored --test-threads=1
@@ -82,7 +91,22 @@ vodencode-restart-check: ## Run resource-heavy real-FFmpeg restart regressions s
 	  vodserve::tests::encoded_vod_bitmap_burn_restores_cues_that_predate_video_seek_landing \
 	  -- --exact --ignored --test-threads=1
 
-## ---- baseline gates ----------------------------------------------------
+.PHONY: clean
+clean: ## Remove build artifacts and coverage output
+	$(CARGO) clean
+	@rm -f lcov.info
+
+.PHONY: hooks
+hooks: ## Install the pre-commit (lint) and pre-push (paperwork) hooks, and Ripwire
+	@hooks="$$(git rev-parse --git-path hooks)"; mkdir -p "$$hooks"; \
+	  install -m 0755 scripts/pre-commit "$$hooks/pre-commit"; \
+	  install -m 0755 scripts/pre-push "$$hooks/pre-push"; \
+	  echo "Installed $$hooks/pre-commit (make precommit-check) and $$hooks/pre-push (scripts/paperwork)."
+	@if perl -e 'alarm 30; exec @ARGV' scripts/ripwire setup >/dev/null 2>&1; then echo "Ripwire is installed (scripts/ripwire find '<words>')."; \
+	  else echo "Ripwire setup failed or took over 30 s (offline?); run scripts/ripwire setup when online."; fi
+	@echo "Bypass one run with 'git commit --no-verify' or 'git push --no-verify'."
+
+##@ Local checks
 
 .PHONY: fmt-check
 fmt-check: ## Verify formatting without changing files
@@ -93,22 +117,22 @@ fmt-check: ## Verify formatting without changing files
 # type-correct, but leave execution to focused local checks and the final
 # effort-to-main qualification run.
 .PHONY: effort-rust-check
-effort-rust-check: fmt-check spike-lock-check ## Compile every Rust target without running the test suite
+effort-rust-check: fmt-check spike-lock-check # Compile every Rust target without running the test suite
 	$(CARGO) check --workspace --locked --all-targets
 
 # The fast lane's Rust gate. One all-target Clippy pass type-checks everything
 # `cargo check --all-targets` does (clippy-driver is rustc plus lints), so the
 # separate check pass the lane used to run first compiled the workspace twice.
 .PHONY: fast-rust-gate
-fast-rust-gate: fmt-check spike-lock-check ## The main fast lane's Rust gate: all-target Clippy (-D warnings) and the vendored hiqlite Clippy
+fast-rust-gate: fmt-check spike-lock-check # The main fast lane's Rust gate: all-target Clippy (-D warnings) and the vendored hiqlite Clippy
 	$(CARGO) clippy --workspace --locked --all-targets -- -D warnings
 	$(MAKE) hiqlite-vendor-clippy
 
 .PHONY: bans-check license-check lint
-bans-check: ## Reject forbidden duplicate crypto versions and native TLS stacks
+bans-check: # Reject forbidden duplicate crypto versions and native TLS stacks
 	cargo deny check bans
 
-license-check: bans-check ## Enforce dependency bans and the license allow-list
+license-check: bans-check # Enforce dependency bans and the license allow-list
 	cargo deny check licenses
 
 lint: ## Clippy across the workspace, warnings are errors
@@ -118,22 +142,22 @@ lint: ## Clippy across the workspace, warnings are errors
 # suites. Keep this target separate from `check` and `validate-staged` so adding
 # evidence to either gate cannot silently make the local hook slow again.
 .PHONY: precommit-check
-precommit-check: validation-lint fmt-check lint ## Run only pre-commit lint and syntax checks
+precommit-check: validation-lint fmt-check lint # Run only pre-commit lint and syntax checks
 	@scripts/js-check
 
 .PHONY: rust-check
-rust-check: fmt-check lint test ## Rust format, lint, and workspace tests
+rust-check: fmt-check lint test # Rust format, lint, and workspace tests
 
 # The fast CI Rust lane owns formatting, Clippy, unit tests, and SQLite
 # contracts. Cluster jobs own WAL, replicated Store, topology, and daemon
 # contracts. Explicit test features keep those processes out of this lane.
 .PHONY: dv-rgb-conversion-check
-dv-rgb-conversion-check: ## Check HDR measurement colour conversion with an explicitly selected FFmpeg
+dv-rgb-conversion-check: # Check HDR measurement colour conversion with an explicitly selected FFmpeg
 	@test -n "$(PLURX_FFMPEG)" || { echo >&2 "Set PLURX_FFMPEG to the supported media executable"; exit 1; }
 	PLURX_FFMPEG="$(PLURX_FFMPEG)" python3 -m unittest discover -s tests/media -p test_dv_rgb_conversion.py -v
 
 .PHONY: ci-rust-gate
-ci-rust-gate: fmt-check spike-lock-check lint test-socket-permission-check ## CI Rust gate: format, Clippy, and fast workspace tests
+ci-rust-gate: fmt-check spike-lock-check lint test-socket-permission-check # CI Rust gate: format, Clippy, and fast workspace tests
 	$(CARGO) test --workspace --locked --exclude plurx-cluster-check --no-fail-fast
 	$(MAKE) vodencode-restart-check CARGO="$(CARGO_RAW)"
 
@@ -145,14 +169,14 @@ ci-rust-gate: fmt-check spike-lock-check lint test-socket-permission-check ## CI
 # everywhere else — which is exactly why they need a target that sets it. Run
 # this on a privileged Linux host before shipping a change to fs_secure.
 .PHONY: bind-mount-check
-bind-mount-check: ## Privileged Linux: run the opt-in mount-namespace scratch tests
+bind-mount-check: # Privileged Linux: run the opt-in mount-namespace scratch tests
 	@test "$$(uname -s)" = Linux || { echo >&2 "bind-mount-check requires Linux"; exit 1; }
 	@test "$$(id -u)" -eq 0 || { echo >&2 "bind-mount-check requires root and CAP_SYS_ADMIN"; exit 1; }
 	PLURX_RUN_BIND_MOUNT_TEST=1 $(CARGO) test --locked -p plurx-core \
 	  fs_secure::tests:: -- --nocapture
 
 .PHONY: storage-pressure-check
-storage-pressure-check: ## Root Linux: prove a real ENOSPC cache/scratch device preserves authority
+storage-pressure-check: # Root Linux: prove a real ENOSPC cache/scratch device preserves authority
 	@test "$$(uname -s)" = Linux || { echo >&2 "storage-pressure-check requires Linux"; exit 1; }
 	@test "$$(id -u)" -eq 0 || { echo >&2 "storage-pressure-check requires root and CAP_SYS_ADMIN"; exit 1; }
 	PLURX_RUN_STORAGE_PRESSURE_TEST=1 $(CARGO) test --locked -p plurxd \
@@ -171,29 +195,22 @@ paperwork-fix: ## Apply the derivable paperwork fixes (Markdown host names, inde
 	@python3 scripts/paperwork-fix
 
 .PHONY: history-check
-history-check: ## Verify every corrective commit has current regression evidence
+history-check: # Verify every corrective commit has current regression evidence
 	@scripts/history-audit --report target/validation/history.json
 
 .PHONY: operations-check
-operations-check: ## Verify deploy, CI, container, and client shipping contracts
+operations-check: # Verify deploy, CI, container, and client shipping contracts
 	@python3 -m unittest discover -s tests/operations -p 'test_*.py'
 
 .PHONY: linux-player-check
-linux-player-check: ## Test the plurx Player launcher against a fake server and a fake mpv (LINUX-PLAYER-PLAN M4); a skipped test fails
+linux-player-check: # Test the plurx Player launcher against a fake server and a fake mpv (LINUX-PLAYER-PLAN M4); a skipped test fails
 	@python3 -B clients/linux-player/packaging/run-tests clients/linux-player/tests
-
-# Not in CI: builds the Python/Lua frontend twice in disposable containers,
-# verifies the package against system mpv and checks byte-identical artifacts.
-# Output goes to target/linux-player-deb/, or to PLURX_DEB_OUT.
-.PHONY: linux-player-deb
-linux-player-deb: ## Build and verify the Cinema frontend .deb against system mpv
-	@clients/linux-player/packaging/build-deb.sh
 
 .PHONY: check
 check: validation-lint history-check operations-check linux-player-check benchmark-check rust-check ## History + operations + launcher + catalog + benchmark + Rust baseline
 
 .PHONY: spike-lock-check
-spike-lock-check: ## Prove the isolated spike's lockfile still resolves
+spike-lock-check: # Prove the isolated spike's lockfile still resolves
 	@# `spikes/hiqlite-m0` is a SEPARATE workspace that path-depends on
 	@# plurx-core, so adding a dependency to plurx-core strands its lockfile —
 	@# and nothing else in this Makefile touches that workspace, so the first
@@ -211,7 +228,7 @@ spike-lock-check: ## Prove the isolated spike's lockfile still resolves
 	  --format-version 1 >/dev/null
 
 .PHONY: tokenizer-backends
-tokenizer-backends: ## K-08 M4: onig vs fancy-regex token ids (PLURX_TEST_MINILM_DIR=<pinned tokenizer.json dir>)
+tokenizer-backends: # K-08 M4: onig vs fancy-regex token ids (PLURX_TEST_MINILM_DIR=<pinned tokenizer.json dir>)
 	@# plurxd cannot build fancy-regex (candle-core forces tokenizers/onig), so
 	@# the comparison builds tokenizers alone, once per backend. Each run checks
 	@# the fixture ids against plurxd's recorded ones; PLURX_TEST_TOKENIZER_CORPUS
@@ -235,25 +252,25 @@ tokenizer-backends: ## K-08 M4: onig vs fancy-regex token ids (PLURX_TEST_MINILM
 	rm -rf "$$out"
 
 .PHONY: hiqlite-spike
-hiqlite-spike: ## Run the isolated M0 raft/SQLite semantic proof
+hiqlite-spike: # Run the isolated M0 raft/SQLite semantic proof
 	$(CARGO) test --locked --manifest-path spikes/hiqlite-m0/Cargo.toml \
 	  --test hiqlite_m0 -- --nocapture
 
 .PHONY: hiqlite-vendor-clippy
-hiqlite-vendor-clippy: ## Deny warnings in the vendored production snapshot transport
+hiqlite-vendor-clippy: # Deny warnings in the vendored production snapshot transport
 	$(CARGO) clippy --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --lib --no-default-features --features auto-heal,cache,macros,sqlite \
 	  -- -D warnings
 
 .PHONY: hiqlite-baseline
-hiqlite-baseline: ## Measure the manual M0 one-voter cost gate on a quiet host
+hiqlite-baseline: # Measure the manual M0 one-voter cost gate on a quiet host
 	$(CARGO) test --release --manifest-path spikes/hiqlite-m0/Cargo.toml \
 	  --test hiqlite_m0 \
 	  single_voter_cost_stays_inside_the_m0_budget -- --ignored --exact --nocapture
 
 .PHONY: cluster-wal-check
 cluster-wal-check: override CARGO := scripts/require-test-count $(CARGO_RAW)
-cluster-wal-check: ## Run exact Hiqlite and WAL recovery regressions
+cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	PLURX_EXPECT_TEST_COUNT=3 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  store::state_machine::sqlite::state_machine::apply_diagnostics::tests:: --lib
@@ -806,124 +823,124 @@ cluster-wal-check: ## Run exact Hiqlite and WAL recovery regressions
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  client::mgmt::tests::production_transport_client_rejects_oversized_unframed_response_body \
 	  --lib -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::peer_fanout_applies_the_one_second_per_peer_deadline \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::peer_fanout_never_exceeds_the_eight_peer_bound \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::production_collector_labels_directory_overflow_without_probing_it \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::peer_status_cache_is_fresh_for_five_seconds_then_expires \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::full_refresh_cycle_keeps_cache_fresh_and_ages_transport_from_local_cache_time \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::remote_status_freshness_uses_local_monotonic_age_despite_clock_skew \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::stale_peer_sample_uses_local_elapsed_time_and_cannot_become_healthy \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::absent_and_expired_cache_are_unavailable_never_peer_limited \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::membership_status_cache_is_fresh_for_five_seconds_then_expires \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::membership_projection_refresh_is_bounded_and_preserves_last_good_sample \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::long_install_crosses_to_stalled_then_expires_after_the_post_deadline_window \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::cached_fresh_active_transport_stalls_exactly_when_deadline_reaches_zero \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::cached_deadline_less_active_transport_uses_the_producer_fallback_boundary \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::cached_terminal_transport_observation_expires_at_five_minutes \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::transport_projection_uses_local_monotonic_age_despite_remote_clock_skew \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::peer_status_refresh_keeps_strict_cycle_overhead_margin \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::aggregate_request_reads_only_node_owned_projections \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::unclustered_membership_cache_loop_exits_without_refresh_or_retry \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::mutation_preflight_refreshes_roster_directory_and_bounded_peer_observations \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::mutation_preflight_bounds_the_current_membership_read \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::mutation_preflight_ages_local_transport_across_peer_collection \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::planned_outage_lease_blocks_membership_mutation_during_fresh_preflight \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::failed_fresh_preflight_releases_its_planned_outage_lease \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::aborted_fresh_preflight_releases_the_exact_planned_outage_claim \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::cancelled_acquisition_waiter_releases_only_after_ambiguous_outcome_is_known \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::abort_during_drain_cancels_the_guard_owned_local_fence \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::unresolved_exact_release_keeps_admissions_fenced_past_the_lease_deadline \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::restart_cancellation_cannot_clear_a_maintenance_owned_fence \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::delayed_same_owner_cleanup_cannot_clear_a_successor_generation \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::overlapping_cleanup_tokens_are_resolved_independently \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::confirmed_release_resolves_latch_but_preserves_timed_fence \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::confirmed_current_restart_cancel_resolves_a_preexisting_exact_latch \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::confirmed_current_restart_cancel_resolves_an_expired_exact_latch \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::confirmed_maintenance_exit_resolves_an_expired_exact_latch \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::confirmed_maintenance_exit_preserves_a_restart_owned_latch \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-cluster --lib \
 	  serving_fence::tests::stuck_restart_admission_cannot_outlive_the_exact_fence \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::restart_preparation_claims_and_releases_the_replicated_outage_slot \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::cancelled_maintenance_waiter_does_not_cancel_the_owned_commit \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::cancelled_waiter_keeps_the_serialized_operation_gate_with_its_owner \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::cleanup_retry_backoff_is_capped_and_shutdown_interruptible \
 	  -- --exact
 	$(CARGO) test --locked -p plurx-core --features hiqlite-store --lib \
@@ -986,82 +1003,82 @@ cluster-wal-check: ## Run exact Hiqlite and WAL recovery regressions
 	$(CARGO) test --locked -p plurx-core --features hiqlite-store \
 	  cluster::membership::tests::activated_guard_with_live_mutation_lease_is_not_an_activation_candidate \
 	  --lib -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::cache_only_admin_proofs_expire_without_sliding_and_refuse_non_admins \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::cache_only_admin_proofs_honor_digest_and_user_invalidation \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::active_revocation_blocks_ticket_publication_until_guard_drop \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::commit_ambiguous_local_mutation_retains_one_bounded_fail_closed_fence \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::replicated_capability_loss_clears_proofs_and_invalidates_in_flight_publication \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::replicated_exclusion_projection_outlives_remote_ttl_and_clock_skew \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::cache_admin_revocation_operation_queue_is_bounded_and_raii_released \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::capability_refresh_error_and_rollback_clear_cache_only_admin_authority \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::automatic_activation_runs_outside_the_membership_projection \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::full_roster_projection_activates_without_a_credential_mutation \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::permanent_activation_stops_the_one_time_worker \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::stuck_automatic_activation_does_not_block_membership_refresh_or_shutdown \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd --lib \
 	  startup_tests::console_password_reset_fails_closed_before_any_store_mutation \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::remote_revocation_fence_expires_bounded_and_reinvalidates \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::remote_revocation_fences_have_a_hard_capacity \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::poisoned_proof_cache_fails_closed_for_authentication_and_revocation \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::internal_auth_revocation::tests::digest_and_user_revocation_on_a_invalidate_primed_b_before_success \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::internal_auth_revocation::tests::credential_revocation_uses_the_exact_committed_security_roster \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::internal_auth_revocation::tests::credential_revocation_accepts_more_than_the_diagnostics_probe_limit \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::internal_auth_revocation::tests::membership_added_between_begin_passes_is_fenced_before_store_admission \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::internal_auth_revocation::tests::replicated_membership_exclusion_spans_final_roster_read_and_peer_end \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::internal_auth_revocation::tests::local_apply_ack_wire_version_rejects_pre_barrier_receivers \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::internal_auth_revocation::tests::begin_ack_installs_memory_fence_before_waiting_for_exact_local_apply \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::internal_auth_revocation::tests::cancelled_local_apply_wait_leaves_peer_memory_fence_closed \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::internal_auth_revocation::tests::origin_waits_for_exact_claim_apply_before_observing_added_member \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::internal_auth_revocation::tests::automatic_activation_checks_the_permanent_marker_before_taking_the_gate \
 	  -- --exact
 	$(CARGO) test --locked -p plurx-core --lib \
@@ -1083,31 +1100,31 @@ cluster-wal-check: ## Run exact Hiqlite and WAL recovery regressions
 	$(CARGO) test --locked -p plurx-core --lib \
 	  store::sqlite::users::tests::concurrent_admin_demote_and_delete_preserve_one_administrator \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::cache_only_admin_proofs_have_a_hard_capacity \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::logout_revocation_generation_rejects_an_in_flight_store_result \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::user_revocation_generation_rejects_all_in_flight_store_results \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::extract::tests::authentication_and_revocation_callers_bracket_store_work_with_generations \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::production_collector_preserves_private_transport_when_public_listener_is_closed \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::peer_transport_age_retains_request_to_receipt_uncertainty \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::slow_public_probe_cannot_discard_completed_private_transport \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::identity_mismatch_discards_peer_local_state \
 	  -- --exact
-	$(CARGO) test --locked -p plurxd --bin plurxd \
+	$(CARGO) test --locked -p plurxd-http --lib \
 	  http::cluster_operations::tests::public_transport_fallback_requires_matching_observer_identity \
 	  -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
@@ -1209,7 +1226,7 @@ cluster-wal-check: ## Run exact Hiqlite and WAL recovery regressions
 # migration loop needs more than libtest's default 2 MiB, so every test that
 # opens a store from an old marker (v47, v65) aborted the whole binary with a
 # stack overflow. Release builds are unaffected; this is a debug-frame bound.
-cluster-store-check: ## Run the Store contracts against SQLite and three voters
+cluster-store-check: # Run the Store contracts against SQLite and three voters
 	RUST_MIN_STACK=8388608 $(CARGO) test --locked -p plurx-core \
 	  --features cluster-read-cost-validation,hiqlite-contract-tests \
 	  --test store_contract -- --test-threads=1
@@ -1220,7 +1237,7 @@ cluster-store-check: ## Run the Store contracts against SQLite and three voters
 	  --test schema_lineage_upgrade -- --test-threads=1
 
 .PHONY: cluster-harness-unit-check
-cluster-harness-unit-check: ## Run the embedded replicated harness unit contracts
+cluster-harness-unit-check: # Run the embedded replicated harness unit contracts
 	scripts/require-test-count $(CARGO) test --locked -p plurx-cluster-check \
 	  tests::a_legacy_launch_retains_the_production_snapshot_policy \
 	  --lib -- --exact
@@ -1242,18 +1259,18 @@ cluster-harness-unit-check: ## Run the embedded replicated harness unit contract
 	  storage_evidence::retained_p5_privileged_storage_evidence_matches_the_closed_schema \
 	  --lib -- --exact
 .PHONY: cluster-harness-nonunit-check
-cluster-harness-nonunit-check: ## Run actual replicated harness semantic campaigns
+cluster-harness-nonunit-check: # Run actual replicated harness semantic campaigns
 	$(CARGO) run --locked -p plurx-cluster-check -- check
 	$(CARGO) run --locked -p plurx-cluster-check -- \
 	  topology target/validation/cluster-topology-semantic.json 3,4
 
 .PHONY: cluster-harness-check
-cluster-harness-check: ## Run replicated growth and topology harness contracts
+cluster-harness-check: # Run replicated growth and topology harness contracts
 	$(MAKE) cluster-harness-unit-check CARGO="$(CARGO)"
 	$(MAKE) cluster-harness-nonunit-check CARGO="$(CARGO)"
 
 .PHONY: cluster-transport-recovery-contracts
-cluster-transport-recovery-contracts: ## Run transport recovery schemas, validators, and focused regressions
+cluster-transport-recovery-contracts: # Run transport recovery schemas, validators, and focused regressions
 	test "$$(uname -s)" = Linux
 	PLURX_EXPECT_TEST_COUNT=85 \
 	  PLURX_EXPECT_TEST_NAMES='transport_recovery::tests::writer_exit_after_readiness_fails_the_recovery_promptly,transport_recovery::tests::two_early_acknowledgements_cannot_hide_a_long_recovery_gap,transport_recovery::tests::writer_must_cover_the_end_of_recovery,transport_recovery::tests::whole_recovery_duration_cannot_exceed_the_absolute_deadline,transport_recovery::tests::worst_transfer_duration_covers_the_complete_source_series,transport_recovery::tests::artifact_publication_replaces_stale_bytes_without_exposing_a_partial_result,transport_recovery::tests::owned_async_task_growth_has_no_resource_slack' \
@@ -1298,7 +1315,7 @@ RECOVERY_BUILD = PLURX_BUILD_SHA="$(RECOVERY_BUILD_SHA)" $(CARGO) build --locked
 endif
 
 .PHONY: cluster-transport-recovery-voter-check
-cluster-transport-recovery-voter-check: ## Run one full 20-cycle voter role with diagnostics
+cluster-transport-recovery-voter-check: # Run one full 20-cycle voter role with diagnostics
 	test "$$(uname -s)" = Linux
 	$(RECOVERY_BUILD); \
 	  max_runtime=""; if test -n "$(RECOVERY_MAX_RUN_SECONDS)"; then max_runtime="--max-runtime-seconds $(RECOVERY_MAX_RUN_SECONDS)"; fi; \
@@ -1308,7 +1325,7 @@ cluster-transport-recovery-voter-check: ## Run one full 20-cycle voter role with
 	  --diagnostics-dir "$(RECOVERY_OUTPUT_DIR)/voter-diagnostics" $$max_runtime
 
 .PHONY: cluster-transport-recovery-learner-check
-cluster-transport-recovery-learner-check: ## Run one full 20-cycle learner role with diagnostics
+cluster-transport-recovery-learner-check: # Run one full 20-cycle learner role with diagnostics
 	test "$$(uname -s)" = Linux
 	$(RECOVERY_BUILD); \
 	  max_runtime=""; if test -n "$(RECOVERY_MAX_RUN_SECONDS)"; then max_runtime="--max-runtime-seconds $(RECOVERY_MAX_RUN_SECONDS)"; fi; \
@@ -1318,7 +1335,7 @@ cluster-transport-recovery-learner-check: ## Run one full 20-cycle learner role 
 	  --diagnostics-dir "$(RECOVERY_OUTPUT_DIR)/learner-diagnostics" $$max_runtime
 
 .PHONY: cluster-transport-recovery-smoke
-cluster-transport-recovery-smoke: ## Run independent three-cycle voter and learner smokes by default
+cluster-transport-recovery-smoke: # Run independent three-cycle voter and learner smokes by default
 	test "$$(uname -s)" = Linux
 	$(RECOVERY_BUILD); \
 	  max_runtime=""; if test -n "$(RECOVERY_MAX_RUN_SECONDS)"; then max_runtime="--max-runtime-seconds $(RECOVERY_MAX_RUN_SECONDS)"; fi; \
@@ -1340,7 +1357,7 @@ cluster-transport-recovery-smoke: ## Run independent three-cycle voter and learn
 	  test $$voter_result -eq 0 -a $$learner_result -eq 0
 
 .PHONY: cluster-transport-recovery-check
-cluster-transport-recovery-check: cluster-transport-recovery-contracts ## Run full local 20+20 qualification and assemble canonical evidence
+cluster-transport-recovery-check: cluster-transport-recovery-contracts # Run full local 20+20 qualification and assemble canonical evidence
 	test "$$(uname -s)" = Linux
 	$(RM) target/validation/cluster-transport-recovery.json
 	$(RECOVERY_BUILD); \
@@ -1367,14 +1384,14 @@ cluster-transport-recovery-check: cluster-transport-recovery-contracts ## Run fu
 	  fi
 
 .PHONY: cluster-daemon-check
-cluster-daemon-check: ## Run real-daemon activation and activity contracts
+cluster-daemon-check: # Run real-daemon activation and activity contracts
 	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
 	  --test cluster_activation -- --nocapture
 	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
 	  --test cluster_activity -- --nocapture --test-threads=1
 
 .PHONY: live-tv-hardware-check
-live-tv-hardware-check: ## Accept Live TV against a real HDHomeRun (set DEVICE=<tuner ipv4>, optional TUNERS=n)
+live-tv-hardware-check: # Accept Live TV against a real HDHomeRun (set DEVICE=<tuner ipv4>, optional TUNERS=n)
 	test -n "$(DEVICE)" || { \
 	  echo "set DEVICE to your HDHomeRun's private IPv4, e.g. make live-tv-hardware-check DEVICE=10.42.4.20"; \
 	  exit 2; }
@@ -1382,30 +1399,27 @@ live-tv-hardware-check: ## Accept Live TV against a real HDHomeRun (set DEVICE=<
 	  --tuners "$(or $(TUNERS),1)" --out target/live-tv-hardware
 
 .PHONY: live-tv-two-node-check
-live-tv-two-node-check: ## Run the two-node Live TV acceptance cases (needs a host that can bind ports 80 and 5004)
+live-tv-two-node-check: # Run the two-node Live TV acceptance cases (needs a host that can bind ports 80 and 5004)
 	$(CARGO) test --locked -p plurxd --features cluster-integration-tests \
 	  --test live_tv_two_node -- --nocapture --test-threads=1
 
-.PHONY: cluster-check
-cluster-check: cluster-wal-check cluster-store-check cluster-harness-check cluster-daemon-check ## Run every replicated recovery and failure contract
-
 .PHONY: cluster-campaign-validate
-cluster-campaign-validate: ## Validate P0c campaign (set CAMPAIGN=.../campaign.json)
+cluster-campaign-validate: # Validate P0c campaign (set CAMPAIGN=.../campaign.json)
 	test -n "$(CAMPAIGN)"
 	$(CARGO) run --locked -p plurx-cluster-check -- \
 	  topology-campaign-validate "$(CAMPAIGN)"
 
 .PHONY: cluster-instrumentation-validate
-cluster-instrumentation-validate: ## Validate P2f campaign (set CAMPAIGN=.../instrumentation-campaign.json)
+cluster-instrumentation-validate: # Validate P2f campaign (set CAMPAIGN=.../instrumentation-campaign.json)
 	test -n "$(CAMPAIGN)"
 	$(CARGO) run --locked -p plurx-cluster-check -- \
 	  instrumentation-campaign-validate "$(CAMPAIGN)"
 
 .PHONY: cluster-growth
-cluster-growth: ## Measure and gate post-coalescer one-voter compacted growth
+cluster-growth: # Measure and gate post-coalescer one-voter compacted growth
 	$(CARGO) run --locked -p plurx-cluster-check -- growth
 
-## ---- functionality-point validation -----------------------------------
+##@ Validation
 
 # `make check` remains the mandatory baseline. The validator sits above it:
 # the catalog maps changed paths to named behavior contracts and adds the
@@ -1431,7 +1445,7 @@ validate-help: ## Explain the validation workflow and UI golden commands
 	  'Details: docs/VALIDATION.md'
 
 .PHONY: validation-lint
-validation-lint: ## Verify every governed file maps to a valid functionality point
+validation-lint: # Verify every governed file maps to a valid functionality point
 	@scripts/validate lint
 
 .PHONY: validate-plan
@@ -1460,7 +1474,10 @@ coverage: ## Line coverage (installs cargo-llvm-cov on first run); writes lcov.i
 	$(CARGO) llvm-cov --workspace --lcov --output-path lcov.info
 	@$(CARGO) llvm-cov --workspace --summary-only
 
-## ---- playback lab ------------------------------------------------------
+.PHONY: cluster-check
+cluster-check: cluster-wal-check cluster-store-check cluster-harness-check cluster-daemon-check ## Run replicated recovery and failure tests
+
+##@ Playback lab
 
 .PHONY: playback-doctor
 playback-doctor: ## Check playback-lab codecs, filters, browser, and server binary
@@ -1475,15 +1492,15 @@ playback-smoke: ## Run the risk-weighted end-to-end playback matrix in Chrome
 	@scripts/playback-lab run --suite smoke
 
 .PHONY: playback-smoke-safari
-playback-smoke-safari: ## Run the playback smoke matrix in Safari (macOS)
+playback-smoke-safari: # Run the playback smoke matrix in Safari (macOS)
 	@scripts/playback-lab run --suite smoke --browser safari
 
 .PHONY: playback-smoke-edge
-playback-smoke-edge: ## Run the playback smoke matrix in Microsoft Edge
+playback-smoke-edge: # Run the playback smoke matrix in Microsoft Edge
 	@scripts/playback-lab run --suite smoke --browser edge
 
 .PHONY: playback-smoke-firefox
-playback-smoke-firefox: ## Run the playback smoke matrix in Firefox (needs geckodriver)
+playback-smoke-firefox: # Run the playback smoke matrix in Firefox (needs geckodriver)
 	@scripts/playback-lab run --suite smoke --browser firefox
 
 .PHONY: playback-full
@@ -1491,18 +1508,18 @@ playback-full: ## Run every fixture x quality plus playback restart cases
 	@scripts/playback-lab run --suite full
 
 .PHONY: playback-stall-recovery
-playback-stall-recovery: ## Prove one seamless Auto downshift through the accepted bandwidth cliff
+playback-stall-recovery: # Prove one seamless Auto downshift through the accepted bandwidth cliff
 	@scripts/playback-lab run --suite stall-recovery \
 	  --network-profile 8mbps-to-1.5mbps \
 	  --json target/playback-lab/acceptance/auto-cliff.json \
 	  --junit target/playback-lab/acceptance/auto-cliff.xml
 
-## ---- Cinema vs Plex benchmark ------------------------------------------
+##@ Cinema and Plex benchmarks
 
 BENCHMARK_CONFIG ?= benchmarks/cinema-plex.example.toml
 
 .PHONY: benchmark-check
-benchmark-check: ## Test benchmark config, runners, raw schema, percentiles, and ratios
+benchmark-check: # Test benchmark config, runners, raw schema, percentiles, and ratios
 	@python3 -m unittest discover -s tests/benchmark -p 'test_*.py'
 	@scripts/cinema-plex-bench validate --config $(BENCHMARK_CONFIG) --require-v1 >/dev/null
 
@@ -1514,7 +1531,7 @@ benchmark-plan: ## Expand the selected A/B corpus and scenario plan without cont
 benchmark-run: ## Run the selected real Cinema/Plex A/B config (tokens come from its env names)
 	@scripts/cinema-plex-bench run --config $(BENCHMARK_CONFIG)
 
-## ---- web UI baseline ---------------------------------------------------
+##@ Web UI
 
 # The layout work rearranges one 6000-line file with no component tests under
 # it. `ui-baseline` captures the shipped UI — every registered layout, nine
@@ -1529,7 +1546,7 @@ benchmark-run: ## Run the selected real Cinema/Plex A/B config (tokens come from
 # library sits on disk, so committing it would commit a fact about one laptop
 # and go red on every other.
 .PHONY: ui-baseline
-ui-baseline: ## Capture the UI baseline for every layout (both tiers, into target/)
+ui-baseline: # Capture the UI baseline for every layout (both tiers, into target/)
 	@scripts/ui-baseline --self-host
 
 # The gate. Fails on any structural drift and prints which layout, which route,
@@ -1545,38 +1562,38 @@ ui-check: ## Sweep every layout and fail if the structural golden moved
 # threw before exchange one on a receiver every browser brand-checks and Node
 # does not — with the whole suite green.
 .PHONY: control-browser-check
-control-browser-check: ## Run the shipped playback-control reporter in a real browser
+control-browser-check: # Run the shipped playback-control reporter in a real browser
 	@scripts/control-reporter-browser-check
 
 # Real focus ownership uses a headed disposable Chromium. Linux lanes supply
 # Xvfb; live Router acceptance keeps its explicit synthetic-fixture requirement.
 .PHONY: cinema-remote-browser-check
-cinema-remote-browser-check: ## Run Cinema browser contracts with provisioned Playwright
+cinema-remote-browser-check: # Run Cinema browser contracts with provisioned Playwright
 	@export PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}"; \
 		node="$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}"; \
 		if [ "$$(uname -s)" = Linux ]; then set -- xvfb-run -a "$$node"; else set -- "$$node"; fi; \
 		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs
 
 .PHONY: library-rows-browser-check
-library-rows-browser-check: ## Test grouped library rows with the provisioned Playwright browser
+library-rows-browser-check: # Test grouped library rows with the provisioned Playwright browser
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
 		--test tests/web/library-rows.browser.cjs
 
 .PHONY: activity-browser-check
-activity-browser-check: ## Test that Activity keeps opened rows, filters and scroll through refreshes, in a real browser
+activity-browser-check: # Test that Activity keeps opened rows, filters and scroll through refreshes, in a real browser
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
 		--test tests/web/activity.browser.cjs
 
 .PHONY: library-channel-stage-browser-check
-library-channel-stage-browser-check: ## Test that a Library channel play keeps a page stage that Smaller returns to, in a real browser
+library-channel-stage-browser-check: # Test that a Library channel play keeps a page stage that Smaller returns to, in a real browser
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
 		--test tests/web/library-channel-stage.browser.cjs
 
 .PHONY: subtitle-generation-browser-check
-subtitle-generation-browser-check: ## Run subtitle setup and attached playback regressions in provisioned Chromium
+subtitle-generation-browser-check: # Run subtitle setup and attached playback regressions in provisioned Chromium
 	@set -eu; \
 		pw_module="$${PLAYWRIGHT_MODULE:-}"; pw_node="$${PLAYWRIGHT_NODE:-}"; \
 		if [ -z "$$pw_module" ]; then \
@@ -1604,7 +1621,7 @@ ui-golden: ## Rewrite tests/ui-structure.golden after an intended UI change
 # serves a blank page; and the theme tables are data, so a token pair that
 # fails contrast is not a type error anywhere. Run this on any web change.
 .PHONY: effort-web-static-check
-effort-web-static-check: ## Lint current web source without behavior or browser fixtures
+effort-web-static-check: # Lint current web source without behavior or browser fixtures
 	@scripts/js-check
 	@node scripts/web-jsconfig --check
 	@scripts/web-types
@@ -1614,7 +1631,7 @@ effort-web-static-check: ## Lint current web source without behavior or browser 
 		--allow scripts/contrast-allow.txt
 
 .PHONY: media-preparation-browser-check
-media-preparation-browser-check: ## Focused media-info browser regression (PLAYWRIGHT_MODULE may name an installed Playwright)
+media-preparation-browser-check: # Focused media-info browser regression (PLAYWRIGHT_MODULE may name an installed Playwright)
 	@node --test tests/web/media-preparation.browser.cjs
 
 .PHONY: web-check
@@ -1756,17 +1773,17 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/hitch-lifecycle.test.js
 	@node --test tests/web/section-nav.test.js
 
-## ---- packaging & setup -------------------------------------------------
+##@ Packaging and containers
 
 # What a build from this tree stamps into the binary. Keep in step with
-# crates/plurxd/build.rs — see docs/RELEASING.md.
+# crates/plurxd-version/build.rs — see docs/RELEASING.md.
 VERSION := $(shell sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
 BUILD_REF := $(shell git describe --tags --always --dirty 2>/dev/null || echo unknown)
 BUILD_SHA := $(shell git rev-parse HEAD 2>/dev/null)
 # The commit's committer time. Image builds pass it as SOURCE_DATE_EPOCH so the
 # binary's built_at stamp and BuildKit's image timestamps are the same on every
-# build of one commit (crates/plurxd/build_support/source_date.rs). `.git` is
-# outside the build context, so the build script cannot read it there itself.
+# build of one commit (crates/plurxd-version/build_support/source_date.rs).
+# The Docker build context excludes `.git`, so the script cannot read it.
 #
 # Empty for a `-dirty` tree: HEAD's time would date a binary that is not HEAD,
 # so the build script falls back to the clock. And `:=`, not `?=`: the image is
@@ -1843,7 +1860,7 @@ container-smoke: docker ## Build, start, probe, restart, re-probe, then back up 
 # refused by name if it is too short: deriving is for the value nobody chose,
 # not a way to overrule somebody who chose to fail fast.
 .PHONY: docker-startup-budget-check
-docker-startup-budget-check: ## Prove the resolved Compose startup budget before deployment
+docker-startup-budget-check: # Prove the resolved Compose startup budget before deployment
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
 	  && trap 'rm -f "$$hardware"' EXIT HUP INT TERM \
 	  && compose_files="$$(python3 ../scripts/docker-hardware --output "$$hardware")" \
@@ -1957,6 +1974,15 @@ release-check: ## Verify the tree is ready to tag the current version
 INSTALL_FLAGS ?=
 PI_SETUP_FLAGS ?=
 
+# Not in CI: builds the Python/Lua frontend twice in disposable containers,
+# verifies the package against system mpv and checks byte-identical artifacts.
+# Output goes to target/linux-player-deb/, or to PLURX_DEB_OUT.
+.PHONY: linux-player-deb
+linux-player-deb: ## Build and verify the Cinema frontend .deb against system mpv
+	@clients/linux-player/packaging/build-deb.sh
+
+##@ Installation
+
 .PHONY: pi-setup pi-upgrade pi-status pi-uninstall
 pi-setup: ## Set up Pi server and HDMI playback (Docker default; native/systemd selectable)
 	@python3 deploy/pi-setup install $(PI_SETUP_FLAGS)
@@ -1974,19 +2000,19 @@ pi-uninstall: ## Remove an owned Pi installation while retaining data and browse
 install: ## Install the native server and the applicable local GUI tray companion
 	@deploy/install auto $(INSTALL_FLAGS)
 
-install-linux: ## Install the systemd server and, in GUI sessions, its tray companion
+install-linux: # Install the systemd server and, in GUI sessions, its tray companion
 	@deploy/install linux $(INSTALL_FLAGS)
 
-install-macos: ## Install the native macOS server and menu bar companion
+install-macos: # Install the native macOS server and menu bar companion
 	@deploy/install macos $(INSTALL_FLAGS)
 
-install-windows: ## Install plurxd as the native Windows service (runs deploy/install.ps1)
+install-windows: # Install plurxd as the native Windows service (runs deploy/install.ps1)
 	@deploy/install windows $(INSTALL_FLAGS)
 
 install-docker: ## Install Compose server and, in Linux GUI sessions, its host tray
 	@deploy/install docker $(INSTALL_FLAGS)
 
-install-binary: ## Install core binaries and, in GUI sessions, system tray binaries
+install-binary: # Install core binaries and, in GUI sessions, system tray binaries
 	@deploy/install binary $(INSTALL_FLAGS)
 
 uninstall: ## Stop and remove the service installed by `make install`; data stays
@@ -1995,34 +2021,22 @@ uninstall: ## Stop and remove the service installed by `make install`; data stay
 uninstall-docker: ## Bring the Compose stack down; .env, the override file, and data stay
 	@deploy/install docker --uninstall $(INSTALL_FLAGS)
 
-.PHONY: hooks
-hooks: ## Install the pre-commit (lint) and pre-push (paperwork) hooks, and Ripwire
-	@hooks="$$(git rev-parse --git-path hooks)"; mkdir -p "$$hooks"; \
-	  install -m 0755 scripts/pre-commit "$$hooks/pre-commit"; \
-	  install -m 0755 scripts/pre-push "$$hooks/pre-push"; \
-	  echo "Installed $$hooks/pre-commit (make precommit-check) and $$hooks/pre-push (scripts/paperwork)."
-	@if perl -e 'alarm 30; exec @ARGV' scripts/ripwire setup >/dev/null 2>&1; then echo "Ripwire is installed (scripts/ripwire find '<words>')."; \
-	  else echo "Ripwire setup failed or took over 30 s (offline?); run scripts/ripwire setup when online."; fi
-	@echo "Bypass one run with 'git commit --no-verify' or 'git push --no-verify'."
-
-## ---- native macOS server tray ------------------------------------------
+##@ Apple builds and tests
 
 .PHONY: desktop-macos-build desktop-macos-test desktop-macos-check
 # The tray is built for Apple Silicon only; unit tests execute on the runner's
 # own architecture. Separate scratch roots allow parallel make.
-desktop-macos-build: ## Compile the Apple Silicon macOS server tray without executing tests
+desktop-macos-build: # Compile the Apple Silicon macOS server tray without executing tests
 	clients/server-tray/macos/build --configuration release \
 	  --version "$(VERSION)" --arch arm64 \
 	  --scratch "$(CURDIR)/target/desktop-macos/scratch/arm64" \
 	  --output "$(CURDIR)/target/desktop-macos/arm64/Plurx Server.app"
 
-desktop-macos-test: ## Run native server tray Swift and AppKit unit contracts
+desktop-macos-test: # Run native server tray Swift and AppKit unit contracts
 	swift test --package-path clients/server-tray/macos \
 	  --scratch-path "$(CURDIR)/target/desktop-macos/tests"
 
-desktop-macos-check: desktop-macos-build desktop-macos-test ## Build the arm64 tray and test it
-
-## ---- apple clients -----------------------------------------------------
+desktop-macos-check: desktop-macos-build desktop-macos-test ## Build and test the Apple Silicon macOS server tray
 
 # iPhone and iPad run the exact same build products, so iOS compiles ONCE with
 # `build-for-testing` and both destinations replay it with
@@ -2032,7 +2046,7 @@ desktop-macos-check: desktop-macos-build desktop-macos-test ## Build the arm64 t
 APPLE_DERIVED_DATA := build/DerivedData
 
 .PHONY: apple-tv-navigation-test
-apple-tv-navigation-test: ## Run native remote journeys and retain source-bound screenshots/results
+apple-tv-navigation-test: # Run native remote journeys and retain source-bound screenshots/results
 	@output="$${PLURX_TV_NAVIGATION_OUTPUT:-$$(mktemp -d "$${TMPDIR:-/tmp}/plurx-navigation.XXXXXXXX")/result}"; \
 	  python3 scripts/apple-tv-navigation-test --output "$$output" \
 	  --derived-data "$(CURDIR)/clients/apple/$(APPLE_DERIVED_DATA)"
@@ -2081,14 +2095,14 @@ apple-test: ## Generate the Xcode project, build each platform once, test every 
 	  -derivedDataPath "$(APPLE_DERIVED_DATA)" \
 	  CODE_SIGNING_ALLOWED=NO test-without-building
 
-## ---- android client ----------------------------------------------------
+##@ Android client
 
 # CI pre-pulls the image from GHCR keyed on the Dockerfile's hash and sets
 # PLURX_ANDROID_IMAGE_READY=1, so two jobs per run stop re-downloading the SDK
 # from Google. Anything else — a local build, a cache miss, a fork without
 # registry access — falls through to the same docker build as always.
 .PHONY: android-image
-android-image: ## Build the pinned Android build-env image (JDK 25 + SDK)
+android-image: # Build the pinned Android build-env image (JDK 25 + SDK)
 	@if [ "$${PLURX_ANDROID_IMAGE_READY:-}" = "1" ]; then \
 	  echo "android-image: reusing pre-pulled $(ANDROID_IMAGE)"; \
 	else \
@@ -2104,7 +2118,7 @@ android-test: android-image ## Run Android JVM unit tests + lint in the pinned i
 	  $(ANDROID_IMAGE) ./gradlew --no-daemon testDebugUnitTest lintDebug
 
 .PHONY: android-unit-compile-lint
-android-unit-compile-lint: android-image ## Compile every JVM test source and lint after authenticated unit adoption
+android-unit-compile-lint: android-image # Compile every JVM test source and lint after authenticated unit adoption
 	docker run --rm --platform $(ANDROID_PLATFORM) \
 	  -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	  -e GRADLE_USER_HOME=/workspace/clients/android/.gradle-validation \
@@ -2120,7 +2134,7 @@ android-unit-compile-lint: android-image ## Compile every JVM test source and li
 	fi
 
 .PHONY: android-instrumentation-build
-android-instrumentation-build: android-image ## Build app + test APKs for an emulator/device run
+android-instrumentation-build: android-image # Build app + test APKs for an emulator/device run
 	docker run --rm --platform $(ANDROID_PLATFORM) \
 	  -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	  -e GRADLE_USER_HOME=/workspace/clients/android/.gradle-validation \
@@ -2128,7 +2142,7 @@ android-instrumentation-build: android-image ## Build app + test APKs for an emu
 	  $(ANDROID_IMAGE) ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest
 
 .PHONY: android-instrumentation-run
-android-instrumentation-run: ## Install and run instrumented tests (set PLURX_ANDROID_SERIAL)
+android-instrumentation-run: # Install and run instrumented tests (set PLURX_ANDROID_SERIAL)
 	@test -n "$${PLURX_ANDROID_SERIAL:-}" || { echo "set PLURX_ANDROID_SERIAL to a disposable emulator/device serial"; exit 1; }
 	adb -s "$${PLURX_ANDROID_SERIAL}" wait-for-device
 	adb -s "$${PLURX_ANDROID_SERIAL}" uninstall tv.plurx.app.test >/dev/null 2>&1 || true
@@ -2153,7 +2167,7 @@ android-instrumentation: android-instrumentation-build android-instrumentation-r
 # Android compile, before a release build exists. android-release gates the
 # shipped APK again.
 .PHONY: android
-android: android-image ## Build the Android debug APK for local use (NOT what ships)
+android: android-image ## Build the Android debug APK for local use
 	docker run --rm \
 	  --platform $(ANDROID_PLATFORM) \
 	  -u $$(id -u):$$(id -g) -e HOME=/tmp \
@@ -2163,7 +2177,7 @@ android: android-image ## Build the Android debug APK for local use (NOT what sh
 	@echo "→ clients/android/app/build/outputs/apk/debug/app-debug.apk"
 
 .PHONY: apk
-apk: android ## Build the Android debug APK (alias for android)
+apk: android # Build the Android debug APK (alias for android)
 
 # The variant that reaches devices. `release` clears `debuggable`, which is
 # what `adb shell run-as` follows: while the fleet ran the debug APK, any host
@@ -2247,11 +2261,6 @@ android-publish: android-release ## Build the signed APK + serve it from the web
 	@echo "Published -> $(ANDROID_DATA_DIR)/plurx-android.apk (served at /download/plurx-android.apk, no restart needed)"
 	@echo "NOTE: retain the verified release key and lineage for every future update."
 
-.PHONY: clean
-clean: ## Remove build artifacts and coverage output
-	$(CARGO) clean
-	@rm -f lcov.info
-
 # Explicit agent navigation setup; no existing target depends on Ripwire.
 .PHONY: ripwire-setup ripwire-doctor ripwire-smoke
 ripwire-setup:
@@ -2262,17 +2271,17 @@ ripwire-smoke:
 	./scripts/ripwire-smoke
 
 .PHONY: web-shared-artwork-browser-check
-web-shared-artwork-browser-check: ## Qualify actual Shared artwork decode and retirement in isolated Chromium
+web-shared-artwork-browser-check: # Qualify actual Shared artwork decode and retirement in isolated Chromium
 	@python3 tests/web/shared-artwork.browser.py
 
 .PHONY: web-shared-library-browser-check
-web-shared-library-browser-check: ## Check Shared browse and enriched details at desktop and phone widths
+web-shared-library-browser-check: # Check Shared browse and enriched details at desktop and phone widths
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
 		--test tests/web/shared-libraries.browser.cjs
 
 .PHONY: curator-login-browser-check
-curator-login-browser-check: ## Check cold Curator consent and login in the shipped browser shell
+curator-login-browser-check: # Check cold Curator consent and login in the shipped browser shell
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
 		--test tests/web/curator-login.browser.cjs

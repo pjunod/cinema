@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -108,6 +110,7 @@ internal fun PosterCard(
 ) {
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(if (focused) 1.08f else 1f, label = "poster-scale")
+    val badges = posterBadgeMetrics(width)
     val focusRing = tvFocusGradient()
     val marqueeFocus = LocalTvFocusStyle.current == TvFocusStyle.Marquee
 
@@ -148,43 +151,58 @@ internal fun PosterCard(
                 )
         ) {
             NetworkImage(imageUrl(if (landscape) item.backdrop ?: item.poster else item.poster), Modifier.fillMaxSize())
-            if (resolutionPlacement == PosterResolutionPlacement.ArtworkOverlay) item.resolution?.let { height ->
-                Text(
-                    resolutionLabel(height),
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier
-                        .testTag("poster-resolution-overlay")
-                        .align(Alignment.TopEnd)
-                        .padding(5.dp)
-                        .background(Color(0xB3000000), MaterialTheme.shapes.small)
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
-                )
-            }
             if (item.hasOffloadedLeaves) {
                 Text(
                     if (item.offloaded) "Offloaded" else "${item.rollup?.offloaded ?: 0} offloaded",
                     color = Color.White,
                     style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .testTag("poster-offloaded")
                         .align(Alignment.BottomStart)
-                        .padding(5.dp)
+                        .padding(badges.inset)
                         .background(Color(0xB3000000), MaterialTheme.shapes.small)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .padding(horizontal = badges.padding, vertical = 2.dp),
                 )
             }
-            if (item.watch?.watched == true) {
-                Text(
-                    "✓",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(5.dp)
-                        .background(Accent, MaterialTheme.shapes.small)
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                )
+            val overlayResolution = if (resolutionPlacement == PosterResolutionPlacement.ArtworkOverlay) {
+                item.resolution
+            } else {
+                null
+            }
+            val watched = item.watch?.watched == true
+            if (watched || overlayResolution != null) {
+                val horizontalPadding = if (badges.compact) 3.dp else badges.padding
+                // Measure both badges in one row so the resolution gets only the width left by the checkmark.
+                Row(Modifier.fillMaxWidth().padding(badges.inset)) {
+                    if (watched) {
+                        Text(
+                            "✓",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            style = if (badges.compact) MaterialTheme.typography.labelSmall else LocalTextStyle.current,
+                            modifier = Modifier
+                                .testTag("poster-watched")
+                                .background(Accent, MaterialTheme.shapes.small)
+                                .padding(horizontal = horizontalPadding, vertical = 2.dp),
+                        )
+                    }
+                    if (overlayResolution != null) {
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            resolutionLabel(overlayResolution),
+                            color = Color.White,
+                            style = if (badges.compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .testTag("poster-resolution-overlay")
+                                .background(Color(0xB3000000), MaterialTheme.shapes.small)
+                                .padding(horizontal = horizontalPadding, vertical = if (badges.compact) 2.dp else 3.dp),
+                        )
+                    }
+                }
             }
             item.watch?.let { w ->
                 val pct = progressFraction(w.position_ms, w.duration_ms ?: item.runtime_ms)
@@ -433,6 +451,19 @@ private fun subtitleFor(item: Item): String = when {
     item.show_title != null -> item.show_title
     else -> item.kind.replaceFirstChar { it.uppercase() }
 }
+
+/**
+ * Badges drawn on the artwork. A narrow card (a television poster at Small or
+ * Medium is 64-78 dp) uses smaller type and tighter padding so the
+ * resolution badge and the watched check both fit across the top.
+ */
+internal data class PosterBadgeMetrics(val compact: Boolean, val inset: Dp, val padding: Dp)
+
+internal val NarrowPosterWidth = 96.dp
+
+internal fun posterBadgeMetrics(width: Dp): PosterBadgeMetrics =
+    if (width < NarrowPosterWidth) PosterBadgeMetrics(compact = true, inset = 3.dp, padding = 4.dp)
+    else PosterBadgeMetrics(compact = false, inset = 5.dp, padding = 6.dp)
 
 private fun resolutionLabel(height: Long): String = when {
     height >= 2160 -> "4K"

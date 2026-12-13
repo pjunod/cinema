@@ -58,7 +58,7 @@ function playbackIsReal(){
 // viewer's or the watchdog's decision and must never be swallowed by an
 // automatic move already in flight.
 function claimAutoFallback(p){
-  if(p&&p.pendingMediaChange) return false;
+  if(p?.pendingMediaChange||p?.mediaAttachment?.naturalEndMs!=null) return false;
   if(hasPendingPlaybackOpen(p)) return false;
   if(!p || p.autoFallbackInFlight) return false;
   p.autoFallbackInFlight=true;
@@ -125,7 +125,7 @@ async function startTranscodeFallback(reason, note){
 // minute CLEARS the remembered limit, so a GPU upgrade is noticed.
 function maybeDecodeRescue(){
   const p=PLAYER, v=/** @type {HTMLVideoElement|null} */ (document.getElementById("video"));
-  if(!playbackOwnsAttachedMedia(p)) return;
+  if(!playbackOwnsAttachedMedia(p)||p.mediaAttachment?.naturalEndMs!=null) return;
   if(!p || !v || !p.started || !p.hitches || v.paused) return;
   const routeAuto=!!(SERVER&&SERVER.playback_display_aware_auto
     &&p.qualityProtocol==='route-v1'&&Array.isArray(p.qualityCandidates));
@@ -511,14 +511,14 @@ async function autoControllerTick(){
   const attachment=p?.mediaAttachment, session=p?.sessionId, stream=p?.streamId;
   if(!playbackOwnsAttachedMedia(p)) return;
   if(!(SERVER&&SERVER.playback_auto_abr)||!p||!v||!p.abr||qualityForce()!=='auto'||!p.started||v.paused||p.abr.switching) return;
-  if(p.autoFallbackInFlight) return;
+  if(p.autoFallbackInFlight||attachment?.naturalEndMs!=null) return;
   if(p.healthObservedAt==null
     ||performance.now()-p.healthObservedAt>=PlaybackPolicy.AUTO_DEFAULTS.sampleMs)
     await pollSessionHealth(true);
   // Re-checked after the poll for the same reason it is checked before it: the
   // unawaited `maybeDecodeRescue()` earlier in this interval can have claimed
   // the automatic move while this tick was waiting on the health request.
-  if(PLAYER!==p||p.mediaAttachment!==attachment||p.sessionId!==session||p.streamId!==stream
+  if(PLAYER!==p||p.mediaAttachment!==attachment||p.sessionId!==session||p.streamId!==stream||attachment?.naturalEndMs!=null
      ||!p.abr||p.abr.switching||p.autoFallbackInFlight||!playbackOwnsAttachedMedia(p)) return;
   const now=performance.now(), windowMs=PlaybackPolicy.AUTO_DEFAULTS.stallWindowMs;
   for(const kind of ['supply','decode']){
@@ -914,7 +914,7 @@ function retryPlayback(){
     PENDING_ATTEMPT_REASON="retry";
     if(PLAYER?.fileId===retry.fileId){
       retry.wantsPlayback=PLAYER.wantsPlayback;
-      if(retry.resumeMs>0||PLAYER.controlSeek) beginPlaybackControlSeek(PLAYER,retry.resumeMs/1000);
+      if(!retry.freshControl&&(retry.resumeMs>0||PLAYER.controlSeek)) beginPlaybackControlSeek(PLAYER,retry.resumeMs/1000);
     }
     return play(retry.fileId,retry.title,retry.resumeMs,retry.knownDurMs,retry.meta,null,retry);
   }

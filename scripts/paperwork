@@ -96,7 +96,7 @@ TEST_RULES: tuple[tuple[str, str, str], ...] = (
         "a strict (deny_unknown_fields) envelope change, an enum variant added/removed (no "
         "#[serde(other)]), a changed tag/rename_all, or a removed/retyped lenient field — on an "
         "envelope or any in-repo type its fields name — needs a PROTOCOL_VERSION bump in "
-        "crates/plurxd/src/media_pool.rs and a dated `protocol <N>` line under \"Rolling upgrades\" "
+        "crates/plurxd-media-core/src/media_pool.rs and a dated `protocol <N>` line under \"Rolling upgrades\" "
         "in docs/OPERATIONS.md; a new lenient field needs #[serde(default)]",
     ),
     (
@@ -104,7 +104,7 @@ TEST_RULES: tuple[tuple[str, str, str], ...] = (
         "the cluster-facade census only tightens against the merge base",
         "ask `state.cluster` instead of reaching around it; never raise CEILING or a pin, add a "
         "(file, class) pin, grow EXEMPT or NOT_CLUSTER, or drop a name from TYPES/ROLE/ROSTER in "
-        "crates/plurxd/src/cluster/census.rs",
+        "crates/plurxd-http/src/cluster/census.rs",
     ),
     (
         "test_doc_size_budget",

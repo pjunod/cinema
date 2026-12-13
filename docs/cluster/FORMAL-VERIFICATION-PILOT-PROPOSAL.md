@@ -90,7 +90,7 @@ records their roles, primary references and design-review answers.
 | [Queue protocol](../../crates/plurx-core/src/store/background_jobs.rs) | `JobState`, `JobToken`, `ClaimJob`, `ResolveClaim`, `RenewJobs`, cancellation, claim SQL and shared Store implementation |
 | [Domain binding](../../crates/plurx-core/src/store/background_jobs_domain.rs) | `BindLibraryJob`, `BIND_SQL`, stable queue/domain fence association and initial exact-token checks |
 | [Binding lifetime](../../crates/plurx-core/src/store/background_jobs_domain.sql) | Retained binding survives queue expiry/compaction; deleting the domain lease removes it |
-| [Library worker](../../crates/plurxd/src/library_work.rs) and [runtime fence](../../crates/plurxd/src/background_jobs.rs) | Successful `JobFence::bind_library` precedes `process_library_requests`; bind failure releases/yields rather than starting work |
+| [Library worker](../../crates/plurxd/src/library_work.rs) and [runtime fence](../../crates/plurxd-admission/src/background_jobs.rs) | Successful `JobFence::bind_library` precedes `process_library_requests`; bind failure releases/yields rather than starting work |
 | [Publication facade](../../crates/plurx-core/src/store/publication.rs) | `PublicationStore::insert_item`, lease succession and the branch that permits an unfenced call |
 | [SQLite transaction](../../crates/plurx-core/src/store/sqlite/mod.rs) | `with_fenced_conn`: exact predecessor/domain check, current queue binding check, renewal and mutation in one transaction |
 | [SQLite publication](../../crates/plurx-core/src/store/sqlite/publication.rs) | `insert_item_fenced` and observable catalogue insertion |

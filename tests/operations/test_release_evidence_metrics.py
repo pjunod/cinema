@@ -16,7 +16,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 OPERATIONS = ROOT / "docs" / "OPERATIONS.md"
-TELEMETRY = ROOT / "crates" / "plurxd" / "src" / "telemetry.rs"
+TELEMETRY = ROOT / "crates" / "plurxd-telemetry" / "src" / "telemetry.rs"
 
 RENDERED = [
     "plurx_ttff_ms",
