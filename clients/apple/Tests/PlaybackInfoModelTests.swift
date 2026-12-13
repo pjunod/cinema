@@ -631,4 +631,54 @@ final class PlaybackInfoModelTests: XCTestCase {
                        "a group split again")
         XCTAssertNil(PlaybackInfoPager.refocus("a", previous: ["a"], current: []))
     }
+
+    func testStartingEndsAtTheFirstOutputAndNeverReturns() {
+        var fact = PlaybackFirstOutputFact()
+        fact.observe(positionMs: 0, playing: false, frameReady: false, localFrameExpected: true)
+        XCTAssertFalse(fact.presented)
+        fact.observe(positionMs: 0, playing: true, frameReady: true, localFrameExpected: true)
+        XCTAssertTrue(fact.presented)
+        // Nothing later (a seek, a frame not ready during a reopen) undoes it.
+        fact.observe(positionMs: 600_000, playing: false, frameReady: false, localFrameExpected: true)
+        XCTAssertTrue(fact.presented)
+        // Without a local picture (audio only, AirPlay) playing progress counts, a seek's jump does not.
+        var remote = PlaybackFirstOutputFact()
+        remote.observe(positionMs: 0, playing: true, frameReady: false, localFrameExpected: false)
+        remote.observe(positionMs: 60_000, playing: true, frameReady: false, localFrameExpected: false)
+        XCTAssertFalse(remote.presented, "a jump is a seek, not progress")
+        remote.observe(positionMs: 60_300, playing: true, frameReady: false, localFrameExpected: false)
+        XCTAssertTrue(remote.presented)
+        // A local picture expected: progress alone is not a presented frame.
+        var local = PlaybackFirstOutputFact()
+        local.observe(positionMs: 0, playing: true, frameReady: false, localFrameExpected: true)
+        local.observe(positionMs: 500, playing: true, frameReady: false, localFrameExpected: true)
+        XCTAssertFalse(local.presented)
+
+        // Through the adapter: Starting reads the fact, not the TTFF metric.
+        let controller = PlayerController()
+        let source = PlayerPlaybackInfoSource(controller: controller, title: "T", openedAt: Date())
+        XCTAssertTrue(source.state.isStarting)
+        controller.observeFirstOutputForTesting(positionMs: 0, playing: true, frameReady: true, localFrameExpected: true)
+        XCTAssertNil(controller.lastTTFFMs, "no TTFF was measured")
+        XCTAssertFalse(source.state.isStarting)
+    }
+
+    func testTheOverviewAudioNeverReadsTheSourceAsSent() {
+        // A transcode with no Sent audio: TrueHD 7.1 in the source, AAC delivered.
+        let source = PlaybackSourceFacts(width: 1920, height: 1080, audioCodec: "truehd", audioChannels: 8)
+        func line(_ ids: [String], kind: PlaybackSessionKind = .transcode, sent: SentStream? = nil) -> String? {
+            var snap = snapshot(kind, readings: ids, source: source, sent: sent)
+            if ids.contains("delivered_audio") { snap.readings["delivered_audio"] = PlaybackInfoReading(value: "Encode · AAC · 2 ch") }
+            if ids.contains("decode_audio") { snap.readings["decode_audio"] = PlaybackInfoReading(value: "English · AAC · Stereo") }
+            let document = PlaybackInfoModel.build(snap)
+            return document.topics.first { $0.title == "Audio" }?.line
+        }
+        XCTAssertNil(line([]), "no reading of what is sent: no line, never the source")
+        XCTAssertEqual(line(["delivered_audio", "decode_audio"]), "Encode · AAC · 2 ch", "the delivery comes first")
+        XCTAssertEqual(line(["decode_audio"]), "English · AAC · Stereo", "then what the player chose")
+        XCTAssertFalse(line(["decode_audio"])?.contains("TrueHD") ?? false)
+        XCTAssertTrue(line([], kind: .directPlay)?.contains("TrueHD") ?? false, "a file sent unchanged sends its source")
+        let document = PlaybackInfoModel.build(snapshot(.transcode, readings: [], source: source))
+        XCTAssertFalse(document.strip.contains { $0.id == "audio" }, "nor in the strip")
+    }
 }

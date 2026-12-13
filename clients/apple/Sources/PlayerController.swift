@@ -688,6 +688,10 @@ final class PlayerController: ObservableObject {
     @Published private(set) var pgsOverlayWindow: PGSOverlayWindow?
     @Published private(set) var pgsOverlayStatus: PGSOverlayStatus = .off
     @Published private(set) var lastTTFFMs: Int?
+    /// This attachment has presented a frame (or, without a local picture,
+    /// progressed). Playback info's Starting phase reads this, not TTFF.
+    var hasPresentedFirstOutput: Bool { firstOutput.presented }
+    @Published private var firstOutput = PlaybackFirstOutputFact()
     @Published private(set) var playbackControlSummary: String?
 
     private var baseMs = 0
@@ -1405,6 +1409,10 @@ final class PlayerController: ObservableObject {
     /// The viewer's pick is published before the overlay hears of it.
     func publishSelectedSubtitleForTesting(_ index: Int?) { selectedSubtitle = index }
     #if DEBUG
+    func observeFirstOutputForTesting(positionMs: Int, playing: Bool, frameReady: Bool, localFrameExpected: Bool) {
+        firstOutput.observe(positionMs: positionMs, playing: playing, frameReady: frameReady,
+                            localFrameExpected: localFrameExpected)
+    }
     /// A session attached, through the same reset a real change runs.
     func attachSessionForTesting(_ id: String?) {
         stopStatusPolling()
@@ -1909,6 +1917,7 @@ final class PlayerController: ObservableObject {
         forceCompatibilityTranscode = false
         ttffReason = currentMs > 0 ? "resume" : "cold-start"
         lastTTFFMs = nil
+        firstOutput = PlaybackFirstOutputFact()
         playbackControlSummary = nil
         ttffMeasurement.opened(at: currentMs)
         attachmentRecovery.opened(at: startMs)
@@ -8291,6 +8300,11 @@ final class PlayerController: ObservableObject {
     }
 
     private func reportPlaybackTTFFIfNeeded(at positionMs: Int, playing: Bool, evidence: LocalVideoEvidence) {
+        if !firstOutput.presented {
+            let localFrame = decision?.source?.videoCodec != nil && localVideoTargetExpected(evidence)
+            firstOutput.observe(positionMs: positionMs, playing: playing, frameReady: evidence.frameReady,
+                                localFrameExpected: localFrame)
+        }
         #if os(iOS)
         if offlineId != nil { return }
         #endif

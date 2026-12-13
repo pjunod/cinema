@@ -728,11 +728,15 @@ enum PlaybackInfoModel {
                 let parts = [audio.row("Language")?.sent, audio.row("Codec")?.sent, audio.row("Channels")?.sent].compactMap { $0 }
                 if !parts.isEmpty { return parts.joined(separator: " · ") }
             }
-            return reading("decode_audio")?.value ?? reading("delivered_audio")?.value ?? {
-                guard let audio else { return nil }
-                let parts = [audio.row("Language")?.source, audio.row("Codec")?.source, audio.row("Channels")?.source].compactMap { $0 }
-                return parts.isEmpty ? nil : parts.joined(separator: " · ")
-            }()
+            // Never the source track as what is sent: a TrueHD 7.1 file
+            // transcoded to AAC must not read "TrueHD 7.1". Next is the
+            // delivery reported for the track that is playing, then the
+            // track the player chose; the source only for a file sent unchanged.
+            if let delivered = reading("delivered_audio")?.value { return delivered }
+            if let decoded = reading("decode_audio")?.value { return decoded }
+            guard let audio, audio.provenance == .fileUnchanged else { return nil }
+            let parts = [audio.row("Language")?.source, audio.row("Codec")?.source, audio.row("Channels")?.source].compactMap { $0 }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
         }()
         if audioLine != nil || !audioGroups.filter({ $0.id != "audio.subtitles" }).isEmpty {
             topics.append(PlaybackInfoTopic(page: .audio, title: "Audio", line: audioLine, changed: audioChange(audio)))

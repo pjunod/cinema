@@ -89,7 +89,10 @@ struct PlayerPlaybackInfoSource {
         if controller.isPlaybackBlocked { return .failed(controller.surface.surface.fault?.detail) }
         if controller.finished { return .ended }
         let snapshot = controller.currentDiagnosticSnapshot
-        if controller.lastTTFFMs == nil && kind != .offline {
+        // Starting ends at the first presented output and never returns for
+        // this attachment: a seek, a reopen or a failure's reset of the TTFF
+        // metric does not bring it back.
+        if !controller.hasPresentedFirstOutput && kind != .offline {
             return .starting(elapsedSeconds: max(0, Int(now.timeIntervalSince(openedAt))), awaiting: nil)
         }
         if snapshot.timeControlStatus?.lowercased().contains("wait") == true { return .buffering }
