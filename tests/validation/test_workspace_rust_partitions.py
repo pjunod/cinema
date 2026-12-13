@@ -10,6 +10,13 @@ from validation import workspace_rust_partitions as release
 
 
 class OfficialWorkspaceRustTests(unittest.TestCase):
+    def test_large_server_library_stays_in_daemon_shards_after_http_extraction(self):
+        for name in release.DAEMON_PARTITIONS:
+            self.assertTrue(release.target_belongs_to("plurxd-http@src/lib.rs", name))
+            self.assertFalse(release.target_belongs_to("plurxd@src/lib.rs", name))
+        self.assertTrue(release.target_belongs_to("plurxd@src/lib.rs", "core"))
+        self.assertFalse(release.target_belongs_to("plurxd-http@src/lib.rs", "core"))
+
     daemon_inventory = sorted(f"daemon::case_{index}" for index in range(30))
     daemon_ignored = {daemon_inventory[0]}
 

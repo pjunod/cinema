@@ -139,7 +139,11 @@ BUILD_SPECS = {
     # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
     # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
     # library (`-p plurxd --lib`); no native recipe changes.
-    'Makefile': '390fecf53e8a0f7b50440d497c8e094f090d743678a864fe990204a0c8bf16e0',
+    # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+    # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
+    # HTTP extraction changes only the package for 64 cluster-wal-check tests.
+    # Only build stamp comments changed in the Makefile.
+    'Makefile': 'e98980ec3e02e4faa4659e6297a0328e1fe70f06f4bd9075a287c7fcf130215b',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

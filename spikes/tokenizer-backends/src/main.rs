@@ -29,17 +29,17 @@ const BACKEND: &str = "onig";
 #[cfg(all(feature = "fancy-regex", not(feature = "onig")))]
 const BACKEND: &str = "fancy-regex";
 
-/// `FILES[1]` in crates/plurxd/src/library_search/semantic.rs.
+/// `FILES[1]` in crates/plurxd-app/src/library_search/semantic.rs.
 const PINNED_TOKENIZER_SHA256: &str =
     "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037";
 
 const FIXTURE: &str =
-    include_str!("../../../crates/plurxd/src/library_search/testdata/tokenizer_corpus.txt");
+    include_str!("../../../crates/plurxd-app/src/library_search/testdata/tokenizer_corpus.txt");
 const RECORDED: &str =
-    include_str!("../../../crates/plurxd/src/library_search/testdata/tokenizer_corpus.ids");
+    include_str!("../../../crates/plurxd-app/src/library_search/testdata/tokenizer_corpus.ids");
 
 // The same function the plurxd test calls, from the same file.
-include!("../../../crates/plurxd/src/library_search/testdata/tokenizer_programmatic_inputs.rs");
+include!("../../../crates/plurxd-app/src/library_search/testdata/tokenizer_programmatic_inputs.rs");
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);

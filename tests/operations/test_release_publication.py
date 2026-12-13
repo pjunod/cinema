@@ -505,7 +505,7 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
 
         subtitle_fixture = source.replace(
             "COPY tools/helpers /inputs",
-            "COPY crates/plurxd/src/subtitle_models/self-test.wav /inputs",
+            "COPY crates/plurxd-media-core/src/subtitle_models/self-test.wav /inputs",
         )
         render(subtitle_fixture)
         with self.assertRaisesRegex(ValueError, "daemon's sources"):

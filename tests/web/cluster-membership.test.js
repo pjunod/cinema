@@ -2070,7 +2070,7 @@ test("a refusal says the node answered; only silence says unreachable", () => {
 // identifier to an operator.
 test("every observation code the aggregator can emit has a sentence", () => {
   const source = fs.readFileSync(
-    path.join(__dirname, "../../crates/plurxd/src/http/cluster_operations.rs"),
+    path.join(__dirname, "../../crates/plurxd-http/src/http/cluster_operations.rs"),
     "utf8",
   );
   const arm = source.split("fn observation_error_class(")[1];

@@ -21,8 +21,25 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 /// The crates whose code runs inside plurxd. `plurx-cluster-check` is a
-/// separate harness binary and never a daemon child.
-const DAEMON_CRATES: [&str; 4] = ["plurx-core", "plurxd", "plurx-pgs", "plurx-compat-plex"];
+/// separate harness binary and never a daemon child. Include each library
+/// extracted from the daemon that can launch a process inside it.
+const DAEMON_CRATES: &[&str] = &[
+    "plurx-core",
+    "plurxd",
+    "plurxd-app",
+    "plurxd-http",
+    "plurxd-base",
+    "plurxd-cluster",
+    "plurxd-playback",
+    "plurxd-admission",
+    "plurxd-catalog-http",
+    "plurxd-media",
+    "plurxd-media-core",
+    "plurxd-telemetry",
+    "plurxd-version",
+    "plurx-pgs",
+    "plurx-compat-plex",
+];
 
 /// Replace comments, string literals and character literals with spaces,
 /// keeping every byte offset and newline, so braces and patterns inside them
@@ -133,6 +150,11 @@ fn raw_string_start(bytes: &[u8]) -> Option<(usize, usize)> {
 /// removed. Returns the text and the names of test-only child modules
 /// declared as `mod name;` (with their `#[path]`, if any).
 pub(super) fn production_code(source: &str) -> (String, Vec<(String, Option<String>)>) {
+    // An inline test module or a different crate can own this file's mount.
+    // The inner attribute still gates every item in the file itself.
+    if source.trim_start().starts_with("#![cfg(test)]") {
+        return (String::new(), Vec::new());
+    }
     let code = blank_non_code(source);
     let bytes = code.as_bytes();
     let mut out = code.clone().into_bytes();
@@ -144,7 +166,10 @@ pub(super) fn production_code(source: &str) -> (String, Vec<(String, Option<Stri
             break;
         };
         let condition = &code[start..=attribute_end];
-        let test_only = condition.contains("test") && !condition.contains("not(test");
+        // String contents were blanked. Match only the dedicated fixture
+        // feature in the original attribute, never a mixed production gate.
+        let test_only = (condition.contains("test") && !condition.contains("not(test"))
+            || &source[start..=attribute_end] == r#"#[cfg(feature = "test-support")]"#;
         if !test_only {
             search = attribute_end + 1;
             continue;
@@ -485,7 +510,7 @@ pub(super) fn daemon_production_sources() -> Vec<(PathBuf, String)> {
         .expect("crates directory")
         .to_owned();
     let mut sources = Vec::new();
-    for name in DAEMON_CRATES {
+    for &name in DAEMON_CRATES {
         let root = crates.join(name).join("src");
         let mut files = Vec::new();
         walk(&root, &mut files);
@@ -598,7 +623,7 @@ fn every_production_descriptor_install_uses_the_single_builder() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crates directory");
-    let builder = crates.join("plurxd/src/producer_spawn.rs");
+    let builder = crates.join("plurxd-media/src/producer_spawn.rs");
     let installer = crates.join("plurx-core/src/process/source_lifetime/descriptors.rs");
     let empty_stdio = crates.join("plurx-core/src/process/source_lifetime.rs");
     let file_size_policy = crates.join("plurx-core/src/process/child_limits.rs");
@@ -621,8 +646,8 @@ fn every_production_descriptor_install_uses_the_single_builder() {
         crates.join("plurx-core/src/process/fixed_probe/pi_namespace.rs"),
         crates.join("plurx-core/src/process/inherited_descriptors.rs"),
         held_producer_hook.clone(),
-        crates.join("plurxd/src/subtitle_ride_along.rs"),
-        crates.join("plurxd/src/subtitle_translation/runtime.rs"),
+        crates.join("plurxd-media-core/src/subtitle_ride_along.rs"),
+        crates.join("plurxd-media-core/src/subtitle_translation/runtime.rs"),
     ];
     let mut violations = Vec::new();
     let mut builder_seen = false;
@@ -771,6 +796,26 @@ impl Owner {
     );
 }
 
+#[test]
+fn split_fixture_gates_do_not_hide_production_launches() {
+    let (test_file, _) = production_code("#![cfg(test)]\nfn fixture() { cmd.spawn(); }");
+    assert!(test_file.is_empty());
+    let source = r#"
+#[cfg(feature = "test-support")]
+#[path = "source_actor/test_api.rs"]
+pub mod test_api;
+#[cfg(any(feature = "test-support", target_os = "linux"))]
+fn platform_command() { cmd.spawn(); }
+fn production() { cmd.spawn(); }
+"#;
+    let (code, modules) = production_code(source);
+    assert_eq!(
+        modules,
+        vec![("test_api".into(), Some("source_actor/test_api.rs".into()))]
+    );
+    assert_eq!(bypasses(&code), vec![(6, SPAWN), (7, SPAWN)]);
+}
+
 /// `vod/tests/chunk_01.rs` pulls `vodencode_tests.rs` in as
 /// `include!("../../vodencode_tests.rs")`; the excluded path must compare
 /// equal to the file the walk found, or the census reads a test file as
@@ -807,6 +852,22 @@ fn clippy_refuses_every_spawning_method_outside_tests() {
         ),
         (
             "plurxd/src/lib.rs",
+            "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
+        ),
+        (
+            "plurxd-app/src/lib.rs",
+            "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
+        ),
+        (
+            "plurxd-http/src/lib.rs",
+            "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
+        ),
+        (
+            "plurxd-media/src/lib.rs",
+            "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
+        ),
+        (
+            "plurxd-media-core/src/lib.rs",
             "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
         ),
     ] {

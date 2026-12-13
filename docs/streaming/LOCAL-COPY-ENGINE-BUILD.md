@@ -202,9 +202,9 @@ Paul's standing rule: every analysis job rides along with the analyze
 pass, reading the same unfiltered input, and also runs standalone. The
 standalone form exists (item 6 step 1). This step is the ride-along.
 
-- **Owner surfaces:** `fragindex.rs` (`index_pass`, `shared_index_argv`,
-  `build_riding_shared`), a new `copy_ride_along.rs` beside
-  `subtitle_ride_along.rs`, `copy_analysis.rs` and `copy_analysis/work.rs`
+- **Owner surfaces:** `fragindex.rs` (`index_pass`, `build_riding_shared`),
+  a new `copy_ride_along.rs` beside `subtitle_ride_along.rs` (`shared_index_argv`),
+  `copy_analysis.rs` and `copy_analysis/work.rs`
   (a third observation source), `copyrange/observed.rs` and `census.rs`
   for the shared row and inspection extraction.
 - **Authority, with no second claim service:** the pass already runs under

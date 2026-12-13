@@ -1,91 +1,91 @@
 [
   {
     "table": "01 candidate admission",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "pub(crate) async fn claim_library(",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "02 claim ambiguity deadline",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "async fn claim_with_resolution_inner(",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "03 queue heartbeat lock",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "async fn renew(&self) -> Result<bool, StoreError> {",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "04 bind queue owner",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "pub(crate) async fn bind_library(",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "05 complete queue owner",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "pub(crate) async fn complete_library(",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "06 queue heartbeat retirement",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "pub(crate) async fn finish_original_controller(&self) -> BackgroundControllerClosed {",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "07 queue retirement lock",
-    "source": "crates/plurxd/src/background_jobs.rs",
+    "source": "crates/plurxd-admission/src/background_jobs.rs",
     "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
     "sha256": "ceb51ff45024fbedec75adaba16a66e5aba3bb38a5da668f55deef31f02e206f"
   },
   {
     "table": "08 worker acquisition and cleanup",
-    "source": "crates/plurxd/src/library_work.rs",
+    "source": "crates/plurxd-app/src/library_work.rs",
     "anchor": "pub(super) async fn work_library_queue(",
     "sha256": "1f601ccf22d47ce625ed1c7939aaf23a61a1b4036030be080b7dcb27a565ff87"
   },
   {
     "table": "09 domain lease acquisition",
-    "source": "crates/plurxd/src/library_work/env.rs",
+    "source": "crates/plurxd-app/src/library_work/env.rs",
     "anchor": ".acquire_job(format!(\"scan:library:{}\", self.library_id))",
     "sha256": "f842ebf06c1e99e79ad5af1bf834fe77468319bb37029c7bb27f3721069391ec"
   },
   {
     "table": "10 work iteration bound",
-    "source": "crates/plurxd/src/library_work.rs",
+    "source": "crates/plurxd-app/src/library_work.rs",
     "anchor": "for _ in 0..8 {",
     "sha256": "1f601ccf22d47ce625ed1c7939aaf23a61a1b4036030be080b7dcb27a565ff87"
   },
   {
     "table": "11 lost reply resolution",
-    "source": "crates/plurxd/src/library_work.rs",
+    "source": "crates/plurxd-app/src/library_work.rs",
     "anchor": "// A lost completion acknowledgement must not rerun a published result.",
     "sha256": "1f601ccf22d47ce625ed1c7939aaf23a61a1b4036030be080b7dcb27a565ff87"
   },
   {
     "table": "12 domain lease ttl heartbeat",
-    "source": "crates/plurxd/src/job_lease.rs",
+    "source": "crates/plurxd-base/src/job_lease.rs",
     "anchor": "pub(crate) const JOB_LEASE_TTL: Duration = Duration::from_secs(90);",
     "sha256": "501510b5599e090c77d684980a7d36c99f3f371d6698f93cf92cc49dcf246d57"
   },
   {
     "table": "13 expiry still drains renewal",
-    "source": "crates/plurxd/src/job_lease.rs",
+    "source": "crates/plurxd-base/src/job_lease.rs",
     "anchor": "_ = &mut expiry => {\n                        // Revocation and loss notification are synchronous,\n                        // but the already-dispatched renewal must still be\n                        // drained. TimedClient bounds that request; awaiting\n                        // it prevents a late Raft write after release returns.\n                        heartbeat_fence.revoke();\n                        heartbeat_lost.cancel();\n                        renewal.await?;",
     "sha256": "501510b5599e090c77d684980a7d36c99f3f371d6698f93cf92cc49dcf246d57"
   },
   {
     "table": "14 domain release join and retries",
-    "source": "crates/plurxd/src/job_lease.rs",
+    "source": "crates/plurxd-base/src/job_lease.rs",
     "anchor": "pub(crate) async fn release(mut self) -> Result<(), StoreError> {",
     "sha256": "501510b5599e090c77d684980a7d36c99f3f371d6698f93cf92cc49dcf246d57"
   },
   {
     "table": "15 domain drop abort",
-    "source": "crates/plurxd/src/job_lease.rs",
+    "source": "crates/plurxd-base/src/job_lease.rs",
     "anchor": "impl Drop for ActiveJobLease {",
     "sha256": "501510b5599e090c77d684980a7d36c99f3f371d6698f93cf92cc49dcf246d57"
   },
