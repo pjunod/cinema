@@ -3246,7 +3246,10 @@ async fn rolling_terminal_producer_failure_ends_its_route_but_owner_loss_still_w
             }
         })
     };
-    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(fixture.state.clone()));
+    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(
+        crate::media_session_deps(&fixture.state),
+        fixture.state.cluster.clone(),
+    ));
     let route_state = |session_id: String| {
         let store = Arc::clone(&fixture.store);
         async move {
@@ -3468,7 +3471,10 @@ async fn terminal_verdict_ends_its_route_while_a_vod_preparation_marker_names_it
         .transcode
         .record_rolling_terminal_failure_for_test(&route.incarnation_id, route.owner_epoch);
 
-    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(fixture.state.clone()));
+    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(
+        crate::media_session_deps(&fixture.state),
+        fixture.state.cluster.clone(),
+    ));
     let ended = wait_for_route_state(&fixture, &session_id, "ended").await;
     loop_task.abort();
     let _ = loop_task.await;
@@ -3555,7 +3561,10 @@ async fn rolling_actor_fail_before_publication_ends_its_durable_route() {
         "applying Fail recorded the verdict for the exact route generation"
     );
 
-    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(fixture.state.clone()));
+    let loop_task = tokio::spawn(crate::media_sessions::lease_loop(
+        crate::media_session_deps(&fixture.state),
+        fixture.state.cluster.clone(),
+    ));
     let ended = wait_for_route_state(&fixture, &session_id, "ended").await;
     // The settlement that ended the route forgets the verdict once its
     // terminal projection completes, just after the row reads ended.
