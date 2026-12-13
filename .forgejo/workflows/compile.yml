@@ -385,7 +385,7 @@ jobs:
           overwrite: true
           retention-days: 14
       - name: Publish the plurxd-base receipt
-        if: ${{ steps.units.outputs.key_plurxd_base != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_base != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurxd-base-${{ steps.units.outputs.key_plurxd_base }}
@@ -394,7 +394,7 @@ jobs:
           overwrite: true
           retention-days: 14
       - name: Publish the plurxd-version receipt
-        if: ${{ steps.units.outputs.key_plurxd_version != '' }}
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_version != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
           name: rust-units-plurxd-version-${{ steps.units.outputs.key_plurxd_version }}
