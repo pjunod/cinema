@@ -136,6 +136,20 @@ struct SentStreamKey: Equatable {
            theirs != audioSourceIndex { accepted.audio = nil }
         return accepted
     }
+
+    /// The rendition a split HLS presentation is playing, from the variant
+    /// playlist the player last fetched: the master names each child
+    /// `video/{rendition_id}/index.m3u8` with the id `sent_stream.rendition`
+    /// carries. Nil for a single-rendition playlist, whose URI names none, so
+    /// the check is skipped rather than guessed.
+    static func rendition(fromVariantURI uri: String?) -> String? {
+        guard let uri, let path = URLComponents(string: uri)?.path else { return nil }
+        let parts = path.split(separator: "/")
+        guard parts.count >= 3, parts[parts.count - 1] == "index.m3u8", parts[parts.count - 3] == "video" else { return nil }
+        let id = parts[parts.count - 2]
+        guard id.count == 64, id.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else { return nil }
+        return String(id)
+    }
 }
 
 /// One row of a comparison: label, the source value, the sent value.
@@ -156,21 +170,29 @@ struct PlaybackComparison: Equatable {
     enum Provenance: Equatable {
         /// Direct play or download: the file itself, one column.
         case fileUnchanged
+        /// No description of what is sent (before the first status, an older
+        /// server, a failed poll with no earlier sample, another soundtrack):
+        /// the source alone, one column, nothing claimed about the plan.
+        case sourceOnly
         case planned
         case sent
 
         var columnTitle: String {
             switch self {
             case .fileUnchanged: return "File, sent unchanged"
+            case .sourceOnly: return "Source"
             case .planned: return "Planned"
             case .sent: return "Sent"
             }
         }
 
-        /// The provenance line (design §2.2). None for a file sent unchanged.
+        /// One column: there is nothing to compare the source with.
+        var singleColumn: Bool { self == .fileUnchanged || self == .sourceOnly }
+
+        /// The provenance line (design §2.2). None without a second column.
         var line: String? {
             switch self {
-            case .fileUnchanged: return nil
+            case .fileUnchanged, .sourceOnly: return nil
             case .planned: return "Planned: the server's plan; no sample yet"
             case .sent: return "Sent: reported by the server for this session"
             }
@@ -181,8 +203,18 @@ struct PlaybackComparison: Equatable {
     let rows: [PlaybackComparisonRow]
     /// Audio only: the track is copied, so Sent reads "Original track".
     var originalTrack = false
+    /// Picture only: the server copies the video track.
+    var copied = false
 
     var changed: Bool { rows.contains(where: \.changed) }
+
+    /// The source rows alone, or nil when there are none.
+    fileprivate static func single(_ provenance: Provenance, _ sourceRows: [(String, String?)]) -> PlaybackComparison? {
+        let rows = sourceRows.compactMap { label, value in
+            value.map { PlaybackComparisonRow(label: label, source: $0, sent: nil) }
+        }
+        return rows.isEmpty ? nil : PlaybackComparison(provenance: provenance, rows: rows)
+    }
 }
 
 enum PlaybackInfoFormat {
@@ -307,28 +339,22 @@ extension PlaybackComparison {
             ("Container", PlaybackInfoFormat.container(source.container)),
         ]
         let fileUnchanged = kind == .directPlay || kind == .offline || sent?.packaging?.value == "file"
-        if fileUnchanged {
-            let rows = sourceRows.compactMap { label, value in
-                value.map { PlaybackComparisonRow(label: label, source: $0, sent: nil) }
-            }
-            return rows.isEmpty ? nil : PlaybackComparison(provenance: .fileUnchanged, rows: rows)
-        }
-        guard let sent else {
-            // No description for this session: the Sent column is absent, not
-            // borrowed from the source or the player.
-            let rows = sourceRows.compactMap { label, value in
-                value.map { PlaybackComparisonRow(label: label, source: $0, sent: nil) }
-            }
-            return rows.isEmpty ? nil : PlaybackComparison(provenance: .planned, rows: rows)
-        }
+        if fileUnchanged { return single(.fileUnchanged, sourceRows) }
+        // No description for this session: the Sent column is absent, not
+        // borrowed from the source or the player.
+        guard let sent else { return single(.sourceOnly, sourceRows) }
         let video = sent.video
         let copy = video?.action?.value == "copy"
         func pick(_ own: String?, _ sourceValue: String?) -> String? { own ?? (copy ? sourceValue : nil) }
         let sentResolution = pick(PlaybackInfoFormat.resolution(video?.width?.value, video?.height?.value), sourceRows[0].1)
         // A copy can still change the range (Dolby Vision stripped to its HDR10
         // base, Profile 7 to 8.1): a sent range replaces the source's.
-        let sentRange = pick(PlaybackInfoFormat.dynamicRange(video?.dynamicRange?.value,
-                                                             dolbyVisionProfile: video?.dolbyVisionProfile?.value), sourceRange)
+        // A profile is drawn only when the source's is known too: "Dolby
+        // Vision" against "Dolby Vision 8.1" would mark a plain copy changed.
+        let sourceIsDolbyVision = PlaybackInfoFormat.dynamicRange(source.dynamicRange) == "Dolby Vision"
+        let sentProfile = sourceIsDolbyVision && source.dolbyVisionProfile == nil ? nil : video?.dolbyVisionProfile?.value
+        let sentRange = pick(PlaybackInfoFormat.dynamicRange(video?.dynamicRange?.value, dolbyVisionProfile: sentProfile),
+                             sourceRange)
         let ownCodec = [PlaybackInfoFormat.codec(video?.codec?.value), PlaybackInfoFormat.profile(video?.profile?.value)]
             .compactMap { $0 }.joined(separator: " ")
         let sentCodec = pick(ownCodec.isEmpty ? nil : ownCodec, sourceRows[2].1)
@@ -344,12 +370,13 @@ extension PlaybackComparison {
             }
         }()
         let sentValues = [sentResolution, sentRange, sentCodec, sentBitrate, sentRate, packaging]
+        // A description that names nothing this page compares is no column.
+        guard sentValues.contains(where: { $0 != nil }) else { return single(.sourceOnly, sourceRows) }
         let rows = zip(sourceRows, sentValues).compactMap { pair, sentValue -> PlaybackComparisonRow? in
             guard pair.1 != nil || sentValue != nil else { return nil }
             return PlaybackComparisonRow(label: pair.0, source: pair.1, sent: sentValue)
         }
-        guard !rows.isEmpty else { return nil }
-        return PlaybackComparison(provenance: sent.hasSampledValue ? .sent : .planned, rows: rows)
+        return PlaybackComparison(provenance: sent.hasSampledValue ? .sent : .planned, rows: rows, copied: copy)
     }
 
     /// The Audio comparison: codec, channels, bitrate, language.
@@ -363,12 +390,9 @@ extension PlaybackComparison {
         ]
         let fileUnchanged = kind == .directPlay || kind == .offline || sent?.packaging?.value == "file"
         let audio = sent?.audio
-        if fileUnchanged || audio == nil {
-            let rows = sourceRows.compactMap { label, value in
-                value.map { PlaybackComparisonRow(label: label, source: $0, sent: nil) }
-            }
-            return rows.isEmpty ? nil : PlaybackComparison(provenance: fileUnchanged ? .fileUnchanged : .planned, rows: rows)
-        }
+        if fileUnchanged { return single(.fileUnchanged, sourceRows) }
+        // No audio description: none yet, or it describes another soundtrack.
+        guard audio != nil else { return single(.sourceOnly, sourceRows) }
         let copy = audio?.action?.value == "copy"
         func pick(_ own: String?, _ sourceValue: String?) -> String? { own ?? (copy ? sourceValue : nil) }
         let sentValues = [
@@ -377,17 +401,17 @@ extension PlaybackComparison {
             pick(audio?.bitrateBps.map { PlaybackInfoFormat.bitrate($0.value) }, sourceRows[2].1),
             PlaybackInfoFormat.language(audio?.language?.value) ?? (copy ? sourceRows[3].1 : nil),
         ]
+        guard sentValues.contains(where: { $0 != nil }) else { return single(.sourceOnly, sourceRows) }
         let rows = zip(sourceRows, sentValues).compactMap { pair, sentValue -> PlaybackComparisonRow? in
             guard pair.1 != nil || sentValue != nil else { return nil }
             return PlaybackComparisonRow(label: pair.0, source: pair.1, sent: sentValue)
         }
-        guard !rows.isEmpty else { return nil }
         return PlaybackComparison(provenance: sent?.hasSampledValue == true ? .sent : .planned,
                                   rows: rows, originalTrack: copy)
     }
 
     func row(_ label: String) -> PlaybackComparisonRow? { rows.first { $0.label == label } }
-    var hasSent: Bool { provenance != .fileUnchanged && rows.contains { $0.sent != nil } }
+    var hasSent: Bool { !provenance.singleColumn && rows.contains { $0.sent != nil } }
 }
 
 // MARK: - Snapshot: what a session reports
@@ -588,8 +612,12 @@ enum PlaybackInfoModel {
         if let audio {
             audioGroups.append(PlaybackInfoGroup(id: "audio.comparison", title: nil, comparison: audio))
         }
-        var audioPlayer = [row("decode_audio", label: "Selected track"), row("device_audio", label: "Output route")].compactMap { $0 }
-        if audio?.hasSent != true, let delivered = row("delivered_audio") { audioPlayer.insert(delivered, at: 0) }
+        // Delivered audio is the server's word, not the player's (§1 rule 3):
+        // its own group, and only while no Sent column says the same.
+        if audio?.hasSent != true, let delivered = row("delivered_audio") {
+            audioGroups.append(PlaybackInfoGroup(id: "audio.server", title: "Server", rows: [delivered]))
+        }
+        let audioPlayer = [row("decode_audio", label: "Selected track"), row("device_audio", label: "Output route")].compactMap { $0 }
         if !audioPlayer.isEmpty { audioGroups.append(PlaybackInfoGroup(id: "audio.player", title: "Player", rows: audioPlayer)) }
         if let subtitles = row("subtitles", label: "Track") {
             audioGroups.append(PlaybackInfoGroup(id: "audio.subtitles", title: "Subtitles", rows: [subtitles]))
@@ -639,9 +667,10 @@ enum PlaybackInfoModel {
                 availability.append(.init(id: field.id, label: field.label, reason: reason))
             }
         }
-        if kind == .liveTv, reception.isEmpty {
-            availability.append(.init(id: "reception", label: "Reception",
-                                      reason: snapshot.absences["reception"]?.reason ?? "this tuner reports no signal data"))
+        // Pending (no status yet) lists nothing.
+        if kind == .liveTv, reception.isEmpty,
+           let reason = (snapshot.absences["reception"] ?? .unsupported("this tuner reports no signal data")).reason {
+            availability.append(.init(id: "reception", label: "Reception", reason: reason))
         }
         // A failed status poll is one reason for every server reading, the
         // missing Sent column included.
@@ -766,7 +795,11 @@ enum PlaybackInfoModel {
         guard comparison.hasSent else { return nil }
         let resolution = comparison.row("Resolution"), range = comparison.row("Range")
         guard resolution?.changed == true || range?.changed == true else {
-            return comparison.changed ? nil : "Original quality"
+            // Unchanged only means something for a copy, and only when some
+            // row was actually compared: a re-encode at the same size, or a
+            // row with one side unknown, is no proof of original quality.
+            let compared = comparison.rows.contains { $0.source != nil && $0.sent != nil }
+            return comparison.copied && compared && !comparison.changed ? "Original quality" : nil
         }
         func dims(_ text: String?) -> (Int?, Int?) {
             let parts = text?.split(separator: "×").compactMap { Int($0) } ?? []
@@ -803,9 +836,10 @@ enum PlaybackInfoModel {
             lines.append(page.label.uppercased())
             for group in groups {
                 if let comparison = group.comparison {
-                    lines.append("Source / \(comparison.provenance.columnTitle)")
+                    let single = comparison.provenance.singleColumn
+                    lines.append(single ? comparison.provenance.columnTitle : "Source / \(comparison.provenance.columnTitle)")
                     for row in comparison.rows {
-                        lines.append("\(row.label): \(row.source ?? "—")\(comparison.provenance == .fileUnchanged ? "" : " → \(row.sent ?? "—")")")
+                        lines.append("\(row.label): \(row.source ?? "—")\(single ? "" : " → \(row.sent ?? "—")")")
                     }
                     if let line = comparison.provenance.line { lines.append(line) }
                 }
@@ -829,6 +863,7 @@ extension MarqueePlaybackMethod {
         case .directStream: return "Direct Stream"
         case .offline: return "Offline"
         case .transcode: return "Transcode"
+        case .pending: return "Waiting"
         }
     }
 
@@ -850,11 +885,17 @@ enum PlaybackInfoSpeech {
             .replacingOccurrences(of: " · ", with: ", ")
     }
 
+    /// The method block as one phrase: method, reason, then what it is
+    /// waiting for, everything the block shows.
+    static func methodPhrase(_ document: PlaybackInfoDocument) -> String {
+        [document.method.shortLabel, document.reasonSentence, document.waiting].compactMap { $0 }.joined(separator: ". ")
+    }
+
     /// "Resolution, source 3840 by 2160, sent 1920 by 1080, changed."
     static func comparisonPhrase(_ row: PlaybackComparisonRow, provenance: PlaybackComparison.Provenance) -> String {
         var parts = [row.label]
         if let source = row.source { parts.append("source \(spoken(source))") }
-        if provenance != .fileUnchanged, let sent = row.sent {
+        if !provenance.singleColumn, let sent = row.sent {
             parts.append("\(provenance.columnTitle.lowercased()) \(spoken(sent))")
         }
         if row.changed { parts.append("changed") }

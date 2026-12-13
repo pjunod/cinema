@@ -10,6 +10,31 @@ enum PlaybackInfoPager {
     static let rowLine: CGFloat = 30
     static let comparisonHeader: CGFloat = 44
     static let groupGap: CGFloat = 24
+    /// Characters of 23 pt secondary text that fit across the panel's note
+    /// column, rounded down so a wrapped note is never undercounted.
+    static let lineCharacters = 44
+
+    /// Screen lines a block of secondary text takes: each of its own lines
+    /// ("\n"-joined notes such as Dolby Vision metadata), wrapped.
+    static func lineCount(_ text: String) -> Int {
+        text.split(separator: "\n", omittingEmptySubsequences: false)
+            .reduce(0) { $0 + max(1, ($1.count + lineCharacters - 1) / lineCharacters) }
+    }
+
+    static func rowHeight(_ item: PlaybackInfoRow) -> CGFloat {
+        let extra = item.lines.reduce(0) { $0 + lineCount($1) } + (item.note.map(lineCount) ?? 0)
+        return row + CGFloat(extra) * rowLine
+    }
+
+    /// Where focus goes when a page's groups change under it (§4): the same
+    /// group if it is still there, else the group now at its position, else
+    /// the last one.
+    static func refocus(_ focused: String?, previous: [String], current: [String]) -> String? {
+        guard !current.isEmpty else { return nil }
+        if let focused, current.contains(focused) { return focused }
+        let position = focused.flatMap { previous.firstIndex(of: $0) } ?? 0
+        return current[min(position, current.count - 1)]
+    }
 
     static func height(_ group: PlaybackInfoGroup) -> CGFloat {
         var total: CGFloat = group.title == nil ? 0 : groupTitle
@@ -17,10 +42,8 @@ enum PlaybackInfoPager {
             total += comparisonHeader + CGFloat(comparison.rows.count) * row
             if comparison.provenance.line != nil { total += rowLine + 8 }
         }
-        for item in group.rows {
-            total += row + CGFloat(item.lines.count + (item.note == nil ? 0 : 1)) * rowLine
-        }
-        if group.warning != nil { total += rowLine + 8 }
+        for item in group.rows { total += rowHeight(item) }
+        if let warning = group.warning { total += CGFloat(lineCount(warning)) * rowLine + 8 }
         return total + 16
     }
 
@@ -34,7 +57,7 @@ enum PlaybackInfoPager {
             // Split at a row boundary.
             var parts = [[PlaybackInfoRow]](), current = [PlaybackInfoRow](), used = groupTitle
             for item in group.rows {
-                let h = row + CGFloat(item.lines.count + (item.note == nil ? 0 : 1)) * rowLine
+                let h = rowHeight(item)
                 if used + h > available, !current.isEmpty { parts.append(current); current = []; used = groupTitle }
                 current.append(item); used += h
             }
@@ -186,6 +209,12 @@ struct PlaybackInfoTelevisionPanel: View {
         }
         .onMoveCommand { direction in move(direction, screens: screens) }
         .onAppear { focusFirst(of: visible, preferring: navigation.group) }
+        // A group that disappears or is split again must not take focus with it.
+        .onChange(of: visible.map(\.id)) { previous, current in
+            guard let target = PlaybackInfoPager.refocus(focusedGroup ?? focusTarget, previous: previous, current: current),
+                  target != focusTarget || focusedGroup != target else { return }
+            setFocus(target)
+        }
         .onChange(of: navigation.page) { _, _ in
             screen = 0
             let first = PlaybackInfoPager.screens(document.groups(navigation.page), height: max(200, available - 40)).first ?? []

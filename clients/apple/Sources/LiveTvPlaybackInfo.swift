@@ -22,7 +22,9 @@ struct LiveTvPlaybackInfoSource {
     /// reason is the plan's own words (the `reason` reading), never one made
     /// up here.
     var method: MarqueePlaybackMethod {
-        guard let plan, plan.videoAction != "copy" || plan.audioAction != "copy" else {
+        // Before the plan arrives nothing is known about the delivery.
+        guard let plan else { return MarqueePlaybackMethod(kind: .pending, reason: nil) }
+        if plan.videoAction == "copy" && plan.audioAction == "copy" {
             return MarqueePlaybackMethod(kind: .directStream, reason: nil)
         }
         return MarqueePlaybackMethod(kind: .transcode, reason: nil)
@@ -39,8 +41,13 @@ struct LiveTvPlaybackInfoSource {
             if let reading = reading(field.id) { readings[field.id] = reading }
         }
         var absences = [String: PlaybackInfoAbsence]()
-        if status?.signal.map({ [$0.strengthPercent, $0.qualityPercent, $0.symbolQualityPercent].allSatisfy { $0 == nil } }) ?? true {
-            absences["reception"] = .unsupported("this tuner reports no signal data")
+        // Before the first status nothing is known about the tuner yet.
+        if let status {
+            if status.signal.map({ [$0.strengthPercent, $0.qualityPercent, $0.symbolQualityPercent].allSatisfy { $0 == nil } }) ?? true {
+                absences["reception"] = .unsupported("this tuner reports no signal data")
+            }
+        } else {
+            absences["reception"] = .pending
         }
         let source = plan?.source
         let observation = channel.sourceFormat.flatMap {
@@ -114,11 +121,10 @@ struct LiveTvPlaybackInfoSource {
         case "stalls":
             return player.stalls.map { PlaybackInfoReading(value: String($0)) }
         case "status":
+            // The suite's job words (§3.1): starting is Queued, active and
+            // provisional are Running, failed is Failed.
             guard let state = status?.state, !state.isEmpty else { return nil }
-            let active = state == "active"
-            return PlaybackInfoReading(value: state.replacingOccurrences(of: "_", with: " ").capitalized,
-                                       tone: active ? .ok : .warn,
-                                       symbol: active ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+            return PlaybackServerJobState.reading(producerState: state, suspended: nil, holdReason: nil)
         case "encoder":
             guard plan?.videoAction == "encode", let encoder = status?.encoder,
                   !encoder.isEmpty, encoder != "pending" else { return nil }

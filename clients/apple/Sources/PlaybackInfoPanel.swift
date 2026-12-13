@@ -173,7 +173,7 @@ struct PlaybackInfoMethodBlock: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel([document.method.shortLabel, reasonSentence].compactMap { $0 }.joined(separator: ". "))
+        .accessibilityLabel(PlaybackInfoSpeech.methodPhrase(document))
     }
 
     private var reasonSentence: String? { document.reasonSentence }
@@ -240,7 +240,7 @@ struct PlaybackInfoComparisonView: View {
     let comparison: PlaybackComparison
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    private var single: Bool { comparison.provenance == .fileUnchanged }
+    private var single: Bool { comparison.provenance.singleColumn }
     #if os(tvOS)
     private let labelWidth: CGFloat = 140
     #else
@@ -307,7 +307,7 @@ struct PlaybackInfoComparisonView: View {
         VStack(alignment: .leading, spacing: PlaybackInfoStyle.space4) {
             Text(row.label).font(PlaybackInfoStyle.bodyStrong)
             HStack(alignment: .firstTextBaseline, spacing: PlaybackInfoStyle.space8) {
-                Text(single ? "File" : "Source").font(PlaybackInfoStyle.secondary).foregroundStyle(PlaybackInfoStyle.text2)
+                Text(comparison.provenance == .fileUnchanged ? "File" : "Source").font(PlaybackInfoStyle.secondary).foregroundStyle(PlaybackInfoStyle.text2)
                 sourceText(row)
             }
             if !single {

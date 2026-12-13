@@ -431,6 +431,13 @@ final class PlayerController: ObservableObject {
     private var routeReopenTask: Task<Void, Never>?
     /// The server's `delivered_audio` for the installed session.
     @Published private(set) var deliveredAudio: DeliveredAudio?
+    /// The source track `deliveredAudio` describes: the one the session was
+    /// opened with. An in-master switch changes `selectedAudio` but not this.
+    private(set) var deliveredAudioIndex: Int?
+    /// `deliveredAudio` while it still describes the selected soundtrack.
+    var deliveredAudioForSelectedTrack: DeliveredAudio? {
+        DeliveredAudio.forSelection(deliveredAudio, openedWith: deliveredAudioIndex, selected: selectedAudio)
+    }
     private var presentationTarget: PresentationTarget?
     private var presentationRevision: UInt64 = 0
 
@@ -566,10 +573,12 @@ final class PlayerController: ObservableObject {
     @Published private(set) var selectedAudio: Int?
     private var pendingSplitAudio: Int?
     @Published private var confirmedSplitAudio: (item: ObjectIdentifier, index: Int)?
-    var selectedSplitAudioRendition: String? {
+    /// The source track index of the split soundtrack the player confirmed
+    /// for the current item.
+    var selectedSplitAudioIndex: Int? {
         guard let item = player.currentItem, let confirmedSplitAudio,
               confirmedSplitAudio.item == ObjectIdentifier(item) else { return nil }
-        return "a\(confirmedSplitAudio.index)"
+        return confirmedSplitAudio.index
     }
     @Published private(set) var selectedHeight: Int?
     /// `nil` height means either Auto or Original. Keep the viewer's explicit
@@ -3735,6 +3744,7 @@ final class PlayerController: ObservableObject {
         routeReopen.reset()
         sessionAudioClaim = nil
         deliveredAudio = nil
+        deliveredAudioIndex = nil
     }
 
     /// A system hold is over and the transport is still paused: make the
@@ -4487,6 +4497,7 @@ final class PlayerController: ObservableObject {
             sessionHeight = nil
             sessionAudioClaim = nil
             deliveredAudio = nil
+            deliveredAudioIndex = nil
             nextBaseMs = 0
             usesDirectTimeline = true
             isVOD = true
@@ -4656,6 +4667,7 @@ final class PlayerController: ObservableObject {
             sessionId = hls.sessionId
             sessionAudioClaim = body.caps?.audioSinks
             deliveredAudio = hls.deliveredAudio
+            deliveredAudioIndex = body.audio ?? selectedAudio
             beginPlaybackControl(hls, origin: model.origin)
             activeMediaPath = clusterRelativeMediaPath(hls.playlistUrl)
             activeMediaAuthenticated = false

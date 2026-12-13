@@ -386,7 +386,9 @@ final class PlaybackInfoModelTests: XCTestCase {
                                     audioCodec: nil, sourceFormat: nil)
         let player = LiveTvPlayerFacts.from(events: [], behindEdgeSeconds: 5.5, bufferedSeconds: 3,
                                             attachedAt: nil, asOf: Date())
-        let source = LiveTvPlaybackInfoSource(channel: channel, programmeTitle: "News", sessionId: "lt-1", status: nil,
+        // A status that carries no signal data: the tuner reports none.
+        let status = LiveTvStatus(state: "active", channel: channel, ownerNodeId: "", encoder: "", outputHeight: 0, signal: nil)
+        let source = LiveTvPlaybackInfoSource(channel: channel, programmeTitle: "News", sessionId: "lt-1", status: status,
                                               delivery: nil, player: player, state: .playing, audioRoute: nil)
         let document = PlaybackInfoModel.build(source.snapshot())
         XCTAssertEqual(document.title, "News")
@@ -467,5 +469,166 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertNil(other.sample, "another session never inherits a sample")
         XCTAssertNil(PanelStatusPoll.restored(session: "a", latest: nil, lastSample: nil, sampledAt: nil))
         XCTAssertEqual(PanelStatusPoll.restored(session: "a", latest: nil, lastSample: try status("a"), sampledAt: t0)?.failed, true)
+    }
+
+    // MARK: Review follow-up (2026-12-13)
+
+    /// One column headed Source, no empty cells, no provenance line.
+    private func assertSourceOnly(_ comparison: PlaybackComparison?, _ message: String,
+                                  file: StaticString = #filePath, line: UInt = #line) {
+        guard let comparison else { return XCTFail("no comparison: \(message)", file: file, line: line) }
+        XCTAssertEqual(comparison.provenance, .sourceOnly, message, file: file, line: line)
+        XCTAssertTrue(comparison.provenance.singleColumn, message, file: file, line: line)
+        XCTAssertEqual(comparison.provenance.columnTitle, "Source", message, file: file, line: line)
+        XCTAssertNil(comparison.provenance.line, message, file: file, line: line)
+        XCTAssertFalse(comparison.hasSent, message, file: file, line: line)
+        XCTAssertTrue(comparison.rows.allSatisfy { $0.source != nil && $0.sent == nil }, message, file: file, line: line)
+    }
+
+    func testWithoutASentDescriptionTheComparisonIsTheSourceAlone() throws {
+        // Before the first poll, an older server with no sent_stream, and a
+        // failed poll with no earlier sample all reach the model as no `sent`.
+        for kind in [PlaybackSessionKind.transcode, .directStream, .cachedTranscode, .liveTv] {
+            let document = PlaybackInfoModel.build(snapshot(kind))
+            assertSourceOnly(document.groups(.picture).compactMap(\.comparison).first, "picture \(kind)")
+            assertSourceOnly(document.groups(.audio).compactMap(\.comparison).first, "audio \(kind)")
+            let report = PlaybackInfoModel.report(document)
+            XCTAssertFalse(report.contains("Planned"), "\(kind)")
+            XCTAssertFalse(report.contains(" → —"), "\(kind)")
+        }
+        // A description that names nothing the page compares is no column.
+        let empty = SentStream(session: .init(kind: "hls", id: "s"), video: .init(action: V(value: "encode", basis: .planned)))
+        assertSourceOnly(PlaybackComparison.picture(kind: .transcode, source: PlaybackSourceFacts(width: 1920, height: 1080),
+                                                    sent: empty), "empty video description")
+    }
+
+    func testAudioAfterASoundtrackSwitchIsTheSourceAlone() {
+        let wire = SentStream(session: .init(kind: "hls", id: "s"), packaging: V(value: "hls", basis: .planned),
+                              video: .init(action: V(value: "copy", basis: .planned)),
+                              audio: .init(action: V(value: "encode", basis: .planned), sourceIndex: V(value: 1, basis: .planned),
+                                           codec: V(value: "aac", basis: .planned)))
+        let accepted = SentStreamKey(kind: "hls", id: "s", audioSourceIndex: 2).accept(wire)
+        let document = PlaybackInfoModel.build(snapshot(.transcode, sent: accepted))
+        assertSourceOnly(document.groups(.audio).compactMap(\.comparison).first, "another soundtrack")
+        XCTAssertNotEqual(document.groups(.picture).compactMap(\.comparison).first?.provenance, .sourceOnly)
+    }
+
+    func testAFailedPollWithNoSampleLeavesTheAdapterWithoutADescription() {
+        let controller = PlayerController()
+        controller.attachSessionForTesting("s1")
+        controller.publishStatusPollForTesting(nil, session: "s1", now: Date())
+        let source = PlayerPlaybackInfoSource(controller: controller, title: "T", openedAt: Date())
+        XCTAssertNil(source.acceptedSentStream)
+        XCTAssertNil(source.snapshot().sent)
+    }
+
+    func testADolbyVisionCopyIsNotMarkedChanged() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let summary = try decoder.decode(SourceSummary.self, from: Data(#"{"hdr":"dolby_vision","dv_profile":8}"#.utf8))
+        XCTAssertEqual(summary.dvProfile, 8, "the decision's source carries the profile")
+        let sent = try decoder.decode(SentStream.self, from: Data(#"{"session":{"kind":"hls","id":"s"},"video":{"action":{"value":"copy","basis":"planned"},"dynamic_range":{"value":"dolby_vision","basis":"planned"},"dolby_vision_profile":{"value":8,"basis":"planned"}}}"#.utf8))
+        let known = PlaybackComparison.picture(
+            kind: .directStream, source: PlaybackSourceFacts(width: 3840, height: 2160, dynamicRange: "dolby_vision",
+                                                             dolbyVisionProfile: summary.dvProfile), sent: sent)
+        XCTAssertEqual(known?.row("Range")?.source, "Dolby Vision 8.1")
+        XCTAssertEqual(known?.row("Range")?.changed, false)
+        let unknown = PlaybackComparison.picture(
+            kind: .directStream, source: PlaybackSourceFacts(width: 3840, height: 2160, dynamicRange: "dolby_vision"), sent: sent)
+        XCTAssertEqual(unknown?.row("Range")?.sent, "Dolby Vision", "no profile against an unknown one")
+        XCTAssertEqual(unknown?.changed, false)
+        XCTAssertEqual(PlaybackInfoModel.pictureChange(unknown, kind: .directStream), "Original quality")
+    }
+
+    func testOriginalQualityNeedsACopyAndAComparedRow() {
+        let source = PlaybackSourceFacts(width: 1920, height: 1080, videoCodec: "hevc")
+        // A re-encode at the same size is not the original.
+        let encode = SentStream(session: .init(kind: "hls", id: "s"), packaging: V(value: "hls", basis: .planned),
+                                video: .init(action: V(value: "encode", basis: .planned), codec: V(value: "hevc", basis: .planned),
+                                             width: V(value: 1920, basis: .planned), height: V(value: 1080, basis: .planned)))
+        XCTAssertNil(PlaybackInfoModel.pictureChange(PlaybackComparison.picture(kind: .transcode, source: source, sent: encode),
+                                                     kind: .transcode))
+        // Live TV re-encoding at the same height, the frame unknown on one side.
+        let live = SentStream(session: .init(kind: "live_tv", id: "l"), packaging: V(value: "hls", basis: .sampled),
+                              video: .init(action: V(value: "encode", basis: .sampled), codec: V(value: "h264", basis: .sampled)))
+        XCTAssertNil(PlaybackInfoModel.pictureChange(PlaybackComparison.picture(kind: .liveTv, source: source, sent: live),
+                                                     kind: .liveTv))
+        let copy = SentStream(session: .init(kind: "hls", id: "s"), packaging: V(value: "hls", basis: .planned),
+                              video: .init(action: V(value: "copy", basis: .planned)))
+        XCTAssertEqual(PlaybackInfoModel.pictureChange(PlaybackComparison.picture(kind: .directStream, source: source, sent: copy),
+                                                       kind: .directStream), "Original quality")
+    }
+
+    func testTheSelectedTrackIsNamedNotNumbered() {
+        let track = AudioTrack(index: 2, codec: "truehd", channels: 8, language: "eng", title: "Atmos", default: false)
+        let name = PlayerPlaybackInfoSource.trackName(track)
+        XCTAssertFalse(name.hasPrefix("a"), name)
+        XCTAssertTrue(name.contains("Atmos"), name)
+        XCTAssertTrue(name.contains("7.1"), name)
+    }
+
+    func testDeliveredAudioIsTheServersAndOnlyForItsOwnTrack() {
+        let delivered = DeliveredAudio(kind: "copy", codec: "eac3", channels: 6)
+        XCTAssertEqual(DeliveredAudio.forSelection(delivered, openedWith: 1, selected: 1), delivered)
+        XCTAssertNil(DeliveredAudio.forSelection(delivered, openedWith: 1, selected: 2), "after an in-master switch")
+        XCTAssertEqual(DeliveredAudio.forSelection(delivered, openedWith: nil, selected: 2), delivered)
+        let document = PlaybackInfoModel.build(snapshot(.transcode))
+        XCTAssertFalse(document.groups(.audio).first { $0.id == "audio.player" }?.rows.contains { $0.id == "delivered_audio" } ?? false,
+                       "a server value is not under Player")
+        XCTAssertEqual(document.groups(.audio).first { $0.id == "audio.server" }?.rows.map(\.id), ["delivered_audio"])
+    }
+
+    func testTheSurfaceGroupWaitsForASurfaceEvent() {
+        let source = PlayerPlaybackInfoSource(controller: PlayerController(), title: "T", openedAt: Date())
+        XCTAssertNil(source.reading("surface_kind"))
+        XCTAssertNil(source.reading("surface_class"))
+    }
+
+    func testTheWaitingLineIsSpoken() {
+        var snap = snapshot(.transcode, state: .starting(elapsedSeconds: 3, awaiting: nil))
+        snap.readings = [:]
+        let document = PlaybackInfoModel.build(snap)
+        if let waiting = document.waiting {
+            XCTAssertTrue(PlaybackInfoSpeech.methodPhrase(document).contains(waiting))
+        }
+        let other = PlaybackInfoModel.build(snapshot(.transcode))
+        XCTAssertTrue(PlaybackInfoSpeech.methodPhrase(other).hasPrefix("Transcode"))
+    }
+
+    func testTheRenditionIsReadFromASplitVariantOnly() {
+        let id = String(repeating: "ab", count: 32)
+        XCTAssertEqual(SentStreamKey.rendition(fromVariantURI: "https://h/api/v1/hls/s/video/\(id)/index.m3u8?x=1"), id)
+        XCTAssertNil(SentStreamKey.rendition(fromVariantURI: "https://h/api/v1/hls/s/video.m3u8"))
+        XCTAssertNil(SentStreamKey.rendition(fromVariantURI: "https://h/api/v1/hls/s/audio/\(id)/index.m3u8"))
+        XCTAssertNil(SentStreamKey.rendition(fromVariantURI: nil))
+        let other = String(repeating: "cd", count: 32)
+        let sent = SentStream(session: .init(kind: "hls", id: "s"), rendition: other, packaging: V(value: "hls", basis: .planned))
+        XCTAssertNil(SentStreamKey(kind: "hls", id: "s", rendition: id).accept(sent), "another rendition is discarded")
+        XCTAssertNotNil(SentStreamKey(kind: "hls", id: "s", rendition: nil).accept(sent), "unknown rendition: not guessed")
+    }
+
+    func testTheTelevisionPagerCountsEveryNoteLine() {
+        let one = PlaybackInfoRow(id: "a", label: "A", value: "v", note: "short")
+        let three = PlaybackInfoRow(id: "b", label: "B", value: "v", note: "In the file: L1 L2\nApplied by Cinema: L1\nLeft for the display: L2")
+        XCTAssertEqual(PlaybackInfoPager.lineCount("short"), 1)
+        XCTAssertEqual(PlaybackInfoPager.lineCount("a\nb\nc"), 3)
+        XCTAssertEqual(PlaybackInfoPager.lineCount(String(repeating: "x", count: PlaybackInfoPager.lineCharacters + 1)), 2)
+        XCTAssertEqual(PlaybackInfoPager.rowHeight(three) - PlaybackInfoPager.rowHeight(one), 2 * PlaybackInfoPager.rowLine)
+        // Groups of such rows never overrun a screen.
+        let rows = (0..<8).map { PlaybackInfoRow(id: "r\($0)", label: "R", value: "v", note: three.note) }
+        let screens = PlaybackInfoPager.screens([PlaybackInfoGroup(id: "g", title: "G", rows: rows)], height: 600)
+        for screen in screens {
+            XCTAssertLessThanOrEqual(screen.reduce(0) { $0 + PlaybackInfoPager.height($1) }, 600 + PlaybackInfoPager.groupGap)
+        }
+    }
+
+    func testTelevisionFocusFollowsAGroupThatChanges() {
+        XCTAssertEqual(PlaybackInfoPager.refocus("b", previous: ["a", "b", "c"], current: ["a", "b"]), "b")
+        XCTAssertEqual(PlaybackInfoPager.refocus("b", previous: ["a", "b", "c"], current: ["a", "c"]), "c",
+                       "the group now at its position")
+        XCTAssertEqual(PlaybackInfoPager.refocus("c", previous: ["a", "b", "c"], current: ["a"]), "a", "else the last")
+        XCTAssertEqual(PlaybackInfoPager.refocus("g", previous: ["g"], current: ["g.part0", "g.part1"]), "g.part0",
+                       "a group split again")
+        XCTAssertNil(PlaybackInfoPager.refocus("a", previous: ["a"], current: []))
     }
 }
