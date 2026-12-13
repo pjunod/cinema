@@ -1,0 +1,123 @@
+{
+ "schema": "plurx-encoder-handoff-host-stage-repeats/1",
+ "date": "2026-12-12",
+ "command": "handoff_bench.py --frames 96 (three repeats)",
+ "timing_caveat": "Historical only. Reference generation blocked timed FFmpeg reads. Exclude from performance decisions.",
+ "kind": "offline host-stage measurement; not an arm run, no GPU stage, no node",
+ "machine": {
+  "system": "Darwin",
+  "machine": "arm64",
+  "python": "3.15.2",
+  "cpus": 18
+ },
+ "raster": {
+  "width": 3840,
+  "height": 2160,
+  "fps": "24/1"
+ },
+ "logical_payload_bytes_per_second": 597196800.0,
+ "repeats": [
+  [
+   {
+    "stage": "pipe",
+    "frames": 96,
+    "frame_bytes": 24883200,
+    "bytes_moved": 2388787200,
+    "wall_s": 0.341254791,
+    "bytes_per_second": 7000010733.915235,
+    "frame_time_p50_s": 0.0030935,
+    "frame_time_p95_s": 0.003474167,
+    "first_frame_s": 0.036637916,
+    "consumer_peak_rss_bytes": 49053696,
+    "verified_frames": 2,
+    "consumer": "separate process, readinto a frame buffer",
+    "copies_per_frame": "user to kernel, kernel to user"
+   },
+   {
+    "stage": "repack",
+    "frames": 96,
+    "frame_bytes": 24883200,
+    "bytes_moved": 2388787200,
+    "wall_s": 1.510763791,
+    "bytes_per_second": 1581178483.513178,
+    "frame_time_p50_s": 0.005470125,
+    "frame_time_p95_s": 0.007265459,
+    "first_frame_s": 0.040816958,
+    "consumer_peak_rss_bytes": 414957568,
+    "verified_frames": 3,
+    "consumer": "ffmpeg -vf format=p010le",
+    "ffmpeg": "ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers",
+    "filter_threads": null,
+    "includes": "pipe in and out of ffmpeg"
+   }
+  ],
+  [
+   {
+    "stage": "pipe",
+    "frames": 96,
+    "frame_bytes": 24883200,
+    "bytes_moved": 2388787200,
+    "wall_s": 0.343142667,
+    "bytes_per_second": 6961498611.887865,
+    "frame_time_p50_s": 0.003055292,
+    "frame_time_p95_s": 0.003475166,
+    "first_frame_s": 0.035542167,
+    "consumer_peak_rss_bytes": 49152000,
+    "verified_frames": 2,
+    "consumer": "separate process, readinto a frame buffer",
+    "copies_per_frame": "user to kernel, kernel to user"
+   },
+   {
+    "stage": "repack",
+    "frames": 96,
+    "frame_bytes": 24883200,
+    "bytes_moved": 2388787200,
+    "wall_s": 1.536796958,
+    "bytes_per_second": 1554393498.4806235,
+    "frame_time_p50_s": 0.005767583,
+    "frame_time_p95_s": 0.006558166,
+    "first_frame_s": 0.036949375,
+    "consumer_peak_rss_bytes": 414990336,
+    "verified_frames": 3,
+    "consumer": "ffmpeg -vf format=p010le",
+    "ffmpeg": "ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers",
+    "filter_threads": null,
+    "includes": "pipe in and out of ffmpeg"
+   }
+  ],
+  [
+   {
+    "stage": "pipe",
+    "frames": 96,
+    "frame_bytes": 24883200,
+    "bytes_moved": 2388787200,
+    "wall_s": 0.356204,
+    "bytes_per_second": 6706233506.642261,
+    "frame_time_p50_s": 0.003207,
+    "frame_time_p95_s": 0.003892084,
+    "first_frame_s": 0.037284666,
+    "consumer_peak_rss_bytes": 49135616,
+    "verified_frames": 2,
+    "consumer": "separate process, readinto a frame buffer",
+    "copies_per_frame": "user to kernel, kernel to user"
+   },
+   {
+    "stage": "repack",
+    "frames": 96,
+    "frame_bytes": 24883200,
+    "bytes_moved": 2388787200,
+    "wall_s": 1.558402375,
+    "bytes_per_second": 1532843659.84106,
+    "frame_time_p50_s": 0.005601917,
+    "frame_time_p95_s": 0.006766542,
+    "first_frame_s": 0.037542125,
+    "consumer_peak_rss_bytes": 414957568,
+    "verified_frames": 3,
+    "consumer": "ffmpeg -vf format=p010le",
+    "ffmpeg": "ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers",
+    "filter_threads": null,
+    "includes": "pipe in and out of ffmpeg"
+   }
+  ]
+ ]
+}
