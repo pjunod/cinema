@@ -3170,7 +3170,7 @@ where
     tokio::spawn(async move {
         // Moved in so the slot outlives exactly this task and no longer.
         let _guard = guard;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         _guard.mark_started();
         let _ = ensure_window_owned(
             cached.clone(),
