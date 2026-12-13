@@ -233,7 +233,8 @@ jobs:
             target/rust-units/listing.json
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          # Forgejo rounds down the remaining time. Request two days to retain one.
+          retention-days: 2
           compression-level: 0
       - name: Keep the plan for the verdict
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4

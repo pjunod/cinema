@@ -57,7 +57,7 @@ and `GET /api/v1/system`, on the `plurx_build_info` metric, and in Settings →
 Server (the build stamp is hidden there when it says nothing the version
 doesn't).
 
-`crates/plurxd/build.rs` produces the stamp and is not allowed to fail a build.
+`crates/plurxd-version/build.rs` produces the stamp and is not allowed to fail a build.
 Without a git checkout — a source tarball, or the Docker context, which excludes
 `.git` — it falls back to `unknown` unless `PLURX_BUILD_REF` is set:
 

@@ -52,7 +52,8 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
 # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
 # library (`-p plurxd --lib` for `-p plurxd --bin plurxd`); no web command changes.
-MAKEFILE_SHA256 = '390fecf53e8a0f7b50440d497c8e094f090d743678a864fe990204a0c8bf16e0'
+# Only build stamp comments changed in the Makefile.
+MAKEFILE_SHA256 = 'c3edc3f7425aaafc7ee2441bc1d5d461a07de987358437c5d95c21e84debd58a'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

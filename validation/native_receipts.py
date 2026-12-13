@@ -139,7 +139,8 @@ BUILD_SPECS = {
     # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
     # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
     # library (`-p plurxd --lib`); no native recipe changes.
-    'Makefile': '390fecf53e8a0f7b50440d497c8e094f090d743678a864fe990204a0c8bf16e0',
+    # Only build stamp comments changed in the Makefile.
+    'Makefile': 'c3edc3f7425aaafc7ee2441bc1d5d461a07de987358437c5d95c21e84debd58a',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
