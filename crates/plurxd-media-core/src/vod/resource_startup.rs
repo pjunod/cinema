@@ -93,7 +93,7 @@ pub async fn open_before_cleanup(
             if let Err(error) =
                 runtime.configure_fixed_planning_engine_package(&crate::ffmpeg::ffmpeg_bin())
             {
-                tracing::debug!(%error, "installed FFmpeg planning package authority unavailable");
+                tracing::debug!(target: "plurxd::resource_runtime", %error, "installed FFmpeg planning package authority unavailable");
             }
             runtime
         };
