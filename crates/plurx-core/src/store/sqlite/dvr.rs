@@ -734,16 +734,9 @@ impl DvrStore for SqliteStore {
             "state IN (SELECT value FROM json_each(?3))"
         };
         let before = filter.before_capture_start;
+        let default_page = filter.states.is_empty() && !filter.include_deleted && before.is_none();
         self.with_read(move |conn| {
-            // Newest airing first, with the id breaking a tie so the order is
-            // total: two channels can carry a programme at the same instant,
-            // and a page boundary that was not total would repeat or skip one.
-            let sql = format!(
-                "SELECT {RECORDING_COLS} FROM dvr_recordings \
-                 WHERE (airing_start < ?1 OR (airing_start = ?1 AND id > ?2)) \
-                   AND {state_clause} AND (?4 IS NULL OR capture_start < ?4) \
-                 ORDER BY airing_start DESC, id LIMIT ?5"
-            );
+            let sql = recording_page_sql(state_clause, default_page);
             let mut statement = conn.prepare(&sql)?;
             let rows = statement.query_map(
                 params![after_start, after_id, states, before, limit],
@@ -1688,6 +1681,27 @@ mod catalog_purge_tests {
     }
 }
 
+fn recording_page_sql(state_clause: &str, default_page: bool) -> String {
+    // Only the default page uses the partial index. State and cutoff filters
+    // keep the planner free to drive from their existing indexes.
+    let (cursor, state_clause) = if default_page {
+        (
+            "airing_start <= ?1 AND (airing_start < ?1 OR id > ?2)",
+            crate::dvr::DVR_DEFAULT_RECORDING_PAGE_STATE,
+        )
+    } else {
+        (
+            "(airing_start < ?1 OR (airing_start = ?1 AND id > ?2))",
+            state_clause,
+        )
+    };
+    format!(
+        "SELECT {RECORDING_COLS} FROM dvr_recordings \
+         WHERE {cursor} AND {state_clause} AND (?4 IS NULL OR capture_start < ?4) \
+         ORDER BY airing_start DESC, id LIMIT ?5"
+    )
+}
+
 #[cfg(test)]
 mod recording_page_tests {
     use super::*;
@@ -1711,6 +1725,29 @@ mod recording_page_tests {
             }
             Ok(())
         }).await.expect("seed independent ordering and state fixtures");
+        store
+            .with_conn(|connection| {
+                connection.execute_batch(
+                    "DROP INDEX dvr_recordings_airing_page; PRAGMA user_version=160;",
+                )?;
+                SqliteStore::migrate(connection)?;
+                let sql = recording_page_sql("state <> 'deleted'", true);
+                let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let plan = statement
+                    .query_map(params![300_i64, "a", "[]", None::<i64>, 2_i64], |row| {
+                        row.get::<_, String>(3)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join("\n");
+                assert!(
+                    plan.contains("SEARCH dvr_recordings USING INDEX dvr_recordings_airing_page")
+                        && !plan.contains("TEMP B-TREE"),
+                    "{plan}"
+                );
+                Ok(())
+            })
+            .await
+            .expect("populate, upgrade and seek the recording cursor");
         fn ids(rows: &[DvrRecording]) -> Vec<&str> {
             rows.iter().map(|row| row.id.as_str()).collect()
         }

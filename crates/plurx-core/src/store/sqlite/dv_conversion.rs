@@ -1844,6 +1844,8 @@ mod tests {
             // v160 installs command dispatch. Both historical fixtures use
             // the shared rewind to remove its exact empty catalogue first.
             "CREATE TABLE job_dispatch_schema",
+            // v161 adds only the DVR paging index; the fixture drops it before v160.
+            "CREATE INDEX dvr_recordings_airing_page",
         ];
 
         assert!(
