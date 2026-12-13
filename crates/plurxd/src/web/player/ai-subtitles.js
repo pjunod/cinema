@@ -47,6 +47,12 @@ function aiCaptionReadOptions(file,audio=null,target="en"){
 
 function aiCaptionMenu(file){
   if(!aiCaptionLocal(file)||!playbackCaptionAttachment(PLAYER))return "";
+  const timing=AI_CAPTION_PLAYBACK?.player===PLAYER?"":externalTimingMenu(PLAYER);
+  return timing+aiCaptionChoices(file);
+}
+
+function aiCaptionChoices(file){
+  if(!aiCaptionLocal(file)||!playbackCaptionAttachment(PLAYER))return "";
   const current=AI_CAPTION_PLAYBACK;
   if(current?.player===PLAYER){
     const alternatives=current.operation?.route==="text"
@@ -64,7 +70,7 @@ function aiCaptionMenu(file){
     void aiCaptionReadOptions(file,audio).then(()=>{
       const mount=document.getElementById("ai-caption-menu");
       if(PLAYER===owner&&mount&&aiCaptionPlayerFile()===file){
-        mount.innerHTML=aiCaptionMenu(file);
+        mount.innerHTML=aiCaptionChoices(file);
         mount.querySelector("button")?.setAttribute("role","menuitem");
       }
     },()=>{});
