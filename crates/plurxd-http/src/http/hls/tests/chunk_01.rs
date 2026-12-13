@@ -220,8 +220,11 @@ mod source_inventory {
 fn hls_product_source() -> String {
     let hls = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http/hls");
     let parent = hls.with_extension("rs");
+    // The crate root includes the media session fixtures under cfg(test).
+    // Follow those edges too, so undeclared HLS files still fail this audit.
+    let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
     let on_disk: std::collections::BTreeSet<String> =
-        source_inventory::production_files(&hls, &[&parent])
+        source_inventory::production_files(&hls, &[&parent, &crate_root])
             .into_iter()
             .map(|path| {
                 path.strip_prefix(&hls)

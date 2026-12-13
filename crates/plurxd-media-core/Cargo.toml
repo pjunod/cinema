@@ -11,7 +11,7 @@ repository.workspace = true
 doctest = false
 
 [features]
-test-support = ["plurxd-admission/test-support", "plurxd-base/test-support", "plurxd-cluster/test-support", "plurxd-playback/test-support", "plurx-core/fixtures", "tokio/test-util"]
+test-support = ["plurxd-admission/test-support", "plurxd-base/test-support", "plurxd-cluster/test-support", "plurxd-media/test-support", "plurxd-playback/test-support", "plurx-core/fixtures", "tokio/test-util"]
 cluster-integration-tests = ["plurxd-playback/cluster-integration-tests"]
 
 [dependencies]
