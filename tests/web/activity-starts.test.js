@@ -225,3 +225,18 @@ test("a failed read keeps the last page and says the refresh failed", async () =
   assert.match(out, /Could not refresh: boom · showing what was last read/);
   assert.match(out, /data-open-key="start:claim-a"/);
 });
+
+test("an open start names its engine, why it missed the index, and its media", async () => {
+  const h = loadActivity();
+  const rolling = row({engine: "copy", encoder: "copy", rolling_reason: "vod_index_pending", rolling_detail: "no fragment index matches this recipe", start_kind: "resume", source: {container: "mkv", video_codec: "h264", height: 1080, hdr: null, hdr_format: null}});
+  assert.equal(h.run(`activityStartsEngine(${JSON.stringify(rolling)})`), `${h.run(`activityStartsRoute(${JSON.stringify(rolling)})`)} · copy · not from the index: vod_index_pending (no fragment index matches this recipe)`);
+  assert.equal(h.run(`activityStartsMedia(${JSON.stringify(rolling)})`), "SDR · h264 · 1080p · mkv");
+  const dolby = row({route: "vod", engine: "transcode", encoder: "Intel QuickSync", source: {container: "mkv", video_codec: "hevc", height: 2160, hdr: "dolby_vision", hdr_format: "Dolby Vision · Profile 8"}});
+  assert.match(h.run(`activityStartsEngine(${JSON.stringify(dolby)})`), / · transcode · Intel QuickSync$/);
+  assert.equal(h.run(`activityStartsMedia(${JSON.stringify(dolby)})`), "Dolby Vision · Profile 8 · hevc · 2160p · mkv");
+  // A row from a node that predates the fields still renders.
+  assert.equal(h.run(`activityStartsMedia(${JSON.stringify(row({}))})`), "—");
+  h.run(`ACTIVITY_DATA.starts = ${JSON.stringify({rows: [rolling], nodes: []})}`);
+  h.run("ACTIVITY_UI.open.add('start:claim-a')");
+  assert.match(h.run("activityStartsTabHtml()"), /not from the index: vod_index_pending/);
+});

@@ -83,7 +83,7 @@
         "table": "proposal \u00a74.1 queue protocol trait",
         "scope": "item",
         "item": "trait BackgroundJobStore",
-        "item_sha256": "f19f7c17c214359e6f9d52e187f0e9b55af645beda797bcbac831f62997ca544"
+        "item_sha256": "618e3a4d75707cb0d700ff358c33b1ee1d63c68535ec5f6ee310ac0111c9ba97"
       },
       {
         "anchor": "pub struct JobToken {",
@@ -99,7 +99,7 @@
         "table": "proposal \u00a74.1 shared queue adapter",
         "scope": "item",
         "item": "impl<T: QueueSql> BackgroundJobStore for T",
-        "item_sha256": "f620a34537f88da005e1b3254286c861fcf3700f0c1a05b220fd12973c990e6c"
+        "item_sha256": "d69f87bd8b0ce95f93c3e53b443e665d850c6f1e6f107995b0e622f9a55754fc"
       },
       {
         "anchor": "            || self.now_ms.saturating_sub(self.dispatched_at_ms) >= CLAIM_RESOLUTION_WINDOW_MS",
@@ -1587,7 +1587,7 @@
         "anchor": "macro_rules! claim_kind_demand {",
         "scope": "item",
         "item": "macro_rules! claim_kind_demand",
-        "item_sha256": "b94b6be497547fc04527cdee2d2036de19d177a3ff48782ce577e118f0bb4fbe"
+        "item_sha256": "43f3a5036b053e89d46667e6795f736ec25dbd18cc7135249694afdee953de27"
       },
       {
         "table": "same-file dependency of claim_job: background_jobs.rs macro_rules! claim_attempt_ledger",

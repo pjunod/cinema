@@ -788,6 +788,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "put_dv_fel_verdict",
     "request_dv_fel_variant",
     "request_dv_fel_head",
+    "retire_dv_fel_requalification",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
     "retire_obsolete_dv_fel",
@@ -23543,16 +23544,20 @@ fn contract_inventory_matches_every_store_method() {
     // never declines). Named in BACKGROUND_JOB_METHODS, covered on both
     // backends by activity_later_runs_request_failures_and_continuations_agree.
     // No new trait or supertrait of `Store`.
-    // 689 -> 695: the new `PlexAccountStore` supertrait (Plex source
+    // 689 -> 690: `retire_dv_fel_requalification` ends a node's own
+    // stale-verdict sweep reopens once it can no longer measure (upkeep ends
+    // a removed node's). Exercised on both backends by
+    // stale_sweep_reopen_waits_for_its_node_without_lapsing.
+    // 690 -> 696: the new `PlexAccountStore` supertrait (Plex source
     // connector): get, list, put, delete, compare-and-set delete and the
     // compare-and-set check stamp. Named in PLEX_ACCOUNT_METHODS and covered
     // on both backends by plex_account_contract_runs_through_dyn_store.
-    // 695 -> 696: `MediaSessionStore`'s `activate_plex_media_session`, the
+    // 696 -> 697: `MediaSessionStore`'s `activate_plex_media_session`, the
     // Plex twin of the receiver activation (Plex playback design §3). Named
     // in MEDIA_SESSION_METHODS and covered by
     // plex_session_contract_runs_through_dyn_store. The Plex session writers
     // live on `PlexSessionStore`, outside this inventory, like Cinema's.
-    assert_eq!(declared.len(), 696, "review the Store method count");
+    assert_eq!(declared.len(), 697, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
