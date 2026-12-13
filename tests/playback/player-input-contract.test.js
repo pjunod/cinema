@@ -294,6 +294,17 @@ test("every playback-info row has one home, the session kinds it applies to, and
   assert.deepEqual(Object.keys(fields.reading_states), ["inapplicable", "pending", "unsupported", "measured", "stale", "failed"]);
 });
 
+// Design §5 and §9 item 1: the six reading states replace the forced rows and
+// the one rule for an absent reading. A field that may not be absent would
+// bring back the empty "Unavailable" box on every client that honours it.
+test("no playback-info field is forced on screen and no single rule draws an absent reading", () => {
+  const removed = ["always", ["unavailable", "rendering"].join("_")];
+  for (const key of removed) assert.ok(!Object.hasOwn(fields, key), `top-level ${key} is back`);
+  for (const f of [...fields.fields, ...fields.planned_fields]) {
+    for (const key of removed) assert.ok(!Object.hasOwn(f, key), `${f.id}: ${key} is back`);
+  }
+});
+
 test("every playback-info row has a unique id, a known section, a known format, and at least one mode", () => {
   const modes = new Set(Object.keys(fields.modes));
   const formats = new Set(Object.keys(fields.formats));

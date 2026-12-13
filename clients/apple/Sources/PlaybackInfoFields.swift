@@ -132,7 +132,7 @@ let applePlaybackInfoFields: [ApplePlaybackInfoField] = [
     .init("source_bitrate", "Source bitrate", .picture, kinds: "DRTCLO"),
     .init("container", "Container", .picture, kinds: "DRTCLO"),
     .init("source_audio", "Source audio track", .audio, kinds: "DRTCLO", summary: [.overview]),
-    .init("source_file", "File", .diagnostics, .session, kinds: "DRTCO"),
+    .init("source_file", "File", .diagnostics, .session, kinds: "DRTC", measuredHere: false),
     .init("av_offset", "AV offset", .diagnostics, .player, kinds: "DRTCLO"),
     .init("decode_resolution", "Player display size", .picture, kinds: "DRTCLO", summary: [.overview, .strip]),
     .init("stream_frame", "Stream frame", .picture, kinds: "RTCL", summary: [.overview]),

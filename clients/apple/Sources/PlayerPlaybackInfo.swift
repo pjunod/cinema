@@ -219,9 +219,6 @@ struct PlayerPlaybackInfoSource {
             let text = [track.codec.uppercased(), PlaybackInfoFormat.channels(track.channels),
                         track.language?.uppercased(), track.title].compactMap { $0 }.joined(separator: " · ")
             return PlaybackInfoReading(value: text + (extra > 0 ? " · +\(extra) tracks" : ""))
-        case "source_file":
-            guard let raw = controller.decision?.delivery?.url ?? controller.decision?.playUrl else { return nil }
-            return PlaybackInfoReading(value: raw.removingPercentEncoding ?? raw)
         case "av_offset":
             return Self.avOffsetReading(applied: controller.decision?.audioOffsetMs,
                                         declared: controller.decision?.declaredOffsetMs)

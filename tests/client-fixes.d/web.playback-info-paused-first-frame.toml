@@ -1,0 +1,10 @@
+# A picture decoded and paused at zero with no first-frame time (an autoplay
+# refusal) stayed at Starting. A decoded frame now means playback started;
+# Started in stays pending while its time is still owed.
+[[fixes]]
+id = "web.playback-info-paused-first-frame"
+commits = ["32fd81e66a98e8dd38b595d5f6c5a810e9ccd5d3"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = "return p.ttffMs!=null||p.presentationAdvancedAt!=null||v.readyState>=2;"
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "a decoded first frame ends Starting even when the picture is paused at zero"

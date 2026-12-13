@@ -505,6 +505,44 @@ test("a seek before the first frame does not leave the header at Starting", () =
   assert.ok(!availability(cold).some(([label]) => label === "Started in"));
 });
 
+test("a decoded first frame ends Starting even when the picture is paused at zero", () => {
+  // An autoplay refusal: the first frame is decoded and on screen, the clock
+  // has not moved, nothing has played, and no first-frame time was taken.
+  const p = { method: "transcode", sessionId: "s-1", ttffMs: null, playStartedAt: 4000, presentationAdvancedAt: null,
+    source: {}, reasons: [] };
+  const refused = playerReadings(p, { readyState: 2, currentTime: 0, paused: true, ended: false });
+  assert.equal(refused.state, "paused");
+  assert.notEqual(refused.reason, "Waiting for the first video frame.");
+  assert.equal(pi.playbackInfoModel(refused).state.word, "Paused");
+  // The start time is still owed, not lost to a seek: no row, and no
+  // Data availability line blaming one.
+  assert.ok(!availability(refused).some(([label]) => label === "Started in"));
+  // Without a decoded frame it is still starting.
+  const cold = playerReadings(p, { readyState: 1, currentTime: 0, paused: true, ended: false });
+  assert.equal(cold.state, "starting");
+});
+
+test("a remux draws no encoder or encode speed, even when its status carries a speed", () => {
+  // A copy's producer may report ffmpeg's speed; nothing is encoded, so the
+  // contract offers neither row for kind R (applies_to T C L).
+  for (const field of ["encoder", "encode_speed"]) {
+    assert.ok(!contract.fields.find((f) => f.id === field).applies_to.includes("R"), field);
+  }
+  const telemetry = { encode_speed: "31.20×", encoder: "copy" };
+  const sentCopy = { session: { kind: "hls", id: "s-1" }, video: { action: { value: "copy", basis: "planned" } } };
+  for (const p of [
+    { method: "remux", copyHls: true, sessionId: "s-1", health: { id: "s-1", recent_speed: 31.2, sent_stream: sentCopy } },
+    { method: "remux", copyHls: true, sessionId: "s-1", health: { id: "s-1", recent_speed: 31.2 } },
+    { method: "remux", streamId: "x-1", health: { recent_speed: 31.2 } },
+  ]) {
+    const readings = playerReadings({ ttffMs: 500, source: {}, reasons: [], ...p },
+      { readyState: 4, currentTime: 30, paused: false, ended: false }, { telemetry });
+    assert.equal(readings.kind, "R");
+    const rows = pi.playbackInfoModel(readings).pages.flatMap((page) => page.groups.flatMap((group) => group.rows));
+    assert.ok(!rows.some((row) => row.id === "encode_speed" || row.id === "encoder"), JSON.stringify(p));
+  }
+});
+
 test("the Overview audio line and the strip never present the source track as what is sent", () => {
   // A TrueHD 7.1 file transcoded to AAC stereo. Without sent audio in the
   // description, the start response's delivery for the playing track comes
