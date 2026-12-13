@@ -142,6 +142,85 @@ class CinemaModel(unittest.TestCase):
         report['sdr_processed'] = False
         self.assertTrue(player.effective_tone_mapping())
 
+    def edition_player(self, resume):
+        # Session-only choices, with no output identity and no preference files.
+        props = {"edition-list": [{}, {}], "edition": "auto", "current-edition": 0,
+                 "duration": 10.0, "time-pos": 9.0}
+        mpv, http = mock.Mock(closed=False), mock.Mock()
+        mpv.get.side_effect = props.get
+        http.url.side_effect = lambda url: url
+        http.request.return_value = (200, {})
+        player = Playback(http, mpv, {"file_id": FILE_ID, "item_id": ITEM_ID}, {}, lambda: 0,
+                          lambda _: None, preferences=mock.Mock(defaults=None, path=Path("playback.json")))
+        player.mode, player.started = "direct", True
+        player.delivery = {"url": "/clip"}
+        player.decision = {"source": {"duration_ms": 10_000}}
+        player.title.restore()
+        alternate = TitleChoices(None, None)
+        alternate.save(resume=resume)
+        player.title.edition_records[1] = alternate
+        return player, props
+
+    def test_title_edition_error_retry_and_pinned_fallback_reopen_at_zero(self):
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned):
+                player, props = self.edition_player(4_000)
+                if pinned:
+                    player.speaker_atmos.pin = "a" * 64
+                player.cinema_action(["cinema-title", "edition:1"])
+                self.assertEqual(player.title.edition_records[0].values["resume"], 9_000)
+                player.on_event({"event": "end-file", "reason": "error"})
+                if not pinned:
+                    player.mpv.command.assert_not_called()
+                    player.cinema_action(["cinema-retry"])
+                self.assertEqual(player.speaker_atmos_unpinned, pinned)
+                player.mpv.command.assert_called_once_with("loadfile", "/clip", "replace")
+                starts = [c.args[1] for c in player.mpv.set.call_args_list if c.args[0] == "start"]
+                self.assertEqual([float(value) for value in starts], [0, 0])
+                self.assertIsNone(player.position_ms())
+                props.update({"current-edition": 1, "duration": 8.0, "time-pos": 0.0})
+                player.on_event({"event": "start-file"})
+                player.on_event({"event": "file-loaded"})
+                player.title.restore()
+                self.assertEqual(player.mpv.command.call_count, 1)
+                player.on_event({"event": "playback-restart"})
+                player.title.restore()
+                player.mpv.command.assert_called_with("seek", 4.0, "absolute+exact")
+                # The next failure belongs to the confirmed cut and keeps its position.
+                props["time-pos"] = 5.0
+                player.progress("tick")
+                player.on_event({"event": "end-file", "reason": "error"})
+                player.cinema_action(["cinema-retry"])
+                self.assertIn(mock.call("start", "5.000"), player.mpv.set.call_args_list)
+                self.assertEqual([c.args[2]["position_ms"] for c in player.http.request.call_args_list],
+                                 [9_000])
+
+    def test_title_edition_retry_ignores_position_until_active_cut_is_known(self):
+        player, props = self.edition_player(4_000)
+        player.cinema_action(["cinema-title", "edition:1"])
+        # A restart may expose the previous timestamp before the cut is known.
+        props["current-edition"] = None
+        player.on_event({"event": "file-loaded"})
+        player.on_event({"event": "playback-restart"})
+        player.title.restore()
+        self.assertIsNone(player.title.edition)
+        player.on_event({"event": "end-file", "reason": "error"})
+        player.cinema_action(["cinema-retry"])
+        self.assertIn(mock.call("start", "0.000"), player.mpv.set.call_args_list)
+        player.mpv.command.assert_called_once_with("loadfile", "/clip", "replace")
+
+    def test_title_edition_resume_requires_known_cut_duration_and_position_before_end(self):
+        for duration in (8.0, None):
+            with self.subTest(duration=duration):
+                player, props = self.edition_player(8_000)
+                player.cinema_action(["cinema-title", "edition:1"])
+                props.update({"current-edition": 1, "duration": duration, "time-pos": 0.0})
+                player.on_event({"event": "file-loaded"})
+                player.on_event({"event": "playback-restart"})
+                player.title.restore()
+                self.assertEqual(player.title.edition, 1)
+                player.mpv.command.assert_not_called()
+
     def test_queued_restart_before_next_file_cannot_restore_previous_cut(self):
         player = Playback(mock.Mock(), mock.Mock(), {'file_id': FILE_ID}, {}, lambda: 0, lambda _: None)
         player.mode = "direct"
@@ -149,6 +228,7 @@ class CinemaModel(unittest.TestCase):
         player.on_event({"event": "playback-restart"})
         self.assertTrue(player.loading)
         self.assertFalse(player.started)
+        player.on_event({"event": "start-file"})
         player.on_event({"event": "file-loaded"})
         self.assertFalse(player.awaiting_file)
 

@@ -196,7 +196,7 @@ class TitleControls:
                 # The transport seek margin protects growing streams. A known
                 # direct cut can resume exactly, including its last two seconds.
                 duration = p.duration_ms()
-                if duration is None or saved["resume"] < duration:
+                if duration is not None and saved["resume"] < duration:
                     p.mpv.command("seek", saved["resume"] / 1000, "absolute+exact")
             if tracks:
                 p.audio = tracks.get("audio", p.audio)
@@ -253,6 +253,8 @@ class TitleControls:
             # could otherwise reach EOF before we can seek to its own resume.
             p.mpv.set("start", "0")
             p.mpv.set("edition", int(value))
+            # The position just saved belongs only to the previous cut.
+            p.last_position_ms = None
             self.edition_change = True
             p.awaiting_file = True
             p.loading = True

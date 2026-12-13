@@ -499,6 +499,10 @@ class Playback:
             # binds that session's own render: its origin may differ.
             self.speaker_atmos.prepare_session(route, self.decision, self.audio, self.session)
         self.awaiting_file = True
+        if self.mode == "direct" and self.title.edition_change:
+            # Retry and speaker fallback can reopen before a cut is confirmed.
+            # Only restore() can validate its saved point against the new cut.
+            start_local_s = 0
         self.mpv.set("start", f"{max(0.0, start_local_s):.3f}")
         self.mpv.command("loadfile", url, "replace")
 
@@ -685,10 +689,10 @@ class Playback:
         return self.last_position_ms
 
     def duration_ms(self):
-        if self.title.editions and not self.mpv.closed:
-            duration = _number(self.mpv.get("duration"))
-            if duration and duration > 0:
-                return round(duration * 1000)
+        if self.title.editions:
+            # The source runtime can be longer than the active ordered cut.
+            duration = None if self.mpv.closed else _number(self.mpv.get("duration"))
+            return round(duration * 1000) if duration and 0 < duration < float("inf") else None
         for source in ((self.decision or {}).get("source") or {}, self.session or {}):
             value = _track(source.get("duration_ms")) if isinstance(source, dict) else None
             if value:
