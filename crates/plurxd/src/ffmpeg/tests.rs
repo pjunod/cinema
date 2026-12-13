@@ -320,6 +320,14 @@ async fn held_clock_matched_package_rejects_swapped_module_foreign_reporter_and_
     let parser = serde_json::json!({"source_sha256":source,"source_commit":commit,
             "source_patch_sha256":quilt,"module_sha256":module.digest});
     let native_path = root.join("provenance/manifest.json");
+    let dv_name = "0007-preserve-dovi-feature-flags.patch";
+    let dv_patch = include_bytes!(
+        "../../../../scripts/macos-video-ffmpeg-patches/0007-preserve-dovi-feature-flags.patch"
+    );
+    let dv_path = root.join("provenance/local-patches").join(dv_name);
+    std::fs::write(&dv_path, dv_patch).expect("DV metadata patch");
+    manifest["compiled_source"]["local_patches"][dv_name] =
+        serde_json::json!(hex::encode(Sha256::digest(dv_patch)));
     std::fs::write(&native_path, manifest.to_string()).expect("native manifest");
     std::fs::write(
         root.join("provenance/source-parser/manifest.json"),
@@ -371,6 +379,18 @@ async fn held_clock_matched_package_rejects_swapped_module_foreign_reporter_and_
             .is_err(),
         "rehashed timing changes do not prove parser/producer equivalence"
     );
+    let mut changed = dv_patch.to_vec();
+    changed.extend_from_slice(b"\nchanged\n");
+    std::fs::write(&dv_path, &changed).expect("replace DV patch");
+    manifest["compiled_source"]["local_patches"] = serde_json::json!({
+        (dv_name): hex::encode(Sha256::digest(&changed)),
+    });
+    std::fs::write(&native_path, manifest.to_string()).expect("rehash DV patch");
+    assert!(initial
+        .clone()
+        .bind_clock_pair(&native, &producer)
+        .await
+        .is_err());
 }
 
 #[tokio::test]

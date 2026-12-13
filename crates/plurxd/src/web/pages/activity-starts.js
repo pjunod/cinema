@@ -79,11 +79,22 @@ function activityStartsMatches(e,f){
   const q=f.q.trim().toLowerCase();
   return !q||[r.title,r.user,r.client_build].some(v=>v&&String(v).toLowerCase().includes(q));
 }
+// The engine that served a start: the route with what the session does to the
+// video, and for a rolling start the reason the index did not serve it.
+function activityStartsEngine(r){
+  const route=activityStartsRoute(r),kind=r.engine==="copy"?"copy":r.engine==="transcode"?"transcode":"";
+  const why=r.rolling_reason?` · not from the index: ${r.rolling_reason}${r.rolling_detail?` (${r.rolling_detail})`:""}`:"";
+  return `${route}${kind?` · ${kind}`:""}${r.encoder&&r.encoder!==kind&&r.encoder!=="vod"?` · ${r.encoder}`:""}${why}`;
+}
+function activityStartsMedia(r){
+  const s=r.source;if(!s)return "—";
+  return [s.hdr_format||s.hdr||"SDR",s.video_codec,s.height?`${s.height}p`:"",s.container].filter(Boolean).join(" · ");
+}
 function activityStartsDetailHtml(e){
   const r=e.row,i=r.index||{},action=i.action||{kind:"unknown"},bands=activityStartsBands(r),total=bands.reduce((a,b)=>a+b,0);
   const when=new Date(r.at_unix_ms);
   const indexLong=`${activityStartsIndexLabel(r)}${i.refusal?` · ${i.refusal}`:i.identities?` · ${i.present} of ${i.identities} copy pipelines`:""}`;
-  const facts=actFacts([["Exact time",esc(`${when.toLocaleDateString()} ${when.toLocaleTimeString()}`)],["Handled by",esc(activityStartsNode(r.node_id))],["Stream owner",esc(activityStartsNode(r.owner_node))],["Index",esc(indexLong)],["Store time",esc(r.store_ms==null?"—":activityStartsMs(r.store_ms))]]);
+  const facts=actFacts([["Exact time",esc(`${when.toLocaleDateString()} ${when.toLocaleTimeString()}`)],["Handled by",esc(activityStartsNode(r.node_id))],["Stream owner",esc(activityStartsNode(r.owner_node))],["Engine",esc(activityStartsEngine(r))],["Media",esc(activityStartsMedia(r))],["Start",esc(r.start_kind||"—")],["Index",esc(indexLong)],["Store time",esc(r.store_ms==null?"—":activityStartsMs(r.store_ms))]]);
   const tries=e.tries.length?actSection("Attempts",e.tries.length+1,[["When","14%"],["Result","16%"],["Handled by","14%"],["Reason","56%"]],
     [...e.tries].reverse().concat([r]).map(t=>[esc(new Date(t.at_unix_ms).toLocaleTimeString()),actState(t.outcome==="presented"?"good":t.outcome==="refused"||t.outcome==="failed"?"bad":"",ACTIVITY_STARTS_OUTCOMES[t.outcome]||t.outcome),esc(activityStartsNode(t.node_id)+(t.owner_node&&t.owner_node!==t.node_id?`, owned by ${activityStartsNode(t.owner_node)}`:"")),t.outcome==="refused"?`<span class="mono">${esc(t.refusal||"")}</span>${t.refusal_message?` · ${esc(t.refusal_message)}`:""}${t.retryable?" · the client retried":""}`:t.outcome==="failed"?`<span class="mono">${esc(t.failure||"")}</span>`:"—"]),""):"";
   // Every phase the create recorded, in order, under the band it is drawn in.

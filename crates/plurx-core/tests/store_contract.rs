@@ -777,6 +777,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "put_dv_fel_verdict",
     "request_dv_fel_variant",
     "request_dv_fel_head",
+    "retire_dv_fel_requalification",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
     "retire_obsolete_dv_fel",
@@ -6174,6 +6175,48 @@ async fn media_session_maintenance_reaps_an_abandoned_preparation() {
             .unwrap_or_else(|| panic!("{backend}: the current stream survives"));
         assert_eq!(current.incarnation_id, predecessor, "{backend}");
         assert_eq!(current.state, "active", "{backend}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn media_session_maintenance_prunes_only_stale_session_orphan_leases() {
+    use plurx_core::cluster::coordination::LeaseClaim;
+
+    for_each_backend(|store, backend| async move {
+        const NOW: i64 = 86_410_000;
+        let cases = [
+            ("session:orphan-census", 1_000, 1),
+            ("SESSION:orphan-census", 1_000, 1),
+            ("session:fresh-orphan-census", NOW - 1_000, 2),
+            ("catalogue:unrelated-census", 1_000, 2),
+        ];
+        for (resource, started, _) in cases {
+            assert!(
+                matches!(
+                    store.acquire_lease(resource, "census-first", started, started + 100)
+                        .await.expect("seed lease"),
+                    LeaseClaim::Acquired(lease) if lease.fence == 1
+                ),
+                "{backend}: seed {resource}"
+            );
+        }
+
+        store
+            .maintain_media_sessions(NOW)
+            .await
+            .expect("maintain sessions");
+
+        for (resource, _, expected_fence) in cases {
+            let LeaseClaim::Acquired(lease) = store
+                .acquire_lease(resource, "census-second", NOW, NOW + 100)
+                .await
+                .expect("check existing lease fence")
+            else {
+                panic!("{backend}: {resource} should be available");
+            };
+            assert_eq!(lease.fence, expected_fence, "{backend}: {resource}");
+        }
     })
     .await;
 }
@@ -12914,10 +12957,11 @@ async fn api_key_activity_authority_read_burst_survives_on_one_store() {
         .path()
         .join("api-key-authority-read-burst-telemetry.db");
     let store = bootstrap_contract_hiqlite_store_at(client, &telemetry, 1_000).await;
-    store
-        .validation_reset_contract_state()
+    assert!(store
+        .list_api_keys()
         .await
-        .expect("reset replicated API-key authority-read state");
+        .expect("fresh API-key fixture")
+        .is_empty());
     let key = store
         .create_api_key(
             "authority-read-burst",
@@ -19618,10 +19662,11 @@ async fn replicated_analysis_handoff_is_atomic_and_fenced() {
     let store = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
         .await
         .expect("bootstrap analysis handoff store");
-    store
-        .validation_reset_contract_state()
+    assert!(store
+        .list_libraries()
         .await
-        .expect("empty analysis handoff fixture");
+        .expect("fresh analysis handoff fixture")
+        .is_empty());
     client
         .txn([
             (
@@ -23574,7 +23619,11 @@ fn contract_inventory_matches_every_store_method() {
     // never declines). Named in BACKGROUND_JOB_METHODS, covered on both
     // backends by activity_later_runs_request_failures_and_continuations_agree.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 689, "review the Store method count");
+    // 689 -> 690: `retire_dv_fel_requalification` ends a node's own
+    // stale-verdict sweep reopens once it can no longer measure (upkeep ends
+    // a removed node's). Exercised on both backends by
+    // stale_sweep_reopen_waits_for_its_node_without_lapsing.
+    assert_eq!(declared.len(), 690, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

@@ -1037,9 +1037,13 @@ class Playback:
                 "GET", f"/api/v1/hls/{urllib.parse.quote(str(sid), safe='')}/status",
                 auth=False, timeout=3)
             if status == 200 and isinstance(body, dict) and body.get("id") == sid:
-                peak = _number(body.get("tone_map_peak_nits"))
-                active = peak is not None and 0 < peak < float("inf") and body.get("tone_map_peak_source") in (
-                    "cll", "mdcv", "default")
+                mapped = body.get("tone_mapped")
+                if isinstance(mapped, bool):
+                    active = mapped
+                else:
+                    peak = _number(body.get("tone_map_peak_nits"))
+                    active = peak is not None and 0 < peak < float("inf") and body.get("tone_map_peak_source") in (
+                        "cll", "mdcv", "default")
         except ApiError:
             pass
         result.set_result(active)

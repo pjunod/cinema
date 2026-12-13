@@ -41,7 +41,8 @@ def validate_parser_union(source, binary, provenance):
     union = {"archive_sha256": source["source_sha256"], "commit": source["source_commit"],
              "local_patch_sha256": source["local_patch_sha256"],
              "quilt_digest": canonical_digest(source["upstream_quilt"])}
-    for patch_digest in ("mat_eof_patch_sha256", "hls_seek_patch_sha256", "dovi_split_patch_sha256"):
+    for patch_digest in ("mat_eof_patch_sha256", "hls_seek_patch_sha256", "dovi_split_patch_sha256",
+                         "dovi_feature_flags_patch_sha256"):
         if patch_digest in source:
             union[patch_digest] = source[patch_digest]
     sealed = json.loads((provenance / "manifest.json").read_text())
@@ -507,7 +508,7 @@ def verify_closure(package, seconds):
         raise
 
 
-def validate_shipping_package(package, *, require_mat=False, require_hls_seek=False):
+def validate_shipping_package(package, *, require_mat=False, require_hls_seek=False, require_dovi_flags=False):
     package = package.resolve(strict=True)
     facts = json.loads((package / "provenance/linux-dolby-package.json").read_text())
     if facts.get("schema_version") != 1 or not facts.get("elf_closure"):
@@ -547,6 +548,13 @@ def validate_shipping_package(package, *, require_mat=False, require_hls_seek=Fa
                 or not hls_seek.resolve().is_relative_to(package)
                 or sha(hls_seek) != expected["hls_seek_patch_sha256"]):
             raise ValueError("shipping HLS seek patch is missing or changed")
+    if require_dovi_flags or "dovi_feature_flags_patch_sha256" in facts["source"]:
+        preparer = load("prepare-linux-dolby-ffmpeg")
+        expected["dovi_feature_flags_patch_sha256"] = preparer.DOVI_FLAGS_PATCH_SHA256
+        flags = package / "provenance/source-offer" / preparer.DOVI_FLAGS_PATCH
+        if (flags.is_symlink() or not flags.is_file() or not flags.resolve().is_relative_to(package)
+                or sha(flags) != preparer.DOVI_FLAGS_PATCH_SHA256):
+            raise ValueError("shipping Dolby Vision feature flags patch is missing or changed")
     if "dovi_split_patch_sha256" in facts["source"]:
         split_patches = load("prepare-linux-dolby-ffmpeg").DOVI_SPLIT_PATCHES
         expected["dovi_split_patch_sha256"] = split_patches
@@ -561,7 +569,7 @@ def validate_shipping_package(package, *, require_mat=False, require_hls_seek=Fa
 
 
 def install_shipping_package(package, destination):
-    facts = validate_shipping_package(package, require_mat=True, require_hls_seek=True)
+    facts = validate_shipping_package(package, require_mat=True, require_hls_seek=True, require_dovi_flags=True)
     system_objects = shipping_system_objects(package)
     destination.mkdir(parents=True, exist_ok=True)
     for name in ["ffmpeg", "ffprobe"]:
