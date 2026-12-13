@@ -2,7 +2,7 @@ import AVFoundation
 import UIKit
 
 /// The Apple playback path has no frame-bound RPU offsets. Infer a lower
-/// margin only from paired, sharp transitions in decoded, uncropped luma.
+/// margin only from paired, sharp transitions in decoded, uncropped frames.
 /// Ambiguous or unsupported frames always retain the full displayed raster.
 struct CaptionBars {
     private(set) var inset: CGFloat = 0
@@ -29,24 +29,27 @@ struct CaptionBars {
 
     static func measure(_ pixels: CVPixelBuffer, aspect: CGFloat) -> CGFloat {
         let black: UInt8
-        let tenBit: Bool
-        switch CVPixelBufferGetPixelFormatType(pixels) {
-        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: (black, tenBit) = (16, false)
-        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: (black, tenBit) = (0, false)
-        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: (black, tenBit) = (16, true)
-        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: (black, tenBit) = (0, true)
+        let format = CVPixelBufferGetPixelFormatType(pixels)
+        let bgra = format == kCVPixelFormatType_32BGRA
+        let strideX: Int
+        switch format {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: (black, strideX) = (16, 1)
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: (black, strideX) = (0, 1)
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: (black, strideX) = (16, 2)
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange: (black, strideX) = (0, 2)
+        case kCVPixelFormatType_32BGRA: (black, strideX) = (0, 4)
         default: return 0
         }
-        let w = CVPixelBufferGetWidthOfPlane(pixels, 0)
-        let h = CVPixelBufferGetHeightOfPlane(pixels, 0)
+        let w = CVPixelBufferGetWidth(pixels)
+        let h = CVPixelBufferGetHeight(pixels)
         let display = CVImageBufferGetDisplaySize(pixels)
         guard w >= 128, h >= 128, display.height > 0,
               abs(display.width / display.height - aspect) < 0.01,
               CVImageBufferGetCleanRect(pixels) == CGRect(x: 0, y: 0, width: w, height: h),
               CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess else { return 0 }
         defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixels, 0) else { return 0 }
-        let pitch = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+        guard let base = bgra ? CVPixelBufferGetBaseAddress(pixels) : CVPixelBufferGetBaseAddressOfPlane(pixels, 0) else { return 0 }
+        let pitch = bgra ? CVPixelBufferGetBytesPerRow(pixels) : CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
         let step = max(1, h / 192)
         // At most 96 rows per edge, 32 probes per row. The upper byte of
         // little-endian high-aligned 10-bit luma is on the same 8-bit scale.
@@ -57,10 +60,19 @@ struct CaptionBars {
                 var bright = 0
                 var dark = true
                 for column in 0..<32 {
-                    let x = (2 * column + 1) * w / 64
-                    let sample = row[tenBit ? 2 * x + 1 : x]
-                    if sample > black + 3 { dark = false }
-                    if sample > black + 18 { bright += 1 }
+                    let offset = (2 * column + 1) * w / 64 * strideX
+                    if bgra {
+                        // AVPlayer can deliver PQ as packed RGB. Require opaque
+                        // pixels and a clear transition across all three channels.
+                        guard row[offset + 3] == 255 else { return 0 }
+                        let b = row[offset], g = row[offset + 1], r = row[offset + 2]
+                        if max(b, g, r) > 3 { dark = false }
+                        if min(b, g, r) > 18 { bright += 1 }
+                    } else {
+                        let sample = row[offset + strideX - 1]
+                        if sample > black + 3 { dark = false }
+                        if sample > black + 18 { bright += 1 }
+                    }
                 }
                 if !dark { return bright >= 8 ? distance : 0 }
             }

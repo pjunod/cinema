@@ -201,6 +201,30 @@ extension CaptionPlacementTests {
         }
     }
 
+    func testPackedPQBarsRequireOpaqueNeutralEdgesAndWithdrawOnExpansion() throws {
+        var raw: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 640, 360, kCVPixelFormatType_32BGRA, nil, &raw), kCVReturnSuccess)
+        let pixels = try XCTUnwrap(raw)
+        CVBufferSetAttachment(pixels, kCVImageBufferTransferFunctionKey,
+                              kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
+        func draw(edge: UInt32) throws {
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(pixels, []), kCVReturnSuccess)
+            defer { CVPixelBufferUnlockBaseAddress(pixels, []) }
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pixels))
+            let pitch = CVPixelBufferGetBytesPerRow(pixels)
+            for y in 0..<360 {
+                let color = y < 64 || y >= 296 ? edge : 0xff808080
+                base.advanced(by: y * pitch).initializeMemory(as: UInt32.self, repeating: color.littleEndian, count: 640)
+            }
+        }
+        try draw(edge: 0xff000000)
+        XCTAssertEqual(CaptionBars.measure(pixels, aspect: 16.0 / 9), 63.0 / 360, accuracy: 0.0001)
+        for color: UInt32 in [0xff808080, 0x00000000, 0xff0000ff, 0xff00ff00, 0xffff0000] {
+            try draw(edge: color)
+            XCTAssertEqual(CaptionBars.measure(pixels, aspect: 16.0 / 9), 0)
+        }
+    }
+
     func testEncodedBarsRequireStableFramesAndWithdrawOnFirstExpansion() throws {
         let surface = PlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 1280, height: 720))
         let item = AVPlayerItem(asset: AVMutableComposition())
