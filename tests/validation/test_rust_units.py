@@ -511,7 +511,7 @@ class DevelopmentCheckReceiptTests(unittest.TestCase):
         with zipfile.ZipFile(buffer, "w") as archive:
             archive.writestr("receipt.json", json.dumps(receipt))
         dispatched = {"id": self.COMPILE_ID, "source": "refs/compile/" + self.COMPILE_ID,
-                      "commit": self.snapshot, "units": "app leaf", "units_filter": ""}
+                      "commit": self.snapshot, "units": "app leaf", "units_scope": "workspace", "units_filter": ""}
         dispatched.update(inputs or {})
         if log is None:
             log = evidence_log(dict.fromkeys(self.passes, "PASS"), 0)
@@ -598,6 +598,11 @@ class DevelopmentCheckReceiptTests(unittest.TestCase):
 
     def test_a_receipt_for_a_commit_the_check_was_not_dispatched_on_is_refused(self):
         self.assertEqual(self.adopted(self.forge(inputs={"commit": self.main})), set())
+
+    def test_a_package_scoped_check_is_not_adopted_by_the_workspace_lane(self):
+        for scope in ("targeted", None):
+            with self.subTest(scope=scope):
+                self.assertEqual(self.adopted(self.forge(inputs={"units_scope": scope})), set())
 
     def test_a_compile_request_that_ran_a_command_is_refused(self):
         # A command could print any evidence line; only the trusted test steps may.
@@ -759,9 +764,23 @@ class CompileWorkflowContractTests(unittest.TestCase):
         self.assertIn("if: ${{ inputs.command != '' }}", command)
         self.assertIn('[ -z "$COMMAND" ]', self.compile)
 
+    def test_targeted_checks_limit_cargo_packages_before_nextest_filters_the_archive(self):
+        build = self.compile.split("      - name: Build the named crates' tests into one nextest archive", 1)[1]
+        build = build.split("      - name:", 1)[0]
+        self.assertIn('packages+=(--package "$crate")', build)
+        self.assertIn("workspace) packages=(--workspace --exclude plurx-cluster-check)", build)
+        self.assertIn('cargo nextest archive --locked "${packages[@]}"', build)
+        self.assertIn("-E \"$filter\"", build)
+
+    def test_workspace_receipts_do_not_use_the_fallback_compiler_cache(self):
+        step = self.compile.split("        id: compiler-cache\n", 1)[1].split("        run: |", 1)[0]
+        self.assertIn("inputs.units_scope != 'workspace' && steps.cargo-cache.outputs.compiler-cache-dir", step)
+
     def test_the_check_publishes_a_receipt_for_every_unit_crate_under_the_lanes_name(self):
         published = re.findall(r"name: rust-units-([a-z0-9-]+)-\$\{\{ steps\.units\.outputs\.key_", self.compile)
         self.assertEqual(sorted(published), self.keys.units)
+        self.assertEqual(self.compile.count("inputs.units_scope == 'workspace' && steps.units.outputs.key_"),
+                         len(published))
         # Upload only after the run step finished: a cancelled or killed check publishes nothing.
         self.assertIn("steps.units-run.outcome == 'success'", self.compile)
 
@@ -1501,7 +1520,7 @@ class RepositoryContractTests(unittest.TestCase):
 
     def test_serial_ignored_tests_are_the_ones_make_unit_runs(self):
         makefile = (ROOT / "Makefile").read_text()
-        recipe = makefile.split("vodencode-restart-check: ##", 1)[1].split("\n\n", 1)[0]
+        recipe = makefile.split("\nvodencode-restart-check:", 1)[1].split("\n\n", 1)[0]
         self.assertEqual(sorted(self.config.serial_ignored["plurxd"]),
                          sorted(re.findall(r"(vodserve::tests::\w+)", recipe)))
 

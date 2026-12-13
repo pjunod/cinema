@@ -1043,15 +1043,24 @@ impl TranscodeManager {
             Some(true) if !render_admitted => return Ok(false),
             _ => {}
         }
+        use plurx_core::store::dv_title_jobs::{FelHeadPurpose, FelHeadRequest};
         self.store
-            .request_dv_fel_head(plurx_core::store::dv_title_jobs::FelHeadRequest {
+            .request_dv_fel_head(FelHeadRequest {
                 file_id,
                 node: node.to_owned(),
                 scanner_digest: scanner.to_owned(),
                 request,
                 measure_if_missing: true,
                 now_ms,
-                deadline_ms: now_ms.saturating_add(30 * 60 * 1000),
+                // The play target lapses with its viewer; the sweep's reopen
+                // is this node's maintenance work and waits for a reader.
+                purpose: if render_admitted {
+                    FelHeadPurpose::Viewer {
+                        deadline_ms: now_ms.saturating_add(30 * 60 * 1000),
+                    }
+                } else {
+                    FelHeadPurpose::Requalification
+                },
             })
             .await
             .map_err(|error| error.to_string())

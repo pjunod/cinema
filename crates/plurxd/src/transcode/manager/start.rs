@@ -2631,6 +2631,7 @@ impl TranscodeManager {
                 .then_some(plan.options().tone_map_peak_nits),
             tone_map_peak_source: (plan.options().tone_map == ToneMap::Zscale)
                 .then_some(plan.options().tone_map_peak_source.name()),
+            tone_mapped: plan.tone_maps_to_sdr(),
             encoder_label: Mutex::new(encoder.label()),
             started_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4162,6 +4163,8 @@ impl TranscodeManager {
             target_height: file.height.unwrap_or(0),
             tone_map_peak_nits: None,
             tone_map_peak_source: None,
+            // Copy delivers the source grade untouched.
+            tone_mapped: false,
             encoder_label: Mutex::new("copy"),
             started_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

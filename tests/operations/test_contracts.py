@@ -182,6 +182,22 @@ def workflow_step_literal(step: str, key: str) -> list[str]:
 
 
 class OperationsContractCase(unittest.TestCase):
+    def assert_wal_run_uses_workspace_scratch(self, step: str) -> None:
+        self.assertIn("        shell: bash\n", step)
+        self.assertEqual(
+            [line for line in workflow_step_literal(step, "run") if not line.lstrip().startswith("#")],
+            [
+                "set -euo pipefail",
+                'workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"',
+                'wal_scratch="$(mktemp -d -- "$workspace/.plurx-cluster-wal.XXXXXXXX")"',
+                'export TMPDIR="$wal_scratch"',
+                """trap 'rm -rf --one-file-system -- "$wal_scratch"' EXIT""",
+                'if [ "$RETAIN_WAL_UNITS" = true ]; then',
+                "  python3 -m validation.qualification_unit_continuation --compile-units wal",
+                "else", "  make cluster-wal-check", "fi",
+            ],
+        )
+
     def test_public_oracle_fetch_keeps_deadline_checksum_and_size_bounds(self):
         import hashlib
         provision = runpy.run_path(str(ROOT / "scripts/provision-hiqlite-upstream"))
@@ -3165,11 +3181,7 @@ assert.equal(context.ACT_TIMER, null);
             )
             self.assertIn("scripts/require-test-count", command)
         wal_run = workflow_step_blocks(jobs["cluster_wal"])["Run exact Hiqlite and WAL recovery regressions"]
-        self.assertEqual(workflow_step_literal(wal_run, "run"), [
-            'if [ "$RETAIN_WAL_UNITS" = true ]; then',
-            "  python3 -m validation.qualification_unit_continuation --compile-units wal",
-            "else", "  make cluster-wal-check", "fi",
-        ])
+        self.assert_wal_run_uses_workspace_scratch(wal_run)
         self.assertIn("RETAIN_WAL_UNITS: ${{ needs.scope.outputs.retain_wal_units }}", wal_run)
         self.assertIn("PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}", wal_run)
         wal_commands = make_dry_run_commands("cluster-wal-check")
@@ -3643,6 +3655,7 @@ assert.equal(context.ACT_TIMER, null);
         stack = re.search(r'RUST_MIN_STACK: "[0-9]+"', full_test).group()
         steps = (
             ("cluster_daemon", "Run real-daemon activation and activity contracts"),
+            ("cluster_daemon", "Run real-daemon contracts with coverage"),
             ("web_layout", "Check every affected web layout"),
         )
         for job, name in steps:
@@ -4584,11 +4597,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("if: always()", store)
         self.assertIn("if: always()", topology)
         wal_run = workflow_step_blocks(wal)["Run exact Hiqlite and WAL recovery regressions"]
-        self.assertEqual(workflow_step_literal(wal_run, "run"), [
-            'if [ "$RETAIN_WAL_UNITS" = true ]; then',
-            "  python3 -m validation.qualification_unit_continuation --compile-units wal",
-            "else", "  make cluster-wal-check", "fi",
-        ])
+        self.assert_wal_run_uses_workspace_scratch(wal_run)
         self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', daemon)
         self.assertIn("name: Verify the cluster fixture media tools", daemon)
         self.assertIn("command -v ffmpeg", daemon)

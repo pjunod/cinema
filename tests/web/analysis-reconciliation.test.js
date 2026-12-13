@@ -4,17 +4,13 @@
 // current engine, and re-indexing files whose older index stopped early.
 //
 // What this file protects: a repair only ever acts on what the operator was
-// shown (the server's own dry run, eligible rows only) and sends exactly those
-// request/candidate ids, in batches; it never silently reassigns work away from
-// an unavailable node; a half-applied repair is not offered again from a stale
-// preview; and signing out stops a batch before it can use another session.
-//
-// The old reconciliation panel's own flow is gone on purpose: it paged the whole
-// backlog by cursor, listed every row with a title, had a "reassign unavailable"
-// option and its own Apply-N-repairs counter. Repairs now show the first dry-run
-// page and a count ("+" when there is more), so the cursor, preview-completeness
-// and option-invalidation cases were dropped; the guarantees that survive are
-// the ones below.
+// shown (the server's own dry run, paged to completion, eligible rows only) and
+// sends exactly those request/candidate ids, in batches; it moves work away
+// from an offline node only when the operator ticked that choice, and the
+// choice is detected by asking the server both ways; a half-applied repair is
+// not offered again from a stale preview; a dry run that failed is shown as
+// unknown, never as nothing to repair; and signing out stops a batch before it
+// can use another session.
 
 const assert = require("node:assert/strict");
 const {test} = require("node:test");
@@ -31,18 +27,74 @@ function withRepairs(api, repairs) {
 }
 const reconcileApplies = (h) => h.calls.filter((c) => c.url === "/analysis/reconcile" && c.options.body.dry_run === false);
 
-test("repairs are read from the server's dry run and offer only eligible rows", async () => {
+// A reconcile dry run that pages by cursor; with reassign_unavailable the
+// server also offers the requests whose node is offline.
+function reconcilePages(url, options, offline = []) {
+  const body = options.body;
+  if (body.cursor === "") return {candidates: [candidate(1), candidate(2, false)], next_cursor: "p2"};
+  return {candidates: [candidate(3), ...(body.reassign_unavailable ? offline : [])], next_cursor: null};
+}
+
+test("repairs are read from the server's dry run, paged to the end, and offer only eligible rows", async () => {
   const h = loadActivity({api: async (url, options) => {
-    if (url === "/analysis/reconcile") return {candidates: [candidate(1), candidate(2, false), candidate(3)], next_cursor: "r3"};
+    if (url === "/analysis/reconcile") return reconcilePages(url, options);
     if (url === "/analysis/reopen") return {candidates: [{file_id: 1, eligibility: "eligible"}, {file_id: 2, eligibility: "completed"}]};
     return {};
   }});
   const repairs = JSON.parse(JSON.stringify(await h.run("activityLoadRepairs()")));
   assert.deepEqual(repairs.reconcile.map((r) => r.request_id), ["r1", "r3"]);
-  assert.equal(repairs.reconcileMore, true, "more than one page is said, not hidden");
+  assert.equal(repairs.reconcileMore, false, "every page was read");
+  assert.equal(repairs.offline, 0);
   assert.deepEqual(repairs.legacy.map((r) => r.file_id), [1]);
   for (const call of h.calls) assert.equal(call.options.body.dry_run, true, "loading changes nothing");
-  assert.equal(h.calls.find((c) => c.url === "/analysis/reconcile").options.body.reassign_unavailable, false);
+  const asked = h.calls.filter((c) => c.url === "/analysis/reconcile").map((c) => c.options.body.reassign_unavailable);
+  assert.ok(asked.includes(false) && asked.includes(true), "the server is asked both ways");
+});
+
+test("requests whose node is offline move only when the operator ticks the choice", async () => {
+  const h = loadActivity({api: async (url, options) => {
+    if (url === "/analysis/reconcile" && options.body.dry_run) return reconcilePages(url, options, [candidate(7), candidate(8)]);
+    if (url === "/analysis/reconcile") return {results: options.body.candidates.map((x) => ({...x, status: "reconciled"}))};
+    if (url === "/analysis/reopen") return {candidates: []};
+    return {};
+  }});
+  h.run("ACTIVITY_DATA.detail = {local_node_id: 'a', node_hostnames: {a: 'atlas'}}");
+  const repairs = await h.run("activityLoadRepairs()");
+  h.run(`ACTIVITY_ANALYSIS.repairs = ${JSON.stringify(repairs)}`);
+  const html = h.run("activityAnalysisHeaderHtml(null)");
+  assert.match(html, /Also move 2 requests whose node is offline to atlas/);
+  assert.doesNotMatch(html, /type="checkbox" checked/, "off until ticked");
+  await h.run("activityApplyReconcile()");
+  let sent = reconcileApplies(h);
+  assert.deepEqual(sent[0].options.body.candidates.map((c) => c.request_id), ["r1", "r3"]);
+  assert.equal(sent[0].options.body.reassign_unavailable, false);
+  h.run("activitySetReassign(true)");
+  assert.match(h.run("activityAnalysisHeaderHtml(null)"), /Review the 4/);
+  await h.run("activityApplyReconcile()");
+  sent = reconcileApplies(h);
+  assert.deepEqual(sent[1].options.body.candidates.map((c) => c.request_id), ["r1", "r3", "r7", "r8"]);
+  assert.equal(sent[1].options.body.reassign_unavailable, true);
+});
+
+test("a dry run that failed is unknown, not nothing to repair", async () => {
+  const h = loadActivity({api: async (url) => {
+    if (url === "/analysis/reconcile") throw Error("store unavailable");
+    if (url === "/analysis/reopen") throw Error("timed out");
+    return {};
+  }});
+  const repairs = await h.run("activityLoadRepairs()");
+  h.run(`ACTIVITY_ANALYSIS.repairs = ${JSON.stringify(repairs)}`);
+  const html = h.run("activityAnalysisHeaderHtml(null)");
+  assert.match(html, /Couldn’t check for queued requests to repair/);
+  assert.match(html, /Unknown, not nothing: store unavailable/);
+  assert.match(html, /Couldn’t check for indexes that stopped early/);
+  assert.match(html, /Unknown, not nothing: timed out/);
+});
+
+test("a preview whose server repeats a page is refused rather than looped", async () => {
+  const h = loadActivity({api: async (url) => url === "/analysis/reconcile" ? {candidates: [candidate(1)], next_cursor: "same"} : {candidates: []}});
+  const repairs = await h.run("activityLoadRepairs()");
+  assert.match(repairs.reconcileError, /repeated a page/);
 });
 
 test("the repair rows render their counts without echoing server text", () => {
