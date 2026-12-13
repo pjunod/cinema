@@ -280,7 +280,7 @@ impl DeviceProfile {
         if sink.sample_rates_hz.is_empty() {
             return self.allows_audio(&stream.codec) && channels <= sink.max_channels;
         }
-        if self.claimed_audio_decoders.contains(&codec) {
+        if self.claimed_audio_decoders.contains(&codec) && sink.decoder_takes(channels) {
             return true;
         }
         sink.passthrough
