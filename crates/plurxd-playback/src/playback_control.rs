@@ -20,7 +20,7 @@ use self::recovery_unavailable::RecoveryUnavailable;
 
 pub mod quality_control;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", test, feature = "test-support"))]
 #[path = "playback_control/finite_memory.rs"]
 mod finite_memory;
 #[cfg(target_os = "linux")]
