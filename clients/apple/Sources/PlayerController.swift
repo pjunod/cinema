@@ -692,6 +692,12 @@ final class PlayerController: ObservableObject {
     /// progressed). Playback info's Starting phase reads this, not TTFF.
     var hasPresentedFirstOutput: Bool { firstOutput.presented }
     @Published private var firstOutput = PlaybackFirstOutputFact()
+    /// Which sessions' first status answer was a finished, admitted encode.
+    /// Recorded with the panel's poll, which publishes in the same change.
+    private var cachedTranscodes = CachedTranscodeDecisions()
+    /// The attached session replays a finished whole-file encode (not merely
+    /// a VOD one, which may still be encoding).
+    var isCachedTranscode: Bool { cachedTranscodes.isCached(session: sessionId, isVOD: isVOD) }
     @Published private(set) var playbackControlSummary: String?
 
     private var baseMs = 0
@@ -1663,7 +1669,7 @@ final class PlayerController: ObservableObject {
         return Self.onlinePlaybackMethodLabel(selectedHeight: selectedHeight,
             subtitleBurned: activeBurnedSubtitle != nil,
             fallbackMode: decision.map(Self.playbackMode) ?? "transcode",
-            isVOD: isVOD, pgsOverlay: pgsOverlayIsActive,
+            cachedTranscode: isCachedTranscode, pgsOverlay: pgsOverlayIsActive,
             activeCandidateId: autoActiveCandidateId,
             candidates: autoRouteProtocol == "route-v1" ? decision?.qualityCandidates : nil,
             sessionHeight: sessionHeight, isDirectPlayback: isDirectPlayback)
@@ -1674,7 +1680,7 @@ final class PlayerController: ObservableObject {
     /// decision, which may still describe its original remux incumbent.
     nonisolated static func onlinePlaybackMethodLabel(
         selectedHeight: Int?, subtitleBurned: Bool, fallbackMode: String,
-        isVOD: Bool, pgsOverlay: Bool, activeCandidateId: String?,
+        cachedTranscode: Bool, pgsOverlay: Bool, activeCandidateId: String?,
         candidates: [QualityCandidate]?, sessionHeight: Int?, isDirectPlayback: Bool
     ) -> String {
         if subtitleBurned { return "Transcode · subtitle burn-in" }
@@ -1694,7 +1700,7 @@ final class PlayerController: ObservableObject {
         switch mode {
         case "direct": return "Direct play\(overlay)"
         case "remux": return "Remux · HLS\(overlay)"
-        default: return (isVOD ? "Transcode · cached" : "Transcode") + overlay
+        default: return (cachedTranscode ? "Transcode · cached" : "Transcode") + overlay
         }
     }
 
@@ -1918,6 +1924,7 @@ final class PlayerController: ObservableObject {
         ttffReason = currentMs > 0 ? "resume" : "cold-start"
         lastTTFFMs = nil
         firstOutput = PlaybackFirstOutputFact()
+        cachedTranscodes = CachedTranscodeDecisions()
         playbackControlSummary = nil
         ttffMeasurement.opened(at: currentMs)
         attachmentRecovery.opened(at: startMs)
@@ -5570,6 +5577,7 @@ final class PlayerController: ObservableObject {
         sessionStatus = status
         // The panel takes only answers for the attached session.
         if session == sessionId {
+            if let status { cachedTranscodes.answered(session: session, status: status) }
             panelStatusPoll = PanelStatusPoll.next(panelStatusPoll, session: session, status: status, now: now)
         }
         if let status {
