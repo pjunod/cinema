@@ -1081,6 +1081,46 @@ fn apply_receiver_statements(
     Ok(true)
 }
 
+fn superseded_session_leases_sql(session_owner: &str) -> String {
+    format!(
+        "UPDATE job_leases
+         SET expires_at_ms = CASE
+               WHEN job_leases.expires_at_ms < ?1 THEN job_leases.expires_at_ms ELSE ?1 END,
+             revision = job_leases.revision + 1, updated_at_ms = ?1
+        FROM media_sessions AS session
+        WHERE job_leases.resource = 'session:' || session.incarnation_id
+          AND job_leases.revision < 9223372036854775807
+          AND {session_owner} AND session.playback_id = ?3
+          AND session.incarnation_id != ?4 AND session.state = 'ended'
+          AND session.updated_at_ms = ?1
+          AND session.owner_node_id = job_leases.owner_node_id
+          AND session.owner_epoch = job_leases.fence"
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn superseded_session_leases_seek_resource_keys() {
+    let connection = rusqlite::Connection::open_in_memory().expect("session lease plan fixture");
+    SqliteStore::migrate(&connection).expect("standalone session schema");
+    let sql = superseded_session_leases_sql("session.user_id = ?2");
+    let plan = connection
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("session lease retirement prepares")
+        .query_map(params![10_i64, 1_i64, "playback", "replacement"], |row| {
+            row.get::<_, String>(3)
+        })
+        .expect("lease plan rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("lease plan details")
+        .join("\n");
+    assert!(
+        plan.contains("SEARCH job_leases USING INDEX sqlite_autoindex_job_leases_1 (resource=?)")
+            && !plan.contains("SCAN job_leases"),
+        "{plan}"
+    );
+}
+
 async fn activate_with_authority(
     store: &SqliteStore,
     activation: &MediaSessionActivation,
@@ -1382,18 +1422,7 @@ async fn activate_with_authority(
                 ],
             )?;
             tx.execute(
-                &format!("UPDATE job_leases
-                    SET expires_at_ms = CASE
-                          WHEN expires_at_ms < ?1 THEN expires_at_ms ELSE ?1 END,
-                        revision = revision + 1, updated_at_ms = ?1
-                  WHERE revision < 9223372036854775807
-                    AND EXISTS (SELECT 1 FROM media_sessions AS session
-                      WHERE 'session:' || session.incarnation_id = job_leases.resource
-                        AND {session_owner_2} AND session.playback_id = ?3
-                        AND session.incarnation_id != ?4 AND session.state = 'ended'
-                        AND session.updated_at_ms = ?1
-                        AND session.owner_node_id = job_leases.owner_node_id
-                        AND session.owner_epoch = job_leases.fence)"),
+                &superseded_session_leases_sql(&session_owner_2),
                 params![
                     activation.now_ms,
                     owner_value.clone(),
