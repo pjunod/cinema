@@ -2,7 +2,7 @@
 
 The fake server checks what the real one would refuse: a bearer on the
 redeem call, a missing or revoked bearer on token routes, and any control
-field outside ControlRequestV1 (crates/plurxd/src/playback_control.rs is
+field outside ControlRequestV1 (crates/plurxd-playback/src/playback_control.rs is
 deny_unknown_fields).
 """
 

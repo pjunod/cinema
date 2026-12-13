@@ -5740,21 +5740,22 @@ this run, busy now", which is weaker and says so in the evidence.
 
 ## Logs
 
-Structured `tracing` logs are split by job. Settings → System shows the general
-2,000-line process-local ring with a level filter (`info` / `warn` / `error` /
-`debug`) and auto-refresh. Settings → Cluster has a separate ring for
-membership, Hiqlite, and Raft detail, so replication traffic cannot evict the
-playback or library line you are looking for. General events and cluster
-warnings/errors go to stdout/journald; lower-severity cluster detail stays in
-the Cluster tab. Both rings obey `PLURX_LOG` and disappear at restart.
+Settings → System shows 2,000 local lines with auto-refresh and level
+filters (info, warn, error, debug). Cluster logs membership, Hiqlite and
+Raft separately. Both rings obey `PLURX_LOG` and reset on restart.
+General events and cluster warnings/errors also go to stdout/journald.
 
-Each line is `time  level  target — message`. The general targets that matter
-most are `plurxd::scan` (library passes), `plurxd::meta` (provider matches),
-`plurxd::transcode` (encoder selection + why a hardware path was rejected), and
-`plurxd::stream` (session lifecycle). Raise verbosity for one subsystem with
-`PLURX_LOG=plurxd::transcode=debug`; use
-`PLURX_LOG=info,openraft=debug,hiqlite=debug` when the Cluster log needs Raft
-detail.
+Read `time  level  target — message`. Keep explicit targets such as
+`plurxd::job_manager`. For module filters, use `plurxd_http::state` for
+server state, `plurxd_app::job_manager` for job scheduling and
+`plurxd_base::job_lease` for leases. Base and media core modules now use
+`plurxd_base::` and `plurxd_media_core::`.
+
+For both transcode targets, use
+`PLURX_LOG=info,plurxd::transcode=debug,plurxd_media_core::transcode=debug`.
+For Raft detail use `PLURX_LOG=info,openraft=debug,hiqlite=debug`.
+
+The default `PLURX_LOG=info` needs no change.
 
 ## Health & metrics
 
@@ -6276,7 +6277,7 @@ the loading overlay a few seconds longer, then playback).
 | Master playlist returns `hls_init_invalid` or `hls_init_unsupported` | The exact published init contradicts the session's codec claim, is incomplete/malformed, or uses a valid layout plurx cannot describe | Treat the session as terminal. Inspect the producer/muxer and init publication; repeated client polling cannot change immutable invalid bytes |
 | Master playlist returns `init_inspection_unavailable` | Storage or inspection capacity prevented a trustworthy bounded read | Retry within the client startup allowance, then inspect storage and node-capacity logs. Unlike an invalid init, this response does not convict the media |
 | A transcode start returns HTTP 503 with `transcode capacity is temporarily unavailable` | The five-second foreground admission window expired before configured **live** hardware/software capacity became available, or the class cannot run in software and every hardware slot is held | Retry after the named work releases. Background ownership no longer produces this: a live start that waits out the window with only background work in the way is admitted over it (since 2026-09-28, [LIVE-TV-SLOTS-BUSY-OVER-BACKGROUND-RCA](streaming/LIVE-TV-SLOTS-BUSY-OVER-BACKGROUND-RCA.md)), so if the sentence says background encoding did not yield the start was speculative, not a viewer's |
-| `plurx_transcode_background_overrun_total{pool}` is rising | A background worker (pre-transcode producer, subtitle backfill, fragment indexing, probes) held an encoder permit through a phase that never looks at the pool, and a live start was admitted over it after the five-second window | Zero is the design. Each increment has a WARN `background work did not yield within the cooperative window; starting the viewer over it` in `plurxd::transcode` naming the pool; the worker to fix is whatever `plurxd::background_jobs` / `plurxd::state` was doing at that second. The viewer (VOD or Live TV) paid five seconds of delay, not a refusal. The take is bounded by live usage: a pool other viewers have spent is still refused with `spent by live sessions` |
+| `plurx_transcode_background_overrun_total{pool}` is rising | A background worker (pre-transcode producer, subtitle backfill, fragment indexing, probes) held an encoder permit through a phase that never looks at the pool, and a live start was admitted over it after the five-second window | Zero is the design. Each increment has a WARN `background work did not yield within the cooperative window; starting the viewer over it` in `plurxd::transcode` naming the pool; check `plurxd::background_jobs` and `plurxd_app::job_manager` at that time. The viewer (VOD or Live TV) paid five seconds of delay, not a refusal. The take is bounded by live usage: a pool other viewers have spent is still refused with `spent by live sessions` |
 | `plurx_sharing_receiver_orphan_total{outcome="stranded"}` rises, or Settings → Sharing → This node lists stranded playback routes | A shared-playback route whose receiver owner crashed (or whose retirement stalled) was taken over by this node's recovery owner but cannot be retired. The reason says why: `source_refused` or `budget_exhausted` (the Source never confirmed End), `unopenable_capsule` (this node lacks the key that sealed it), `dispatch_unknown` or `partial_binding` (no authenticatable End and no no-send proof) | The rows are kept on purpose: nothing deletes a Source obligation without a confirmed End. `GET /api/v1/sharing/status` → `receiver_recovery` lists them per node with a WARN in `plurxd::sharing` naming import and incarnation. A transient Source outage clears on a later look once the claimed lease lapses; a key or dispatch reason needs the node that holds the key, or operator review ([SHARED-LIBRARIES-IMPLEMENTATION](features/SHARED-LIBRARIES-IMPLEMENTATION.md), "B orphaned receiver crash recovery") |
 | `plurx_transcode_output_enqueue_dropped_total{reason}` is rising | A started VOD session could not hand its complete-output preparation to the output-enqueue worker: `queue_full` means the worker is behind, `worker_stopped` means it has exited (normally only at shutdown) | Each increment has an INFO `complete output preparation not handed off` in `plurxd::transcode` naming the file and reason. Nothing is lost: the title's next start offers the same deduplicated job again, so a drop delays the complete output rather than refusing anything. A steady `queue_full` rate means queue publication itself is slow; read the worker's `complete output preparation queued` / `not queued` lines for `waited_ms` and `elapsed_ms` |
 | Live TV answers `encoder_capacity` ("the tuner owner's encoder is busy") | The tuners were free but the owner's video encoder pool refused the transcode this route needs. Distinct from `tuner_capacity`, which lists what holds the tuners | `GET /api/v1/system` → `hw_slots_in_use` / `hw_slots_max` on the owner; a copy route on the same channel (a client that decodes MPEG-2 or HEVC itself) starts without this |

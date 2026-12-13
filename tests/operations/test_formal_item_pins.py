@@ -429,16 +429,16 @@ class ReviewedEscapeTests(unittest.TestCase):
 
     ESCAPES = (
         # A `let lease = match …` block pin left the publisher after it unpinned.
-        ("durable-jobs", "crates/plurxd/src/state.rs", "fn genre_backfill_pass"),
-        ("durable-jobs", "crates/plurxd/src/state.rs", "fn artwork_retry_pass"),
-        ("worker-refinement", "crates/plurxd/src/background_jobs.rs", "fn start"),
+        ("durable-jobs", "crates/plurxd-app/src/job_manager.rs", "fn genre_backfill_pass"),
+        ("durable-jobs", "crates/plurxd-app/src/job_manager.rs", "fn artwork_retry_pass"),
+        ("worker-refinement", "crates/plurxd-admission/src/background_jobs.rs", "fn start"),
         # The claim lives in a same-file function or constant the pinned item reads.
         ("operation-progress", "crates/plurx-core/src/cluster/membership.rs", "fn decide_cluster_job_authority"),
         ("operation-progress", "crates/plurx-core/src/cluster/membership.rs", "fn local_node_is_committed_voter"),
-        ("operation-progress", "crates/plurxd/src/job_lease.rs", "const RELEASE_ATTEMPTS"),
-        ("operation-progress", "crates/plurxd/src/job_lease.rs", "const RELEASE_RETRY_DELAY"),
-        ("worker-refinement", "crates/plurxd/src/job_lease.rs", "const RELEASE_ATTEMPTS"),
-        ("operation-progress", "crates/plurxd/src/job_lease.rs", "fn lease_time_remaining"),
+        ("operation-progress", "crates/plurxd-base/src/job_lease.rs", "const RELEASE_ATTEMPTS"),
+        ("operation-progress", "crates/plurxd-base/src/job_lease.rs", "const RELEASE_RETRY_DELAY"),
+        ("worker-refinement", "crates/plurxd-base/src/job_lease.rs", "const RELEASE_ATTEMPTS"),
+        ("operation-progress", "crates/plurxd-base/src/job_lease.rs", "fn lease_time_remaining"),
         ("operation-progress", "vendor/hiqlite/src/store/state_machine/sqlite/writer.rs", "fn publish_then_send"),
         ("operation-progress", "vendor/hiqlite/src/store/state_machine/sqlite/writer.rs", "fn is_exact_source_layout_guard"),
         ("operation-progress", "vendor/hiqlite/src/store/state_machine/sqlite/writer.rs", "fn source_layout_rollback_result"),
@@ -448,11 +448,11 @@ class ReviewedEscapeTests(unittest.TestCase):
         ("durable-jobs", "crates/plurx-core/src/store/hiqlite_publication.rs", "fn publication_row_id"),
         ("durable-jobs", "crates/plurx-core/src/store/hiqlite_publication.rs", "fn lease_i64"),
         ("operation-progress", "crates/plurx-core/src/store/hiqlite_publication.rs", "fn fence_rejected"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn claim_with_resolution"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn library_candidates"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn settle"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn unix_ms"),
-        ("worker-refinement", "crates/plurxd/src/background_jobs.rs", "fn claim_with_resolution"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn claim_with_resolution"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn library_candidates"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn settle"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn unix_ms"),
+        ("worker-refinement", "crates/plurxd-admission/src/background_jobs.rs", "fn claim_with_resolution"),
         # `may_execute_job` is a provided method of the authority trait.
         ("operation-progress", "crates/plurx-core/src/cluster/coordination.rs", "trait ClusterJobAuthority"),
         ("worker-refinement", "crates/plurx-core/src/cluster/coordination.rs", "trait ClusterJobAuthority"),
@@ -470,7 +470,7 @@ class ReviewedEscapeTests(unittest.TestCase):
         ("durable-jobs", "crates/plurx-core/src/store/background_jobs.rs", "macro_rules! claim_source_holders"),
         ("durable-jobs", "crates/plurx-core/src/store/background_jobs.rs", "macro_rules! claim_maintenance_reader"),
         # Fixtures the conformance tests stand on.
-        ("worker-refinement", "crates/plurxd/src/library_work.rs", "fn spawn_worker"),
+        ("worker-refinement", "crates/plurxd-app/src/library_work.rs", "fn spawn_worker"),
         ("worker-refinement", "crates/plurx-core/tests/store_contract/formal_publication.rs", "fn enqueue_and_claim_library_work"),
     )
 

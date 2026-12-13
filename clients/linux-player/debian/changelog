@@ -1,3 +1,12 @@
+plurx-player (0.5.15-1) stonking; urgency=medium
+
+  * Keep encoded audio on the default output when PipeWire reports
+    metadata changes for individual streams.
+  * Process complete PipeWire monitor updates once so output changes
+    reach the player promptly on larger audio graphs.
+
+ -- Codex <noreply@openai.com>  Sun, 13 Dec 2026 15:29:32 +0000
+
 plurx-player (0.5.14-1) stonking; urgency=medium
 
   * Report decoder capacity separately from the speaker layout so the

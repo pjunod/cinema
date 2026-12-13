@@ -225,13 +225,15 @@ async fn wait_ready(client: &reqwest::Client, daemon: &mut Daemon, port: u16) {
 // requests by path, and can refuse clock probes in its direction only.
 // ---------------------------------------------------------------------------
 
+type PreparationReplies = BTreeMap<(PrepareStage, u16, bool), u64>;
+
 #[derive(Clone)]
 struct ProxyState {
     target: String,
     prefer_worker: bool,
     block_clock: Arc<AtomicBool>,
     hits: Arc<Mutex<HashMap<String, u64>>>,
-    preparation: Arc<Mutex<BTreeMap<(PrepareStage, u16, bool), u64>>>,
+    preparation: Arc<Mutex<PreparationReplies>>,
     signed_whole_planner_offers: Arc<AtomicU64>,
     #[cfg(target_os = "linux")]
     hardware_start: Arc<Mutex<Option<HardwareStartObservation>>>,
@@ -300,7 +302,7 @@ impl PeerProxy {
         self.state.block_clock.store(blocked, Ordering::SeqCst);
     }
 
-    fn preparation_replies(&self) -> BTreeMap<(PrepareStage, u16, bool), u64> {
+    fn preparation_replies(&self) -> PreparationReplies {
         self.state
             .preparation
             .lock()
