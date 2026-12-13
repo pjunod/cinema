@@ -93,6 +93,24 @@ pub(crate) struct StartRow {
     /// from its first-frame report.
     #[serde(default)]
     pub start_kind: Option<String>,
+    /// On a rolling start, from the create's arrival to the first playlist
+    /// the session could serve, when the answering node observed both events.
+    /// Absent for already published output or when publication was unobserved,
+    /// including creates and publications recorded on different nodes.
+    #[serde(default)]
+    pub first_publication_ms: Option<i64>,
+    /// The startup window that first playlist had to fill: `native`, `hlsjs`
+    /// or `mpv`.
+    #[serde(default)]
+    pub startup_policy: Option<String>,
+    /// Media duration and output bytes named by the first playlist.
+    #[serde(default)]
+    pub first_publication_media_ms: Option<i64>,
+    #[serde(default)]
+    pub first_publication_bytes: Option<i64>,
+    /// The producer's speed at that moment, in thousandths of real time.
+    #[serde(default)]
+    pub producer_speed_milli: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -141,6 +159,16 @@ fn row_from_attempt(
     let presented = settled.and_then(|s| s.presented_ms);
     let failure = settled.and_then(|s| s.failure.clone());
     let age_ms = now_ms.saturating_sub(event.at_unix_ms);
+    let elapsed_ms = number("elapsed_ms");
+    let first_publication = session
+        .and_then(|facts| facts.first_publication.as_ref())
+        .and_then(|publication| {
+            let create_ms = i64::try_from(elapsed_ms?).ok()?;
+            let arrived = event.at_unix_ms.saturating_sub(create_ms);
+            let publication_ms = publication.at_unix_ms.checked_sub(arrived)?;
+            (publication_ms >= 0).then_some((publication, publication_ms))
+        });
+    let publication = first_publication.map(|(publication, _)| publication);
     let outcome = if refusal.is_some() {
         "refused"
     } else if presented.is_some() {
@@ -174,7 +202,7 @@ fn row_from_attempt(
             .get("owner_node")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        elapsed_ms: number("elapsed_ms"),
+        elapsed_ms,
         authority_reads: number("authority_reads"),
         local_reads: number("local_reads"),
         mutations: number("mutations"),
@@ -187,6 +215,11 @@ fn row_from_attempt(
         rolling_reason: session.and_then(|s| s.rolling_reason.clone()),
         rolling_detail: session.and_then(|s| s.rolling_detail.clone()),
         start_kind: settled.and_then(|s| s.start_kind.clone()),
+        first_publication_ms: first_publication.map(|(_, ms)| ms),
+        startup_policy: publication.and_then(|p| p.policy.clone()),
+        first_publication_media_ms: publication.and_then(|p| p.media_ms),
+        first_publication_bytes: publication.and_then(|p| p.bytes),
+        producer_speed_milli: publication.and_then(|p| p.speed_milli),
     })
 }
 
@@ -208,6 +241,16 @@ struct SessionFacts {
     encoder: Option<String>,
     rolling_reason: Option<String>,
     rolling_detail: Option<String>,
+    first_publication: Option<FirstPublication>,
+}
+
+/// A rolling session's `rolling_first_publication` row.
+struct FirstPublication {
+    at_unix_ms: i64,
+    policy: Option<String>,
+    media_ms: Option<i64>,
+    bytes: Option<i64>,
+    speed_milli: Option<i64>,
 }
 
 /// The engine writes a session's rows while the create is still running, or
@@ -301,6 +344,7 @@ pub(crate) async fn local_page(
             events: vec![
                 "session_start".to_owned(),
                 crate::transcode::ROLLING_START_EVENT.to_owned(),
+                crate::transcode::ROLLING_FIRST_PUBLICATION_EVENT.to_owned(),
             ],
             since_ms: Some(oldest.saturating_sub(SESSION_ROWS_LEAD_MS)),
             before_ms: Some(newest.saturating_add(SESSION_ROWS_LEAD_MS)),
@@ -321,6 +365,24 @@ pub(crate) async fn local_page(
                 _ => None,
             });
             facts.encoder = facts.encoder.take().or(event.encoder);
+        } else if event.event == crate::transcode::ROLLING_FIRST_PUBLICATION_EVENT {
+            // The store answers newest first. Keep the oldest publication
+            // when reading data from a build that logged producer restarts.
+            let extra = event
+                .extra
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .unwrap_or(Value::Null);
+            facts.first_publication = Some(FirstPublication {
+                at_unix_ms: event.at_unix_ms,
+                policy: event.reason,
+                media_ms: extra.get("media_ms").and_then(Value::as_i64),
+                bytes: extra.get("bytes").and_then(Value::as_i64),
+                speed_milli: event
+                    .speed_recent
+                    .filter(|speed| speed.is_finite() && *speed >= 0.0)
+                    .map(|speed| (speed * 1_000.0).round() as i64),
+            });
         } else {
             facts.rolling_reason = facts.rolling_reason.take().or(event.reason);
             facts.rolling_detail = facts.rolling_detail.take().or(event.detail);
