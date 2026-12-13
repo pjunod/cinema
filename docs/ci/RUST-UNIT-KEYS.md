@@ -1,5 +1,7 @@
 # Rust unit test inputs and reuse
 
+**Status:** open
+
 `Keys.key(crate)` is SHA-256 over `rust-units-key-v1`, the crate name, and the
 sorted `mode input-digest path` lines of its input set, all read from git objects of
 one commit (no checkout). The digest is the Git blob ID except for the shared manifest contribution described below. The input set
