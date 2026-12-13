@@ -122,7 +122,7 @@ pub struct StreamInfo {
 impl Stream {
     /// Record this remux's plan. The first record stands: one registration
     /// is one remux, and its plan does not change while it runs.
-    pub(crate) fn describe(&self, sent: plurx_core::playback::sent_stream::SentStream) {
+    pub fn describe(&self, sent: plurx_core::playback::sent_stream::SentStream) {
         let _ = self.sent_stream.set(sent);
     }
 
