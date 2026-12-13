@@ -61,10 +61,11 @@ for (const source of ["module.exports = {};", 'module["exports"] = {};']) {
     def test_table_rejects_unknown_kind_and_wrong_include_path(self):
         self.node('''
 const wrap=row=>'pub const WEB_ASSETS: &[(&str, WebAsset, &str)] = &[\\n'+row+'\\n];';
-const row='    ("app.css", WebAsset::HeadStyle, include_str!("../web/app.css")),';
+const row='    ("app.css", WebAsset::HeadStyle, include_str!("../../../plurxd/src/web/app.css")),';
 assert.deepEqual(shape.tableRows(wrap(row)),[{file:"app.css",kind:"HeadStyle"}]);
 assert.throws(()=>shape.tableRows(wrap(row.replace("HeadStyle","Other"))));
-assert.throws(()=>shape.tableRows(wrap(row.replace("../web/app.css","../web/other.css"))));
+assert.throws(()=>shape.tableRows(wrap(row.replace("/app.css","/other.css"))));
+assert.throws(()=>shape.tableRows(wrap(row.replace("../../../plurxd/src/web/","../web/"))));
 assert.throws(()=>shape.tableRows(""));
 ''')
 
@@ -78,8 +79,8 @@ for(const text of ["<B>stale<E>","<B>actual<E><B>","<E>actual<B>","actual"])
     def test_actual_asset_shape_refuses_order_link_orphan_and_sidecar_drift(self):
         self.node('''
 const fs=require("node:fs");
-const {shellSource}=require("./tests/web/shell-source.js");
-const shell=shellSource(), rust=fs.readFileSync("crates/plurxd/src/http/web.rs","utf8"), doc=fs.readFileSync("docs/clients/WEB-SHELL-LAYOUT.md","utf8");
+const {shellSource,WEB_MODULE}=require("./tests/web/shell-source.js");
+const shell=shellSource(), rust=fs.readFileSync(WEB_MODULE,"utf8"), doc=fs.readFileSync("docs/clients/WEB-SHELL-LAYOUT.md","utf8");
 shape.assetShape(shell,rust,doc,[]);
 assert.throws(()=>shape.assetShape(shell,rust,doc,["player/orphan.js"]));
 assert.throws(()=>shape.assetShape(shell,rust,doc.replace("../../crates/plurxd/src/web/app.css","wrong.css"),[]));
@@ -104,8 +105,11 @@ assert.throws(()=>shape.domShape({...shell,html:shell.html.replace('id="pbplay"'
             self.assertIn(command, target)
         self.assertNotIn(".test.js", target)
         self.assertNotIn("browser-check", target)
-        # `web-check` depends on `web-unit-check`, which holds the Node lines.
-        full = makefile.split("\nweb-check:", 1)[1].split("## ---- packaging", 1)[0]
+        web_check = makefile.split("\nweb-check:", 1)[1].split("\n\n", 1)[0]
+        dependencies = web_check.splitlines()[0].split("#", 1)[0].split()
+        self.assertIn("web-unit-check", dependencies)
+        web_unit_check = makefile.split("\nweb-unit-check:", 1)[1].split("\n\n", 1)[0]
+        full = web_check + "\n" + web_unit_check
         for retained in ("asset-load.test.js", "player-typedef.test.js", "web-hls-startup-browser-check",
                          "subtitle-readiness-browser-check", "player-input-contract.test.js", "player-dom.test.js"):
             self.assertIn(retained, full)

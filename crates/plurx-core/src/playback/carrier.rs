@@ -100,7 +100,8 @@ pub const CARRIER_TABLE: &[CarrierCell] = &[
     cell(SplitAudioRendition, "ac3", Carried),
     cell(SplitAudioRendition, "eac3", Carried),
     // A prepared TrueHD rendition, admitted only for a receiver that passes
-    // 48 kHz TrueHD through (`AudioClaim::admits_split_truehd`).
+    // 48 kHz TrueHD through or a client that states it decodes the source's
+    // channel count (`AudioClaim::admits_split_truehd`).
     cell(SplitAudioRendition, "truehd", WithSampleEntryClaim("mlpa")),
 ];
 

@@ -10,6 +10,13 @@ from validation import workspace_rust_partitions as release
 
 
 class OfficialWorkspaceRustTests(unittest.TestCase):
+    def test_large_server_library_stays_in_daemon_shards_after_http_extraction(self):
+        for name in release.DAEMON_PARTITIONS:
+            self.assertTrue(release.target_belongs_to("plurxd-http@src/lib.rs", name))
+            self.assertFalse(release.target_belongs_to("plurxd@src/lib.rs", name))
+        self.assertTrue(release.target_belongs_to("plurxd@src/lib.rs", "core"))
+        self.assertFalse(release.target_belongs_to("plurxd-http@src/lib.rs", "core"))
+
     daemon_inventory = sorted(f"daemon::case_{index}" for index in range(30))
     daemon_ignored = {daemon_inventory[0]}
 
@@ -38,7 +45,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
         makefile = (release.workspace.ROOT / "Makefile").read_text()
         recipe = makefile.split("\nci-rust-gate: ", 1)[1].split("\n\n", 1)[0]
         prerequisites, run, restart = recipe.splitlines()
-        self.assertEqual(prerequisites.split("##", 1)[0].split(), list(release.PREREQUISITES))
+        self.assertEqual(prerequisites.split("#", 1)[0].split(), list(release.PREREQUISITES))
         self.assertEqual(run.strip().split()[2:], [*release.workspace.WORKSPACE, "--no-fail-fast"])
         self.assertEqual(restart.strip().split()[1], release.RESTART_CHECK)
 
@@ -123,6 +130,24 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 self.assertEqual(spawn.call_args.args[0],
                                  [executable, "--exact", *cases["outcomes"], "--format=pretty"])
 
+    def test_discovery_and_execution_respect_disabled_binary_harness(self):
+        # Cargo --bins explicitly opts the daemon stub back in despite test=false.
+        workspace = release.workspace
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            metadata = {"packages": [{"id": "daemon", "manifest_path": str(root / "Cargo.toml")}]}
+            library = root / "daemon-0123456789abcdef"
+            library.touch()
+            event = {"reason": "compiler-artifact", "profile": {"test": True},
+                     "package_id": "daemon", "executable": str(library),
+                     "target": {"src_path": str(root / "src/lib.rs"), "kind": ["lib"]}}
+            with patch.object(workspace.subprocess, "run", return_value=Mock(stdout=json.dumps(event))) as run, \
+                    patch.object(workspace.subprocess, "check_output", return_value=json.dumps(metadata)):
+                self.assertEqual(workspace.compiled_targets(), {str(library): "daemon@src/lib.rs"})
+            command = ["cargo", "test", *workspace.WORKSPACE, "--no-fail-fast", "--tests"]
+            self.assertEqual(run.call_args.args[0], [*command, "--no-run", "--message-format=json"])
+            self.assertEqual(workspace.test_command(), command)
+
     def test_all_partitions_use_private_checkout_scratch(self):
         targets = {
             "core": "plurx_core@src/lib.rs",
@@ -143,7 +168,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
             identity = {"run": "123", "sha": "4" * 40}
             commands = []
             test = ["cargo", "test", *release.workspace.WORKSPACE, "--no-fail-fast"]
-            unit = [*test, "--lib", "--bins", "--tests"]
+            unit = [*test, "--tests"]
 
             def run(command, *, env, check, cwd=None):
                 commands.append(command)

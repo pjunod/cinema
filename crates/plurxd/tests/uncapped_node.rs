@@ -165,9 +165,13 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
     // The real custody store needs a durable filesystem, and the job
     // container's /tmp may be tmpfs. Use the checkout's own volume, as the
     // real-daemon contracts in ci.yml do.
-    let workspace =
-        std::fs::canonicalize(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-            .expect("canonical checkout");
+    let workspace = std::fs::canonicalize(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace above crates"),
+    )
+    .expect("canonical checkout");
     let root = tempfile::Builder::new()
         .prefix(".plurx-uncapped.")
         .tempdir_in(workspace)

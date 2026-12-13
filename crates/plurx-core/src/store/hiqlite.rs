@@ -313,6 +313,18 @@ const IDEMPOTENT_WRITE_RETRY_DELAY: Duration =
 const IDEMPOTENT_WRITE_MAX_ATTEMPTS: usize =
     crate::cluster::timing::store::IDEMPOTENT_WRITE_MAX_ATTEMPTS;
 pub(super) const REPLICATED_STORE_TIMEOUT: &str = "replicated store operation timed out";
+
+impl StoreError {
+    /// A replicated call answered [`REPLICATED_STORE_TIMEOUT`]: its bounded
+    /// per-attempt wait for consensus expired, and a write may still have
+    /// committed behind the answer. Callers holding an exact-identity,
+    /// replay-safe write resolve it by replaying under current authority;
+    /// nothing else is commit-unknown (refusals and real database faults stay
+    /// what they are).
+    pub fn is_commit_unknown(&self) -> bool {
+        matches!(self, Self::Database(message) if message == REPLICATED_STORE_TIMEOUT)
+    }
+}
 const AUTH_TOKEN_POLICY_WRITE_SQL: &str = "INSERT INTO settings (key, value, updated_at) \
      SELECT $1, $2, $3 WHERE EXISTS (\
        SELECT 1 FROM cluster_cache_admin_revocation_leases WHERE claim_id = $4) \
@@ -496,6 +508,7 @@ pub struct HiqliteAuthStore {
     watch_fences: Arc<super::watch_fence::WatchWriteFences>,
     pub(super) media_session_projection: Arc<std::sync::atomic::AtomicU8>,
     enhancement_admin_priority_schema: Arc<AtomicBool>,
+    source_service_dispatch: Arc<tokio::sync::OnceCell<bool>>,
     /// Set once this process has seen the committed adaptive attempt tables
     /// (`media_resource_requests`). They are installed by an append-only
     /// migration and never dropped, so a seen table stays installed and
@@ -2564,6 +2577,7 @@ impl HiqliteAuthStore {
         // Last: the lease expand replaces the resource views the managed v7
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
+        store.install_background_job_dispatch(None).await?;
         Ok(store)
     }
 
@@ -2642,6 +2656,7 @@ impl HiqliteAuthStore {
         store
             .verify_compatibility(ClusterCompatibility::CURRENT)
             .await?;
+        store.require_background_job_dispatch().await?;
         Ok(store)
     }
 
@@ -2802,7 +2817,8 @@ impl HiqliteAuthStore {
                     self.install_analysis_history_sweep_schema(admission)
                         .await?;
                     self.install_later_run_indexes(admission).await?;
-                    return self.install_source_leases_schema(admission, false).await;
+                    self.install_source_leases_schema(admission, false).await?;
+                    return self.install_background_job_dispatch(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -5582,6 +5598,69 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn background_job_dispatch_installed(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed dispatch schema must be present before a new writer serves.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "background_job_dispatch_installed",
+                super::background_job_dispatch::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        if !super::background_job_dispatch::installed_hiqlite(&shape)? {
+            return Ok(false);
+        }
+        let rows = self
+            .client()
+            // authority: admission requires the committed migration marker.
+            .query_consistent_map::<CountRow, _>(
+                "background_job_dispatch_installed",
+                super::background_job_dispatch::MARKER_SQL,
+                params!(),
+            )
+            .await?;
+        if !matches!(rows.as_slice(), [row] if row.count == 1) {
+            return Err(StoreError::Migration(
+                "invalid command dispatch marker".into(),
+            ));
+        }
+        Ok(true)
+    }
+
+    async fn require_background_job_dispatch(&self) -> Result<(), StoreError> {
+        if self.background_job_dispatch_installed().await? {
+            return Ok(());
+        }
+        Err(StoreError::Migration(
+            "command dispatch migration has not been committed by a voter".into(),
+        ))
+    }
+
+    async fn install_background_job_dispatch(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.background_job_dispatch_installed().await? {
+            return Ok(());
+        }
+        let statements = super::background_job_dispatch::hiqlite_statements()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.background_job_dispatch_installed().await? {
+            return Ok(());
+        }
+        result?;
+        self.require_background_job_dispatch().await
+    }
+
     async fn delegation_schema_version(&self) -> Result<Option<i64>, StoreError> {
         let rows = self
             .client()
@@ -6243,6 +6322,21 @@ impl HiqliteAuthStore {
                 "source lease schema marker does not match catalogue".into(),
             )),
         }
+    }
+
+    pub(super) async fn source_service_uses_family_commands(&self) -> Result<bool, StoreError> {
+        // Expanded leases still use legacy custody refresh and offline
+        // readmission on the old bus. The contract can only move forward,
+        // and the legacy route remains valid if another voter contracts
+        // after this handle checks.
+        self.source_service_dispatch
+            .get_or_try_init(|| async {
+                self.source_leases_schema_version()
+                    .await
+                    .map(|generation| generation == Some(3))
+            })
+            .await
+            .copied()
     }
 
     async fn install_source_lease_ai_authority(
@@ -8131,6 +8225,7 @@ impl HiqliteAuthStore {
             watch_fences: Arc::new(super::watch_fence::WatchWriteFences::default()),
             media_session_projection: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             enhancement_admin_priority_schema: Arc::new(AtomicBool::new(false)),
+            source_service_dispatch: Arc::new(tokio::sync::OnceCell::new()),
             adaptive_attempt_tables_seen: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "hiqlite-contract-tests")]
             insertion_seam: Default::default(),

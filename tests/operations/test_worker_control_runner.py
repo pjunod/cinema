@@ -210,7 +210,7 @@ class WorkerControlInventoryTests(unittest.TestCase):
     def test_effect_interpreter_binds_the_proof_and_the_ci_selection(self) -> None:
         # The driver in library_work.rs only dispatches; the effect interpreter
         # that drives the shared controller lives in library_work/env.rs.
-        interpreter = "crates/plurxd/src/library_work/env.rs"
+        interpreter = "crates/plurxd-app/src/library_work/env.rs"
         self.assertIn(interpreter, runner.GOVERNED)
         self.assertIn(interpreter, runner.PROOF_INPUTS)
         workflow = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text(encoding="utf-8")
