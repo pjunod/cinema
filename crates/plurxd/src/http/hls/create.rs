@@ -1534,6 +1534,7 @@ pub(crate) fn exact_manual_encode_candidate(
     height: i64,
     hdr10_requested: bool,
 ) -> Option<&plurx_core::playback::candidate::QualityCandidate> {
+    use plurx_core::playback::candidate::CandidateRoute;
     catalog.iter().find(|candidate| {
         candidate.route == CandidateRoute::Encode
             && candidate.decoder_compatible
