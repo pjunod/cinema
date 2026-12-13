@@ -77,7 +77,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Access tokens (personal access tokens, key end dates) check shape and marker: two more.
     // Apply-path indexes check their shape and marker: two more.
     // The terminal history sweep checks its shape and marker: two more.
-    ("hiqlite.rs", 111),
+    // Command family dispatch checks its committed shape and marker: two more.
+    ("hiqlite.rs", 113),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
