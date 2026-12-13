@@ -17,6 +17,17 @@ const channels=[lc("lc-1","Coastline","Beyond the horizon",120),{...lc("lc-2","H
 test("a Library channel play keeps a page stage that Smaller returns to",async()=>{
   const browser=await chromium.launch({headless:true});
   const page=await browser.newPage({viewport:{width:1440,height:1000}});
+  const pendingResolves=new Map();
+  function holdResolve(channelId){
+    let release;
+    const gate=new Promise(resolve=>{release=resolve;});
+    pendingResolves.set(channelId,{gate,release});
+    return ()=>{
+      pendingResolves.delete(channelId);
+      release();
+    };
+  }
+  const releaseHarbourResolve=holdResolve("lc-2");
   const errors=[];page.on("pageerror",e=>errors.push(e.message));
   await page.addInitScript(()=>{localStorage.setItem("plurx_token","fixture");localStorage.setItem("plurx_layout","classic");localStorage.setItem("plurx_watch_player_size","compact");});
   await page.route("http://watch.test/**",async route=>{
@@ -32,6 +43,8 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
     else if(k==="/library-channels/guide")answer=channels.map(row=>row.now);
     else if(/^\/library-channels\/[^/]+\/resolve$/.test(k)){
       const row=channels.find(c=>c.id===k.split("/")[2]);
+      const pending=pendingResolves.get(row.id);
+      if(pending)await pending.gate;
       answer={source:"library",channel_id:row.id,definition_revision:1,generation_id:"g1",occurrence:{cycle:1,ordinal:1},
         server_now_ms:Date.now(),starts_at_ms:row.now.starts_at_ms,ends_at_ms:row.now.ends_at_ms,item_id:row.now.item_id,
         file_id:row.now.file_id,position_ms:60000,capabilities:{join_schedule:true,watch_from_start:true,seek_while_following:false,record:false}};
@@ -112,17 +125,52 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
     s=await state();
     assert.equal(s.stage,false,"closing gives the page its space back");
 
-    // Tune in, then another channel: the same stage, not a collapse and remount.
-    await page.evaluate(()=>{libraryChannelTune("lc-1");});
-    await page.waitForFunction(()=>WATCH?.channel?.following&&document.getElementById("lc-stage"));
+    // Start the re-tune before the first tune's playback promise returns.
+    await page.evaluate(()=>{
+      const originalPlay=play;
+      const firstPlayGate=new Promise(resolve=>{window.releaseFirstChannelPlay=resolve;});
+      play=(...args)=>{
+        play=originalPlay;
+        return originalPlay(...args).then(async result=>{
+          window.firstChannelPlayWaiting=true;
+          await firstPlayGate;
+          return result;
+        });
+      };
+      libraryChannelTune("lc-1").finally(()=>{window.firstChannelTuneReturned=true;});
+    });
+    await page.waitForFunction(()=>window.firstChannelPlayWaiting&&WATCH?.channel?.following&&document.getElementById("lc-stage"));
     const stageBefore=await page.evaluateHandle(()=>document.getElementById("lc-stage"));
     s=await state();
     assert.deepEqual([s.mode,s.full],["slot",false],"Tune in plays in the page stage");
+    const harbourRequested=page.waitForRequest(request=>
+      new URL(request.url()).pathname==="/api/v1/library-channels/lc-2/resolve");
     await page.evaluate(()=>{libraryChannelTune("lc-2");});
+    await harbourRequested;
+    await page.evaluate(()=>window.releaseFirstChannelPlay());
+    await page.waitForFunction(()=>window.firstChannelTuneReturned);
+    s=await state();
+    assert.ok(s.open&&s.slotInStage,"the earlier tune keeps playing while the current re-tune resolves");
+    releaseHarbourResolve();
     await page.waitForFunction(()=>WATCH?.channel?.name==="Harbour");
     assert.equal(await page.evaluate(before=>before===document.getElementById("lc-stage"),stageBefore),true,
       "a re-tune keeps the same stage node");
     assert.equal((await state()).mode,"slot","and the new tune is in it");
+
+    // Choosing From start after a Tune in request must keep the personal play.
+    const releaseCoastlineResolve=holdResolve("lc-1");
+    const coastlineRequested=page.waitForRequest(request=>
+      new URL(request.url()).pathname==="/api/v1/library-channels/lc-1/resolve");
+    await page.evaluate(()=>{
+      libraryChannelTune("lc-1").finally(()=>{window.overlappedTuneReturned=true;});
+    });
+    await coastlineRequested;
+    await page.evaluate(()=>libraryChannelWatchProgramme("lc-2",121,21));
+    await page.waitForFunction(()=>WATCH?.channel?.name==="Harbour"&&!WATCH.channel.following);
+    releaseCoastlineResolve();
+    await page.waitForFunction(()=>window.overlappedTuneReturned);
+    assert.deepEqual(await page.evaluate(()=>[WATCH?.channel?.name,WATCH?.channel?.following]),
+      ["Harbour",false],"the late tune cannot replace personal playback");
 
     // A reopen of the same file with an item page still remembered from an
     // earlier visit must not turn the channel play into an item play.
@@ -161,5 +209,8 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
     assert.deepEqual([s.mode,s.larger],["full",null],"a slotless play does not offer Smaller");
     await page.evaluate(()=>closePlayer());
     assert.deepEqual(errors,[],"no page errors");
-  }finally{await browser.close();}
+  }finally{
+    for(const {release} of pendingResolves.values())release();
+    await browser.close();
+  }
 });
