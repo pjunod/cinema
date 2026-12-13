@@ -33749,7 +33749,7 @@ async fn replaceable_cache_touch_burst_has_one_physical_write_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clustered_promotion_requires_the_exact_claim_and_rolls_back_on_token_failure() {
     let _case = HIQLITE_CASE.lock().await;
-    let cluster = ContractCluster::start().await;
+    let (cluster, store) = open_empty_backend_contract_store().await;
     let client = Client::remote(
         cluster.addresses.clone(),
         true,
@@ -33760,11 +33760,6 @@ async fn clustered_promotion_requires_the_exact_claim_and_rolls_back_on_token_fa
     )
     .await
     .expect("connect promotion contract client");
-    let store = open_contract_hiqlite_store(&cluster).await;
-    store
-        .validation_reset_contract_state()
-        .await
-        .expect("reset promotion contract state");
     client
         .execute(
             "CREATE TABLE cluster_cache_admin_revocation_leases (\
