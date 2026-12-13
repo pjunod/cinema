@@ -627,6 +627,7 @@ function handlePlaybackTransportEvent(v,p,event){
   }else if(event==="play"){
     const record=playbackTransportEvents(v).play.shift();
     if(record){logPlaybackTransportRecord(record,true,v);return;}
+    if(p.mediaAttachment?.naturalEndMs!=null) return;
     const observed=playbackTransportRecord(v,p,"play","native_unknown","unmatched_media_event");
     const presented=p.transportPresentation;
     const presenting=!!p.mediaAttachment&&presented?.attachment===p.mediaAttachment&&presented.element===v
