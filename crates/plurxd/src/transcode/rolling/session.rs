@@ -254,6 +254,9 @@ pub(super) struct Session {
     /// copy delivery and GPU graphs, which do not consume this CPU-chain fact.
     pub(super) tone_map_peak_nits: Option<u32>,
     pub(super) tone_map_peak_source: Option<&'static str>,
+    /// HDR input delivered as SDR on whatever graph runs; see
+    /// `SessionInfo::tone_mapped`.
+    pub(super) tone_mapped: bool,
     /// The encoder actually running *now*. Mutable because the
     /// hardware->software fallback replaces the process inside one session,
     /// and an activity page still naming the hardware encoder after that is
@@ -2215,11 +2218,7 @@ impl Session {
             crate::playback_control::ControlStateError,
         >,
     > {
-        let metadata_bytes = request
-            .session_id
-            .len()
-            .checked_add(self.item_title.capacity())
-            .and_then(|bytes| bytes.checked_add(self.user_name.capacity()));
+        let metadata_bytes = self.live_metadata_bytes(request.session_id, self.placed_by.get());
         let outcome = match self
             .control
             .control_before_with_consumer(
@@ -3187,12 +3186,46 @@ pub(super) async fn delivery_wedge_signature(session: &Session) -> bool {
 }
 
 impl Session {
+    fn live_identity_reason(&self) -> Option<&'static str> {
+        matches!(
+            self.kind,
+            SessionKind::Copy {
+                convert_dolby_vision: true,
+                ..
+            }
+        )
+        .then_some("Live copy uses the v1 identity converter")
+    }
+
+    // The Live reply owns both the legacy reason and the report's reason.
+    // Project the strings from borrowed sources before actor admission.
+    pub(super) fn live_metadata_bytes(
+        &self,
+        id: &str,
+        placed_by: Option<&String>,
+    ) -> Option<usize> {
+        let predecessor = self
+            .takeover
+            .as_ref()
+            .and_then(|t| t.predecessor_node_id.as_ref());
+        id.len()
+            .checked_add(self.item_title.capacity())?
+            .checked_add(self.user_name.capacity())?
+            .checked_add(placed_by.map_or(0, String::len))?
+            .checked_add(predecessor.map_or(0, String::len))?
+            .checked_add(
+                self.live_identity_reason()
+                    .map_or(0, str::len)
+                    .checked_mul(2)?,
+            )
+    }
+
     /// How this session reached this node. A takeover outranks the remote
     /// START that created it: the successor exists because the original
     /// owner stopped answering, which is the fact the page must say.
-    pub(super) fn placement(&self) -> SessionPlacement {
+    pub(super) fn placement(&self, placed_by: Option<&String>) -> SessionPlacement {
         SessionPlacement {
-            placed_by_node_id: self.placed_by.get().cloned(),
+            placed_by_node_id: placed_by.cloned(),
             taken_over_from: self
                 .takeover
                 .as_ref()
@@ -3452,31 +3485,25 @@ pub(super) async fn session_info_owned(
     } else {
         "waiting"
     };
-    let dv_refit_identity_reason = matches!(
-        &s.kind,
-        SessionKind::Copy {
-            convert_dolby_vision: true,
-            ..
-        }
-    )
-    .then(|| "Live copy uses the v1 identity converter".to_owned());
+    // Pin the OnceLock observation across the encoder await. A remote START
+    // racing admission may add placement, so validate before cloning anything.
+    let placed_by = s.placed_by.get();
     #[cfg(target_os = "linux")]
     if let Some(allocation) = allocation.as_ref() {
         let bytes = std::mem::size_of::<SessionInfo>()
             .checked_add(moved_result_bytes)
-            .and_then(|value| value.checked_add(id.len()))
-            .and_then(|value| value.checked_add(s.item_title.capacity()))
-            .and_then(|value| value.checked_add(s.user_name.capacity()))
+            .and_then(|value| value.checked_add(s.live_metadata_bytes(id, placed_by)?))
             .and_then(|value| {
                 value.checked_add(lease.as_deref().map_or(Some(0), |lease| {
                     lease.producer_control.requested_heap_bytes()
                 })?)
             })
-            .expect("immutable preflight status layout");
+            .ok_or(crate::playback_control::ControlStateError::Unavailable)?;
         allocation
             .validate_actual(bytes)
-            .expect("accepted snapshot status exceeded pre-adoption consumer credit");
+            .map_err(|_| crate::playback_control::ControlStateError::Unavailable)?;
     }
+    let dv_refit_identity_reason = s.live_identity_reason().map(str::to_owned);
     let status = SessionInfo {
         dolby_vision_refit: dv_refit_identity_reason
             .clone()
@@ -3494,6 +3521,7 @@ pub(super) async fn session_info_owned(
         encoder: *s.encoder_label.lock().await,
         tone_map_peak_nits: s.tone_map_peak_nits,
         tone_map_peak_source: s.tone_map_peak_source,
+        tone_mapped: s.tone_mapped,
         started_unix: s.started_unix,
         idle_seconds,
         last_request: last_request_kind,
@@ -3618,7 +3646,7 @@ pub(super) async fn session_info_owned(
         readrate: s.readrate,
         suspended,
         suspend_count: s.suspend_count.load(Relaxed),
-        placement: s.placement(),
+        placement: s.placement(placed_by),
     };
     #[cfg(target_os = "linux")]
     if let Some(allocation) = allocation.as_ref() {
@@ -3649,6 +3677,7 @@ pub(super) fn vod_delivery_session_info(info: crate::vodserve::VodDeliveryInfo) 
         encoder: "vod",
         tone_map_peak_nits: None,
         tone_map_peak_source: None,
+        tone_mapped: info.tone_mapped,
         started_unix: info.started_unix,
         idle_seconds: info.idle_seconds,
         last_request: "vod",
@@ -3769,6 +3798,7 @@ mod activity_vod_tests {
             user_name: "viewer".into(),
             client: None,
             target_height: 720,
+            tone_mapped: false,
             started_unix: 1,
             idle_seconds: 0,
             delivered_bytes: 0,

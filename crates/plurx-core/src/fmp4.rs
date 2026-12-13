@@ -7331,54 +7331,6 @@ pub struct Segmenter {
     retain_hevc_parameter_sets: bool,
 }
 
-/// Size the output from the sample inventory, not the compact input moofs.
-/// One trun per track expands duration, size and flags for every sample. A
-/// single composition offset adds a fourth column to the entire merged run.
-/// HEVC parameter-set removal can only shrink this bound.
-fn copy_output_bound(
-    init: &Init,
-    pending: &[Fragment],
-    next: &Fragment,
-) -> Result<usize, Fmp4Error> {
-    let overflow = || Fmp4Error::Unsupported("copy output size overflows".into());
-    let fragments = pending.iter().chain(std::iter::once(next));
-    for fragment in fragments.clone() {
-        if fragment
-            .tracks
-            .iter()
-            .any(|t| init.track(t.track_id).is_none())
-        {
-            return malformed("copy fragment names an unknown track");
-        }
-    }
-    let mut bytes = STYP.len() + 24 + 8; // moof with mfhd, then mdat header
-    for track in &init.tracks {
-        let mut count = 0usize;
-        let mut offsets = false;
-        for tf in fragments.clone().filter_map(|f| f.track(track.id)) {
-            for run in &tf.runs {
-                count = count.checked_add(run.samples.len()).ok_or_else(overflow)?;
-                for sample in &run.samples {
-                    bytes = bytes
-                        .checked_add(sample.size as usize)
-                        .ok_or_else(overflow)?;
-                    offsets |= sample.cto != 0;
-                }
-            }
-        }
-        if count != 0 {
-            let records = count
-                .checked_mul(if offsets { 16 } else { 12 })
-                .ok_or_else(overflow)?;
-            bytes = bytes
-                .checked_add(SIDX_BYTES + 64)
-                .and_then(|n| n.checked_add(records))
-                .ok_or_else(overflow)?;
-        }
-    }
-    Ok(bytes)
-}
-
 impl Segmenter {
     pub fn new(init: Init, policy: CutPolicy) -> Segmenter {
         let video_timescale = init.video().map(|v| v.timescale).unwrap_or(0).max(1);
@@ -7592,17 +7544,17 @@ impl Segmenter {
                         .checked_add(fragment.len())
                         .is_none_or(|bytes| bytes > max_bytes)
             };
-            // Pending input can hold the segment plus a lookahead fragment.
-            // The sink, however, admits only one serialized segment. Cut
-            // before the incoming GOP would overrun either reservation.
-            let output_fits = |pending: &[Fragment]| {
-                copy_output_bound(&self.init, pending, &fragment).map(|bytes| bytes <= output_limit)
+            // Pending memory includes one extra reader unit. The writer
+            // has a separate hard limit, even before the cut floor.
+            let output_full = |pending: &[Fragment]| {
+                merge_budget::copy_output_bytes(pending, &fragment, &self.init)
+                    .map(|bytes| bytes > output_limit)
             };
-            if exceeds(self.pending.len(), self.pending_bytes) || !output_fits(&self.pending)? {
+            if exceeds(self.pending.len(), self.pending_bytes) || output_full(&self.pending)? {
                 if self.pending.is_empty()
                     || self.boundaries.is_some()
                     || exceeds(0, 0)
-                    || !output_fits(&[])?
+                    || output_full(&[])?
                 {
                     return Err(Fmp4Error::Unsupported(
                         "copy exceeds admitted pending or output reservation".into(),

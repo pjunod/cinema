@@ -2917,11 +2917,34 @@ fn copy_output_budget_includes_expanded_audio_sample_records() {
     let first = shared_audio_fragment(0, 1200, None);
     let mut next = shared_audio_fragment(1200, 1200, None);
     let base = STYP.len() + 24 + 8 + SIDX_BYTES + 64;
-    let size = copy_output_bound(&init, std::slice::from_ref(&first), &next).unwrap();
+    let size = merge_budget::copy_output_bytes(std::slice::from_ref(&first), &next, &init).unwrap();
     assert_eq!(size, base + 2400 * (4 + 12));
     next.tracks[0].runs[0].samples[0].cto = 1;
-    let expanded = copy_output_bound(&init, &[first], &next).unwrap();
+    let expanded = merge_budget::copy_output_bytes(&[first], &next, &init).unwrap();
     assert_eq!(expanded, size + 2400 * 4);
+}
+
+#[test]
+fn rolling_copy_cuts_before_merged_output_exceeds_writer_credit() {
+    let (init, fragments, _) = read_all(&pipe("open-gop"));
+    let timescale = init.video().expect("video").timescale;
+    let pair = &fragments[..2];
+    let limit = merge(pair, &init, 1).unwrap().bytes.len() - 1;
+    let policy = CutPolicy::new(600, 600, limit, 600, timescale);
+    let mut copy =
+        Segmenter::new_copy_bounded(init, policy, Vec::with_capacity(8), limit * 2, limit)
+            .expect("pending memory permits both fragments");
+    let mut input = fragments.into_iter();
+    assert!(copy.push(input.next().unwrap()).unwrap().is_none());
+    let first = copy
+        .push(input.next().unwrap())
+        .unwrap()
+        .expect("cut before overflow");
+    let last = copy.finish().unwrap();
+    assert_eq!(last.len(), 1, "keep the incoming fragment");
+    assert!(first.segment.bytes.len() <= limit);
+    assert!(last[0].segment.bytes.len() <= limit);
+    assert_eq!(copy.counts().fragments, 2);
 }
 
 #[test]

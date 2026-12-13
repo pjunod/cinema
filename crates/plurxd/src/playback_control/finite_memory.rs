@@ -746,6 +746,7 @@ impl crate::transcode::SessionInfo {
             encoder: _,
             tone_map_peak_nits: _,
             tone_map_peak_source: _,
+            tone_mapped: _,
             started_unix: _,
             idle_seconds: _,
             last_request: _,

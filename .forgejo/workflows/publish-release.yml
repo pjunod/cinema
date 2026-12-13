@@ -345,6 +345,10 @@ jobs:
           for name in linux-dolby-package.json system-elf-sha256.txt shipping-system-elf-sha256.txt; do
             docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/$name" "$audit_dir/provenance/$name"
           done
+          if python3 -c 'import json, sys; sys.exit("ffmpeg_planning_elf_sha256" not in json.load(sys.stdin))' \
+            < "$audit_dir/provenance/linux-dolby-package.json"; then
+            docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/ffmpeg-planning-elf.json" "$audit_dir/provenance/"
+          fi
           while read -r key filename; do
             if python3 -c 'import json, sys; sys.exit(sys.argv[1] not in json.load(sys.stdin)["source"])' "$key" \
               < "$audit_dir/provenance/linux-dolby-package.json"; then
@@ -358,6 +362,7 @@ jobs:
           dovi_split_patch_sha256 0004-backport-dovi-split-bitstream-filter.patch
           dovi_split_patch_sha256 0005-check-length-of-split-NAL-units.patch
           dovi_split_patch_sha256 0006-use-upstream-HEVC-configuration-packet-side-data.patch
+          dovi_feature_flags_patch_sha256 0007-preserve-dovi-feature-flags.patch
           PATCHES
           python3 trusted-packaging/scripts/build-linux-dolby-ffmpeg --step verify-shipping \
             --root "$audit_dir" --output "$audit_dir"

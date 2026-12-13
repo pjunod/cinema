@@ -111,11 +111,22 @@ impl StreamFormat {
     }
 }
 
+/// Whether this rendition's picture is tone-mapped (HDR input, SDR output),
+/// on any pipeline. Copy renditions never are.
+pub(super) fn tone_mapped(rendition: &Rendition) -> bool {
+    rendition
+        .recipe
+        .encoding
+        .as_ref()
+        .is_some_and(|encoding| encoding.plan.tone_maps_to_sdr())
+}
+
+/// The explicit peak a tone-mapped rendition's graph was given, when its
+/// graph takes one (zscale, CUDA, OpenCL, Metal). Optional detail beside
+/// [`tone_mapped`].
 pub(super) fn tone_map_peak(rendition: &Rendition) -> Option<(u32, &'static str)> {
     let plan = &rendition.recipe.encoding.as_ref()?.plan;
-    if !plan.input_is_hdr()
-        || plan.output_contract().output_grade() != plurx_core::transcode::OutputGrade::Sdr
-    {
+    if !plan.tone_maps_to_sdr() {
         return None;
     }
     let options = plan.options();

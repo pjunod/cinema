@@ -1448,10 +1448,18 @@ jobs:
         with:
           lane: cluster-wal
       - name: Run exact Hiqlite and WAL recovery regressions
+        shell: bash
         env:
           RETAIN_WAL_UNITS: ${{ needs.scope.outputs.retain_wal_units }}
           PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
         run: |
+          set -euo pipefail
+          # The runner workspace has its own disk reserve. Putting SQLite
+          # fixtures here avoids an exhausted root-volume /tmp.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          wal_scratch="$(mktemp -d -- "$workspace/.plurx-cluster-wal.XXXXXXXX")"
+          export TMPDIR="$wal_scratch"
+          trap 'rm -rf --one-file-system -- "$wal_scratch"' EXIT
           if [ "$RETAIN_WAL_UNITS" = true ]; then
             python3 -m validation.qualification_unit_continuation --compile-units wal
           else
@@ -1480,8 +1488,9 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Allow activation and all serial activity cases to finish on a cold runner.
-    timeout-minutes: 45
+    # A cold compile and activation took over 22 minutes in run 14564,
+    # before the 13 serial activity cases began.
+    timeout-minutes: 75
     env:
       CARGO_BUILD_JOBS: "1"
       # The pinned CI image has the static parser required for held-source planning.
