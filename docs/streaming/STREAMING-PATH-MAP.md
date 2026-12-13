@@ -138,8 +138,52 @@ Ordered by measured cost.
    transport, so they take `NativePresentationWindow` (3 x 16 s). This is the 21 s Apple TV
    SDR start. It is the designed admission rule (A1-N, added because Safari stalled on a
    shorter window), so the window itself should not be shortened; the defect is that first
-   plays reach it at all. Not yet separated: how much of the 21 s is the producer taking
-   that long to make 48 s of media. That needs a time-to-first-publication reading.
+   plays reach it at all.
+
+   The window is about nine of those 21 seconds. A controlled reading on 2026-12-10 timed
+   cold starts of unindexed 1080p SDR titles (H.264 and HEVC) from the create request to
+   the first media playlist with a segment. Each title was started once, so no start could
+   reuse another's output:
+
+   | Policy | Starts | Create answered | First playlist, median (range) | Media in it |
+   |---|---|---|---|---|
+   | hls.js (16 s) | 4 | 2.0 s | 4.7 s (3.0-7.4) | 20-26 s |
+   | Native (48 s) | 5 | 1.8 s | 9.0 s (5.8-12.9) | 50-56 s |
+
+   Production is burst, not paced: 50 s of media existed within 4-10 s of the create
+   answering. So on a native client the server owns about 9 s, of which the wider window
+   is about 4 s and the rest is common to both policies (a create of about 2 s, then the
+   first segments). A separate matched sample of 55 cold rolling Apple TV starts had
+   a median of 17.2 s to first frame and 0.9 s in the create request. The 15.6 s median
+   paired difference spans work outside the create request, including the first
+   playlist and client startup. A second start from retained output published in
+   about one second. New rolling sessions record the interval to the first playlist
+   (`first_publication_ms`), the startup window, and the playlist's media duration
+   and output bytes when one node recorded both the create and the publication.
+   The benchmark reports how many rolling starts have an observed first playlist
+   and how many of those also have a usable first-frame duration. Creates and
+   publications recorded on different nodes do not enter the paired sample.
+
+   **A source read below 1.6 times its bitrate cannot start on a native client at all.**
+   A sixth native start, a 69 Mbit/s 4K HDR title, failed: the producer had 15 s of media
+   after 24 s (about 6 MB/s read), and the 30 s producer startup budget
+   (`PRODUCER_STARTUP_BUDGET`, crates/plurxd/src/playback_control.rs:100) retired the
+   session with `StartupDeadline` before the 48 s window could fill. 48 s of media in 30 s
+   needs the source at 1.6 times real time, so the window and the budget together refuse
+   any title its storage cannot deliver that fast. The same start on the 16 s window
+   would have published.
+
+   **One library mount is that slow for every title on it.** The server's own storage
+   probe (`POST /api/v1/system/storage?sustained=5`), run on three nodes on 2026-12-10,
+   read one shared mount at a sustained median of 52-74 Mbit/s (317 ms median seek on the
+   node that holds the disk) against 330 and about 2,150 Mbit/s for its two neighbours.
+   At that rate a native start of an 8 Mbit/s title takes about 8 s to fill its window and
+   anything over about 40 Mbit/s fails. Four Dolby Vision title scans, one per node, were
+   reading full 4K files at the time; whether they or the device are the cause is not
+   settled, because host access to the node was refused while it ran CI jobs. Nothing
+   in the start path reads the probe (`storage.ran` was false on every node), and
+   the scan on the node that served the failed start ran straight through it.
+
 2. **The index does not exist for most of the library at first play.** 58 of the titles
    started in the window were served only or first by the rolling writer. Plan lanes A1
    (first play produces the index) and C1/C3 (queue coverage) are still open.

@@ -39,7 +39,7 @@ ENV PLURX_BUILD_REF=${PLURX_BUILD_REF}
 ARG PLURX_BUILD_SHA=""
 ENV PLURX_BUILD_SHA=${PLURX_BUILD_SHA}
 # The commit's committer time, so two builds of one commit stamp the same
-# `built_at` into plurxd (crates/plurxd/build_support/source_date.rs) and
+# `built_at` into plurxd (crates/plurxd-version/build_support/source_date.rs) and
 # BuildKit writes the same image timestamps. Every caller derives it:
 #   docker build --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
 # Left unset, build.rs falls back to the compile clock, because this context
@@ -137,6 +137,12 @@ RUN cc -std=c11 -O2 -Wall -Wextra -Werror -I/opt/dv-dependencies/include \
 RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
         /build-inputs/dv_processing/controls/test_scan_segment_endpoint.py \
         --scanner /opt/dv-bundle/bin/scan_title
+# The F+ statistics pass classes an access unit without its enhancement-layer
+# picture as a pairing refusal (exit 4), not a generic decode failure. Its
+# --refit-stats mode decodes in software, so CPU only.
+RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
+        /build-inputs/dv_processing/controls/test_refit_pairing_exit.py \
+        --helper /opt/dv-bundle/bin/segment_decode_render
 # The base reconstruction control drives the production base renderer, which
 # needs a Vulkan device. This stage has the compiler and headers but no
 # Vulkan driver, so it only compiles the control, with the helper's own

@@ -147,6 +147,18 @@ class CiCacheContractCase(unittest.TestCase):
         ):
             self.assertIn(f"lane: {lane}", workflow)
 
+    def test_host_workspace_coverage_sets_up_rust_before_cargo_cache(self):
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
+        job = workflow.split("\n  rust_coverage:\n", 1)[1].split(
+            "\n  rust_coverage_report:\n", 1
+        )[0]
+        self.assertRegex(
+            job,
+            r"(?s)uses: https://github\.com/dtolnay/rust-toolchain@[0-9a-f]{40}"
+            r"[^\n]*\n.*?uses: \./\.github/actions/cargo-cache\n"
+            r"        with:\n          lane: coverage\n",
+        )
+
     def test_cache_pruner_is_bounded_to_the_runner_tool_cache(self):
         script = ROOT / "scripts/ci-cache-prune"
         subprocess.run(["bash", "-n", str(script)], check=True)

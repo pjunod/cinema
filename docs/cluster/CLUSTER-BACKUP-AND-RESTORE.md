@@ -178,7 +178,7 @@ operator has a confusing failure instead of a restore.
 
 ### 2.5 Leader-singleton jobs and metrics
 
-`acquire_cluster_job` ([job_lease.rs:261-290](../../crates/plurxd/src/job_lease.rs))
+`acquire_cluster_job` ([job_lease.rs:261-290](../../crates/plurxd-base/src/job_lease.rs))
 gates on `may_run_cluster_jobs` (a learner never wins) and takes a 90 s lease
 renewed every 30 s. Every cluster-wide resource is enumerated in
 `CLUSTER_SINGLETON_RESOURCES` ([state.rs:10282-10288](../../crates/plurxd/src/state.rs));

@@ -234,13 +234,15 @@ already had 1.97.1 installed. The repository's
 extraction; check it rather than trusting the shell path. A version-specific
 lint disagreement is exactly what this loop exists to catch.
 
-For a `plurxd` change, run the package loop that proved the method:
+Run these checks for each package you changed. The example targets the daemon.
+For HLS handlers, substitute `plurxd-http` for `plurxd`. For session routing,
+check both `plurxd-media-core` and `plurxd-http`.
 
 ```bash
 cargo fmt --all
 cargo check -p plurxd --all-targets
 cargo clippy -p plurxd --all-targets -- -D warnings
-cargo test -p plurxd --bin plurxd
+cargo test -p plurxd --lib
 ```
 
 Add the smallest focused regression for the changed behavior; these commands

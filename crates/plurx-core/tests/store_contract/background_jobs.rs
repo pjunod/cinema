@@ -5053,7 +5053,7 @@ async fn background_subtitles_source_changes_cancel_selected_candidates() {
 // with their published triggers and remove the newer extension's claim.
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn pre_v63_retention_rewind(client: &hiqlite::Client) -> Vec<(String, hiqlite::Params)> {
-    let mut rewind = Vec::new();
+    let mut rewind = super::replicated_dispatch_drops(client).await;
     if let Some(lease_rewind) = super::replicated_source_lease_rewind(client).await {
         // The exact lease catalogue check covers the overlaid custody-retention
         // definitions. The same transaction restores their frozen v1 shape.
