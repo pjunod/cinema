@@ -160,7 +160,7 @@ A renewal proposed just before a stall of length B commits at B; the
 assessment's point stands that "when every session fences" depends on when
 each session's last renewal committed, so the exposure is a distribution over
 B, not a step at 8 s. The cluster-job lease is 90 s with a 30 s heartbeat
-([job_lease.rs:37-38](../../crates/plurxd/src/job_lease.rs)) and is not at
+([job_lease.rs:37-38](../../crates/plurxd-base/src/job_lease.rs)) and is not at
 risk from any build under a minute.
 
 ## 3. Change

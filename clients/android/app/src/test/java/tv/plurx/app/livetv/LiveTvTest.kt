@@ -139,7 +139,9 @@ class LiveTvTest {
     @Test fun liveEnvelopeCarriesTheSinkFactsAndBothHevcContainers() {
         val caps = Net.json.decodeFromString<tv.plurx.app.data.DeviceCaps>("""{
             "v":2,"client":{"kind":"android","build":"test","ua":"fixture"},
-            "video":[{"codec":"hevc","profiles":["main10"],"present":["sdr"]},{"codec":"mpeg2video","present":["sdr"]}],
+            "video":[{"codec":"hevc","profiles":["main10"],"present":["sdr"]},{"codec":"mpeg2video","present":["sdr"]},
+                     {"codec":"h264","profiles":["constrainedhigh"],"present":["sdr"],"max_width":1920,
+                      "max_height":1080,"max_frame_rate":{"numerator":30000,"denominator":1001}}],
             "audio":["aac","ac3"],"containers":["ts"],"transports":["hls"],
             "display":{"hdr":false,"dolby_vision":false}
         }""")
@@ -147,6 +149,10 @@ class LiveTvTest {
             caps, sink = tv.plurx.app.data.LiveSinkFacts(deinterlaces = true, aacChannels = 6),
         )
         assertTrue(television.video_limits.all { it.interlaced })
+        assertEquals(
+            LiveTvVideoLimit("h264", "constrainedhigh", 1920, 1080, LiveTvRational(30000, 1001), true),
+            television.video_limits.single { it.codec == "h264" },
+        )
         assertEquals(6, television.audio_limits.single { it.codec == "aac" }.max_channels)
         assertEquals(8, television.audio_limits.single { it.codec == "ac3" }.max_channels)
         assertTrue(television.hls_formats.contains(LiveTvHlsFormat("fmp4", "hevc", "ac3")))

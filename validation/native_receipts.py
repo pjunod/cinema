@@ -137,10 +137,16 @@ BUILD_SPECS = {
     # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
     # native recipe changes.
     # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
+    # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+    # library (`-p plurxd --lib`); no native recipe changes.
+    # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+    # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
+    # HTTP extraction changes only the package for 64 cluster-wal-check tests.
+    # Only build stamp comments changed in the Makefile.
     # Playback info adds its page-model Node test to web-unit-check and the
     # separate playback-info-browser-check target, whose fixture lives in a
     # private mktemp directory; no native recipe changes.
-    'Makefile': '31e1bd1ffa55e76ea7a1a5a271ff5856d8f4a551254992567a3d8b917caaf9d7',
+    'Makefile': 'c0fb59cb69019767f81c50da70ac71f4491ee9ac77c1dacfa2eb437e9938e358',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

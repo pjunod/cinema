@@ -50,10 +50,16 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # rewords its comment; no web command changes.
 # PR #2328 adds the Activity gap-fix Node test to web-unit-check.
 # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
+# The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+# library (`-p plurxd --lib` for `-p plurxd --bin plurxd`); no web command changes.
+# The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+# cluster-wal-check at `-p plurxd-cluster --lib`; no web command changes.
+# HTTP extraction changes only the package for 64 cluster-wal-check tests.
+# Only build stamp comments changed in the Makefile.
 # Playback info adds its page-model Node test to web-unit-check and the
 # separate playback-info-browser-check target, whose fixture lives in a
 # private mktemp directory.
-MAKEFILE_SHA256 = '31e1bd1ffa55e76ea7a1a5a271ff5856d8f4a551254992567a3d8b917caaf9d7'
+MAKEFILE_SHA256 = 'c0fb59cb69019767f81c50da70ac71f4491ee9ac77c1dacfa2eb437e9938e358'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

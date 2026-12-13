@@ -546,6 +546,10 @@ pub(crate) const SETTINGS_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
     // `subtitle_managed_config_write` (subtitle_managed_schema.sql):
     // `WHEN NEW.operation='subtitle_managed_config'`.
     ("background_job_commands", Some("'subtitle_managed_config'")),
+    (
+        "background_job_subtitle_commands",
+        Some("'subtitle_managed_config'"),
+    ),
 ];
 
 /// Whether a replicated statement may write `settings`: directly, or by
@@ -569,6 +573,11 @@ pub(crate) const FILES_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
     // `dv_title_jobs_bind` (dv_title_jobs.sql):
     // `WHEN NEW.operation='bind_dv_title'`.
     ("background_job_commands", Some("'bind_dv_title'")),
+    (
+        "background_job_dv_title_commands",
+        Some("'publish_dv_title'"),
+    ),
+    ("background_job_dv_title_commands", Some("'bind_dv_title'")),
 ];
 
 /// Tables whose deletes reach `files` through `ON DELETE` actions: `files`
@@ -2166,7 +2175,7 @@ mod tests {
             sql_texts("store/dv_title_jobs.rs", include_str!("dv_title_jobs.rs"))
                 .into_iter()
                 .filter(|sql| {
-                    sql.contains("INSERT INTO background_job_commands")
+                    sql.contains("INSERT INTO background_job_dv_title_commands")
                         && (sql.contains("'publish_dv_title'") || sql.contains("'bind_dv_title'"))
                 })
                 .collect();
@@ -2451,6 +2460,30 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
     }
 
+    // These workspace walks belong only to the four SQL censuses. Keep
+    // validation/rust-unit-inputs.toml in sync when the roots change.
+    fn sql_source_roots() -> impl Iterator<Item = (&'static str, std::path::PathBuf)> {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace crates directory");
+        [
+            "plurx-core",
+            "plurxd",
+            "plurxd-app",
+            "plurxd-http",
+            "plurxd-base",
+            "plurxd-cluster",
+            "plurxd-playback",
+            "plurxd-admission",
+            "plurxd-catalog-http",
+            "plurxd-media",
+            "plurxd-media-core",
+            "plurxd-telemetry",
+        ]
+        .into_iter()
+        .map(move |name| (name, crates.join(name).join("src")))
+    }
+
     /// The trigger half of the settings floor: [`SETTINGS_TRIGGER_TABLES`]
     /// names exactly the tables whose triggers write `settings` — directly,
     /// or by writing a listed table the way its trigger fires — and each
@@ -2502,7 +2535,7 @@ mod tests {
             .iter()
             .filter_map(|(_, literal)| literal.map(|literal| literal.trim_matches('\'')))
             .collect();
-        for dir in [root.clone(), root.join("../../plurxd/src")] {
+        for (_, dir) in sql_source_roots() {
             for (path, text) in production_sources(&dir, "") {
                 for literal in sql_texts(&path, &text) {
                     assert!(
@@ -2569,7 +2602,7 @@ mod tests {
             .iter()
             .filter_map(|(_, literal)| literal.map(|literal| literal.trim_matches('\'')))
             .collect();
-        for dir in [root.clone(), root.join("../../plurxd/src")] {
+        for (_, dir) in sql_source_roots() {
             for (path, text) in production_sources(&dir, "") {
                 for literal in sql_texts(&path, &text) {
                     assert!(
@@ -2744,11 +2777,9 @@ mod tests {
     /// store's floored client (D3b), or writes no replicated row.
     #[test]
     fn every_files_writer_is_floored_or_writes_no_replicated_row() {
-        let root = crate_src();
-        let daemon = root.join("../../plurxd/src");
         let mut writers = std::collections::BTreeSet::new();
-        for (crate_name, dir) in [("plurx-core", &root), ("plurxd", &daemon)] {
-            for (path, text) in production_sources(dir, "") {
+        for (crate_name, dir) in sql_source_roots() {
+            for (path, text) in production_sources(&dir, "") {
                 if sql_texts(&path, &text).into_iter().any(writes_files) {
                     writers.insert(format!("{crate_name}/{path}"));
                 }
@@ -2765,8 +2796,8 @@ mod tests {
                     || *path == "plurx-core/cluster/migration.rs"
                     // Test fixtures in `#[cfg(test)]` items the source cut
                     // keeps (it removes only a trailing `mod tests`).
-                    || *path == "plurxd/http/shared_source_assets.rs"
-                    || *path == "plurxd/http/shared_source_playback.rs")
+                    || *path == "plurxd-http/http/shared_source_assets.rs"
+                    || *path == "plurxd-http/http/shared_source_playback.rs")
             })
             .collect();
         assert!(
@@ -2780,15 +2811,13 @@ mod tests {
     /// holding one fails here until its writer is named.
     #[test]
     fn every_settings_writer_is_floored_or_writes_no_replicated_row() {
-        let root = crate_src();
-        let daemon = root.join("../../plurxd/src");
         let mut writers = std::collections::BTreeSet::new();
-        for (crate_name, dir) in [("plurx-core", &root), ("plurxd", &daemon)] {
-            for (path, text) in production_sources(dir, "") {
+        for (crate_name, dir) in sql_source_roots() {
+            for (path, text) in production_sources(&dir, "") {
                 if sql_texts(&path, &text).into_iter().any(|sql| {
                     // The facade now owns this backup anchor. Its exact SQL
                     // appends a committed cut and cannot change settings rows.
-                    let backup_anchor = crate_name == "plurxd"
+                    let backup_anchor = crate_name == "plurxd-cluster"
                         && path == "cluster.rs"
                         && sql == "UPDATE settings SET updated_at = updated_at WHERE 0";
                     writes_settings(sql) && !backup_anchor
@@ -2806,9 +2835,7 @@ mod tests {
                     // FlooredClient, pinned below.
                     || *path == "plurx-core/cluster/membership.rs"
                     // rusqlite on a restore image, before any node serves it.
-                    || *path == "plurx-core/cluster/migration.rs"
-                    // `UPDATE settings … WHERE 0`: a backup anchor, no row.
-                    || *path == "plurxd/backup.rs")
+                    || *path == "plurx-core/cluster/migration.rs")
             })
             .collect();
         assert!(
@@ -2819,6 +2846,7 @@ mod tests {
         // The store's raw-client writes are schema installation and
         // provisioning at store construction, before the applied view
         // exists; anything else goes through TimedClient.
+        let root = crate_src();
         for (path, text) in production_sources(&root, "store") {
             // The consistent-read census is a test-only source scanner:
             // the client calls in it are the patterns it searches for.

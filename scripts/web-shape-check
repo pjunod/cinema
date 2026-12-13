@@ -5,20 +5,21 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
-const {shellSource, WEB, SIDECARS} = require("../tests/web/shell-source.js");
+const {shellSource, WEB, WEB_MODULE, SIDECARS} = require("../tests/web/shell-source.js");
 const {analyze} = require("../tests/web/asset-graph.js");
 const generated = require("./player-contract-table");
 const {NOT_CHECKED} = require("./web-jsconfig");
 const ROOT = path.resolve(__dirname, "..");
 const read = rel => fs.readFileSync(path.join(ROOT, rel), "utf8");
+const EMBEDDED_WEB = path.relative(path.dirname(WEB_MODULE), WEB).split(path.sep).join("/");
 
 function tableRows(source) {
   const table = source.match(/pub const WEB_ASSETS: &\[\(&str, WebAsset, &str\)\] = &\[\n([\s\S]*?)\n\];/);
   assert.ok(table, "cannot parse WEB_ASSETS declaration");
   return table[1].split("\n").filter(line => line.trim()).map(line => {
-    const row = line.match(/^\s*\("([^"\n]+)",\s*WebAsset::(HeadStyle|HeadScript|BodyScript),\s*include_str!\("\.\.\/web\/([^"\n]+)"\)\),$/);
+    const row = line.match(/^\s*\("([^"\n]+)",\s*WebAsset::(HeadStyle|HeadScript|BodyScript),\s*include_str!\("([^"\n]+)"\)\),$/);
     assert.ok(row, `unrecognized WEB_ASSETS row: ${line}`);
-    assert.equal(row[1], row[3], "asset route and embedded source differ");
+    assert.equal(row[3], `${EMBEDDED_WEB}/${row[1]}`, "asset route and embedded source differ");
     return {file: row[1], kind: row[2]};
   });
 }
@@ -361,7 +362,7 @@ function main() {
     .flatMap(folder => fs.readdirSync(path.join(WEB, folder)).map(name => `${folder}/${name}`))
     .concat(fs.readdirSync(WEB).filter(name => name === "router.js" || name === "app.css"))
     .filter(name => /\.(js|css)$/.test(name));
-  assetShape(shell, read("crates/plurxd/src/http/web.rs"), read("docs/clients/WEB-SHELL-LAYOUT.md"), onDisk);
+  assetShape(shell, fs.readFileSync(WEB_MODULE, "utf8"), read("docs/clients/WEB-SHELL-LAYOUT.md"), onDisk);
   const graph = analyze();
   for (const key of ["missingPrologue", "duplicates", "forwardRefs"]) assert.deepEqual(graph[key], [], key);
   authoredModuleShape(graph.rows);

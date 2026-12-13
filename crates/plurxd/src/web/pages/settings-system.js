@@ -44,7 +44,7 @@ function buildTag(sys){
   return ` <span class="muted" style="font-size:12px">(${esc(b)})</span>`;
 }
 // The build's source date (`built_at`: SOURCE_DATE_EPOCH, else the commit
-// time, else the compile time; crates/plurxd/build_support/source_date.rs),
+// time, else the compile time; crates/plurxd-version/build_support/source_date.rs),
 // shortened for a UI: the date distinguishes one deploy from another, the
 // seconds never do.
 function sourceDateLabel(s){

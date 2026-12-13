@@ -2057,7 +2057,7 @@ qualification; the design is
   workers offer that recipe. Create sets the protocol only when a quality owner was negotiated
   (`crates/plurxd/src/http/hls/create.rs`). An optional candidate
   `planned_codec` describes its actual immutable output contract, such as
-  `h264` or `hevc`; it is not selection authority. Absent values preserve
+  `h264`, `h264-constrained-baseline` or `hevc`; it is not selection authority. Absent values preserve
   legacy handling. Candidate lookup still requires full recipe equality,
   source binding and current capability validation before starting a producer.
 - **Session create (§9).** An Auto ask for one candidate is
@@ -2116,7 +2116,7 @@ qualification; the design is
     `X-Plurx-Recovery-Accepted: <event_id>`.
 - **Control exchange (§10).** `selection.quality` may be
   `{"mode":"auto","candidate_id":…}` (`QualitySelection`,
-  `crates/plurxd/src/playback_control.rs`), and `capabilities` may carry
+  `crates/plurxd-playback/src/playback_control.rs`), and `capabilities` may carry
   `presentation_target` and `decoder_caps: {revision, video[]}`
   (`DynamicCapabilities`); a missing value keeps the previous exchange's.
 

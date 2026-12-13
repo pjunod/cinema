@@ -144,7 +144,7 @@ The [activation helper](../../crates/plurxd/src/source_custody.rs)
 `activate_background_with_journal` writes an activation intent, activates the
 exact custody, then clears that journal on success before the reader runs.
 Activation clears the initial no-reader settlement proof. The
-[background worker](../../crates/plurxd/src/background_jobs.rs) writes the
+[background worker](../../crates/plurxd-admission/src/background_jobs.rs) writes the
 separate settlement receipt after physical work has stopped and joined.
 
 An owner lost between activation and the verified join can therefore leave
@@ -166,11 +166,11 @@ settled. They are not alternate explanations for the verified claim refusal.
 
 | Deficiency | Existing behavior and consequence |
 |---|---|
-| Manual work is still background admission | [Library claiming](../../crates/plurxd/src/background_jobs.rs) calls `admit_fragment`. [Admission](../../crates/plurxd/src/transcode/manager/construct.rs) asks for the whole software budget, behind the single [heavy slot](../../crates/plurxd/src/transcode.rs), and requires no other CPU or GPU use. A higher library priority does not change admission. |
+| Manual work is still background admission | [Library claiming](../../crates/plurxd-admission/src/background_jobs.rs) calls `admit_fragment`. [Admission](../../crates/plurxd/src/transcode/manager/construct.rs) asks for the whole software budget, behind the single [heavy slot](../../crates/plurxd/src/transcode.rs), and requires no other CPU or GPU use. A higher library priority does not change admission. |
 | No priority arbitration across consumers | Library, fragment, preparation, and subtitle loops compete separately for shared capacity. Some local indexing waits in the semaphore's FIFO; library admission only tries to acquire it. Candidate priority is not a shared-resource scheduling policy. |
 | Targeted imports follow full scans | [Library processing](../../crates/plurxd/src/library_work.rs) executes a batch's full scans before targeted groups. One awaited library driver per node holds admission through scanning and full-library enrichment in [the scan path](../../crates/plurxd/src/state.rs). |
 | Repeated yielding can conceal starvation | [Worker pressure handling](../../crates/plurxd/src/library_work/env.rs) and [the lifecycle controller](../../crates/plurx-worker-control/src/library_lifecycle.rs) can interrupt work and requeue without charging failure or retaining a scan checkpoint. Partial publications can survive while the request remains pending. This is a possible scenario, not this incident's fence-zero history. |
-| Wakeup is local | Enqueue notifies only the answering process. Other nodes use [idle polling](../../crates/plurxd/src/background_jobs.rs) that can back off to roughly 30 seconds. |
+| Wakeup is local | Enqueue notifies only the answering process. Other nodes use [idle polling](../../crates/plurxd-admission/src/background_jobs.rs) that can back off to roughly 30 seconds. |
 | Inventory looks like execution order | [Queue listing](../../crates/plurx-core/src/store/background_jobs.rs) pages by UUID. [Activity](../../crates/plurxd/src/web/pages/activity.js) displays raw priority numbers beside that inventory, not actual dispatch order. |
 | Controls and reasons are incomplete | Activity offers single-job Cancel and selected Retry support. The [HTTP API](../../crates/plurxd/src/http/background_jobs.rs) lacks run-next, maintenance pause, search, library/source filters, and general admission reasons. |
 | Information exists on another surface | [Content Analysis](../../crates/plurxd/src/web/pages/analysis.js) consumes the [source-holder projection](../../crates/plurx-core/src/store/background_jobs_observation.rs), including cleanup-pending custody. The main Jobs view does not explain library blockage with that evidence. Reuse and extend the projection rather than inventing a second ownership registry. |

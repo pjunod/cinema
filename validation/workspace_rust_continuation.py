@@ -326,6 +326,9 @@ RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256 = 'b3ab1044856ebc1f731f4de6c28a9d0810f3
 # independently run web_layout job. Removing that step restores the release
 # cluster resource workflow byte for byte.
 PLAYBACK_INFO_BROWSER_WORKFLOW_SHA256 = '1bcd5ef70ffc767a638b6d0c82ffbcf23332ecbd229366a271b232bbc5b877c4'
+# The same step on the crate split's workflow: removing it restores the
+# split's measured rust_coverage workflow byte for byte.
+PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256 = '934b96097613e522ac6b5b73ed057866cc6416d81e62727580888bdabff92f85'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
 COVERAGE_WORKFLOW_BASES = {
     # The fresh cluster daemon job uses the pinned static parser. These
@@ -389,10 +392,23 @@ COVERAGE_WORKFLOW_BASES = {
     PROMOTION_PARTITIONS_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Only the instrumented cluster-daemon step inherits the debug stack.
+    'a365175e8edf22e9fca313332866e31c47a01cd16f5afde4ae17e98eaebafbc1': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # Only the measured rust_coverage job installs Rust before cache setup.
+    'c6f51da478066568a9145eb2432fa0e85cae982f58b6a18b3e1af8a939fc3c3c': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     PLAYBACK_INFO_BROWSER_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The crate split's measured rust_coverage workflow (c6f51da4 above) plus
+    # only Playback info's playback-info-browser-check step in web_layout.
+    PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }

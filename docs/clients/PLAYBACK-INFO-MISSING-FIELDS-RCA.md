@@ -103,7 +103,7 @@ No runtime code was changed for this document.
 | E9 | [Apple models](../../clients/apple/Sources/Models.swift), `Delivery`, `Decision`, `HlsStart` | Library delivery is not a complete output-format descriptor. Source metadata, dynamic range and session height exist separately. |
 | E10 | [HLS server](../../crates/plurxd/src/http/hls.rs), `master_playlist_with_shape`, lines 11444 and 11526–11576 | Emits source `file.width/height` when both are positive, with no output-size correction. Codec emission is restricted to the HEVC/HDR branch and enabled shape; H.264 masters omit it. This is the source of B1. |
 | E11 | [Transcode context](../../crates/plurxd/src/transcode.rs), `HlsContext` near 8299; HLS `StartResponse` near 119 | Session codec plumbing already exists; the response already carries normalized output `height` and `encoder`. `HlsContext` has no output dimensions. |
-| E12 | [Live TV planning](../../crates/plurxd/src/live_tv_delivery.rs), lines 614–666 | Output width is planned from measured source dimensions and selected height, rounded down to even when scaling; it is not a decoded-picture measurement. |
+| E12 | [Live TV planning](../../crates/plurxd-base/src/live_tv_delivery.rs), lines 614–666 | Output width is planned from measured source dimensions and selected height, rounded down to even when scaling; it is not a decoded-picture measurement. |
 | E13 | [Web transport policy](../../crates/plurxd/src/web/playback-policy.js), `hlsTransport` near 541; web `preferNativeHls` near 6912 | Native HLS covers copied HEVC and missing hls.js support when native playback is available, not merely AirPlay. |
 
 Exact excerpts from the matching implementation:

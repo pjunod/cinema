@@ -473,9 +473,9 @@ test_anchor = "test('an HDR10+ title shows its row with the contract sub-row lab
 [[fixes]]
 id = "native-hls.prepared-saved-subtitle-identity"
 commits = ["59ff057e96effc9b18f758b35b91df066ad9aa9b"]
-source = "crates/plurxd/src/http/hls/playlist.rs"
+source = "crates/plurxd-http/src/http/hls/playlist.rs"
 source_anchor = "async fn prepared_master_playlist_response_local_before("
-test = "crates/plurxd/src/http/hls/tests/chunk_03.rs"
+test = "crates/plurxd-http/src/http/hls/tests/chunk_03.rs"
 test_anchor = "async fn prepared_subtitle_master_preserves_stored_selection_and_acquisition()"
 
 [[fixes]]
@@ -1062,9 +1062,9 @@ test_anchor = "current nonretryable range failure preserves coverage and relevan
 [[fixes]]
 id = "sharing.abandoned-network-invitation-cleanup"
 commits = ["e94b4f7af012d2e94dd95b5f68484fb14fa3e2f4"]
-source = "crates/plurxd/src/sharing_network.rs"
+source = "crates/plurxd-http/src/sharing_network.rs"
 source_anchor = "fn abandon_file(path: &Path) -> Result<()>"
-test = "crates/plurxd/src/sharing_network.rs"
+test = "crates/plurxd-http/src/sharing_network.rs"
 test_anchor = "fn abandoned_completed_network_job_keeps_durable_cleanup_intent()"
 
 # PR #1326: external recipients explicitly authorize the private connection before import.
@@ -2965,9 +2965,9 @@ test_anchor = "test_native_sign_out_is_bounded_to_the_captured_session"
 # merely because the newer per-session observation is absent.
 id = "live-tv.expired-session-source-observation"
 commits = ["54d10407"]
-source = "crates/plurxd/src/live_tv.rs"
+source = "crates/plurxd-media-core/src/live_tv.rs"
 source_anchor = "channel.source_format = None;"
-test = "crates/plurxd/src/live_tv/tests.rs"
+test = "crates/plurxd-media-core/src/live_tv/tests.rs"
 test_anchor = "live_tv_session_never_revives_an_expired_lineup_observation"
 
 [[fixes]]
@@ -3009,7 +3009,7 @@ id = "clients.live-tv-source-change-replan"
 commits = ["d0d16a45"]
 source = "clients/apple/Sources/LiveTvView.swift"
 source_anchor = "if failureCode == \"codec_unsupported\" {"
-test = "crates/plurxd/src/live_tv_delivery.rs"
+test = "crates/plurxd-base/src/live_tv_delivery.rs"
 test_anchor = "encoded_video_never_invents_an_unclaimed_audio_tuple"
 
 [[fixes]]
@@ -3822,9 +3822,9 @@ test_anchor = "def test_repository_build_claims_match_release_inputs"
 [[fixes]]
 id = "clients.calm-library-download-check"
 commits = ["79553e2f"]
-source = "crates/plurxd/src/http/stream.rs"
+source = "crates/plurxd-http/src/http/stream.rs"
 source_anchor = "pub async fn download("
-test = "crates/plurxd/src/http/tests.rs"
+test = "crates/plurxd-http/src/http/tests.rs"
 test_anchor = "async fn original_download_supports_ranges_without_registering_playback()"
 
 [[fixes]]
@@ -4315,7 +4315,7 @@ test_anchor = "playbackUsesReturnedMasterPlaylistAndRejectsOtherOrigins"
 [[fixes]]
 id = "server.live-tv-caption-master-resume"
 commits = ["676b6239"]
-source = "crates/plurxd/src/live_tv.rs"
+source = "crates/plurxd-media-core/src/live_tv.rs"
 source_anchor = "\"/api/v1/live-tv/sessions/{}/master.m3u8\","
 test = "tests/web/live-tv.test.js"
 test_anchor = "assert.equal(video.src, `/api/live-tv/sessions/${session.session_id}/master.m3u8`"
@@ -8253,9 +8253,9 @@ test_anchor = "testClockStartupRunwayRejectsPositiveGaps"
 id = "server.cached-wait-watcher-current-accepted-authority"
 commits = []
 supplements = "apple.hidden-clock-startup-strict-contiguous-runway"
-source = "crates/plurxd/src/http/hls/preparation.rs"
+source = "crates/plurxd-http/src/http/hls/preparation.rs"
 source_anchor = "fn cached_accepted_wait_is_current(active: &ActivePreparedSuccessor) -> Option<bool>"
-test = "crates/plurxd/src/http/hls/quality_cancellation_tests.rs"
+test = "crates/plurxd-http/src/http/hls/quality_cancellation_tests.rs"
 test_anchor = "cached_accepted_wait_survives_actual_foreground_watcher_capacity_pressure"
 
 [[fixes]]
@@ -8297,27 +8297,27 @@ test_anchor = "testPausePublicationRetainsPendingSeekUntilPlayDispatchesOnce"
 [[fixes]]
 id = "server.cached-wait-contended-session-retains-witness"
 commits = ["f94f73211506883b24d1d4d7eeb07f8aa0841db5"]
-source = "crates/plurxd/src/http/hls/preparation.rs"
+source = "crates/plurxd-http/src/http/hls/preparation.rs"
 source_anchor = "fn cached_accepted_wait_is_current("
-test = "crates/plurxd/src/http/hls/quality_cancellation_tests.rs"
+test = "crates/plurxd-http/src/http/hls/quality_cancellation_tests.rs"
 test_anchor = "cached_accepted_wait_survives_contended_session_lock_during_foreground_pressure"
 
 [[fixes]]
 id = "server.cached-wait-contended-reader-retains-witness"
 commits = []
 supplements = "server.cached-wait-contended-session-retains-witness"
-source = "crates/plurxd/src/http/hls/preparation.rs"
+source = "crates/plurxd-http/src/http/hls/preparation.rs"
 source_anchor = "fn cached_accepted_wait_is_current("
-test = "crates/plurxd/src/http/hls/quality_cancellation_tests.rs"
+test = "crates/plurxd-http/src/http/hls/quality_cancellation_tests.rs"
 test_anchor = "cached_accepted_wait_survives_contended_reader_lock_during_foreground_pressure"
 
 [[fixes]]
 id = "server.cached-wait-contention-does-not-renew"
 commits = []
 supplements = "server.cached-wait-contended-session-retains-witness"
-source = "crates/plurxd/src/http/hls/preparation.rs"
+source = "crates/plurxd-http/src/http/hls/preparation.rs"
 source_anchor = "pub(super) fn cancel_preparations_for_incumbent_wait("
-test = "crates/plurxd/src/http/hls/quality_cancellation_tests.rs"
+test = "crates/plurxd-http/src/http/hls/quality_cancellation_tests.rs"
 test_anchor = "cached_accepted_wait_contention_keeps_control_witness_without_renewal"
 
 [[fixes]]
@@ -8351,9 +8351,9 @@ test_anchor = "testIncumbentFetchPreferenceLeaseRejectsPositiveGapInsideProtecte
 id = "server.cached-wait-playing-hidden-by-sessions-contention"
 commits = []
 supplements = "apple.incumbent-lease-membership-rounding-strict-gap"
-source = "crates/plurxd/src/http/hls/preparation.rs"
+source = "crates/plurxd-http/src/http/hls/preparation.rs"
 source_anchor = "fn arm_preparation_foreground_watch("
-test = "crates/plurxd/src/http/hls/quality_cancellation_tests.rs"
+test = "crates/plurxd-http/src/http/hls/quality_cancellation_tests.rs"
 test_anchor = "cached_accepted_wait_defers_playing_revocation_until_session_lock_releases"
 
 
@@ -9112,9 +9112,9 @@ test_anchor = "def test_the_first_control_exchange_is_the_one_the_server_validat
 id = "claude.playback-control-linux-platform"
 commits = []
 supplements = "claude.linux-player-control-capabilities"
-source = "crates/plurxd/src/playback_control.rs"
-source_anchor = "pub(crate) const CLIENT_PLATFORMS: usize = 4;"
-test = "crates/plurxd/src/playback_control/tests.rs"
+source = "crates/plurxd-playback/src/playback_control.rs"
+source_anchor = "pub const CLIENT_PLATFORMS: usize = 4;"
+test = "crates/plurxd-playback/src/playback_control/tests.rs"
 test_anchor = "fn the_linux_player_first_exchange_is_a_valid_v1_request()"
 
 # mpv patch 0004: Wayland swapchains start pass-through, so the NVIDIA driver never holds the window's colour surface.
@@ -9157,27 +9157,27 @@ test_anchor = "def test_a_title_with_video_but_no_window_fails_instead_of_playin
 [[fixes]]
 id = "claude.plurxd-dual-layer-as-copied"
 commits = ["29b0893726abe3929e0f60af388a01b953a9c46e"]
-source = "crates/plurxd/src/transcode/hls_codecs.rs"
+source = "crates/plurxd-media/src/hls_codecs.rs"
 source_anchor = "|| options.dual_layer_as_copied);"
-test = "crates/plurxd/src/transcode/tests/chunk_04.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs"
 test_anchor = "fn a_copy_hands_dual_layer_over_intact_only_when_the_plan_says_the_client_named_it()"
 
 [[fixes]]
 id = "claude.plurxd-dual-layer-review"
 commits = []
 supplements = "claude.plurxd-dual-layer-as-copied"
-source = "crates/plurxd/src/http/hls/create.rs"
+source = "crates/plurxd-http/src/http/hls/create.rs"
 source_anchor = "review.dual_layer_as_copied = review.preserve_dolby_vision"
-test = "crates/plurxd/src/http/hls/tests/chunk_06.rs"
+test = "crates/plurxd-http/src/http/hls/tests/chunk_06.rs"
 test_anchor = "fn a_client_that_names_profile_7_is_handed_the_dual_layer_as_copied()"
 
 [[fixes]]
 id = "claude.plurxd-dual-layer-fingerprint"
 commits = []
 supplements = "claude.plurxd-dual-layer-as-copied"
-source = "crates/plurxd/src/transcode/session_request.rs"
+source = "crates/plurxd-media-core/src/transcode/session_request.rs"
 source_anchor = 'format!("{base}+dl")'
-test = "crates/plurxd/src/transcode/tests/chunk_02.rs"
+test = "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs"
 test_anchor = "fn a_converting_copy_fingerprints_apart_from_the_copy_it_replaces()"
 
 # The no-window check asks whether the title has video, since mpv deselects the video track it cannot show.
