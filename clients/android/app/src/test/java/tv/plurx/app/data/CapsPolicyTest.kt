@@ -1,5 +1,6 @@
 package tv.plurx.app.data
 
+import android.media.MediaCodecInfo.CodecProfileLevel
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
@@ -87,9 +88,11 @@ class CapsPolicyTest {
     fun decoderEnvelopeAsksMedia3AtEveryRectangleAndRate() {
         val source = java.io.File("src/main/java/tv/plurx/app/data/Caps.kt").readText()
         val limits = source.substringAfter("private fun videoDecoderLimits(").substringBefore("    /**")
-        assertEquals("both rectangle choices ask Media3", 2, Regex("admits\\(width, height, 30\\.0\\)").findAll(limits).count())
+        assertTrue(limits.contains("admits(width, height, 30.0)"))
+        assertTrue(limits.contains("supports(it, 30.0)"))
+        assertTrue(limits.contains("admits(width, height, cadence)"))
         assertTrue(limits.contains("highestAcceptedRate(minOf("))
-        assertTrue(limits.contains("admits(size.first, size.second, cadence)"))
+        assertTrue(limits.contains("supports(size, cadence)"))
         assertTrue(source.contains("selector.isVideoSizeAndRateSupportedV21(width, height, rate)"))
         val probe = source.substringAfter("private fun hlsHevcSampleEntries(").substringBefore("private fun ")
         assertTrue(probe.contains("val rate = entry.maxFrameRate"))
@@ -190,9 +193,8 @@ class CapsPolicyTest {
     }
 
     /**
-     * A TCL tablet's H.264 decoder lists Constrained Baseline and Constrained
-     * High levels, which map to no profile name. Those entries used to travel
-     * with max_height=1080 and no width, so the server admitted a 2592x1080
+     * An unrecognized H.264 decoder profile still carries its measured width.
+     * A height-only entry can admit a 2592x1080
      * scope rung the decoder could not open. The measured width now travels
      * with every entry, profile or not.
      */
@@ -201,12 +203,12 @@ class CapsPolicyTest {
         val caps = videoCodecCaps(listOf(
             VideoDecoderLimit("h264", 1080, profiles = listOf("high"), maxWidth = 1920,
                 maxFrameRate = DecoderFrameRate(60, 1)),
-            // Constrained High: no mapped profile, so no measured rate.
+            // Unrecognized profile: no mapped profile, so no measured rate.
             VideoDecoderLimit("h264", 1080, profiles = emptyList(), maxWidth = 1920),
         ))
         assertEquals(listOf(1920, 1920), caps.decoderEntries.map { it.maxWidth })
-        val constrained = caps.decoderEntries.single { it.profiles.isEmpty() }
-        assertNull(constrained.maxFrameRate)
+        val unmapped = caps.decoderEntries.single { it.profiles.isEmpty() }
+        assertNull(unmapped.maxFrameRate)
         val wire = caps.videoEntries(emptyList(), emptyList())
         assertTrue(wire.all { it.max_width == 1920 && it.max_height == 1080 })
 
@@ -219,6 +221,41 @@ class CapsPolicyTest {
         assertEquals(1080, software.maxHeight)
         assertEquals(1920, software.maxWidth)
         assertNull(software.maxFrameRate)
+    }
+
+    @Test
+    fun constrainedH264ProfilesKeepTheirOwnNamesAndMeasuredWidths() {
+        val profiles = listOf(CodecProfileLevel.AVCProfileConstrainedBaseline, CodecProfileLevel.AVCProfileConstrainedHigh)
+        val limits = profiles.map { profile ->
+            VideoDecoderLimit("h264", 1080,
+                profiles = listOf(requireNotNull(Caps.videoProfileName("h264", profile))), maxWidth = 1920)
+        }
+        val wire = videoCodecCaps(limits).videoEntries(emptyList(), emptyList())
+        assertEquals(setOf("constrainedbaseline", "constrainedhigh"), wire.flatMap { it.profiles }.toSet())
+        assertTrue(wire.all { it.max_width == 1920 && it.max_height == 1080 })
+    }
+
+    @Test
+    fun constrainedAvcKeepsTheSmallerVerifiedFastRaster() {
+        val hd = 1920 to 1080
+        val fast = 1280 to 720
+        val small = 854 to 480
+        val sizes = listOf(hd, fast, small)
+        assertEquals(listOf(fast), Caps.fasterConstrainedAvcSizes(sizes, hd, 30.0) { size, rate ->
+            (size == hd && rate <= 30.0) || (size != hd && rate <= 60.0)
+        })
+        assertTrue(Caps.fasterConstrainedAvcSizes(sizes, hd, 60.0) { _, _ -> true }.isEmpty())
+        val ntsc = 60_000.0 / 1001
+        val exactCadence = Caps.measuredDecoderFrameRate(ntsc, true) { it <= ntsc }
+        val fastRow = videoCodecCaps(listOf(
+            VideoDecoderLimit("h264", fast.second, profiles = listOf("constrainedbaseline"),
+                maxWidth = fast.first, maxFrameRate = exactCadence),
+        )).videoEntries(emptyList(), emptyList()).single()
+        assertEquals(DecoderFrameRate(60_000, 1001), fastRow.max_frame_rate)
+        assertEquals(1280, fastRow.max_width)
+        val roundedLimit = 59.94
+        assertEquals(DecoderFrameRate(59_940, 1000),
+            Caps.measuredDecoderFrameRate(roundedLimit, true) { it <= roundedLimit })
     }
 
     @Test

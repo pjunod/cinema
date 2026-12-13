@@ -13243,12 +13243,18 @@ async fn drop_baseline_sharing_schema(client: &Client) {
             "populated sharing table {table} cannot be rewound"
         );
     }
+    let dispatch_drops = replicated_dispatch_drops(client).await;
     client
         .txn(
-            tables
+            dispatch_drops
                 .into_iter()
-                .rev()
-                .map(|table| (format!("DROP TABLE {table}"), hiqlite::params!()))
+                .chain(
+                    tables
+                        .into_iter()
+                        .rev()
+                        .map(|table| format!("DROP TABLE {table}")),
+                )
+                .map(|sql| (sql, hiqlite::params!()))
                 .collect::<Vec<_>>(),
         )
         .await
@@ -13483,10 +13489,14 @@ async fn replicated_dispatch_turn_upgrade_preserves_pending_turns() {
     let catalog =
         "SELECT name,sql FROM sqlite_master WHERE name GLOB 'dispatch_turn_*' ORDER BY name";
     let current = replicated_fixture_shape(&client, catalog).await;
-    // The deployed turn definitions preceded the lease overlays.
-    let lease_rewind = replicated_source_lease_rewind(&client)
-        .await
-        .expect("empty current lease tail");
+    // Remove the empty dispatch extension before the lease tables it uses.
+    // The deployed turn definitions preceded both extensions.
+    let mut lease_rewind = replicated_dispatch_drops(&client).await;
+    lease_rewind.extend(
+        replicated_source_lease_rewind(&client)
+            .await
+            .expect("empty current lease tail"),
+    );
     for result in client
         .txn(
             lease_rewind
@@ -13588,10 +13598,13 @@ async fn replicated_managed_v4_upgrades_to_v6_and_a_restart_is_a_no_op() {
         queue_fixture::source_extensions_fixture::CUSTODY_RETENTION_FIXTURE_SHAPE_SQL;
     let custody_before = replicated_fixture_shape(&client, custody_shape).await;
     // Restore the pre-lease generation before selecting a historical managed
-    // generation; a contracted lease catalogue requires its live root overlay.
-    let rewind = replicated_source_lease_rewind(&client)
-        .await
-        .expect("empty current lease tail");
+    // generation. Dispatch depends on the lease extension being rewound.
+    let mut rewind = replicated_dispatch_drops(&client).await;
+    rewind.extend(
+        replicated_source_lease_rewind(&client)
+            .await
+            .expect("empty current lease tail"),
+    );
     for result in client
         .txn(
             rewind
@@ -13974,13 +13987,14 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
         }
     };
     let held = enqueue(0).await;
-    assert!(matches!(
-        store
-            .claim_job(claim(&held, "node-a", 1_001))
-            .await
-            .expect("claim the v1 holder"),
-        ClaimOutcome::Claimed { .. }
-    ));
+    let ClaimOutcome::Claimed { job: held_job } = store
+        .claim_job(claim(&held, "node-a", 1_001))
+        .await
+        .expect("claim the v1 holder")
+    else {
+        panic!("the v1 holder must claim its job");
+    };
+    let token = held_job.token.expect("claimed job token");
     // The v1 store: v1 source owners, the two-slot claim effects, and a
     // live job reader recorded only by its job and its reservation.
     use queue_fixture::{
@@ -13992,9 +14006,12 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
         title_fixture_shape(4)
     );
     require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
-    let mut rewind = replicated_source_lease_rewind(&client)
-        .await
-        .expect("current store has a lease tail");
+    let mut rewind = replicated_dispatch_drops(&client).await;
+    rewind.extend(
+        replicated_source_lease_rewind(&client)
+            .await
+            .expect("current store has a lease tail"),
+    );
     rewind.extend(published_title_v3_restore_plan());
     rewind.extend(published_title_v2_restore_plan());
     client
@@ -14042,6 +14059,42 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
         "SELECT CAST(COALESCE((SELECT version FROM source_lease_schema),0) AS TEXT) AS value";
     let catalogue = "SELECT type||' '||name||' '||COALESCE(sql,'') AS value FROM sqlite_master ORDER BY type,name";
     let leases = "SELECT lease_id AS value FROM source_leases ORDER BY lease_id";
+    async fn assert_dispatch_route(
+        client: &Client,
+        store: &HiqliteAuthStore,
+        token: plurx_core::store::background_jobs::JobToken,
+        expected: &str,
+    ) {
+        for sql in [
+            "CREATE TABLE fixture_service_route (value TEXT NOT NULL)",
+            "CREATE TRIGGER fixture_legacy_service BEFORE INSERT ON background_job_commands
+             WHEN NEW.operation='source_service' BEGIN INSERT INTO fixture_service_route VALUES ('legacy'); END",
+            "CREATE TRIGGER fixture_family_service BEFORE INSERT ON background_job_source_commands
+             WHEN NEW.operation='source_service' BEGIN INSERT INTO fixture_service_route VALUES ('family'); END",
+        ] {
+            client.execute(sql, hiqlite::params!()).await.expect("service path probe");
+        }
+        let owner =
+            plurx_core::store::background_jobs_resources::BackgroundSourceOwner::Job { token };
+        store
+            .claim_background_source_service(owner, 1_002)
+            .await
+            .expect("source-service command");
+        assert_eq!(
+            text(client, "SELECT value FROM fixture_service_route").await,
+            [expected]
+        );
+        for sql in [
+            "DROP TRIGGER fixture_legacy_service",
+            "DROP TRIGGER fixture_family_service",
+            "DROP TABLE fixture_service_route",
+        ] {
+            client
+                .execute(sql, hiqlite::params!())
+                .await
+                .expect("remove service path probe");
+        }
+    }
     assert!(
         text(&client, claim_effects).await[0].contains("SELECT 0 AS slot UNION ALL SELECT 1"),
         "the fixture has the v1 two-slot claim effects"
@@ -14053,6 +14106,7 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
         HiqliteAuthStore::open_or_migrate(client.clone(), &other_telemetry),
     )
     .expect("concurrent starts settle the title and lease expansions");
+    assert_dispatch_route(&client, &first, token.clone(), "legacy").await;
     drop((first, second));
     assert_eq!(
         extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
@@ -14116,6 +14170,7 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
         HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry),
     )
     .expect("concurrent starts settle the same contract");
+    assert_dispatch_route(&client, &first, token, "family").await;
     drop((first, second));
     assert_eq!(text(&client, lease_version).await, ["3"], "contracted");
     let contracted = text(&client, catalogue).await;
@@ -14467,6 +14522,84 @@ async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn replicated_dispatch_drops(client: &Client) -> Vec<String> {
+    use queue_fixture::source_extensions_fixture::{
+        dispatch_fixture_empty_queries, dispatch_fixture_rewind, DISPATCH_FIXTURE_SHAPE_SQL,
+    };
+    let shape = extension_shape(client, DISPATCH_FIXTURE_SHAPE_SQL).await;
+    if !shape.iter().any(|(name, _)| {
+        name.starts_with("job_dispatch_")
+            || name.starts_with("background_job_") && name.ends_with("_commands")
+    }) {
+        // Another historical fixture step may already have removed dispatch.
+        return Vec::new();
+    }
+    let drops = dispatch_fixture_rewind(&shape);
+    for query in dispatch_fixture_empty_queries(&shape) {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(query, hiqlite::params!())
+            .await
+            .expect("command family envelope inventory");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, 0, "command family must be empty");
+    }
+    drops
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_strict_open_requires_voter_installed_dispatch() {
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("dispatch compatibility client");
+    let telemetry = cluster._root.path().join("dispatch-compatibility.db");
+    let store = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+        .await
+        .expect("bootstrap with dispatch");
+    drop(store);
+    let drops = replicated_dispatch_drops(&client).await;
+    assert!(!drops.is_empty(), "current bootstrap installs dispatch");
+    let statements = drops
+        .into_iter()
+        .map(|sql| (sql, hiqlite::params!()))
+        .collect::<Vec<_>>();
+    client
+        .txn(statements)
+        .await
+        .expect("rewind only dispatch")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("commit pre-dispatch catalog");
+
+    let error = match HiqliteAuthStore::open(client.clone(), &telemetry).await {
+        Ok(_) => panic!("strict open admitted a writer to a pre-dispatch cluster"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("command dispatch migration has not been committed by a voter"),
+        "{error}"
+    );
+    let store = HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+        .await
+        .expect("voter installs dispatch");
+    drop(store);
+    HiqliteAuthStore::open(client, &telemetry)
+        .await
+        .expect("strict open after voter migration");
+}
+
 /// Plan removal of an exact, empty replicated fixture extension before an
 /// older migration reconstructs its dependencies.
 /// A historical queue fixture cannot retain half of the independent managed
@@ -14475,6 +14608,7 @@ async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     assert_unactivated_contract_baseline(client).await;
+    let dispatch_drops = replicated_dispatch_drops(client).await;
     // These independently recognized current extensions must be validated
     // before the queue teardown. Their drops join the one transaction below.
     let coordination_drops = replicated_coordination_drops(client).await;
@@ -14663,8 +14797,9 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     assert_eq!(jobs.len(), 1);
     let translation_drops =
         queue_fixture::validated_empty_translation_rewind(&shape, &counts, jobs[0].value);
-    let mut statements: Vec<_> = scan_request_drops
+    let mut statements: Vec<_> = dispatch_drops
         .into_iter()
+        .chain(scan_request_drops)
         .chain(coordination_drops)
         .chain(source_drops)
         .chain(tail_drops)

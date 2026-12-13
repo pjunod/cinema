@@ -266,12 +266,14 @@ async fn replicated_progressive_retarget_upgrade_preserves_owned_data_and_refuse
     // The v124 dispatch views refer to both the continuity table and its demand
     // column. The historical translation fixture predates that extension.
     assert_unactivated_contract_baseline(&client).await;
-    let mut statements: Vec<_> =
-        replicated_source_tail_drops(&client, |name| name.starts_with("dispatch_turn_"))
-            .await
-            .into_iter()
-            .map(|sql| (sql, hiqlite::params!()))
-            .collect();
+    let mut rewind = replicated_dispatch_drops(&client).await;
+    rewind.extend(
+        replicated_source_tail_drops(&client, |name| name.starts_with("dispatch_turn_")).await,
+    );
+    let mut statements: Vec<_> = rewind
+        .into_iter()
+        .map(|sql| (sql, hiqlite::params!()))
+        .collect();
     statements.extend([
         ("ALTER TABLE subtitle_translation_source_bindings DROP COLUMN source_proof_kind".to_owned(),hiqlite::params!()),
         ("ALTER TABLE subtitle_translation_assets DROP COLUMN promoted_sha256".to_owned(),hiqlite::params!()),

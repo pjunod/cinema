@@ -353,7 +353,7 @@ impl TranscodeManager {
             envelope.request.audio_offset_ms.clamp(-15_000, 15_000)
         };
         let mut context = Self::candidate_context(&catalog.candidate);
-        context.canonical_caps = Some(query.caps.clone());
+        context.bind_canonical_caps(query.caps.clone());
         context.catalog_query = Some(query);
         context.planning_binding = Some(binding);
         context.planning_snapshot = Some(Arc::new(snapshot));
