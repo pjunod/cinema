@@ -2546,8 +2546,9 @@ Registered outside the `{segment}` catch-all: a static path segment wins over
 a parameter regardless of registration order, and `status` is not a valid
 segment name anyway.
 
-The body is an **untagged** two-arm enum, so existing live clients see
-byte-for-byte the object they already consume. VOD is the primary
+The body is an **untagged** two-arm enum, so existing live clients see the
+object they already consume, with only additive optional keys such as
+`sent_stream`. VOD is the primary
 presentation, and its arm carries `producer_state`, `producer_hold`,
 `producer_decision`, `published_end_ms`, `ready_ahead_end_ms`,
 `fetched_end_ms`, `ahead_seconds`, `materialized_segments`/`_bytes`,
@@ -2843,8 +2844,10 @@ What each producer fills today:
 | Live TV | container; encoded video codec, plus width and height when the plan scales; encoded audio codec | planned |
 | Direct play | `packaging: file` | planned |
 
-A rolling encode omits the video bitrate, profile, frame rate and container:
-the session does not record them, and a retry may change the muxer. Its audio
+A rolling encode omits the video bitrate and profile (the session does not
+record them), the frame rate (the session freezes the source's rate, and a
+contract that normalizes geometry may change the output's) and the container
+(a retry may change the muxer). Its audio
 is absent when the session records neither a typed delivery nor the legacy
 AAC encode. Live TV omits an encoded track's channel count (the plan holds a ceiling the
 encoder may lower), an encode's dynamic range, the frame rate (no filter fixes

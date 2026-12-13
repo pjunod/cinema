@@ -3241,10 +3241,16 @@ pub(super) async fn session_info(
 /// `grade` the start response reports, and the audio decision
 /// (`audio_delivery`, `source_audio_index`). `None` before that plan exists.
 ///
-/// Left out because the session does not record them: a transcode's video
-/// bitrate, profile and frame rate, and its container (a retry may change
-/// the muxer). A cached or retained generation records no audio decision of
-/// its producer beyond the typed delivery.
+/// Left out: a transcode's video bitrate and profile (the session does not
+/// record them), its frame rate (the frozen rate is the source's, and a
+/// normalizing contract may change the output's), and its container (a
+/// retry may change the muxer).
+///
+/// Audio follows the same rules for every way a session is built. A cached
+/// or retained transcode freezes `FrozenHlsCodecFacts::encoded(plan)`, so it
+/// reports `encode` `aac` when that plan runs the legacy AAC arguments; a
+/// retained copy reports from its `aac` flag. Either carries no
+/// `source_index` when it resolved no soundtrack of its own.
 pub(super) fn rolling_sent_stream(
     id: &str,
     s: &Session,
@@ -3300,7 +3306,7 @@ pub(super) fn rolling_sent_stream(
                 .and_then(|entry| match entry.get(..4) {
                     Some("avc1" | "avc3") => Some("h264"),
                     Some("hvc1" | "hev1" | "dvh1" | "dvhe") => Some("hevc"),
-                    Some("av01") => Some("av1"),
+                    // `transcode::VideoCodec` encodes only H.264 and HEVC.
                     _ => None,
                 });
             let size = |value: Option<i64>| {

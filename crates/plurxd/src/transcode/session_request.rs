@@ -234,9 +234,10 @@ pub struct SessionInfo {
     #[serde(skip)]
     pub placement: SessionPlacement,
     /// What this session sends (API §9.7), from the plan it recorded when it
-    /// was built. Set only on the `/hls/{session}/status` answer
-    /// (`rolling_sent_stream`); the activity listing and control responses
-    /// leave it out.
+    /// was built. Built with the HLS status publication
+    /// (`rolling_sent_stream`) for the `/hls/{session}/status` answer; the
+    /// control path's preparation-settlement copy clears it, and the activity
+    /// listing and stats overlay never set it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sent_stream: Option<plurx_core::playback::sent_stream::SentStream>,
 }
