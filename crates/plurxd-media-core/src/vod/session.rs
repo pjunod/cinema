@@ -1501,6 +1501,27 @@ impl crate::playback_control::PreparationGate for VodPreparationGate {
         })
     }
 
+    fn accepted_capabilities<'a>(
+        &'a self,
+        generation: String,
+        owner_epoch: i64,
+    ) -> crate::playback_control::CapabilitiesAnswer<'a> {
+        Box::pin(async move {
+            let mut sessions = self.shared.sessions.lock().await;
+            let session = self.bound(&mut sessions)?;
+            if session.tombstone.is_some() {
+                return None;
+            }
+            let capabilities = session
+                .control
+                .lock()
+                .ok()?
+                .accepted_capabilities_for_owner(&generation, owner_epoch)
+                .cloned();
+            capabilities
+        })
+    }
+
     fn staged_observation_is_current<'a>(
         &'a self,
         fence: crate::playback_control::AcceptedControlFence,

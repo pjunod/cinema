@@ -344,8 +344,10 @@ fn prepared_cached_recovery_recipe_matches(
         && predecessor.request.presentation == Presentation::Vod
         && successor.request.presentation == Presentation::Vod
         && successor.request.automatic
-        && predecessor.decoder_caps.is_some()
-        && predecessor.decoder_caps == successor.decoder_caps
+        && crate::playback_control::same_decoder_constraints(
+            predecessor.decoder_caps.as_ref(),
+            successor.decoder_caps.as_ref(),
+        )
         && crate::transcode::grade_intent_from_request(&predecessor.request)
             == crate::transcode::grade_intent_from_request(&successor.request)
         && catalog.candidate.identity_matches()

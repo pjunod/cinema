@@ -335,7 +335,10 @@ impl TranscodeManager {
                 || previous.request.file_id != envelope.request.file_id
                 || previous.request.kind.copy_contract() != query.copy_contract
                 || previous.presentation_target != envelope.presentation_target
-                || previous.decoder_caps != envelope.decoder_caps
+                || !crate::playback_control::equivalent_decoder_caps(
+                    previous.decoder_caps.as_ref(),
+                    envelope.decoder_caps.as_ref(),
+                )
             {
                 return Err("the cold deferred FEL intent changed its current incumbent".into());
             }

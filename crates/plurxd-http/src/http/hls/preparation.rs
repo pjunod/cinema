@@ -3274,29 +3274,29 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         staged_request.split_audio = false;
         staged_request.vod_copy_layout = None;
     }
-    let mut decoder_caps = predecessor.decoder_caps.clone();
-    if processing.is_some() && deferred_fel.is_none() && candidate.candidate_context.is_some() {
-        if let Some(runtime) = state
-            .transcode
-            .vod_accepted_capabilities(session_id, &route.incarnation_id, route.owner_epoch)
-            .await
-        {
-            if let (Some(planned), Some(accepted)) =
-                (decoder_caps.as_ref(), runtime.decoder_caps.as_ref())
+    // Early refusal of processed work the commit fence would retire anyway.
+    // Currency is decided by decoder constraints and presentation target, not
+    // by revisions, which create and control number independently. Without an
+    // accepted snapshot the commit fence decides.
+    if processing.is_some() && candidate.candidate_context.is_some() {
+        let accepted = tokio::time::timeout(
+            PREPARATION_STORE_BUDGET,
+            gate.accepted_capabilities(route.incarnation_id.clone(), route.owner_epoch),
+        )
+        .await
+        .ok()
+        .flatten();
+        if let Some(accepted) = accepted.filter(|accepted| accepted.decoder_caps.is_some()) {
+            if accepted.presentation_target != predecessor.presentation_target
+                || !crate::playback_control::same_decoder_constraints(
+                    predecessor.decoder_caps.as_ref(),
+                    accepted.decoder_caps.as_ref(),
+                )
             {
-                // Create and control number decoder observations independently.
-                // The verified recipe remains valid only for the same decoder
-                // constraints and presentation target. Bind the successor to
-                // the accepted control revision used by the commit fence.
-                if planned.video != accepted.video
-                    || predecessor.presentation_target != runtime.presentation_target
-                {
-                    return PreparationStageOutcome::refused(
-                        session_id,
-                        PreparationStageRefusal::ProcessedCapabilitiesChanged,
-                    );
-                }
-                decoder_caps = runtime.decoder_caps;
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::ProcessedCapabilitiesChanged,
+                );
             }
         }
     }
@@ -3316,7 +3316,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             .as_ref()
             .map(|context| context.candidate_id),
         presentation_target: predecessor.presentation_target,
-        decoder_caps,
+        decoder_caps: predecessor.decoder_caps.clone(),
         protocol_version: crate::media_pool::PROTOCOL_VERSION,
         incarnation_id: staged_incarnation_id.clone(),
         principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {

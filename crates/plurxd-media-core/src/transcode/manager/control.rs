@@ -1349,17 +1349,6 @@ impl TranscodeManager {
         ))
     }
 
-    pub async fn vod_accepted_capabilities(
-        &self,
-        session_id: &str,
-        generation: &str,
-        owner_epoch: i64,
-    ) -> Option<crate::playback_control::DynamicCapabilities> {
-        self.vod
-            .accepted_capabilities(session_id, generation, owner_epoch)
-            .await
-    }
-
     pub async fn promote_prepared_session(&self, session_id: &str) {
         let _ = self.vod.promote_prepared_session(session_id).await;
     }

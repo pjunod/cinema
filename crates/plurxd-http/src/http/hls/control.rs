@@ -3143,11 +3143,11 @@ async fn candidate_snapshot_current(
     }
     let Some(latest) = latest else { return false };
     if latest.presentation_target != recipe.presentation_target
-        || latest.decoder_caps != recipe.decoder_caps
+        || !crate::playback_control::same_decoder_constraints(
+            latest.decoder_caps.as_ref(),
+            recipe.decoder_caps.as_ref(),
+        )
     {
-        return false;
-    }
-    if latest.decoder_caps.is_none() {
         return false;
     }
     let Some(catalog) = recipe.candidate_catalog.as_ref() else {

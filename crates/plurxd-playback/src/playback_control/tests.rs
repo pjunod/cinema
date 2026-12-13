@@ -17762,3 +17762,36 @@ fn a_copy_is_not_a_rung_for_auto_or_original() {
         PreparationDecision::Unchanged,
     );
 }
+
+#[test]
+fn decoder_identity_compares_constraints_across_revision_domains() {
+    let caps: plurx_core::playback::DeviceCaps = serde_json::from_value(serde_json::json!({
+        "v": 2,
+        "video": [{"codec": "hevc", "present": ["sdr", "pq"], "dv_profiles": [8]}],
+        "audio": ["aac"], "containers": ["mp4"], "transports": ["hls"]
+    }))
+    .expect("caps");
+    // Create stamps the presentation target revision; control numbers its own.
+    let created = DecoderCapsSnapshot::from_device_caps(&caps, 5).expect("create snapshot");
+    let controlled = DecoderCapsSnapshot::from_device_caps(&caps, 1).expect("control snapshot");
+    assert_ne!(
+        created, controlled,
+        "the control merge still sees two revisions"
+    );
+    assert!(created.same_constraints(&controlled));
+    assert!(same_decoder_constraints(Some(&created), Some(&controlled)));
+    assert!(equivalent_decoder_caps(Some(&created), Some(&controlled)));
+
+    let mut lost = controlled.clone();
+    lost.video.clear();
+    assert!(!same_decoder_constraints(Some(&created), Some(&lost)));
+    assert!(!equivalent_decoder_caps(Some(&created), Some(&lost)));
+
+    assert!(
+        !same_decoder_constraints(None, None),
+        "unknown never matches"
+    );
+    assert!(!same_decoder_constraints(Some(&created), None));
+    assert!(equivalent_decoder_caps(None, None), "both unknown agree");
+    assert!(!equivalent_decoder_caps(None, Some(&created)));
+}

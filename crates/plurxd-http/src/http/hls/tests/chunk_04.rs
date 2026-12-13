@@ -1723,11 +1723,23 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
         }),
         ..predecessor.clone()
     };
+    let mut changed_decoder = predecessor.clone();
+    changed_decoder
+        .decoder_caps
+        .as_mut()
+        .expect("decoder")
+        .video
+        .clear();
     for (predecessor, expected) in [
         (
             stale_predecessor,
             PreparationStageOutcome::Refused(PreparationStageRefusal::ProcessedCapabilitiesChanged),
         ),
+        (
+            changed_decoder,
+            PreparationStageOutcome::Refused(PreparationStageRefusal::ProcessedCapabilitiesChanged),
+        ),
+        // Same constraints and target; create revision 5, control revision 1.
         (predecessor, PreparationStageOutcome::Staged),
     ] {
         let outcome = super::preparation::stage_prepared_successor_with_delivery_as(
