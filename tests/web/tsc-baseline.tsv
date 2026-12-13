@@ -42,8 +42,8 @@ crates/plurxd/src/web/pages/home.js	TS2339	1
 crates/plurxd/src/web/pages/library-channels-page.js	TS2339	19
 crates/plurxd/src/web/pages/live-tv-controls.js	TS2339	25
 crates/plurxd/src/web/pages/live-tv-controls.js	TS2551	12
-crates/plurxd/src/web/pages/live-tv.js	TS2339	43
-crates/plurxd/src/web/pages/live-tv.js	TS2551	4
+crates/plurxd/src/web/pages/live-tv.js	TS2339	30
+crates/plurxd/src/web/pages/live-tv.js	TS2551	2
 crates/plurxd/src/web/pages/reader.js	TS2339	4
 crates/plurxd/src/web/pages/recordings.js	TS2339	17
 crates/plurxd/src/web/pages/settings-developer.js	TS2339	1
@@ -69,7 +69,7 @@ crates/plurxd/src/web/player/projection-chrome.js	TS2339	1
 crates/plurxd/src/web/player/projection-chrome.js	TS2551	1
 crates/plurxd/src/web/player/stall-diagnosis.js	TS2339	10
 crates/plurxd/src/web/player/stall-diagnosis.js	TS2551	2
-crates/plurxd/src/web/player/stats.js	TS2339	40
+crates/plurxd/src/web/player/stats.js	TS2339	35
 crates/plurxd/src/web/player/stats.js	TS2345	2
 crates/plurxd/src/web/player/stats.js	TS2551	2
 crates/plurxd/src/web/player/surface.js	TS2339	5

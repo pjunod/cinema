@@ -842,45 +842,6 @@
   .pseek:focus-visible{outline:2px solid var(--accent);outline-offset:5px;border-radius:3px}
   .picon:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
   @media(max-width:520px){ .ptransport .nudge{display:none} }   /* tight phones: drop ±10s, keep the scrubber */
-  /* Playback info panel. It owns its own taps (there's a close button — touch
-     has no "i" key to press), so it's bounded: never taller than the space
-     between the two control bars, and the readout scrolls inside it rather
-     than growing over them. */
-  /* Wide enough to lay the sections out side by side. It was a 360px column
-     that every real session overflowed — a 4K transcode fills five sections
-     and roughly thirty rows, so the numbers people actually compare (what the
-     decoder is doing, against what the network and the server are doing) were
-     never on screen together and had to be scrolled between and remembered.
-     Capped against the viewport, so a narrow window still gets the old single
-     column rather than a panel wider than the video. */
-  /* One corner, in every size. The panel used to anchor left and mini alone
-     anchored right, so changing size threw the readout across the picture and
-     the eye had to go find it again. Right-anchored throughout: the same
-     corner every time, and the left two thirds of the frame — where faces and
-     subtitles live — are never covered. */
-  .statsov{position:absolute;top:64px;right:20px;left:auto;width:min(780px,calc(100vw - 40px));
-    /* 64 above + 114 below. The transport bar is ~50px tall; the rest is the
-       gap that keeps the panel's edge clear of it. This is a bound, not a
-       promise of fit — the body scrolls inside it rather than growing over
-       the controls. positionStats() re-measures both bars on coarse pointers
-       and overrides top/max-height inline, which beats anything here. */
-    max-height:calc(100dvh - 178px);
-    background:rgba(8,10,15,.88);border:1px solid rgba(255,255,255,.12);border-radius:9px;
-    font:10.5px/1.34 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#e8e8ea;
-    display:none;flex-direction:column;overflow:hidden;backdrop-filter:blur(5px);z-index:5}
-  .statsov.on{display:flex}
-  .statshd{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px;
-    padding:5px 5px 5px 9px;border-bottom:1px solid rgba(255,255,255,.1);
-    font:600 9px/1 ui-sans-serif,system-ui,sans-serif;text-transform:uppercase;letter-spacing:.06em;color:rgba(255,255,255,.55)}
-  .statsmodes{display:flex;gap:3px;margin-left:auto}
-  .statsmodes button{border:0;border-radius:999px;background:rgba(255,255,255,.07);color:rgba(255,255,255,.58);
-    padding:4px 8px;font:650 9px/1 ui-sans-serif,system-ui,sans-serif;letter-spacing:.02em;cursor:pointer;text-transform:none}
-  .statsmodes button.on{background:var(--accent);color:#fff}
-  .statsmodes button:focus-visible{outline:2px solid #fff;outline-offset:2px}
-  .statsx{background:transparent;border:0;color:rgba(255,255,255,.6);font-size:12px;line-height:1;cursor:pointer;padding:4px 6px;border-radius:5px}
-  .statsx:hover{background:rgba(255,255,255,.1);color:#fff}
-  .statsov[data-mode=mini]{width:min(736px,calc(100vw - 32px))}
-  .statsov .stat-good{color:#8ad7b4}.statsov .stat-warn{color:#f1c278}.statsov .stat-bad{color:#ff8d8d}.statsov .stat-muted{color:#acb7c9}
   .pmenu{position:absolute;top:60px;right:20px;min-width:190px;max-width:300px;background:rgba(14,16,22,.97);border:1px solid rgba(255,255,255,.14);
     border-radius:10px;padding:6px;display:none;z-index:6;box-shadow:0 10px 30px rgba(0,0,0,.5)}
   /* Opened from the transport rather than the top bar: sit above the button
@@ -898,25 +859,9 @@
      free-floating over them. The controls stay reachable with a panel open —
      on a phone there is no keyboard shortcut to escape one. */
   @media(pointer:coarse){
-    /* A tablet is coarse-pointer too, so stretching the panel corner to corner
-       buried the picture under a readout on anything bigger than a phone. It
-       keeps the desktop card, just inset for the safe area and allowed to fill
-       the width on a screen too narrow for 360px. Height is capped, not pinned
-       to both edges — pinned made it as tall as the gap no matter how little it
-       held; positionStats() caps it against the real bars instead. */
-    .statsov{top:calc(env(safe-area-inset-top,0px) + 96px);right:12px;left:auto;
-      width:min(880px,calc(100vw - 24px));
-      max-height:calc(100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px) - 190px)}
     .pmenu{top:calc(env(safe-area-inset-top,0px) + 92px);right:12px;max-width:min(300px,calc(100vw - 24px));
       max-height:calc(100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px) - 190px);overflow-y:auto;overscroll-behavior:contain}
     .pmenu.low{top:auto;bottom:calc(env(safe-area-inset-bottom,0px) + 76px)}
-    /* the synopsis strip and the stats panel both want the lower half — the
-       one you just asked for wins */
-    .player.statson .pinfo{display:none}
-  }
-  @media(pointer:coarse){
-    /* Mini shrink-wraps here too; only its ceiling changes, to the touch inset. */
-    .statsov[data-mode=mini]{max-width:calc(100vw - 24px)}
   }
   .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--line);
     padding:10px 16px;border-radius:10px;z-index:60;opacity:0;transition:opacity .2s;pointer-events:none}
@@ -1953,7 +1898,7 @@
   [data-theme=noirr] .specs,[data-theme=noirr] .kvgrid,[data-theme=noirr] .epmeta,[data-theme=noirr] .poster .s,
   [data-theme=noirr] .crumbs,[data-theme=noirr] .amsec,[data-theme=noirr] .activity{font-family:var(--font-mono)}
   [data-theme=noirr] .top nav a{text-transform:lowercase}
-  [data-theme=noirr] .logbox,[data-theme=noirr] .statsov,[data-theme=noirr] .ploadSub{font-family:var(--font-mono)}
+  [data-theme=noirr] .logbox,[data-theme=noirr] .pi-panel,[data-theme=noirr] .pi-strip,[data-theme=noirr] .ploadSub{font-family:var(--font-mono)}
   [data-theme=noirr] h2.section{text-transform:lowercase;font-weight:500;letter-spacing:.1em}
   [data-theme=noirr] label,[data-theme=noirr] .amsec{text-transform:lowercase;font-weight:500}
   [data-theme=noirr] h1{letter-spacing:-.01em}
@@ -2073,8 +2018,7 @@
   :is([data-theme=panoptic],[data-theme=redline],[data-theme=panovic],[data-theme=copper]) .filebox,
   :is([data-theme=panoptic],[data-theme=redline],[data-theme=panovic],[data-theme=copper]) .amenu,
   :is([data-theme=panoptic],[data-theme=redline],[data-theme=panovic],[data-theme=copper]) .pmenu,
-  :is([data-theme=panoptic],[data-theme=redline],[data-theme=panovic],[data-theme=copper]) .toast,
-  :is([data-theme=panoptic],[data-theme=redline],[data-theme=panovic],[data-theme=copper]) .statsov{
+  :is([data-theme=panoptic],[data-theme=redline],[data-theme=panovic],[data-theme=copper]) .toast{
     background:var(--glass);border-color:var(--hairline);
     -webkit-backdrop-filter:blur(20px) saturate(1.3);backdrop-filter:blur(20px) saturate(1.3);
     box-shadow:var(--shadow),inset 0 1px rgba(255,255,255,.035)
@@ -3521,33 +3465,123 @@
 @media(max-width:600px){header.top nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%;overflow:visible;gap:0}header.top nav a{padding:10px 4px;font-size:12px;text-align:center;white-space:normal;min-width:0}}
 @media(max-width:899px){[data-layout=theater]:has(.th-top .dvr-global.on){--th-top:100px}[data-layout=theater] .th-top{flex-wrap:wrap;padding-top:4px;padding-bottom:4px;gap:8px}[data-layout=theater] .th-top .search{flex:1 1 80px;width:80px;min-width:0}[data-layout=theater] .th-top .dvr-global{order:4;max-width:100%;white-space:normal;margin-right:auto}[data-layout=theater] .th-top .dvr-global.on{flex-basis:100%;width:100%;justify-content:center}[data-layout=theater] .th-pills{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:calc(100% - 28px);border-radius:18px;gap:2px}[data-layout=theater] .th-pills a{text-align:center;padding:8px 4px;min-width:0;font-size:12px;white-space:normal}[data-layout=theater] main#main{padding-bottom:120px}[data-layout=catalog] .px-foot .dvr-global{order:5;max-width:100%;white-space:normal;flex-basis:100%}}
 
-/* Playback info: the same reading order on phones, tablets and desktop. */
-.statsov{font:15px/1.5 system-ui,sans-serif;background:rgba(20,23,30,.97);border-radius:19px;container-type:inline-size}
-.statsov[data-mode=standard],.statsov[data-mode=details],.statsov[data-mode=debug]{width:min(736px,calc(100vw - 32px))}
-.statsov .statshd{padding:16px 20px 12px;display:grid;grid-template-columns:minmax(0,1fr) auto;color:#f3f5f9;font:650 21px/1.25 system-ui;text-transform:none;letter-spacing:normal}
-.statsov .statsmodes{grid-row:2;grid-column:1 / -1;margin:8px 0 0;gap:4px;flex-wrap:wrap}
-.statsov .statsmodes button{font:500 14px/1.3 system-ui;min-height:44px;padding:8px 12px;border-radius:9px}
-.statsov .statsmodes button.on{background:#203450;color:#8bb8ff}
-.statsov .statsx{grid-row:1;grid-column:2;min-width:44px;min-height:44px;font-size:20px}
-.statsov .statsbody{padding:22px 24px;overflow-y:auto;min-height:0}
-.pi-state{color:#8bb8ff;font-weight:600;margin-bottom:18px}
-.pi-hero,.pi-tracks,.pi-metrics{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}
-.pi-fact{min-width:0;overflow-wrap:anywhere}.pi-label{display:block;font-size:13px;color:#acb7c9}
-.pi-fact strong{display:block;font-size:23px;font-weight:600;font-variant-numeric:tabular-nums;margin:5px 0}
-.pi-fact p,.pi-explanation p,.pi-help{font-size:14px;color:#acb7c9;margin:5px 0 0}
-.pi-picture strong{font-size:36px;letter-spacing:-.035em;line-height:1.15}
-.pi-hero>.pi-fact+ .pi-fact{border-left:1px solid #343d4d;padding-left:24px}
-.pi-explanation{padding:14px 16px;border-radius:10px;background:#1e232d;margin:20px 0}
-.pi-tracks{border-bottom:1px solid #343d4d;padding-bottom:20px}.pi-tracks strong{font-size:16px}
-.pi-metrics{margin-top:20px;grid-template-columns:repeat(3,minmax(0,1fr))}.pi-metrics strong{font-size:25px}
-.pi-group{border-bottom:1px solid #343d4d}.pi-group summary{cursor:pointer;font-weight:600;padding:16px 0;min-height:48px}
-.pi-group summary:focus-visible{outline:2px solid #8bb8ff;outline-offset:2px}
-.pi-row{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:16px;padding:12px 0;border-top:1px solid #343d4d;overflow-wrap:anywhere}
-.pi-row b{font-weight:500}.pi-row small{display:block;font-size:12px;color:#acb7c9;margin-top:4px}.pi-row small[data-stats-note="enhancement"]{white-space:pre-line}.pi-row small[data-stats-note="dv_metadata"],.pi-row small[data-stats-note="display_target"]{white-space:pre-line}.pi-row>.v{text-align:right;font-variant-numeric:tabular-nums}
-.pi-compact{display:flex;flex-wrap:wrap;gap:12px 24px}.pi-compact .pi-fact{flex:1 1 140px;min-width:0;overflow-wrap:anywhere}.pi-compact strong{font-size:19px}
-@container(max-width:520px){.pi-hero,.pi-tracks,.pi-metrics,.pi-row{grid-template-columns:minmax(0,1fr);gap:14px}.pi-hero>.pi-fact+ .pi-fact{border-left:0;border-top:1px solid #343d4d;padding:14px 0 0}.pi-row>.v{text-align:left}.statsov .statsbody{padding:18px 16px}.statsov .statshd{padding:12px 16px}.statsov .statsmodes button{padding:8px;font-size:13px}}
-
-.live-stats{position:fixed!important;top:20px!important;right:20px!important;max-height:calc(100dvh - 40px)!important;z-index:9999!important}
+/* Playback info (docs/clients/PLAYBACK-INFO-DESIGN.md §3, §3.1). One panel for
+   the player and Live TV: docked beside the picture when at least 900 px of
+   player remains, otherwise a sheet over it. Flat sections and hairline rules;
+   three type levels (24, 14, 12 px) and two weights (400, 600); the 4-pt
+   spacing scale; colours by role from the theme, so every data-theme and the
+   Marquee palette carry through. Nothing translucent sits behind its text. */
+.pi-panel{--pi-info:var(--info,var(--accent));position:absolute;z-index:7;display:none;flex-direction:column;min-height:0;
+  background:var(--bg);color:var(--text);font:400 14px/1.43 var(--font,system-ui,sans-serif);font-variant-numeric:tabular-nums;
+  text-align:left;overflow:hidden;cursor:default}
+.pi-panel.on{display:flex}
+.pi-panel.pi-dock{top:0;right:0;bottom:0;width:456px;border-left:1px solid var(--line)}
+.pi-panel.pi-side{top:0;right:0;bottom:0;width:min(364px,100%);border-left:1px solid var(--line)}
+.pi-panel.pi-bottom{left:0;right:0;bottom:0;max-height:min(72%,640px);border-top:1px solid var(--line);
+  padding-bottom:env(safe-area-inset-bottom,0px)}
+.pi-panel button{font:inherit;color:inherit;background:none;border:0;margin:0;cursor:pointer;text-align:inherit}
+.pi-panel :focus-visible,.pi-strip :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+/* Flat sections: a control that carries a hairline (a topic row's rule, a
+   tab's underline) has square ends, focused or not; its ring is square too. */
+.pi-panel .pi-trow,.pi-panel .pi-tab,.pi-panel .pi-trow:focus-visible,.pi-panel .pi-tab:focus-visible{border-radius:0}
+.pi-glyph{width:1em;height:1em;flex:none;display:inline-block;vertical-align:-.14em}
+.pi-ok{color:var(--good)}.pi-warn{color:var(--warn)}.pi-info{color:var(--pi-info)}.pi-bad{color:var(--bad)}
+.pi-accent{color:var(--accent)}.pi-neutral{color:var(--muted)}.pi-strong{color:var(--text)}
+.pi-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap}
+.pi-hd{flex:none;display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:16px 24px 8px}
+.pi-hd-text{min-width:0}
+.pi-eyebrow{margin:0;font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+.pi-name{margin-top:4px;font-weight:600;overflow-wrap:anywhere}
+.pi-state{display:flex;align-items:center;gap:8px;margin-top:4px;font-size:12px;color:var(--muted)}
+.pi-state.pi-warn,.pi-state.pi-bad{font-weight:600}
+.pi-state.pi-warn{color:var(--warn)}.pi-state.pi-bad{color:var(--bad)}
+.pi-state-title{color:var(--muted);font-weight:400;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pi-acts{flex:none;display:flex;gap:4px;margin:-8px -12px 0 0}
+.pi-ibtn{min-width:44px;min-height:44px;display:grid;place-items:center;border-radius:8px;color:var(--muted)!important}
+.pi-ibtn:hover{color:var(--text)!important;background:var(--panel2)}
+.pi-ibtn .pi-glyph{width:20px;height:20px}
+.pi-tabs{flex:none;display:flex;gap:16px;padding:0 24px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none}
+.pi-tab{min-height:44px;padding:12px 0;border-bottom:2px solid transparent!important;color:var(--muted)!important;white-space:nowrap}
+.pi-tab[aria-selected=true]{color:var(--text)!important;font-weight:600;border-bottom-color:var(--accent)!important}
+.pi-hd-sheet{align-items:center;padding:4px 8px 0 16px;min-height:52px}
+.pi-sheet-title{display:flex;align-items:center;gap:4px;margin:0;font-size:14px;font-weight:600}
+.pi-sheet-title h2{margin:0;font-size:14px;font-weight:600}
+.pi-sheet-title .pi-ibtn{margin-left:-12px}
+.pi-hd-sheet .pi-acts{margin:0}
+.pi-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:24px;padding:16px 24px 24px}
+.pi-body:focus{outline:none}
+.pi-side .pi-body,.pi-bottom .pi-body{padding:12px 16px 16px}
+.pi-verdict-wrap .pi-state{margin:0 0 8px}
+.pi-verdict{display:flex;align-items:center;gap:8px;margin:0;font-size:24px;font-weight:600;line-height:1.25}
+.pi-verdict .pi-glyph{width:.9em;height:.9em}
+.pi-reason{margin:8px 0 0;color:var(--muted);text-wrap:pretty}
+.pi-topics{display:flex;flex-direction:column}
+.pi-trow{display:flex;align-items:center;gap:12px;width:100%;min-height:44px;padding:12px 0;border-top:1px solid var(--line)!important}
+.pi-trow[data-pi-open]:hover .pi-tt b{text-decoration:underline;text-underline-offset:3px}
+.pi-tt{flex:1 1 auto;min-width:0;display:block}
+.pi-tt b{display:block;font-weight:600}
+.pi-tt>span{display:flex;align-items:center;gap:4px;margin-top:4px;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.pi-tt>.pi-line.pi-warn{color:var(--warn)}
+.pi-tt>.pi-was{color:var(--pi-info)}
+.pi-trow.pi-plain .pi-tt b{font-weight:400}
+.pi-trow .pi-chev{width:16px;height:16px;color:var(--muted)}
+.pi-grp{display:flex;flex-direction:column;min-width:0}
+.pi-grp>.pi-eyebrow{padding-bottom:8px}
+.pi-kv,.pi-dr{display:flex;justify-content:space-between;align-items:baseline;gap:16px;border-top:1px solid var(--line)}
+.pi-kv{padding:8px 0}
+.pi-dr{padding:4px 0;min-height:32px;align-items:center}
+.pi-k{flex:none;max-width:52%;color:var(--muted)}
+.pi-v{min-width:0;text-align:right;overflow-wrap:anywhere}
+.pi-v small{display:block;margin-top:4px;font-size:12px;color:var(--muted);white-space:pre-line}
+.pi-v .pi-glyph{margin-right:4px}
+.pi-age{color:var(--muted)}
+.pi-note{margin:8px 0 0;font-size:12px;color:var(--muted);text-wrap:pretty}
+.pi-cmp{width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed}
+.pi-cmp th,.pi-cmp td{text-align:left;font-weight:400;vertical-align:baseline;padding:8px 12px 8px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.pi-cmp th:last-child,.pi-cmp td:last-child{padding-right:0}
+.pi-cmp thead th{border-top:0;padding:0 12px 8px 0;font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+.pi-cmp thead th:first-child{width:26%}
+.pi-cmp.pi-one thead th:first-child{width:38%}
+.pi-cmp tbody th{color:var(--muted);font-size:14px;font-weight:400;letter-spacing:normal;text-transform:none}
+.pi-cmp td.pi-chg{color:var(--pi-info)}
+.pi-cmp td.pi-same{color:var(--muted)}
+.pi-copy-row{display:flex}
+.pi-tbtn{display:inline-flex;align-items:center;gap:8px;min-height:44px;padding:0 16px!important;border:1px solid var(--line)!important;border-radius:8px;font-weight:600}
+.pi-tbtn:hover{background:var(--panel2)!important}
+/* The strip: one opaque line pinned over the picture's top left. */
+.pi-strip{position:absolute;left:24px;top:72px;z-index:5;display:flex;align-items:center;gap:16px;max-width:calc(100% - 48px);
+  padding:8px 12px;background:var(--bg);color:var(--muted);border:1px solid var(--line);border-radius:0;
+  font:400 14px/1.43 var(--font,system-ui,sans-serif);font-variant-numeric:tabular-nums;white-space:nowrap}
+.pi-strip[hidden]{display:none}
+.pi-strip-items{display:flex;align-items:center;gap:16px;min-width:0;overflow:hidden}
+.pi-strip-item{display:inline-flex;align-items:center;gap:4px}
+.pi-strip b{font-weight:600;color:var(--text)}
+.pi-sbtn{min-width:44px;min-height:44px;margin:-8px -4px;display:grid;place-items:center;border-radius:8px;
+  background:none;border:0;color:var(--muted);cursor:pointer}
+.pi-sbtn:hover{color:var(--text)}
+.pi-sbtn .pi-glyph{width:18px;height:18px}
+@media(max-width:700px){.pi-strip .pi-optional{display:none}.pi-strip{left:12px;max-width:calc(100% - 24px)}}
+.player.idle .pi-strip{opacity:1;visibility:visible}
+@media(pointer:coarse){.pi-strip{top:calc(env(safe-area-inset-top,0px) + 104px)}}
+/* Docking refits the picture's box only: the player element keeps its size,
+   so the Auto-quality ceiling, the stream and its quality stay as they were
+   (design §3). The controls and notices share the remaining width. */
+.player.pi-docked>video,.modal.watch-host .player.pi-docked>video{width:calc(100% - 456px);margin-right:456px}
+.player.pi-docked :is(.pbar,.ptimeline,.ptransport,.ploading){right:456px}
+.player.pi-docked .pskip{right:480px}
+.player.pi-docked :is(.psurface,.pindicator){margin-right:456px}
+.player.pi-docked .pquality-notice{left:calc(50% - 228px)}
+.player.pi-docked .pi-strip{display:none}
+.player.statson:has(.pi-panel.pi-bottom) .pinfo{display:none}
+@media(prefers-reduced-motion:no-preference){.pi-panel.on{animation:pi-in .16s ease-out}}
+@keyframes pi-in{from{opacity:0}to{opacity:1}}
+/* Live TV mounts the same panel: inside its full presentation (docked or a
+   sheet), or fixed over the page beside the slot and the floating dock. */
+.lth .pi-panel{z-index:30}
+.pi-panel.pi-fixed{position:fixed;z-index:60}
+.lth.pi-docked video{width:calc(100% - 456px)}
+.lth.pi-docked .lth-overlay{right:456px}
+.lth.pi-docked .lth-captions{right:480px}
 
 
 /* Watch-and-browse: one persistent finite player tracks an ordinary page slot. */
@@ -3646,7 +3680,8 @@
    the subtitle and audio menus and the Playback info panel are taller than a
    compact picture, and when they were clipped to it the top of a thirty-track
    menu was unreachable and the bottom of the readout unreadable. They hang
-   over the page now, bounded to the viewport by positionMenu / positionStats
+   over the page now, bounded to the viewport by positionMenu (Playback info
+   stays inside the player as a dock or a sheet)
    (watchPopoverBounds keeps them out from under the chrome). The picture's
    rounded corners belong to its parts instead of an overflow clip. Keep the
    fixed host opaque across the picture so a native video underlay can render
@@ -3665,13 +3700,10 @@
    the readout hangs past (both raised to 7 below so Close and the
    presentation changes stay reachable during a prepare; the panels' own ✕
    is the way out while they are open). */
-.modal.watch-host:not(.watch-full) .pmenu,.modal.watch-host:not(.watch-full) .statsov{z-index:8}
+.modal.watch-host:not(.watch-full) .pmenu,.modal.watch-host:not(.watch-full) .pi-panel{z-index:8}
 /* A fault's notice and the in-chrome spinner share the readout's corner and
    must stay on top of it — the notice carries the fault's actions. */
 .modal.watch-host:not(.watch-full) .psurface,.modal.watch-host:not(.watch-full) .pindicator{z-index:9}
-/* The readout's stylesheet width is a viewport fraction; in a picture narrower
-   than that it hung off the picture's left edge. */
-.modal.watch-host:not(.watch-full) .statsov{width:min(736px,calc(100% - 40px));max-width:calc(100% - 40px)}
 .modal.watch-host.watch-full{inset:0;width:100%;height:100%;border-radius:0;background:#000;z-index:1000}
 /* Every menu, in every presentation: as tall as its entries until the room
    measured by positionMenu runs out (its inline max-height), then it scrolls. */
@@ -4716,7 +4748,10 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 [data-layout=marquee] .pbar{justify-content:flex-start}
 [data-layout=marquee] .pbar>.row{margin-left:auto}
 [data-layout=marquee] .mq-pfacts .vbadges{gap:6px}
-[data-layout=marquee] .mq-method{display:inline-flex;align-items:center;gap:6px;min-height:24px;padding:0 8px;border-radius:6px;border:1px solid var(--line);background:var(--panel);font-size:12px;font-weight:600;white-space:nowrap}
+[data-layout=marquee] .mq-method{display:inline-flex;align-items:center;gap:6px;min-height:24px;padding:0 8px;border-radius:6px;border:1px solid var(--line);background:var(--panel);font-size:12px;font-weight:600;white-space:nowrap;position:relative;font-family:inherit;cursor:pointer}
+[data-layout=marquee] .mq-method::after{content:"";position:absolute;left:0;right:0;top:-10px;bottom:-10px}
+[data-layout=marquee] .mq-method:hover{border-color:currentColor}
+[data-layout=marquee] .mq-method:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 [data-layout=marquee] .mq-method.mq-ok{color:var(--good)}
 [data-layout=marquee] .mq-method.mq-info{color:var(--info,var(--accent))}
 [data-layout=marquee] .mq-method.mq-warn{color:var(--warn)}

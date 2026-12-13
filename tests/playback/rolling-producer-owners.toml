@@ -7874,6 +7874,9 @@ id = "process-capable-launch-method"
 # is the same removed task counted by method-spawn, not an OS child.
 # Native shared refusals: +1 status() in sharing_client.rs reads the rendered
 # HTTP response of a hostile Source refusal in a test; it launches no process.
+# Playback info sent stream (#2503): +4 status() in vodencode_tests.rs call
+# the VOD serve's own status(session) to read the sent stream description;
+# they read a session's state and launch no process.
 pattern = "\\.(?:spawn|output|status)\\s*\\("
 # The merged source inventories 968 occurrences.
 # The Linux FEL evidence test runs one command site with /bin/true or
@@ -8129,7 +8132,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/vod/tests/finite_software_restart.rs" = 2
 "crates/plurxd/src/vod/tests/retained_durable.rs" = 1
 "crates/plurxd/src/vodencode_manager_tests.rs" = 11
-"crates/plurxd/src/vodencode_tests.rs" = 28
+"crates/plurxd/src/vodencode_tests.rs" = 32
 "crates/plurxd/src/vodgen.rs" = 3
 "crates/plurxd/src/watched.rs" = 1
 # DV levels pass: the bounded stream copy and its source-lifetime mediation,

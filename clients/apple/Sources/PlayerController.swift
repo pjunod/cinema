@@ -448,6 +448,11 @@ final class PlayerController: ObservableObject {
         presentationTarget = PresentationTarget(widthPx: widthPx, heightPx: heightPx, revision: presentationRevision)
     }
     @Published private(set) var sessionStatus: PlaybackSessionStatus?
+    /// The status poll as the Playback info panel sees it (design §2.7): the
+    /// last sample for this session and whether the latest poll failed.
+    /// Display only — playback's own decisions read `sessionStatus`, which a
+    /// failed poll still clears.
+    @Published private(set) var panelStatusPoll: PanelStatusPoll?
     /// Last successful status response for a stall report. The visible status
     /// is allowed to become unavailable when a poll fails, but that failure is
     /// precisely when diagnostics must retain the last server evidence and say
@@ -1390,6 +1395,17 @@ final class PlayerController: ObservableObject {
     }
     /// The viewer's pick is published before the overlay hears of it.
     func publishSelectedSubtitleForTesting(_ index: Int?) { selectedSubtitle = index }
+    #if DEBUG
+    /// A session attached, through the same reset a real change runs.
+    func attachSessionForTesting(_ id: String?) {
+        stopStatusPolling()
+        sessionId = id
+    }
+    /// One status poll's outcome, through the poll loop's own publisher.
+    func publishStatusPollForTesting(_ status: PlaybackSessionStatus?, session: String, now: Date) {
+        publishPanelTelemetry(status, session: session, now: now)
+    }
+    #endif
     var pgsOverlayLoadingRangeForTesting: Range<Int>? { pgsOverlayLoadingRange }
     /// Every explicit viewer command invalidates recovery work that crossed an
     /// await. Session generation alone cannot see pause/resume or native seek.
@@ -3885,6 +3901,7 @@ final class PlayerController: ObservableObject {
         isChangingStream = false
         finished = false
         sessionStatus = nil
+        panelStatusPoll = nil
         diagnosticSessionStatus = nil
         diagnosticSessionStatusObservedAt = nil
         preparationSample = nil
@@ -4920,6 +4937,7 @@ final class PlayerController: ObservableObject {
         statusTask?.cancel()
         statusTask = nil
         sessionStatus = nil
+        panelStatusPoll = nil
         diagnosticSessionStatus = nil
         diagnosticSessionStatusObservedAt = nil
         preparationSample = nil
@@ -5514,11 +5532,11 @@ final class PlayerController: ObservableObject {
                     self.preparationSample = PlayerItemReadiness.Sample(
                         status: status, requestedAtMs: requestedAtMs, observedAtMs: observedAtMs
                     )
-                    self.publishPanelTelemetry(status)
+                    self.publishPanelTelemetry(status, session: polledSessionId)
                     if recovered { return }
                 } else {
                     self.preparationSample = nil
-                    self.publishPanelTelemetry(nil)
+                    self.publishPanelTelemetry(nil, session: polledSessionId)
                 }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
@@ -5527,8 +5545,12 @@ final class PlayerController: ObservableObject {
 
     /// Presentation state from the same response used by recovery; no second
     /// request and no influence on the recovery clock.
-    private func publishPanelTelemetry(_ status: PlaybackSessionStatus?) {
+    private func publishPanelTelemetry(_ status: PlaybackSessionStatus?, session: String, now: Date = Date()) {
         sessionStatus = status
+        // The panel takes only answers for the attached session.
+        if session == sessionId {
+            panelStatusPoll = PanelStatusPoll.next(panelStatusPoll, session: session, status: status, now: now)
+        }
         if let status {
             diagnosticSessionStatus = status
             diagnosticSessionStatusObservedAt = Date()
@@ -11719,6 +11741,9 @@ extension PlayerController: PreparedSuccessorHost {
                 sessionStatus = incumbentState.status
                 diagnosticSessionStatus = incumbentState.diagnostic
                 diagnosticSessionStatusObservedAt = incumbentState.observedAt
+                panelStatusPoll = PanelStatusPoll.restored(
+                    session: incumbentState.sessionId, latest: incumbentState.status,
+                    lastSample: incumbentState.diagnostic, sampledAt: incumbentState.observedAt)
                 hdr10PlusRows = incumbentState.hdr10PlusRows
                 installSeekVideoOutput(on: incumbent)
                 installItemObserver(for: incumbent)

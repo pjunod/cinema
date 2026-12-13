@@ -56,6 +56,8 @@ final class LiveTvPlayerController: ObservableObject {
     @Published private(set) var watching: LiveTvChannel?
     @Published private(set) var status: LiveTvStatus?
     @Published private(set) var delivery: LiveTvDelivery?
+    /// The attached session: the key a `sent_stream` must carry to be drawn.
+    @Published private(set) var sessionId: String?
     let player = AVPlayer()
     let captions = LiveTvCaptions()
     private var api: LiveTvAPI?
@@ -224,6 +226,7 @@ final class LiveTvPlayerController: ObservableObject {
         title = channel.title
         watching = info.channel
         delivery = info.delivery
+        sessionId = info.sessionId
         captions.attach(item: item, player: player,
                         captionsAdvertised: info.delivery?.reasons?.contains { $0.code == "captions_advertised" } == true)
         attachedAt = Date()
@@ -697,6 +700,7 @@ final class LiveTvPlayerController: ObservableObject {
         watching = nil
         status = nil
         delivery = nil
+        sessionId = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         #if os(tvOS)
@@ -880,8 +884,9 @@ struct LiveTvPlayerFacts: Equatable {
     let attachedAt: Date?
     let asOf: Date
     var resolution: String? = nil
-    var playerState: String = "Not reported"
-    var captionStatus: String = "Not reported"
+    /// The caption selection as the captions model words it; nil when it has
+    /// nothing to say.
+    var captionStatus: String? = nil
 
     static func capture(
         item: AVPlayerItem?,
@@ -889,8 +894,7 @@ struct LiveTvPlayerFacts: Equatable {
         bufferedSeconds: Double?,
         attachedAt: Date?,
         asOf: Date = Date(),
-        playerState: String = "Not reported",
-        captionStatus: String = "Not reported"
+        captionStatus: String? = nil
     ) -> Self {
         let events = item?.accessLog()?.events.map {
             LiveTvAccessEventFacts(
@@ -909,7 +913,6 @@ struct LiveTvPlayerFacts: Equatable {
         if let size = item?.presentationSize, size.width > 0, size.height > 0 {
             facts.resolution = "\(Int(size.width))×\(Int(size.height))"
         }
-        facts.playerState = playerState
         facts.captionStatus = captionStatus
         return facts
     }
@@ -937,22 +940,6 @@ struct LiveTvPlayerFacts: Equatable {
             asOf: asOf
         )
     }
-}
-
-struct LiveTvStreamInfoRow: Equatable, Identifiable {
-    enum Section: String, CaseIterable {
-        case programme = "PROGRAMME"
-        case channel = "CHANNEL"
-        case delivery = "DELIVERY"
-        case signal = "SIGNAL"
-        case player = "PLAYER"
-    }
-
-    let section: Section
-    let label: String
-    let value: String
-    var percent: Int? = nil
-    var id: String { "\(section.rawValue)-\(label)" }
 }
 
 private let liveTvClock: DateFormatter = {
@@ -1003,216 +990,6 @@ struct LiveTvFormatBadges: View {
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Source format: \(channel.formatBadges.joined(separator: ", "))")
         }
-    }
-}
-
-struct LiveTvStreamInfoPanel: View {
-    let programme: LiveTvAiring
-    let channel: LiveTvChannel
-    let status: LiveTvStatus?
-    let delivery: LiveTvDelivery?
-    let player: LiveTvPlayerFacts
-    let onClose: () -> Void
-    @State private var mode: PlaybackStatsMode = .standard
-
-    static func rows(
-        programme: LiveTvAiring,
-        channel: LiveTvChannel,
-        status: LiveTvStatus?,
-        delivery: LiveTvDelivery?,
-        player: LiveTvPlayerFacts
-    ) -> [LiveTvStreamInfoRow] {
-        var rows = [LiveTvStreamInfoRow]()
-        func append(
-            _ section: LiveTvStreamInfoRow.Section,
-            _ label: String,
-            _ value: String?,
-            percent: Int? = nil
-        ) {
-            guard let value, !value.isEmpty else { return }
-            rows.append(LiveTvStreamInfoRow(
-                section: section, label: label, value: value, percent: percent
-            ))
-        }
-
-        if let current = programme.now {
-            append(.programme, "title", current.title)
-            let episode = [current.episode, current.episodeTitle]
-                .compactMap { $0 }.joined(separator: " · ")
-            append(.programme, "episode", episode)
-            let minutes = max(0, (current.end - Int(player.asOf.timeIntervalSince1970)) / 60)
-            append(
-                .programme,
-                "airing",
-                "\(liveTvTime(current.start))–\(liveTvTime(current.end)) · \(minutes) min left"
-            )
-            append(
-                .programme,
-                "next",
-                programme.next.map { "\(liveTvTime($0.start)) · \($0.title)" }
-            )
-            append(.programme, "synopsis", current.synopsis)
-            let aired = [
-                current.originalAirDate.map { "first aired \($0)" },
-                current.filters?.joined(separator: " · "),
-            ].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-            append(.programme, "aired", aired)
-        }
-
-        append(
-            .channel,
-            "channel",
-            [
-                channel.guideNumber,
-                channel.guideName,
-                channel.pictureClass,
-                channel.favorite ? "favorite on the tuner" : nil,
-            ].compactMap { $0 }.joined(separator: " · ")
-        )
-        append(.channel, "source", channel.sourceFormatDescription)
-        append(
-            .channel,
-            "observed",
-            channel.sourceFormat.map {
-                Date(timeIntervalSince1970: TimeInterval($0.observedAt))
-                    .formatted(date: .abbreviated, time: .shortened)
-            }
-        )
-
-        let plan = status?.delivery ?? delivery
-        if let plan {
-            append(.delivery, "method", plan.playbackMethod)
-            var video = plan.videoDescription
-            if plan.videoAction == "encode",
-               let encoder = status?.encoder,
-               encoder != "pending" {
-                video += " · \(encoder)"
-            }
-            if let owner = status?.ownerNodeId, !owner.isEmpty {
-                video += " on \(owner)"
-            }
-            append(.delivery, "video", video)
-            append(.delivery, "audio", plan.audioDescription)
-            append(.delivery, "stream", "HLS · \(plan.packaging.uppercased())")
-        }
-
-        if let signal = status?.signal {
-            if let strength = signal.strengthPercent {
-                append(.signal, "strength", "\(strength)%", percent: strength)
-            }
-            if let quality = signal.qualityPercent {
-                append(.signal, "quality", "\(quality)%", percent: quality)
-            }
-            if let symbol = signal.symbolQualityPercent {
-                append(.signal, "symbol", "\(symbol)%", percent: symbol)
-            }
-        }
-
-        let live = [
-            player.behindEdgeSeconds.map {
-                String(format: "%.1f s behind the edge", $0)
-            },
-            player.bufferedSeconds.map {
-                String(format: "%.1f s buffered", $0)
-            },
-        ].compactMap { $0 }.joined(separator: " · ")
-        append(.player, "behind the edge · buffered", live)
-
-        if player.hasAccessEvents {
-            var facts = [String]()
-            if let rate = player.observedBitrate {
-                facts.append(String(format: "%.1f Mb/s observed", rate / 1_000_000))
-            }
-            facts.append(player.droppedFrames.map {
-                "\($0) dropped frames"
-            } ?? "unknown dropped frames")
-            facts.append(player.stalls.map {
-                "\($0) stalls"
-            } ?? "unknown stalls")
-            append(.player, "rate", facts.joined(separator: " · "))
-        }
-
-        var session = [String]()
-        if let owner = status?.ownerNodeId, !owner.isEmpty {
-            session.append("owner \(owner)")
-        }
-        if let attached = player.attachedAt {
-            let minutes = max(0, Int(player.asOf.timeIntervalSince(attached)) / 60)
-            session.append("\(minutes) min")
-        }
-        append(.player, "session", session.joined(separator: " · "))
-        return rows
-    }
-
-    static func facts(
-        programme: LiveTvAiring,
-        channel: LiveTvChannel,
-        status: LiveTvStatus?,
-        delivery: LiveTvDelivery?,
-        player: LiveTvPlayerFacts
-    ) -> [PlaybackInfoFact] {
-        let plan = status?.delivery ?? delivery
-        let picture = LiveTvPictureInfo(delivery: plan, channel: channel)
-        func seconds(_ value: Double?) -> String { value.map { String(format: "%.1f s", $0) } ?? "Not reported" }
-        let reception = [
-            status?.signal?.strengthPercent.map { "Strength \($0)%" },
-            status?.signal?.qualityPercent.map { "Quality \($0)%" },
-            status?.signal?.symbolQualityPercent.map { "Symbol \($0)%" },
-        ].compactMap { $0 }.joined(separator: " · ")
-        // `LiveTvPictureInfo` says "Unavailable" where it has nothing to work
-        // from. An aspect or comparison row is drawn only with a reading.
-        func measured(_ id: String, _ label: String, _ value: String, note: String? = nil) -> PlaybackInfoFact? {
-            value == "Unavailable" ? nil : PlaybackInfoFact(id: id, label: label, value: value, note: note)
-        }
-        var facts = [
-            PlaybackInfoFact(id: "decode_resolution", label: "Player display size", value: player.resolution ?? "Unavailable", note: "AVPlayerItem presentation size"),
-            PlaybackInfoFact(id: "source_resolution", label: "Source frame", value: picture.sourceFrame, note: picture.sourceNote),
-            PlaybackInfoFact(id: "stream_frame", label: "Stream frame", value: picture.streamFrame, note: picture.streamNote),
-            PlaybackInfoFact(id: "stream_format", label: "Stream format", value: plan?.videoDescription ?? "Not reported", note: "Codec, scan and cadence; dimensions are in Stream frame."),
-            PlaybackInfoFact(id: "reason", label: "Reason", value: picture.reason, group: "Server work"),
-            PlaybackInfoFact(id: "method", label: "Method", value: plan?.playbackMethod ?? "Not reported", group: "Server work"),
-            PlaybackInfoFact(id: "status", label: "Server state", value: status?.state ?? "Not reported", note: playbackInfoExplanation("status"), group: "Server work"),
-            PlaybackInfoFact(id: "device_audio", label: "Device audio output", value: AudioRouteFacts.current().displayText, note: playbackInfoExplanation("device_audio")),
-            PlaybackInfoFact(id: "decode_audio", label: "Stream audio track", value: plan?.audioDescription ?? "Not reported", note: playbackInfoExplanation("decode_audio")),
-            PlaybackInfoFact(id: "subtitles", label: "Subtitles", value: player.captionStatus, note: "Selected stream track; does not confirm rendered caption text."),
-            PlaybackInfoFact(id: "player_state", label: "Player state", value: player.playerState),
-            PlaybackInfoFact(id: "client_loaded", label: "Buffered on device", value: seconds(player.bufferedSeconds), note: playbackInfoExplanation("client_loaded"), group: "Buffer & delivery"),
-            PlaybackInfoFact(id: "live_edge", label: "Behind stream live edge", value: seconds(player.behindEdgeSeconds), note: "Behind latest available media; not broadcast delay.", group: "Live stream & reception"),
-            PlaybackInfoFact(id: "reception", label: "Tuner reception", value: reception.isEmpty ? "Not reported" : reception, group: "Live stream & reception"),
-            PlaybackInfoFact(id: "observed_rate", label: "Observed download rate", value: player.observedBitrate.map { String(format: "%.1f Mb/s", $0 / 1_000_000) } ?? "Not reported", note: playbackInfoExplanation("observed_rate"), group: "Buffer & delivery"),
-            PlaybackInfoFact(id: "sample", label: "Player sampled", value: player.asOf.formatted(date: .omitted, time: .standard), group: "Session & history"),
-        ]
-        facts += [
-            measured("source_pixel_aspect", "Source pixel aspect", picture.sourcePixelAspect),
-            measured("source_display_aspect", "Source display aspect", picture.sourceDisplayAspect,
-                     note: "Derived from source frame and pixel aspect"),
-            measured("frame_comparison", "Frame comparison", picture.frameComparison),
-        ].compactMap { $0 }
-        if let stalls = player.stalls {
-            facts.append(PlaybackInfoFact(id: "stalls", label: "Buffering interruptions", value: String(stalls), note: playbackInfoExplanation("stalls"), group: "Buffer & delivery"))
-        }
-        facts += rows(programme: programme, channel: channel, status: status,
-                      delivery: delivery, player: player).map { row in
-            PlaybackInfoFact(id: "live-" + row.id, label: row.label, value: row.value,
-                group: row.section == .signal ? "Live stream & reception" : row.section == .delivery ? "Server work" : "Session & history", modes: [.debug])
-        }
-        if let reasons = plan?.reasons, !reasons.isEmpty {
-            facts.append(PlaybackInfoFact(id: "delivery_reasons", label: "Delivery reasons",
-                value: reasons.map { "\($0.code ?? "unknown"): \($0.explanation ?? "")" }.joined(separator: " · "),
-                group: "Session & history", modes: [.debug]))
-        }
-        return facts
-    }
-
-    var body: some View {
-        PlaybackInfoPanel(
-            title: programme.now?.title ?? channel.title,
-            facts: Self.facts(programme: programme, channel: channel, status: status,
-                              delivery: delivery, player: player),
-            mode: $mode, isLive: true, onClose: onClose
-        )
-        .frame(maxWidth: 1100, maxHeight: .infinity, alignment: .top)
-        .padding(20)
     }
 }
 
@@ -2240,6 +2017,11 @@ struct LiveTvView: View {
     @State private var showingTouchGuide = false
     @State private var showingTouchRecordings = false
     @State private var showingInfo = false
+    /// Where the viewer is inside the Playback info panel. Live TV always
+    /// opens on Overview and never stores where it was.
+    @State private var liveInfoNavigation = PlaybackInfoNavigation()
+    /// The full-screen picture's size and top inset, for the panel layout.
+    @State private var liveFrame = PlayerFrame()
     @State private var showingDvrActivity = false
     @State private var showingMore = false
     @State private var showingReminderActions = false
@@ -2648,8 +2430,6 @@ struct LiveTvView: View {
                        onDismiss: { returnFocusToCoverSheetOpener() }) {
                     NavigationStack { DvrCaptureActivityView() }
                 }
-                .sheet(isPresented: coverSheet($showingInfo),
-                       onDismiss: { returnFocusToCoverSheetOpener() }) { streamInfoPanel }
                 .sheet(isPresented: coverSheet($showingLayout),
                        onDismiss: { returnFocusToCoverSheetOpener() }) { layoutPanel }
                 .sheet(isPresented: coverSheet($showingMore),
@@ -2674,7 +2454,7 @@ struct LiveTvView: View {
         .sheet(isPresented: rootDvrActivity) {
             NavigationStack { DvrCaptureActivityView() }
         }
-        .sheet(isPresented: rootSheet($showingInfo)) { streamInfoPanel }
+        .sheet(isPresented: rootSheet($showingInfo)) { streamInfoSheet }
         .sheet(isPresented: rootSheet($showingLayout)) { layoutPanel }
         .sheet(isPresented: rootSheet($showingMore)) { morePanel }
         #if os(tvOS)
@@ -2796,26 +2576,94 @@ struct LiveTvView: View {
         Binding(get: { fullscreen && flag.wrappedValue }, set: { flag.wrappedValue = $0 })
     }
 
-    private var streamInfoPanel: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            if let channel = live.watching {
-                let state = live.player.currentItem?.status == .failed ? "Failed"
-                    : live.player.timeControlStatus == .waitingToPlayAtSpecifiedRate ? "Buffering"
-                    : live.player.timeControlStatus == .playing ? "Playing" : "Paused"
-                let player = LiveTvPlayerFacts.capture(
-                    item: live.player.currentItem,
-                    behindEdgeSeconds: live.behindEdgeSeconds,
-                    bufferedSeconds: live.bufferedSeconds,
-                    attachedAt: live.attachedAt, asOf: context.date, playerState: state,
-                    captionStatus: live.captions.summary
-                )
-                LiveTvStreamInfoPanel(
-                    programme: live.airing(channel, now: Int(context.date.timeIntervalSince1970)),
-                    channel: channel, status: live.status, delivery: live.delivery,
-                    player: player, onClose: { showingInfo = false }
-                )
+    /// The shared Playback info model for the attached session.
+    private func liveInfoDocument(at date: Date) -> PlaybackInfoDocument? {
+        guard let channel = live.watching else { return nil }
+        let item = live.player.currentItem
+        let state: PlaybackInfoState
+        if item?.status == .failed {
+            state = .failed(item?.error?.localizedDescription)
+        } else if item?.status != .readyToPlay {
+            let elapsed = live.attachedAt.map { max(0, Int(date.timeIntervalSince($0))) } ?? 0
+            state = .starting(elapsedSeconds: elapsed, awaiting: nil)
+        } else if live.player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            state = .buffering
+        } else {
+            state = live.player.timeControlStatus == .playing ? .playing : .paused
+        }
+        let player = LiveTvPlayerFacts.capture(
+            item: item,
+            behindEdgeSeconds: live.behindEdgeSeconds,
+            bufferedSeconds: live.bufferedSeconds,
+            attachedAt: live.attachedAt, asOf: date,
+            captionStatus: live.captions.summary
+        )
+        let source = LiveTvPlaybackInfoSource(
+            channel: channel,
+            programmeTitle: live.airing(channel, now: Int(date.timeIntervalSince1970)).now?.title,
+            sessionId: live.sessionId, status: live.status, delivery: live.delivery,
+            player: player, state: state
+        )
+        return PlaybackInfoModel.build(source.snapshot())
+    }
+
+    private var liveInfoLayout: PlaybackInfoLayout {
+        let size = live.player.currentItem?.presentationSize ?? .zero
+        let aspect: CGFloat? = size.width > 0 && size.height > 0 ? size.width / size.height : nil
+        #if os(tvOS)
+        return PlaybackInfoLayout.resolve(size: liveFrame.size, safeTop: 0, regularWidth: true, compactHeight: false,
+                                          television: true, videoAspect: aspect)
+        #else
+        return PlaybackInfoLayout.resolve(size: liveFrame.size, safeTop: liveFrame.safeTop,
+                                          regularWidth: horizontalSizeClass == .regular,
+                                          compactHeight: verticalSizeClass == .compact,
+                                          television: false, videoAspect: aspect)
+        #endif
+    }
+
+    private var liveInfoRefit: PlaybackInfoRefit {
+        guard showingInfo, fullscreen else { return .identity }
+        let size = live.player.currentItem?.presentationSize ?? .zero
+        let aspect: CGFloat? = size.width > 0 && size.height > 0 ? size.width / size.height : nil
+        return PlaybackInfoRefit.fit(bounds: liveFrame.size, videoAspect: aspect, into: liveInfoLayout.pictureRegion)
+    }
+
+    private var liveInfoCaptionClearance: CGFloat {
+        #if os(tvOS)
+        showingInfo ? PlaybackInfoLayout.televisionShare : 0
+        #else
+        0
+        #endif
+    }
+
+    /// The panel over the full-screen picture: the same container the player
+    /// uses, while the channel keeps playing.
+    private var streamInfoOverlay: some View {
+        let layout = liveInfoLayout
+        return TimelineView(.periodic(from: .now, by: 1)) { context in
+            if let document = liveInfoDocument(at: context.date) {
+                PlaybackInfoHost(layout: layout, document: document, navigation: $liveInfoNavigation,
+                                 onClose: { showingInfo = false })
             }
         }
+        .transition(.opacity)
+    }
+
+    /// The same panel in a sheet, for the page's own Info control.
+    private var streamInfoSheet: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            if let document = liveInfoDocument(at: context.date) {
+                #if os(tvOS)
+                PlaybackInfoPanel(document: document, navigation: $liveInfoNavigation, surface: .television,
+                                  onClose: { showingInfo = false })
+                    .padding(.horizontal, 80).padding(.vertical, 60)
+                #else
+                PlaybackInfoPanel(document: document, navigation: $liveInfoNavigation, surface: .sideSheet,
+                                  onClose: { showingInfo = false })
+                #endif
+            }
+        }
+        .background(PlaybackInfoStyle.bg)
     }
 
     private var liveInputState: LiveTvInputState {
@@ -4611,8 +4459,10 @@ struct LiveTvView: View {
         return ZStack {
             Color.black.ignoresSafeArea()
             PlayerSurface(player: live.player, pictureInPicture: pictureInPicture,
-                          pgsOverlay: nil, allowsPictureInPicture: true)
+                          pgsOverlay: nil, allowsPictureInPicture: true,
+                          captionClearance: liveInfoCaptionClearance)
                 .ignoresSafeArea()
+                .playbackInfoRefit(liveInfoRefit)
             #if os(tvOS)
             if !overlayVisible && !temporaryGuide {
                 LiveTvRevealSurface(state: { liveInputState }, apply: { outcome, _ in applyLiveOutcome(outcome) })
@@ -4646,6 +4496,8 @@ struct LiveTvView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                // The panel is modal on the television: focus stays inside it.
+                .disabled(showingInfo)
             }
             #else
             if overlayVisible {
@@ -4769,8 +4621,23 @@ struct LiveTvView: View {
                 }
             }
             #endif
+            if showingInfo && fullscreen {
+                streamInfoOverlay
+                    #if os(tvOS)
+                    // The panel's subtree owns Back, so it closes the panel
+                    // (`stream_info × back → close_panel`) and never reaches
+                    // the cover's own dismissal.
+                    .liveTvRemoteAdapter(.root, state: { .streamInfo },
+                                         apply: { outcome, _ in applyLiveOutcome(outcome) })
+                    #endif
+            }
         }
         .contentShape(Rectangle())
+        .onGeometryChange(for: PlayerFrame.self) { proxy in
+            PlayerFrame(size: CGSize(width: proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
+                                     height: proxy.size.height + proxy.safeAreaInsets.top + proxy.safeAreaInsets.bottom),
+                        safeTop: proxy.safeAreaInsets.top)
+        } action: { liveFrame = $0 }
         #if os(tvOS)
         .liveTvRemoteAdapter(
             .root,
@@ -4838,7 +4705,16 @@ struct LiveTvView: View {
         }
         #endif
         // Focus after a cover sheet closes is the sheet's `onDismiss`, above.
-        .onChange(of: showingInfo) { _, _ in overlayGeneration &+= 1 }
+        .onChange(of: showingInfo) { _, open in
+            overlayGeneration &+= 1
+            if open {
+                liveInfoNavigation = PlaybackInfoNavigation()
+            } else if fullscreen {
+                // The panel is drawn over the cover, not presented, so focus
+                // goes back to the Info pill here once it has gone.
+                returnFocusToCoverSheetOpener()
+            }
+        }
         .onChange(of: showingMore) { _, _ in overlayGeneration &+= 1 }
         .onChange(of: showingLayout) { _, _ in overlayGeneration &+= 1 }
         .onChange(of: showingDvrActivity) { _, _ in overlayGeneration &+= 1 }

@@ -114,42 +114,17 @@ test("embedded watch controls preserve the native video backing", () => {
   assert.match(css, /\.modal\.watch-host:not\(\.watch-full\)\s+:is\(\.pbtn,\s*\.pskip button\)\s*\{\s*backdrop-filter:\s*none\s*;?\s*\}/);
 });
 
-// Execute the production presentation functions: a cached VOD stream must
-// keep unknown player dimensions distinct from a known original picture.
-const infoStart = source.indexOf("function playbackInfoOverview(");
-const infoEnd = source.indexOf("function patchPlaybackInfoRows(", infoStart);
-const info = new Function("esc", source.slice(infoStart, infoEnd) + "\nreturn {playbackInfoOverview, playbackInfoMarkup};")(
-  value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
-);
-const missingPicture = info.playbackInfoOverview({
-  method: "Transcode · cached", player_state: "Playing", decode_resolution: "Unavailable",
-  source_resolution: "3840×2160", stream_frame: "Unavailable", client_loaded: "12.0 s", stalls: "0",
-});
-assert.match(missingPicture, /pi-picture[^]*?Source frame[^]*?<strong>3840×2160<\/strong>/);
-assert.match(missingPicture, /Stream frame[^]*?<strong>Unavailable<\/strong>/);
-assert.match(missingPicture, /Player display size[^]*?<strong>Unavailable<\/strong>/);
-const infoFields = require("../playback/playback-info-fields.json").fields;
-const diagnosticMarkup = info.playbackInfoMarkup("debug", infoFields.map(f => ({...f, value: "observation"})), "", "");
-for (const field of infoFields) assert.equal(diagnosticMarkup.split(`data-stats-id="${field.id}"`).length - 1, 1, `${field.id} remains reachable exactly once`);
-assert.match(diagnosticMarkup, /<summary>Picture &amp; sound<\/summary>/);
-assert.match(diagnosticMarkup, /<summary>Session &amp; history<\/summary>/);
-process.stdout.write("PASS playback information keeps unknown picture size and complete diagnostics\n");
-
-test("overview groups dropped and total frames with buffer and interruptions", () => {
-  for (const [frames, expected] of [["2 / 1234 frames", "2 / 1234 frames"], ["0 / 0 frames", "0 / 0 frames"], [null, "Not reported"]]) {
-    const markup = info.playbackInfoOverview({client_loaded: "12.0 s", stalls: "1", frames});
-    const metrics = markup.slice(markup.indexOf('<div class="pi-metrics">'));
-    assert.match(metrics, /Buffered on this device[^]*?<strong>12.0 s<\/strong>/);
-    assert.match(metrics, /Buffering interruptions[^]*?<strong>1<\/strong>/);
-    assert.ok(metrics.includes(`Frame drops / total</span><strong>${expected}</strong>`));
-    assert.equal((metrics.match(/class="pi-fact"/g) || []).length, 3);
-  }
-});
-
-const originalAudio = info.playbackInfoOverview({method: "Transcode", source_audio: "DTS · 5.1"});
-assert.match(originalAudio, /Stream audio track[^]*?<strong>Not reported<\/strong>/);
-assert.match(originalAudio, /Original audio track[^]*?<strong>DTS · 5.1<\/strong>/);
-assert.match(source, /client_loaded:clientLoadedSeconds==null\?"Not reported"/);
+// Playback info is a non-modal dialog inside the player, with its stats
+// strip beside it; the page model behind both is exercised in
+// tests/web/playback-info-panel.test.js.
+const infoPanel = playerLine.match(/<div class="pi-panel" id="statsov"[^>]*>/)?.[0] || "";
+assert.match(infoPanel, /role="dialog"/);
+assert.match(infoPanel, /aria-modal="false"/);
+assert.match(infoPanel, /aria-label="Playback info"/);
+assert.match(playerLine, /<div class="pi-strip" id="pistrip" role="group" aria-label="Playback stats" hidden><\/div>/);
+assert.doesNotMatch(playerLine, /data-stats-mode|statshd|statsbody/);
+assert.match(playerLine, /id="statsbtn"[^>]*aria-haspopup="dialog"[^>]*aria-expanded="false"/);
+process.stdout.write("PASS playback information is a labelled non-modal dialog with its strip\n");
 
 // ---------------------------------------------------------------------------
 // F-web-13: the two transports that are not a keyboard.

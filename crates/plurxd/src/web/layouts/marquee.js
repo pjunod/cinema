@@ -294,11 +294,18 @@ function marqueePlayerFacts(){
   if(layoutId()!=="marquee"||typeof PLAYER==="undefined"||!PLAYER){if(row)row.replaceChildren();return;}
   if(!row){row=document.createElement("div");row.id="mq-pfacts";row.className="mq-pfacts";title.after(row);}
   const method=marqueePlaybackMethod(PLAYER);
-  const badge=method?`<span class="mq-method mq-${method.tone}" title="${esc(method.reason?method.label+" — "+method.reason:method.label)}"><span aria-hidden="true">${method.icon}</span>${esc(method.label)}${method.reason?`<span class="mq-method-why">${esc(method.reason)}</span>`:""}</span>`:"";
+  // The badge is the way into Playback info's Overview, which says the same
+  // method in the same words and glyph (design §3.1).
+  const said=method?(method.reason?`${method.label} — ${method.reason}`:method.label):"";
+  const badge=method?`<button type="button" class="mq-method mq-${method.tone}" aria-haspopup="dialog" aria-label="${esc(said)}. Open playback info" title="${esc(said)}" onclick="marqueeOpenPlaybackInfo()"><span aria-hidden="true">${method.icon}</span>${esc(method.label)}${method.reason?`<span class="mq-method-why">${esc(method.reason)}</span>`:""}</button>`:"";
   let pills="";
   try{pills=playerFactBadges();}catch(e){pills="";}
   const html=`${badge}${pills?`<span class="vbadges">${pills}</span>`:""}`;
   if(row.innerHTML!==html)row.innerHTML=html;
+}
+function marqueeOpenPlaybackInfo(){
+  if(typeof PI_PLAYER==="undefined")return;
+  if(PI_PLAYER.open)playbackInfoGo(PI_PLAYER,"overview");else playbackInfoOpen(PI_PLAYER,"overview");
 }
 function marqueeDefaultPlaceholder(){
   const template=document.createElement("template");template.innerHTML=headerSearchHtml();

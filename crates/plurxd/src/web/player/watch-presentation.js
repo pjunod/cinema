@@ -178,7 +178,7 @@ function watchPopoverBounds(){
 // A menu or Playback info panel open while the page scrolls or the slot
 // resizes is bounded against geometry that just moved.
 function watchPlacePopovers(){
-  if(typeof positionStats==="function")positionStats();
+  if(typeof PI_PLAYER!=="undefined"&&PI_PLAYER.open)playbackInfoRefresh(PI_PLAYER);
   const menu=document.getElementById("pmenu");
   if(menu&&menu.classList.contains("on")&&typeof positionMenu==="function")positionMenu(menu.dataset.kind,menu.classList.contains("low"));
 }

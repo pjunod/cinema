@@ -149,7 +149,7 @@ test("actual VOD close pauses and removes local source before pending progress o
   Object.assign(h.context,{WATCH_CLOSE_PROMISE:null,WATCH_GENERATION:0,WATCH:null,watchDetach:()=>null,PLAY_OPEN_GATE:{invalidate:noop},play,
     reportProgress:()=>new Promise(()=>{}),beginPlaybackPreparation:{},retirePlaybackPredecessor:noop,exitPresentationModes:noop,
     clearPlayerMediaSession:noop,supersedePlaybackControlIntent:noop,teardownHls:noop,releaseSession:()=>new Promise(()=>{}),
-    finishPlaybackSeekTelemetry:noop,stopPlayerTimers:noop,clearInterval:noop,STATS_TIMER:null,resetPlaybackSurface:noop,
+    finishPlaybackSeekTelemetry:noop,stopPlayerTimers:noop,clearInterval:noop,PI_PLAYER:{},playbackInfoClose:noop,resetPlaybackSurface:noop,
     cancelHlsStartup:noop,playbackTransportMarker:()=>({})});
   for(const name of ["playbackTransportEvents","prunePlaybackPlayInvocations","cancelPlaybackPlayInvocation",
     "pausePlaybackInternally","rememberPlaybackTransportIntent","resetPlaybackTransportEvents","resetMediaSource"])
@@ -168,7 +168,7 @@ function vodPageHideHarness(){
     reportProgress:()=>new Promise(()=>{}),beginPlaybackPreparation:{},
     exitPresentationModes:noop,clearPlayerMediaSession:noop,supersedePlaybackControlIntent:noop,
     finishPlaybackSeekTelemetry:noop,stopPlayerTimers:noop,clearInterval:noop,
-    STATS_TIMER:null,resetPlaybackSurface:noop,cancelPendingSeek:noop,
+    PI_PLAYER:{},playbackInfoClose:noop,resetPlaybackSurface:noop,cancelPendingSeek:noop,
     PLAYER_WIRED:false,hasPendingPlaybackOpen:()=>false,pbWireSeek:noop,wirePlayerMedia:noop,notifyPlaybackControl:noop,
     cancelHlsStartup:noop,playbackTransportMarker:()=>({}),
     playbackSurfaceStep:noop,playbackSurfaceGeneration:()=>({}),

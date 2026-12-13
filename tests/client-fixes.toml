@@ -741,8 +741,8 @@ test_anchor = "func testAHeldChannelKeyIsOneTunerStart()"
 [[fixes]]
 id = "dv-refit.apple-error-metric-explanation"
 commits = ["6360b17c6eadee4ad3a8b8118804fec073762436"]
-source = "clients/apple/Sources/PlaybackInfoPanel.swift"
-source_anchor = 'case "dv_refit": return "Held-out squared code error removed'
+source = "clients/apple/Sources/PlayerPlaybackInfo.swift"
+source_anchor = 'static let refitNote = "Held-out squared code error removed'
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "func testRefitPlaybackReportKeepsFittedGainAndIdentityReasonDistinct()"
 
@@ -1754,8 +1754,8 @@ test_anchor = "picture facts keep broadcast, planned frame and browser display d
 [[fixes]]
 id = "apple.playback-info-compact-field-parity"
 commits = ["8252fe99d"]
-source = "clients/apple/Sources/PlaybackInfoPanel.swift"
-source_anchor = "static let compactFields:"
+source = "clients/apple/Sources/PlaybackInfoFields.swift"
+source_anchor = "let applePlaybackInfoFields: [ApplePlaybackInfoField] = ["
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "testPlaybackInfoRowsMatchTheSharedFieldList"
 
@@ -2431,10 +2431,10 @@ test_anchor = "savedSessionPaintsHomeBeforeAnUnreachableServerFinishesValidation
 [[fixes]]
 id = "apple.tv-playback-info-presentation"
 commits = ["05d276f5"]
-source = "clients/apple/Sources/PlayerView.swift"
-source_anchor = "enum TVPlaybackInfoPresentation"
+source = "clients/apple/Sources/PlaybackInfoHost.swift"
+source_anchor = "static let televisionShare: CGFloat = 0.4"
 test = "clients/apple/Tests/AppleClientTests.swift"
-test_anchor = "testTVPlaybackInfoFitsTheSafeCanvasAtCompactTenFootScale"
+test_anchor = "testTVPlaybackInfoFitsTheSafeCanvasAtTenFootScale"
 
 [[fixes]]
 id = "clients.native-reader-lossless-route-ids"
@@ -3796,15 +3796,17 @@ test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvInputPolicyT
 test_anchor = "tuning and layout changes do not force television fullscreen"
 
 [[fixes]]
-# This regression proves the reviewed presentation keeps unknown picture size
-# distinct from original metadata and retains every diagnostic field. Native
-# layout/focus evidence is compilation plus the fixture captures, not unit coverage.
+# This regression proves the page model keeps unknown picture size distinct
+# from original metadata: without the server's description the Sent column is
+# absent and no player value stands in for it, and every diagnostic field a
+# session offers stays reachable exactly once. Native layout/focus evidence is
+# compilation plus the fixture captures, not unit coverage.
 id = "clients.playback-info-picture-provenance"
 commits = ["104c8d0c", "daf9e789"]
 source = "crates/plurxd/src/web/player/stats.js"
-source_anchor = "function playbackInfoOverview("
-test = "tests/web/player-dom.test.js"
-test_anchor = "const missingPicture = info.playbackInfoOverview({"
+source_anchor = "function playbackInfoComparison("
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "without a description the Sent column is absent: a player value never stands in for it"
 
 [[fixes]]
 # Documentation-only correction: native README claims must agree with release
@@ -8466,7 +8468,7 @@ commits = ["be22abfc847809fb017b1ce3744c3cee474f6d6a"]
 source = "crates/plurxd/src/web/player/stats.js"
 source_anchor = "const stream=statsStreamFormat(p);"
 test = "tests/playback/web-policy.test.js"
-test_anchor = "attached cached output reports its frozen frame and Metal renderer"
+test_anchor = "attached cached output reports its Metal renderer; the Sent column is the server's description only"
 
 [[fixes]]
 # Both mobile counters must exceed current main; the collision fixture also
