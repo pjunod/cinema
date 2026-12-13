@@ -39,7 +39,7 @@ pub(crate) struct PreparedStore {
     pub(crate) applied: AppliedView,
     pub(crate) identity: LocalIdentity,
     pub(crate) credential_key: Arc<CredentialKey>,
-    pub(crate) backup_source: Option<crate::backup::BackupSource>,
+    pub(crate) backup_source: Option<plurxd_app::backup::BackupSource>,
 }
 
 impl StartupStore {
@@ -123,7 +123,7 @@ impl StartupStore {
                 applied: AppliedView::authority(Arc::clone(&handle.store)),
                 identity: handle.identity.clone(),
                 credential_key: Arc::clone(&handle.credential_key),
-                backup_source: Some(crate::backup::BackupSource::Native {
+                backup_source: Some(plurxd_app::backup::BackupSource::Native {
                     sqlite: Arc::clone(&handle.sqlite),
                     identity: handle.identity.clone(),
                 }),
@@ -138,7 +138,7 @@ impl StartupStore {
                 identity: application_identity(&selected.identity),
                 credential_key: Arc::clone(&selected.credential_key),
                 backup_source: crate::cluster::backup_source(selected)
-                    .map(crate::backup::BackupSource::Replicated),
+                    .map(plurxd_app::backup::BackupSource::Replicated),
             }),
         }
     }
@@ -196,12 +196,12 @@ mod tests {
         let mut prepared = selected.prepare().await.expect("native preparation");
         assert!(matches!(
             &prepared.backup_source,
-            Some(crate::backup::BackupSource::Native { .. })
+            Some(plurxd_app::backup::BackupSource::Native { .. })
         ));
         assert!(prepared.source_layout_ready);
         assert!(config.credential_key_path().is_file());
         assert!(!root.path().join("hiqlite").exists());
-        assert!(observation.observer().await.is_none());
+        assert!(!observation.observing_clock().await);
         assert!(NativeDirectoryLock::try_acquire(root.path()).is_err());
         let cluster_parts =
             std::mem::replace(&mut prepared.cluster_parts, ClusterParts::SqliteRecovery);
@@ -258,7 +258,7 @@ mod tests {
             );
             assert!(!root.path().join("hiqlite").exists());
             assert!(!root.path().join("migration").exists());
-            assert!(observation.observer().await.is_none());
+            assert!(!observation.observing_clock().await);
         }
     }
 

@@ -107,6 +107,7 @@ pub mod access_tokens;
 pub use access_tokens::AccessTokenStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
+mod background_job_dispatch;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -1506,7 +1507,8 @@ pub use sqlite::{prometheus_sqlite_health, SqliteStore, SQLITE_SCHEMA_VERSION};
 pub(crate) use sqlite::{
     PRE_PROMOTION_NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION,
     PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION, PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION,
-    PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION, PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION, PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
 };
 
 use async_trait::async_trait;
@@ -4335,6 +4337,33 @@ pub trait MediaStore: Send + Sync + 'static {
 pub(crate) const TOP_LEVEL_ITEM_PREDICATE: &str =
     "(kind IN ('movie','show','book','audiobook') OR \
      (kind IN ('folder','video','photo') AND parent_id IS NULL))";
+
+/// Read each library's exact total and select only its first preview page.
+/// The ordered library walk follows catalogue rows, including legacy IDs.
+fn home_preview_sql(item_columns: &str, limit_parameter: &str) -> String {
+    format!(
+        "WITH RECURSIVE library_ids(id) AS (
+             SELECT MIN(library_id) FROM items
+             UNION ALL
+             SELECT (SELECT MIN(library_id) FROM items WHERE library_id > library_ids.id)
+               FROM library_ids WHERE id IS NOT NULL
+         ), pages AS MATERIALIZED (
+             SELECT library_ids.id AS library_id,
+                    (SELECT COUNT(*) FROM items
+                      WHERE library_id = library_ids.id AND {TOP_LEVEL_ITEM_PREDICATE}) AS library_total
+               FROM library_ids WHERE id IS NOT NULL
+         )
+         SELECT {item_columns}, pages.library_total
+           FROM pages
+          CROSS JOIN items i
+          WHERE i.id IN (
+              SELECT id FROM items
+               WHERE library_id = pages.library_id AND {TOP_LEVEL_ITEM_PREDICATE}
+               ORDER BY added_at DESC, id DESC LIMIT {limit_parameter}
+          )
+          ORDER BY pages.library_id, i.added_at DESC, i.id DESC"
+    )
+}
 
 /// The `ORDER BY` for a library grid page, for every backend and every sort.
 ///

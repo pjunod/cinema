@@ -52,7 +52,7 @@ def main():
             parser.error("paths must be absolute and regular")
     started = time.monotonic()
     engine = recipe.verify(args.engine_package)
-    catalog = json.loads((ROOT / "crates/plurxd/src/subtitle_models/catalog.json").read_text())
+    catalog = json.loads((ROOT / "crates/plurxd-media-core/src/subtitle_models/catalog.json").read_text())
     actual = recipe.digest(args.model)
     model = next((item for item in catalog["models"] if item["sha256"] == actual and item["download_bytes"] == args.model.stat().st_size), None)
     if model is None:

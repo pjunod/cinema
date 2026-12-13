@@ -30,7 +30,7 @@ clients — but every prewarm callsite emits a hard-coded `"miss"`
 (`crates/plurxd/src/web/index.html`, `PlayerController.swift`,
 `PlayerScreen.kt`), no `"hit"` producer exists anywhere in the product, and
 `plurx_playback_marker_prewarm_hit_ratio`
-([`telemetry.rs`](../../crates/plurxd/src/telemetry.rs) — hits over hits+misses
+([`telemetry.rs`](../../crates/plurxd-telemetry/src/telemetry.rs) — hits over hits+misses
 from `plurx_playback_marker_prewarm_total`) therefore had no possible
 numerator. [#738](https://github.com/pjunod/plurx/pull/738) (2026-09-01)
 stopped the dashboard lie by withholding the ratio entirely until a hit is

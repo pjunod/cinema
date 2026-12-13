@@ -450,6 +450,19 @@ COVERAGE_WORKFLOW_BASES = {
     RELEASE_CARRIER_WITH_PROMOTION_PARTITIONS_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Only the instrumented cluster-daemon step inherits the debug stack.
+    'a365175e8edf22e9fca313332866e31c47a01cd16f5afde4ae17e98eaebafbc1': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # Only the measured rust_coverage job installs Rust before cache setup.
+    'c6f51da478066568a9145eb2432fa0e85cae982f58b6a18b3e1af8a939fc3c3c': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The SQLite promotion's merge of the plurxd split: the promotion's pinned
+    # workflow plus exactly the split's two reviewed additions above.
+    '6cc73c1b07ef0af60c1efa024b35d21b783bc1aa87215cd1c6dc4e250d8e46b5': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),

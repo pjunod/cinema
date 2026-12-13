@@ -22,8 +22,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MEMBERSHIP = ROOT / "crates/plurx-core/src/cluster/membership.rs"
-GATE = ROOT / "crates/plurxd/src/http/mod.rs"
-FACADE = ROOT / "crates/plurxd/src/cluster.rs"
+GATE = ROOT / "crates/plurxd-http/src/http/mod.rs"
+FACADE = ROOT / "crates/plurxd-cluster/src/cluster.rs"
 ACCESS = ROOT / "crates/plurx-core/src/cluster/membership/access.rs"
 
 # (function, slot field, guard type, committed value in the success path)
@@ -275,10 +275,10 @@ class RequestGatePublicationTest(unittest.TestCase):
         facade = FACADE.read_text(encoding="utf-8")
         access = ACCESS.read_text(encoding="utf-8")
         for source, signature, call in (
-            (facade, "pub(crate) async fn admission_role(",
+            (facade, "pub async fn admission_role(",
              "by_backend!(&self.backend, raft(raft) => raft.access.local().admission().await, "
              "local(_) => Ok(LocalServingRole::Unclustered))"),
-            (facade, "pub(crate) fn maintenance_active(",
+            (facade, "pub fn maintenance_active(",
              "by_backend!(&self.backend, raft(raft) => raft.access.local().maintenance_fence(), "
              "local(_) => false)"),
             (access, "pub fn admission(", "self.manager.local_serving_role()"),

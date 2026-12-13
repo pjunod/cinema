@@ -720,16 +720,17 @@ fn stripping_terminal_color_preserves_diagnostic_fields() {
 }
 
 fn write_av_fixture(path: &Path) {
-    write_av_fixture_sized(
-        path,
-        30,
-        "96x64",
-        &["libx264", "-preset", "ultrafast", "-g", "4"],
-    );
+    write_av_fixture_secs(path, 30);
 }
 
 fn write_av_fixture_secs(path: &Path, seconds: u32) {
-    write_av_fixture_sized(path, seconds, "96x64", &["libx264", "-preset", "ultrafast"]);
+    // At 2 fps this gives rolling stream copy a keyframe every two seconds.
+    write_av_fixture_sized(
+        path,
+        seconds,
+        "96x64",
+        &["libx264", "-preset", "ultrafast", "-g", "4"],
+    );
 }
 
 fn write_av_fixture_sized(path: &Path, seconds: u32, size: &str, video_codec: &[&str]) {
@@ -2680,6 +2681,64 @@ fn create_budget_line_parser_reads_the_corrected_fields() {
     assert!(parse_methods("").is_empty());
 }
 
+// A generation change after worker startup invalidates this measurement.
+// Require evidence from this request's time window, not a startup outage.
+fn rolling_measurement_interrupted(status: StatusCode, text: &str, log: &str) -> bool {
+    let Ok(error) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && error["code"] == "media_owner_transition"
+        && error["message"]
+            == "media serving authority is unavailable: the local worker lost authority before shared-cache pinning"
+        && log
+            .split_once("serving authority expired; mutable media is self-fenced")
+            .is_some_and(|(_, after)| {
+                after.contains("serving authority recovered from a fresh quorum watermark")
+            })
+}
+
+#[test]
+fn rolling_measurement_requires_a_confirmed_generation_change() {
+    let mut error = json!({
+        "code": "media_owner_transition",
+        "message": "media serving authority is unavailable: the local worker lost authority before shared-cache pinning"
+    });
+    let lost = "serving authority expired; mutable media is self-fenced";
+    let back = "serving authority recovered from a fresh quorum watermark";
+    let log = format!("{lost}\n{back}");
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let text = error.to_string();
+    assert!(rolling_measurement_interrupted(unavailable, &text, &log));
+    for missing in ["", lost, back, &format!("{back}\n{lost}")] {
+        assert!(!rolling_measurement_interrupted(
+            unavailable,
+            &text,
+            missing
+        ));
+    }
+    assert!(!rolling_measurement_interrupted(
+        StatusCode::BAD_GATEWAY,
+        &text,
+        &log
+    ));
+    assert!(!rolling_measurement_interrupted(
+        unavailable,
+        "not JSON",
+        &log
+    ));
+    for field in ["code", "message"] {
+        let original = error[field].take();
+        error[field] = json!("other");
+        assert!(!rolling_measurement_interrupted(
+            unavailable,
+            &error.to_string(),
+            &log
+        ));
+        error[field] = original;
+    }
+}
+
 fn positive_retry_after(headers: &HeaderMap) -> Option<Duration> {
     headers
         .get(header::RETRY_AFTER)
@@ -2702,7 +2761,7 @@ async fn create_and_measure(
     base: &str,
     token: &str,
     mut target: MeasuredCreate<'_>,
-) -> (Value, CreateBudgetLine) {
+) -> Result<(Value, CreateBudgetLine), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let (response, before, body) = loop {
         daemon.assert_running("creating a measured session");
@@ -2741,7 +2800,8 @@ async fn create_and_measure(
         };
         // Refused creates also log Store operations. Count only the line
         // emitted after the cursor for the request that succeeds.
-        let before = create_budget_lines(&daemon.diagnostics()).len();
+        let prior = daemon.diagnostics();
+        let before = create_budget_lines(&prior).len();
         let response = client
             .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
             .timeout(deadline.saturating_duration_since(Instant::now()))
@@ -2759,6 +2819,17 @@ async fn create_and_measure(
                 before,
                 body,
             );
+        }
+        if body["playback_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("create-path-rolling"))
+        {
+            let log = daemon.diagnostics();
+            if let Some(recent) = log.strip_prefix(&prior) {
+                if rolling_measurement_interrupted(status, &text, recent) {
+                    return Err(format!("rolling create interrupted: {text}\n{recent}"));
+                }
+            }
         }
         let delay = if status == StatusCode::SERVICE_UNAVAILABLE {
             serde_json::from_str::<Value>(&text).ok().and_then(|error| {
@@ -2790,7 +2861,7 @@ async fn create_and_measure(
                 line.phases.contains("worker:"),
                 "create {body} did not run on the ingress node's local worker: {line:?}"
             );
-            return (response, line);
+            return Ok((response, line));
         }
         assert!(
             Instant::now() < deadline,
@@ -2911,6 +2982,17 @@ async fn release_measured_session(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn create_path_store_operations_are_pinned_per_shape() {
+    // The interrupted rolling attempt already wrote to the Store. Start
+    // with two fresh voters so those writes cannot warm a measured path.
+    if let Err(interruption) = measure_create_shapes().await {
+        eprintln!("{interruption}");
+        measure_create_shapes()
+            .await
+            .expect("rolling create interrupted twice");
+    }
+}
+
+async fn measure_create_shapes() -> Result<(), String> {
     let root = canonical_tempdir();
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
@@ -3214,7 +3296,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
             json!({"playback_id":"create-path-first","copy":true}),
         ),
     )
-    .await;
+    .await?;
     assert_eq!(
         first["vod"],
         true,
@@ -3232,7 +3314,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
             json!({"playback_id":"create-path-first","copy":true,"start":10.0}),
         ),
     )
-    .await;
+    .await?;
     assert_ne!(
         reopen["session_id"], first["session_id"],
         "a reopen at a new position is a new session"
@@ -3246,7 +3328,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         &token,
         MeasuredCreate::Fixed(encode_file, json!({"playback_id":"create-path-encode"})),
     )
-    .await;
+    .await?;
     assert_eq!(
         encode["vod"], true,
         "an Auto encode is a VOD session: {encode}"
@@ -3264,7 +3346,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         &token,
         MeasuredCreate::Rolling(rolling_fixtures.iter()),
     )
-    .await;
+    .await?;
     assert_ne!(
         rolling["vod"], true,
         "an index miss falls back to rolling: {rolling}"
@@ -3315,7 +3397,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
             }),
         ),
     )
-    .await;
+    .await?;
     assert_eq!(
         with_intent["vod"], true,
         "a caps-v2 Auto create is a VOD session: {with_intent}"
@@ -3668,6 +3750,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
 
     drop(node_b);
     drop(node_a);
+    Ok(())
 }
 
 /// A voter with cross-node placement enabled publishes a route that serves a
@@ -3815,6 +3898,7 @@ async fn single_voter_create_publishes_its_local_route() {
         false,
     )
     .await;
+    // VOD refuses to start until the fixture's fragment index is durable.
     wait_for_fragment_index(&client, &mut node, &base, &token, item_id, file_id).await;
 
     // Verify worker eligibility for the rendition height. Linux needs a

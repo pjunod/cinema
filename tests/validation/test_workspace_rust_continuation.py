@@ -325,7 +325,9 @@ test deliberately_skipped ... ignored
                          proof.selected_preflight_projection(previous))
         wal = proof.job_body(current, 'cluster_wal', 'cluster_daemon')
         daemon = proof.job_body(current, 'cluster_daemon', 'web_layout')
+        covered = daemon.split(b'Run real-daemon contracts with coverage', 1)[1]
         for job, original, altered in (
+            (covered, b'RUST_MIN_STACK: "8388608"', b'RUST_MIN_STACK: "8388609"'),
             (wal, b'export TMPDIR="$wal_scratch"', b'export TMPDIR=/tmp'),
             (daemon, b'timeout-minutes: 75', b'timeout-minutes: 76'),
         ):
@@ -349,6 +351,17 @@ test deliberately_skipped ... ignored
         changed = current.replace(marker, b'{ [ "$mode" = promotion ]; }')
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(changed)
+
+    def test_coverage_toolchain_pin_drift_cannot_reuse_native_passes(self):
+        raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        proof.selected_preflight_projection(raw)
+        before, coverage = raw.split(b'\n  rust_coverage:\n', 1)
+        action = b'https://github.com/dtolnay/rust-toolchain@'
+        setup = coverage.split(b'      - id: cargo-cache', 1)[0]
+        self.assertEqual(setup.count(action), 1)
+        changed = coverage.replace(action, action + b'0', 1)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(before + b'\n  rust_coverage:\n' + changed)
 
     def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)

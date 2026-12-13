@@ -176,7 +176,11 @@ const LATER_RUN_INDEXES_VERSION: i64 = 159;
 /// The private native v158 carried the identity table, with the history sweep
 /// still at version 1, before published main took v158 and v159.
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION: i64 = HISTORY_SWEEP_V2_VERSION;
-const NATIVE_AUTHORITY_VERSION: i64 = 160;
+const BACKGROUND_DISPATCH_VERSION: i64 = 160;
+/// The private native v160 carried the identity table before published main
+/// took v160 for command dispatch.
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION: i64 = BACKGROUND_DISPATCH_VERSION;
+const NATIVE_AUTHORITY_VERSION: i64 = 161;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
@@ -197,6 +201,10 @@ const _: () = assert!(migration_is(
 const _: () = assert!(migration_is(
     LATER_RUN_INDEXES_VERSION,
     super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA
+));
+const _: () = assert!(migration_is(
+    BACKGROUND_DISPATCH_VERSION,
+    super::background_job_dispatch::SCHEMA
 ));
 const _: () = assert!(migration_is(
     NATIVE_AUTHORITY_VERSION,
@@ -1484,7 +1492,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::analysis_history_sweep::MIGRATION_V2,
     // v159: indexes for the Activity view's later-run lookups.
     super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
-    // v160: database identity and generation bound by the native storage manifest.
+    // v160: dispatch background commands to their own family tables.
+    super::background_job_dispatch::SCHEMA,
+    // v161: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
 ];
 
@@ -2077,6 +2087,14 @@ impl SqliteStore {
             && super::analysis_history_sweep::sqlite_version(conn)? == Some(1))
     }
 
+    /// The private native v160 put the identity table at the ordinal
+    /// published main later gave command dispatch. Refuses a partial
+    /// dispatch catalogue rather than treating it as either shape.
+    pub(super) fn is_native_preview_v160(conn: &Connection) -> Result<bool, StoreError> {
+        Ok(Self::native_authority_schema_exists(conn)?
+            && !super::background_job_dispatch::installed_sqlite(conn)?)
+    }
+
     /// Apply one migration step and stamp its `user_version` in the same
     /// transaction. Dropping the uncommitted transaction on any error rolls
     /// the DDL and the marker back together. A step whose shape a published
@@ -2212,6 +2230,9 @@ impl SqliteStore {
                         "Activity later-run indexes are missing".into(),
                     ));
                 }
+                // Published v160 precedes the identity table as well; a
+                // private native v160 must have replayed it completely.
+                super::background_job_dispatch::verify_sqlite(&tx)?;
                 Self::native_authority_schema_exists(&tx)?
             } else {
                 false
@@ -2357,6 +2378,13 @@ impl SqliteStore {
             // published main took v158 (history sweep version 2) and v159
             // (later-run indexes). Replay both with the identity row intact.
             current - 1
+        } else if current == PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION
+            && Self::is_native_preview_v160(conn)?
+        {
+            // The private native v160 carried the identity table before
+            // published main took v160 (command dispatch). Replay it with
+            // the identity row intact; v161 then keeps the original binding.
+            current - 1
         } else {
             current
         };
@@ -2429,6 +2457,7 @@ impl SqliteStore {
         super::access_tokens::verify_sqlite(conn)?;
         super::apply_indexes::verify_sqlite(conn)?;
         super::analysis_history_sweep::verify_sqlite(conn)?;
+        super::background_job_dispatch::verify_sqlite(conn)?;
         super::delegation::verify_sqlite(conn)?;
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;

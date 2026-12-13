@@ -9,7 +9,7 @@
 Read the review's §3.1 row Q3, the assessment's Q3 and F-stream-3 rows
 ([ARCHITECTURE-REVIEW-2026-09-20-ASSESSMENT.md](../reviews/ARCHITECTURE-REVIEW-2026-09-20-ASSESSMENT.md)),
 and the module header of
-[`pipeprobe.rs`](../../crates/plurxd/src/pipeprobe.rs) — the CPU chain this
+[`pipeprobe.rs`](../../crates/plurxd-media/src/pipeprobe.rs) — the CPU chain this
 plan edits is the *reference* every GPU graph is judged against at boot, so
 a change here moves the yardstick. Work M0 → M3 in order in the one draft PR
 named on the board; milestones are logical commits and execution-log rows,
@@ -170,7 +170,7 @@ has no luminance field and `FactsDigest` (`:686-703`) none to feed.
 
 ### 2.4 The boot probe that uses this chain as its reference
 
-[`pipeprobe.rs:1-30`](../../crates/plurxd/src/pipeprobe.rs): each GPU graph
+[`pipeprobe.rs:1-30`](../../crates/plurxd-media/src/pipeprobe.rs): each GPU graph
 must (1) run, (2) tag BT.709, (3) match the CPU reference's mean Y/U/V within
 `MAX_CHANNEL_DELTA = 24.0` (`:52`), and (4) be ≥ `MIN_SPEEDUP = 1.2` faster
 (`:43`), on a generated 1.5 s 4K HDR10 fixture (`:54-61`). The fixture is

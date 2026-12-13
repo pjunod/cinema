@@ -14,24 +14,13 @@ const now=Date.now();
 const lc=(id,name,title,fileId)=>({id,name,enabled:true,favourite:false,can_edit:false,revision:1,
   now:{channel_id:id,title,item_id:fileId-100,file_id:fileId,starts_at_ms:now-60000,ends_at_ms:now+3540000},next:null});
 const channels=[lc("lc-1","Coastline","Beyond the horizon",120),{...lc("lc-2","Harbour","Open water",121),can_edit:true}];
-test("a Library channel play keeps a page stage that Smaller returns to",{timeout:60000},async()=>{
+test("a Library channel play keeps a page stage that Smaller returns to",async()=>{
   const browser=await chromium.launch({headless:true});
   const page=await browser.newPage({viewport:{width:1440,height:1000}});
   const errors=[];page.on("pageerror",e=>errors.push(e.message));
-  let holdFirstDecision=null,beforeSecondResolve=null,releaseFirstDecision=()=>{};
   await page.addInitScript(()=>{localStorage.setItem("plurx_token","fixture");localStorage.setItem("plurx_layout","classic");localStorage.setItem("plurx_watch_player_size","compact");});
   await page.route("http://watch.test/**",async route=>{
     const u=new URL(route.request().url()),p=u.pathname,k=p.replace("/api/v1","");
-    if(holdFirstDecision&&k.includes("/files/120/")&&k.endsWith("/decision")){
-      const canReply=holdFirstDecision;
-      holdFirstDecision=null;
-      await canReply;
-    }
-    if(beforeSecondResolve&&k==="/library-channels/lc-2/resolve"){
-      const beforeReply=beforeSecondResolve;
-      beforeSecondResolve=null;
-      await beforeReply();
-    }
     if(p==="/")return route.fulfill({contentType:"text/html",body:fs.readFileSync(path.join(root,"index.html"))});
     if(p.startsWith("/assets/")){const f=path.join(root,p.slice(8));return fs.existsSync(f)?route.fulfill({contentType:p.endsWith(".css")?"text/css":"text/javascript",body:fs.readFileSync(f)}):route.fulfill({status:404,body:""});}
     if(p==="/fixture.mp4")return route.fulfill({contentType:"video/mp4",headers:{"accept-ranges":"bytes"},body:media});
@@ -123,30 +112,59 @@ test("a Library channel play keeps a page stage that Smaller returns to",{timeou
     s=await state();
     assert.equal(s.stage,false,"closing gives the page its space back");
 
-    // Let the first tune finish while the second is still resolving.
-    holdFirstDecision=new Promise(resolve=>{releaseFirstDecision=resolve;});
-    const firstDecisionRequested=page.waitForRequest(request=>{
-      const path=new URL(request.url()).pathname;
-      return path.includes("/files/120/")&&path.endsWith("/decision");
-    });
-    await page.evaluate(()=>{window.firstChannelTune=libraryChannelTune("lc-1");});
-    await firstDecisionRequested;
-    await page.waitForFunction(()=>WATCH?.channel?.following&&document.getElementById("lc-stage"));
-    const stageBefore=await page.evaluateHandle(()=>document.getElementById("lc-stage"));
-    s=await state();
-    assert.deepEqual([s.mode,s.full],["slot",false],"Tune in plays in the page stage");
-    beforeSecondResolve=async()=>{
-      releaseFirstDecision();
-      await page.evaluate(()=>window.firstChannelTune);
-    };
-    await page.evaluate(()=>libraryChannelTune("lc-2"));
-    assert.equal(await page.evaluate(()=>WATCH?.channel?.name),"Harbour",
-      "finishing the first tune leaves the newer tune active");
-    assert.equal(await page.evaluate(()=>PLAYER?.libraryChannel?.channel_id),"lc-2",
-      "the player attaches to the newer channel");
-    assert.equal(await page.evaluate(before=>before===document.getElementById("lc-stage"),stageBefore),true,
-      "a re-tune keeps the same stage node");
-    assert.equal((await state()).mode,"slot","and the new tune is in it");
+    // Let a first tune finish attaching after a second tune has begun but
+    // while the second resolve is pending. Its cleanup must preserve the
+    // new tune and the page stage that the replacement will inherit.
+    const retuneWhileResolving=rejectReplacement=>page.evaluate(async rejectReplacement=>{
+      const originalPlay=play,originalApi=api;
+      let finishIncumbent,releaseReplacement,incumbentAttached;
+      const incumbentReady=new Promise(resolve=>{incumbentAttached=resolve;});
+      const incumbentHold=new Promise(resolve=>{finishIncumbent=resolve;});
+      const replacementHold=new Promise(resolve=>{releaseReplacement=resolve;});
+      play=async(...args)=>{
+        const result=await originalPlay(...args);
+        if(args[0]===120&&args[4]?.libraryChannelHost?.following){
+          incumbentAttached();
+          await incumbentHold;
+        }
+        return result;
+      };
+      api=async(...args)=>{
+        if(args[0]==="/library-channels/lc-2/resolve"){
+          await replacementHold;
+          if(rejectReplacement)throw new Error("Fixture replacement refused");
+        }
+        return originalApi(...args);
+      };
+      try{
+        const incumbent=libraryChannelTune("lc-1");
+        await Promise.race([incumbentReady,incumbent.then(()=>{
+          throw new Error("the first tune settled before attaching to the page stage");
+        })]);
+        const stage=document.getElementById("lc-stage");
+        const initialMode=WATCH?.mode;
+        const initialFull=document.getElementById("modal").classList.contains("watch-full");
+        const replacement=libraryChannelTune("lc-2");
+        finishIncumbent();
+        await incumbent;
+        releaseReplacement();
+        await replacement;
+        const owner=PLAYER?.libraryChannel;
+        return {initialMode,initialFull,name:WATCH?.channel?.name??null,
+          sameStage:!!stage&&stage===document.getElementById("lc-stage"),mode:WATCH?.mode??null,
+          followsSchedule:!!owner&&LIBRARY_CHANNEL_TUNE.current({sequence:owner.tune_sequence})};
+      }finally{
+        play=originalPlay;
+        api=originalApi;
+      }
+    },rejectReplacement);
+    assert.deepEqual(await retuneWhileResolving(true),
+      {initialMode:"slot",initialFull:false,name:"Coastline",sameStage:true,mode:"slot",followsSchedule:true},
+      "a refused replacement leaves the incumbent following its own schedule");
+    await page.evaluate(()=>closePlayer());
+    assert.deepEqual(await retuneWhileResolving(false),
+      {initialMode:"slot",initialFull:false,name:"Harbour",sameStage:true,mode:"slot",followsSchedule:true},
+      "a superseded tune leaves the pending replacement and its existing stage intact");
 
     // A reopen of the same file with an item page still remembered from an
     // earlier visit must not turn the channel play into an item play.
@@ -185,8 +203,5 @@ test("a Library channel play keeps a page stage that Smaller returns to",{timeou
     assert.deepEqual([s.mode,s.larger],["full",null],"a slotless play does not offer Smaller");
     await page.evaluate(()=>closePlayer());
     assert.deepEqual(errors,[],"no page errors");
-  }finally{
-    releaseFirstDecision();
-    await browser.close();
-  }
+  }finally{await browser.close();}
 });

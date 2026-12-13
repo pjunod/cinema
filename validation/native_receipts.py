@@ -138,7 +138,15 @@ BUILD_SPECS = {
     # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
     # native recipe changes.
     # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
-    'Makefile': 'c8b7851f5f11a164e6d50dd7e34c2a9cc6ccfe349c7de23c65f88f18a4196c07',
+    # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+    # library (`-p plurxd --lib`); no native recipe changes.
+    # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+    # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
+    # HTTP extraction changes only the package for 64 cluster-wal-check tests.
+    # Only build stamp comments changed in the Makefile.
+    # The SQLite promotion adds `--features cluster` to the daemon unit recipes,
+    # which build replicated fixtures; no native recipe changes.
+    'Makefile': '23d6ab8219297e19fcfcfec7f7137ef40698eb2f629e760fe4c95940b71998ec',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

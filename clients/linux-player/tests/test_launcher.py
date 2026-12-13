@@ -163,7 +163,7 @@ class Position(LauncherCase):
 class ControlContract(LauncherCase):
     def test_the_first_control_exchange_is_the_one_the_server_validates(self):
         # tests/fixtures/control-request-v1.json is also parsed and validated by
-        # the server's own ControlRequestV1 (crates/plurxd/src/playback_control/
+        # the server's own ControlRequestV1 (crates/plurxd-playback/src/playback_control/
         # tests.rs), so a body the server would refuse cannot pass here. The
         # first exchange must carry capabilities: without them the server
         # answers 400 and every later exchange 409 (the launcher shipped so).

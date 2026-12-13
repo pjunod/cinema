@@ -5,32 +5,32 @@
   "model_sha256": "abe9667c462b6275445f5c488456c208885e143e10bb0d017c20870cee63b3b0",
   "tests": [
     {
-      "id": "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
-      "file": "crates/plurxd/src/library_work.rs",
+      "id": "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "name": "library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
       "item_sha256": "7c7caeacab1859ad0e604ee44f9ce81e878bfb5fbad0cc52faca5f9cec84f34f"
     },
     {
-      "id": "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop",
-      "file": "crates/plurxd/src/library_work.rs",
+      "id": "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "name": "library_worker_domain_loss_joins_before_release_and_admission_drop",
       "item_sha256": "be28575d8ce91b1e89c5bb9a8d53f8b18eb7550a26e437909569f958194d810d"
     },
     {
-      "id": "crates/plurxd/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement",
-      "file": "crates/plurxd/src/library_work.rs",
+      "id": "crates/plurxd-app/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "name": "library_worker_queue_loss_joins_before_release_and_retirement",
       "item_sha256": "8ddbdf1b1443b6b591d56f3ebb606ed081c16ab8f99474998f83975d8ce82376"
     },
     {
-      "id": "crates/plurxd/src/library_work.rs::tests::library_worker_admission_pressure_joins_before_release_and_drop",
-      "file": "crates/plurxd/src/library_work.rs",
+      "id": "crates/plurxd-app/src/library_work.rs::tests::library_worker_admission_pressure_joins_before_release_and_drop",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "name": "library_worker_admission_pressure_joins_before_release_and_drop",
       "item_sha256": "7ecfcd95a8b262e97563b140c90a6efcd93a969ff3918092c06c6154cc73297e"
     },
     {
-      "id": "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement",
-      "file": "crates/plurxd/src/library_work.rs",
+      "id": "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "name": "library_worker_reconciles_lost_completion_acknowledgement",
       "item_sha256": "1dd3c2a528242900826c75cb9e6dec24d8b355c84e5c993b4402063e7f2c90ee"
     },
@@ -53,12 +53,12 @@
       "action": "DispatchRejected",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -89,12 +89,12 @@
       "action": "RenewalLostAck",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -107,18 +107,18 @@
       "action": "ProbeReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ],
       "gap": "`claim_library` also claims a second generation, `library-targeted-v1` (contract v2 section 5.1): a probe-only admission, no source reader, and only the `scan:library:<id>` fence as its wait. No schedule covers that claim path; the paired model workers are full-library jobs."
     },
@@ -127,7 +127,7 @@
       "action": "Admission",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "work_library_queue",
         "anchor": "pub(super) async fn work_library_queue(",
         "scope": "item",
@@ -138,7 +138,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -146,18 +146,18 @@
       "action": "ClaimSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ],
       "gap": "`claim_library` also claims a second generation, `library-targeted-v1` (contract v2 section 5.1): a probe-only admission, no source reader, and only the `scan:library:<id>` fence as its wait. No schedule covers that claim path; the paired model workers are full-library jobs."
     },
@@ -166,7 +166,7 @@
       "action": "DomainSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "            Request::AcquireDomain => {",
         "scope": "arm",
@@ -177,7 +177,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -185,7 +185,7 @@
       "action": "BindSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "            Request::Bind => {",
         "scope": "arm",
@@ -196,7 +196,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -204,7 +204,7 @@
       "action": "ItemSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "process_library_requests",
         "anchor": "    async fn process_library_requests(",
         "scope": "item",
@@ -215,7 +215,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -223,7 +223,7 @@
       "action": "CompleteSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -234,7 +234,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -242,18 +242,18 @@
       "action": "ReleaseSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -261,7 +261,7 @@
       "action": "SettleSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "            Request::Settle(settlement) => {",
         "scope": "arm",
@@ -272,7 +272,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -301,7 +301,7 @@
       "action": "StoreReply",
       "worker": "shared",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -312,7 +312,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -320,7 +320,7 @@
       "action": "CompleteTimeout",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -331,7 +331,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -357,7 +357,7 @@
       "action": "DrainDetached",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -368,7 +368,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -376,7 +376,7 @@
       "action": "CallerReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -387,7 +387,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -395,7 +395,7 @@
       "action": "WorkerTokenIntent",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "    async fn perform(&mut self, request: Request) -> Reply {",
         "scope": "item",
@@ -413,7 +413,7 @@
       "action": "WorkerTokenGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "    async fn perform(&mut self, request: Request) -> Reply {",
         "scope": "item",
@@ -431,7 +431,7 @@
       "action": "AuthorityReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "    async fn perform(&mut self, request: Request) -> Reply {",
         "scope": "item",
@@ -449,7 +449,7 @@
       "action": "WorkerPubIntent",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "    async fn perform(&mut self, request: Request) -> Reply {",
         "scope": "item",
@@ -467,7 +467,7 @@
       "action": "WorkerPubGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "    async fn perform(&mut self, request: Request) -> Reply {",
         "scope": "item",
@@ -485,7 +485,7 @@
       "action": "ScanStart",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "process_library_requests",
         "anchor": "                let scan = self",
         "scope": "item",
@@ -496,7 +496,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -504,7 +504,7 @@
       "action": "WalkReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "process_library_requests",
         "anchor": "    async fn process_library_requests(",
         "scope": "item",
@@ -515,7 +515,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -523,7 +523,7 @@
       "action": "ScanFinish",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "process_library_requests",
         "anchor": "    async fn process_library_requests(",
         "scope": "item",
@@ -534,7 +534,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -542,7 +542,7 @@
       "action": "Reconcile",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -553,7 +553,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -561,7 +561,7 @@
       "action": "Cancel",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "            Request::CancelWork => {",
         "scope": "arm",
@@ -572,7 +572,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -580,7 +580,7 @@
       "action": "WorkFault",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::poll_work",
         "anchor": "                Selected::Work(result) => {",
         "scope": "arm",
@@ -598,7 +598,7 @@
       "action": "QueueLoss",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::poll_work",
         "anchor": "                Selected::QueueLoss => {",
         "scope": "arm",
@@ -609,7 +609,7 @@
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
       ],
       "gap": "Worker schedule raises local queue-loss notification only; durable expiry/TTL recovery is not driven."
     },
@@ -618,12 +618,12 @@
       "action": "DomainIntent",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -636,12 +636,12 @@
       "action": "DomainGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -654,12 +654,12 @@
       "action": "ReverseTokenGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -672,12 +672,12 @@
       "action": "DomainDispatch",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -690,12 +690,12 @@
       "action": "DomainApply",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -708,12 +708,12 @@
       "action": "DomainReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -726,12 +726,12 @@
       "action": "DomainStop",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -744,12 +744,12 @@
       "action": "RenewalDeadline",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -762,12 +762,12 @@
       "action": "QueueIntent",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -780,12 +780,12 @@
       "action": "QueueGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -798,12 +798,12 @@
       "action": "QueueAuthorityReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -816,12 +816,12 @@
       "action": "QueueDispatch",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -834,12 +834,12 @@
       "action": "QueueApply",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -852,12 +852,12 @@
       "action": "QueueReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -870,12 +870,12 @@
       "action": "QueueStop",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -888,18 +888,18 @@
       "action": "ReleaseJoin",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -907,12 +907,12 @@
       "action": "ReleaseFailure",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -925,12 +925,12 @@
       "action": "ReleaseRetry",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -943,12 +943,12 @@
       "action": "DomainExpiry",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -961,7 +961,7 @@
       "action": "LostSettlement",
       "worker": "shared",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -1002,7 +1002,7 @@
       "action": "FinishRetire",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "JobFence::retire",
         "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
@@ -1018,7 +1018,7 @@
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ],
       "gap": "The token-state guard spans initial settle, resolve and possible final settle awaits. Only acknowledged settlement or authoritative Settled clears the original token; ambiguous/error outcomes retain it, and failed controller joins do not call this method. Model FinishRetire is a bounded known-outcome abstraction, not an unconditional source postcondition. Named schedules are bounded driver observations, not coverage of these uncertain outcomes. This lock boundary inventories the selected retirement guard, not every token-mutex user. Guard fields disclose selected source lifetimes only: no lock-order theorem, deadlock freedom, fairness, successful join/settlement, unconditional progress, last-alias release or native closure is established. Joined physical-source settlement and Store-scoped recovery-journal cleanup after retirement remain outside this action mapping. Verified-host-reboot identity, filesystem durability, fallback-Store isolation and eventual clearing of physical custody are outside these schedules and model progress properties."
     },
@@ -1038,7 +1038,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ],
       "gap": "The production controller emits ordered DropAdmission; the daemon executes the real guard drop. Controller local safety does not prove complete driver trace refinement or asynchronous progress. The controller/local driver Arc drop does not establish last-alias release: original queued/native/FS work and unclaimed results may retain the same admission. It proves neither native closure nor absence of persistent Unknown; full driver-trace refinement and asynchronous progress remain unproved."
     },
@@ -1047,18 +1047,18 @@
       "action": "QueueExpiry",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "claim_library",
-        "anchor": "pub(crate) async fn claim_library(",
+        "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "07c3adbba87d9dc7b9968d7fd2aac6243a83f1256d007a0c5ee87801a829f017"
+        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
       },
       "held_across_await": [],
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
       ],
       "gap": "Worker schedule raises local queue-loss notification only; durable expiry/TTL recovery is not driven."
     },
@@ -1067,7 +1067,7 @@
       "action": "Wake",
       "worker": "shared",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "work_library_queue",
         "anchor": "pub(super) async fn work_library_queue(",
         "scope": "item",
@@ -1078,7 +1078,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -1086,7 +1086,7 @@
       "action": "TimeObserved",
       "worker": "shared",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "                Reply::Released {",
         "scope": "item",
@@ -1097,7 +1097,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -1105,7 +1105,7 @@
       "action": "Arrival",
       "worker": "shared",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "work_library_queue",
         "anchor": "pub(super) async fn work_library_queue(",
         "scope": "item",
@@ -1134,7 +1134,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
       ]
     },
     {
@@ -1153,7 +1153,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -1172,7 +1172,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_admission_pressure_joins_before_release_and_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_admission_pressure_joins_before_release_and_drop"
       ]
     },
     {
@@ -1191,7 +1191,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -1199,7 +1199,7 @@
       "action": "lock.acquire.queue_token_mutex",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "JobFence::retire",
         "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
@@ -1222,7 +1222,7 @@
       "action": "lock.release.queue_token_mutex",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "JobFence::retire",
         "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
@@ -1256,7 +1256,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -1264,18 +1264,18 @@
       "action": "lock.release.domain_fence",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -1283,12 +1283,12 @@
       "action": "heartbeat.queue.deadline",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "ActiveBackgroundJob::start",
         "anchor": "let heartbeat_future = async move {",
         "scope": "item",
         "item": "impl ActiveBackgroundJob > fn start",
-        "item_sha256": "678801acdfa94626e9f113e00c814b11313b2f97db8073dfa69615e31e38783d"
+        "item_sha256": "90453f9ed1ad09d33e15a6cd62cc5743013e0e4ee3a9701430c5a44d23b7fa0d"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1301,12 +1301,12 @@
       "action": "heartbeat.domain.deadline",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1319,12 +1319,12 @@
       "action": "heartbeat.queue.stop_join",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "JobFence::finish_original_controller",
-        "anchor": "pub(crate) async fn finish_original_controller(&self) -> BackgroundControllerClosed {",
+        "anchor": "pub async fn finish_original_controller(&self) -> BackgroundControllerClosed {",
         "scope": "item",
         "item": "impl JobFence > fn finish_original_controller",
-        "item_sha256": "7d44504246cf549a5b19f4eb1bfe0c479a9e340e18f38f445802c71782223259"
+        "item_sha256": "854e3d29a0ddedd0b0864cb707543211255fc855db1759974cc18002144bf18b"
       },
       "held_across_await": [
         {
@@ -1342,12 +1342,12 @@
       "action": "heartbeat.domain.stop_join",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1360,18 +1360,18 @@
       "action": "release.attempt",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -1379,12 +1379,12 @@
       "action": "release.retry",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1397,12 +1397,12 @@
       "action": "release.ambiguous_fallback",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/job_lease.rs",
+        "file": "crates/plurxd-base/src/job_lease.rs",
         "symbol": "ActiveJobLease::release",
-        "anchor": "pub(crate) async fn release(",
+        "anchor": "pub async fn release(",
         "scope": "item",
         "item": "impl ActiveJobLease > fn release",
-        "item_sha256": "1b209f6f6de981710c026822528b119d29913dffb03817b2f344269cd03346ff"
+        "item_sha256": "79e5c91ff9fe846d47e8fd5dd76ff33c0fe48c495df02a3c4310fc51ebaa5f82"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1415,7 +1415,7 @@
       "action": "retire.claim",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/background_jobs.rs",
+        "file": "crates/plurxd-admission/src/background_jobs.rs",
         "symbol": "JobFence::retire",
         "anchor": "async fn retire(&self) -> Result<(), StoreError> {",
         "scope": "item",
@@ -1431,7 +1431,7 @@
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
       ],
       "gap": "The token-state guard spans initial settle, resolve and possible final settle awaits. Only acknowledged settlement or authoritative Settled clears the original token; ambiguous/error outcomes retain it, and failed controller joins do not call this method. Model FinishRetire is a bounded known-outcome abstraction, not an unconditional source postcondition. Named schedules are bounded driver observations, not coverage of these uncertain outcomes. This lock boundary inventories the selected retirement guard, not every token-mutex user. Guard fields disclose selected source lifetimes only: no lock-order theorem, deadlock freedom, fairness, successful join/settlement, unconditional progress, last-alias release or native closure is established."
     },
@@ -1440,7 +1440,7 @@
       "action": "drop.admission",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "            Request::DropAdmission => {",
         "scope": "arm",
@@ -1451,7 +1451,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ],
       "gap": "The controller/local driver Arc drop does not establish last-alias release: original queued/native/FS work and unclaimed results may retain the same admission. It proves neither native closure nor absence of persistent Unknown; full driver-trace refinement and asynchronous progress remain unproved."
     },
@@ -1477,39 +1477,39 @@
   ],
   "dependencies": [
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) fn new() -> Self {",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub fn new() -> Self {",
       "used_by": "claim_library, start",
       "scope": "item",
       "item": "impl IdlePoll > fn new",
-      "item_sha256": "4c91c30efdd28724836dfd4f1e5184c794cfb276dfe35f1be8de6e93d5fef18e"
+      "item_sha256": "5928d41fbcd5a0b9f1c18f70866f2c035940597be8a2f27d6ea06c597b430ffe"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "fn unix_ms() -> Result<i64, StoreError> {",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "fn unix_ms() -> Result<i64, StoreError> {\n    let elapsed = std::time::SystemTime::now()",
       "used_by": "claim_library, retire, start",
       "scope": "item",
       "item": "fn unix_ms",
       "item_sha256": "9d95914da8ab7716a95dc9e8f6f53f4584f0efc70596c675b17e89876c3e5a59"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) async fn claim_with_resolution(",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub async fn claim_with_resolution(",
       "used_by": "claim_library",
       "scope": "item",
       "item": "fn claim_with_resolution",
-      "item_sha256": "f66aa179abdfea4dd8974a5db7c1a9df2dd598cd3dade690fff7fcac34a8fc6a"
+      "item_sha256": "86e198159f309e830996921b579c3f017ceb80e42d4728c2d0f63dd6bc3f5667"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn library_candidate_readiness(",
       "used_by": "claim_library",
       "scope": "item",
       "item": "fn library_candidate_readiness",
-      "item_sha256": "817dc56bd7d416aefccf4498b2967a36a771ba569873401ca65a8ebd15ca0515"
+      "item_sha256": "1ad680d8f565a0f218ad8aee8306f4cbc28e1d13f89326b7b8780defa365f7f8"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn library_candidates(",
       "used_by": "claim_library",
       "scope": "item",
@@ -1517,55 +1517,55 @@
       "item_sha256": "6f201a4f95dfe0ef5f4537a72f4c2e8374dcc3832f2f75e949b2e4230b0c52e7"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn refresh_targeted_wait(",
       "used_by": "claim_library",
       "scope": "item",
       "item": "fn refresh_targeted_wait",
-      "item_sha256": "3fa84787a377340077dd9d42d13b184898c079d719890e81851f2285a6711df0"
+      "item_sha256": "b2fd1c2395400c7b1421da24fa0d99645c284695b7e474d2be878eb269b1dbdc"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) async fn settle_joined_source_custody(",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub async fn settle_joined_source_custody(",
       "used_by": "finish",
       "scope": "item",
       "item": "fn settle_joined_source_custody",
-      "item_sha256": "d72a3f3c9e75c766cafcc33a40afc137b187cb31bbb5df538765b4218fb93843"
+      "item_sha256": "665231a62773610df489701cc7ab6b64d029b3e4ba8110fea0e45659555b6599"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "impl ActiveBackgroundJob {",
       "used_by": "finish, retire, start",
       "scope": "item",
       "item": "impl ActiveBackgroundJob",
-      "item_sha256": "124ed4b71396f7ac20a0622a6e75c6971965e0ec11545270a97ab57e78dd9120"
+      "item_sha256": "bf31fb01923ba1d923fa6e84ef935e343bb631e772b4a2d91fd234cdc308d499"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) fn source_budget(&self) -> Arc<SourceReadBudget> {",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub fn source_budget(&self) -> Arc<SourceReadBudget> {",
       "used_by": "finish, start",
       "scope": "item",
       "item": "impl JobFence > fn source_budget",
-      "item_sha256": "b9aa74c97aeb55ff2796bfe5b3a1e7e2f7c4c84566ea86f03633399eb6284989"
+      "item_sha256": "01c472fa90553bf90dbd3f1243c28878483aac9be02581f779eecd43941f9c24"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) async fn settle(&self, settlement: JobSettlement) -> Result<bool, StoreError> {",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub async fn settle(&self, settlement: JobSettlement) -> Result<bool, StoreError> {",
       "used_by": "finish, start",
       "scope": "item",
       "item": "impl JobFence > fn settle",
-      "item_sha256": "5734b272048ded03d3081099cf677ae24e3062d34dfa1e20719ee62515f0e2a6"
+      "item_sha256": "ff4271b9cb899c10f8f4baf85c6be75d9a2b6fae82b357428045f5f71b84063a"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) fn settlement(",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub fn settlement(",
       "used_by": "retire",
       "scope": "item",
       "item": "impl PreparationError > fn settlement",
-      "item_sha256": "9df39257ef548a5f9c21423ddc98d255cf52d160b32e473cc66b21a6cda9b34b"
+      "item_sha256": "33e7292f5b06d08f72aa105e650866c854cf383297bfc1dee614f6fa0e21f576"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "fn settlement_event(settlement: &JobSettlement) -> Event {",
       "used_by": "retire",
       "scope": "item",
@@ -1573,36 +1573,36 @@
       "item_sha256": "b8bbfda6151770111b72697e383193c8c2d659541b4929c2775645cf9f57a135"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) async fn checkpoint(",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub async fn checkpoint(",
       "used_by": "retire",
       "scope": "item",
       "item": "impl JobFence > fn checkpoint",
-      "item_sha256": "43e22a3be22da41ddd23ede914524ff9812ac3c1e25eab09f7fc4065f6a825d7"
+      "item_sha256": "f9ab327f10d65afdd9102ad1ff1a02a4d592219700ca21eb66e5ad5caa8f872f"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn settle_unstarted_job_source(",
       "used_by": "start",
       "scope": "item",
       "item": "fn settle_unstarted_job_source",
-      "item_sha256": "1617a8d46ae39dcb35d234a274552931e590f31d7654ed70af3d021f785f5066"
+      "item_sha256": "5d41d457f16a26e3ead7665b024b723655731357cfdb4715244038b2078c5339"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
-      "anchor": "pub(crate) fn copy_output_completed(&self) -> bool {",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
+      "anchor": "pub fn copy_output_completed(&self) -> bool {",
       "used_by": "start",
       "scope": "item",
       "item": "impl JobFence > fn copy_output_completed",
-      "item_sha256": "ae4acb49d3bc4841fbe0de7b641ac1ecd193d374ba95d26201679a48f34c3ec8"
+      "item_sha256": "c834d6431a7a7f5069d1a79c475c2662a7a7981bb7beb6a81a1ca31093c6ee46"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn renew(&self) -> Result<bool, StoreError> {",
       "used_by": "start",
       "scope": "item",
       "item": "impl JobFence > fn renew",
-      "item_sha256": "151ca75f8854dae3dee3fd1cb679f2d08661d12d56411d699854237e46691f9c"
+      "item_sha256": "f3996d9bcf0c0e4b3bcc4958bee5e349c4a08ebe0135c3611a070104af46cc26"
     },
     {
       "file": "crates/plurx-core/tests/store_contract/formal_publication.rs",
@@ -1653,15 +1653,15 @@
       "item_sha256": "30851c63eff0115b255df05f03e15491c2411a842883e3698578b3597ea2a9e9"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
-      "anchor": "pub(crate) fn new(role: plurx_core::cluster::membership_types::ClusterRole) -> Self {",
+      "file": "crates/plurxd-base/src/job_lease.rs",
+      "anchor": "pub fn new(role: plurx_core::cluster::membership_types::ClusterRole) -> Self {",
       "used_by": "release",
       "scope": "item",
       "item": "impl AdmittedRoleJobAuthority > fn new",
-      "item_sha256": "857b1dbc0a5ebd8c4364d7170249d5a17e3942283b454de834654d6a1bcc8fa2"
+      "item_sha256": "cf17a7f783a6127c96a2eafa659189339d7c026c18213ea544a2fb15343a7052"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
+      "file": "crates/plurxd-base/src/job_lease.rs",
       "anchor": "const RELEASE_ATTEMPTS:",
       "used_by": "release",
       "scope": "item",
@@ -1669,7 +1669,7 @@
       "item_sha256": "eff1bca28264a1f4a4b929b62407c57e47fd4605b56ddcd6b296e5bcbefa0e61"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
+      "file": "crates/plurxd-base/src/job_lease.rs",
       "anchor": "const RELEASE_RETRY_DELAY:",
       "used_by": "release",
       "scope": "item",
@@ -1677,15 +1677,15 @@
       "item_sha256": "8d61b37871c826eefbe643261bd345a75ae6ed882d722fe26ed97a9735826713"
     },
     {
-      "file": "crates/plurxd/src/job_lease.rs",
-      "anchor": "pub(crate) fn revoke(&self) {",
+      "file": "crates/plurxd-base/src/job_lease.rs",
+      "anchor": "pub fn revoke(&self) {",
       "used_by": "release",
       "scope": "item",
       "item": "impl ActiveJobLease > fn revoke",
-      "item_sha256": "828d5fae74020bbde1fe91296fec67dab31b77bff84a4b50768bbdea7e9c8121"
+      "item_sha256": "764b12a16959005497c94d67c0b1a02776586e0f7689f1107eb52fed2180557f"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "pub(super) async fn trigger(",
       "used_by": "process_library_requests",
       "scope": "item",
@@ -1693,7 +1693,7 @@
       "item_sha256": "e156a605ed1dfaa1059d97f6b386e9feffdc5484f0c6e95d22a7415bd0feab10"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "async fn complete_library_request(",
       "used_by": "process_library_requests",
       "scope": "item",
@@ -1701,7 +1701,7 @@
       "item_sha256": "78abdca4f3989ff5347d3214e0354b792aa1a95ab88fd9bbd6c597bedbd30fee"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "pub(super) fn check_active() -> Result<(), StoreError> {",
       "used_by": "process_library_requests",
       "scope": "item",
@@ -1709,7 +1709,7 @@
       "item_sha256": "b0bd485bead169b1a4d69b4f500ab5d944f319bc8de12f43862f81a185560283"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "async fn settle_library(fence: &crate::background_jobs::JobFence, settlement: JobSettlement) {",
       "used_by": "process_library_requests",
       "scope": "item",
@@ -1717,7 +1717,7 @@
       "item_sha256": "c7f2ab6748c2adae6d834f7fa6a45998fd66b3bc56cfaa9d1ff5b042f0245a60"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "async fn next_worker_event(",
       "used_by": "library_worker_reconciles_lost_completion_acknowledgement, library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
       "scope": "item",
@@ -1725,7 +1725,7 @@
       "item_sha256": "3becf41489c6d21a5e40df881d2564b3c699aa0d7fc15269efc07b66bff2b702"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "async fn enqueue_full(store: &dyn Store, library_id: i64, request_id: &str, refresh: bool) {",
       "used_by": "library_worker_reconciles_lost_completion_acknowledgement, library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
       "scope": "item",
@@ -1733,7 +1733,7 @@
       "item_sha256": "891aeb14163c39f0cb6bc714e7f7192267a5baf4ba50493451f310881f54eb82"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "fn transcode_for(store: Arc<dyn Store>, root: &std::path::Path) -> Arc<TranscodeManager> {",
       "used_by": "library_worker_reconciles_lost_completion_acknowledgement, library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
       "scope": "item",
@@ -1741,7 +1741,7 @@
       "item_sha256": "075aba5ad2abc3782dd1fac927a8155be545c753875c894a40a0064e7d21c4f5"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "fn spawn_worker(",
       "used_by": "library_worker_reconciles_lost_completion_acknowledgement, library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
       "scope": "item",
@@ -1749,7 +1749,7 @@
       "item_sha256": "327139649d6b916d8afb2bbbc5e88afce70abc3843d5fdcd15099df70fddf4a6"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "async fn cancellation_schedule(point: WorkerPoint, force_pressure: bool) {",
       "used_by": "library_worker_admission_pressure_joins_before_release_and_drop, library_worker_domain_loss_joins_before_release_and_admission_drop, library_worker_queue_loss_joins_before_release_and_retirement",
       "scope": "item",
@@ -1757,7 +1757,7 @@
       "item_sha256": "8200b8645ad63bf8e4fef45cebbb979e078e75a67f104d3e2fc77eb8f296e760"
     },
     {
-      "file": "crates/plurxd/src/library_work/env.rs",
+      "file": "crates/plurxd-app/src/library_work/env.rs",
       "anchor": "pub(super) fn is_targeted(job: &plurx_core::store::background_jobs::BackgroundJob) -> bool {",
       "used_by": "perform",
       "scope": "item",
@@ -1765,7 +1765,7 @@
       "item_sha256": "096870d63021718609b6440d506f93841e7a923f5feeb830d13fdb61b3996368"
     },
     {
-      "file": "crates/plurxd/src/library_work/env.rs",
+      "file": "crates/plurxd-app/src/library_work/env.rs",
       "anchor": "const TARGETED_FENCE_REPOLL_MS: i64 = 250;",
       "used_by": "perform",
       "scope": "item",
@@ -1773,15 +1773,15 @@
       "item_sha256": "4dcc8dd3a96e2b79b76a24dcf051175ff445a8ade48bf8a3b70f0518a4f48168"
     },
     {
-      "file": "crates/plurxd/src/library_work/env.rs",
+      "file": "crates/plurxd-app/src/library_work/env.rs",
       "anchor": "pub(super) fn new(",
       "used_by": "perform",
       "scope": "item",
       "item": "impl<'a> TokioEnvironment<'a> > fn new",
-      "item_sha256": "faeb58bb8c11de0a397c57505e3f37fa5f89c9f5e7831afaa30706a6f52ca35b"
+      "item_sha256": "c9fa04b0173945b3e4637dbdcea0e65538feff9199c86d0cd723b18d85be56df"
     },
     {
-      "file": "crates/plurxd/src/library_work/env.rs",
+      "file": "crates/plurxd-app/src/library_work/env.rs",
       "anchor": "fn probe_work<'a>(",
       "used_by": "poll_work",
       "scope": "item",
@@ -1789,7 +1789,7 @@
       "item_sha256": "5b1651121c1d08600bfdc5956d63f0b3a9c6a7987e8608a3676cb7e7db4f8080"
     },
     {
-      "file": "crates/plurxd/src/library_work/env.rs",
+      "file": "crates/plurxd-app/src/library_work/env.rs",
       "anchor": "pub(super) async fn select_next<W>(",
       "used_by": "poll_work",
       "scope": "item",
@@ -1837,15 +1837,15 @@
       "item_sha256": "f179a4e5c5d0532128ddddbcc4cb674f793fafd642fd1809c1811ab284cd101f"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "async fn finish_original_worker(&self) -> BackgroundControllerClosed {",
       "used_by": "finish: separate physical source settlement from logical heartbeat retirement",
       "scope": "item",
       "item": "impl JobFence > fn finish_original_worker",
-      "item_sha256": "9e5f674ff4063e52f3adae2f9526f8e23679aa0f40e48fb5e6ced05ee6d5a0fb"
+      "item_sha256": "1ce13f01122cd241efaa9f1e9b71fe0c16a7dd92023009b018610cc96b0a5e7b"
     },
     {
-      "file": "crates/plurxd/src/background_jobs.rs",
+      "file": "crates/plurxd-admission/src/background_jobs.rs",
       "anchor": "fn original_claim_binding(token: &JobToken) -> [u8; 32] {",
       "used_by": "renew, retire, settle: compare original logical claim identity",
       "scope": "item",

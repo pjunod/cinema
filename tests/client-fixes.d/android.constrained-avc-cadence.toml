@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.constrained-avc-cadence"
+commits = ["1bde4f2769d5188cfe033d49d8189c5adc518374", "d1bca6a2fffee41d717c741be433794e330ea4f9"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt"
+source_anchor = 'fun fasterConstrainedAvcSizes('
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun constrainedAvcKeepsTheSmallerVerifiedFastRaster()"

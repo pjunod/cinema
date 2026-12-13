@@ -1,0 +1,71 @@
+[package]
+name = "plurxd-app"
+description = "HTTP-independent application state and services for plurxd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# Cluster member builds: replicated Store and Raft. Standalone builds use
+# native SQLite and leave this off; plurxd's `cluster` feature enables it.
+cluster = ["plurx-core/hiqlite-store", "plurxd-admission/cluster", "plurxd-base/cluster", "plurxd-cluster/cluster", "plurxd-media-core/cluster", "plurxd-playback/cluster", "plurxd-telemetry/cluster"]
+cluster-integration-tests = ["cluster", "plurxd-media-core/cluster-integration-tests"]
+test-support = ["plurxd-base/test-support", "plurxd-media-core/test-support"]
+
+[dependencies]
+axum.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+async-trait.workspace = true
+plurx-worker-control = { path = "../plurx-worker-control" }
+plurx-core = { path = "../plurx-core" }
+plurxd-base = { path = "../plurxd-base" }
+plurxd-cluster = { path = "../plurxd-cluster" }
+plurxd-media-core = { path = "../plurxd-media-core" }
+plurxd-playback = { path = "../plurxd-playback" }
+plurxd-telemetry = { path = "../plurxd-telemetry" }
+plurxd-version = { path = "../plurxd-version" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+anyhow = { workspace = true }
+hex = { workspace = true }
+plurxd-admission = { path = "../plurxd-admission" }
+sha2 = { workspace = true, features = ["compress"] }
+uuid = { workspace = true }
+# CPU-only inference, loaded only when semantic search is enabled.
+candle-core = { version = "=0.11.0", default-features = false }
+candle-nn = { version = "=0.11.0", default-features = false }
+candle-transformers = { version = "=0.11.0", default-features = false }
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+# The embedder's own bounded inference pool (library_search::semantic).
+rayon = "1.12"
+
+[dev-dependencies]
+bytes.workspace = true
+hyper = { version = "1", features = ["server", "http1"] }
+plurxd-media-core = { path = "../plurxd-media-core", features = ["test-support"] }
+rusqlite.workspace = true
+plurxd-base = { path = "../plurxd-base", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+plurxd-cluster = { path = "../plurxd-cluster", features = ["test-support"] }
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

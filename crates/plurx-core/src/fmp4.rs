@@ -513,6 +513,51 @@ pub enum HevcSampleEntryLayout {
     Multiple { count: usize },
 }
 
+/// RFC 6381 identifier from the HEVCDecoderConfigurationRecord in `hvcC`.
+pub fn hevc_codec_from_init(init: &[u8], sample_entry: &str) -> Option<String> {
+    let type_at = init.windows(4).position(|window| window == b"hvcC")?;
+    let box_start = type_at.checked_sub(4)?;
+    let box_size = u32::from_be_bytes(init.get(box_start..type_at)?.try_into().ok()?) as usize;
+    let box_end = box_start.checked_add(box_size)?;
+    if box_size < 21 || box_end > init.len() {
+        return None;
+    }
+    let payload = init.get(type_at + 4..box_end)?;
+    if payload.len() < 13 || payload[0] != 1 {
+        return None;
+    }
+
+    let profile_byte = payload[1];
+    let profile_space = match profile_byte >> 6 {
+        0 => "",
+        1 => "A",
+        2 => "B",
+        3 => "C",
+        _ => return None,
+    };
+    let profile = profile_byte & 0x1f;
+    let tier = if profile_byte & 0x20 == 0 { 'L' } else { 'H' };
+    let compatibility = u32::from_be_bytes(payload.get(2..6)?.try_into().ok()?).reverse_bits();
+    let level = payload[12];
+    let constraints = payload.get(6..12)?;
+    let constraints_len = constraints
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |last| last + 1);
+    let constraints = constraints[..constraints_len]
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<String>();
+
+    let mut codec =
+        format!("{sample_entry}.{profile_space}{profile}.{compatibility:X}.{tier}{level}");
+    if !constraints.is_empty() {
+        codec.push('.');
+        codec.push_str(&constraints);
+    }
+    Some(codec)
+}
+
 /// Derive the exact RFC 6381 AVC identity from the selected video track.
 ///
 /// The decoder configuration is accepted only when every sample description
@@ -3452,6 +3497,8 @@ pub struct CopyVideoSampleEntryFacts {
     pub width: u16,
     pub height: u16,
     pub profile_idc: u8,
+    /// AVC constraint flags validated against all SPS declarations.
+    pub avc_profile_compatibility: Option<u8>,
     pub level_idc: u8,
     pub bit_depth: u8,
     pub chroma_format_idc: u8,
@@ -3476,6 +3523,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
         configuration,
         sample_entry,
         profile_idc,
+        avc_profile_compatibility,
         level_idc,
         bit_depth,
         chroma_format_idc,
@@ -3501,6 +3549,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
                 *b"avcC",
                 location.sample_entry,
                 profile,
+                Some(record[2]),
                 level,
                 depth,
                 chroma,
@@ -3578,6 +3627,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
                 *b"hvcC",
                 sample_entry,
                 profile,
+                None,
                 record[12],
                 depth,
                 record[16] & 3,
@@ -3645,6 +3695,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
         width,
         height,
         profile_idc,
+        avc_profile_compatibility,
         level_idc,
         bit_depth,
         chroma_format_idc,

@@ -55,10 +55,16 @@ def exact_selection(universe, retained):
     return missing, selector
 
 
+def test_command():
+    # --tests includes enabled unit and integration harnesses. Explicit --bins
+    # would also force a harness for the daemon stub despite test = false.
+    return ['cargo', 'test', *WORKSPACE, '--no-fail-fast', '--tests']
+
+
 def compiled_targets():
     # The Linux compiler needs more stack for the daemon test binary. Only
     # the build subprocess uses this stack; the runner inherits the test setting.
-    result = subprocess.run(['cargo','test',*WORKSPACE,'--no-fail-fast','--no-run','--message-format=json'],
+    result = subprocess.run([*test_command(), '--no-run', '--message-format=json'],
                             cwd=ROOT, stdout=subprocess.PIPE, check=True, text=True,
                             env={**os.environ, 'RUST_MIN_STACK': '16777216'})
     metadata = json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps',
@@ -175,7 +181,7 @@ def main():
     targets = compiled_targets()
     (OUTPUT / 'targets.json').write_text(json.dumps(targets))
     env = {**os.environ,RUNNER_VARIABLE:shlex.join([sys.executable,str(Path(__file__).resolve()),'--target'])}
-    subprocess.run(['cargo','test',*WORKSPACE,'--no-fail-fast','--lib','--bins','--tests'],cwd=ROOT,env=env,check=True)
+    subprocess.run(test_command(),cwd=ROOT,env=env,check=True)
     completed = {json.loads(p.read_text())['target'] for p in OUTPUT.glob('*.json') if p.name != 'targets.json'}
     require(completed == set(targets.values()),'Cargo did not execute the complete compiled workspace target set')
     docs = run_docs(proof)

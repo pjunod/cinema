@@ -248,7 +248,7 @@ frames. Both advance the playlist; both finish. The difference was in stderr,
 and stderr was logged and thrown away — which is how a cache can hold a broken
 title indefinitely with every counter reading healthy.
 
-`crates/plurxd/src/decoder_health.rs` is the part that reads it. M3a lands the
+`crates/plurxd-media/src/decoder_health.rs` is the part that reads it. M3a lands the
 grammar, the accumulator and the bounded reader as one reviewable piece with
 their whole test suite; M3b wires them into the producer. Nothing outside the
 tests calls any of it yet, which is the point of the split — the subtle logic
@@ -854,7 +854,7 @@ gives it somewhere durable to live: the generation manifest, which is the file
 every cache reader already loads and authenticates before serving a byte of a
 title.
 
-`ProducerHealthReceipt` moved from `crates/plurxd/src/decoder_health.rs` to
+`ProducerHealthReceipt` moved from `crates/plurxd-media/src/decoder_health.rs` to
 `crates/plurx-core/src/transcode/health.rs`, because the manifest carries it
 and the manifest is core's. Only the *shape* moved. Everything that produces a
 receipt — the grammar, the accumulator, the bounded reader — stays in the

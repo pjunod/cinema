@@ -1,6 +1,6 @@
 """The cluster-facade census may only tighten.
 
-`crates/plurxd/src/cluster/census.rs` pins, per production file and class,
+`crates/plurxd-http/src/cluster/census.rs` pins, per production file and class,
 every place feature code reaches around `state.cluster` to the raw
 membership, replication and serving handles (docs/cluster/
 CLUSTER-FACADE-BUILD.md section 4.1). The Rust test keeps the pins equal to
@@ -37,7 +37,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CENSUS = "crates/plurxd/src/cluster/census.rs"
+CENSUS = "crates/plurxd-http/src/cluster/census.rs"
+LEGACY_CENSUS = "crates/plurxd/src/cluster/census.rs"
 CEILING = re.compile(r"^const CEILING: usize = (\d+);$", re.MULTILINE)
 STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 PIN = re.compile(r'\(\s*"([^"]+)",\s*"([^"]+)",\s*(\d+)\s*,?\s*\)')
@@ -138,11 +139,13 @@ def resolve_base() -> str | None:
 
 
 def base_census(base: str) -> Census | None:
-    try:
-        source = _git("show", f"{base}:{CENSUS}")
-    except subprocess.CalledProcessError:
-        return None
-    return parse(source, strict=False)
+    for path in (CENSUS, LEGACY_CENSUS):
+        try:
+            source = _git("show", f"{base}:{path}")
+        except subprocess.CalledProcessError:
+            continue
+        return parse(source, strict=False)
+    return None
 
 
 SOURCE = """

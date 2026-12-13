@@ -1638,6 +1638,8 @@ jobs:
       - name: Run real-daemon contracts with coverage
         if: needs.scope.outputs.measure_coverage == 'true'
         shell: bash
+        env:
+          RUST_MIN_STACK: "8388608"
         run: |
           set -euo pipefail
           # The instrumented real-daemon fixture has the same custody requirement.
@@ -3030,6 +3032,8 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
+      # Cache setup reads rustc on the host to select its toolchain directory.
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:
