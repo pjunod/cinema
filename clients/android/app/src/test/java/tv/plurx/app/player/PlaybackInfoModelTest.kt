@@ -132,10 +132,14 @@ class PlaybackInfoModelTest {
         assertTrue(dolby.dataAvailability.any { it.first == "F+ curves" })
         // A copy or encode with no description of what is sent says why its
         // Sent column is missing; while starting that is pending, not missing.
-        val undescribed = buildPlaybackInfo(rich.copy(sentStream = null))
+        val undescribed = buildPlaybackInfo(rich.copy(sentStream = null, sentStreamAnswered = true))
         assertTrue(undescribed.dataAvailability.contains("Sent stream" to "Not reported by the server for this session"))
-        val starting = buildPlaybackInfo(rich.copy(sentStream = null, phase = InfoPhase.Starting))
-        assertFalse(starting.dataAvailability.any { it.first == "Sent stream" })
+        // Playing, but no status has answered yet (a remux's or Live TV's
+        // first moments): pending, not listed.
+        val pending = buildPlaybackInfo(rich.copy(sentStream = null, sentStreamAnswered = false))
+        assertFalse(pending.dataAvailability.any { it.first == "Sent stream" })
+        val liveFirstMoments = buildPlaybackInfo(rich.copy(kind = SessionKind.LiveTv, sentStream = null, sentStreamAnswered = false))
+        assertFalse(liveFirstMoments.dataAvailability.any { it.first == "Sent stream" })
     }
 
     @Test
@@ -301,6 +305,21 @@ class PlaybackInfoModelTest {
         assertNull("no sent track, so no change line", audio.second)
         assertTrue(info.strip.map { it.text }.toString(), info.strip.any { it.text == "AAC · Stereo · English" })
         assertFalse(info.strip.map { it.text }.toString(), info.strip.any { "TrueHD" in it.text })
+
+        // The server's delivered_audio report comes before the decoded format.
+        val delivered = buildPlaybackInfo(
+            details.copy(deliveredAudio = tv.plurx.app.data.DeliveredAudio("encode", "aac", 2, 192, "This player cannot take TrueHD")),
+        )
+        val deliveredAudio = delivered.pages.first().groups.first().lines.filterIsInstance<InfoLine.Topic>().first { it.title == "Audio" }
+        assertEquals("Encode · AAC · 2 ch · 192 kb/s", deliveredAudio.reading)
+        assertTrue(delivered.strip.any { it.text == "Encode · AAC · 2 ch · 192 kb/s" })
+
+        // Before the player reports a decoded format and with nothing else
+        // known, there is no audio reading: never the source track.
+        val unknown = buildPlaybackInfo(details.copy(playerAudio = null))
+        val unknownAudio = unknown.pages.first().groups.first().lines.filterIsInstance<InfoLine.Topic>().firstOrNull { it.title == "Audio" }
+        assertNull("no reading, no row", unknownAudio)
+        assertFalse(unknown.strip.map { it.text }.toString(), unknown.strip.any { "TrueHD" in it.text || "English" in it.text })
     }
 
     @Test

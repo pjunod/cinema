@@ -145,6 +145,11 @@ internal data class PlaybackInfoDetails(
     val liveServerState: String? = null,
     /** Already checked against the session being played; see [SentStream.forSession]. */
     val sentStream: SentStream? = null,
+    /**
+     * The status a description comes from has answered (or its request
+     * failed). Until then a missing description is pending, not missing.
+     */
+    val sentStreamAnswered: Boolean = false,
     /** Why no description is drawn, when one should exist; listed under Data availability. */
     val sentStreamGap: String? = null,
     val control: String? = null,
@@ -787,7 +792,7 @@ internal fun audioComparison(details: PlaybackInfoDetails): AudioComparison? {
     // track: what the player reports was delivered, then what it decodes;
     // never the source track standing in for it.
     val reading = sentSummary?.let { listOfNotNull(sentCells["Language"], it).joinToString(" · ") }
-        ?: details.deliveredAudio?.summary ?: details.playerAudio
+        ?: details.deliveredAudio?.takeIf { it.kind in DeliveredKinds }?.summary ?: details.playerAudio
     // A change compares only what both sides report: "5.1 → AAC" compares
     // nothing (a channel count against a codec).
     val shared = listOf("Codec", "Channels").filter { sourceCells[it] != null && sentCells[it] != null }
@@ -797,6 +802,9 @@ internal fun audioComparison(details: PlaybackInfoDetails): AudioComparison? {
     if (group == null && reading == null) return null
     return AudioComparison(group, reading, change, from)
 }
+
+/** Delivered-audio kinds that name what is sent; any other reads "Unavailable" and is no reading. */
+private val DeliveredKinds = setOf("copy", "encode", "none")
 
 /** One spelling of a value, for comparison: case and punctuation do not make a change. */
 private fun sameValue(a: String, b: String): Boolean =
@@ -811,8 +819,9 @@ internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<St
     if (kind in PlaybackInfoFieldsById.getValue("source_read").appliesTo) add("Source read" to "No measurement exists")
     details.sentStreamGap?.let { add("Sent stream" to it) }
     // A copy or encode with no description of what is sent explains its
-    // missing Sent column; while starting it is pending, not missing (§2.7).
-    if (details.sentStreamGap == null && details.sentStream == null && kind !in FileKinds && details.phase != InfoPhase.Starting) {
+    // missing Sent column, once its status has answered without one or
+    // failed; before that it is pending, not missing (§2.7).
+    if (details.sentStreamGap == null && details.sentStream == null && kind !in FileKinds && details.sentStreamAnswered) {
         add("Sent stream" to "Not reported by the server for this session")
     }
     if (details.statusFailed) add("Server status" to "The last request failed")

@@ -22,6 +22,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import tv.plurx.app.data.Appearance
 import tv.plurx.app.data.ThemeId
 import tv.plurx.app.ui.theme.PlurxTheme
@@ -33,6 +34,8 @@ import tv.plurx.app.ui.theme.PlurxTheme
  * The panel runs in keyboard input mode, as on a television.
  */
 @RunWith(RobolectricTestRunner::class)
+// Native graphics measures text for real, so long values wrap and pages fill.
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], application = android.app.Application::class, qualifiers = "w960dp-h540dp-land-television-xhdpi")
 @OptIn(ExperimentalComposeUiApi::class)
 class PlaybackInfoTvFocusTest {
@@ -114,17 +117,57 @@ class PlaybackInfoTvFocusTest {
 
     private var shown by mutableStateOf<PlaybackInfo?>(null)
 
-    private fun host(navigator: PlaybackInfoNavigator, first: PlaybackInfo) {
+    private lateinit var focusManager: androidx.compose.ui.focus.FocusManager
+
+    private var textScale by androidx.compose.runtime.mutableFloatStateOf(1f)
+
+    private fun host(navigator: PlaybackInfoNavigator, first: PlaybackInfo, fontScale: Float = 1f) {
         shown = first
+        textScale = fontScale
         compose.setContent {
             val inputMode = LocalInputModeManager.current
             SideEffect { inputMode.requestInputMode(InputMode.Keyboard) }
-            PlurxTheme(ThemeId.Classic, Appearance.Dark) {
-                shown?.let { PlaybackInfoHost(it, navigator, onClose = {}, surface = InfoSurface.Television, stripPinned = false, onToggleStrip = {}, onPin = {}) }
+            focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(androidx.compose.ui.platform.LocalDensity.current.density, textScale),
+            ) {
+                PlurxTheme(ThemeId.Classic, Appearance.Dark) {
+                    shown?.let { PlaybackInfoHost(it, navigator, onClose = {}, surface = InfoSurface.Television, stripPinned = false, onToggleStrip = {}, onPin = {}) }
+                }
             }
         }
         settle()
     }
+
+    /** Moves focus as the player routes an arrow in the Info state: to the focus engine. */
+    private fun move(direction: androidx.compose.ui.focus.FocusDirection) {
+        compose.runOnIdle { focusManager.moveFocus(direction) }
+        settle()
+    }
+
+    private fun focusedName(): String? = compose.onAllNodes(isFocused()).fetchSemanticsNodes().singleOrNull()
+        ?.config?.let { it.getOrElseNullable(androidx.compose.ui.semantics.SemanticsProperties.ContentDescription) { null } }?.firstOrNull()
+
+    private fun onSubPage(n: Int) = compose.onAllNodes(androidx.compose.ui.test.hasText("page $n of", substring = true)).fetchSemanticsNodes().isNotEmpty()
+
+    /** Down until the page turns; returns the stop that was focused last on sub-page 1. */
+    private fun downAcrossTheFirstBoundary(): String {
+        assertTrue("the page has more than one sub-page", onSubPage(1))
+        var previous: String? = null
+        repeat(30) {
+            if (onSubPage(2)) return checkNotNull(previous)
+            previous = focusedName()
+            move(androidx.compose.ui.focus.FocusDirection.Down)
+        }
+        error("never reached sub-page 2")
+    }
+
+    private val tall get() = base.copy(
+        reasons = listOf("This display cannot show the HDR10 picture"),
+        sourceAudio = SourceAudioTrack(index = 1, codec = "ac3", channels = 6, language = "eng"), playerAudio = "AAC · Stereo",
+        subtitles = "Off", encoder = "libx264", decoder = "c2.android.avc.decoder", build = "0.3.0 (65)", transport = "HLS · Android Media3",
+        sessionId = "session-1", fileId = 42, frames = "3 dropped of 4,210",
+    )
 
     private fun focusedCount() = compose.onAllNodes(isFocused()).fetchSemanticsNodes().size
 
@@ -186,31 +229,81 @@ class PlaybackInfoTvFocusTest {
 
     @Test
     fun anOverviewTallerThanThePanelBringsTheFocusedRowIntoView() {
-        // Larger text and a long reason push the last rows past the panel;
-        // focus on the Stats strip row scrolls it into view (review finding 8).
+        // Larger text and a long reason push the last rows past the panel:
+        // Overview pages instead of scrolling (§3), and Down reaches every row.
         val navigator = PlaybackInfoNavigator()
-        val long = base.copy(
-            reasons = listOf("This display cannot show the HDR10 picture, and this player cannot take the AC-3 5.1 soundtrack this file carries"),
-            sourceAudio = SourceAudioTrack(index = 1, codec = "ac3", channels = 6, language = "eng"), playerAudio = "AAC · Stereo", subtitles = "Off",
-        )
-        shown = buildPlaybackInfo(long)
-        compose.setContent {
-            val inputMode = LocalInputModeManager.current
-            SideEffect { inputMode.requestInputMode(InputMode.Keyboard) }
-            androidx.compose.runtime.CompositionLocalProvider(
-                androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(androidx.compose.ui.platform.LocalDensity.current.density, 1.6f),
-            ) {
-                PlurxTheme(ThemeId.Classic, Appearance.Dark) {
-                    shown?.let { PlaybackInfoHost(it, navigator, onClose = {}, surface = InfoSurface.Television, stripPinned = false, onToggleStrip = {}, onPin = {}) }
-                }
-            }
-        }
+        val long = tall.copy(reasons = listOf("This display cannot show the HDR10 picture, and this player cannot take the AC-3 5.1 soundtrack this file carries"))
+        host(navigator, buildPlaybackInfo(long), fontScale = 1.6f)
+        assertTrue("Overview pages", onSubPage(1))
+        repeat(12) { if (focusedName() != "Stats strip") move(androidx.compose.ui.focus.FocusDirection.Down) }
+        compose.onNode(hasContentDescription("Stats strip")).assertIsFocused()
+        compose.onNode(hasContentDescription("Stats strip")).assertIsDisplayed()
+        assertTrue("the strip row sits on a later page", onSubPage(2) || onSubPage(3))
+        // Up from a later page's first row returns to the page before, on its last row.
+        repeat(12) { if (!onSubPage(1)) move(androidx.compose.ui.focus.FocusDirection.Up) }
+        assertTrue(onSubPage(1))
+        assertEquals(1, focusedCount())
+    }
+
+    @Test
+    fun pagingUpLandsOnTheLastGroupOfThePageBefore() {
+        // At this text size Diagnostics holds Session and Player on its first
+        // page and Data availability on its second.
+        val navigator = PlaybackInfoNavigator(InfoPage.Diagnostics)
+        host(navigator, buildPlaybackInfo(tall), fontScale = 1.3f)
+        assertEquals("Session", focusedName())
+        val lastOnFirst = downAcrossTheFirstBoundary()
+        assertEquals("Player", lastOnFirst)
+        assertEquals("Data availability", focusedName())
+        move(androidx.compose.ui.focus.FocusDirection.Up)
+        assertTrue(onSubPage(1))
+        assertEquals("focus is on the last group of page 1, not the first", "Player", focusedName())
+        assertEquals(1, focusedCount())
+    }
+
+    @Test
+    fun aRewrapThatRepagesKeepsFocusOnTheSameGroup() {
+        // Everything fits one page; focus on the last group. A value that
+        // grows and rewraps (a Live TV reading changes each second) pushes
+        // that group onto a second page: focus follows it there, once, and
+        // does not snap back to the first group.
+        val navigator = PlaybackInfoNavigator(InfoPage.Diagnostics)
+        host(navigator, buildPlaybackInfo(tall), fontScale = 1.2f)
+        assertFalse("one page", onSubPage(1))
+        move(androidx.compose.ui.focus.FocusDirection.Down)
+        move(androidx.compose.ui.focus.FocusDirection.Down)
+        assertEquals("Data availability", focusedName())
+        compose.runOnIdle { shown = buildPlaybackInfo(tall.copy(transport = "HLS · Android Media3 · fMP4 segments over HTTP/1.1 from the home server, relayed through the remote access tunnel")) }
         settle()
-        val strip = compose.onNode(hasContentDescription("Stats strip"))
-        strip.requestFocus()
+        assertTrue("the group moved to page 2", onSubPage(2))
+        assertEquals("focus followed its group", "Data availability", focusedName())
+        assertEquals(1, focusedCount())
+        // Settled: further frames change nothing.
         settle()
-        strip.assertIsFocused()
-        strip.assertIsDisplayed()
+        assertTrue(onSubPage(2))
+        assertEquals("Data availability", focusedName())
+    }
+
+    @Test
+    fun leftAndRightStepThroughTheTopicsWithNothingOutsideThePanel() {
+        // Nothing outside the panel takes focus, so the focus engine finds no
+        // destination: the edge routes turn the page all the same.
+        val navigator = PlaybackInfoNavigator(InfoPage.Picture)
+        val info = buildPlaybackInfo(tall)
+        host(navigator, info)
+        val next = info.topics[info.topics.indexOf(InfoPage.Picture) + 1]
+        move(androidx.compose.ui.focus.FocusDirection.Right)
+        assertEquals(next, navigator.page)
+        assertEquals(1, focusedCount())
+        move(androidx.compose.ui.focus.FocusDirection.Left)
+        assertEquals(InfoPage.Picture, navigator.page)
+        move(androidx.compose.ui.focus.FocusDirection.Left)
+        assertEquals("Left from the first topic is Overview", InfoPage.Overview, navigator.page)
+        assertEquals(1, focusedCount())
+        // On Overview Left and Right do nothing.
+        move(androidx.compose.ui.focus.FocusDirection.Left)
+        assertEquals(InfoPage.Overview, navigator.page)
+        assertEquals(1, focusedCount())
     }
 }
 

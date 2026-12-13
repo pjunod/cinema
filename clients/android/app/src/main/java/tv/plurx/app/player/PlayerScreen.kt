@@ -1581,6 +1581,8 @@ private fun PlayerContent(
     // samples nothing today). Once the server samples a remux, poll it.
     val progressiveStreamId = controller.progressiveStreamId
     var progressiveSent by remember { mutableStateOf<SentStream?>(null) }
+    // The open remux's status has answered (with or without a description) or failed.
+    var progressiveAnswered by remember(progressiveStreamId) { mutableStateOf(false) }
     LaunchedEffect(progressiveStreamId, infoOpen || stripPinned) {
         if (progressiveSent?.forSession("progressive", progressiveStreamId) == null) progressiveSent = null
         val id = progressiveStreamId ?: return@LaunchedEffect
@@ -1592,6 +1594,7 @@ private fun PlayerContent(
             } catch (_: Exception) {
                 null
             }
+            progressiveAnswered = true
             progressiveSent = SentStream.fromJson(answer?.sent_stream)?.forSession("progressive", id)
             if (progressiveSent == null) delay(2_000)
         }
@@ -1614,6 +1617,7 @@ private fun PlayerContent(
             startingElapsedMs = startingMs,
             waitingFor = progressFault?.detail?.takeIf { (startingMs ?: 0L) >= 10_000L },
             progressiveSent = progressiveSent,
+            progressiveAnswered = progressiveAnswered,
         )
     } else null
     Box(
@@ -2528,6 +2532,7 @@ private fun playerPlaybackInfo(
     startingElapsedMs: Long?,
     waitingFor: String?,
     progressiveSent: SentStream? = null,
+    progressiveAnswered: Boolean = false,
 ): PlaybackInfo {
     val player = controller.player
     // Diagnostics' Surface group.
@@ -2631,7 +2636,10 @@ private fun playerPlaybackInfo(
         playerSize = pictureReadings(player.videoSize).playerSize,
         renderedRange = rendered,
         streamPixelAspect = pictureReadings(player.videoSize).streamPixelAspect,
-        playerAudio = selectedAudio ?: selectedServerAudio?.let(::serverAudioLabel),
+        // What the player decodes, once it has reported a format. Not the
+        // plan's track label: that names the source track, and before the
+        // first audio format it would stand in for what is delivered.
+        playerAudio = selectedAudio,
         deviceAudio = tv.plurx.app.data.deviceAudioSummary(plan.audioOutputRoute),
         deliveredAudio = controller.deliveredAudio,
         subtitles = selectedSubtitle,
@@ -2662,6 +2670,11 @@ private fun playerPlaybackInfo(
         sessionId = sessionId,
         sentStream = sentStream,
         sentStreamGap = sentStreamGap,
+        sentStreamAnswered = when {
+            kind == SessionKind.DirectPlay -> true
+            sessionId != null -> controller.sessionStatus != null || controller.serverStatus.failed
+            else -> progressiveAnswered
+        },
         control = sessionId?.let { "Client reporting active" },
         surfaceKind = surfaceKindLabel(surface),
         surfaceClass = surfaceFault?.cls?.wire,

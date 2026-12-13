@@ -2751,6 +2751,7 @@ internal fun liveTvPlaybackDetails(
     sessionId = statusSession,
     liveServerState = status?.state,
     sentStream = statusSession?.let { session -> SentStream.fromJson(status?.sent_stream)?.forSession("live_tv", session) },
+    sentStreamAnswered = status != null,
     live = LiveReadings(
         liveEdgeMs = player.liveEdgeMs?.takeIf { it >= 0 },
         signalStrength = status?.signal?.strength_percent,
