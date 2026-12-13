@@ -121,10 +121,18 @@ struct LiveTvPlaybackInfoSource {
         case "stalls":
             return player.stalls.map { PlaybackInfoReading(value: String($0)) }
         case "status":
-            // The suite's job words (§3.1): starting is Queued, active and
-            // provisional are Running, failed is Failed.
-            guard let state = status?.state, !state.isEmpty else { return nil }
-            return PlaybackServerJobState.reading(producerState: state, suspended: nil, holdReason: nil)
+            // Live TV publishes session phases. Translate only the phases
+            // reported by session_phase_name into the shared job vocabulary.
+            let job: String
+            switch status?.state {
+            case "starting": job = "waiting"
+            case "active", "provisional": job = "running"
+            case "failed": job = "failed"
+            default: return nil
+            }
+            var reading = PlaybackServerJobState.reading(producerState: job, suspended: nil, holdReason: nil)
+            if status?.state == "provisional" { reading?.note = "Plan not yet confirmed" }
+            return reading
         case "encoder":
             guard plan?.videoAction == "encode", let encoder = status?.encoder,
                   !encoder.isEmpty, encoder != "pending" else { return nil }
