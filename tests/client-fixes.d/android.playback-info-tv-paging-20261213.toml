@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.playback-info-tv-paging-20261213"
+commits = ["f0b9a00b76476f4c61ca47ef29600881ece09478"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "TvTurn(turns.left) { navigator.step(-1, info.topics) }"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTvFocusTest.kt"
+test_anchor = "fun pagingUpLandsOnTheLastGroupOfThePageBefore()"
