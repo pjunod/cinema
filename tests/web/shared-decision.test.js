@@ -440,7 +440,7 @@ test("bounded seek reopens outside advertised coverage and prepared clock keeps 
 
 test("a bounded EVENT ending without title duration never marks the title watched",async()=>{
  const reports=[];let finished=0;
- const player={rangePresentation:true};
+ const player={fileId:7,rangePresentation:true};
  const c=vm.createContext({PLAYER:player,playbackOwnsAttachedMedia:()=>true,
   playbackContinuation:()=>()=>true,pbTotalSec:()=>0,pbPosSec:()=>5400,
   reportProgress:async(id,watched)=>reports.push({id,watched}),finishPlayback:()=>++finished});
