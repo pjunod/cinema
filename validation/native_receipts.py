@@ -137,7 +137,10 @@ BUILD_SPECS = {
     # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
     # native recipe changes.
     # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
-    'Makefile': '6645b66a8cdf9dd3606ee9f70f704f2e0b15c11b5cbedb14abdf4ad39a19609b',
+    # Playback info adds its page-model Node test to web-unit-check and the
+    # separate playback-info-browser-check target, whose fixture lives in a
+    # private mktemp directory; no native recipe changes.
+    'Makefile': '31e1bd1ffa55e76ea7a1a5a271ff5856d8f4a551254992567a3d8b917caaf9d7',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -551,7 +554,10 @@ FIXTURE_TRANSITIONS = {
 CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b0cd21d096278f2dbd9'
 # The same suite, selection, and simulator; reconcile named XCTest timeout
 # records alongside ordinary events using the pinned transcript parser.
-CASE_RUNNER_SHA256 = '5777c7b1cb71ac51b2eb3db9b6f634135aa6568b180531c5f34b92c6af7005fc'
+# Reviewed required-journey addition: Playback info topics, paging and Back
+# keep native focus. Selection, parsing and simulator are unchanged; the
+# Makefile pin already separates receipts from before this runner.
+CASE_RUNNER_SHA256 = 'b679c8b7d78055ffa6fcb88bb3aeb2680f7f2e32730a0934607dc6ebf567136a'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 
