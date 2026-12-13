@@ -11,6 +11,7 @@ import java.util.UUID
 import tv.plurx.app.player.PlaybackInfoPanel
 import tv.plurx.app.player.PlaybackInfoFact
 import tv.plurx.app.player.PlaybackStatsMode
+import tv.plurx.app.player.pictureReadings
 import tv.plurx.app.player.playerStateLabel
 import tv.plurx.app.player.playbackInfoExplanation
 
@@ -2667,6 +2668,71 @@ internal fun liveTvPictureInfo(
     )
 }
 
+/** What the attached tuner player reported at one sample; null is not reported. */
+internal data class LiveTvPlayerReadings(
+    val playerSize: String? = null,
+    val audioTrack: String? = null,
+    val deviceAudio: String? = null,
+    val playerState: String? = null,
+    val subtitles: String? = null,
+    val bufferedMs: Long? = null,
+    val liveEdgeMs: Long? = null,
+    val sampledAt: String,
+)
+
+/**
+ * The Live TV panel's rows. There is no buffering-interruption row: nothing in
+ * the live player counts them.
+ */
+internal fun liveTvPlaybackFacts(
+    picture: LiveTvPictureInfo,
+    status: LiveTvStatus?,
+    player: LiveTvPlayerReadings,
+): List<PlaybackInfoFact> {
+    val plan = status?.delivery
+    fun seconds(value: Long?) = value?.takeIf { it >= 0 }?.let { String.format(java.util.Locale.US, "%.1f s", it / 1_000.0) } ?: "Not reported"
+    val reception = listOfNotNull(
+        status?.signal?.strength_percent?.let { "Strength $it%" },
+        status?.signal?.quality_percent?.let { "Quality $it%" },
+        status?.signal?.symbol_quality_percent?.let { "Symbol $it%" },
+    ).joinToString(" · ").ifEmpty { "Not reported" }
+    val method = plan?.let {
+        when {
+            it.video_action == "copy" && it.audio_action == "copy" -> "Remux"
+            it.video_action == "copy" -> "Audio converted for this player"
+            else -> "Video converted for this player"
+        }
+    } ?: "Not reported"
+    return buildList {
+        add(PlaybackInfoFact("decode_resolution", "Player display size", player.playerSize ?: "Unavailable", if (player.playerSize != null) playbackInfoExplanation("decode_resolution") else "Not reported by this player"))
+        add(PlaybackInfoFact("source_resolution", "Source frame", picture.sourceFrame, picture.sourceNote))
+        add(PlaybackInfoFact("source_pixel_aspect", "Source pixel aspect", picture.sourcePixelAspect))
+        add(PlaybackInfoFact("source_display_aspect", "Source display aspect", picture.sourceDisplayAspect, "Derived from source frame and pixel aspect"))
+        add(PlaybackInfoFact("stream_frame", "Stream frame", picture.streamFrame, picture.streamNote))
+        add(PlaybackInfoFact("stream_pixel_aspect", "Stream pixel aspect", picture.streamPixelAspect))
+        add(PlaybackInfoFact("frame_comparison", "Frame comparison", picture.frameComparison))
+        add(PlaybackInfoFact("aspect_comparison", "Aspect comparison", picture.aspectComparison, "Output aspect and compatible crop basis are not verified."))
+        add(PlaybackInfoFact("stream_format", "Stream format", picture.streamFormat, "Codec, scan and cadence; dimensions are in Stream frame."))
+        add(PlaybackInfoFact("reason", "Reason", picture.reason, group = "Server work"))
+        add(PlaybackInfoFact("decode_audio", "Stream audio track", player.audioTrack ?: "Not reported", playbackInfoExplanation("decode_audio")))
+        add(PlaybackInfoFact("device_audio", "Device audio output", player.deviceAudio ?: "Not reported"))
+        add(PlaybackInfoFact("method", "Method", method, group = "Server work"))
+        add(PlaybackInfoFact("player_state", "Player state", player.playerState ?: "Not reported"))
+        add(PlaybackInfoFact("subtitles", "Subtitles", player.subtitles ?: "Not reported"))
+        add(PlaybackInfoFact("client_loaded", "Buffered on device", seconds(player.bufferedMs), playbackInfoExplanation("client_loaded"), "Buffer & delivery"))
+        add(PlaybackInfoFact("live_edge", "Behind stream live edge", seconds(player.liveEdgeMs), "Behind latest available media; not broadcast delay.", "Live stream & reception"))
+        add(PlaybackInfoFact("reception", "Tuner reception", reception, group = "Live stream & reception"))
+        add(PlaybackInfoFact("status", "Server state", status?.state ?: "Not reported", playbackInfoExplanation("status"), "Server work"))
+        status?.encoder?.let { add(PlaybackInfoFact("encoder", "Encoder", it, group = "Server work")) }
+        status?.owner_node_id?.let { add(PlaybackInfoFact("owner", "Server owner", it, group = "Session & history", diagnosticOnly = true)) }
+        add(PlaybackInfoFact("sample", "Player sampled", player.sampledAt, group = "Session & history"))
+        picture.planConflict?.let { add(PlaybackInfoFact("plan_conflict", "Delivery plan conflict", it, group = "Session & history", diagnosticOnly = true)) }
+        plan?.reasons?.takeIf { it.isNotEmpty() }?.let { reasons ->
+            add(PlaybackInfoFact("delivery_reasons", "Delivery reasons", reasons.joinToString(" · ") { "${it.code ?: "unknown"}: ${it.explanation.orEmpty()}" }, group = "Session & history", diagnosticOnly = true))
+        }
+    }
+}
+
 @Composable
 private fun LiveTvPlaybackInformation(
     channel: LiveTvChannel,
@@ -2684,56 +2750,21 @@ private fun LiveTvPlaybackInformation(
     // renews a tuner lease. A replaced player creates a fresh observation set.
     val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
     val facts = remember(player, channel, status, sample) {
-        val audioRoute = tv.plurx.app.data.Caps.audioOutputRoute(appContext)
         val plan = status?.delivery
         val picture = liveTvPictureInfo(plan, { player?.videoSize }, channel,
             format = player?.videoFormat,
             attachmentCurrent = player?.currentMediaItem != null)
-        fun seconds(value: Long?) = value?.takeIf { it >= 0 }?.let { String.format(java.util.Locale.US, "%.1f s", it / 1_000.0) } ?: "Not reported"
-        val buffered = player?.takeIf { it.currentMediaItem != null }?.let { (it.bufferedPosition - it.currentPosition).coerceAtLeast(0) }
-        val edge = player?.takeIf { it.isCurrentMediaItemLive && it.duration != androidx.media3.common.C.TIME_UNSET && it.duration >= 0 }
-            ?.let { (it.duration - it.currentPosition).coerceAtLeast(0) }
-        val reception = listOfNotNull(
-            status?.signal?.strength_percent?.let { "Strength $it%" },
-            status?.signal?.quality_percent?.let { "Quality $it%" },
-            status?.signal?.symbol_quality_percent?.let { "Symbol $it%" },
-        ).joinToString(" · ").ifEmpty { "Not reported" }
-        val method = plan?.let {
-            when {
-                it.video_action == "copy" && it.audio_action == "copy" -> "Remux"
-                it.video_action == "copy" -> "Audio converted for this player"
-                else -> "Video converted for this player"
-            }
-        } ?: "Not reported"
-        buildList {
-            add(PlaybackInfoFact("decode_resolution", "Player display size", "Unavailable", "Not reported by this player"))
-            add(PlaybackInfoFact("source_resolution", "Source frame", picture.sourceFrame, picture.sourceNote))
-            add(PlaybackInfoFact("source_pixel_aspect", "Source pixel aspect", picture.sourcePixelAspect))
-            add(PlaybackInfoFact("source_display_aspect", "Source display aspect", picture.sourceDisplayAspect, "Derived from source frame and pixel aspect"))
-            add(PlaybackInfoFact("stream_frame", "Stream frame", picture.streamFrame, picture.streamNote))
-            add(PlaybackInfoFact("stream_pixel_aspect", "Stream pixel aspect", picture.streamPixelAspect))
-            add(PlaybackInfoFact("frame_comparison", "Frame comparison", picture.frameComparison))
-            add(PlaybackInfoFact("aspect_comparison", "Aspect comparison", picture.aspectComparison, "Output aspect and compatible crop basis are not verified."))
-            add(PlaybackInfoFact("stream_format", "Stream format", picture.streamFormat, "Codec, scan and cadence; dimensions are in Stream frame."))
-            add(PlaybackInfoFact("reason", "Reason", picture.reason, group = "Server work"))
-            add(PlaybackInfoFact("decode_audio", "Stream audio track", player?.audioFormat?.let { "${it.sampleMimeType ?: "Codec not reported"} · ${it.channelCount.takeIf { count -> count > 0 }?.let { count -> "$count channels" } ?: "Channels not reported"}" } ?: "Not reported", playbackInfoExplanation("decode_audio")))
-            add(PlaybackInfoFact("device_audio", "Device audio output", tv.plurx.app.data.deviceAudioSummary(audioRoute) ?: "Not reported"))
-            add(PlaybackInfoFact("method", "Method", method, group = "Server work"))
-            add(PlaybackInfoFact("player_state", "Player state", player?.let(::playerStateLabel) ?: "Not reported"))
-            add(PlaybackInfoFact("subtitles", "Subtitles", player?.let { p -> liveTvCaptionSummary(p.currentTracks, p.currentCues.cues.isNotEmpty()) } ?: "Not reported"))
-            add(PlaybackInfoFact("client_loaded", "Buffered on device", seconds(buffered), playbackInfoExplanation("client_loaded"), "Buffer & delivery"))
-            add(PlaybackInfoFact("live_edge", "Behind stream live edge", seconds(edge), "Behind latest available media; not broadcast delay.", "Live stream & reception"))
-            add(PlaybackInfoFact("reception", "Tuner reception", reception, group = "Live stream & reception"))
-            add(PlaybackInfoFact("stalls", "Buffering interruptions", "Not reported", "This live player does not expose an interruption counter.", "Buffer & delivery"))
-            add(PlaybackInfoFact("status", "Server state", status?.state ?: "Not reported", playbackInfoExplanation("status"), "Server work"))
-            status?.encoder?.let { add(PlaybackInfoFact("encoder", "Encoder", it, group = "Server work")) }
-            status?.owner_node_id?.let { add(PlaybackInfoFact("owner", "Server owner", it, group = "Session & history", diagnosticOnly = true)) }
-            add(PlaybackInfoFact("sample", "Player sampled", java.text.DateFormat.getTimeInstance().format(java.util.Date()), group = "Session & history"))
-            picture.planConflict?.let { add(PlaybackInfoFact("plan_conflict", "Delivery plan conflict", it, group = "Session & history", diagnosticOnly = true)) }
-            plan?.reasons?.takeIf { it.isNotEmpty() }?.let { reasons ->
-                add(PlaybackInfoFact("delivery_reasons", "Delivery reasons", reasons.joinToString(" · ") { "${it.code ?: "unknown"}: ${it.explanation.orEmpty()}" }, group = "Session & history", diagnosticOnly = true))
-            }
-        }
+        liveTvPlaybackFacts(picture, status, LiveTvPlayerReadings(
+            playerSize = player?.takeIf { it.currentMediaItem != null }?.let { pictureReadings(it.videoSize).playerSize },
+            audioTrack = player?.audioFormat?.let { "${it.sampleMimeType ?: "Codec not reported"} · ${it.channelCount.takeIf { count -> count > 0 }?.let { count -> "$count channels" } ?: "Channels not reported"}" },
+            deviceAudio = tv.plurx.app.data.deviceAudioSummary(tv.plurx.app.data.Caps.audioOutputRoute(appContext)),
+            playerState = player?.let(::playerStateLabel),
+            subtitles = player?.let { p -> liveTvCaptionSummary(p.currentTracks, p.currentCues.cues.isNotEmpty()) },
+            bufferedMs = player?.takeIf { it.currentMediaItem != null }?.let { (it.bufferedPosition - it.currentPosition).coerceAtLeast(0) },
+            liveEdgeMs = player?.takeIf { it.isCurrentMediaItemLive && it.duration != androidx.media3.common.C.TIME_UNSET && it.duration >= 0 }
+                ?.let { (it.duration - it.currentPosition).coerceAtLeast(0) },
+            sampledAt = java.text.DateFormat.getTimeInstance().format(java.util.Date()),
+        ))
     }
     PlaybackInfoPanel(title = channel.title, facts = facts, mode = mode, onMode = { mode = it }, onClose = onClose, modifier = modifier, isLive = true)
 }
