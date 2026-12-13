@@ -2074,6 +2074,8 @@ pub struct JobManager {
     /// Permanent-media conversion is a bounded queue, but one slow disc may
     /// outlive many scheduler ticks. Keep exactly one local drain loop.
     dv_disk_working: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    dv_disk_tick_finished: tokio::sync::Notify,
     /// Boot-time availability of the two pinned destructive-media tools.
     dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities,
     /// The peer activity inventory (shared with `AppState`'s client, so one
@@ -4500,6 +4502,8 @@ impl JobManager {
             playback_chapter_admissions: Default::default(),
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            dv_disk_tick_finished: tokio::sync::Notify::new(),
             dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities::default(),
             peer_activity: None,
             analysis_reconcile_cursor: tokio::sync::Mutex::new(String::new()),
@@ -7935,7 +7939,13 @@ impl JobManager {
         // orphan even when this node has no usable dovi_tool/mkvmerge; the
         // worker returns before discovery/conversion when tools are absent.
         let state = Arc::clone(self);
-        tokio::spawn(async move { state.work_dv_disk_queue().await });
+        tokio::spawn(async move {
+            #[cfg(test)]
+            let observer = Arc::clone(&state);
+            state.work_dv_disk_queue().await;
+            #[cfg(test)]
+            observer.dv_disk_tick_finished.notify_one();
+        });
 
         // Not a `DueJob`: there is no interval to decide about. It runs on
         // every tick while it is armed and stops by disarming itself, which
