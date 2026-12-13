@@ -946,7 +946,7 @@ private fun PlayerContent(
     // Prepared replacement is also checked by the controller itself.
     SideEffect {
         controller.statusPollingVisible = {
-            !isInPip && (panel != null || controlsVisible || findingNext || progressFault != null)
+            !isInPip && (panel != null || stripPinned || controlsVisible || findingNext || progressFault != null)
         }
     }
 
@@ -1576,7 +1576,9 @@ private fun PlayerContent(
     val captionInsets = playbackInfoCaptionInsets(infoOpen, infoSurface)
     // A progressive remux describes what it sends at /stream/{id}/status, keyed
     // to the id this player opened it with. Read while the panel or strip
-    // shows; the first description stands for the life of that remux.
+    // shows, and only until the first description arrives: that assumes every
+    // value in it is planned (the server records a remux's plan once and
+    // samples nothing today). Once the server samples a remux, poll it.
     val progressiveStreamId = controller.progressiveStreamId
     var progressiveSent by remember { mutableStateOf<SentStream?>(null) }
     LaunchedEffect(progressiveStreamId, infoOpen || stripPinned) {
@@ -1596,20 +1598,19 @@ private fun PlayerContent(
     }
     val playbackInfo = if (infoOpen || stripPinned) {
         val startingMs = (android.os.SystemClock.elapsedRealtime() - playbackOpenedAtMs)
-            .takeIf { controller.lastTimeToFirstFrameMs == null }
+            .takeIf { !controller.presentedFirstFrame }
         playerPlaybackInfo(
             plan = plan,
             controller = controller,
             positionMs = positionMs,
             displayHdrTypes = displayHdrTypes,
-            phase = when {
-                blockingFault != null -> InfoPhase.Failed
-                controller.lastTimeToFirstFrameMs == null -> InfoPhase.Starting
-                progressFault?.cls == SurfaceClass.Buffering -> InfoPhase.Buffering
-                controller.player.playbackState == Player.STATE_ENDED -> InfoPhase.Ended
-                isPlaying -> InfoPhase.Playing
-                else -> InfoPhase.Paused
-            },
+            phase = playerInfoPhase(
+                failed = blockingFault != null,
+                presented = controller.presentedFirstFrame,
+                buffering = progressFault?.cls == SurfaceClass.Buffering,
+                ended = controller.player.playbackState == Player.STATE_ENDED,
+                playing = isPlaying,
+            ),
             startingElapsedMs = startingMs,
             waitingFor = progressFault?.detail?.takeIf { (startingMs ?: 0L) >= 10_000L },
             progressiveSent = progressiveSent,
@@ -2541,7 +2542,10 @@ private fun playerPlaybackInfo(
         val playing = audioLabel(format)
         controller.confirmedSplitAudio?.let { "$playing · a$it" } ?: playing
     }
-    val selectedServerAudio = plan.audio.firstOrNull { it.index == controller.selectedAudio }
+    // The track playing, on a split session the confirmed one: a requested
+    // switch is not what the server's description is compared against yet.
+    val playingAudio = playingAudioIndex(controller.confirmedSplitAudio, controller.selectedAudio)
+    val selectedServerAudio = plan.audio.firstOrNull { it.index == playingAudio }
         ?: plan.audio.firstOrNull { it.default }
     val captions = controller.progressiveCaptions.selected
     val burntSubtitle = plan.subtitles.firstOrNull { it.index == controller.selectedSubtitle }
@@ -2573,13 +2577,13 @@ private fun playerPlaybackInfo(
         else -> if (controller.currentSessionIsVod) SessionKind.CachedTranscode else SessionKind.Transcode
     }
     // Direct play describes its response on the decision; an HLS session on its
-    // status. A progressive remux sends no stream id and is never polled, so
-    // nothing describes what it sends (listed under Data availability).
+    // status, for the rendition presenting when the player knows it; a
+    // progressive remux on /stream/{id}/status, keyed to its own stream id.
     val sentStream = when {
         kind == SessionKind.DirectPlay ->
             SentStream.fromJson(plan.decisionSentStream)?.forSession("direct_file", plan.fileId.toString())
         sessionId != null ->
-            SentStream.fromJson(controller.sessionStatus?.sent_stream)?.forSession("hls", sessionId)
+            SentStream.fromJson(controller.sessionStatus?.sent_stream)?.forSession("hls", sessionId, controller.presentingRenditionId)
         // Discarded unless it describes the remux open now (design §2.7, late).
         else -> progressiveSent?.forSession("progressive", controller.progressiveStreamId)
     }

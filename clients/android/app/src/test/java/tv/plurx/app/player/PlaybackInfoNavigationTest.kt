@@ -68,4 +68,30 @@ class PlaybackInfoNavigationTest {
         navigator.reconcile(listOf(InfoPage.Overview, InfoPage.Diagnostics))
         assertEquals(InfoPage.Overview, navigator.page)
     }
+
+    @Test
+    fun onlyTheViewersMovesAreVisits() {
+        // The page the panel opens on is not a visit, so a stored Details is
+        // not rewritten to Standard by opening (§3).
+        val navigator = PlaybackInfoNavigator(InfoPage.Overview)
+        assertEquals(null, navigator.visit)
+        navigator.open(InfoPage.Audio)
+        assertEquals(InfoPage.Audio, navigator.visit?.page)
+        val number = navigator.visit?.number
+        // A fallback when the page's readings go is not a visit either.
+        navigator.reconcile(listOf(InfoPage.Overview, InfoPage.Diagnostics))
+        assertEquals(InfoPage.Overview, navigator.page)
+        assertEquals(number, navigator.visit?.number)
+    }
+
+    @Test
+    fun aReturnTopicWhosePageWentIsForgotten() {
+        val navigator = PlaybackInfoNavigator()
+        navigator.open(InfoPage.Audio)
+        navigator.backToOverview()
+        assertEquals(InfoPage.Audio, navigator.returnTopic)
+        navigator.reconcile(listOf(InfoPage.Overview, InfoPage.Diagnostics))
+        assertEquals(null, navigator.returnTopic)
+    }
 }
+

@@ -257,7 +257,9 @@ internal fun PlaybackInfoHost(
     val reduced = animationsReduced()
     val appear = remember { MutableTransitionState(false).apply { targetState = true } }
     LaunchedEffect(info.topics) { navigator.reconcile(info.topics) }
-    LaunchedEffect(navigator.page) { onVisit(navigator.page) }
+    // Only a page the viewer moved to is a visit: the page the panel opens on,
+    // or a fallback when a page's readings went, stores nothing (§3).
+    LaunchedEffect(navigator.visit) { navigator.visit?.let { onVisit(it.page) } }
     val share = if (surface == InfoSurface.Television) null else rememberShareReport(info)
     // Taps on the panel are the panel's: the picture's tap-to-close sits under it.
     val swallow = Modifier.clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {})
@@ -507,7 +509,8 @@ private fun OverviewTopics(
             TopicRow(
                 topic, tv, colors,
                 focusRequester = requester ?: if (index == 0) firstFocus else null,
-            ) { navigator.open(topic.page) }
+                onOpen = if (topic.opens) ({ navigator.open(topic.page) }) else null,
+            )
         }
         if (tv && onToggleStrip != null) {
             ToggleRow("Stats strip", stripPinned, colors, onToggleStrip)
@@ -521,7 +524,8 @@ private fun TopicRow(
     tv: Boolean,
     colors: ViewerColors,
     focusRequester: FocusRequester?,
-    onOpen: () -> Unit,
+    /** Null when the topic's page is absent: no chevron, nothing to open (§4). */
+    onOpen: (() -> Unit)?,
 ) {
     val type = infoType(tv)
     var focused by remember { mutableStateOf(false) }
@@ -543,14 +547,16 @@ private fun TopicRow(
             Modifier.fillMaxWidth()
                 .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
                 .tvRowFocus(tv, focused) { focused = it }
-                .clickable(onClick = onOpen)
+                // A television row that opens nothing stays a focus stop, so
+                // focus can still land on Overview's first row.
+                .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else if (tv) Modifier.focusable() else Modifier)
                 // 48 dp is a touch target; a television row is a focus stop and
                 // keeps the rendering's density so Stats strip fits on Overview.
                 .heightIn(min = if (tv) 0.dp else 48.dp)
                 .padding(vertical = if (tv) 6.dp else 8.dp)
                 .clearAndSetSemantics {
                     contentDescription = phrase
-                    role = Role.Button
+                    if (onOpen != null) role = Role.Button
                 },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -567,7 +573,7 @@ private fun TopicRow(
                     Text(it, style = type.secondary, color = if (focused) FocusInkChanged else colors.info)
                 }
             }
-            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = inkSecondary, modifier = Modifier.size(20.dp))
+            if (onOpen != null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = inkSecondary, modifier = Modifier.size(20.dp))
         }
     }
 }
@@ -763,22 +769,28 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
     // itself once composed: the page's groups are composed during layout, so a
     // request from here could run before the group's requester is attached.
     var groupEntry by remember { mutableStateOf<TvGroupEntry?>(null) }
+    // Bumped when the panel loses focus because the focused row or group left
+    // (a new session clears the Server group, a topic row goes): focus enters
+    // the page again rather than being left nowhere.
+    var refocus by remember { mutableIntStateOf(0) }
+    var panelFocused by remember { mutableStateOf(false) }
     val page = info.page(navigator.page) ?: info.pages.first()
     val index = info.pages.indexOf(page) + 1
     val sub = navigator.subPage(page.page).coerceAtMost((subPages - 1).coerceAtLeast(0))
 
-    LaunchedEffect(page.page, sub) {
+    LaunchedEffect(page.page, sub, refocus) {
         // Focus lands on the first Overview row, or back on the topic just left;
         // on a topic page, on its first group (or its last, after paging up).
         delay(16)
-        runCatching {
-            when {
-                page.page == InfoPage.Overview -> {
-                    val back = navigator.returnTopic?.let { topicFocus[it] }
-                    (back?.takeIf { runCatching { it.requestFocus() }.isSuccess } ?: firstRow).requestFocus()
-                }
-                else -> groupEntry = TvGroupEntry((groupEntry?.token ?: 0) + 1, last = focusLast)
+        when {
+            page.page == InfoPage.Overview -> {
+                // requestFocus on a requester no row carries does not throw: it
+                // returns false (Compose UI 1.11). The topic's row may be gone,
+                // or the topic was opened through another row (Subtitles).
+                val back = navigator.returnTopic?.let { topicFocus[it] }
+                if (back?.requestFocus(FocusDirection.Enter) != true) firstRow.requestFocus(FocusDirection.Enter)
             }
+            else -> groupEntry = TvGroupEntry((groupEntry?.token ?: 0) + 1, last = focusLast)
         }
         focusLast = false
     }
@@ -793,6 +805,10 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
             // Android TV safe area: 27 dp top and bottom, 48 dp at the side, and
             // 14 dp more inside it: the room a focused row grows into (design §3.1).
             .padding(start = 20.dp, top = 27.dp, end = 48.dp + 14.dp, bottom = 27.dp)
+            .onFocusChanged {
+                if (panelFocused && !it.hasFocus) refocus += 1
+                panelFocused = it.hasFocus
+            }
             // The player routes every arrow in the Info state to the focus
             // engine (input contract, `menu_focus`); no key is decoded here.
             // A move the engine would take out of the panel turns a page
@@ -831,7 +847,10 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
         Spacer(Modifier.size(if (page.page == InfoPage.Overview) 16.dp else 8.dp))
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (page.page == InfoPage.Overview) {
-                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                // A long reason, the Live row or a larger text size can outgrow
+                // the panel: Overview then scrolls under the focus, which keeps
+                // the focused row in view, and never draws under the key hints.
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     OverviewHeader(info, tv = true)
                     OverviewTopics(info, navigator, tv = true, stripPinned = stripPinned, onToggleStrip = onToggleStrip, focus = topicFocus, firstFocus = firstRow)
                 }

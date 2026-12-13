@@ -73,6 +73,10 @@ internal class PlaybackInfoNavigator(initial: InfoPage = InfoPage.Overview) {
     var returnTopic: InfoPage? by mutableStateOf(null)
         private set
 
+    /** The viewer's latest move, numbered so a revisit counts; null until the viewer moves. */
+    var visit: InfoVisit? by mutableStateOf(null)
+        private set
+
     private val subPages = mutableStateMapOf<InfoPage, Int>()
 
     fun subPage(page: InfoPage = this.page): Int = subPages[page] ?: 0
@@ -89,6 +93,7 @@ internal class PlaybackInfoNavigator(initial: InfoPage = InfoPage.Overview) {
             returnTopic = from
         }
         page = target
+        visit = InfoVisit((visit?.number ?: 0) + 1, target)
     }
 
     /** The on-screen chevron: back to Overview, focus on the topic just left. */
@@ -106,8 +111,17 @@ internal class PlaybackInfoNavigator(initial: InfoPage = InfoPage.Overview) {
         return true
     }
 
-    /** If the page shown no longer exists (its readings went), fall back to Overview. */
+    /**
+     * If the page shown no longer exists (its readings went), fall back to
+     * Overview. Not a visit: the stored setting stays where the viewer left
+     * it. A return topic whose page went is forgotten, so focus does not aim
+     * at it.
+     */
     fun reconcile(pages: List<InfoPage>) {
-        if (page !in pages) open(InfoPage.Overview, from = null)
+        if (page !in pages) page = InfoPage.Overview
+        if (returnTopic != null && returnTopic !in pages) returnTopic = null
     }
 }
+
+/** One move of the viewer's, to [page]; see [PlaybackInfoNavigator.visit]. */
+internal data class InfoVisit(val number: Int, val page: InfoPage)

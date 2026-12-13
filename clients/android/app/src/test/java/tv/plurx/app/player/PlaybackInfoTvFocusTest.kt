@@ -5,12 +5,18 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -105,4 +111,106 @@ class PlaybackInfoTvFocusTest {
         settle()
         assertEquals(1, compose.onAllNodes(isFocused()).fetchSemanticsNodes().size)
     }
+
+    private var shown by mutableStateOf<PlaybackInfo?>(null)
+
+    private fun host(navigator: PlaybackInfoNavigator, first: PlaybackInfo) {
+        shown = first
+        compose.setContent {
+            val inputMode = LocalInputModeManager.current
+            SideEffect { inputMode.requestInputMode(InputMode.Keyboard) }
+            PlurxTheme(ThemeId.Classic, Appearance.Dark) {
+                shown?.let { PlaybackInfoHost(it, navigator, onClose = {}, surface = InfoSurface.Television, stripPinned = false, onToggleStrip = {}, onPin = {}) }
+            }
+        }
+        settle()
+    }
+
+    private fun focusedCount() = compose.onAllNodes(isFocused()).fetchSemanticsNodes().size
+
+    private val base = PlaybackInfoDetails(
+        kind = SessionKind.Transcode, title = "Fixture", phase = InfoPhase.Playing,
+        source = SourcePicture(width = 3840, height = 2160, codec = "hevc", range = "hdr10"),
+        playerSize = "1920×1080", renderedRange = "sdr", clientLoadedSeconds = 12.0, stalls = 0,
+    )
+
+    @Test
+    fun whenTheOpenTopicsPageGoesFocusLandsOnTheFirstRow() {
+        val navigator = PlaybackInfoNavigator()
+        val withAudio = buildPlaybackInfo(base.copy(sourceAudio = SourceAudioTrack(index = 1, codec = "aac", channels = 2, language = "eng"), playerAudio = "AAC · Stereo"))
+        host(navigator, withAudio)
+        compose.runOnIdle { navigator.open(InfoPage.Audio) }
+        settle()
+        // The Audio page's readings go: the panel falls back to Overview.
+        compose.runOnIdle { shown = buildPlaybackInfo(base) }
+        settle()
+        assertEquals(InfoPage.Overview, navigator.page)
+        compose.onNode(hasContentDescription("Player picture", substring = true)).assertIsFocused()
+    }
+
+    @Test
+    fun aTopicOpenedThroughAnotherRowReturnsToTheFirstRow() {
+        // Subtitles but no Audio reading: the Subtitles row opens the Audio
+        // page, and there is no Audio row to come back to.
+        val navigator = PlaybackInfoNavigator()
+        val info = buildPlaybackInfo(base.copy(subtitles = "English"))
+        assertTrue(info.pages.first().groups.first().lines.filterIsInstance<InfoLine.Topic>().none { it.title == "Audio" })
+        host(navigator, info)
+        compose.runOnIdle { navigator.open(InfoPage.Audio) }
+        settle()
+        compose.runOnIdle { navigator.backToOverview() }
+        settle()
+        compose.onNode(hasContentDescription("Player picture", substring = true)).assertIsFocused()
+    }
+
+    @Test
+    fun whenTheFocusedGroupGoesFocusEntersThePageAgain() {
+        // Health focused on Server; a new session clears the server's readings.
+        val navigator = PlaybackInfoNavigator(InfoPage.Health)
+        host(navigator, buildPlaybackInfo(base.copy(encoder = "libx264")))
+        compose.onNode(hasContentDescription("Server")).requestFocus()
+        settle()
+        compose.onNode(hasContentDescription("Server")).assertIsFocused()
+        compose.runOnIdle { shown = buildPlaybackInfo(base) }
+        settle()
+        assertEquals(InfoPage.Health, navigator.page)
+        assertEquals("a group of the page holds focus", 1, focusedCount())
+    }
+
+    @Test
+    fun aStartingPanelFocusesItsFirstRowThoughItOpensNothing() {
+        val navigator = PlaybackInfoNavigator()
+        host(navigator, buildPlaybackInfo(PlaybackInfoDetails(kind = SessionKind.LiveTv, title = "Fixture", phase = InfoPhase.Starting)))
+        compose.onNode(hasContentDescription("Player picture", substring = true)).assertIsFocused()
+    }
+
+    @Test
+    fun anOverviewTallerThanThePanelBringsTheFocusedRowIntoView() {
+        // Larger text and a long reason push the last rows past the panel;
+        // focus on the Stats strip row scrolls it into view (review finding 8).
+        val navigator = PlaybackInfoNavigator()
+        val long = base.copy(
+            reasons = listOf("This display cannot show the HDR10 picture, and this player cannot take the AC-3 5.1 soundtrack this file carries"),
+            sourceAudio = SourceAudioTrack(index = 1, codec = "ac3", channels = 6, language = "eng"), playerAudio = "AAC · Stereo", subtitles = "Off",
+        )
+        shown = buildPlaybackInfo(long)
+        compose.setContent {
+            val inputMode = LocalInputModeManager.current
+            SideEffect { inputMode.requestInputMode(InputMode.Keyboard) }
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(androidx.compose.ui.platform.LocalDensity.current.density, 1.6f),
+            ) {
+                PlurxTheme(ThemeId.Classic, Appearance.Dark) {
+                    shown?.let { PlaybackInfoHost(it, navigator, onClose = {}, surface = InfoSurface.Television, stripPinned = false, onToggleStrip = {}, onPin = {}) }
+                }
+            }
+        }
+        settle()
+        val strip = compose.onNode(hasContentDescription("Stats strip"))
+        strip.requestFocus()
+        settle()
+        strip.assertIsFocused()
+        strip.assertIsDisplayed()
+    }
 }
+

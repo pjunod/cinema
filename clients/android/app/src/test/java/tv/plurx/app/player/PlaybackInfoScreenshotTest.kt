@@ -308,5 +308,9 @@ class PlaybackInfoScreenshotTest {
         capture("tv-failed-overview", transcode().copy(phase = InfoPhase.Failed, statusFailed = true, statusAgeMs = 14_000), InfoSurface.Television)
         capture("tv-marquee-overview", transcode(), InfoSurface.Television, theme = ThemeId.Marquee)
         capture("tv-strip", transcode(), InfoSurface.Television, strip = true)
+        // Overview that outgrows the panel: a long reason, the Live row, the
+        // strip toggle and a larger text size (review finding 8).
+        val long = liveTv(true).copy(reasons = listOf("This display cannot show the channel's HDR10 picture, and this player cannot take its AC-3 5.1 soundtrack"), stalls = 2)
+        capture("tv-live-tv-overview-large-text", long, InfoSurface.Television, fontScale = 1.3f)
     }
 }
