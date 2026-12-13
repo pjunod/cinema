@@ -319,6 +319,14 @@ mod tests {
     fn catalogue_page_seeks_required_ancestors_by_rowid() {
         let conn = Connection::open_in_memory().expect("sqlite catalogue");
         SqliteStore::migrate(&conn).expect("full standalone catalogue schema");
+        // Model a populated item index without seeding an entire library.
+        conn.execute_batch(
+            "ANALYZE;
+             INSERT INTO sqlite_stat1(tbl,idx,stat)
+             VALUES ('items','sharing_catalogue_children_order','10000 500 25 1 1');
+             ANALYZE sqlite_schema;",
+        )
+        .expect("catalogue planner statistics");
         let (sql, args) = prepare(&JellyfinCatalogQuery {
             mode: JellyfinCatalogMode::NextUp,
             today: None,
