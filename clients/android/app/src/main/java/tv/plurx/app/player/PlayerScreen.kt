@@ -2672,7 +2672,11 @@ private fun playerPlaybackInfo(
         sessionId = sessionId,
         sentStream = sentStream,
         sentStreamGap = sentStreamGap,
-        sentStreamAnswered = sentStreamAnswered(kind, sessionId, controller.sessionStatus?.id, controller.serverStatus.failed, progressiveAnswered),
+        sentStreamAnswered = sentStreamAnswered(
+            kind, sessionId, controller.sessionStatus?.id,
+            failedSessionId = controller.serverStatus.sessionId.takeIf { controller.serverStatus.failed },
+            progressiveAnswered = progressiveAnswered,
+        ),
         control = sessionId?.let { "Client reporting active" },
         surfaceKind = surfaceKindLabel(surface),
         surfaceClass = surfaceFault?.cls?.wire,
@@ -3012,17 +3016,18 @@ private fun SharedChoiceMenu(
 /**
  * Whether the status a description of the sent stream comes from has
  * answered, so a missing description is missing rather than pending (§2.7).
- * Only this session's status counts: a late answer for the previous session
- * is discarded (design §4).
+ * Only this session's status counts, and only this session's failed poll:
+ * an answer or a failure left from the previous session is not one for this
+ * session (design §4). [failedSessionId] is the session whose poll failed.
  */
 internal fun sentStreamAnswered(
     kind: SessionKind,
     sessionId: String?,
     statusSessionId: String?,
-    statusFailed: Boolean,
+    failedSessionId: String?,
     progressiveAnswered: Boolean,
 ): Boolean = when {
     kind == SessionKind.DirectPlay -> true
-    sessionId != null -> statusSessionId == sessionId || statusFailed
+    sessionId != null -> statusSessionId == sessionId || failedSessionId == sessionId
     else -> progressiveAnswered
 }

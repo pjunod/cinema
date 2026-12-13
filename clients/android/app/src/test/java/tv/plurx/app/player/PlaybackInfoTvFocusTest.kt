@@ -212,18 +212,23 @@ class PlaybackInfoTvFocusTest {
 
     @Test
     fun whenTheFocusedGroupGoesFocusEntersThePageAgain() {
-        // Health focused on Server; a new session clears the server's readings.
-        val navigator = PlaybackInfoNavigator(InfoPage.Health)
-        host(navigator, buildPlaybackInfo(base.copy(encoder = "libx264")))
-        compose.onNode(hasContentDescription("Server")).requestFocus()
+        // Diagnostics focused on Production, its third group; a new session
+        // clears the server's readings and Production goes. Health cannot
+        // tell nearest from first (Server's only neighbour is its first
+        // group), so this page is used.
+        val navigator = PlaybackInfoNavigator(InfoPage.Diagnostics)
+        val producing = tall.copy(sessionStatus = tv.plurx.app.data.PlaybackSessionStatus(id = "session-1", producer_state = "Producing"))
+        host(navigator, buildPlaybackInfo(producing))
+        assertEquals("premise: Production sits between Player and Data availability", listOf("Session", "Player", "Production", "Data availability"), buildPlaybackInfo(producing).page(InfoPage.Diagnostics)!!.groups.map { it.title })
+        compose.onNode(hasContentDescription("Production")).requestFocus()
         settle()
-        compose.onNode(hasContentDescription("Server")).assertIsFocused()
-        compose.runOnIdle { shown = buildPlaybackInfo(base) }
+        compose.onNode(hasContentDescription("Production")).assertIsFocused()
+        compose.runOnIdle { shown = buildPlaybackInfo(tall) }
         settle()
-        assertEquals(InfoPage.Health, navigator.page)
+        assertEquals(InfoPage.Diagnostics, navigator.page)
         assertEquals("a group of the page holds focus", 1, focusedCount())
-        // The nearest remaining group, the one before it (design §4).
-        compose.onNode(hasContentDescription("Player")).assertIsFocused()
+        // The nearest remaining group, the one after it (design §4), not the page's first.
+        assertEquals("Data availability", focusedName())
     }
 
     @Test
@@ -359,11 +364,31 @@ class PlaybackInfoTvFocusTest {
         settle()
         assertEquals(InfoPage.Overview, navigator.page)
         assertEquals("focus is not parked on an invisible node", 1, focusedCount())
-        // Compose searched from the row last focused (Diagnostics), so Down
-        // reached the row below it; the focused row still answers the keys.
+        // An arrow is not a true search from the root: with nothing focused,
+        // Compose searches from the row last focused (Diagnostics), so Down
+        // reached the row below it, and no arrow can be made to reach a turn
+        // node from nothing. The focused row still answers the keys.
         assertEquals("Stats strip", focusedName())
         move(androidx.compose.ui.focus.FocusDirection.Up)
         assertTrue("Up moved on from Stats strip", focusedName().orEmpty().startsWith("Diagnostics"))
+
+        // A one-dimensional search (Next) is not one from the root either:
+        // with nothing focused it also starts from the stop last focused
+        // (Session) and finds the next (Player). So no search this test can
+        // make starts from the root; the turn nodes' guard (they take focus
+        // only while the panel holds it) stays, and these checks show that
+        // a search from nothing never steps the topic or parks focus.
+        compose.runOnIdle { navigator.open(InfoPage.Diagnostics) }
+        settle()
+        assertEquals("Session", focusedName())
+        compose.runOnIdle {
+            focusManager.clearFocus()
+            focusManager.moveFocus(androidx.compose.ui.focus.FocusDirection.Next)
+        }
+        settle()
+        assertEquals("the topic did not step", InfoPage.Diagnostics, navigator.page)
+        assertEquals(1, focusedCount())
+        assertEquals("Player", focusedName())
     }
 
     @Test
@@ -433,14 +458,73 @@ class PlaybackInfoTvFocusTest {
         host(navigator, buildPlaybackInfo(tall))
         move(androidx.compose.ui.focus.FocusDirection.Down)
         assertTrue(focusedName().orEmpty().startsWith("Audio"))
-        // Select, then Down before the new page's first group has focus.
-        compose.onRoot().performKeyInput {
-            pressKey(androidx.compose.ui.input.key.Key.DirectionCenter)
-            pressKey(androidx.compose.ui.input.key.Key.DirectionDown)
-        }
+        // Select, one frame for the Audio page to compose, then Down before
+        // its first group has taken focus.
+        compose.mainClock.autoAdvance = false
+        compose.onRoot().performKeyInput { pressKey(androidx.compose.ui.input.key.Key.DirectionCenter) }
+        compose.mainClock.advanceTimeByFrame()
+        assertEquals("premise: the Audio page is composed", InfoPage.Audio, navigator.page)
+        compose.onRoot().performKeyInput { pressKey(androidx.compose.ui.input.key.Key.DirectionDown) }
+        compose.mainClock.autoAdvance = true
         settle()
         assertEquals("still on Audio, not Picture", InfoPage.Audio, navigator.page)
         assertEquals(1, focusedCount())
+        assertEquals("the Down went to the page's entry, not past it", firstStopTop(), focusedTop())
+    }
+
+    private fun stops() = compose.onAllNodes(androidx.compose.ui.test.SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Focused)).fetchSemanticsNodes()
+    private fun firstStopTop() = stops().minOf { it.boundsInRoot.top }
+    private fun focusedTop() = compose.onAllNodes(isFocused()).fetchSemanticsNodes().single().boundsInRoot.top
+
+    @Test
+    fun aReturnToAPagedOverviewOpensOnTheRowsPage() {
+        // Diagnostics' row sits on Overview's page 2 at this size. Back on
+        // Overview, page 2 is drawn from the first frame, never page 1 first.
+        val navigator = PlaybackInfoNavigator()
+        val long = tall.copy(reasons = listOf("This display cannot show the HDR10 picture, and this player cannot take the AC-3 5.1 soundtrack this file carries"))
+        host(navigator, buildPlaybackInfo(long), fontScale = 1.6f)
+        assertTrue("premise: Overview pages", onSubPage(1))
+        assertTrue("premise: the Diagnostics row is not on page 1", compose.onAllNodes(hasContentDescription("Diagnostics", substring = true)).fetchSemanticsNodes().isEmpty())
+        compose.runOnIdle { navigator.open(InfoPage.Diagnostics) }
+        settle()
+        compose.mainClock.autoAdvance = false
+        compose.runOnIdle { navigator.backToOverview() }
+        val frames = mutableListOf<String>()
+        repeat(8) {
+            compose.mainClock.advanceTimeByFrame()
+            frames += when {
+                compose.onAllNodes(hasContentDescription("Player picture", substring = true)).fetchSemanticsNodes().isNotEmpty() -> "page 1"
+                compose.onAllNodes(hasContentDescription("Diagnostics,", substring = true)).fetchSemanticsNodes().isNotEmpty() -> "row"
+                else -> "other"
+            }
+        }
+        compose.mainClock.autoAdvance = true
+        settle()
+        assertFalse("page 1 drawn on the way back: $frames", "page 1" in frames)
+        assertTrue(focusedName().orEmpty().startsWith("Diagnostics"))
+        assertFalse(onSubPage(1))
+        assertEquals(1, focusedCount())
+    }
+
+    @Test
+    fun aTurnThatCanNoLongerHappenGivesFocusBack() {
+        // Player is the last group of Diagnostics' first sub-page, so Down
+        // goes to the turn node. The page turned another way (TalkBack's Next
+        // page) after the route was set: the turn cannot happen, and focus
+        // goes back to the group, not left on the invisible turn node.
+        val navigator = PlaybackInfoNavigator(InfoPage.Diagnostics)
+        host(navigator, buildPlaybackInfo(tall), fontScale = 1.3f)
+        move(androidx.compose.ui.focus.FocusDirection.Down)
+        assertEquals("Player", focusedName())
+        compose.runOnIdle {
+            navigator.setSubPage(1, InfoPage.Diagnostics)
+            focusManager.moveFocus(androidx.compose.ui.focus.FocusDirection.Down)
+        }
+        settle()
+        assertEquals(InfoPage.Diagnostics, navigator.page)
+        assertEquals("a visible group holds focus", 1, focusedCount())
+        assertEquals("Player", focusedName())
+        assertTrue(onSubPage(1))
     }
 
     @Test

@@ -532,7 +532,8 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
     if (audioGroups.isNotEmpty()) pages += InfoPageContent(InfoPage.Audio, audioGroups)
     if (kind != SessionKind.Offline && healthGroups.isNotEmpty()) pages += InfoPageContent(InfoPage.Health, healthGroups)
     if (kind == SessionKind.LiveTv && liveGroups.isNotEmpty()) pages += InfoPageContent(InfoPage.Live, liveGroups)
-    pages += InfoPageContent(InfoPage.Diagnostics, diagnosticsGroups)
+    // Diagnostics too: with no reading and nothing missing, it is absent.
+    if (diagnosticsGroups.isNotEmpty()) pages += InfoPageContent(InfoPage.Diagnostics, diagnosticsGroups)
     // Nothing links to an empty page (§4): a topic whose page is absent, such
     // as Player picture while starting, is drawn but opens nothing.
     val present = pages.map { it.page }.toSet()

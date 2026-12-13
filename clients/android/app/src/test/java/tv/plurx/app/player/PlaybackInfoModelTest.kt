@@ -355,12 +355,30 @@ class PlaybackInfoModelTest {
 
     @Test
     fun aPreviousSessionsStatusIsNotAnAnswerForThisOne() {
-        // After a session switch the old status is still held: it does not
-        // answer for the new session, so "Not reported" waits (§2.7, §4).
-        assertFalse(sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = "session-1", statusFailed = false, progressiveAnswered = false))
-        assertTrue(sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = "session-2", statusFailed = false, progressiveAnswered = false))
-        assertTrue("this session's poll failed", sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = null, statusFailed = true, progressiveAnswered = false))
-        assertFalse(sentStreamAnswered(SessionKind.DirectStream, null, statusSessionId = null, statusFailed = false, progressiveAnswered = false))
-        assertTrue(sentStreamAnswered(SessionKind.DirectStream, null, statusSessionId = null, statusFailed = false, progressiveAnswered = true))
+        // After a session switch the old status, or the old poll's failure,
+        // is still held until this session's poll begins: neither answers
+        // for the new session, so "Not reported" waits (§2.7, §4).
+        assertFalse(sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = "session-1", failedSessionId = null, progressiveAnswered = false))
+        assertFalse("the previous session's poll failed", sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = "session-1", failedSessionId = "session-1", progressiveAnswered = false))
+        assertTrue(sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = "session-2", failedSessionId = null, progressiveAnswered = false))
+        assertTrue("this session's poll failed", sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = null, failedSessionId = "session-2", progressiveAnswered = false))
+        assertFalse(sentStreamAnswered(SessionKind.DirectStream, null, statusSessionId = null, failedSessionId = null, progressiveAnswered = false))
+        assertTrue(sentStreamAnswered(SessionKind.DirectStream, null, statusSessionId = null, failedSessionId = null, progressiveAnswered = true))
+    }
+
+    @Test
+    fun everyPageHasAGroupSoATelevisionPageAlwaysHasAFocusStop() {
+        // Nothing links to an empty page (§4); on a television a page with no
+        // group would have no stop for focus to enter, leaving it on a turn
+        // node. A session with no readings and nothing missing has no
+        // Diagnostics page; its Overview row is drawn but opens nothing.
+        val bare = PlaybackInfoDetails(kind = SessionKind.DirectPlay, title = "Bare", phase = InfoPhase.Playing)
+        val samples = listOf(bare, bare.copy(kind = SessionKind.Transcode), bare.copy(kind = SessionKind.LiveTv), bare.copy(phase = InfoPhase.Starting))
+        samples.forEach { details ->
+            val info = buildPlaybackInfo(details)
+            info.pages.forEach { page -> assertTrue("${details.kind} ${details.phase}: ${page.page} has a group", page.groups.isNotEmpty()) }
+            val diagnosticsRow = info.page(InfoPage.Overview)!!.groups.single().lines.filterIsInstance<InfoLine.Topic>().single { it.page == InfoPage.Diagnostics }
+            assertEquals(InfoPage.Diagnostics in info.topics, diagnosticsRow.opens)
+        }
     }
 }
