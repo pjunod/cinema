@@ -28,8 +28,16 @@ fun FormFactor.horizontalPadding(): Dp = when (this) {
     FormFactor.Television -> 56.dp
 }
 
+/**
+ * Poster widths are phone sizes; this fits them to each screen. A television
+ * reports a 960x540 dp canvas (a phone is 800+ dp tall), so phone-sized
+ * posters already fill far more of it: Small at the old 1.25x stood 210 dp
+ * tall, half the screen, and the grid showed one row. At 0.575x a Small
+ * poster and its title take a quarter of the screen height, and even Extra
+ * large leaves room for two full rows below the toolbar.
+ */
 fun FormFactor.posterScale(): Float = when (this) {
     FormFactor.Compact -> 1f
     FormFactor.Expanded -> 1.08f
-    FormFactor.Television -> 1.25f
+    FormFactor.Television -> 0.575f
 }

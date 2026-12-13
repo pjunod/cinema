@@ -538,7 +538,13 @@ pub(crate) fn ordinary_lease_filter(alias: &str, installed: bool) -> String {
     if !installed {
         return "1".into();
     }
-    format!("NOT EXISTS(SELECT 1 FROM media_resource_attempts adaptive WHERE {alias}.resource='session:'||adaptive.route_incarnation_id)")
+    // Slice the suffix as bytes to preserve embedded NULs. Measure the prefix
+    // in the database encoding, then keep the full comparison for prefix case.
+    format!(
+        "NOT EXISTS(SELECT 1 FROM media_resource_attempts adaptive
+        WHERE adaptive.route_incarnation_id=CAST(substr(CAST({alias}.resource AS BLOB), length(CAST('session:' AS BLOB)) + 1) AS TEXT)
+          AND {alias}.resource='session:'||adaptive.route_incarnation_id)"
+    )
 }
 
 /// Exact canonical adjunct objects, not an object-name whitelist.

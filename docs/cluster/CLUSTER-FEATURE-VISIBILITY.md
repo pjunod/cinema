@@ -212,10 +212,12 @@ The Activity page draws each row as viewer's node → via → worker (worker
 highlighted), and the selected row lists Viewer's node, Worker, Why this
 worker (when attempts are known), Control (when the two differ), Started and
 the stream's cluster events. A row from a peer without these fields keeps the
-single "Serving node". Not yet produced: `source_forward` (a sharing source
-session does not record which node accepted the share, so its row carries no
-path rather than a false `local`) and `receiver_forward` (receiver starts are
-not deliveries). Each peer snapshot read during Activity aggregation is
+single "Serving node". A sharing source session takes its path from the
+owner's ingress ledger: `source_forward` with `ingress_node_id` set to the
+node whose registration the ledger first recorded, `local` when that is the
+owner itself, and no path (never a false `local`) once the start registry no
+longer holds it. `receiver_forward` is not produced: receiver starts are not
+deliveries. Each peer snapshot read during Activity aggregation is
 recorded as `activity_aggregation`: `reported` when the peer answered,
 `unreachable` with the reason otherwise.
 

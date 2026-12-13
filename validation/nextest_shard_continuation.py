@@ -157,6 +157,12 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
 # and its comments leave the job (paperwork, scripts/land and main's landing check run the
 # audit now); every compile and test command, image and resource bound is unchanged.
+# rust_units.py re-reviewed for the plurxd lib/bin split: the merge-base check of failures names
+# the renamed plurxd test binary by either id (plurxd, plurxd::bin/plurxd) and classify reads a
+# pre-rename merge-base under the head id. No select, shard, verdict, report or archive step changes.
+# rust_units.py re-reviewed for package-scoped development checks: only a
+# workspace-scope dispatch can supply merge evidence. The lane's archive,
+# shard, verdict and merge-base commands and the continuation schema are unchanged.
 # rust_units.py and rust-units.yml re-reviewed for the merge-base check of failures (#2414,
 # #2417): its filter names a renamed binary by either id, keeps only failures whose binary the
 # merge-base builds (from a `cargo nextest list` of the merge-base) and runs no nextest when none
@@ -182,7 +188,7 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
  '.github/workflows/rust-units.yml': 'f229a0ec9ff477e9cde6602ca425422e94600f8dcbed3ab51d63fb3cfc03f438',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
- 'validation/rust_units.py': 'eac2e46f330f8d75205650a75e2c9b7a9ea09303e0630821c6683f121dcd8695'}
+ 'validation/rust_units.py': '0040b722c3bf2094c87042ac88218c26143aebfd1107d47a1946df62f5f0825e'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.

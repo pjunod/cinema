@@ -1,6 +1,22 @@
 use super::*;
 
+/// The producer failed for good before its first publication: record the
+/// verdict that ends its durable route, then fail and retire the generation.
 pub(super) async fn fail_prepublication_transaction(session: &Arc<Session>, reason: String) {
+    // Before the failure is published or the worker retires: the lease loop
+    // leaves a renewable worker alone, and a slow close must not let the
+    // route's lease run out first.
+    session.record_terminal_producer_failure();
+    end_prepublication_transaction(session, reason).await;
+}
+
+/// Fail and retire a generation that did not fail on its own (its start was
+/// cancelled), so its durable route keeps its ordinary settlement.
+pub(super) async fn abandon_prepublication_transaction(session: &Arc<Session>, reason: String) {
+    end_prepublication_transaction(session, reason).await;
+}
+
+async fn end_prepublication_transaction(session: &Arc<Session>, reason: String) {
     // Publish the typed local failure before actor End can make a concurrent
     // playlist lookup collapse the generation into an anonymous 404.
     session.fail(PlaylistError::SessionFailed(reason));
@@ -538,6 +554,7 @@ pub(super) fn completion_playlist_evidence(
         end_list,
         final_segment: segments.last().map(|segment| segment.index),
         final_end_ms: segments.last().map(|segment| segment.end_ms),
+        retain_published_frontier: false,
     }
 }
 
@@ -970,6 +987,13 @@ async fn classify_successful_transcode_exit(
         probe.producer_attempt,
         bytes.as_deref(),
     );
+    #[cfg(target_os = "linux")]
+    let evidence = crate::playback_control::RollingProducerCompletionEvidence {
+        retain_published_frontier: session
+            .retains_native_fel_eof_frontier(probe.producer_attempt, evidence.final_segment)
+            .await,
+        ..evidence
+    };
     let end_list = evidence.end_list;
     let final_segment = evidence.final_segment;
     let final_end_ms = evidence.final_end_ms;
@@ -977,6 +1001,10 @@ async fn classify_successful_transcode_exit(
         .control
         .classify_producer_exit_before(evidence, probe.deadline)
         .await;
+    #[cfg(target_os = "linux")]
+    if let Some(split) = session.native_split.as_ref() {
+        split.changed.notify_waiters();
+    }
     if matches!(disposition, Ok(crate::playback_control::RollingProducerCompletionDisposition::CompleteVerifiedDuration
         | crate::playback_control::RollingProducerCompletionDisposition::CompleteUnverifiedDuration))
         && !session.control.is_retired()
@@ -1220,6 +1248,20 @@ async fn run_prepublication_producer_executor(
                                 ))
                             },
                         );
+                        // The actor's Fail is final for this generation: its
+                        // retry policy has already run, and nothing on this
+                        // node will produce for the route again. This owner
+                        // is alive, so the failure is not the node loss a
+                        // takeover exists for, and the owner never takes over
+                        // its own route. Ending the route gives the client a
+                        // clean 410, and its fresh create is placed again,
+                        // possibly elsewhere, which also covers failures that
+                        // are this node's alone (a startup or install
+                        // deadline, a lost hardware slot). Recorded before
+                        // cleanup: the loop leaves a still-renewable worker
+                        // alone, and a slow close must not let the lease run
+                        // out first.
+                        session.record_terminal_producer_failure();
                         let mut replacement = session.begin_child_replacement().await;
                         replacement.mark_admission_pending();
                         let cleanup = async {

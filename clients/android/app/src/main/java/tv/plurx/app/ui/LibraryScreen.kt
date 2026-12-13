@@ -1,6 +1,18 @@
 package tv.plurx.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.text.style.TextOverflow
+import tv.plurx.app.ui.components.safeDisplayInsets
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyColumn
@@ -72,6 +84,14 @@ import tv.plurx.app.ui.components.SafeTopRow
 import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.remote.*
+
+/**
+ * Whether a television moves focus from Back to the first poster now: once,
+ * in the grid, when there is a poster, and only while the viewer is still on
+ * Back where arrival put them.
+ */
+internal fun libraryArrivalFocusOnPoster(television: Boolean, rows: Boolean, arrivalDone: Boolean, backFocused: Boolean, hasTitles: Boolean): Boolean =
+    television && !rows && !arrivalDone && backFocused && hasTitles
 
 internal enum class WatchFilter(val label: String) {
     Everything("Everything"), Unwatched("Unwatched"), InProgress("In progress"), Watched("Watched")
@@ -170,94 +190,160 @@ internal fun LibraryScreen(
     // press was spent finding a stop instead of moving between them. Back is
     // the one control that is always composed here.
     val backFocus = remember { FocusRequester() }
-    RequestInitialFocus(backFocus)
+    // Back's request settles after its 80 ms reinforce; asking for the poster
+    // before then let that reinforce pull focus back to Back.
+    var backSettled by remember { mutableStateOf(false) }
+    RequestInitialFocus(backFocus, onFocusRequested = { backSettled = true })
+    // Back is only the stop focus waits on while titles load. Once the grid
+    // has a poster, a television starts on it (UI design reference §3, focus
+    // rule 1: "the first item of the first row"), unless the viewer has
+    // already moved off Back. Rows keep Back: their first card belongs to the
+    // shared MediaRow, which owns its own focus memory.
+    val television = formFactor == FormFactor.Television
+    val firstPosterFocus = remember { FocusRequester() }
+    var backFocused by remember { mutableStateOf(false) }
+    var arrivalDone by rememberSaveable(libraryIds) { mutableStateOf(false) }
+    RequestInitialFocus(
+        firstPosterFocus,
+        enabled = libraryArrivalFocusOnPoster(television, rows, arrivalDone, backFocused && backSettled, shown.isNotEmpty()),
+        reinforce = false,
+        onFocusRequested = { arrivalDone = true },
+    )
+    var searching by rememberSaveable(libraryIds) { mutableStateOf(query.isNotBlank()) }
+    val searchFocus = remember { FocusRequester() }
+    RequestInitialFocus(searchFocus, enabled = searching, reinforce = false)
+    val compact = formFactor == FormFactor.Compact
 
-    Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-        SafeTopRow(
-            Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side, top = 8.dp),
-        ) {
-            TvIconButton(onClick = onBack, modifier = Modifier.remoteAction("library:back", "Back") { onBack(); RemoteOutcome.Applied }.focusRequester(backFocus)) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-            }
-            Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleLarge)
-                if (load.error == null) {
-                    Text("${load.loadedCount} of ${load.total} loaded · ${shown.size} match", color = Muted, style = MaterialTheme.typography.labelMedium)
+    val choices: @Composable () -> Unit = {
+        ChoicePicker(
+            label = "Sort",
+            value = sort,
+            options = listOf("title", "added", "recorded", "year", "resolution"),
+            optionLabel = {
+                when (it) {
+                    "title" -> "Title (A–Z)"
+                    "added" -> "Recently added"
+                    "recorded" -> "Date recorded"
+                    "year" -> "Year"
+                    else -> "Resolution"
                 }
-            }
-        }
-
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = side, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            ChoicePicker(
-                label = "Sort",
-                value = sort,
-                options = listOf("title", "added", "recorded", "year", "resolution"),
-                optionLabel = {
-                    when (it) {
-                        "title" -> "Title (A–Z)"
-                        "added" -> "Recently added"
-                        "recorded" -> "Date recorded"
-                        "year" -> "Year"
-                        else -> "Resolution"
-                    }
-                },
-                onSelect = { sort = it },
-                modifier = Modifier.weight(1f),
-            )
-            ChoicePicker(
-                label = "Show",
-                value = filter,
-                options = WatchFilter.entries,
-                optionLabel = { it.label },
-                onSelect = { filter = it },
-                modifier = Modifier.weight(1f),
-            )
-            if (onPresenceChange != null) {
-                ChoicePicker(
-                    label = "Files",
-                    value = presence,
-                    options = tv.plurx.app.data.LibraryPresence.entries,
-                    optionLabel = { it.label },
-                    onSelect = onPresenceChange,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-
-        OutlinedTextField(
-            value = query, onValueChange = { query = it }, label = { Text("Find a title") },
-            singleLine = true, modifier = Modifier.fillMaxWidth().padding(horizontal = side),
+            },
+            onSelect = { sort = it },
+            compact = true,
         )
-        Row(Modifier.fillMaxWidth().padding(horizontal = side, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            ChoicePicker("View", presentation, LibraryPresentation.entries, { it.label }, {
-                presentation = it; onPresentationChange(it)
-            }, Modifier.weight(1f))
+        ChoicePicker(
+            label = "Show",
+            value = filter,
+            options = WatchFilter.entries,
+            optionLabel = { it.label },
+            onSelect = { filter = it },
+            compact = true,
+        )
+        if (onPresenceChange != null) {
+            ChoicePicker(
+                label = "Files",
+                value = presence,
+                options = tv.plurx.app.data.LibraryPresence.entries,
+                optionLabel = { it.label },
+                onSelect = onPresenceChange,
+                compact = true,
+            )
         }
-        if (rows && groups.isNotEmpty()) {
-            LazyRow(
-                modifier = Modifier.fillMaxWidth().testTag("library-group-index"),
-                contentPadding = PaddingValues(horizontal = side), horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ChoicePicker("View", presentation, LibraryPresentation.entries, { it.label }, {
+            presentation = it; onPresentationChange(it)
+        }, compact = true)
+    }
+
+    // One toolbar — Back, title and count, search, then the choices as chips
+    // in a row that scrolls sideways — pinned above the titles. It used to be
+    // a fixed stack of a title row, three full-width pickers, a search field
+    // and a second picker row: most of a television screen before the first
+    // poster (UI design reference §4 Library). It is one instance whatever
+    // the titles below are doing, so the focused chip or search field
+    // survives a sort, a search with no matches and the first page arriving.
+    val chipRow: @Composable (Modifier) -> Unit = { modifier ->
+        Row(
+            modifier.horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) { choices() }
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(safeDisplayInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .navigationBarsPadding(),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                rowItems(groups, key = { it.key }) { group ->
-                    TextButton(
-                        onClick = { jumpGroup = group.key; scope.launch { rowsState.animateScrollToItem(groups.indexOfFirst { it.key == group.key }) } },
-                        modifier = Modifier.semantics { selected = jumpGroup == group.key },
-                    ) { Text(group.label) }
+                TvIconButton(
+                    onClick = onBack,
+                    modifier = Modifier
+                        .remoteAction("library:back", "Back") { onBack(); RemoteOutcome.Applied }
+                        .focusRequester(backFocus)
+                        .onFocusChanged { backFocused = it.isFocused },
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+                if (searching) {
+                    // The system keyboard and dictation do the typing (UI design
+                    // reference §3, TV focus rule 8: no custom TV keyboards).
+                    OutlinedTextField(
+                        value = query, onValueChange = { query = it }, placeholder = { Text("Find a title") },
+                        singleLine = true, modifier = Modifier.weight(1f).focusRequester(searchFocus),
+                    )
+                    TvIconButton(onClick = { query = ""; searching = false }) {
+                        Icon(Icons.Filled.Close, contentDescription = "Close search")
+                    }
+                } else {
+                    // Beside the chips the title takes what it needs up to a
+                    // cap, and the chips scroll in the rest of the width.
+                    Column(if (compact) Modifier.weight(1f) else Modifier.widthIn(max = 280.dp)) {
+                        Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (load.error == null) {
+                            Text("${load.loadedCount} of ${load.total} loaded · ${shown.size} match", color = Muted, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                    }
+                    TvIconButton(onClick = { searching = true }) {
+                        Icon(Icons.Filled.Search, contentDescription = "Find a title")
+                    }
+                    if (!compact) chipRow(Modifier.weight(1f))
                 }
             }
+            // A phone has no width for the chips beside the title: they get
+            // their own row.
+            if (compact) chipRow(Modifier.fillMaxWidth().padding(horizontal = side))
+            if (rows && groups.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().testTag("library-group-index"),
+                    contentPadding = PaddingValues(horizontal = side), horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    rowItems(groups, key = { it.key }) { group ->
+                        TextButton(
+                            onClick = { jumpGroup = group.key; scope.launch { rowsState.animateScrollToItem(groups.indexOfFirst { it.key == group.key }) } },
+                            modifier = Modifier.semantics { selected = jumpGroup == group.key },
+                        ) { Text(group.label) }
+                    }
+                }
+            }
+            LibraryLoadError(load.error, Modifier.padding(horizontal = side), retry)
         }
-        LibraryLoadError(load.error, Modifier.padding(horizontal = side), retry)
-
         when {
             load.loadedCount == 0 && !load.complete && load.error == null -> LoadingBox()
-            load.error != null && load.decided.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(load.error.orEmpty(), color = MaterialTheme.colorScheme.error)
+            load.error != null && load.decided.isEmpty() -> {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(load.error.orEmpty(), color = MaterialTheme.colorScheme.error)
+                }
             }
-            shown.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(if (!load.complete) "Still loading — ${load.loadedCount} of ${load.total} titles checked" else if (filter == WatchFilter.Everything) "This library is empty." else "No titles match this filter.", color = Muted)
+            shown.isEmpty() -> {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(if (!load.complete) "Still loading — ${load.loadedCount} of ${load.total} titles checked" else if (filter == WatchFilter.Everything) "This library is empty." else "No titles match this filter.", color = Muted)
+                }
             }
             rows -> LazyColumn(state = rowsState, contentPadding = PaddingValues(bottom = 32.dp)) {
                 rowItems(groups, key = { it.key }) { group ->
@@ -276,8 +362,8 @@ internal fun LibraryScreen(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
-                items(shown, key = { it.id }) { item ->
-                    PosterCard(item, width = posterWidth) { onOpenItem(item.id) }
+                itemsIndexed(shown, key = { _, item -> item.id }) { index, item ->
+                    PosterCard(item, modifier = if (index == 0) Modifier.focusRequester(firstPosterFocus) else Modifier, width = posterWidth) { onOpenItem(item.id) }
                 }
             }
         }
