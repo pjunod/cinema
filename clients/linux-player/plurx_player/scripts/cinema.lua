@@ -542,17 +542,31 @@ local function playback_info()
     row('Demuxer buffered bytes',measurement(cache['fw-bytes'],'%.0f B'))
     return r
 end
+local function title_choice(name,value)
+    request('cinema-title',name..':'..tostring(value))
+end
 local function rows()
     local r = {}
     if S.menu == 'audio' or S.menu == 'sub' then
         local property = S.menu == 'audio' and 'aid' or 'sid'
-        if S.menu == 'sub' then r[#r+1] = {text = 'Off', selected = prop('sid') == false or prop('sid') == 'no', action = function() mp.set_property(property, 'no') end} end
+        if S.menu == 'sub' then r[#r+1] = {text = 'Off', selected = not cinema().burned and (prop('sid') == false or prop('sid') == 'no'), action = function()
+            if busy() then return end
+            mp.set_property(property, 'no')
+            if cinema().output then title_choice('sub',-1) end
+        end} end
         for _, track in ipairs(prop('track-list', {})) do
             if track.type == S.menu then
                 local id = track.id
                 r[#r+1] = {text = label(track), selected = track.selected,
-                    action = function() mp.set_property_number(property, id) end}
+                    action = function()
+                        if busy() then return end
+                        mp.set_property_number(property, id)
+                        if cinema().output then title_choice(track.type,id) end
+                    end}
             end
+        end
+        if S.menu=='sub' and cinema().burned then
+            r[#r+1]={text='Burned into video · Off will restart',selected=true}
         end
         if #r == 0 then r[1] = {text = 'No tracks in this stream'} end
     elseif S.menu == 'quality' then
@@ -562,28 +576,49 @@ local function rows()
             if type(choice)=='table' and type(choice.id)=='string' and type(choice.label)=='string' then
                 local id=choice.id
                 local selected=q.selected==id
-                r[#r+1]={text=choice.label,selected=selected,
-                    action=function()
+                local reason=clean(choice.reason)
+                r[#r+1]={text=choice.label..(reason~='' and ' · '..reason or ''),selected=selected,
+                    disabled=reason~='', action=reason=='' and function()
                         -- A no-op selection closes the menu without opening a
                         -- request fence that would need a native acknowledgement.
-                        if not selected then request('cinema-quality',id) end
+                        if not selected or (id=='auto' and q.forget) then request('cinema-quality',id) end
                     end}
             end
         end
         if #r==0 then r[1]={text='Quality choices are unavailable'} end
+        for _,choice in ipairs(cinema().output or {}) do
+            local id,reason=choice.id,clean(choice.reason)
+            r[#r+1]={text=clean(choice.label)..(reason~='' and ' · '..reason or ''),
+                selected=choice.selected,disabled=reason~='',
+                action=reason=='' and function() title_choice('brightness',id) end}
+        end
+        if cinema().remember==false then
+            r[#r+1]={text='Session only · Viewer or route unknown',disabled=true}
+        end
     elseif S.menu == 'settings' then
         for _, speed in ipairs({0.5, 0.75, 1, 1.25, 1.5, 2}) do
             local value = speed
             r[#r+1] = {text = string.format('Speed  %g×', value), selected = prop('speed', 1) == value,
                 action = function() mp.set_property_number('speed', value) end}
         end
-        for _, delta in ipairs({-0.1, 0.1}) do
-            local value = delta
-            r[#r+1] = {text = string.format('Audio sync  %+.1f s', value), action = function() mp.commandv('add', 'audio-delay', value) end}
+        local function adjustments(name,label,unit)
+            for _,delta in ipairs({'-', '+', 'reset'}) do
+                local value=delta
+                r[#r+1]={text=value=='reset' and ('Reset '..label) or (label..'  '..value..'0.1'..unit),
+                    action=function() title_choice(name,value) end}
+            end
         end
-        r[#r+1] = {text = 'Reset audio sync', action = function() mp.set_property_number('audio-delay', 0) end}
+        adjustments('audio_delay','Audio sync',' s')
         r[#r+1] = {text = 'Autoplay next episode', selected = cinema().autoplay_next == true,
             action = function() request('cinema-autoplay', cinema().autoplay_next == true and 'no' or 'yes') end}
+        adjustments('sub_delay','Subtitle sync',' s')
+        adjustments('zoom','Zoom','')
+        r[#r+1]={text='Reset title choices to automatic',action=function() title_choice('reset','all') end}
+        for _,edition in ipairs(cinema().editions or {}) do
+            local id=edition
+            r[#r+1]={text='Edition '..tostring(id+1),selected=id==cinema().edition,
+                action=function() title_choice('edition',id) end}
+        end
     elseif S.menu == 'info' then
         r = playback_info()
     end
@@ -793,7 +828,7 @@ render = function()
             local id = 'row'..n
             if n == S.row then draw_rect(a,mx+8,ry,mw-16,34,'3C322E',20) end
             -- A row is clipped to its panel so long track names cannot cover controls.
-            a:new_event(); a:append(string.format('{\\an7\\pos(%g,%g)\\fnDejaVu Sans\\fs16\\bord0\\shad0\\1c&H%s&\\clip(%g,%g,%g,%g)}',mx+16,ry+7,row.selected and accent or 'FFFFFF',mx+12,ry,mx+mw-12,ry+34)); a:append(escape((row.selected and '✓  ' or '')..row.text))
+            a:new_event(); a:append(string.format('{\\an7\\pos(%g,%g)\\fnDejaVu Sans\\fs16\\bord0\\shad0\\1c&H%s&\\clip(%g,%g,%g,%g)}',mx+16,ry+7,row.disabled and 'AAAAAA' or row.selected and accent or 'FFFFFF',mx+12,ry,mx+mw-12,ry+34)); a:append(escape((row.selected and '✓  ' or '')..row.text))
             S.buttons[#S.buttons+1] = {id=id,x=mx,y=ry,w=mw,h=34,action=function() if row.action then row.action(); S.menu=nil end; activity() end}
         end
         if #items > visible then text(a,mx+mw-14,my+22,string.format('%d / %d',S.row,#items),13,nil,6) end

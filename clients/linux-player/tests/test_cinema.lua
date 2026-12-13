@@ -145,6 +145,26 @@ eq(last()[2],'cinema-autoplay');eq(last()[3],'no')
 reset();update('user-data/cinema',context({quality={selected='auto',choices={}}}));click(930,681)
 assert(overlay.data:find('Quality choices are unavailable',1,true));local count_before=#commands
 press('enter');eq(#commands,count_before)
+-- A disabled route explains itself and cannot dispatch a request. Returning
+-- to Auto can clear a stale saved choice even when Auto is already playing.
+do
+    local scoped=context({output={{id='absolute',label='DV · Absolute'},
+                                  {label='HDR10+',reason='No independent metadata selector'}}})
+    scoped.quality.forget=true
+    reset();update('user-data/cinema',scoped);click(930,681)
+    assert(overlay.data:find('No independent metadata selector',1,true))
+    for i=1,4 do press('down') end
+    press('enter');eq(#commands,0)
+    press('up');press('enter');eq(last()[2],'cinema-title');eq(last()[3],'brightness:absolute')
+    reset();update('user-data/cinema',scoped);click(930,681);press('enter')
+    eq(last()[2],'cinema-quality');eq(last()[3],'auto')
+    reset();update('user-data/cinema',scoped);click(855,681);press('enter')
+    eq(last()[2],'cinema-title');eq(last()[3],'sub:-1')
+    reset();update('user-data/cinema',scoped);click(1035,681)
+    for i=1,11 do press('down') end
+    press('enter');eq(last()[3],'sub_delay:+')
+    reset();update('user-data/cinema',context())
+end
 -- Both Info entry points show playback observations, including changes without
 -- a property notification. This executes the shipped script, not a row replica.
 local function test_info_buttons_report_live_observations()

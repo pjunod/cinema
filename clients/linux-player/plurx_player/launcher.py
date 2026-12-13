@@ -241,6 +241,7 @@ def _redeem_and_play(args, deps, handoff, http, gate):
                 break
             redeemed = playback.next_handoff
             playback.finish()
+            playback.title.prepare_next()
     except (PlaybackError, MpvError) as error:
         if playback is not None and playback.failure is None:
             playback.failure = str(error)
