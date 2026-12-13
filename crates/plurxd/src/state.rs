@@ -7,8 +7,7 @@ pub use crate::system_info::SystemInfo;
 
 pub(crate) use crate::job_manager::{
     analysis_completed_prometheus, fragment_index_validation_prometheus,
-    fragment_index_video_identity_options, observe_index_read_rate, AnalysisProgressGuard,
-    AnalysisRuntimeMetrics,
+    fragment_index_video_identity_options, observe_index_read_rate, AnalysisRuntimeMetrics,
 };
 pub use crate::job_manager::{
     AnalysisProgress, BookHints, DvDiskMode, EnrichOutcome, IdHints, IntegrationMetrics,
