@@ -91,6 +91,27 @@ class PlaybackInfoModelTest {
     }
 
     @Test
+    fun liveTvServerStateReadsTheServersFourPhasesAndNothingElse() {
+        // `session_phase_name` in crates/plurxd/src/live_tv.rs publishes
+        // exactly these four; Apple and the web read them the same way.
+        fun live(state: String?) = rich.copy(kind = SessionKind.LiveTv, sessionStatus = null, liveServerState = state)
+        fun stateLine(state: String?) = buildPlaybackInfo(live(state)).lines()
+            .map { it.second }.filterIsInstance<InfoLine.Pair>().firstOrNull { it.label == "State" }
+        for ((state, word) in listOf("starting" to "Queued", "active" to "Running", "provisional" to "Running", "failed" to "Failed")) {
+            assertEquals(state, word, serverJobState(live(state))?.word)
+            assertEquals(state, word, stateLine(state)?.value)
+        }
+        assertEquals(InfoTone.Ok, serverJobState(live("provisional"))?.tone)
+        assertEquals("Plan not yet confirmed", stateLine("provisional")?.note)
+        assertNull(stateLine("active")?.note)
+        // A word the server never sends draws no row, not a guess.
+        for (state in listOf("tuning", "ready", "stopped", "error", "something-new", "", null)) {
+            assertNull(state, serverJobState(live(state)))
+            assertNull(state, stateLine(state))
+        }
+    }
+
+    @Test
     fun noKindDrawsAFieldOutsideItsAppliesToOrALineWithoutAValue() {
         SessionKind.entries.forEach { kind ->
             val info = buildPlaybackInfo(rich.copy(kind = kind))

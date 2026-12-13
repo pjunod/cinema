@@ -40,7 +40,6 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -269,23 +268,30 @@ class PlaybackInfoTvKeysTest {
     }
 
     @Test
-    fun aTopicOpenedFromALaterRowStepsBothWaysAndComesBackToItsRow() {
+    fun aTopicOpenedFromALaterRowStepsBackToTheRowOfThePageItLeaves() {
         host()
-        // Down to the second topic row, open it, then step out and back.
+        val topics = info.topics.filter { it != InfoPage.Overview }
+        val firstRow = rows.first()
+        val laterRow = rows[1]
+        assertEquals("premise: the first row opens the first topic", topics.first(), firstRow.page)
+        assertTrue("premise: the second row opens a later topic", laterRow.page != firstRow.page)
+        // Down to the second topic row and open it.
         press(Key.DirectionDown)
-        val row = oneFocused("Down on Overview")
+        assertTrue(oneFocused("Down on Overview").startsWith(laterRow.title))
         press(Key.DirectionCenter)
-        val opened = navigator.page
-        assertTrue("Select opened a topic", opened != InfoPage.Overview)
+        assertEquals("Select opened the second row's topic", laterRow.page, navigator.page)
         press(Key.DirectionRight)
         press(Key.DirectionLeft)
-        assertEquals(opened, navigator.page)
+        assertEquals(laterRow.page, navigator.page)
         oneFocused("Right then Left")
-        // Left until Overview: focus is back on a topic row, never nowhere.
+        // Left until Overview. On a television Left reaches Overview only
+        // from the first topic, so focus lands on that page's row (design
+        // §3), not on the row the viewer opened.
         repeat(info.topics.size) { if (navigator.page != InfoPage.Overview) press(Key.DirectionLeft) }
         assertEquals(InfoPage.Overview, navigator.page)
-        oneFocused("back on Overview")
-        assertNotNull(row)
+        val back = oneFocused("back on Overview")
+        assertTrue("focus is on ${firstRow.title}, the row of the page left: $back", back.startsWith(firstRow.title))
+        assertFalse("not the row opened", back.startsWith(laterRow.title))
     }
 
     @Test
