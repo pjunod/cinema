@@ -148,9 +148,8 @@ def run_partition(name: str) -> None:
         targets = workspace.compiled_targets()
         PLAN.write_text(json.dumps({"partition": name, "targets": targets}))
         runner = shlex.join([sys.executable, str(Path(__file__).resolve()), "--target"])
-        command = ["cargo", "test", *workspace.WORKSPACE, "--no-fail-fast"]
         subprocess.run(
-            [*command, "--lib", "--bins", "--tests"],
+            workspace.test_command(),
             cwd=workspace.ROOT,
             env={**env, workspace.RUNNER_VARIABLE: runner},
             check=True,
@@ -160,7 +159,8 @@ def run_partition(name: str) -> None:
         passed = {marker.read_text() for marker in OUTPUT.glob("passed-*")}
         workspace.require(assigned and passed == assigned, "Cargo did not run the complete Rust partition")
         if name == "core":
-            subprocess.run([*command, "--doc"], cwd=workspace.ROOT, env=env, check=True)
+            subprocess.run(["cargo", "test", *workspace.WORKSPACE, "--no-fail-fast", "--doc"],
+                           cwd=workspace.ROOT, env=env, check=True)
             subprocess.run(["make", RESTART_CHECK], cwd=workspace.ROOT, env=env, check=True)
 
     receipt = {**provenance, "partition": name, "inventory": sorted(targets.values()), "passed": sorted(passed)}

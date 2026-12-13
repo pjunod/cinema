@@ -154,6 +154,8 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # second step fails the job on a runner that is not its route's. On both routes the archive
 # command, its filter and the image are unchanged; the build step also prints its time and
 # peak memory. No select, shard, verdict or merge-base step changes.
+# rust-units.yml re-reviewed for #2509: request two days for the shard archive
+# so Forgejo retains it for one full day. Test execution and verdict are unchanged.
 # main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
 # and its comments leave the job (paperwork, scripts/land and main's landing check run the
 # audit now); every compile and test command, image and resource bound is unchanged.
@@ -183,9 +185,11 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # source root to the existing census and media I/O guard inputs.
 # Telemetry adds a receipt publisher and source roots for the same two guards.
 # rust_units.py updates only the playback cache path in a disk floor comment.
+# #2509 extends archive retention to two days to cover Forgejo rounding.
+# The archive command, selected tests, runner bounds and verdict are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
- '.github/workflows/rust-units.yml': 'f229a0ec9ff477e9cde6602ca425422e94600f8dcbed3ab51d63fb3cfc03f438',
+ '.github/workflows/rust-units.yml': '0ca57cfa93cecd8b7e3f4c886ffa5a534f4953a50086eeafcf9fecb01a97017f',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/rust_units.py': '0040b722c3bf2094c87042ac88218c26143aebfd1107d47a1946df62f5f0825e'}

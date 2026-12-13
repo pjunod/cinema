@@ -1776,14 +1776,14 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 ##@ Packaging and containers
 
 # What a build from this tree stamps into the binary. Keep in step with
-# crates/plurxd/build.rs — see docs/RELEASING.md.
+# crates/plurxd-version/build.rs — see docs/RELEASING.md.
 VERSION := $(shell sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
 BUILD_REF := $(shell git describe --tags --always --dirty 2>/dev/null || echo unknown)
 BUILD_SHA := $(shell git rev-parse HEAD 2>/dev/null)
 # The commit's committer time. Image builds pass it as SOURCE_DATE_EPOCH so the
 # binary's built_at stamp and BuildKit's image timestamps are the same on every
-# build of one commit (crates/plurxd/build_support/source_date.rs). `.git` is
-# outside the build context, so the build script cannot read it there itself.
+# build of one commit (crates/plurxd-version/build_support/source_date.rs).
+# The Docker build context excludes `.git`, so the script cannot read it.
 #
 # Empty for a `-dirty` tree: HEAD's time would date a binary that is not HEAD,
 # so the build script falls back to the clock. And `:=`, not `?=`: the image is

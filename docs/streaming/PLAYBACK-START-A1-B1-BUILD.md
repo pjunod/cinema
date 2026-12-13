@@ -1,7 +1,7 @@
 # Playback start — A1/B1 implementation and publication contract
 
 **Status:** accepted implementation contract — owner accepted the mechanism
-2026-11-09; implementation and hardware qualification remain unbuilt. **Executes:** A1 and B1 from
+2026-11-09; partly implemented ([ledger](PLAYBACK-START-STATUS.md)). **Executes:** A1 and B1 from
 [plan revision 3](PLAYBACK-START-PLAN.md), preserving A1-N and the A2 handoff.
 **Written:** 2026-11-09 · **Source baseline:** `30f4343baded7c12a34bd71ba215d1802a0b15f8`.
 **Owner:** Codex/root, chat `01a1c166-b5b2-7033-bd74-77816ba09733`.
