@@ -1016,6 +1016,7 @@ fn vod_status_delivering(
         encoder: "vod",
         tone_map_peak_nits: None,
         tone_map_peak_source: None,
+        tone_mapped: false,
         playlist_shape: "vod",
         producer_state: "held",
         producer_hold: Some("working_set"),

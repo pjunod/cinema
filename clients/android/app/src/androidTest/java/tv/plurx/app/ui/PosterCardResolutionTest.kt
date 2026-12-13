@@ -1,9 +1,14 @@
 package tv.plurx.app.ui
 
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -59,9 +64,18 @@ class PosterCardResolutionTest {
             .fetchSemanticsNode().boundsInRoot
         val watched = compose.onNodeWithTag("poster-watched", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
-        val resolution = compose.onNodeWithTag("poster-resolution-overlay", useUnmergedTree = true)
-            .fetchSemanticsNode().boundsInRoot
+        val resolutionBadge = compose.onNodeWithTag("poster-resolution-overlay", useUnmergedTree = true)
+        val resolution = resolutionBadge.fetchSemanticsNode().boundsInRoot
         assertTrue(watched.right <= resolution.left)
         assertTrue(resolution.right <= artwork.right && watched.left >= artwork.left)
+
+        val textLayouts = mutableListOf<TextLayoutResult>()
+        resolutionBadge.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { getResults ->
+            assertTrue(getResults(textLayouts))
+        }
+        val layout = textLayouts.single()
+        val visibleEnd = layout.getLineEnd(0, visibleEnd = true)
+        assertEquals("1080p", layout.layoutInput.text.text.take(visibleEnd))
+        assertFalse("The resolution label must fit without ellipsis", layout.isLineEllipsized(0))
     }
 }

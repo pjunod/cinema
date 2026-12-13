@@ -445,6 +445,7 @@ impl SourceGrowingBacking {
             encoder: "copy",
             tone_map_peak_nits: None,
             tone_map_peak_source: None,
+            tone_mapped: false,
             playlist_shape: "event",
             producer_state: if complete { "complete" } else { "running" },
             producer_hold: None,

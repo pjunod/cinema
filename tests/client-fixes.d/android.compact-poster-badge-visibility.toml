@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.compact-poster-badge-visibility"
+commits = ["baa2bcb09e676f75513a0fa461009087aba46e4a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "Row(Modifier.fillMaxWidth().padding(badges.inset)) {"
+test = "clients/android/app/src/androidTest/java/tv/plurx/app/ui/PosterCardResolutionTest.kt"
+test_anchor = "fun aSmallTelevisionPosterFitsTheResolutionAndWatchedBadgesSideBySide()"

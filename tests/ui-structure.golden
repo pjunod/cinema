@@ -341,20 +341,25 @@ catalog|analysis@1280x860|dom|div#pxshell.px-shell > aside.px-side|1
 catalog|analysis@1280x860|dom|div#pxshell.px-shell > main#main|1
 catalog|analysis@1280x860|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
 catalog|analysis@1280x860|dom|div.act-ctl > a[text]|1
-catalog|analysis@1280x860|dom|div.act-ctl > button[text]|1
+catalog|analysis@1280x860|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 catalog|analysis@1280x860|dom|div.act-ctl > label[text]|3
+catalog|analysis@1280x860|dom|div.act-ctl > span.muted[text]|1
 catalog|analysis@1280x860|dom|div.act-ctl > span|1
 catalog|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 catalog|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 catalog|analysis@1280x860|dom|div.act-lanehead > h2[text]|1
 catalog|analysis@1280x860|dom|div.act-lanehead > small[text]|1
 catalog|analysis@1280x860|dom|div.act-lanehead > span.sp|1
+catalog|analysis@1280x860|dom|div.act-legend > span[text]|1
+catalog|analysis@1280x860|dom|div.act-pad > div.act-legend|1
 catalog|analysis@1280x860|dom|div.act-pad > div|1
 catalog|analysis@1280x860|dom|div.act-phead > div|1
 catalog|analysis@1280x860|dom|div.act-phead > span.act-live[text]|1
 catalog|analysis@1280x860|dom|div.act-phead > span.sp|1
 catalog|analysis@1280x860|dom|div.act-seg > button[aria-pressed=false text]|5
 catalog|analysis@1280x860|dom|div.act-seg > button[aria-pressed=true text]|1
+catalog|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+catalog|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 catalog|analysis@1280x860|dom|div.act-strip > div|4
 catalog|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|3
 catalog|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -437,22 +442,24 @@ catalog|analysis@1280x860|focus|021|button.idle "Preparing for playback Idle"
 catalog|analysis@1280x860|focus|022|button.idle "Subtitles Idle"
 catalog|analysis@1280x860|focus|023|button.idle "Housekeeping Idle"
 catalog|analysis@1280x860|focus|024|a "measure now"
-catalog|analysis@1280x860|focus|025|button "Resume analysis"
-catalog|analysis@1280x860|focus|026|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-catalog|analysis@1280x860|focus|027|select#act-an-readers "1 2 3 4 6 8"
-catalog|analysis@1280x860|focus|028|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-catalog|analysis@1280x860|focus|029|a "All analysis settings →"
-catalog|analysis@1280x860|focus|030|button "Active 0"
-catalog|analysis@1280x860|focus|031|button "Running 0"
-catalog|analysis@1280x860|focus|032|button "Queued 0"
-catalog|analysis@1280x860|focus|033|button "Blocked 0"
-catalog|analysis@1280x860|focus|034|button "Failed 0"
-catalog|analysis@1280x860|focus|035|button "Finished"
-catalog|analysis@1280x860|focus|036|input "Search work by title, file or job ID"
-catalog|analysis@1280x860|focus|037|select "Requested by"
-catalog|analysis@1280x860|focus|038|button.ghost.sm "Expand all"
-catalog|analysis@1280x860|focus|039|button.ghost.sm "Collapse all"
-catalog|analysis@1280x860|focus|040|<wrap>
+catalog|analysis@1280x860|focus|025|button "Run"
+catalog|analysis@1280x860|focus|026|button "Drain"
+catalog|analysis@1280x860|focus|027|button "Pause"
+catalog|analysis@1280x860|focus|028|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+catalog|analysis@1280x860|focus|029|select#act-an-readers "1 2 3 4 6 8"
+catalog|analysis@1280x860|focus|030|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+catalog|analysis@1280x860|focus|031|a "All analysis settings →"
+catalog|analysis@1280x860|focus|032|button "Active 0"
+catalog|analysis@1280x860|focus|033|button "Running 0"
+catalog|analysis@1280x860|focus|034|button "Queued 0"
+catalog|analysis@1280x860|focus|035|button "Blocked 0"
+catalog|analysis@1280x860|focus|036|button "Failed 0"
+catalog|analysis@1280x860|focus|037|button "Finished"
+catalog|analysis@1280x860|focus|038|input "Search work by title, file or job ID"
+catalog|analysis@1280x860|focus|039|select "Requested by"
+catalog|analysis@1280x860|focus|040|button.ghost.sm "Expand all"
+catalog|analysis@1280x860|focus|041|button.ghost.sm "Collapse all"
+catalog|analysis@1280x860|focus|042|<wrap>
 catalog|analysis@1280x860|req|GET /api/v1/activity/detail|2
 catalog|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
 catalog|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
@@ -463,7 +470,7 @@ catalog|analysis@1280x860|req|GET /api/v1/features|1
 catalog|analysis@1280x860|req|GET /api/v1/me|1
 catalog|analysis@1280x860|req|GET /api/v1/server|1
 catalog|analysis@1280x860|req|GET /api/v1/settings|1
-catalog|analysis@1280x860|req|POST /api/v1/analysis/reconcile|1
+catalog|analysis@1280x860|req|POST /api/v1/analysis/reconcile|2
 catalog|analysis@1280x860|req|POST /api/v1/analysis/reopen|1
 catalog|analysis@390x780|dom|^ > div#app|1
 catalog|analysis@390x780|dom|a > span.px-lbl[text]|6
@@ -515,20 +522,25 @@ catalog|analysis@390x780|dom|div#pxshell.px-shell > aside.px-side|1
 catalog|analysis@390x780|dom|div#pxshell.px-shell > main#main|1
 catalog|analysis@390x780|dom|div#pxshell.px-shell > nav.px-tabs[aria-label=*]|1
 catalog|analysis@390x780|dom|div.act-ctl > a[text]|1
-catalog|analysis@390x780|dom|div.act-ctl > button[text]|1
+catalog|analysis@390x780|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 catalog|analysis@390x780|dom|div.act-ctl > label[text]|3
+catalog|analysis@390x780|dom|div.act-ctl > span.muted[text]|1
 catalog|analysis@390x780|dom|div.act-ctl > span|1
 catalog|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 catalog|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 catalog|analysis@390x780|dom|div.act-lanehead > h2[text]|1
 catalog|analysis@390x780|dom|div.act-lanehead > small[text]|1
 catalog|analysis@390x780|dom|div.act-lanehead > span.sp|1
+catalog|analysis@390x780|dom|div.act-legend > span[text]|1
+catalog|analysis@390x780|dom|div.act-pad > div.act-legend|1
 catalog|analysis@390x780|dom|div.act-pad > div|1
 catalog|analysis@390x780|dom|div.act-phead > div|1
 catalog|analysis@390x780|dom|div.act-phead > span.act-live[text]|1
 catalog|analysis@390x780|dom|div.act-phead > span.sp|1
 catalog|analysis@390x780|dom|div.act-seg > button[aria-pressed=false text]|5
 catalog|analysis@390x780|dom|div.act-seg > button[aria-pressed=true text]|1
+catalog|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+catalog|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 catalog|analysis@390x780|dom|div.act-strip > div|4
 catalog|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|3
 catalog|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -604,29 +616,31 @@ catalog|analysis@390x780|focus|014|button.idle "Preparing for playback Idle"
 catalog|analysis@390x780|focus|015|button.idle "Subtitles Idle"
 catalog|analysis@390x780|focus|016|button.idle "Housekeeping Idle"
 catalog|analysis@390x780|focus|017|a "measure now"
-catalog|analysis@390x780|focus|018|button "Resume analysis"
-catalog|analysis@390x780|focus|019|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-catalog|analysis@390x780|focus|020|select#act-an-readers "1 2 3 4 6 8"
-catalog|analysis@390x780|focus|021|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-catalog|analysis@390x780|focus|022|a "All analysis settings →"
-catalog|analysis@390x780|focus|023|button "Active 0"
-catalog|analysis@390x780|focus|024|button "Running 0"
-catalog|analysis@390x780|focus|025|button "Queued 0"
-catalog|analysis@390x780|focus|026|button "Blocked 0"
-catalog|analysis@390x780|focus|027|button "Failed 0"
-catalog|analysis@390x780|focus|028|button "Finished"
-catalog|analysis@390x780|focus|029|input "Search work by title, file or job ID"
-catalog|analysis@390x780|focus|030|select "Requested by"
-catalog|analysis@390x780|focus|031|button.ghost.sm "Expand all"
-catalog|analysis@390x780|focus|032|button.ghost.sm "Collapse all"
-catalog|analysis@390x780|focus|033|a.px-tab "Home"
-catalog|analysis@390x780|focus|034|a.px-tab "Channels"
-catalog|analysis@390x780|focus|035|a.px-tab "Recordings"
-catalog|analysis@390x780|focus|036|button.px-tab "Libraries"
-catalog|analysis@390x780|focus|037|button.px-tab "Search"
-catalog|analysis@390x780|focus|038|a.px-tab "Shared"
-catalog|analysis@390x780|focus|039|a.px-tab.on "Activity"
-catalog|analysis@390x780|focus|040|<wrap>
+catalog|analysis@390x780|focus|018|button "Run"
+catalog|analysis@390x780|focus|019|button "Drain"
+catalog|analysis@390x780|focus|020|button "Pause"
+catalog|analysis@390x780|focus|021|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+catalog|analysis@390x780|focus|022|select#act-an-readers "1 2 3 4 6 8"
+catalog|analysis@390x780|focus|023|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+catalog|analysis@390x780|focus|024|a "All analysis settings →"
+catalog|analysis@390x780|focus|025|button "Active 0"
+catalog|analysis@390x780|focus|026|button "Running 0"
+catalog|analysis@390x780|focus|027|button "Queued 0"
+catalog|analysis@390x780|focus|028|button "Blocked 0"
+catalog|analysis@390x780|focus|029|button "Failed 0"
+catalog|analysis@390x780|focus|030|button "Finished"
+catalog|analysis@390x780|focus|031|input "Search work by title, file or job ID"
+catalog|analysis@390x780|focus|032|select "Requested by"
+catalog|analysis@390x780|focus|033|button.ghost.sm "Expand all"
+catalog|analysis@390x780|focus|034|button.ghost.sm "Collapse all"
+catalog|analysis@390x780|focus|035|a.px-tab "Home"
+catalog|analysis@390x780|focus|036|a.px-tab "Channels"
+catalog|analysis@390x780|focus|037|a.px-tab "Recordings"
+catalog|analysis@390x780|focus|038|button.px-tab "Libraries"
+catalog|analysis@390x780|focus|039|button.px-tab "Search"
+catalog|analysis@390x780|focus|040|a.px-tab "Shared"
+catalog|analysis@390x780|focus|041|a.px-tab.on "Activity"
+catalog|analysis@390x780|focus|042|<wrap>
 catalog|analysis@390x780|req|GET /api/v1/activity/detail|2
 catalog|analysis@390x780|req|GET /api/v1/analysis/coverage|1
 catalog|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
@@ -637,7 +651,7 @@ catalog|analysis@390x780|req|GET /api/v1/features|1
 catalog|analysis@390x780|req|GET /api/v1/me|1
 catalog|analysis@390x780|req|GET /api/v1/server|1
 catalog|analysis@390x780|req|GET /api/v1/settings|1
-catalog|analysis@390x780|req|POST /api/v1/analysis/reconcile|1
+catalog|analysis@390x780|req|POST /api/v1/analysis/reconcile|2
 catalog|analysis@390x780|req|POST /api/v1/analysis/reopen|1
 catalog|auth@1280x860|dom|^ > div#app|1
 catalog|auth@1280x860|dom|details.connectqr > img|1
@@ -4047,20 +4061,25 @@ classic|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist aria
 classic|analysis@1280x860|dom|div#activity-root > div|1
 classic|analysis@1280x860|dom|div#app > div.layout-frame|1
 classic|analysis@1280x860|dom|div.act-ctl > a[text]|1
-classic|analysis@1280x860|dom|div.act-ctl > button[text]|1
+classic|analysis@1280x860|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 classic|analysis@1280x860|dom|div.act-ctl > label[text]|3
+classic|analysis@1280x860|dom|div.act-ctl > span.muted[text]|1
 classic|analysis@1280x860|dom|div.act-ctl > span|1
 classic|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 classic|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 classic|analysis@1280x860|dom|div.act-lanehead > h2[text]|1
 classic|analysis@1280x860|dom|div.act-lanehead > small[text]|1
 classic|analysis@1280x860|dom|div.act-lanehead > span.sp|1
+classic|analysis@1280x860|dom|div.act-legend > span[text]|1
+classic|analysis@1280x860|dom|div.act-pad > div.act-legend|1
 classic|analysis@1280x860|dom|div.act-pad > div|1
 classic|analysis@1280x860|dom|div.act-phead > div|1
 classic|analysis@1280x860|dom|div.act-phead > span.act-live[text]|1
 classic|analysis@1280x860|dom|div.act-phead > span.sp|1
 classic|analysis@1280x860|dom|div.act-seg > button[aria-pressed=false text]|5
 classic|analysis@1280x860|dom|div.act-seg > button[aria-pressed=true text]|1
+classic|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+classic|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 classic|analysis@1280x860|dom|div.act-strip > div|4
 classic|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|3
 classic|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -4137,22 +4156,24 @@ classic|analysis@1280x860|focus|021|button.idle "Preparing for playback Idle"
 classic|analysis@1280x860|focus|022|button.idle "Subtitles Idle"
 classic|analysis@1280x860|focus|023|button.idle "Housekeeping Idle"
 classic|analysis@1280x860|focus|024|a "measure now"
-classic|analysis@1280x860|focus|025|button "Resume analysis"
-classic|analysis@1280x860|focus|026|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-classic|analysis@1280x860|focus|027|select#act-an-readers "1 2 3 4 6 8"
-classic|analysis@1280x860|focus|028|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-classic|analysis@1280x860|focus|029|a "All analysis settings →"
-classic|analysis@1280x860|focus|030|button "Active 0"
-classic|analysis@1280x860|focus|031|button "Running 0"
-classic|analysis@1280x860|focus|032|button "Queued 0"
-classic|analysis@1280x860|focus|033|button "Blocked 0"
-classic|analysis@1280x860|focus|034|button "Failed 0"
-classic|analysis@1280x860|focus|035|button "Finished"
-classic|analysis@1280x860|focus|036|input "Search work by title, file or job ID"
-classic|analysis@1280x860|focus|037|select "Requested by"
-classic|analysis@1280x860|focus|038|button.ghost.sm "Expand all"
-classic|analysis@1280x860|focus|039|button.ghost.sm "Collapse all"
-classic|analysis@1280x860|focus|040|<wrap>
+classic|analysis@1280x860|focus|025|button "Run"
+classic|analysis@1280x860|focus|026|button "Drain"
+classic|analysis@1280x860|focus|027|button "Pause"
+classic|analysis@1280x860|focus|028|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+classic|analysis@1280x860|focus|029|select#act-an-readers "1 2 3 4 6 8"
+classic|analysis@1280x860|focus|030|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+classic|analysis@1280x860|focus|031|a "All analysis settings →"
+classic|analysis@1280x860|focus|032|button "Active 0"
+classic|analysis@1280x860|focus|033|button "Running 0"
+classic|analysis@1280x860|focus|034|button "Queued 0"
+classic|analysis@1280x860|focus|035|button "Blocked 0"
+classic|analysis@1280x860|focus|036|button "Failed 0"
+classic|analysis@1280x860|focus|037|button "Finished"
+classic|analysis@1280x860|focus|038|input "Search work by title, file or job ID"
+classic|analysis@1280x860|focus|039|select "Requested by"
+classic|analysis@1280x860|focus|040|button.ghost.sm "Expand all"
+classic|analysis@1280x860|focus|041|button.ghost.sm "Collapse all"
+classic|analysis@1280x860|focus|042|<wrap>
 classic|analysis@1280x860|req|GET /api/v1/activity/detail|2
 classic|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
 classic|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
@@ -4163,7 +4184,7 @@ classic|analysis@1280x860|req|GET /api/v1/features|1
 classic|analysis@1280x860|req|GET /api/v1/me|1
 classic|analysis@1280x860|req|GET /api/v1/server|1
 classic|analysis@1280x860|req|GET /api/v1/settings|1
-classic|analysis@1280x860|req|POST /api/v1/analysis/reconcile|1
+classic|analysis@1280x860|req|POST /api/v1/analysis/reconcile|2
 classic|analysis@1280x860|req|POST /api/v1/analysis/reopen|1
 classic|analysis@390x780|dom|^ > div#app|1
 classic|analysis@390x780|dom|button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*] > span.lookword[text]|1
@@ -4197,20 +4218,25 @@ classic|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria-
 classic|analysis@390x780|dom|div#activity-root > div|1
 classic|analysis@390x780|dom|div#app > div.layout-frame|1
 classic|analysis@390x780|dom|div.act-ctl > a[text]|1
-classic|analysis@390x780|dom|div.act-ctl > button[text]|1
+classic|analysis@390x780|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 classic|analysis@390x780|dom|div.act-ctl > label[text]|3
+classic|analysis@390x780|dom|div.act-ctl > span.muted[text]|1
 classic|analysis@390x780|dom|div.act-ctl > span|1
 classic|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 classic|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 classic|analysis@390x780|dom|div.act-lanehead > h2[text]|1
 classic|analysis@390x780|dom|div.act-lanehead > small[text]|1
 classic|analysis@390x780|dom|div.act-lanehead > span.sp|1
+classic|analysis@390x780|dom|div.act-legend > span[text]|1
+classic|analysis@390x780|dom|div.act-pad > div.act-legend|1
 classic|analysis@390x780|dom|div.act-pad > div|1
 classic|analysis@390x780|dom|div.act-phead > div|1
 classic|analysis@390x780|dom|div.act-phead > span.act-live[text]|1
 classic|analysis@390x780|dom|div.act-phead > span.sp|1
 classic|analysis@390x780|dom|div.act-seg > button[aria-pressed=false text]|5
 classic|analysis@390x780|dom|div.act-seg > button[aria-pressed=true text]|1
+classic|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+classic|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 classic|analysis@390x780|dom|div.act-strip > div|4
 classic|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|3
 classic|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -4286,22 +4312,24 @@ classic|analysis@390x780|focus|020|button.idle "Preparing for playback Idle"
 classic|analysis@390x780|focus|021|button.idle "Subtitles Idle"
 classic|analysis@390x780|focus|022|button.idle "Housekeeping Idle"
 classic|analysis@390x780|focus|023|a "measure now"
-classic|analysis@390x780|focus|024|button "Resume analysis"
-classic|analysis@390x780|focus|025|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-classic|analysis@390x780|focus|026|select#act-an-readers "1 2 3 4 6 8"
-classic|analysis@390x780|focus|027|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-classic|analysis@390x780|focus|028|a "All analysis settings →"
-classic|analysis@390x780|focus|029|button "Active 0"
-classic|analysis@390x780|focus|030|button "Running 0"
-classic|analysis@390x780|focus|031|button "Queued 0"
-classic|analysis@390x780|focus|032|button "Blocked 0"
-classic|analysis@390x780|focus|033|button "Failed 0"
-classic|analysis@390x780|focus|034|button "Finished"
-classic|analysis@390x780|focus|035|input "Search work by title, file or job ID"
-classic|analysis@390x780|focus|036|select "Requested by"
-classic|analysis@390x780|focus|037|button.ghost.sm "Expand all"
-classic|analysis@390x780|focus|038|button.ghost.sm "Collapse all"
-classic|analysis@390x780|focus|039|<wrap>
+classic|analysis@390x780|focus|024|button "Run"
+classic|analysis@390x780|focus|025|button "Drain"
+classic|analysis@390x780|focus|026|button "Pause"
+classic|analysis@390x780|focus|027|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+classic|analysis@390x780|focus|028|select#act-an-readers "1 2 3 4 6 8"
+classic|analysis@390x780|focus|029|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+classic|analysis@390x780|focus|030|a "All analysis settings →"
+classic|analysis@390x780|focus|031|button "Active 0"
+classic|analysis@390x780|focus|032|button "Running 0"
+classic|analysis@390x780|focus|033|button "Queued 0"
+classic|analysis@390x780|focus|034|button "Blocked 0"
+classic|analysis@390x780|focus|035|button "Failed 0"
+classic|analysis@390x780|focus|036|button "Finished"
+classic|analysis@390x780|focus|037|input "Search work by title, file or job ID"
+classic|analysis@390x780|focus|038|select "Requested by"
+classic|analysis@390x780|focus|039|button.ghost.sm "Expand all"
+classic|analysis@390x780|focus|040|button.ghost.sm "Collapse all"
+classic|analysis@390x780|focus|041|<wrap>
 classic|analysis@390x780|req|GET /api/v1/activity/detail|2
 classic|analysis@390x780|req|GET /api/v1/analysis/coverage|1
 classic|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
@@ -4312,7 +4340,7 @@ classic|analysis@390x780|req|GET /api/v1/features|1
 classic|analysis@390x780|req|GET /api/v1/me|1
 classic|analysis@390x780|req|GET /api/v1/server|1
 classic|analysis@390x780|req|GET /api/v1/settings|1
-classic|analysis@390x780|req|POST /api/v1/analysis/reconcile|1
+classic|analysis@390x780|req|POST /api/v1/analysis/reconcile|2
 classic|analysis@390x780|req|POST /api/v1/analysis/reopen|1
 classic|auth@1280x860|dom|^ > div#app|1
 classic|auth@1280x860|dom|details.connectqr > img|1
@@ -7332,20 +7360,25 @@ marquee|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist aria
 marquee|analysis@1280x860|dom|div#activity-root > div|1
 marquee|analysis@1280x860|dom|div#app > div.mq-shell|1
 marquee|analysis@1280x860|dom|div.act-ctl > a[text]|1
-marquee|analysis@1280x860|dom|div.act-ctl > button[text]|1
+marquee|analysis@1280x860|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 marquee|analysis@1280x860|dom|div.act-ctl > label[text]|3
+marquee|analysis@1280x860|dom|div.act-ctl > span.muted[text]|1
 marquee|analysis@1280x860|dom|div.act-ctl > span|1
 marquee|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 marquee|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 marquee|analysis@1280x860|dom|div.act-lanehead > h2[text]|1
 marquee|analysis@1280x860|dom|div.act-lanehead > small[text]|1
 marquee|analysis@1280x860|dom|div.act-lanehead > span.sp|1
+marquee|analysis@1280x860|dom|div.act-legend > span[text]|1
+marquee|analysis@1280x860|dom|div.act-pad > div.act-legend|1
 marquee|analysis@1280x860|dom|div.act-pad > div|1
 marquee|analysis@1280x860|dom|div.act-phead > div|1
 marquee|analysis@1280x860|dom|div.act-phead > span.act-live[text]|1
 marquee|analysis@1280x860|dom|div.act-phead > span.sp|1
 marquee|analysis@1280x860|dom|div.act-seg > button[aria-pressed=false text]|5
 marquee|analysis@1280x860|dom|div.act-seg > button[aria-pressed=true text]|1
+marquee|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+marquee|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 marquee|analysis@1280x860|dom|div.act-strip > div|4
 marquee|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|3
 marquee|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -7440,22 +7473,24 @@ marquee|analysis@1280x860|focus|022|button.idle "Preparing for playback Idle"
 marquee|analysis@1280x860|focus|023|button.idle "Subtitles Idle"
 marquee|analysis@1280x860|focus|024|button.idle "Housekeeping Idle"
 marquee|analysis@1280x860|focus|025|a "measure now"
-marquee|analysis@1280x860|focus|026|button "Resume analysis"
-marquee|analysis@1280x860|focus|027|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-marquee|analysis@1280x860|focus|028|select#act-an-readers "1 2 3 4 6 8"
-marquee|analysis@1280x860|focus|029|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-marquee|analysis@1280x860|focus|030|a "All analysis settings →"
-marquee|analysis@1280x860|focus|031|button "Active 0"
-marquee|analysis@1280x860|focus|032|button "Running 0"
-marquee|analysis@1280x860|focus|033|button "Queued 0"
-marquee|analysis@1280x860|focus|034|button "Blocked 0"
-marquee|analysis@1280x860|focus|035|button "Failed 0"
-marquee|analysis@1280x860|focus|036|button "Finished"
-marquee|analysis@1280x860|focus|037|input "Search work by title, file or job ID"
-marquee|analysis@1280x860|focus|038|select "Requested by"
-marquee|analysis@1280x860|focus|039|button.ghost.sm "Expand all"
-marquee|analysis@1280x860|focus|040|button.ghost.sm "Collapse all"
-marquee|analysis@1280x860|focus|041|<wrap>
+marquee|analysis@1280x860|focus|026|button "Run"
+marquee|analysis@1280x860|focus|027|button "Drain"
+marquee|analysis@1280x860|focus|028|button "Pause"
+marquee|analysis@1280x860|focus|029|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+marquee|analysis@1280x860|focus|030|select#act-an-readers "1 2 3 4 6 8"
+marquee|analysis@1280x860|focus|031|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+marquee|analysis@1280x860|focus|032|a "All analysis settings →"
+marquee|analysis@1280x860|focus|033|button "Active 0"
+marquee|analysis@1280x860|focus|034|button "Running 0"
+marquee|analysis@1280x860|focus|035|button "Queued 0"
+marquee|analysis@1280x860|focus|036|button "Blocked 0"
+marquee|analysis@1280x860|focus|037|button "Failed 0"
+marquee|analysis@1280x860|focus|038|button "Finished"
+marquee|analysis@1280x860|focus|039|input "Search work by title, file or job ID"
+marquee|analysis@1280x860|focus|040|select "Requested by"
+marquee|analysis@1280x860|focus|041|button.ghost.sm "Expand all"
+marquee|analysis@1280x860|focus|042|button.ghost.sm "Collapse all"
+marquee|analysis@1280x860|focus|043|<wrap>
 marquee|analysis@1280x860|req|GET /api/v1/activity/detail|2
 marquee|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
 marquee|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
@@ -7466,7 +7501,7 @@ marquee|analysis@1280x860|req|GET /api/v1/features|1
 marquee|analysis@1280x860|req|GET /api/v1/me|1
 marquee|analysis@1280x860|req|GET /api/v1/server|1
 marquee|analysis@1280x860|req|GET /api/v1/settings|1
-marquee|analysis@1280x860|req|POST /api/v1/analysis/reconcile|1
+marquee|analysis@1280x860|req|POST /api/v1/analysis/reconcile|2
 marquee|analysis@1280x860|req|POST /api/v1/analysis/reopen|1
 marquee|analysis@390x780|dom|^ > div#app|1
 marquee|analysis@390x780|dom|a.mq-bar-item.mq-link > span.mq-label[text]|2
@@ -7520,20 +7555,25 @@ marquee|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria-
 marquee|analysis@390x780|dom|div#activity-root > div|1
 marquee|analysis@390x780|dom|div#app > div.mq-shell|1
 marquee|analysis@390x780|dom|div.act-ctl > a[text]|1
-marquee|analysis@390x780|dom|div.act-ctl > button[text]|1
+marquee|analysis@390x780|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 marquee|analysis@390x780|dom|div.act-ctl > label[text]|3
+marquee|analysis@390x780|dom|div.act-ctl > span.muted[text]|1
 marquee|analysis@390x780|dom|div.act-ctl > span|1
 marquee|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 marquee|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 marquee|analysis@390x780|dom|div.act-lanehead > h2[text]|1
 marquee|analysis@390x780|dom|div.act-lanehead > small[text]|1
 marquee|analysis@390x780|dom|div.act-lanehead > span.sp|1
+marquee|analysis@390x780|dom|div.act-legend > span[text]|1
+marquee|analysis@390x780|dom|div.act-pad > div.act-legend|1
 marquee|analysis@390x780|dom|div.act-pad > div|1
 marquee|analysis@390x780|dom|div.act-phead > div|1
 marquee|analysis@390x780|dom|div.act-phead > span.act-live[text]|1
 marquee|analysis@390x780|dom|div.act-phead > span.sp|1
 marquee|analysis@390x780|dom|div.act-seg > button[aria-pressed=false text]|5
 marquee|analysis@390x780|dom|div.act-seg > button[aria-pressed=true text]|1
+marquee|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+marquee|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 marquee|analysis@390x780|dom|div.act-strip > div|4
 marquee|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|3
 marquee|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -7618,26 +7658,28 @@ marquee|analysis@390x780|focus|012|button.idle "Preparing for playback Idle"
 marquee|analysis@390x780|focus|013|button.idle "Subtitles Idle"
 marquee|analysis@390x780|focus|014|button.idle "Housekeeping Idle"
 marquee|analysis@390x780|focus|015|a "measure now"
-marquee|analysis@390x780|focus|016|button "Resume analysis"
-marquee|analysis@390x780|focus|017|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-marquee|analysis@390x780|focus|018|select#act-an-readers "1 2 3 4 6 8"
-marquee|analysis@390x780|focus|019|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-marquee|analysis@390x780|focus|020|a "All analysis settings →"
-marquee|analysis@390x780|focus|021|button "Active 0"
-marquee|analysis@390x780|focus|022|button "Running 0"
-marquee|analysis@390x780|focus|023|button "Queued 0"
-marquee|analysis@390x780|focus|024|button "Blocked 0"
-marquee|analysis@390x780|focus|025|button "Failed 0"
-marquee|analysis@390x780|focus|026|button "Finished"
-marquee|analysis@390x780|focus|027|input "Search work by title, file or job ID"
-marquee|analysis@390x780|focus|028|select "Requested by"
-marquee|analysis@390x780|focus|029|button.ghost.sm "Expand all"
-marquee|analysis@390x780|focus|030|button.ghost.sm "Collapse all"
-marquee|analysis@390x780|focus|031|a.mq-link.mq-bar-item "Home"
-marquee|analysis@390x780|focus|032|button.mq-link.mq-bar-item "Libraries"
-marquee|analysis@390x780|focus|033|a.mq-link.mq-bar-item "Live TV"
-marquee|analysis@390x780|focus|034|button.mq-link.mq-bar-item "Search"
-marquee|analysis@390x780|focus|035|<wrap>
+marquee|analysis@390x780|focus|016|button "Run"
+marquee|analysis@390x780|focus|017|button "Drain"
+marquee|analysis@390x780|focus|018|button "Pause"
+marquee|analysis@390x780|focus|019|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+marquee|analysis@390x780|focus|020|select#act-an-readers "1 2 3 4 6 8"
+marquee|analysis@390x780|focus|021|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+marquee|analysis@390x780|focus|022|a "All analysis settings →"
+marquee|analysis@390x780|focus|023|button "Active 0"
+marquee|analysis@390x780|focus|024|button "Running 0"
+marquee|analysis@390x780|focus|025|button "Queued 0"
+marquee|analysis@390x780|focus|026|button "Blocked 0"
+marquee|analysis@390x780|focus|027|button "Failed 0"
+marquee|analysis@390x780|focus|028|button "Finished"
+marquee|analysis@390x780|focus|029|input "Search work by title, file or job ID"
+marquee|analysis@390x780|focus|030|select "Requested by"
+marquee|analysis@390x780|focus|031|button.ghost.sm "Expand all"
+marquee|analysis@390x780|focus|032|button.ghost.sm "Collapse all"
+marquee|analysis@390x780|focus|033|a.mq-link.mq-bar-item "Home"
+marquee|analysis@390x780|focus|034|button.mq-link.mq-bar-item "Libraries"
+marquee|analysis@390x780|focus|035|a.mq-link.mq-bar-item "Live TV"
+marquee|analysis@390x780|focus|036|button.mq-link.mq-bar-item "Search"
+marquee|analysis@390x780|focus|037|<wrap>
 marquee|analysis@390x780|req|GET /api/v1/activity/detail|2
 marquee|analysis@390x780|req|GET /api/v1/analysis/coverage|1
 marquee|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
@@ -7648,7 +7690,7 @@ marquee|analysis@390x780|req|GET /api/v1/features|1
 marquee|analysis@390x780|req|GET /api/v1/me|1
 marquee|analysis@390x780|req|GET /api/v1/server|1
 marquee|analysis@390x780|req|GET /api/v1/settings|1
-marquee|analysis@390x780|req|POST /api/v1/analysis/reconcile|1
+marquee|analysis@390x780|req|POST /api/v1/analysis/reconcile|2
 marquee|analysis@390x780|req|POST /api/v1/analysis/reopen|1
 marquee|auth@1280x860|dom|^ > div#app|1
 marquee|auth@1280x860|dom|details.connectqr > img|1
@@ -11442,20 +11484,25 @@ meridian|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist ari
 meridian|analysis@1280x860|dom|div#activity-root > div|1
 meridian|analysis@1280x860|dom|div#app > div.md-shell|1
 meridian|analysis@1280x860|dom|div.act-ctl > a[text]|1
-meridian|analysis@1280x860|dom|div.act-ctl > button[text]|1
+meridian|analysis@1280x860|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 meridian|analysis@1280x860|dom|div.act-ctl > label[text]|3
+meridian|analysis@1280x860|dom|div.act-ctl > span.muted[text]|1
 meridian|analysis@1280x860|dom|div.act-ctl > span|1
 meridian|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 meridian|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 meridian|analysis@1280x860|dom|div.act-lanehead > h2[text]|1
 meridian|analysis@1280x860|dom|div.act-lanehead > small[text]|1
 meridian|analysis@1280x860|dom|div.act-lanehead > span.sp|1
+meridian|analysis@1280x860|dom|div.act-legend > span[text]|1
+meridian|analysis@1280x860|dom|div.act-pad > div.act-legend|1
 meridian|analysis@1280x860|dom|div.act-pad > div|1
 meridian|analysis@1280x860|dom|div.act-phead > div|1
 meridian|analysis@1280x860|dom|div.act-phead > span.act-live[text]|1
 meridian|analysis@1280x860|dom|div.act-phead > span.sp|1
 meridian|analysis@1280x860|dom|div.act-seg > button[aria-pressed=false text]|5
 meridian|analysis@1280x860|dom|div.act-seg > button[aria-pressed=true text]|1
+meridian|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+meridian|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 meridian|analysis@1280x860|dom|div.act-strip > div|4
 meridian|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|3
 meridian|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -11540,22 +11587,24 @@ meridian|analysis@1280x860|focus|022|button.idle "Preparing for playback Idle"
 meridian|analysis@1280x860|focus|023|button.idle "Subtitles Idle"
 meridian|analysis@1280x860|focus|024|button.idle "Housekeeping Idle"
 meridian|analysis@1280x860|focus|025|a "measure now"
-meridian|analysis@1280x860|focus|026|button "Resume analysis"
-meridian|analysis@1280x860|focus|027|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-meridian|analysis@1280x860|focus|028|select#act-an-readers "1 2 3 4 6 8"
-meridian|analysis@1280x860|focus|029|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-meridian|analysis@1280x860|focus|030|a "All analysis settings →"
-meridian|analysis@1280x860|focus|031|button "Active 0"
-meridian|analysis@1280x860|focus|032|button "Running 0"
-meridian|analysis@1280x860|focus|033|button "Queued 0"
-meridian|analysis@1280x860|focus|034|button "Blocked 0"
-meridian|analysis@1280x860|focus|035|button "Failed 0"
-meridian|analysis@1280x860|focus|036|button "Finished"
-meridian|analysis@1280x860|focus|037|input "Search work by title, file or job ID"
-meridian|analysis@1280x860|focus|038|select "Requested by"
-meridian|analysis@1280x860|focus|039|button.ghost.sm "Expand all"
-meridian|analysis@1280x860|focus|040|button.ghost.sm "Collapse all"
-meridian|analysis@1280x860|focus|041|<wrap>
+meridian|analysis@1280x860|focus|026|button "Run"
+meridian|analysis@1280x860|focus|027|button "Drain"
+meridian|analysis@1280x860|focus|028|button "Pause"
+meridian|analysis@1280x860|focus|029|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+meridian|analysis@1280x860|focus|030|select#act-an-readers "1 2 3 4 6 8"
+meridian|analysis@1280x860|focus|031|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+meridian|analysis@1280x860|focus|032|a "All analysis settings →"
+meridian|analysis@1280x860|focus|033|button "Active 0"
+meridian|analysis@1280x860|focus|034|button "Running 0"
+meridian|analysis@1280x860|focus|035|button "Queued 0"
+meridian|analysis@1280x860|focus|036|button "Blocked 0"
+meridian|analysis@1280x860|focus|037|button "Failed 0"
+meridian|analysis@1280x860|focus|038|button "Finished"
+meridian|analysis@1280x860|focus|039|input "Search work by title, file or job ID"
+meridian|analysis@1280x860|focus|040|select "Requested by"
+meridian|analysis@1280x860|focus|041|button.ghost.sm "Expand all"
+meridian|analysis@1280x860|focus|042|button.ghost.sm "Collapse all"
+meridian|analysis@1280x860|focus|043|<wrap>
 meridian|analysis@1280x860|req|GET /api/v1/activity/detail|2
 meridian|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
 meridian|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
@@ -11566,7 +11615,7 @@ meridian|analysis@1280x860|req|GET /api/v1/features|1
 meridian|analysis@1280x860|req|GET /api/v1/me|1
 meridian|analysis@1280x860|req|GET /api/v1/server|1
 meridian|analysis@1280x860|req|GET /api/v1/settings|1
-meridian|analysis@1280x860|req|POST /api/v1/analysis/reconcile|1
+meridian|analysis@1280x860|req|POST /api/v1/analysis/reconcile|2
 meridian|analysis@1280x860|req|POST /api/v1/analysis/reopen|1
 meridian|analysis@390x780|dom|^ > div#app|1
 meridian|analysis@390x780|dom|a > span.md-label[text]|3
@@ -11606,20 +11655,25 @@ meridian|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria
 meridian|analysis@390x780|dom|div#activity-root > div|1
 meridian|analysis@390x780|dom|div#app > div.md-shell|1
 meridian|analysis@390x780|dom|div.act-ctl > a[text]|1
-meridian|analysis@390x780|dom|div.act-ctl > button[text]|1
+meridian|analysis@390x780|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 meridian|analysis@390x780|dom|div.act-ctl > label[text]|3
+meridian|analysis@390x780|dom|div.act-ctl > span.muted[text]|1
 meridian|analysis@390x780|dom|div.act-ctl > span|1
 meridian|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 meridian|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 meridian|analysis@390x780|dom|div.act-lanehead > h2[text]|1
 meridian|analysis@390x780|dom|div.act-lanehead > small[text]|1
 meridian|analysis@390x780|dom|div.act-lanehead > span.sp|1
+meridian|analysis@390x780|dom|div.act-legend > span[text]|1
+meridian|analysis@390x780|dom|div.act-pad > div.act-legend|1
 meridian|analysis@390x780|dom|div.act-pad > div|1
 meridian|analysis@390x780|dom|div.act-phead > div|1
 meridian|analysis@390x780|dom|div.act-phead > span.act-live[text]|1
 meridian|analysis@390x780|dom|div.act-phead > span.sp|1
 meridian|analysis@390x780|dom|div.act-seg > button[aria-pressed=false text]|5
 meridian|analysis@390x780|dom|div.act-seg > button[aria-pressed=true text]|1
+meridian|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+meridian|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 meridian|analysis@390x780|dom|div.act-strip > div|4
 meridian|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|3
 meridian|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -11694,26 +11748,28 @@ meridian|analysis@390x780|focus|012|button.idle "Preparing for playback Idle"
 meridian|analysis@390x780|focus|013|button.idle "Subtitles Idle"
 meridian|analysis@390x780|focus|014|button.idle "Housekeeping Idle"
 meridian|analysis@390x780|focus|015|a "measure now"
-meridian|analysis@390x780|focus|016|button "Resume analysis"
-meridian|analysis@390x780|focus|017|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-meridian|analysis@390x780|focus|018|select#act-an-readers "1 2 3 4 6 8"
-meridian|analysis@390x780|focus|019|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-meridian|analysis@390x780|focus|020|a "All analysis settings →"
-meridian|analysis@390x780|focus|021|button "Active 0"
-meridian|analysis@390x780|focus|022|button "Running 0"
-meridian|analysis@390x780|focus|023|button "Queued 0"
-meridian|analysis@390x780|focus|024|button "Blocked 0"
-meridian|analysis@390x780|focus|025|button "Failed 0"
-meridian|analysis@390x780|focus|026|button "Finished"
-meridian|analysis@390x780|focus|027|input "Search work by title, file or job ID"
-meridian|analysis@390x780|focus|028|select "Requested by"
-meridian|analysis@390x780|focus|029|button.ghost.sm "Expand all"
-meridian|analysis@390x780|focus|030|button.ghost.sm "Collapse all"
-meridian|analysis@390x780|focus|031|a "Home"
-meridian|analysis@390x780|focus|032|button.ghost "Libraries"
-meridian|analysis@390x780|focus|033|button.ghost "Search"
-meridian|analysis@390x780|focus|034|button.ghost "More"
-meridian|analysis@390x780|focus|035|<wrap>
+meridian|analysis@390x780|focus|016|button "Run"
+meridian|analysis@390x780|focus|017|button "Drain"
+meridian|analysis@390x780|focus|018|button "Pause"
+meridian|analysis@390x780|focus|019|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+meridian|analysis@390x780|focus|020|select#act-an-readers "1 2 3 4 6 8"
+meridian|analysis@390x780|focus|021|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+meridian|analysis@390x780|focus|022|a "All analysis settings →"
+meridian|analysis@390x780|focus|023|button "Active 0"
+meridian|analysis@390x780|focus|024|button "Running 0"
+meridian|analysis@390x780|focus|025|button "Queued 0"
+meridian|analysis@390x780|focus|026|button "Blocked 0"
+meridian|analysis@390x780|focus|027|button "Failed 0"
+meridian|analysis@390x780|focus|028|button "Finished"
+meridian|analysis@390x780|focus|029|input "Search work by title, file or job ID"
+meridian|analysis@390x780|focus|030|select "Requested by"
+meridian|analysis@390x780|focus|031|button.ghost.sm "Expand all"
+meridian|analysis@390x780|focus|032|button.ghost.sm "Collapse all"
+meridian|analysis@390x780|focus|033|a "Home"
+meridian|analysis@390x780|focus|034|button.ghost "Libraries"
+meridian|analysis@390x780|focus|035|button.ghost "Search"
+meridian|analysis@390x780|focus|036|button.ghost "More"
+meridian|analysis@390x780|focus|037|<wrap>
 meridian|analysis@390x780|req|GET /api/v1/activity/detail|2
 meridian|analysis@390x780|req|GET /api/v1/analysis/coverage|1
 meridian|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
@@ -11724,7 +11780,7 @@ meridian|analysis@390x780|req|GET /api/v1/features|1
 meridian|analysis@390x780|req|GET /api/v1/me|1
 meridian|analysis@390x780|req|GET /api/v1/server|1
 meridian|analysis@390x780|req|GET /api/v1/settings|1
-meridian|analysis@390x780|req|POST /api/v1/analysis/reconcile|1
+meridian|analysis@390x780|req|POST /api/v1/analysis/reconcile|2
 meridian|analysis@390x780|req|POST /api/v1/analysis/reopen|1
 meridian|auth@1280x860|dom|^ > div#app|1
 meridian|auth@1280x860|dom|details.connectqr > img|1
@@ -15003,20 +15059,25 @@ theater|analysis@1280x860|dom|div#activity-root > div.act-tabs[role=tablist aria
 theater|analysis@1280x860|dom|div#activity-root > div|1
 theater|analysis@1280x860|dom|div#app > div.layout-frame|1
 theater|analysis@1280x860|dom|div.act-ctl > a[text]|1
-theater|analysis@1280x860|dom|div.act-ctl > button[text]|1
+theater|analysis@1280x860|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 theater|analysis@1280x860|dom|div.act-ctl > label[text]|3
+theater|analysis@1280x860|dom|div.act-ctl > span.muted[text]|1
 theater|analysis@1280x860|dom|div.act-ctl > span|1
 theater|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 theater|analysis@1280x860|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 theater|analysis@1280x860|dom|div.act-lanehead > h2[text]|1
 theater|analysis@1280x860|dom|div.act-lanehead > small[text]|1
 theater|analysis@1280x860|dom|div.act-lanehead > span.sp|1
+theater|analysis@1280x860|dom|div.act-legend > span[text]|1
+theater|analysis@1280x860|dom|div.act-pad > div.act-legend|1
 theater|analysis@1280x860|dom|div.act-pad > div|1
 theater|analysis@1280x860|dom|div.act-phead > div|1
 theater|analysis@1280x860|dom|div.act-phead > span.act-live[text]|1
 theater|analysis@1280x860|dom|div.act-phead > span.sp|1
 theater|analysis@1280x860|dom|div.act-seg > button[aria-pressed=false text]|5
 theater|analysis@1280x860|dom|div.act-seg > button[aria-pressed=true text]|1
+theater|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+theater|analysis@1280x860|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 theater|analysis@1280x860|dom|div.act-strip > div|4
 theater|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|3
 theater|analysis@1280x860|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -15098,22 +15159,24 @@ theater|analysis@1280x860|focus|021|button.idle "Preparing for playback Idle"
 theater|analysis@1280x860|focus|022|button.idle "Subtitles Idle"
 theater|analysis@1280x860|focus|023|button.idle "Housekeeping Idle"
 theater|analysis@1280x860|focus|024|a "measure now"
-theater|analysis@1280x860|focus|025|button "Resume analysis"
-theater|analysis@1280x860|focus|026|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-theater|analysis@1280x860|focus|027|select#act-an-readers "1 2 3 4 6 8"
-theater|analysis@1280x860|focus|028|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-theater|analysis@1280x860|focus|029|a "All analysis settings →"
-theater|analysis@1280x860|focus|030|button "Active 0"
-theater|analysis@1280x860|focus|031|button "Running 0"
-theater|analysis@1280x860|focus|032|button "Queued 0"
-theater|analysis@1280x860|focus|033|button "Blocked 0"
-theater|analysis@1280x860|focus|034|button "Failed 0"
-theater|analysis@1280x860|focus|035|button "Finished"
-theater|analysis@1280x860|focus|036|input "Search work by title, file or job ID"
-theater|analysis@1280x860|focus|037|select "Requested by"
-theater|analysis@1280x860|focus|038|button.ghost.sm "Expand all"
-theater|analysis@1280x860|focus|039|button.ghost.sm "Collapse all"
-theater|analysis@1280x860|focus|040|<wrap>
+theater|analysis@1280x860|focus|025|button "Run"
+theater|analysis@1280x860|focus|026|button "Drain"
+theater|analysis@1280x860|focus|027|button "Pause"
+theater|analysis@1280x860|focus|028|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+theater|analysis@1280x860|focus|029|select#act-an-readers "1 2 3 4 6 8"
+theater|analysis@1280x860|focus|030|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+theater|analysis@1280x860|focus|031|a "All analysis settings →"
+theater|analysis@1280x860|focus|032|button "Active 0"
+theater|analysis@1280x860|focus|033|button "Running 0"
+theater|analysis@1280x860|focus|034|button "Queued 0"
+theater|analysis@1280x860|focus|035|button "Blocked 0"
+theater|analysis@1280x860|focus|036|button "Failed 0"
+theater|analysis@1280x860|focus|037|button "Finished"
+theater|analysis@1280x860|focus|038|input "Search work by title, file or job ID"
+theater|analysis@1280x860|focus|039|select "Requested by"
+theater|analysis@1280x860|focus|040|button.ghost.sm "Expand all"
+theater|analysis@1280x860|focus|041|button.ghost.sm "Collapse all"
+theater|analysis@1280x860|focus|042|<wrap>
 theater|analysis@1280x860|req|GET /api/v1/activity/detail|2
 theater|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
 theater|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
@@ -15124,7 +15187,7 @@ theater|analysis@1280x860|req|GET /api/v1/features|1
 theater|analysis@1280x860|req|GET /api/v1/me|1
 theater|analysis@1280x860|req|GET /api/v1/server|1
 theater|analysis@1280x860|req|GET /api/v1/settings|1
-theater|analysis@1280x860|req|POST /api/v1/analysis/reconcile|1
+theater|analysis@1280x860|req|POST /api/v1/analysis/reconcile|2
 theater|analysis@1280x860|req|POST /api/v1/analysis/reopen|1
 theater|analysis@390x780|dom|^ > div#app|1
 theater|analysis@390x780|dom|button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*] > span.lookword[text]|1
@@ -15154,20 +15217,25 @@ theater|analysis@390x780|dom|div#activity-root > div.act-tabs[role=tablist aria-
 theater|analysis@390x780|dom|div#activity-root > div|1
 theater|analysis@390x780|dom|div#app > div.layout-frame|1
 theater|analysis@390x780|dom|div.act-ctl > a[text]|1
-theater|analysis@390x780|dom|div.act-ctl > button[text]|1
+theater|analysis@390x780|dom|div.act-ctl > div.act-seg[role=group aria-label=*]|1
 theater|analysis@390x780|dom|div.act-ctl > label[text]|3
+theater|analysis@390x780|dom|div.act-ctl > span.muted[text]|1
 theater|analysis@390x780|dom|div.act-ctl > span|1
 theater|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=false]|6
 theater|analysis@390x780|dom|div.act-gbar[role=tablist aria-label=*] > button.idle[role=tab aria-selected=true]|1
 theater|analysis@390x780|dom|div.act-lanehead > h2[text]|1
 theater|analysis@390x780|dom|div.act-lanehead > small[text]|1
 theater|analysis@390x780|dom|div.act-lanehead > span.sp|1
+theater|analysis@390x780|dom|div.act-legend > span[text]|1
+theater|analysis@390x780|dom|div.act-pad > div.act-legend|1
 theater|analysis@390x780|dom|div.act-pad > div|1
 theater|analysis@390x780|dom|div.act-phead > div|1
 theater|analysis@390x780|dom|div.act-phead > span.act-live[text]|1
 theater|analysis@390x780|dom|div.act-phead > span.sp|1
 theater|analysis@390x780|dom|div.act-seg > button[aria-pressed=false text]|5
 theater|analysis@390x780|dom|div.act-seg > button[aria-pressed=true text]|1
+theater|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=false text]|2
+theater|analysis@390x780|dom|div.act-seg[role=group aria-label=*] > button[aria-pressed=true text]|1
 theater|analysis@390x780|dom|div.act-strip > div|4
 theater|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=false text]|3
 theater|analysis@390x780|dom|div.act-tabs[role=tablist aria-label=*] > button[role=tab aria-selected=true text]|1
@@ -15242,29 +15310,31 @@ theater|analysis@390x780|focus|014|button.idle "Preparing for playback Idle"
 theater|analysis@390x780|focus|015|button.idle "Subtitles Idle"
 theater|analysis@390x780|focus|016|button.idle "Housekeeping Idle"
 theater|analysis@390x780|focus|017|a "measure now"
-theater|analysis@390x780|focus|018|button "Resume analysis"
-theater|analysis@390x780|focus|019|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
-theater|analysis@390x780|focus|020|select#act-an-readers "1 2 3 4 6 8"
-theater|analysis@390x780|focus|021|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
-theater|analysis@390x780|focus|022|a "All analysis settings →"
-theater|analysis@390x780|focus|023|button "Active 0"
-theater|analysis@390x780|focus|024|button "Running 0"
-theater|analysis@390x780|focus|025|button "Queued 0"
-theater|analysis@390x780|focus|026|button "Blocked 0"
-theater|analysis@390x780|focus|027|button "Failed 0"
-theater|analysis@390x780|focus|028|button "Finished"
-theater|analysis@390x780|focus|029|input "Search work by title, file or job ID"
-theater|analysis@390x780|focus|030|select "Requested by"
-theater|analysis@390x780|focus|031|button.ghost.sm "Expand all"
-theater|analysis@390x780|focus|032|button.ghost.sm "Collapse all"
-theater|analysis@390x780|focus|033|a "Home"
-theater|analysis@390x780|focus|034|a "Shared libraries"
-theater|analysis@390x780|focus|035|a "Live TV"
-theater|analysis@390x780|focus|036|a "Recordings"
-theater|analysis@390x780|focus|037|a "Library channels"
-theater|analysis@390x780|focus|038|a.on "Activity"
-theater|analysis@390x780|focus|039|a "Settings"
-theater|analysis@390x780|focus|040|<wrap>
+theater|analysis@390x780|focus|018|button "Run"
+theater|analysis@390x780|focus|019|button "Drain"
+theater|analysis@390x780|focus|020|button "Pause"
+theater|analysis@390x780|focus|021|select#act-an-every "Every 15 min Hourly Every 6 h Daily"
+theater|analysis@390x780|focus|022|select#act-an-readers "1 2 3 4 6 8"
+theater|analysis@390x780|focus|023|select#act-an-tries "3 tries 5 tries 10 tries 20 tries"
+theater|analysis@390x780|focus|024|a "All analysis settings →"
+theater|analysis@390x780|focus|025|button "Active 0"
+theater|analysis@390x780|focus|026|button "Running 0"
+theater|analysis@390x780|focus|027|button "Queued 0"
+theater|analysis@390x780|focus|028|button "Blocked 0"
+theater|analysis@390x780|focus|029|button "Failed 0"
+theater|analysis@390x780|focus|030|button "Finished"
+theater|analysis@390x780|focus|031|input "Search work by title, file or job ID"
+theater|analysis@390x780|focus|032|select "Requested by"
+theater|analysis@390x780|focus|033|button.ghost.sm "Expand all"
+theater|analysis@390x780|focus|034|button.ghost.sm "Collapse all"
+theater|analysis@390x780|focus|035|a "Home"
+theater|analysis@390x780|focus|036|a "Shared libraries"
+theater|analysis@390x780|focus|037|a "Live TV"
+theater|analysis@390x780|focus|038|a "Recordings"
+theater|analysis@390x780|focus|039|a "Library channels"
+theater|analysis@390x780|focus|040|a.on "Activity"
+theater|analysis@390x780|focus|041|a "Settings"
+theater|analysis@390x780|focus|042|<wrap>
 theater|analysis@390x780|req|GET /api/v1/activity/detail|2
 theater|analysis@390x780|req|GET /api/v1/analysis/coverage|1
 theater|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
@@ -15275,7 +15345,7 @@ theater|analysis@390x780|req|GET /api/v1/features|1
 theater|analysis@390x780|req|GET /api/v1/me|1
 theater|analysis@390x780|req|GET /api/v1/server|1
 theater|analysis@390x780|req|GET /api/v1/settings|1
-theater|analysis@390x780|req|POST /api/v1/analysis/reconcile|1
+theater|analysis@390x780|req|POST /api/v1/analysis/reconcile|2
 theater|analysis@390x780|req|POST /api/v1/analysis/reopen|1
 theater|auth@1280x860|dom|^ > div#app|1
 theater|auth@1280x860|dom|details.connectqr > img|1

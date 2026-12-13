@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -150,20 +151,6 @@ internal fun PosterCard(
                 )
         ) {
             NetworkImage(imageUrl(if (landscape) item.backdrop ?: item.poster else item.poster), Modifier.fillMaxSize())
-            if (resolutionPlacement == PosterResolutionPlacement.ArtworkOverlay) item.resolution?.let { height ->
-                Text(
-                    resolutionLabel(height),
-                    color = Color.White,
-                    style = if (badges.compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    modifier = Modifier
-                        .testTag("poster-resolution-overlay")
-                        .align(Alignment.TopEnd)
-                        .padding(badges.inset)
-                        .background(Color(0xB3000000), MaterialTheme.shapes.small)
-                        .padding(horizontal = badges.padding, vertical = if (badges.compact) 2.dp else 3.dp),
-                )
-            }
             if (item.hasOffloadedLeaves) {
                 Text(
                     if (item.offloaded) "Offloaded" else "${item.rollup?.offloaded ?: 0} offloaded",
@@ -179,19 +166,43 @@ internal fun PosterCard(
                         .padding(horizontal = badges.padding, vertical = 2.dp),
                 )
             }
-            if (item.watch?.watched == true) {
-                Text(
-                    "✓",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    style = if (badges.compact) MaterialTheme.typography.labelSmall else LocalTextStyle.current,
-                    modifier = Modifier
-                        .testTag("poster-watched")
-                        .align(Alignment.TopStart)
-                        .padding(badges.inset)
-                        .background(Accent, MaterialTheme.shapes.small)
-                        .padding(horizontal = badges.padding, vertical = 2.dp),
-                )
+            val overlayResolution = if (resolutionPlacement == PosterResolutionPlacement.ArtworkOverlay) {
+                item.resolution
+            } else {
+                null
+            }
+            val watched = item.watch?.watched == true
+            if (watched || overlayResolution != null) {
+                val horizontalPadding = if (badges.compact) 3.dp else badges.padding
+                // Measure both badges in one row so the resolution gets only the width left by the checkmark.
+                Row(Modifier.fillMaxWidth().padding(badges.inset)) {
+                    if (watched) {
+                        Text(
+                            "✓",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            style = if (badges.compact) MaterialTheme.typography.labelSmall else LocalTextStyle.current,
+                            modifier = Modifier
+                                .testTag("poster-watched")
+                                .background(Accent, MaterialTheme.shapes.small)
+                                .padding(horizontal = horizontalPadding, vertical = 2.dp),
+                        )
+                    }
+                    if (overlayResolution != null) {
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            resolutionLabel(overlayResolution),
+                            color = Color.White,
+                            style = if (badges.compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .testTag("poster-resolution-overlay")
+                                .background(Color(0xB3000000), MaterialTheme.shapes.small)
+                                .padding(horizontal = horizontalPadding, vertical = if (badges.compact) 2.dp else 3.dp),
+                        )
+                    }
+                }
             }
             item.watch?.let { w ->
                 val pct = progressFraction(w.position_ms, w.duration_ms ?: item.runtime_ms)
