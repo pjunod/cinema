@@ -2042,7 +2042,9 @@ fn backend_reach(source: &str) -> Vec<String> {
 
 #[test]
 fn the_standalone_backend_reaches_no_cluster_mechanism() {
-    let source = std::fs::read_to_string(src_root().join("cluster.rs")).expect("read the facade");
+    // The split moved the facade into plurxd-cluster.
+    let facade = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plurxd-cluster/src/cluster.rs");
+    let source = std::fs::read_to_string(facade).expect("read the facade");
     let found = backend_reach(&source);
     assert!(
         found.is_empty(),
