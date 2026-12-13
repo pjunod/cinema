@@ -657,8 +657,9 @@ pub(crate) struct FragmentAdmission {
     /// job's own capacity, so the idle check counts it as the job's.
     pub(super) extension: std::sync::Mutex<Option<FragmentExtension>>,
     // Release resources before handing the shared gate to the next waiter.
-    // Both are absent only for a probe admission.
-    pub(super) _permit: Option<crate::admission::TranscodePermit>,
+    // Both are absent only for a probe admission. A parked admission (see
+    // [`Self::park`]) keeps the heavy lane and has given its CPU permit back.
+    pub(super) _permit: std::sync::Mutex<Option<crate::admission::TranscodePermit>>,
     pub(super) _heavy: Option<tokio::sync::OwnedSemaphorePermit>,
     // Last: release original physical permits before the admission barrier.
     pub(super) _restart_admission: crate::serving_fence::RestartAdmission,
@@ -669,6 +670,12 @@ impl plurx_core::process::bounded::OriginalWorkKeeper for FragmentAdmission {
         self._restart_admission
             .retain_native_cleanup_uncertainty(reason);
     }
+}
+
+fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(crate) struct FragmentExtension {
@@ -685,7 +692,9 @@ impl FragmentAdmission {
     pub(crate) fn register_disposable_background(
         &self,
     ) -> Option<Arc<crate::admission::DisposableBackground>> {
-        self._permit.as_ref()?.register_disposable_background()
+        locked(&self._permit)
+            .as_ref()?
+            .register_disposable_background()
     }
 
     /// The admission a targeted library request runs under: `stat` and
@@ -701,7 +710,7 @@ impl FragmentAdmission {
             playback_qualification: false,
             maintenance: false,
             extension: std::sync::Mutex::new(None),
-            _permit: None,
+            _permit: std::sync::Mutex::new(None),
             _heavy: None,
             _restart_admission: restart_admission,
         }
@@ -716,6 +725,32 @@ impl FragmentAdmission {
         self._heavy.is_none()
     }
 
+    /// Whether this admission is parked (see [`Self::park`]): it holds the
+    /// heavy lane without its CPU permit.
+    pub(crate) fn is_parked(&self) -> bool {
+        self._heavy.is_some() && locked(&self._permit).is_none()
+    }
+
+    /// Give this job's CPU permit back while its children are verified
+    /// stopped, so a viewer gets the capacity without the job losing what it
+    /// has read. The heavy lane stays held: a stopped scanner is still the
+    /// node's one resident heavy worker, and no other background job may
+    /// start into the capacity lent to the viewer, so this job resumes
+    /// first. Refused for a probe admission and while an extension (a GPU
+    /// step) is installed, whose permit a child may share.
+    pub(crate) fn park(&self) -> bool {
+        if self.is_probe_only() || locked(&self.extension).is_some() {
+            return false;
+        }
+        drop(locked(&self._permit).take());
+        true
+    }
+
+    /// Reinstall the CPU permit a parked admission gave up.
+    pub(super) fn unpark(&self, permit: crate::admission::TranscodePermit) {
+        *locked(&self._permit) = Some(permit);
+    }
+
     /// A batch shares the already-reserved CPU budget and heavy permit.
     pub(crate) fn probe_parallelism(&self) -> usize {
         self.threads.clamp(1, 2)
@@ -724,6 +759,9 @@ impl FragmentAdmission {
     /// The hardware slots and CPU threads this job holds, its extension
     /// included.
     pub(crate) fn claimed(&self) -> (usize, usize) {
+        if self.is_parked() {
+            return (0, 0);
+        }
         let extension = self
             .extension
             .lock()

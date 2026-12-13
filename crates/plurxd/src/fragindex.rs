@@ -3793,6 +3793,12 @@ async fn build_with_args_owned(
         }
     }
     let source_pause = plurx_core::process::bounded::source_pause_controller();
+    // The read-rate sample below times this read alone, and only when no pause
+    // was asked for during it: an uncredited hold would count as reading.
+    let read_started = std::time::Instant::now();
+    let pause_revision_at_start = source_pause
+        .as_ref()
+        .map(|control| control.observation().revision);
     let source_cancel = cancel.cloned().unwrap_or_default();
     let source_pause_guard = match source_pause.as_ref() {
         Some(control) => match control.enlist(&source_cancel).await {
@@ -4025,6 +4031,27 @@ async fn build_with_args_owned(
         () = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } } => None,
     };
     let mut early = vec![false; identities.len()];
+    if result.is_some()
+        && source_pause
+            .as_ref()
+            .map(|control| control.observation().revision)
+            == pause_revision_at_start
+    {
+        // A finished or budget-ended pass that ran unpaused measured this
+        // node's read rate; a cancelled or held one (playback, lost claim,
+        // source pressure) says nothing about storage.
+        // Source bytes, estimated from the share of the film covered: the
+        // counted bytes are the index output, which omits every other track.
+        let (output_bytes, media_ms, _) = observed.lock().map(|value| *value).unwrap_or_default();
+        let bytes = match (file.duration_ms, u64::try_from(file.size)) {
+            (Some(duration), Ok(size)) if duration > 0 && media_ms > 0 => {
+                (u128::from(size) * u128::from(media_ms.min(duration) as u64)
+                    / u128::from(duration as u64)) as u64
+            }
+            _ => output_bytes,
+        };
+        crate::state::observe_index_read_rate(bytes, read_started.elapsed());
+    }
     let (mut outcomes, deadline_fired) = match result {
         Some(Ok(answers)) => {
             let mut outcomes = Vec::with_capacity(answers.len());

@@ -3,11 +3,9 @@
 // The Processes table of Activity › Nodes (plan P-02 §3.2), tested against the
 // shipped scripts: every child the server runs is listed with what it is, the
 // priority it runs at and whether the kernel applied it, and a stop that asks
-// the server to kill exactly that pid on exactly that node.
-//
-// The old standalone table also printed a "why" sentence and the OOM score per
-// row; the redesign dropped both (docs/mockups/activity-redesign.html, Notes),
-// so only what it still shows is asserted.
+// the server to kill exactly that pid on exactly that node. Each row also says
+// why the process runs (the server's reason) and its OOM score adjustment, as
+// the old standalone table did.
 
 const assert = require("node:assert/strict");
 const {test} = require("node:test");
@@ -17,7 +15,7 @@ const {loadActivity} = require("./activity-harness.js");
 const now = Date.now();
 const processes = [
   {
-    pid: 4242, class: "background", purpose: "library scan thumbnail", program: "ffmpeg",
+    pid: 4242, class: "background", purpose: "library scan thumbnail", program: "ffmpeg", reason: "Thumbnails for 12 new files in Movies",
     started_at_ms: now - 90_000,
     requested: {nice: 15, io_level: 7, oom_score_adj: 800},
     observed: {nice: 15, io_class: "best_effort", io_level: 7, oom_score_adj: 800},
@@ -44,8 +42,9 @@ test("every child process is listed with what it is, its priority and what the k
   assert.match(html, /library scan thumbnail/, "what it is");
   assert.match(html, /<td[^>]*>ffmpeg<\/td>/, "which program");
   assert.match(html, /<td[^>]*>4242<\/td>/, "which pid");
-  assert.match(html, /Background · nice 15 · I\/O 7/, "the class and what the kernel reports");
-  assert.match(html, /Playback · nice 0 · I\/O 4 · priority not applied/, "a refused priority is said out loud");
+  assert.match(html, /Background · nice 15 · I\/O 7 · OOM 800/, "the class and what the kernel reports");
+  assert.match(html, /Playback · nice 0 · I\/O 4 · OOM 500 · priority not applied/, "a refused priority is said out loud");
+  assert.match(html, /Thumbnails for 12 new files in Movies/, "why it runs");
   assert.doesNotMatch(html.split("library scan thumbnail")[1].split("</tr>")[0], /priority not applied/);
 });
 

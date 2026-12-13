@@ -77,7 +77,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.runtime.Composable
@@ -170,6 +172,9 @@ fun LiveTvScreen(
     val backFocus = remember { FocusRequester() }
     val formFactor = currentFormFactor()
     val television = formFactor == FormFactor.Television
+    // Full screen and picture-in-picture are full-bleed video: the shell hides
+    // its chrome and inset, and the system bars hide, while either holds.
+    tv.plurx.app.ui.ImmersiveSurface(active = fullscreen || isInPip)
     val wideBrowser = formFactor != FormFactor.Compact
     // `backFocus` is attached to the phone nav bar's Back button, which no
     // longer exists on television. Asking for it there is a silent no-op that
@@ -686,6 +691,15 @@ fun LiveTvScreen(
         } else {
         if (state.playing) {
             val tap = remember { MutableInteractionSource() }
+            // Hiding the controls disposes the button that had focus, and a
+            // remote press with nothing focused never reaches the input
+            // adapter above, so the controls could not come back. While they
+            // are hidden on a television the picture itself holds focus.
+            val pictureFocus = remember { FocusRequester() }
+            val pictureHoldsFocus = liveTvPictureHoldsFocus(television, fullscreen, overlayVisible, isInPip)
+            // The controls can hide behind the captions picker or programme
+            // details; when either closes, focus must come back here too.
+            RequestInitialFocus(pictureFocus, enabled = pictureHoldsFocus, token = remoteCaptions to (detail != null), reinforce = false)
             val picture = if (fullscreen || isInPip) {
                 Modifier.weight(1f).fillMaxWidth().background(Color.Black)
             } else {
@@ -695,7 +709,11 @@ fun LiveTvScreen(
                 // A tap toggles the chrome, which is the touch table's whole
                 // contract for this surface. Never on a television, where the
                 // D-pad owns it and a tap would be a phantom press.
-                if (television) picture else picture.clickable(
+                if (television) {
+                    picture.focusProperties { canFocus = pictureHoldsFocus }
+                        .focusRequester(pictureFocus)
+                        .focusable()
+                } else picture.clickable(
                     interactionSource = tap,
                     indication = null,
                 ) { applyOutcome(LiveTvInputPolicy.route(surface, inputState(), LiveTvContractInput.TapSurface)) },
@@ -1463,6 +1481,16 @@ private fun WideLiveTvBrowser(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        // Leaving and stopping are basic controls, so they lead the row
+        // rather than closing out the More menu.
+        TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag("live-tv-leave")) {
+            Text("‹ Leave", style = type.primary)
+        }
+        if (state.playing) {
+            TextButton(onClick = { controller.stop() }, compact = true, modifier = Modifier.testTag("live-tv-stop")) {
+                Text("■ Stop", style = type.primary)
+            }
+        }
         LiveTvSegment("On now", !recordingsOpen && browse == LiveTvBrowseView.List) {
             onRecordings(false)
             onBrowse(LiveTvBrowseView.List)
@@ -1546,8 +1574,6 @@ private fun WideLiveTvBrowser(
                     text = { Text(if (hideProtected) "Show protected" else "Hide protected") },
                     onClick = { moreOpen = false; onToggleProtected() },
                 )
-                DropdownMenuItem(text = { Text("Stop") }, onClick = { moreOpen = false; controller.stop() })
-                DropdownMenuItem(text = { Text("Leave Live TV") }, onClick = { moreOpen = false; onLeave() })
             }
         }
     }
@@ -2414,6 +2440,9 @@ private fun LiveTvOverlay(
                 TextButton(modifier = Modifier.remoteAction("live-overlay:playing", if (paused) "Play live" else "Pause") { onTogglePause(); RemoteOutcome.Applied }, onClick = onTogglePause) {
                     Text(if (paused) "Play live" else "Pause", color = Color.White)
                 }
+                TextButton(modifier = Modifier.remoteAction("live-overlay:stop", "Stop") { onStop(); RemoteOutcome.Applied }, onClick = onStop) {
+                    Text("Stop", color = Color.White)
+                }
                 TextButton(onClick = onInfo) { Text("Info", color = Color.White) }
                 tv.plurx.app.diagnostics.DiagnosticReportButton(category="playback")
                 TextButton(modifier = Modifier.remoteAction("live-overlay:captions", "Captions") { onCaptions(); RemoteOutcome.Applied }, onClick = onCaptions) { Text("Captions", color = Color.White) }
@@ -2434,10 +2463,6 @@ private fun LiveTvOverlay(
                                 onClick = { onLayout(choice) },
                             )
                         }
-                        DropdownMenuItem(
-                            text = { Text("Stop") },
-                            onClick = { onDismissMore(); onStop() },
-                        )
                         DropdownMenuItem(
                             text = { Text("Leave Live TV") },
                             onClick = { onDismissMore(); onLeave() },
@@ -2824,3 +2849,16 @@ private fun LiveTvProgrammeDetail(
         TextButton(modifier = closeModifier, onClick = onClose) { Text("Close") }
     }
 }
+
+/**
+ * Whether the full-screen picture is the focus target. On a television the
+ * remote's presses reach Live TV only through a focused node; with the
+ * controls hidden there is no button left, so the picture takes focus and a
+ * press reveals the controls. Touch screens tap the picture instead.
+ */
+internal fun liveTvPictureHoldsFocus(
+    television: Boolean,
+    fullscreen: Boolean,
+    overlayVisible: Boolean,
+    inPictureInPicture: Boolean,
+): Boolean = television && fullscreen && !overlayVisible && !inPictureInPicture
