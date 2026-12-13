@@ -546,15 +546,25 @@ async function libraryChannelTune(channelId){
       {title:tune.title,overview:`Following ${channel.name||'Library channel'}. Channel viewing doesn't change your watch history.`,runtime_ms:resolved.ends_at_ms-resolved.starts_at_ms,
         libraryChannelHost:{following:true,name:channel.name,programme:tune.title,starts_at_ms:resolved.starts_at_ms,ends_at_ms:resolved.ends_at_ms}});
     if(!LIBRARY_CHANNEL_TUNE.current(intent)){
-      // The current tune will replace the incumbent after it resolves.
-      // Closing here would stop that tune and abort its pending resolve.
-      const followingNewerTune=LIBRARY_CHANNEL_TUNE.mode==="following"&&LIBRARY_CHANNEL_TUNE.sequence>intent.sequence;
-      if(!followingNewerTune&&PLAYER?.libraryChannel?.tune_sequence===intent.sequence)closePlayer();
+      // A newer tune owns the transition. Let it replace the incumbent
+      // after its resolve so closing the older play cannot stop the new tune.
+      if(LIBRARY_CHANNEL_TUNE.mode!=="following"&&PLAYER?.libraryChannel?.tune_sequence===intent.sequence)closePlayer();
       return;
     }
     setTimeout(()=>libraryChannelReconcile(intent).catch(()=>{}),30000);
-  }catch(error){if(error.name!=="AbortError"){const view=LibraryChannelCore.errorView(error);toast(`${view.title}: ${view.detail}`);}}
-  finally{LIBRARY_CHANNEL_TRANSITIONS=Math.max(0,LIBRARY_CHANNEL_TRANSITIONS-1);libraryChannelDropOrphanStage();}
+  }catch(error){
+    if(error.name==="AbortError"||!LIBRARY_CHANNEL_TUNE.current(intent))return;
+    const incumbent=PLAYER?.libraryChannel;
+    if(incumbent&&incumbent.tune_sequence!==intent.sequence&&!PLAYER.libraryChannelReplacing
+      &&document.getElementById("modal")?.classList.contains("open")){
+      // The replacement failed before retiring the incumbent. Restore
+      // ownership so its schedule can continue to reconcile.
+      const restored=LIBRARY_CHANNEL_TUNE.begin(incumbent.channel_id);
+      incumbent.tune_sequence=restored.sequence;
+      setTimeout(()=>libraryChannelReconcile(restored).catch(()=>{}),30000);
+    }else LIBRARY_CHANNEL_TUNE.stop();
+    const view=LibraryChannelCore.errorView(error);toast(`${view.title}: ${view.detail}`);
+  }finally{LIBRARY_CHANNEL_TRANSITIONS=Math.max(0,LIBRARY_CHANNEL_TRANSITIONS-1);libraryChannelDropOrphanStage();}
 }
 function libraryChannelTick(){
   if(!PLAYER||!PLAYER.libraryChannel||LIBRARY_CHANNEL_TRANSITIONS||document.getElementById("video")?.paused)return;

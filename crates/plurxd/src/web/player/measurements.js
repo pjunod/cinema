@@ -459,7 +459,7 @@ function stallRecoverySnapshot(p,v,{began,kind,cause,action,position,targetHeigh
 // generic transfer failures reconnect without inventing a capacity verdict,
 // and explicit quality choices remain exact.
 async function persistentWait(v,p,began,generation,actionGeneration){
-  if(!playbackOwnsAttachedMedia(p)) return;
+  if(!playbackOwnsAttachedMedia(p)||p.mediaAttachment?.naturalEndMs!=null) return;
   const observer=p.controlFrameObservation;
   if(observer?.unavailable&&observer.attachment===p.mediaAttachment&&observer.element===v
     &&observer.epoch===(p.controlPresentationEpoch||0)

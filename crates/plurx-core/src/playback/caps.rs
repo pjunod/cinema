@@ -100,6 +100,17 @@ pub struct VideoCaps {
 }
 
 impl VideoCaps {
+    /// H.264 constraints narrow what a decoder proves. A broader claim
+    /// accepts its constrained subset, while a constrained-only claim needs
+    /// a known compatible output profile.
+    pub fn accepts_h264_profile(&self, output_profile: Option<&str>) -> bool {
+        self.profiles.is_empty()
+            || self
+                .profiles
+                .iter()
+                .any(|claim| h264_profile_accepts(claim, output_profile))
+    }
+
     /// Check this entry's actual coded/output dimensions and rate. A known
     /// violation always refuses; incomplete legacy claims remain unknown.
     /// The caller must separately match this entry's codec/profile/grade.
@@ -136,6 +147,27 @@ impl VideoCaps {
             && measured_rate.is_some()
             && actual_rate.is_some())
         .then_some(true)
+    }
+}
+
+pub fn h264_profile_accepts(claim: &str, output: Option<&str>) -> bool {
+    fn normalize(value: &str) -> String {
+        value
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    let claim = normalize(claim);
+    match output.map(normalize).as_deref() {
+        Some(profile) => {
+            claim == profile
+                || matches!(
+                    (claim.as_str(), profile),
+                    ("baseline", "constrainedbaseline") | ("high", "constrainedhigh")
+                )
+        }
+        None => !matches!(claim.as_str(), "constrainedbaseline" | "constrainedhigh"),
     }
 }
 
@@ -393,6 +425,36 @@ pub struct LegacyCaps {
 impl DeviceCaps {
     /// The version this server understands.
     pub const VERSION: u8 = 2;
+
+    /// Whether the device reported a narrower AVC decoder profile explicitly.
+    pub fn reports_constrained_avc(&self) -> bool {
+        self.video.iter().any(|entry| {
+            entry.codec == "h264"
+                && entry
+                    .profiles
+                    .iter()
+                    .any(|profile| !h264_profile_accepts(profile, None))
+        })
+    }
+
+    pub fn admits_h264_sdr_output(
+        &self,
+        profile: &str,
+        (width, height): (u32, u32),
+        rate: Option<(u32, u32)>,
+        peak_bps: Option<u64>,
+    ) -> bool {
+        self.video.iter().any(|entry| {
+            entry.codec == "h264"
+                && entry.present.contains(&Transfer::Sdr)
+                && entry.accepts_h264_profile(Some(profile))
+                && self.video_geometry_admission(entry, width, height, rate) != Some(false)
+                && (entry.max_frame_rate.is_none() || rate.is_some())
+                && entry.max_bitrate_bps.is_none_or(|limit| {
+                    peak_bps.is_some_and(|peak| peak <= u64::try_from(limit).unwrap_or(0))
+                })
+        })
+    }
 
     /// [`VideoCaps::geometry_admission`] for one of this document's entries,
     /// read against the whole document. An entry with no measured width (a

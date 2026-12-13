@@ -32,7 +32,7 @@ pub enum ProviderBudgetOutcome {
 }
 
 const UPDATE_SQL: &str = r#"
-INSERT INTO background_job_commands(id, operation, request_json, result_json)
+INSERT INTO background_job_resources_commands(id, operation, request_json, result_json)
 SELECT json_extract($1, '$.id'), 'provider_budget', $1,
     CASE WHEN NOT EXISTS (
         SELECT 1 FROM job_leases lease

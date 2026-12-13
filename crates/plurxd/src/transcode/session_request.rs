@@ -634,6 +634,25 @@ pub struct CandidateExecutionContext {
     pub profile: Option<plurx_core::transcode::AutoQualityRateProfile>,
 }
 
+impl CandidateExecutionContext {
+    pub(crate) fn bind_canonical_caps(&mut self, caps: plurx_core::playback::DeviceCaps) {
+        self.canonical_caps = Some(caps);
+        if self.uses_constrained_baseline() {
+            self.profile = None;
+        }
+    }
+
+    pub(in crate::transcode) fn uses_constrained_baseline(&self) -> bool {
+        let candidate = &self.selected_candidate;
+        candidate.route == plurx_core::playback::candidate::CandidateRoute::Encode
+            && candidate.planned_codec.as_deref()
+                == Some(plurx_core::playback::candidate::CONSTRAINED_BASELINE_CODEC)
+            && candidate.normalized_geometry
+            && candidate.grade == plurx_core::transcode::OutputGrade::Sdr
+            && self.canonical_caps.is_some()
+    }
+}
+
 /// Current ordinary source-owner selection, private to first preparation.
 /// An unavailable descriptor permits normal production, never cached acquisition.
 #[derive(Clone)]
