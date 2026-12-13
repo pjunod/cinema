@@ -72,6 +72,45 @@ pub(crate) struct StartRow {
     pub outcome: String,
     /// The client event that reported the failure, when one did.
     pub failure: Option<String>,
+    /// `copy` or `transcode`: what the session that answered this create
+    /// does to the video. With `route` it names the engine (indexed copy,
+    /// rolling copy, indexed encode, rolling encode). Absent for a refusal,
+    /// a direct or progressive start, a session another node owns, and a row
+    /// from a node that predates the field.
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// The session's encoder label as its `session_start` recorded it.
+    #[serde(default)]
+    pub encoder: Option<String>,
+    /// Why a `rolling` start was not served from the index: the VOD refusal
+    /// code that chose the rolling engine, or `requested_live`.
+    #[serde(default)]
+    pub rolling_reason: Option<String>,
+    /// That refusal's own sentence.
+    #[serde(default)]
+    pub rolling_detail: Option<String>,
+    /// What the client said the start was (`cold-start`, `resume`, ...),
+    /// from its first-frame report.
+    #[serde(default)]
+    pub start_kind: Option<String>,
+    /// On a rolling start, from the create's arrival to the first playlist
+    /// the session could serve, when the answering node observed both events.
+    /// Absent for already published output or when publication was unobserved,
+    /// including creates and publications recorded on different nodes.
+    #[serde(default)]
+    pub first_publication_ms: Option<i64>,
+    /// The startup window that first playlist had to fill: `native`, `hlsjs`
+    /// or `mpv`.
+    #[serde(default)]
+    pub startup_policy: Option<String>,
+    /// Media duration and output bytes named by the first playlist.
+    #[serde(default)]
+    pub first_publication_media_ms: Option<i64>,
+    #[serde(default)]
+    pub first_publication_bytes: Option<i64>,
+    /// The producer's speed at that moment, in thousandths of real time.
+    #[serde(default)]
+    pub producer_speed_milli: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -106,6 +145,7 @@ fn row_from_attempt(
     event: &PlaybackEvent,
     node_id: &str,
     settled: Option<&Settling>,
+    session: Option<&SessionFacts>,
     now_ms: i64,
 ) -> Option<StartRow> {
     let attempt = event.attempt.clone()?;
@@ -119,6 +159,16 @@ fn row_from_attempt(
     let presented = settled.and_then(|s| s.presented_ms);
     let failure = settled.and_then(|s| s.failure.clone());
     let age_ms = now_ms.saturating_sub(event.at_unix_ms);
+    let elapsed_ms = number("elapsed_ms");
+    let first_publication = session
+        .and_then(|facts| facts.first_publication.as_ref())
+        .and_then(|publication| {
+            let create_ms = i64::try_from(elapsed_ms?).ok()?;
+            let arrived = event.at_unix_ms.saturating_sub(create_ms);
+            let publication_ms = publication.at_unix_ms.checked_sub(arrived)?;
+            (publication_ms >= 0).then_some((publication, publication_ms))
+        });
+    let publication = first_publication.map(|(publication, _)| publication);
     let outcome = if refusal.is_some() {
         "refused"
     } else if presented.is_some() {
@@ -152,7 +202,7 @@ fn row_from_attempt(
             .get("owner_node")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        elapsed_ms: number("elapsed_ms"),
+        elapsed_ms,
         authority_reads: number("authority_reads"),
         local_reads: number("local_reads"),
         mutations: number("mutations"),
@@ -160,6 +210,16 @@ fn row_from_attempt(
         ttff_ms: presented,
         outcome: outcome.to_owned(),
         failure,
+        engine: session.and_then(|s| s.engine.clone()),
+        encoder: session.and_then(|s| s.encoder.clone()),
+        rolling_reason: session.and_then(|s| s.rolling_reason.clone()),
+        rolling_detail: session.and_then(|s| s.rolling_detail.clone()),
+        start_kind: settled.and_then(|s| s.start_kind.clone()),
+        first_publication_ms: first_publication.map(|(_, ms)| ms),
+        startup_policy: publication.and_then(|p| p.policy.clone()),
+        first_publication_media_ms: publication.and_then(|p| p.media_ms),
+        first_publication_bytes: publication.and_then(|p| p.bytes),
+        producer_speed_milli: publication.and_then(|p| p.speed_milli),
     })
 }
 
@@ -168,7 +228,37 @@ fn row_from_attempt(
 struct Settling {
     presented_ms: Option<i64>,
     failure: Option<String>,
+    start_kind: Option<String>,
 }
+
+/// What the engine recorded about the session a create answered with: its
+/// `session_start` row and, on the rolling engine, its `rolling_start` row.
+/// Both are written by the node that owns the session, so a create this node
+/// handed to another owner has none here.
+#[derive(Default)]
+struct SessionFacts {
+    engine: Option<String>,
+    encoder: Option<String>,
+    rolling_reason: Option<String>,
+    rolling_detail: Option<String>,
+    first_publication: Option<FirstPublication>,
+}
+
+/// A rolling session's `rolling_first_publication` row.
+struct FirstPublication {
+    at_unix_ms: i64,
+    policy: Option<String>,
+    media_ms: Option<i64>,
+    bytes: Option<i64>,
+    speed_milli: Option<i64>,
+}
+
+/// The engine writes a session's rows while the create is still running, or
+/// from a task that finishes just after it, and the create's own row is
+/// written when it answers; a create is bounded by its startup allowance, so
+/// this much either side of the page's creates holds every session row the
+/// page can name.
+const SESSION_ROWS_LEAD_MS: i64 = 120_000;
 
 /// This node's newest-first page of creates older than `before_ms`.
 ///
@@ -209,14 +299,27 @@ pub(crate) async fn local_page(
         attempts.extend(tied);
     }
     // The first-frame rows and the failure beacons that settled these creates
-    // were written after them, so one read from the oldest create onward
-    // holds every one of them; they are matched on (attempt, session).
+    // were written after them and within the start deadline, so one read from
+    // the oldest create to that long after the newest holds every one of
+    // them; they are matched on (attempt, session). The read is bounded above
+    // because the store answers newest first: without the bound an old page
+    // would be handed the newest reports on the node and none of its own.
+    let newest = attempts
+        .iter()
+        .map(|event| event.at_unix_ms)
+        .max()
+        .unwrap_or(oldest);
+    let deadline_ms = i64::try_from(START_DEADLINE.as_millis()).unwrap_or(i64::MAX);
+    let settled_before = newest
+        .saturating_add(deadline_ms)
+        .saturating_add(SESSION_ROWS_LEAD_MS);
     let mut names = vec!["start_presented".to_owned()];
     names.extend(START_FAILURE_EVENTS.iter().map(|name| (*name).to_owned()));
     let settling_events = store
         .playback_events(&PlaybackEventQuery {
             events: names,
             since_ms: Some(oldest),
+            before_ms: Some(settled_before),
             limit: SETTLING_ROWS,
             ..PlaybackEventQuery::default()
         })
@@ -231,15 +334,66 @@ pub(crate) async fn local_page(
             .or_default();
         if event.event == "start_presented" {
             entry.presented_ms = entry.presented_ms.or(event.ms);
+            entry.start_kind = entry.start_kind.take().or(event.reason);
         } else {
             entry.failure.get_or_insert(event.event.clone());
+        }
+    }
+    let session_events = store
+        .playback_events(&PlaybackEventQuery {
+            events: vec![
+                "session_start".to_owned(),
+                crate::transcode::ROLLING_START_EVENT.to_owned(),
+                crate::transcode::ROLLING_FIRST_PUBLICATION_EVENT.to_owned(),
+            ],
+            since_ms: Some(oldest.saturating_sub(SESSION_ROWS_LEAD_MS)),
+            before_ms: Some(newest.saturating_add(SESSION_ROWS_LEAD_MS)),
+            limit: SETTLING_ROWS,
+            ..PlaybackEventQuery::default()
+        })
+        .await?;
+    let mut sessions: HashMap<String, SessionFacts> = HashMap::new();
+    for event in session_events {
+        let Some(session_id) = event.session_id else {
+            continue;
+        };
+        let facts = sessions.entry(session_id).or_default();
+        if event.event == "session_start" {
+            facts.engine = facts.engine.take().or(match event.method.as_deref() {
+                Some("remux") => Some("copy".to_owned()),
+                Some("transcode") => Some("transcode".to_owned()),
+                _ => None,
+            });
+            facts.encoder = facts.encoder.take().or(event.encoder);
+        } else if event.event == crate::transcode::ROLLING_FIRST_PUBLICATION_EVENT {
+            // The store answers newest first. Keep the oldest publication
+            // when reading data from a build that logged producer restarts.
+            let extra = event
+                .extra
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .unwrap_or(Value::Null);
+            facts.first_publication = Some(FirstPublication {
+                at_unix_ms: event.at_unix_ms,
+                policy: event.reason,
+                media_ms: extra.get("media_ms").and_then(Value::as_i64),
+                bytes: extra.get("bytes").and_then(Value::as_i64),
+                speed_milli: event
+                    .speed_recent
+                    .filter(|speed| speed.is_finite() && *speed >= 0.0)
+                    .map(|speed| (speed * 1_000.0).round() as i64),
+            });
+        } else {
+            facts.rolling_reason = facts.rolling_reason.take().or(event.reason);
+            facts.rolling_detail = facts.rolling_detail.take().or(event.detail);
         }
     }
     Ok(attempts
         .iter()
         .filter_map(|event| {
             let key = (event.attempt.clone()?, event.session_id.clone());
-            row_from_attempt(event, node_id, settled.get(&key), now_ms)
+            let session = event.session_id.as_ref().and_then(|id| sessions.get(id));
+            row_from_attempt(event, node_id, settled.get(&key), session, now_ms)
         })
         .collect())
 }
@@ -588,7 +742,21 @@ async fn index_states(state: &AppState, file_ids: &BTreeSet<i64>) -> HashMap<i64
     out
 }
 
-/// Add titles, user names and each title's index state to the merged rows.
+/// The media kind of a start's file as the catalogue holds it now: what a
+/// reader groups starts by to compare like with like (an SDR H.264 title
+/// against a Dolby Vision one). `hdr` is null for SDR.
+pub(crate) fn source_facts(file: &plurx_core::domain::MediaFile) -> Value {
+    json!({
+        "container": file.container,
+        "video_codec": file.video_codec,
+        "height": file.height,
+        "hdr": file.hdr,
+        "hdr_format": file.hdr_format,
+    })
+}
+
+/// Add titles, user names, each file's media kind and each title's index
+/// state to the merged rows.
 async fn decorate(state: &AppState, body: &mut Value) {
     let Some(rows) = body.get("rows").and_then(Value::as_array) else {
         return;
@@ -602,8 +770,10 @@ async fn decorate(state: &AppState, body: &mut Value) {
         .filter_map(|row| row.get("user_id").and_then(Value::as_i64))
         .collect();
     let mut titles: BTreeMap<i64, String> = BTreeMap::new();
+    let mut sources: BTreeMap<i64, Value> = BTreeMap::new();
     for id in &file_ids {
         if let Ok(Some(file)) = state.catalogue.get_file(*id).await {
+            sources.insert(*id, source_facts(&file));
             if let Ok(Some(item)) = state.catalogue.get_item(file.item_id).await {
                 titles.insert(*id, item.title);
             }
@@ -624,6 +794,7 @@ async fn decorate(state: &AppState, body: &mut Value) {
             let user_id = row.get("user_id").and_then(Value::as_i64);
             row["title"] = json!(file_id.and_then(|id| titles.get(&id)));
             row["user"] = json!(user_id.and_then(|id| users.get(&id)));
+            row["source"] = json!(file_id.and_then(|id| sources.get(&id)));
             row["index"] = file_id
                 .and_then(|id| index.get(&id).cloned())
                 .unwrap_or_else(|| json!({"status": null, "action": {"kind": "unknown"}}));

@@ -3626,19 +3626,7 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     )
     .await;
     // VOD refuses to start until the fragment index is durable.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !node.diagnostics().lines().any(|line| {
-        let line = strip_ansi_csi(line);
-        line.contains("fragment indexing pass finished") && line.contains("built=1")
-    }) {
-        node.assert_running("waiting for the fragment index");
-        assert!(
-            Instant::now() < deadline,
-            "fragment index was not built:\n{}",
-            node.diagnostics()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_for_fragment_index(&client, &mut node, &base, &token, file_id).await;
 
     // Wait for a usable local software offer for the rendition height.
     // With no media peer probing the library roots, the playback decision

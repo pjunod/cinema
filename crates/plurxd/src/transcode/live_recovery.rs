@@ -221,6 +221,81 @@ pub(super) fn record_live_recovery(reason: LiveRecoveryReason) {
     LIVE_RECOVERY_SESSIONS[reason.index()].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The event name of [`rolling_start_event`].
+pub(crate) const ROLLING_START_EVENT: &str = "rolling_start";
+
+/// Why this session uses the retained engine, beside its `session_start`.
+/// This also records preferred rolling routes that do not increment the
+/// fallback counter. `detail` carries the VOD refusal when there was one.
+pub(crate) fn rolling_start_event(
+    session_id: &str,
+    file_id: i64,
+    reason: &str,
+    detail: Option<&str>,
+) -> plurx_core::domain::PlaybackEvent {
+    plurx_core::domain::PlaybackEvent {
+        at_unix_ms: crate::state::clock_ms(),
+        session_id: Some(session_log_id(session_id)),
+        file_id: Some(file_id),
+        event: ROLLING_START_EVENT.to_owned(),
+        reason: Some(reason.to_owned()),
+        detail: detail.map(|detail| {
+            detail
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect()
+        }),
+        ..plurx_core::domain::PlaybackEvent::default()
+    }
+}
+
+/// The event name of [`rolling_first_publication_event`].
+pub(crate) const ROLLING_FIRST_PUBLICATION_EVENT: &str = "rolling_first_publication";
+
+/// What the first served playlist of a rolling session cost the server.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RollingFirstPublication {
+    /// `native`, `hlsjs`, `mpv` or `conservative`: the startup window the
+    /// playlist had to fill before it was served.
+    pub(crate) policy: &'static str,
+    /// From the producer's first staged media to the served playlist.
+    pub(crate) staged_ms: Option<i64>,
+    /// Media the first playlist names.
+    pub(crate) media_ms: i64,
+    /// Output bytes of the media the playlist names.
+    pub(crate) bytes: i64,
+    /// The producer's recent speed as a multiple of real time.
+    pub(crate) speed: Option<f64>,
+}
+
+/// The moment a rolling session first had a playlist to serve, as a row
+/// beside its `session_start`. Its timestamp and the create's arrival
+/// bound the measured server interval.
+pub(crate) fn rolling_first_publication_event(
+    session_id: &str,
+    file_id: i64,
+    publication: RollingFirstPublication,
+) -> plurx_core::domain::PlaybackEvent {
+    plurx_core::domain::PlaybackEvent {
+        at_unix_ms: crate::state::clock_ms(),
+        session_id: Some(session_log_id(session_id)),
+        file_id: Some(file_id),
+        event: ROLLING_FIRST_PUBLICATION_EVENT.to_owned(),
+        reason: Some(publication.policy.to_owned()),
+        ms: publication.staged_ms,
+        speed_recent: publication.speed.filter(|speed| speed.is_finite()),
+        extra: Some(
+            serde_json::json!({
+                "media_ms": publication.media_ms,
+                "bytes": publication.bytes,
+            })
+            .to_string(),
+        ),
+        ..plurx_core::domain::PlaybackEvent::default()
+    }
+}
+
 /// Sessions the retained engine served since start, by reason.
 pub(crate) fn live_recovery_snapshot() -> [u64; LiveRecoveryReason::COUNT] {
     std::array::from_fn(|index| {

@@ -1827,6 +1827,8 @@ struct PlaybackSessionStatus: Codable {
     let id: String
     var targetHeight: Int?
     var encoder: String?
+    /// Whether the delivered video was tone-mapped from HDR to SDR.
+    var toneMapped: Bool?
     /// Explicit CPU tone-map input. `default` provenance is policy, not source
     /// metadata; both stay optional for older servers and non-CPU routes.
     var toneMapPeakNits: Int?

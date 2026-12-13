@@ -7320,7 +7320,7 @@ pub struct Segmenter {
     video_timescale: u32,
     pending: Vec<Fragment>,
     finite_limits: Option<FiniteSegmenterLimits>,
-    copy_pending_limit: Option<(usize, usize)>,
+    copy_limits: Option<(usize, usize, usize)>,
     pending_bytes: usize,
     pending_ticks: u64,
     next_index: u64,
@@ -7340,7 +7340,7 @@ impl Segmenter {
             video_timescale,
             pending: Vec::new(),
             finite_limits: None,
-            copy_pending_limit: None,
+            copy_limits: None,
             pending_bytes: 0,
             pending_ticks: 0,
             next_index: 0,
@@ -7354,20 +7354,27 @@ impl Segmenter {
 
     /// Use the exact pending-fragment allocation reserved before the selected
     /// copy root entered. The parser cannot grow this vector or retain more
-    /// media bytes than the admitted copy graph declared.
+    /// media bytes than the admitted copy graph declared. The sink's physical
+    /// output capacity takes precedence over even the six-second cut floor.
+    /// The soft byte threshold in CutPolicy remains subject to that floor.
     pub fn new_copy_bounded(
         init: Init,
         policy: CutPolicy,
         pending: Vec<Fragment>,
         max_pending_bytes: usize,
+        max_output_bytes: usize,
     ) -> Result<Segmenter, Fmp4Error> {
-        if !pending.is_empty() || pending.capacity() == 0 || max_pending_bytes == 0 {
+        if !pending.is_empty()
+            || pending.capacity() == 0
+            || max_pending_bytes == 0
+            || max_output_bytes == 0
+        {
             return Err(Fmp4Error::Unsupported(
                 "invalid bounded copy pending reservation".into(),
             ));
         }
         let mut segmenter = Self::new(init, policy);
-        segmenter.copy_pending_limit = Some((pending.capacity(), max_pending_bytes));
+        segmenter.copy_limits = Some((pending.capacity(), max_pending_bytes, max_output_bytes));
         segmenter.pending = pending;
         Ok(segmenter)
     }
@@ -7528,7 +7535,7 @@ impl Segmenter {
         // Publish what is pending in front of the fragment that would not
         // fit; refuse only a fragment that cannot fit even on its own.
         let mut reservation_full = false;
-        if let Some((max_fragments, max_bytes)) = self.copy_pending_limit {
+        if let Some((max_fragments, max_bytes, output_limit)) = self.copy_limits {
             let exceeds = |count: usize, bytes: usize| {
                 count
                     .checked_add(1)
@@ -7537,10 +7544,20 @@ impl Segmenter {
                         .checked_add(fragment.len())
                         .is_none_or(|bytes| bytes > max_bytes)
             };
-            if exceeds(self.pending.len(), self.pending_bytes) {
-                if self.pending.is_empty() || self.boundaries.is_some() || exceeds(0, 0) {
+            // Pending memory includes one extra reader unit. The writer
+            // has a separate hard limit, even before the cut floor.
+            let output_full = |pending: &[Fragment]| {
+                merge_budget::copy_output_bytes(pending, &fragment, &self.init)
+                    .map(|bytes| bytes > output_limit)
+            };
+            if exceeds(self.pending.len(), self.pending_bytes) || output_full(&self.pending)? {
+                if self.pending.is_empty()
+                    || self.boundaries.is_some()
+                    || exceeds(0, 0)
+                    || output_full(&[])?
+                {
                     return Err(Fmp4Error::Unsupported(
-                        "copy pending fragments exceed admitted reservation".into(),
+                        "copy exceeds admitted pending or output reservation".into(),
                     ));
                 }
                 reservation_full = true;

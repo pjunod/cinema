@@ -462,10 +462,12 @@ Version needs section '.gnu.version_r' contains 1 entry:
             (root / "build-static-ffprobe").write_bytes(b"actual recipe")
             source = {"source_sha256": "a" * 64, "source_commit": "b" * 40,
                       "local_patch_sha256": "c" * 64, "upstream_quilt": {"one.patch": "d" * 64},
-                      "mat_eof_patch_sha256": "e" * 64}
+                      "mat_eof_patch_sha256": "e" * 64,
+                      "dovi_feature_flags_patch_sha256": "f" * 64}
             union = {"archive_sha256": source["source_sha256"], "commit": source["source_commit"],
                      "local_patch_sha256": source["local_patch_sha256"],
                      "mat_eof_patch_sha256": source["mat_eof_patch_sha256"],
+                     "dovi_feature_flags_patch_sha256": source["dovi_feature_flags_patch_sha256"],
                      "quilt_digest": module.canonical_digest(source["upstream_quilt"])}
             sealed = {"schema_version": 1, "kind": "sealed-source-parser", "source": union,
                       "executable_sha256": module.sha(binary),
@@ -732,6 +734,29 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
             self.assertEqual(module.validate_shipping_package(package, require_hls_seek=True), facts)
             offered.write_bytes(b"replacement patch")
             with self.assertRaisesRegex(ValueError, "shipping HLS seek patch is missing or changed"):
+                module.validate_shipping_package(package)
+
+    def test_shipping_runtime_binds_dovi_feature_flags_patch(self):
+        module = recipe()
+        preparer = module.load("prepare-linux-dolby-ffmpeg")
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            # Existing audited packages remain verifiable. New installs require the patch.
+            self.assertEqual(module.validate_shipping_package(package), facts)
+            with self.assertRaisesRegex(ValueError, "feature flags patch"):
+                module.validate_shipping_package(package, require_dovi_flags=True)
+            source = Path(preparer.__file__).with_name("linux-video-ffmpeg-patches") / preparer.DOVI_FLAGS_PATCH
+            offered = package / "provenance/source-offer" / source.name
+            offered.parent.mkdir()
+            offered.write_bytes(source.read_bytes())
+            with self.assertRaisesRegex(ValueError, "source union differs"):
+                module.validate_shipping_package(package, require_dovi_flags=True)
+            facts["source"]["dovi_feature_flags_patch_sha256"] = module.sha(source)
+            (package / "provenance/linux-dolby-package.json").write_text(json.dumps(facts))
+            self.assertEqual(module.validate_shipping_package(package, require_dovi_flags=True), facts)
+            offered.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "feature flags patch"):
                 module.validate_shipping_package(package)
 
     def test_shipping_runtime_binds_all_profile7_splitter_patches(self):
