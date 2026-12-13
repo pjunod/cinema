@@ -87,4 +87,23 @@ before release. A task pull request says which of the two it has had.
   same change that builds it.
 - **No server change that alters an existing response field.** The stream
   description is additive; the one exception is the master playlist size
-  (design §6 item 10), which is wrong today.
+  (design §6 item 10), which advertised the source's size and was repaired.
+
+## 7. Known and accepted
+
+Recorded 2026-12-13, when the build closed. Each is a small, visible gap
+the build left on purpose, because closing it needs a reading or a state the
+client does not have today. They are listed so a device check does not
+report them as new.
+
+- On Android, after a seek or a failover that opens a new session, the phase
+  stays Playing: the presented flag is kept per player controller, not per
+  session, so the new session never re-enters Starting.
+- On the web, a cached transcode reads Transcode until its first status
+  sample, because that sample is what says the session is cached.
+- On Apple, a Dolby Vision Sent value that names no profile, against a source
+  whose profile is known, marks Range as changed.
+- On Apple, Live TV stays on "Waiting for the server" against a server that
+  never sends a delivery plan.
+- With neither sent nor delivered audio, the Overview audio row shows only
+  the source language, never the source codec as if it were sent.
