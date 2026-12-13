@@ -47,7 +47,7 @@ CONTAINERS = ["mkv", "mp4", "webm", "mov", "m4v", "ts", "m4a", "m4b", "mp3", "aa
 def control_capabilities(native_dovi=False):
     """The `capabilities` object of a playback-control exchange.
 
-    crates/plurxd/src/playback_control.rs `DynamicCapabilities`. The server
+    crates/plurxd-playback/src/playback_control.rs `DynamicCapabilities`. The server
     requires it on an exchange's first sequence and refuses the exchange
     without it, so it is sent on every exchange. No dual-player preparation:
     the launcher drives one mpv.

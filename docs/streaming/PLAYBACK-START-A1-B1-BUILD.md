@@ -161,7 +161,7 @@ release a receipt while its child is still reading.
 
 Full-source attestation is a second physical reader, admitted under background
 budget after first frame and allowed to pause while playback owns capacity.
-[SourceFence](../../crates/plurxd/src/fragment_index_cluster.rs) `clone_held`
+[SourceFence](../../crates/plurxd/src/source_fence.rs) `clone_held`
 around 200 uses `try_clone` only for positioned AVIO reads; `reopen` around 232
 requires an independent description and exact held-object identity. The
 current `attest_source_mode` around 1160 opens a separate path and seeks it,

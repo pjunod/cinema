@@ -1,0 +1,138 @@
+//! Real staged conversion used by disk recovery and daemon startup tests.
+use super::*;
+
+pub(super) const TEST_NODE_ID: &str = "dv-disk-test-node";
+
+pub(super) async fn prepare_fresh_directory(
+    paths: &ConversionPaths,
+    file: &MediaFile,
+) -> Result<(), String> {
+    super::prepare_fresh_directory(paths, file, TEST_NODE_ID, &CancellationToken::new()).await
+}
+
+pub(super) async fn publication_context(
+    paths: &ConversionPaths,
+    file: &MediaFile,
+    expected_bytes: i64,
+) -> Result<PublicationContext, String> {
+    super::publication_context(paths, file, TEST_NODE_ID, expected_bytes).await
+}
+
+pub(super) async fn finalize_committed_original(
+    paths: &ConversionPaths,
+    context: &mut PublicationContext,
+) -> Result<Option<String>, String> {
+    super::finalize_verified_original_inner(paths, context, &CancellationToken::new()).await
+}
+
+pub(super) async fn bind_child(
+    parent: &SecureDirectory,
+    child: &str,
+    role: &str,
+) -> Result<BoundMedia, String> {
+    bind_child_fresh(parent, child, &CancellationToken::new(), role).await
+}
+
+pub(super) async fn bind_test_replacement(
+    paths: &ConversionPaths,
+    file: &MediaFile,
+    bytes: &[u8],
+    keep_original: bool,
+) -> i64 {
+    tokio::fs::write(&paths.replacement, bytes)
+        .await
+        .expect("replacement bytes");
+    let mut scratch = require_owned_scratch(paths, file, None)
+        .await
+        .expect("owned scratch");
+    let identity = bind_child(&scratch.directory, "replacement.mkv", "test replacement")
+        .await
+        .expect("replacement identity");
+    let bytes_after = identity.content.size as i64;
+    scratch.owner.replacement = Some(persisted_binding(&identity, TEST_NODE_ID));
+    scratch.owner.expected_bytes = Some(bytes_after);
+    scratch.owner.keep_original = Some(keep_original);
+    scratch.owner.recovery_guard_id = (!keep_original).then(|| uuid::Uuid::new_v4().to_string());
+    write_scratch_owner(&scratch.directory, &scratch.owner)
+        .await
+        .expect("bound manifest");
+    bytes_after
+}
+
+pub(super) async fn stage_and_publish_without_probe(
+    context: &mut PublicationContext,
+) -> Result<(), String> {
+    let loss = CancellationToken::new();
+    let source_parent = context.source_parent.clone();
+    let source_name = context.source_name.clone();
+    let source = context
+        .bind_source(
+            &source_parent,
+            &source_name,
+            &loss,
+            "test source before staging",
+        )
+        .await?;
+    let scratch = context.scratch.directory.clone();
+    let staged_local = rename_expected_noreplace_between(
+        &source_parent,
+        &source_name,
+        &source.local,
+        &scratch,
+        "source.p7.original",
+    )
+    .await?
+    .ok_or_else(|| "test staged destination exists".to_owned())?;
+    context.rebaseline_source(staged_local).await?;
+
+    let replacement = context
+        .bind_replacement(
+            &scratch,
+            "replacement.mkv",
+            &loss,
+            "test replacement before publish",
+        )
+        .await?;
+    if !context.keep_original {
+        let guard_local = ensure_public_replacement_proof(
+            &scratch,
+            "replacement.mkv",
+            &replacement.local,
+            &scratch,
+        )
+        .await?;
+        context.rebaseline_replacement(guard_local).await?;
+    }
+    let replacement = context
+        .bind_replacement(
+            &scratch,
+            "replacement.mkv",
+            &loss,
+            "test replacement after guard creation",
+        )
+        .await?;
+    let published_local = rename_expected_noreplace_between(
+        &scratch,
+        "replacement.mkv",
+        &replacement.local,
+        &source_parent,
+        &source_name,
+    )
+    .await?
+    .ok_or_else(|| "test public destination exists".to_owned())?;
+    context.rebaseline_replacement(published_local).await
+}
+
+pub async fn prepare_test_published_recovery_guard(
+    file: &MediaFile,
+) -> Result<RecoveryGuardIntent, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    prepare_fresh_directory(&paths, file).await?;
+    let bytes_after = bind_test_replacement(&paths, file, b"profile eight", false).await;
+    let mut context = publication_context(&paths, file, bytes_after).await?;
+    stage_and_publish_without_probe(&mut context).await?;
+    finalize_committed_original(&paths, &mut context).await?;
+    recovery_guard_intent(file)
+        .await?
+        .ok_or_else(|| "test destructive publication did not create a guard".to_owned())
+}

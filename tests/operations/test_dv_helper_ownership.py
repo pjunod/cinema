@@ -21,7 +21,7 @@ from validation.runner import load_catalog
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = ROOT / "Dockerfile"
 MEDIA_DOCKERFILE = ROOT / "Dockerfile.media-runtime"
-DAEMON = ROOT / "crates/plurxd/src/dv_tools.rs"
+DAEMON = ROOT / "crates/plurxd-media-core/src/dv_tools.rs"
 PACKAGING = runpy.run_path(str(ROOT / "tools/dv_processing/bundle-manifest.py"))
 loader = SourceFileLoader("media_runtime_for_dv_helpers", str(ROOT / "scripts/media-runtime"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -92,10 +92,10 @@ class DvHelperOwnershipTests(unittest.TestCase):
         self.assertEqual(runtime[runtime.index(verdict) - 1], "USER plurx")
         self.assertLess(runtime.index("COPY --from=build /plurxd /usr/local/bin/plurxd"), runtime.index(verdict))
         self.assertNotIn("dv-helper-source-sha256", source)
-        main = (ROOT / "crates/plurxd/src/main.rs").read_text(encoding="utf-8")
+        main = (ROOT / "crates/plurxd/src/lib.rs").read_text(encoding="utf-8")
         self.assertIn("crate::dv_tools::installed_helper_identity().await", main)
         capture = DAEMON.read_text(encoding="utf-8")
-        capture = capture[capture.index("pub(crate) async fn installed_helper_identity()"):]
+        capture = capture[capture.index("pub async fn installed_helper_identity()"):]
         self.assertIn("ToolSet::capture()", capture[:capture.index("\n}\n")])
         # The bundle is installed nowhere else, and the pinned bases stay untouched.
         self.assertEqual(source.count("/usr/lib/plurx/dv-processing\n"), 2)

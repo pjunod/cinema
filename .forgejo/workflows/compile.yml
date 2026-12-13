@@ -393,6 +393,105 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
+      - name: Publish the plurxd-admission receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_admission != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-admission-${{ steps.units.outputs.key_plurxd_admission }}
+          path: target/rust-units/receipts/plurxd-admission/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Publish the plurxd-app receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_app != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-app-${{ steps.units.outputs.key_plurxd_app }}
+          path: target/rust-units/receipts/plurxd-app/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Publish the plurxd-base receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_base != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-base-${{ steps.units.outputs.key_plurxd_base }}
+          path: target/rust-units/receipts/plurxd-base/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Publish the plurxd-cluster receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_cluster != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-cluster-${{ steps.units.outputs.key_plurxd_cluster }}
+          path: target/rust-units/receipts/plurxd-cluster/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Publish the plurxd-catalog-http receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_catalog_http != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-catalog-http-${{ steps.units.outputs.key_plurxd_catalog_http }}
+          path: target/rust-units/receipts/plurxd-catalog-http/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Publish the plurxd-http receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_http != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-http-${{ steps.units.outputs.key_plurxd_http }}
+          path: target/rust-units/receipts/plurxd-http/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Publish the plurxd-media receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_media != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-media-${{ steps.units.outputs.key_plurxd_media }}
+          path: target/rust-units/receipts/plurxd-media/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Publish the plurxd-media-core receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_media_core != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-media-core-${{ steps.units.outputs.key_plurxd_media_core }}
+          path: target/rust-units/receipts/plurxd-media-core/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Publish the plurxd-playback receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_playback != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-playback-${{ steps.units.outputs.key_plurxd_playback }}
+          path: target/rust-units/receipts/plurxd-playback/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Publish the plurxd-telemetry receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_telemetry != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-telemetry-${{ steps.units.outputs.key_plurxd_telemetry }}
+          path: target/rust-units/receipts/plurxd-telemetry/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Publish the plurxd-version receipt
+        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurxd_version != '' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-version-${{ steps.units.outputs.key_plurxd_version }}
+          path: target/rust-units/receipts/plurxd-version/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
       - name: Require every named test to pass
         if: ${{ inputs.units != '' && steps.units.outcome == 'success' }}
         env:

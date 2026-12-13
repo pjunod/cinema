@@ -23,7 +23,7 @@ out of did.
 
 ### 1.1 Served order is load order
 
-`WEB_ASSETS` in [`crates/plurxd/src/http/web.rs`](../../crates/plurxd/src/http/web.rs)
+`WEB_ASSETS` in [`crates/plurxd-http/src/http/web.rs`](../../crates/plurxd-http/src/http/web.rs)
 is the table, and the order of the rows is the order the browser runs them.
 One shared scope and no modules means hoisting is per file: **a row may only
 name a binding an earlier row declared**, at the moment it loads. Almost
@@ -251,7 +251,7 @@ field separate from credentials on Settings pages. [Implementation](../../crates
 Three places, one commit, or a test says so:
 
 1. The file, under the folder for its area, opening with `"use strict";`.
-2. A row in `WEB_ASSETS` (`crates/plurxd/src/http/web.rs`), at the point in
+2. A row in `WEB_ASSETS` (`crates/plurxd-http/src/http/web.rs`), at the point in
    the order where its dependencies are already declared.
 3. A `<script src="/assets/<path>"></script>` row in `index.html`, in the
    same position, in `<body>` after the sidecars.

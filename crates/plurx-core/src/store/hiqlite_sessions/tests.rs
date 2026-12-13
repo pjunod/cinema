@@ -494,13 +494,13 @@ fn the_lost_activation_answer_seam_has_no_caller_outside_tests() {
             "{hook}: {found:?}"
         );
         assert!(
-            found[1].ends_with("plurxd/src/http/shared_source_forwarding_tests.rs"),
+            found[1].ends_with("plurxd-http/src/http/shared_source_forwarding_tests.rs"),
             "{hook}: {found:?}"
         );
     }
     // That forwarding module is compiled only for tests.
     let playback =
-        std::fs::read_to_string(crates.join("plurxd/src/http/shared_source_playback.rs"))
+        std::fs::read_to_string(crates.join("plurxd-http/src/http/shared_source_playback.rs"))
             .expect("read the Source playback module");
     assert!(playback.contains(
         "#[cfg(test)]\n#[path = \"shared_source_forwarding_tests.rs\"]\nmod actual_forwarding_tests;"

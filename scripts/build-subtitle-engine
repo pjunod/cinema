@@ -210,7 +210,7 @@ def build(output, archive=None, jobs=2, architecture=None):
         dependencies = loader_dependencies(binary)
         for relative, name in [("licenses/whisper.cpp.LICENSE.txt", "whisper.cpp.LICENSE.txt"),
                                ("licenses/whisper-models.LICENSE.txt", "whisper-models.LICENSE.txt"),
-                               ("crates/plurxd/src/subtitle_models/self-test.wav", "self-test.wav")]:
+                               ("crates/plurxd-media-core/src/subtitle_models/self-test.wav", "self-test.wav")]:
             shutil.copyfile(ROOT / relative, stage / name)
         facts = {key: PIN[key] for key in ["version", "adapter_contract", "source_commit", "source_archive_sha256", "build_options"]}
         facts.update(platform=("macos" if system == "Darwin" else "linux") + "-" + machine,

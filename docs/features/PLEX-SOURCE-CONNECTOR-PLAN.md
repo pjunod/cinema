@@ -243,7 +243,7 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
 
 ### 4.2 Manager, store, routes
 
-- `PlexAccountManager` (`crates/plurxd/src/plex_account.rs`) on `AppState`:
+- `PlexAccountManager` (`crates/plurxd-app/src/plex_account.rs`) on `AppState`:
   one pending link per user, a global cap on concurrently polled PINs (8) and
   a per-user rate limit on link starts, poll at 2 s until `expiresAt`,
   `kick: Notify`.
@@ -309,7 +309,7 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   plans for Plex's ~2 Mbps relay cap (§7.2). Connection class is shown in
   diagnostics.
 
-## 6. Catalogue adapter (`crates/plurxd/src/plex_source/{catalogue,reader}.rs`)
+## 6. Catalogue adapter (`crates/plurxd-http/src/plex_source/{catalogue,reader}.rs`)
 
 ### 6.1 Identity
 
