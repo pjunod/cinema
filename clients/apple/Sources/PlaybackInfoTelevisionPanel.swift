@@ -179,6 +179,7 @@ struct PlaybackInfoTelevisionPanel: View {
                 .buttonStyle(PlaybackInfoTVRowStyle())
                 .focused($focusedTopic, equals: topic.id)
                 .accessibilityLabel(topic.spokenPhrase)
+                .accessibilityIdentifier("playback-info-topic:\(topic.id)")
             }
             if let onTogglePin {
                 Button(action: onTogglePin) {
@@ -228,6 +229,7 @@ struct PlaybackInfoTelevisionPanel: View {
                 Text(PlaybackInfoPager.position(page: navigation.page, pages: document.pages,
                                                 screen: index, screens: screens.count))
                     .font(PlaybackInfoStyle.secondary).foregroundStyle(PlaybackInfoStyle.text2)
+                    .accessibilityIdentifier("playback-info-position")
             }
             ForEach(visible) { group in
                 PlaybackInfoGroupView(group: group, compactLabels: true)
@@ -236,8 +238,17 @@ struct PlaybackInfoTelevisionPanel: View {
                     .focusable(focusTarget == group.id || focusTarget == nil)
                     .focused($focusedGroup, equals: group.id)
                     .accessibilityLabel(group.title ?? navigation.page.label)
+                    .accessibilityIdentifier("playback-info-group:\(group.id)")
             }
         }
+        #if DEBUG
+        // A plain focusable view reports no focus to XCUITest; the native
+        // navigation journey reads the group the focus engine gave focus to.
+        .background(alignment: .topLeading) {
+            Text(focusedGroup ?? "none").font(.caption2).opacity(0.01).frame(width: 2, height: 2)
+                .accessibilityIdentifier("playback-info-focus-debug")
+        }
+        #endif
         .onMoveCommand { direction in move(direction, screens: screens) }
         .onAppear { focusFirst(of: visible, preferring: navigation.group) }
         // A group that disappears or is split again must not take focus with it.
