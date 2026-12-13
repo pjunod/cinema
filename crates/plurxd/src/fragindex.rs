@@ -60,6 +60,49 @@ const PACKET_PROBE_ATTEMPT_MAX_BYTES: u64 = 1024 * 1024;
 const PACKET_PROBE_AGGREGATE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const PACKET_PROBE_TAIL_OFFSETS_SECS: [i64; 3] = [128, 512, 2_048];
 
+/// Smallest pass worth measuring: short reads are dominated by open and seek.
+const INDEX_RATE_SAMPLE_MIN_BYTES: u64 = 256 * 1024 * 1024;
+const INDEX_RATE_SAMPLE_MIN_SECS: f64 = 30.0;
+
+/// Whole-file read rate this node's index passes have measured, in bytes per
+/// second (an exponentially weighted mean; 0 until the first sample).
+///
+/// The by-size budget used to plan for a fixed 24 MiB/s. Shared network
+/// storage serving several background readers can sustain a third of that
+/// (Cinema, December 2026: 7-10 MB/s per stream), so every large first pass
+/// was killed with `index_budget_exceeded` a third of the way in and reread
+/// from byte 0 with a measured budget, taking any ride-along title scan down
+/// with it. Planning from the rate this node actually sees removes that
+/// wasted read without loosening the bound on a pass that stops progressing
+/// relative to its peers.
+static INDEX_READ_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record what one index pass read in its active (unpaused) time.
+fn observe_index_read_rate(bytes: u64, active: Duration) {
+    let secs = active.as_secs_f64();
+    if bytes < INDEX_RATE_SAMPLE_MIN_BYTES || secs < INDEX_RATE_SAMPLE_MIN_SECS {
+        return;
+    }
+    let sample = (bytes as f64 / secs) as u64;
+    let _ = INDEX_READ_RATE.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |current| {
+            Some(if current == 0 {
+                sample
+            } else {
+                // Weight 1/4: a few passes move it, one outlier does not.
+                current - current / 4 + sample / 4
+            })
+        },
+    );
+}
+
+/// Return the smoothed local index rate, or zero before the first sample.
+pub(crate) fn measured_index_read_rate() -> u64 {
+    INDEX_READ_RATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 type IndexProgress = dyn Fn(u64, i64, usize) + Send + Sync;
 pub(crate) type SharedIndexProgress = Arc<dyn Fn(&PassProgress) + Send + Sync>;
 
@@ -3993,7 +4036,7 @@ async fn build_with_args_owned(
             }
             _ => output_bytes,
         };
-        crate::state::observe_index_read_rate(bytes, read_started.elapsed());
+        observe_index_read_rate(bytes, read_started.elapsed());
     }
     let (mut outcomes, deadline_fired) = match result {
         Some(Ok(answers)) => {

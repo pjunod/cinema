@@ -234,7 +234,7 @@ pub(crate) fn rolling_start_event(
     detail: Option<&str>,
 ) -> plurx_core::domain::PlaybackEvent {
     plurx_core::domain::PlaybackEvent {
-        at_unix_ms: crate::state::clock_ms(),
+        at_unix_ms: crate::clock::clock_ms(),
         session_id: Some(session_log_id(session_id)),
         file_id: Some(file_id),
         event: ROLLING_START_EVENT.to_owned(),

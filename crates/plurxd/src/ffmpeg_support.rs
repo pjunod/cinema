@@ -968,7 +968,7 @@ pub async fn report(system: &crate::system_info::SystemInfo) -> SupportReport {
     report
 }
 
-fn apply_runtime_results(report: &mut SupportReport, system: &crate::state::SystemInfo) {
+fn apply_runtime_results(report: &mut SupportReport, system: &crate::system_info::SystemInfo) {
     for row in &mut report.rows {
         if !row.applicable || !row.included {
             continue;
@@ -1024,7 +1024,7 @@ fn apply_runtime_results(report: &mut SupportReport, system: &crate::state::Syst
     }
 }
 
-fn amd_vulkan_validated(system: &crate::state::SystemInfo) -> bool {
+fn amd_vulkan_validated(system: &crate::system_info::SystemInfo) -> bool {
     let proof = &system.tone_map;
     let selected = proof.selected();
     if !proof.ran
@@ -1055,7 +1055,7 @@ mod tests {
         use crate::pipeprobe::PipelineVerdict;
         use plurx_core::transcode::{EncoderDeviceBinding, GraphicsDevice};
 
-        let mut system = crate::state::SystemInfo::default();
+        let mut system = crate::system_info::SystemInfo::default();
         system.encoders.vaapi = true;
         system.encoders.graphics_devices.push(GraphicsDevice {
             id: "card".into(),
@@ -1085,7 +1085,7 @@ mod tests {
             verdict(Pipeline::TonemapVaapi, false),
             verdict(Pipeline::LibplaceboVaapi, true),
         ];
-        let native = |system: &crate::state::SystemInfo, included: bool| {
+        let native = |system: &crate::system_info::SystemInfo, included: bool| {
             let mut inventory = Inventory::default();
             if included {
                 inventory
