@@ -522,6 +522,27 @@ test("a decoded first frame ends Starting even when the picture is paused at zer
   assert.equal(cold.state, "starting");
 });
 
+test("a remux draws no encoder or encode speed, even when its status carries a speed", () => {
+  // A copy's producer may report ffmpeg's speed; nothing is encoded, so the
+  // contract offers neither row for kind R (applies_to T C L).
+  for (const field of ["encoder", "encode_speed"]) {
+    assert.ok(!contract.fields.find((f) => f.id === field).applies_to.includes("R"), field);
+  }
+  const telemetry = { encode_speed: "31.20×", encoder: "copy" };
+  const sentCopy = { session: { kind: "hls", id: "s-1" }, video: { action: { value: "copy", basis: "planned" } } };
+  for (const p of [
+    { method: "remux", copyHls: true, sessionId: "s-1", health: { id: "s-1", recent_speed: 31.2, sent_stream: sentCopy } },
+    { method: "remux", copyHls: true, sessionId: "s-1", health: { id: "s-1", recent_speed: 31.2 } },
+    { method: "remux", streamId: "x-1", health: { recent_speed: 31.2 } },
+  ]) {
+    const readings = playerReadings({ ttffMs: 500, source: {}, reasons: [], ...p },
+      { readyState: 4, currentTime: 30, paused: false, ended: false }, { telemetry });
+    assert.equal(readings.kind, "R");
+    const rows = pi.playbackInfoModel(readings).pages.flatMap((page) => page.groups.flatMap((group) => group.rows));
+    assert.ok(!rows.some((row) => row.id === "encode_speed" || row.id === "encoder"), JSON.stringify(p));
+  }
+});
+
 test("the Overview audio line and the strip never present the source track as what is sent", () => {
   // A TrueHD 7.1 file transcoded to AAC stereo. Without sent audio in the
   // description, the start response's delivery for the playing track comes
