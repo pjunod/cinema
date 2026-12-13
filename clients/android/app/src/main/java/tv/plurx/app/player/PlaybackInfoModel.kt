@@ -252,7 +252,7 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
         "observed_rate" -> details.observedRate to null
         "stream_rate" -> details.streamRate to null
         "started_in" -> details.startedIn to null
-        "status" -> server(serverJobState(details)?.word) to null
+        "status" -> serverJobState(details).let { server(it?.word) to it?.note }
         "encoder" -> (status?.encoder ?: details.encoder)?.takeIf { it.isNotBlank() && it != "pending" } to null
         "encode_speed" -> speed?.let { String.format(Locale.US, "%.2f×", it) + if (final) " · final" else stale } to
             if (activeSpeed == null && status?.recent_speed == null && status?.speed != null) "average" else null
@@ -303,7 +303,8 @@ internal enum class InfoTone { Plain, Muted, Changed, Ok, Warn, Bad, Info }
 internal enum class InfoGlyph { Play, Pause, Clock, Warning, Check, Swap, Download, Error }
 
 /** A glyph and its word, so status is never colour alone (reference §2). */
-internal data class InfoStatus(val word: String, val glyph: InfoGlyph, val tone: InfoTone)
+/** A status word and its mark; [note] is drawn under the value on the line that shows it. */
+internal data class InfoStatus(val word: String, val glyph: InfoGlyph, val tone: InfoTone, val note: String? = null)
 
 internal sealed interface InfoLine {
     /** The contract fields this line draws; each field is drawn once, on its home page. */
@@ -446,7 +447,7 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
             v("stream_rate")?.let { InfoLine.Pair("Stream bitrate", it, fields = listOf("stream_rate")) },
         ).takeIf { it.isNotEmpty() }?.let { add(InfoGroup("Network", it)) }
         listOfNotNull(
-            v("status")?.let { InfoLine.Pair("State", it, status = serverState, fields = listOf("status", "held", "hold_reason")) },
+            v("status")?.let { InfoLine.Pair("State", it, n("status"), status = serverState, fields = listOf("status", "held", "hold_reason")) },
             v("server_ready")?.let { InfoLine.Pair("Ready on server", it, fields = listOf("server_ready", "ready_state")) },
             v("encoder")?.let { InfoLine.Pair("Encoder", it, fields = listOf("encoder")) },
             v("encode_speed")?.let { InfoLine.Pair("Encode speed", it, n("encode_speed"), fields = listOf("encode_speed")) },
@@ -623,13 +624,14 @@ private fun serverProducerCompleted(details: PlaybackInfoDetails): Boolean =
 
 internal fun serverJobState(details: PlaybackInfoDetails): InfoStatus? {
     if (details.kind == SessionKind.LiveTv) {
-        val state = details.liveServerState?.lowercase(Locale.US) ?: return null
-        return when (state) {
-            "starting", "tuning", "queued", "pending" -> InfoStatus("Queued", InfoGlyph.Clock, InfoTone.Muted)
-            "active", "running", "streaming", "playing", "ready" -> InfoStatus("Running", InfoGlyph.Play, InfoTone.Ok)
-            "failed", "error" -> InfoStatus("Failed", InfoGlyph.Error, InfoTone.Bad)
-            "stopped", "ended", "completed" -> InfoStatus("Completed", InfoGlyph.Check, InfoTone.Ok)
-            else -> InfoStatus(state.replaceFirstChar { it.uppercase() }, InfoGlyph.Play, InfoTone.Muted)
+        // The server's four phases (`session_phase_name`, live_tv.rs), read
+        // as Apple and the web read them; any other word draws no row.
+        return when (details.liveServerState?.lowercase(Locale.US)) {
+            "starting" -> InfoStatus("Queued", InfoGlyph.Clock, InfoTone.Muted)
+            "active" -> InfoStatus("Running", InfoGlyph.Play, InfoTone.Ok)
+            "provisional" -> InfoStatus("Running", InfoGlyph.Play, InfoTone.Ok, note = "Plan not yet confirmed")
+            "failed" -> InfoStatus("Failed", InfoGlyph.Error, InfoTone.Bad)
+            else -> null
         }
     }
     val status = details.sessionStatus ?: return null
