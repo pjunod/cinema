@@ -11,7 +11,7 @@ replay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(replay)
 
 
-CLUSTER_LIBRARIES = ('plurxd-playback', 'plurxd-media-core')
+CLUSTER_LIBRARIES = ('plurxd-playback', 'plurxd-media-core', 'plurxd-app', 'plurxd-http')
 
 
 class ReplayTests(unittest.TestCase):

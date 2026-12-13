@@ -587,7 +587,7 @@ class ControlRequestWireCase(unittest.TestCase):
 # no explicit entry names is the gap this closes: every client falls through
 # to its generic stop for it, so a waitable refusal never retries and a
 # terminal one has no row a client author can find.
-CREATE = ROOT / "crates/plurxd/src/http/hls/create.rs"
+CREATE = ROOT / "crates/plurxd-http/src/http/hls/create.rs"
 TRANSCODE_ERRORS = ROOT / "crates/plurxd-media-core/src/transcode/errors.rs"
 SURFACE = ROOT / "tests/playback/playback-surface-contract.json"
 APPLE_CREATE_RETRY = ROOT / "clients/apple/Sources/PlayerControllerSupport.swift"

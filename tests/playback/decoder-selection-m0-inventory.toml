@@ -142,7 +142,7 @@ obligation = "own the FFmpeg copy/index child without claiming decoded-video hea
 [[surfaces]]
 id = "process.progressive_remux"
 kind = "copy_process"
-source = "crates/plurxd/src/http/stream.rs"
+source = "crates/plurxd-http/src/http/stream.rs"
 anchor = "async fn remux("
 obligation = "own the progressive copy/remux child and classify audio-only transcode separately"
 
@@ -495,28 +495,28 @@ obligation = "refuse ready state without complete qualified producer evidence"
 [[surfaces]]
 id = "offline.generation_cache"
 kind = "offline_lookup"
-source = "crates/plurxd/src/http/offline.rs"
+source = "crates/plurxd-http/src/http/offline.rs"
 anchor = "fn cached_offline_generation("
 obligation = "cache decoded manifests without weakening receipt validation"
 
 [[surfaces]]
 id = "offline.location_validation"
 kind = "offline_lookup"
-source = "crates/plurxd/src/http/offline.rs"
+source = "crates/plurxd-http/src/http/offline.rs"
 anchor = "async fn validate_package_candidate("
 obligation = "validate local or shared location and its qualified receipt"
 
 [[surfaces]]
 id = "offline.playlist"
 kind = "offline_serve"
-source = "crates/plurxd/src/http/offline.rs"
+source = "crates/plurxd-http/src/http/offline.rs"
 anchor = "pub async fn playlist("
 obligation = "serve only a verified playlist from the qualified generation"
 
 [[surfaces]]
 id = "offline.segment"
 kind = "offline_serve"
-source = "crates/plurxd/src/http/offline.rs"
+source = "crates/plurxd-http/src/http/offline.rs"
 anchor = "pub async fn segment("
 obligation = "serve only the authenticated object handle"
 

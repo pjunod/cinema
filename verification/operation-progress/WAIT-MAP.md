@@ -4,6 +4,19 @@
 
 This map supports [Operation progress](../../docs/cluster/OPERATION-PROGRESS-IMPLEMENTATION.md). It follows one `library_scan` or `metadata_refresh` job through the worker and names what must progress before a durable library request has a useful result. [Source anchors](source-anchors.json) record exact strings and whole-file hashes for load-bearing paths.
 
+## HTTP crate extraction — scoped source correspondence on 2026-12-12
+
+Table 44 now points to [`spawn_background_loops`](../../crates/plurxd-http/src/lib.rs#L710).
+The source pinned before the split matches tree `d65e01491706e795aea3c9feb726bb4e05329312`.
+Compared with that source, Phase 5 supplies explicit dependencies to the
+search and classification tasks. Compared with `ef91428fe677e985adc04f00d97b6a4b94d2589a`,
+the moved function has the same body and drops the old crate-wide
+`plurx_dv_segment_probe` lint condition. The scheduler and background worker
+still spawn in the same order, each with the existing transcode handle as
+its only argument. Neither takes a shutdown token. Table 44 retains its
+exact source anchor. The existing model, configurations and historical
+source snapshot remain tied to their prior evidence.
+
 ## Ordinary finite collector — scoped source correspondence on 2026-11-04
 
 Codex parent `/root` compared collector candidate `9ea38401cae75fea34035560711f5a3021b35a85`
@@ -85,7 +98,7 @@ review awaiting an independent check, not execution evidence.
 | T4 behaviour (source) | Model action or property | Still holds? | Model change |
 |---|---|---|---|
 | `scan_request` joins the request record with its v2 sidecar (`waiting_on`, `files`); `scan_request_creator` reads the creating key ([`library_work.rs`](../../crates/plurxd/src/library_work.rs)) | None; read-only observation by the HTTP caller | Yes: reads only; no queue, domain, binding or publication state changes | None |
-| The status projection reports `running` for a pending request whose job holds a live claim, and `code: path_unreadable` for a failed request whose error says so ([`state.rs`](../../crates/plurxd/src/state.rs)) | None; derived from the durable record | Yes: pure projection of existing fields | None |
+| The status projection reports `running` for a pending request whose job holds a live claim, and `code: path_unreadable` for a failed request whose error says so ([`library_work.rs`](../../crates/plurxd-app/src/library_work.rs)) | None; derived from the durable record | Yes: pure projection of existing fields | None |
 
 Whole-file pins only are refreshed; models, configurations and properties are
 unchanged.
@@ -103,7 +116,7 @@ adds typed path outcomes, `request_key` replay, `wait_ms` and
 | `request_scan_v2`: admission through `enqueue_library_work_v2` (reviewed with T1); a colliding `request_key` answers with the existing request; an advisory `queue_position:<n>` write when the request joins a running targeted job ([`library_work.rs`](../../crates/plurxd/src/library_work.rs)) | None in the worker models: each starts with one selected durable request already admitted | Yes: admission creates or joins demand through the unchanged `ENQUEUE_SQL`; the replay read and the advisory write change no queue, domain, binding or publication state | None |
 | `await_scan_request`: the HTTP caller waits on a per-request local `Notify` with a bounded re-read of the durable record, then forgets the signal | None; caller-side waiting outside the worker | Yes: the worker's completion transaction and its waiter settlement are unchanged; the durable record stays the authority | None |
 | A target under a root that cannot be read becomes `TargetError::Unreadable`, recorded as the request's failed result; a target outside every root stays `OutsideRoots` ([`library_work.rs`](../../crates/plurxd/src/library_work.rs), [`scan/mod.rs`](../../crates/plurx-core/src/scan/mod.rs), new `scan/containment.rs`) | Durable jobs `ApplyPublication` (none happens); operation progress `CompleteSend`/`StoreApply` (`complete_library_work` records the per-request result); worker refinement `CompleteSend` | Yes: the scan publishes nothing for that target and completes the request through the same fenced `complete_library_work` path that already recorded `OutsideRoots` failures | None |
-| `ScanAdmission` re-export ([`state.rs`](../../crates/plurxd/src/state.rs)) | None | Yes | None |
+| `ScanAdmission` re-export ([`state.rs`](../../crates/plurxd-http/src/state.rs)) | None | Yes | None |
 
 Whole-file pins only are refreshed; models, configurations and properties are
 unchanged.
@@ -130,7 +143,7 @@ library.
 | A targeted candidate this node does not claim: skipped before the claim while playback protection is set (`background_yield_reason()`) or this node may not run cluster jobs (`may_run_cluster_jobs`), or refused by `CLAIM_SQL` at the two-holder provider cap or on a lost race. While the job is still queued (protection, the provider cap), `refresh_targeted_wait` rewrites `waiting_on` to `full_scan:<library>` when its own fence's lease is visibly live, otherwise to empty ([`background_jobs.rs`](../../crates/plurxd-admission/src/background_jobs.rs) `claim_library`, `library_candidate_readiness`) | No modeled transition: operation progress `StoreApply` claims unconditionally and has no claim-refused outcome | Yes: the job holds no claim, domain or binding; the probe-only admission is dropped at `continue`. The lease read is a local hint (`lease_expiry_hint`) and the write is advisory sidecar state, holding no lock | None |
 | Fence refusal of a targeted job: advisory `waiting_on = full_scan:<library>`, yield with not-before `min(driver, now+250 ms)`; acquired fence clears `waiting_on`; a non-targeted release wakes the local library loop ([`env.rs`](../../crates/plurxd/src/library_work/env.rs)) | Durable jobs `AcquireDomain`, `RefusalRelease`, `RefusalSettle` (`notBefore = sample + YieldMs`); operation progress `PeerAcquire`, `CallerReturn` (domain refused), `Wake`; worker refinement `DomainSend`/`DomainApply`, `Wake` | Yes: the refusal still releases nothing it does not own and yields with a positive not-before. `YieldMs` (2) is an abstract positive delay; the model keeps no duration ratio (its `LeaseMs` is 1). The concrete 5 s and 250 ms both map to it. The local wake only shortens polling, a fairness premise | None; the bind-refusal row now names both delays |
 | Targeted scan with `expected_files`: forced probe of the named files and per-file placed reports written to the sidecar ([`library_work.rs`](../../crates/plurxd/src/library_work.rs), [`scan/mod.rs`](../../crates/plurx-core/src/scan/mod.rs) `scan_path_targeted`) | Durable jobs `BindAttempt` → `FacadePrecheck`/`Submit`/`ApplyPublication`; operation progress `ScanStart`…`ScanFinish`, `ItemSend`, `CompleteSend`; worker refinement `ScanStart`, `ItemSend` | Yes: it publishes through the same bound `PublicationStore` and `insert_item_fenced` after binding (bind-before-work unchanged). The report write is advisory sidecar state | None |
-| Local completion signals for `wait_ms` and the targeted scan returning placed reports ([`state.rs`](../../crates/plurxd/src/state.rs)) | None; caller-side waiting outside the worker | Yes: node-local `Notify`; the durable request record stays the authority | None |
+| Local completion signals for `wait_ms` and the targeted scan returning placed reports ([`library_work.rs`](../../crates/plurxd-app/src/library_work.rs)) | None; caller-side waiting outside the worker | Yes: node-local `Notify`; the durable request record stays the authority | None |
 | At the start of a targeted pass, `process_library_requests` clears the requests' `waiting_on` ([`library_work.rs`](../../crates/plurxd/src/library_work.rs)) | None; inside `ScanStart`'s bound work, before any publication | Yes: a plain sidecar write through the Store, not the publisher; it holds no queue-token or publication lock across the await and changes no authority state | None |
 
 **Isolation from a running scan.** The targeted job requires no source
@@ -284,8 +297,8 @@ heartbeat, publication or domain-release lock order.
 
 [Startup](../../crates/plurxd/src/lib.rs) registers the exact Store/backend
 and awaits verified recovery (`crates/plurxd/src/source_custody/recovery.rs`, removed)
-before producers. [The scheduler](../../crates/plurxd/src/state.rs) retries it
-before ordinary settled-source replay. The new path clones its Store context
+before producers. In the reviewed tree, the scheduler in `state.rs` retries
+recovery before ordinary settled-source replay. The new path clones its Store context
 before filesystem/Store work; its registry mutex is not held across an await.
 It may still await filesystem durability and authoritative Store replies.
 The existing finite worker model does not include these startup/scheduler
@@ -363,7 +376,7 @@ The selected domain/token/publication bodies, library iteration/reconciliation
 body, try-only physical admission, worker-loop signatures and main worker
 spawn anchor remain. The library entry file adds a probe-input module;
 [manager construction](../../crates/plurxd-media-core/src/transcode/manager/construct.rs),
-[state](../../crates/plurxd/src/state.rs) and
+[state](../../crates/plurxd-http/src/state.rs) and
 [startup](../../crates/plurxd/src/lib.rs) wire source identity, custody replay
 and modules around those retained boundaries. This audit does not establish
 whole-daemon lock ordering or liveness. Only reviewed whole-file fingerprints
@@ -374,7 +387,7 @@ Static mapping validation is separate from TLC or runtime qualification.
 ## HTTP-to-HTTPS redirect — scoped source audit on 2026-11-01
 
 Codex landing agent `/root/triage_ready_prs` compared PR #1308's integrated
-[startup source](../../crates/plurxd/src/lib.rs) with main
+[startup source](../../crates/plurxd-http/src/lib.rs) with main
 `eb3229a65bf056e54b9f76ae9b1bcd78acbf72cc`. The delta validates the
 boot-active redirect port and wraps only the public HTTP router after the
 separate HTTPS and Jellyfin listeners retain the original router. The mapped
@@ -418,9 +431,8 @@ premise or historical receipt and supplies no new runtime or TLC evidence.
 
 Codex agent `coverage_review` compared main `66a33d723` with incoming main
 `10f45ae5f2619ab3e807b5576bf6ffb39ade6e86` and the repair worktree.
-[Startup](../../crates/plurxd/src/lib.rs) adds a read-only Sharing host
-capability command and separate host-reconciliation and invitation-network
-loops using the existing background shutdown token. The mapped
+Startup adds a [read-only Sharing host capability command](../../crates/plurxd/src/lib.rs)
+and [separate host-reconciliation and invitation-network loops](../../crates/plurxd-http/src/lib.rs) using the existing background shutdown token. The mapped
 `background_work_loop` call, selected library scheduler/worker bodies and
 token/publication wait and lock order are unchanged. Sharing host setup and
 invitation-network lifecycle, including their child work and shutdown, remain
@@ -472,8 +484,9 @@ bodies: local maintenance and absent committed-voter authority still refuse
 selected library work. Membership lifecycle, status and drain behavior are
 outside this selected-worker model; this audit does not prove them.
 
-[State](../../crates/plurxd/src/state.rs) adds only a `cfg(test)` backfill
-module declaration. Tables 42–43 retain the scheduler/worker bodies, selected
+In the audited tree, `state.rs` added only a `cfg(test)` backfill module
+declaration. The fixture is now mounted in the
+[job manager](../../crates/plurxd-app/src/job_manager.rs). Tables 42–43 retain the scheduler/worker bodies, selected
 claim/bind/renew/settle/publication flow and token/publication wait and lock
 ordering. Four whole-file row pins follow this source; exact anchors remain
 unique. Model/configuration/toolchain bytes, bounds, fairness premises,
@@ -820,10 +833,10 @@ Useful completion is the durable state change: the request has a non-null result
 | Request batches: [`process_library_requests`](../../crates/plurxd/src/library_work.rs#L440) | Queue and domain ownership; sequential request reads, scans and result writes. | Store reads return; full/targeted scan returns; result write returns. At most 8 rounds × 256 pending rows per invocation, then Yield. | Row-count bound does not bound files in a full scan or provider calls per library. Model a finite request batch, not fixed total duration. |
 | Walk, stat and media: [`scan_library_with_publication_and_prune_limit`](../../crates/plurx-core/src/scan/mod.rs#L762), [`spawn_walker_with_entry_hook`](../../crates/plurx-core/src/scan/mod.rs#L85), [`record_candidates`](../../crates/plurx-core/src/scan/mod.rs#L1437) | Domain lease and physical admission remain held. Walker runs in `spawn_blocking`; MPSC capacity is 4 pages × 256 entries; `blocking_send` waits for receiver capacity. Scanner drains pages and awaits walker join. | Receiver drains pages; walker advances through `WalkDir`; receiver closure/cancellation is checked per entry. Per-file stat, probe, placement and Store calls are sequential. | Checks do not interrupt a blocked filesystem syscall. WalkDir/stat/root readiness has no source-level wall-time bound; a stuck mount can delay join while the lease expires. Managed media children have wall timeout and kill/reap, which does not bound filesystem I/O. Model finite filesystem calls as a premise. |
 | Fenced item insertion: [`insert_item`](../../crates/plurx-core/src/store/publication.rs#L474), [`insert_item_fenced`](../../crates/plurx-core/src/store/hiqlite_publication.rs#L1024), [`atomic_publication`](../../crates/plurx-core/src/store/hiqlite_publication.rs#L293) | `fenced_call` holds domain fence write guard across Store; scanner also holds queue claim, lease and admission. | ID allocation, then a replicated transaction atomically renews/checks lease and inserts item; at most 4 identity-conflict attempts. Vendor leader path awaits Raft `client_write`; follower sends stream request then awaits oneshot; SQLite writer handles transactions serially. No reverse app-lock callback found. | TimedClient wraps transaction in a 3 s timeout, including hiqlite rate-limit wait and forwarding. Timeout drops caller future; it does not prove an already-submitted transaction rolled back. Model timeout as ambiguous intermediate catalogue progress, not completion. |
-| Enrichment/provider work: [`JobManager::enrich`](../../crates/plurxd/src/state/job_manager.rs#L4732), [`metadata` bounds](../../crates/plurx-core/src/metadata/mod.rs#L43) | Queue claim, domain lease and physical admission; each fenced publication reacquires domain lock. | Provider replies or per-item deadline end individual work. | TMDB connect/read/total are 5/10/30 s, provider budget 60 s, item deadline 120 s. Item count is unbounded, so there is no whole-library completion bound. Model finite provider processing as a named premise. |
+| Enrichment/provider work: [`JobManager::enrich`](../../crates/plurxd-app/src/job_manager.rs#L4731), [`metadata` bounds](../../crates/plurx-core/src/metadata/mod.rs#L43) | Queue claim, domain lease and physical admission; each fenced publication reacquires domain lock. | Provider replies or per-item deadline end individual work. | TMDB connect/read/total are 5/10/30 s, provider budget 60 s, item deadline 120 s. Item count is unbounded, so there is no whole-library completion bound. Model finite provider processing as a named premise. |
 | Complete request / lost reply: [`complete_library_request`](../../crates/plurxd/src/library_work.rs#L630), [`complete`](../../crates/plurx-core/src/store/background_jobs_library.rs#L221), [`COMPLETE_SQL`](../../crates/plurx-core/src/store/background_jobs_library.rs#L241) | Queue-token mutex and domain fence read guard held through conditional update. | One `UPDATE ... RETURNING` records result only if request/waiter are pending and exact queue claim + bound live domain lease still match. The same transaction's `background_library_request_completed` trigger marks the waiter succeeded/failed and settles the parent job when no waiters remain. On false/error, worker reads by request ID; any non-pending waiter prevents rerun. The useful-completion predicate is narrower: result non-null plus waiter succeeded/failed. Pending propagates error for retry. | Mutation timeout 3 s; authoritative read has its own Store read policy. Model the durable terminal state change separately from the worker's observation: direct `Ok(true)` or the follow-up read can reveal the terminal disposition; only non-null result plus waiter succeeded/failed is useful completion. A still-pending/error outcome is not completion. |
 | Release and retirement: [`ActiveJobLease::release`](../../crates/plurxd-base/src/job_lease.rs#L159), worker cleanup in [`work_library_queue`](../../crates/plurxd/src/library_work.rs#L395), [`ActiveBackgroundJob::finish`](../../crates/plurxd-admission/src/background_jobs.rs#L851), [`retire`](../../crates/plurxd-admission/src/background_jobs.rs#L2471) | Normal order: drop publisher; revoke/cancel and join domain heartbeat; release domain lease (up to 5 attempts, 100 ms delay); settle queue attempt if needed; cancel/join queue heartbeat; retire queue token; drop admission. Retirement holds queue mutex over settle/resolve. | In-flight renewal must finish before release samples token. Queue heartbeat joins before token retirement. These are sequential after work returns; no reverse lock nesting found in this normal path. | Store timeouts bound individual calls, not every await/join. Expiry branch still drains renewal. Model cleanup separately; no overall cleanup deadline is established. |
-| Daemon shutdown: [`schedule_loop`](../../crates/plurxd/src/state/job_manager.rs#L5381), [`background_work_loop`](../../crates/plurxd/src/state/job_manager.rs#L5470), spawns in [`main`](../../crates/plurxd/src/lib.rs#L3700-L3706) | These spawned loops receive no `background_shutdown` token and have no cancellation select. | Inspected daemon code has no explicit graceful cancel-and-join edge for these loops. Normal lease-loss path cancels and awaits work; task drop uses Drop code that revokes/cancels and aborts heartbeat handles, without RPC release or join. | No graceful-shutdown theorem. Runtime abort/process-exit semantics are outside this map; lease expiry is the durable fallback. |
+| Daemon shutdown: [`schedule_loop`](../../crates/plurxd-app/src/job_manager.rs#L5380), [`background_work_loop`](../../crates/plurxd-app/src/job_manager.rs#L5469), spawns in [`spawn_background_loops`](../../crates/plurxd-http/src/lib.rs#L963-L969) | These spawned loops receive no `background_shutdown` token and have no cancellation select. | Inspected daemon code has no explicit graceful cancel-and-join edge for these loops. Normal lease-loss path cancels and awaits work; task drop uses Drop code that revokes/cancels and aborts heartbeat handles, without RPC release or join. | No graceful-shutdown theorem. Runtime abort/process-exit semantics are outside this map; lease expiry is the durable fallback. |
 
 ## Authority and replicated-store boundaries
 

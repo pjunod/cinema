@@ -2460,6 +2460,8 @@ mod tests {
         [
             "plurx-core",
             "plurxd",
+            "plurxd-app",
+            "plurxd-http",
             "plurxd-base",
             "plurxd-cluster",
             "plurxd-playback",
@@ -2785,8 +2787,8 @@ mod tests {
                     || *path == "plurx-core/cluster/migration.rs"
                     // Test fixtures in `#[cfg(test)]` items the source cut
                     // keeps (it removes only a trailing `mod tests`).
-                    || *path == "plurxd/http/shared_source_assets.rs"
-                    || *path == "plurxd/http/shared_source_playback.rs")
+                    || *path == "plurxd-http/http/shared_source_assets.rs"
+                    || *path == "plurxd-http/http/shared_source_playback.rs")
             })
             .collect();
         assert!(
@@ -2824,9 +2826,7 @@ mod tests {
                     // FlooredClient, pinned below.
                     || *path == "plurx-core/cluster/membership.rs"
                     // rusqlite on a restore image, before any node serves it.
-                    || *path == "plurx-core/cluster/migration.rs"
-                    // `UPDATE settings … WHERE 0`: a backup anchor, no row.
-                    || *path == "plurxd/backup.rs")
+                    || *path == "plurx-core/cluster/migration.rs")
             })
             .collect();
         assert!(

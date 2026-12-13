@@ -32,8 +32,8 @@ NEXTEST_SHA256 = '1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7d
 IMAGE_DIGEST = '6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d'
 FFMPEG_VERSION = '8.1.3-Jellyfin'
 TEST_INPUTS = {
-    'crates/plurxd/src/http/applied_route_inventory.rs',
-    'crates/plurxd/src/http/stream/tests.rs',
+    'crates/plurxd-http/src/http/applied_route_inventory.rs',
+    'crates/plurxd-http/src/http/stream/tests.rs',
     'crates/plurxd-media-core/src/transcode/tests/chunk_05.rs',
 }
 # Reviewed clock/quality inputs still require exact hashes and affected-body witnesses.
@@ -55,7 +55,7 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
  'crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs',
  'crates/plurxd-media-core/src/fragment_index_cluster.rs',
  'crates/plurxd-media-core/src/source_fence.rs',
- 'crates/plurxd/src/http/browse.rs',
+ 'crates/plurxd-http/src/http/browse.rs',
  'crates/plurxd-base/src/prodsched.rs',
  'crates/plurxd-media-core/src/renditiondir.rs',
  'crates/plurxd-media-core/src/subtitle_source.rs',
@@ -72,8 +72,8 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
  'crates/plurxd-media-core/src/copyseg.rs',
  'crates/plurxd-media-core/src/dv_runtime.rs',
  'crates/plurxd-media-core/src/dv_segment.rs',
- 'crates/plurxd/src/http/hls/preparation.rs',
- 'crates/plurxd/src/http/hls/processed_upgrade.rs',
+ 'crates/plurxd-http/src/http/hls/preparation.rs',
+ 'crates/plurxd-http/src/http/hls/processed_upgrade.rs',
  'crates/plurxd-media-core/src/source_probe/fel_qualification.rs',
  'crates/plurxd-media-core/src/source_probe/title_work.rs',
  'crates/plurxd-media-core/src/source_probe/title_work_tests.rs',
@@ -179,7 +179,11 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # source root to the existing census and media I/O guard inputs.
 # Telemetry adds a receipt publisher and source roots for the same two guards.
 # rust_units.py updates only the playback cache path in a disk floor comment.
-# The S4 split adds the plurxd-media-core receipt to both workflows.
+# HTTP failures resolve the exact test against the discovered base suite,
+# including the prior daemon library or binary, before classification.
+# The S4 and HTTP splits add media-core, app and HTTP receipts.
+# The HTTP census follows the new crate and keeps its sibling source reads.
+# Guard inputs cover the moved code and both activation-answer checks.
 # The upload uses its own crate key and path. Existing build and test steps,
 # historical binary IDs, source pairs and original run bindings stay fixed.
 # rust_units.py re-reviewed for package-scoped development checks: only a
@@ -188,11 +192,11 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # #2509 extends archive retention to two days to cover Forgejo rounding.
 # The archive command, selected tests, runner bounds and verdict are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
- '.github/workflows/rust-units.yml': 'ec19515e8d674bee7035c16ab082805742d8124a76b7750774484c948afd3df9',
+ '.github/workflows/main-fast-lane.yml': 'b39a8163214e67ce31157f8cf483919bf2914b824488392f214c4ef8590e2285',
+ '.github/workflows/rust-units.yml': 'd3f86a4a885fb4a074aca2b7e86afe07220f882f7e8d9aef555b8e06f5e0b5d1',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
- 'validation/rust_units.py': '0040b722c3bf2094c87042ac88218c26143aebfd1107d47a1946df62f5f0825e'}
+ 'validation/rust_units.py': '795359f5031f4cf967a5e43549a3cbe93d3cdb5f601e35bcde197ebbde8764dd'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -209,7 +213,7 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # extends SQL, media I/O and process guard reads to their new source roots.
 # The display-target test now reads the media runtime and the VOD refusal
 # census reads daemon callers. Both are dynamic inputs only.
-RELOCATED_RUST_INPUTS_SHA256 = 'fd752918da3a1c5cec3a328cd8de8f3f4f56da375fba2088f142c44c8531c2b7'
+RELOCATED_RUST_INPUTS_SHA256 = '7e5461d82e49836904d9b452b641091c3b76431c679a84345f6809112bbe4a2c'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

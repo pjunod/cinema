@@ -345,7 +345,7 @@ class SubtitleEnginePackageCase(unittest.TestCase):
             self.assertNotIn("*", item["languages"])
 
     def test_speech_fixture_requires_recognizable_words_and_valid_timing(self):
-        provenance = json.loads((ROOT / "crates/plurxd/src/subtitle_models/self-test.provenance.json").read_text())
+        provenance = json.loads((ROOT / "crates/plurxd-http/src/subtitle_models/self-test.provenance.json").read_text())
         self.assertEqual(TOOL.digest(self.package / "self-test.wav"), provenance["sha256"])
         self.assertEqual(SMOKE.check_output("WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nAsk what you can do for your country.\n"), 1)
         for text in ["", "WEBVTT\n", "WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nSilence.\n",

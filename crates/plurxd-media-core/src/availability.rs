@@ -699,7 +699,7 @@ mod tests {
         let http = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace crates")
-            .join("plurxd/src/http");
+            .join("plurxd-http/src/http");
         // The authenticated GET and POST wrappers delegate to the real
         // decision handlers; neither may divert through detail observation.
         let routes = std::fs::read_to_string(http.join("mod.rs")).expect("read mod.rs");

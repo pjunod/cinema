@@ -484,16 +484,16 @@ class MainPreflightAdoptionCase(unittest.TestCase):
             "inputs": ["docs/PLAYBACK.md", "docs/ci/PYTHON-UNIT-PR-RECEIPTS.md",
                        "docs/streaming/PLAYBACK-CAPS-V2-PLAN.md",
                        "crates/plurx-core/src/playback/**",
-                       "crates/plurxd/src/http/stream/**",
+                       "crates/plurxd-http/src/http/stream/**",
                        "tests/validation/test_main_unit_receipts.py"],
             "pathsets": ["crates/plurx-core/src/playback/**",
-                         "crates/plurxd/src/http/stream/**"],
+                         "crates/plurxd-http/src/http/stream/**"],
             "reason": "Synthetic row: named documents plus glob-selected child sources.",
         }])
         selected = ["docs/PLAYBACK.md", "docs/ci/PYTHON-UNIT-PR-RECEIPTS.md",
                     "docs/streaming/PLAYBACK-CAPS-V2-PLAN.md",
                     "crates/plurx-core/src/playback/tests/child.rs",
-                    "crates/plurxd/src/http/stream/tests/child.rs",
+                    "crates/plurxd-http/src/http/stream/tests/child.rs",
                     "tests/validation/test_main_unit_receipts.py"]
         old, new = "e" * 40, "f" * 40
         saved = dict(adoption._TREE_CACHE)

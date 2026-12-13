@@ -1035,6 +1035,8 @@ mod tests {
         // Separate maps prevent equal file names in two crates from colliding.
         for (root, expected) in [
             ("plurxd/src", BTreeMap::new()),
+            ("plurxd-app/src", BTreeMap::new()),
+            ("plurxd-http/src", BTreeMap::new()),
             (
                 "plurxd-media/src",
                 BTreeMap::from([("pipeprobe.rs".to_owned(), 2)]),

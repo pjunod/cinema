@@ -111,7 +111,7 @@ These are source observations, not assertions about deployed settings.
 | Local encoder admission | [admission.rs](../../crates/plurxd-admission/src/admission.rs) | One owner of physical encoder/thread permits; no competing queue counters |
 | Media offers and routes | [media_pool.rs](../../crates/plurxd/src/media_pool.rs), [media_sessions.rs](../../crates/plurxd/src/media_sessions.rs), [http/hls.rs](../../crates/plurxd/src/http/hls.rs) | Keep live-session ownership separate from background jobs |
 | Local catalogue reads | `CatalogueReader` in [store/mod.rs](../../crates/plurx-core/src/store/mod.rs), [config.rs](../../crates/plurx-core/src/config.rs) | Existing mechanism is opt-in; E1 widens verified route coverage and makes the normal path automatic |
-| Semantic search | [library_search/semantic.rs](../../crates/plurxd/src/library_search/semantic.rs) | Keep local serving index; E2 distributes versioned item embeddings |
+| Semantic search | [library_search/semantic.rs](../../crates/plurxd-app/src/library_search/semantic.rs) | Keep local serving index; E2 distributes versioned item embeddings |
 | Settings and web layout | [http/system.rs](../../crates/plurxd/src/http/system.rs), [WEB-SHELL-LAYOUT.md](../clients/WEB-SHELL-LAYOUT.md) | Change backend enablement as well as checkbox behavior; use the existing split scripts |
 
 The current pre-transcode queue already uses a 30-second claim renewed every

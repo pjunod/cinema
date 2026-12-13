@@ -1,6 +1,6 @@
 """`docs/API.md` names every route the router registers, and invents none.
 
-The native API has no OpenAPI description — `crates/plurxd/src/http/mod.rs`
+The native API has no OpenAPI description — `crates/plurxd-http/src/http/mod.rs`
 says one "will be generated from these routes as they stabilize" and nothing
 generates it — so API.md is the specification five client platforms work
 from. A hand-written specification of 165 routes rots in two directions, and
@@ -24,7 +24,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-ROUTER = ROOT / "crates" / "plurxd" / "src" / "http" / "mod.rs"
+ROUTER = ROOT / "crates" / "plurxd-http" / "src" / "http" / "mod.rs"
 DOC = ROOT / "docs" / "API.md"
 CRATES = ROOT / "crates"
 

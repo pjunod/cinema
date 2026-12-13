@@ -54,8 +54,9 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # library (`-p plurxd --lib` for `-p plurxd --bin plurxd`); no web command changes.
 # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
 # cluster-wal-check at `-p plurxd-cluster --lib`; no web command changes.
+# HTTP extraction changes only the package for 64 cluster-wal-check tests.
 # Only build stamp comments changed in the Makefile.
-MAKEFILE_SHA256 = '8813d432a762ded26be54b080231d089d7f6c43d94d38f44ce807ea5fca0b417'
+MAKEFILE_SHA256 = 'e98980ec3e02e4faa4659e6297a0328e1fe70f06f4bd9075a287c7fcf130215b'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

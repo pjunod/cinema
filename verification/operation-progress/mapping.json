@@ -71,7 +71,7 @@
       },
       {
         "table": "08 worker acquisition and cleanup",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "anchor": "plurx_worker_control::library_driver::run_driver(&mut environment)",
         "scope": "item",
         "item": "impl JobManager > fn work_library_queue",
@@ -79,7 +79,7 @@
       },
       {
         "table": "09 domain lease acquisition",
-        "source": "crates/plurxd/src/library_work/env.rs",
+        "source": "crates/plurxd-app/src/library_work/env.rs",
         "anchor": "            Request::AcquireDomain => {",
         "scope": "arm",
         "item": "impl Environment for TokioEnvironment<'_> > fn perform > arm",
@@ -87,7 +87,7 @@
       },
       {
         "table": "10 work iteration bound",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "anchor": "for _ in 0..8 {",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
@@ -95,7 +95,7 @@
       },
       {
         "table": "11 lost reply resolution",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "anchor": "// A lost completion acknowledgement must not rerun a published result.",
         "scope": "item",
         "item": "impl JobManager > fn complete_library_request",
@@ -351,7 +351,7 @@
       },
       {
         "table": "42 daemon schedule loop no token",
-        "source": "crates/plurxd/src/state/job_manager.rs",
+        "source": "crates/plurxd-app/src/job_manager.rs",
         "anchor": "pub async fn schedule_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {",
         "scope": "item",
         "item": "impl JobManager > fn schedule_loop",
@@ -359,19 +359,19 @@
       },
       {
         "table": "43 daemon worker loop no token",
-        "source": "crates/plurxd/src/state/job_manager.rs",
-        "anchor": "pub(crate) async fn background_work_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {",
+        "source": "crates/plurxd-app/src/job_manager.rs",
+        "anchor": "pub async fn background_work_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {",
         "scope": "item",
         "item": "impl JobManager > fn background_work_loop",
-        "item_sha256": "6a0f170f5e41bbe44f01912e11b7425f1a3b8f19a1b05b4901bf83438e467e06"
+        "item_sha256": "f5d85c7e630d83f79028f4f472794c44db3b273483bcf9ea2ea238f3096acd53"
       },
       {
         "table": "44 main worker spawn no shutdown arg",
-        "source": "crates/plurxd/src/lib.rs",
+        "source": "crates/plurxd-http/src/lib.rs",
         "anchor": ".background_work_loop(std::sync::Arc::clone(&state.transcode)),",
         "scope": "item",
-        "item": "#![cfg_attr(plurx_dv_segment_probe, allow(dead_code))] #![cfg_attr(test, allow(clippy::disallowed_methods))] file > fn spawn_background_loops",
-        "item_sha256": "56853728e24131f1f6edd8a9e7100bbf3d1f1f1d52900dd246761d0d19c46903"
+        "item": "#![cfg_attr(test, allow(clippy::disallowed_methods))] file > fn spawn_background_loops",
+        "item_sha256": "740bfc201396e9595fac8913f3eb467176160df918c33ef2f0025e41efadb917"
       },
       {
         "table": "45 completion trigger updates waiter and parent job",
@@ -615,7 +615,7 @@
       },
       {
         "table": "same-file dependency of process_library_requests: library_work.rs fn trigger",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "anchor": "pub(super) async fn trigger(",
         "scope": "item",
         "item": "impl JobManager > fn trigger",
@@ -623,7 +623,7 @@
       },
       {
         "table": "same-file dependency of process_library_requests: library_work.rs fn check_active",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "anchor": "pub(super) fn check_active() -> Result<(), StoreError> {",
         "scope": "item",
         "item": "fn check_active",
@@ -631,7 +631,7 @@
       },
       {
         "table": "same-file dependency of process_library_requests: library_work.rs fn settle_library",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "anchor": "async fn settle_library(fence: &crate::background_jobs::JobFence, settlement: JobSettlement) {",
         "scope": "item",
         "item": "fn settle_library",
@@ -639,7 +639,7 @@
       },
       {
         "table": "same-file dependency of complete_library_request: library_work.rs fn notify_scan_waiter",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "anchor": "fn notify_scan_waiter(&self, request_id: &str) {",
         "scope": "item",
         "item": "impl JobManager > fn notify_scan_waiter",
@@ -647,7 +647,7 @@
       },
       {
         "table": "same-file dependency of perform: env.rs fn is_targeted",
-        "source": "crates/plurxd/src/library_work/env.rs",
+        "source": "crates/plurxd-app/src/library_work/env.rs",
         "anchor": "pub(super) fn is_targeted(job: &plurx_core::store::background_jobs::BackgroundJob) -> bool {",
         "scope": "item",
         "item": "fn is_targeted",
@@ -655,7 +655,7 @@
       },
       {
         "table": "same-file dependency of perform: env.rs const TARGETED_FENCE_REPOLL_MS",
-        "source": "crates/plurxd/src/library_work/env.rs",
+        "source": "crates/plurxd-app/src/library_work/env.rs",
         "anchor": "const TARGETED_FENCE_REPOLL_MS: i64 = 250;",
         "scope": "item",
         "item": "const TARGETED_FENCE_REPOLL_MS",
@@ -663,7 +663,7 @@
       },
       {
         "table": "same-file dependency of perform: env.rs fn new",
-        "source": "crates/plurxd/src/library_work/env.rs",
+        "source": "crates/plurxd-app/src/library_work/env.rs",
         "anchor": "pub(super) fn new(",
         "scope": "item",
         "item": "impl<'a> TokioEnvironment<'a> > fn new",
@@ -671,7 +671,7 @@
       },
       {
         "table": "same-file dependency of perform: env.rs fn poll_work",
-        "source": "crates/plurxd/src/library_work/env.rs",
+        "source": "crates/plurxd-app/src/library_work/env.rs",
         "anchor": "async fn poll_work(&mut self) -> WorkOutcome {",
         "scope": "item",
         "item": "impl<'a> TokioEnvironment<'a> > fn poll_work",
@@ -999,7 +999,7 @@
       },
       {
         "table": "same-file dependency of schedule_loop: state.rs fn schedule_tick",
-        "source": "crates/plurxd/src/state/job_manager.rs",
+        "source": "crates/plurxd-app/src/job_manager.rs",
         "anchor": "async fn schedule_tick(self: &Arc<Self>, transcode: &Arc<TranscodeManager>) -> bool {",
         "scope": "item",
         "item": "impl JobManager > fn schedule_tick",
@@ -1007,7 +1007,7 @@
       },
       {
         "table": "same-file dependency of schedule_loop: state.rs fn scan_on_startup",
-        "source": "crates/plurxd/src/state/job_manager.rs",
+        "source": "crates/plurxd-app/src/job_manager.rs",
         "anchor": "async fn scan_on_startup(self: &Arc<Self>) {",
         "scope": "item",
         "item": "impl JobManager > fn scan_on_startup",
@@ -1015,7 +1015,7 @@
       },
       {
         "table": "same-file dependency of background_work_loop: state.rs fn background_work_loop_with_ready",
-        "source": "crates/plurxd/src/state/job_manager.rs",
+        "source": "crates/plurxd-app/src/job_manager.rs",
         "anchor": "async fn background_work_loop_with_ready(",
         "scope": "item",
         "item": "impl JobManager > fn background_work_loop_with_ready",

@@ -1208,6 +1208,47 @@ class VerdictTests(unittest.TestCase):
                     self.assertIn(message, err.getvalue())
                     self.assertEqual(out.getvalue(), "")
 
+    def test_partial_http_move_resolves_each_failure_by_qualified_base_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            moved = "startup_tests::cold_start"
+            retained = "tests::runtime_owner"
+            unmapped = "http::tests::added"
+            existing = "http::tests::existing"
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd": [f"plurxd {retained}"],
+                "plurxd-http": [f"plurxd-http {case}" for case in (moved, unmapped, existing)],
+            }}))
+            listing = Path(directory, "merge-base-listing.json")
+            listing.write_text(json.dumps({"rust-suites": {
+                "plurxd": {"testcases": {case: {"ignored": False} for case in (moved, retained)}},
+                "plurxd-http": {"testcases": {existing: {"ignored": False}}},
+            }}))
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                          "--base-listing", str(listing)]), 0)
+            self.assertEqual(out.getvalue().splitlines(), [
+                f"binary_id(=plurxd) & (test(={moved}) | test(={retained})) | "
+                f"binary_id(=plurxd-http) & (test(={existing}))",
+            ])
+            log = Path(directory, "merge-base.log")
+            log.write_text(f"        FAIL [   0.010s] plurxd {moved}\n"
+                           f"        PASS [   0.010s] plurxd {retained}\n"
+                           f"        FAIL [   0.010s] plurxd-http {existing}\n")
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                self.assertEqual(ru.main(["classify", "--failures", str(failures), "--log", str(log),
+                                          "--base-listing", str(listing)]), 1)
+                classified = json.loads(Path("target/rust-units/classification.json").read_text())
+            finally:
+                os.chdir(previous)
+            self.assertCountEqual(classified["pre_existing"]["plurxd-http"],
+                                  [f"plurxd-http {moved}", f"plurxd-http {existing}"])
+            self.assertEqual(classified["new"], {
+                "plurxd": [f"plurxd {retained}"], "plurxd-http": [f"plurxd-http {unmapped}"],
+            })
+
     def test_the_merge_base_step_fails_when_the_filter_command_fails(self):
         step = Path(".forgejo/workflows/rust-units.yml").read_text()
         self.assertNotIn("mapfile -t filters < <(", step)
@@ -1450,27 +1491,29 @@ class RepositoryContractTests(unittest.TestCase):
         keys = self.keys
         baseline = {name: (keys.key(name, False), keys.key(name)) for name in keys.units}
         for path, expected in [
-            ("crates/plurxd-playback/src/playback_control.rs", {"plurxd-playback", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd-admission", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-media/src/decoder_health.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-media/src/media_tools.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-catalog-http/src/reading.rs", {"plurxd-catalog-http", "plurxd"}),
-            ("crates/plurxd-catalog-http/src/items.rs", {"plurxd-catalog-http", "plurxd"}),
-            ("crates/plurxd-catalog-http/src/libraries.rs", {"plurxd-catalog-http", "plurxd"}),
-            ("crates/plurxd-media/src/subtitle_models.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-media/src/subtitle_ranges.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-media/src/playlist_text.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-media/src/hls_codecs.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-media/src/subtitle_names.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-media/src/pipeprobe.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-media/src/pipeprobe/signal.rs", {"plurxd-media", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-admission/src/background_jobs.rs", {"plurxd-admission", "plurxd-media-core", "plurxd"}),
-            ("crates/plurxd/src/background_jobs/daemon_tests.rs", {"plurxd"}),
-            ("crates/plurxd/src/http/mod.rs", {"plurxd"}),
-            ("crates/plurxd-media-core/src/media_sessions.rs", {"plurxd-media-core", "plurxd"}),
-            ("crates/plurxd-media-core/src/dv_runtime.rs", {"plurxd-media-core", "plurxd"}),
-            ("crates/plurxd/src/http/hls/create.rs", {"plurxd"}),
+            ("crates/plurxd-app/src/watched.rs", {"plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-playback/src/playback_control.rs", {"plurxd-playback", "plurxd-app", "plurxd-media-core", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd-admission", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/decoder_health.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/media_tools.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-catalog-http/src/reading.rs", {"plurxd-catalog-http", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-catalog-http/src/items.rs", {"plurxd-catalog-http", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-catalog-http/src/libraries.rs", {"plurxd-catalog-http", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_models.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_ranges.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/playlist_text.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/hls_codecs.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_names.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/pipeprobe.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/pipeprobe/signal.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-admission/src/background_jobs.rs", {"plurxd-admission", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd/src/resource_runtime.rs", {"plurxd"}),
+            ("crates/plurxd-http/src/background_jobs/daemon_tests.rs", {"plurxd-http", "plurxd"}),
+            ("crates/plurxd-http/src/http/mod.rs", {"plurxd-http", "plurxd"}),
+            ("crates/plurxd-media-core/src/media_sessions.rs", {"plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media-core/src/dv_runtime.rs", {"plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-http/src/http/hls/create.rs", {"plurxd-http", "plurxd"}),
         ]:
             with self.subTest(path=path):
                 entries = keys.tree.entries
@@ -1480,7 +1523,7 @@ class RepositoryContractTests(unittest.TestCase):
                     full = {n for n in keys.units if keys.key(n, False) != baseline[n][0]}
                     due = {n for n in keys.units if keys.key(n) != baseline[n][1]}
                     self.assertEqual(full, expected)
-                    self.assertEqual(due - full, {"plurx-core", "plurxd-base", "plurxd-media-core"} - full)
+                    self.assertEqual(due - full, {"plurx-core", "plurxd-base", "plurxd-http", "plurxd-media-core"} - full)
                 finally:
                     entries[path] = mode, oid
 
@@ -1490,30 +1533,30 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertIn("transcode::dv_processing::display_target::tests::"
                       "reconstructed_master_keeps_mastering_and_omits_base_layer_light_levels",
                       keys.dynamic_tests("plurx-core"))
-        self.assertIn("crates/plurxd/src/http/mod.rs", keys.dynamic_inputs("plurxd-media-core"))
+        self.assertIn("crates/plurxd-http/src/http/mod.rs", keys.dynamic_inputs("plurxd-media-core"))
         due = keys.dynamic_tests("plurxd-media-core")
-        # The daemon hosts the route census. Its dependency closure covers both roots.
-        daemon = keys.inputs("plurxd")
-        self.assertIn("tests/support/media_session_route_read_guard.rs", daemon)
-        self.assertIn("crates/plurxd/src/http/mod.rs", daemon)
-        self.assertIn("crates/plurxd-media-core/src/media_sessions.rs", daemon)
+        # The HTTP package hosts the route census and depends on the media core.
+        http = keys.inputs("plurxd-http")
+        self.assertIn("tests/support/media_session_route_read_guard.rs", http)
+        self.assertIn("crates/plurxd-http/src/http/mod.rs", http)
+        self.assertIn("crates/plurxd-media-core/src/media_sessions.rs", http)
         self.assertIn("transcode::tests::every_vod_refusal_code_is_classified", due)
 
-    def test_decoder_contract_is_compiled_into_media_and_the_daemon(self):
+    def test_decoder_contract_is_compiled_into_media_http_and_the_daemon(self):
         path = "tests/playback/decoder-health/diagnostic-contracts.toml"
         keys = self.keys
         self.assertIn(path, keys.tree.entries)
         self.assertEqual({name for name in keys.units if path in keys.inputs(name, False)},
-                         {"plurxd-media", "plurxd-media-core", "plurxd"})
+                         {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"})
         self.assertIn(path, keys.dynamic_inputs("plurx-core"))
         self.assertIn("transcode::tests::shipped_ffmpeg_deinterlace_fixture_matrix",
                       keys.dynamic_tests("plurx-core"))
 
-    def test_tray_edit_keeps_both_daemon_cluster_checks(self):
+    def test_tray_edit_keeps_both_http_cluster_checks(self):
         path = "crates/plurx-tray/src/core.rs"
-        self.assertNotIn(path, self.keys.inputs("plurxd", False))
-        self.assertIn(path, self.keys.dynamic_inputs("plurxd"))
-        due = self.keys.dynamic_tests("plurxd")
+        self.assertNotIn(path, self.keys.inputs("plurxd-http", False))
+        self.assertIn(path, self.keys.dynamic_inputs("plurxd-http"))
+        due = self.keys.dynamic_tests("plurxd-http")
         self.assertIn("cluster_census::reach_arounds_match_the_pinned_census", due)
         self.assertIn("cluster_census::every_dependency_source_parses", due)
 

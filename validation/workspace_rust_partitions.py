@@ -15,7 +15,10 @@ from validation import rust_units, store_shard
 from validation import workspace_rust_execute as workspace
 
 
-DAEMON_TARGET = "plurxd@src/lib.rs"
+# Keep the existing case shards with the library that now owns the server
+# suite. The small entry-point library is covered by the ordinary core lane.
+DAEMON_TARGET = "plurxd-http@src/lib.rs"
+DAEMON_ENTRY_TARGET = "plurxd@src/lib.rs"
 DAEMON_PARTITIONS = ("daemon-0", "daemon-1", "daemon-2")
 PARTITIONS = ("core", "store", *DAEMON_PARTITIONS)
 PREREQUISITES = ("fmt-check", "spike-lock-check", "lint", "test-socket-permission-check")
@@ -97,7 +100,7 @@ def run_target(binary: str) -> None:
 
     env = dict(os.environ)
     env.pop(workspace.RUNNER_VARIABLE, None)
-    if name in DAEMON_PARTITIONS and sys.platform == "linux":
+    if target in (DAEMON_TARGET, DAEMON_ENTRY_TARGET) and sys.platform == "linux":
         # The test binary bypasses the daemon's startup resource policy.
         import resource
 

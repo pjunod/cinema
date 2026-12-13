@@ -22,23 +22,29 @@ outside the repository).
 ### Build-memory baseline (86335e8ec, before the split)
 
 `BASELINE.md` there records it in full. Local compile VMs have 4 CPUs, a
-20 GiB cgroup (22 GiB VM), one cargo job and a cold `target/`.
+20 GiB cgroup (22 GiB VM) and one Cargo job. Stage A starts with a cold
+`target/`. Stages C through F shared one target directory in run 14641.
 
-| Stage | Command | Run | Peak | Wall |
-|---|---|---|---|---|
-| A | `cargo test --no-run -p plurxd` | 14045 | rustc RSS 18.00 GiB, container 19.22 GiB | 22 min |
-| B | `cargo check -p plurxd --tests` | 14200 | anon 11.63 GiB, memory.current 13.19 GiB | 9 min |
-| C–F | `-Z time-passes`, codegen-units=4, clippy, release | 14479 | did not complete in run 14479: the VM was lost silently 25 min into C; no figures survived | — |
+| Stage | Command | Run | Result | Peak | Wall |
+|---|---|---|---|---|---|
+| A | `cargo test --locked --no-run -p plurxd` (deps + bin + unit tests) | 14045 | ok | rustc RSS 18.00 GiB, container memory.peak 19.22 GiB | 1316 s |
+| B | `cargo check --locked -p plurxd --tests` | 14200 | ok (rc 0) | cgroup anon 11.63 GiB, memory.current 13.19 GiB | 543 s |
+| C | `cargo rustc --locked -p plurxd --bin plurxd --profile test -- -Z time-passes` | 14641 | passed (rc 0) | anon 17.40 GiB, `memory.current` 19.25 GiB | 840 s |
+| D | `CARGO_PROFILE_TEST_CODEGEN_UNITS=4 cargo rustc --locked -p plurxd --bin plurxd --profile test` | 14641 | guard stopped stage (rc −9) | anon 18.10 GiB, `memory.current` 20.00 GiB | 699 s |
+| E | `cargo clippy --locked -p plurxd --all-targets` | 14641 | passed (rc 0) | anon 17.73 GiB, `memory.current` 19.66 GiB | 561 s |
+| F | `cargo build --locked --release -p plurxd` | 14641 | passed (rc 0) | anon 13.86 GiB, `memory.current` 19.67 GiB | 2958 s |
 
-The whole-crate plurxd rustc is at the edge of a local VM: stage A ran within
-about 0.8 GiB of the limit. In run 14479 the VM was lost in stage C. The
-in-guest guard (MemAvailable < 1.5 GiB / rustc RSS > 18.5 GiB, every 2 s) was
-silent, and no memory samples were logged, so the cause is unknown. A host-side
-kill is likely but unverified, as in S0's run 14468. C–F are unmeasured, and
-will be re-measured on a larger host only if that is approved. Stage C's
-`-Z time-passes` ran with `RUSTC_BOOTSTRAP=1` on the pinned stable toolchain
-(1.97.1). A slice compares its build against A and B: the split should lower
-the largest single-rustc peak.
+The stage A container peaked only 0.78 GiB below its limit. Compare cold
+builds against A using the same VM limits, toolchain and job count. Report
+the largest child process RSS separately from total container memory.
+
+Run 14479 lost its VM before recording stage C. The replacement run 14641
+used `RUSTC_BOOTSTRAP=1` for stage C on Rust 1.97.1. Its memory guard
+stopped D, so the overall job failed. The log for job 145161 records
+successful exits for C, E and F. In those rows, anon and current are
+sampled cgroup memory values.
+
+### Using the tools
 
 | Command | Answers | A slice's PR |
 |---|---|---|

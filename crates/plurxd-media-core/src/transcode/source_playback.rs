@@ -2,6 +2,10 @@ use plurx_core::domain::MediaFile;
 
 use super::start_response::DecisionResponse;
 
+/// The header that carries a viewer's remaining start, from the client to its
+/// create and, on a shared create, from the receiver on to the Source.
+pub const STARTUP_REMAINING_HEADER: &str = "x-plurx-startup-remaining-ms";
+
 /// One resolved plan: the recipe a create body would produce right now.
 ///
 /// M6's preparation decision has to ask *"if this client's selection were

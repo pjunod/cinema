@@ -5,32 +5,32 @@
   "model_sha256": "abe9667c462b6275445f5c488456c208885e143e10bb0d017c20870cee63b3b0",
   "tests": [
     {
-      "id": "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
-      "file": "crates/plurxd/src/library_work.rs",
+      "id": "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "name": "library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
       "item_sha256": "7c7caeacab1859ad0e604ee44f9ce81e878bfb5fbad0cc52faca5f9cec84f34f"
     },
     {
-      "id": "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop",
-      "file": "crates/plurxd/src/library_work.rs",
+      "id": "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "name": "library_worker_domain_loss_joins_before_release_and_admission_drop",
       "item_sha256": "be28575d8ce91b1e89c5bb9a8d53f8b18eb7550a26e437909569f958194d810d"
     },
     {
-      "id": "crates/plurxd/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement",
-      "file": "crates/plurxd/src/library_work.rs",
+      "id": "crates/plurxd-app/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "name": "library_worker_queue_loss_joins_before_release_and_retirement",
       "item_sha256": "8ddbdf1b1443b6b591d56f3ebb606ed081c16ab8f99474998f83975d8ce82376"
     },
     {
-      "id": "crates/plurxd/src/library_work.rs::tests::library_worker_admission_pressure_joins_before_release_and_drop",
-      "file": "crates/plurxd/src/library_work.rs",
+      "id": "crates/plurxd-app/src/library_work.rs::tests::library_worker_admission_pressure_joins_before_release_and_drop",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "name": "library_worker_admission_pressure_joins_before_release_and_drop",
       "item_sha256": "7ecfcd95a8b262e97563b140c90a6efcd93a969ff3918092c06c6154cc73297e"
     },
     {
-      "id": "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement",
-      "file": "crates/plurxd/src/library_work.rs",
+      "id": "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "name": "library_worker_reconciles_lost_completion_acknowledgement",
       "item_sha256": "1dd3c2a528242900826c75cb9e6dec24d8b355c84e5c993b4402063e7f2c90ee"
     },
@@ -118,7 +118,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ],
       "gap": "`claim_library` also claims a second generation, `library-targeted-v1` (contract v2 section 5.1): a probe-only admission, no source reader, and only the `scan:library:<id>` fence as its wait. No schedule covers that claim path; the paired model workers are full-library jobs."
     },
@@ -127,7 +127,7 @@
       "action": "Admission",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "work_library_queue",
         "anchor": "pub(super) async fn work_library_queue(",
         "scope": "item",
@@ -138,7 +138,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -157,7 +157,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ],
       "gap": "`claim_library` also claims a second generation, `library-targeted-v1` (contract v2 section 5.1): a probe-only admission, no source reader, and only the `scan:library:<id>` fence as its wait. No schedule covers that claim path; the paired model workers are full-library jobs."
     },
@@ -166,7 +166,7 @@
       "action": "DomainSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "            Request::AcquireDomain => {",
         "scope": "arm",
@@ -177,7 +177,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -185,7 +185,7 @@
       "action": "BindSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "            Request::Bind => {",
         "scope": "arm",
@@ -196,7 +196,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -204,7 +204,7 @@
       "action": "ItemSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "process_library_requests",
         "anchor": "    async fn process_library_requests(",
         "scope": "item",
@@ -215,7 +215,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -223,7 +223,7 @@
       "action": "CompleteSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -234,7 +234,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -253,7 +253,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -261,7 +261,7 @@
       "action": "SettleSend",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "            Request::Settle(settlement) => {",
         "scope": "arm",
@@ -272,7 +272,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -301,7 +301,7 @@
       "action": "StoreReply",
       "worker": "shared",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -312,7 +312,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -320,7 +320,7 @@
       "action": "CompleteTimeout",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -331,7 +331,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -357,7 +357,7 @@
       "action": "DrainDetached",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -368,7 +368,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -376,7 +376,7 @@
       "action": "CallerReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -387,7 +387,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -395,7 +395,7 @@
       "action": "WorkerTokenIntent",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "    async fn perform(&mut self, request: Request) -> Reply {",
         "scope": "item",
@@ -413,7 +413,7 @@
       "action": "WorkerTokenGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "    async fn perform(&mut self, request: Request) -> Reply {",
         "scope": "item",
@@ -431,7 +431,7 @@
       "action": "AuthorityReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "    async fn perform(&mut self, request: Request) -> Reply {",
         "scope": "item",
@@ -449,7 +449,7 @@
       "action": "WorkerPubIntent",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "    async fn perform(&mut self, request: Request) -> Reply {",
         "scope": "item",
@@ -467,7 +467,7 @@
       "action": "WorkerPubGrant",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "    async fn perform(&mut self, request: Request) -> Reply {",
         "scope": "item",
@@ -485,7 +485,7 @@
       "action": "ScanStart",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "process_library_requests",
         "anchor": "                let scan = self",
         "scope": "item",
@@ -496,7 +496,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -504,7 +504,7 @@
       "action": "WalkReturn",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "process_library_requests",
         "anchor": "    async fn process_library_requests(",
         "scope": "item",
@@ -515,7 +515,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -523,7 +523,7 @@
       "action": "ScanFinish",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "process_library_requests",
         "anchor": "    async fn process_library_requests(",
         "scope": "item",
@@ -534,7 +534,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -542,7 +542,7 @@
       "action": "Reconcile",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -553,7 +553,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_reconciles_lost_completion_acknowledgement"
       ]
     },
     {
@@ -561,7 +561,7 @@
       "action": "Cancel",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "            Request::CancelWork => {",
         "scope": "arm",
@@ -572,7 +572,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -580,7 +580,7 @@
       "action": "WorkFault",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::poll_work",
         "anchor": "                Selected::Work(result) => {",
         "scope": "arm",
@@ -598,7 +598,7 @@
       "action": "QueueLoss",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::poll_work",
         "anchor": "                Selected::QueueLoss => {",
         "scope": "arm",
@@ -609,7 +609,7 @@
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
       ],
       "gap": "Worker schedule raises local queue-loss notification only; durable expiry/TTL recovery is not driven."
     },
@@ -899,7 +899,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -961,7 +961,7 @@
       "action": "LostSettlement",
       "worker": "shared",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "library_worker_reconciles_lost_completion_acknowledgement",
         "anchor": "async fn library_worker_reconciles_lost_completion_acknowledgement()",
         "scope": "item",
@@ -1018,7 +1018,7 @@
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ],
       "gap": "The token-state guard spans initial settle, resolve and possible final settle awaits. Only acknowledged settlement or authoritative Settled clears the original token; ambiguous/error outcomes retain it, and failed controller joins do not call this method. Model FinishRetire is a bounded known-outcome abstraction, not an unconditional source postcondition. Named schedules are bounded driver observations, not coverage of these uncertain outcomes. This lock boundary inventories the selected retirement guard, not every token-mutex user. Guard fields disclose selected source lifetimes only: no lock-order theorem, deadlock freedom, fairness, successful join/settlement, unconditional progress, last-alias release or native closure is established. Joined physical-source settlement and Store-scoped recovery-journal cleanup after retirement remain outside this action mapping. Verified-host-reboot identity, filesystem durability, fallback-Store isolation and eventual clearing of physical custody are outside these schedules and model progress properties."
     },
@@ -1038,7 +1038,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ],
       "gap": "The production controller emits ordered DropAdmission; the daemon executes the real guard drop. Controller local safety does not prove complete driver trace refinement or asynchronous progress. The controller/local driver Arc drop does not establish last-alias release: original queued/native/FS work and unclaimed results may retain the same admission. It proves neither native closure nor absence of persistent Unknown; full driver-trace refinement and asynchronous progress remain unproved."
     },
@@ -1058,7 +1058,7 @@
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
       ],
       "gap": "Worker schedule raises local queue-loss notification only; durable expiry/TTL recovery is not driven."
     },
@@ -1067,7 +1067,7 @@
       "action": "Wake",
       "worker": "shared",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "work_library_queue",
         "anchor": "pub(super) async fn work_library_queue(",
         "scope": "item",
@@ -1078,7 +1078,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -1086,7 +1086,7 @@
       "action": "TimeObserved",
       "worker": "shared",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "                Reply::Released {",
         "scope": "item",
@@ -1097,7 +1097,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -1105,7 +1105,7 @@
       "action": "Arrival",
       "worker": "shared",
       "source": {
-        "file": "crates/plurxd/src/library_work.rs",
+        "file": "crates/plurxd-app/src/library_work.rs",
         "symbol": "work_library_queue",
         "anchor": "pub(super) async fn work_library_queue(",
         "scope": "item",
@@ -1134,7 +1134,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
       ]
     },
     {
@@ -1153,7 +1153,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -1172,7 +1172,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_admission_pressure_joins_before_release_and_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_admission_pressure_joins_before_release_and_drop"
       ]
     },
     {
@@ -1191,7 +1191,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -1256,7 +1256,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete"
       ]
     },
     {
@@ -1275,7 +1275,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -1371,7 +1371,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ]
     },
     {
@@ -1431,7 +1431,7 @@
       "completed_by": "worker task",
       "trust": "abstraction",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_queue_loss_joins_before_release_and_retirement"
       ],
       "gap": "The token-state guard spans initial settle, resolve and possible final settle awaits. Only acknowledged settlement or authoritative Settled clears the original token; ambiguous/error outcomes retain it, and failed controller joins do not call this method. Model FinishRetire is a bounded known-outcome abstraction, not an unconditional source postcondition. Named schedules are bounded driver observations, not coverage of these uncertain outcomes. This lock boundary inventories the selected retirement guard, not every token-mutex user. Guard fields disclose selected source lifetimes only: no lock-order theorem, deadlock freedom, fairness, successful join/settlement, unconditional progress, last-alias release or native closure is established."
     },
@@ -1440,7 +1440,7 @@
       "action": "drop.admission",
       "worker": "both",
       "source": {
-        "file": "crates/plurxd/src/library_work/env.rs",
+        "file": "crates/plurxd-app/src/library_work/env.rs",
         "symbol": "TokioEnvironment::perform",
         "anchor": "            Request::DropAdmission => {",
         "scope": "arm",
@@ -1451,7 +1451,7 @@
       "completed_by": "worker task",
       "trust": "code-fact",
       "schedules": [
-        "crates/plurxd/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
+        "crates/plurxd-app/src/library_work.rs::tests::library_worker_domain_loss_joins_before_release_and_admission_drop"
       ],
       "gap": "The controller/local driver Arc drop does not establish last-alias release: original queued/native/FS work and unclaimed results may retain the same admission. It proves neither native closure nor absence of persistent Unknown; full driver-trace refinement and asynchronous progress remain unproved."
     },
@@ -1685,7 +1685,7 @@
       "item_sha256": "764b12a16959005497c94d67c0b1a02776586e0f7689f1107eb52fed2180557f"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "pub(super) async fn trigger(",
       "used_by": "process_library_requests",
       "scope": "item",
@@ -1693,7 +1693,7 @@
       "item_sha256": "e156a605ed1dfaa1059d97f6b386e9feffdc5484f0c6e95d22a7415bd0feab10"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "async fn complete_library_request(",
       "used_by": "process_library_requests",
       "scope": "item",
@@ -1701,7 +1701,7 @@
       "item_sha256": "78abdca4f3989ff5347d3214e0354b792aa1a95ab88fd9bbd6c597bedbd30fee"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "pub(super) fn check_active() -> Result<(), StoreError> {",
       "used_by": "process_library_requests",
       "scope": "item",
@@ -1709,7 +1709,7 @@
       "item_sha256": "b0bd485bead169b1a4d69b4f500ab5d944f319bc8de12f43862f81a185560283"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "async fn settle_library(fence: &crate::background_jobs::JobFence, settlement: JobSettlement) {",
       "used_by": "process_library_requests",
       "scope": "item",
@@ -1717,7 +1717,7 @@
       "item_sha256": "c7f2ab6748c2adae6d834f7fa6a45998fd66b3bc56cfaa9d1ff5b042f0245a60"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "async fn next_worker_event(",
       "used_by": "library_worker_reconciles_lost_completion_acknowledgement, library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
       "scope": "item",
@@ -1725,7 +1725,7 @@
       "item_sha256": "3becf41489c6d21a5e40df881d2564b3c699aa0d7fc15269efc07b66bff2b702"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "async fn enqueue_full(store: &dyn Store, library_id: i64, request_id: &str, refresh: bool) {",
       "used_by": "library_worker_reconciles_lost_completion_acknowledgement, library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
       "scope": "item",
@@ -1733,7 +1733,7 @@
       "item_sha256": "891aeb14163c39f0cb6bc714e7f7192267a5baf4ba50493451f310881f54eb82"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "fn transcode_for(store: Arc<dyn Store>, root: &std::path::Path) -> Arc<TranscodeManager> {",
       "used_by": "library_worker_reconciles_lost_completion_acknowledgement, library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
       "scope": "item",
@@ -1741,7 +1741,7 @@
       "item_sha256": "075aba5ad2abc3782dd1fac927a8155be545c753875c894a40a0064e7d21c4f5"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "fn spawn_worker(",
       "used_by": "library_worker_reconciles_lost_completion_acknowledgement, library_worker_two_jobs_contend_at_the_durable_queue_and_both_complete",
       "scope": "item",
@@ -1749,7 +1749,7 @@
       "item_sha256": "327139649d6b916d8afb2bbbc5e88afce70abc3843d5fdcd15099df70fddf4a6"
     },
     {
-      "file": "crates/plurxd/src/library_work.rs",
+      "file": "crates/plurxd-app/src/library_work.rs",
       "anchor": "async fn cancellation_schedule(point: WorkerPoint, force_pressure: bool) {",
       "used_by": "library_worker_admission_pressure_joins_before_release_and_drop, library_worker_domain_loss_joins_before_release_and_admission_drop, library_worker_queue_loss_joins_before_release_and_retirement",
       "scope": "item",
@@ -1757,7 +1757,7 @@
       "item_sha256": "8200b8645ad63bf8e4fef45cebbb979e078e75a67f104d3e2fc77eb8f296e760"
     },
     {
-      "file": "crates/plurxd/src/library_work/env.rs",
+      "file": "crates/plurxd-app/src/library_work/env.rs",
       "anchor": "pub(super) fn is_targeted(job: &plurx_core::store::background_jobs::BackgroundJob) -> bool {",
       "used_by": "perform",
       "scope": "item",
@@ -1765,7 +1765,7 @@
       "item_sha256": "096870d63021718609b6440d506f93841e7a923f5feeb830d13fdb61b3996368"
     },
     {
-      "file": "crates/plurxd/src/library_work/env.rs",
+      "file": "crates/plurxd-app/src/library_work/env.rs",
       "anchor": "const TARGETED_FENCE_REPOLL_MS: i64 = 250;",
       "used_by": "perform",
       "scope": "item",
@@ -1773,7 +1773,7 @@
       "item_sha256": "4dcc8dd3a96e2b79b76a24dcf051175ff445a8ade48bf8a3b70f0518a4f48168"
     },
     {
-      "file": "crates/plurxd/src/library_work/env.rs",
+      "file": "crates/plurxd-app/src/library_work/env.rs",
       "anchor": "pub(super) fn new(",
       "used_by": "perform",
       "scope": "item",
@@ -1781,7 +1781,7 @@
       "item_sha256": "c9fa04b0173945b3e4637dbdcea0e65538feff9199c86d0cd723b18d85be56df"
     },
     {
-      "file": "crates/plurxd/src/library_work/env.rs",
+      "file": "crates/plurxd-app/src/library_work/env.rs",
       "anchor": "fn probe_work<'a>(",
       "used_by": "poll_work",
       "scope": "item",
@@ -1789,7 +1789,7 @@
       "item_sha256": "5b1651121c1d08600bfdc5956d63f0b3a9c6a7987e8608a3676cb7e7db4f8080"
     },
     {
-      "file": "crates/plurxd/src/library_work/env.rs",
+      "file": "crates/plurxd-app/src/library_work/env.rs",
       "anchor": "pub(super) async fn select_next<W>(",
       "used_by": "poll_work",
       "scope": "item",

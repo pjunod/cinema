@@ -154,7 +154,7 @@ ANDROID_JVM_PATHS = (
 # the `web.experience` point's compiled surface, minus prose.
 WEB_LAYOUT_PATHS = (
     "brand/tokens.css",
-    "crates/plurxd/src/http/web.rs",
+    "crates/plurxd-http/src/http/web.rs",
     "crates/plurxd/src/web/**",
     "scripts/contrast-*",
     "scripts/control-reporter-browser-check",

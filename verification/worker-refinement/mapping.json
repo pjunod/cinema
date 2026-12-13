@@ -4,7 +4,7 @@
   "model_sha256": "abe9667c462b6275445f5c488456c208885e143e10bb0d017c20870cee63b3b0",
   "correspondence": {
     "path": "verification/worker-refinement/correspondence.json",
-    "sha256": "6575f47c5a86a90e1ce783d9861edfabd54f815d68d673bf273cd59e2dd3ec9e"
+    "sha256": "088bfa052528cc3ebf0b13b9d4bb797ac370ab00f21d199a3361cd65dac78ba8"
   },
   "configs": {
     "progress.cfg": {

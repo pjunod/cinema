@@ -284,13 +284,13 @@ _DOCUMENTED_CONSTANTS = {
         _array_value("LIVE_HLS_OUTPUT_ARGS", "-hls_time"),
     ),
     "WEB_ASSETS": _DocumentedConstant(
-        "crates/plurxd/src/http/web.rs", _web_asset_count
+        "crates/plurxd-http/src/http/web.rs", _web_asset_count
     ),
 }
 _REQUIRED_DOCUMENTED_CONSTANTS: frozenset[str] = frozenset(_DOCUMENTED_CONSTANTS)
 _DOCUMENTED_VALUE = re.compile(r"`([A-Z][A-Z0-9_]*)`\s*=\s*(\d+)")
 _WEB_ASSET_PROSE = (
-    "crates/plurxd/src/http/web.rs",
+    "crates/plurxd-http/src/http/web.rs",
     "tests/web/asset-graph.js",
     "tests/web/shell-source.js",
 )

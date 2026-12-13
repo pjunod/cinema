@@ -429,8 +429,8 @@ class ReviewedEscapeTests(unittest.TestCase):
 
     ESCAPES = (
         # A `let lease = match …` block pin left the publisher after it unpinned.
-        ("durable-jobs", "crates/plurxd/src/state/job_manager.rs", "fn genre_backfill_pass"),
-        ("durable-jobs", "crates/plurxd/src/state/job_manager.rs", "fn artwork_retry_pass"),
+        ("durable-jobs", "crates/plurxd-app/src/job_manager.rs", "fn genre_backfill_pass"),
+        ("durable-jobs", "crates/plurxd-app/src/job_manager.rs", "fn artwork_retry_pass"),
         ("worker-refinement", "crates/plurxd-admission/src/background_jobs.rs", "fn start"),
         # The claim lives in a same-file function or constant the pinned item reads.
         ("operation-progress", "crates/plurx-core/src/cluster/membership.rs", "fn decide_cluster_job_authority"),
@@ -470,7 +470,7 @@ class ReviewedEscapeTests(unittest.TestCase):
         ("durable-jobs", "crates/plurx-core/src/store/background_jobs.rs", "macro_rules! claim_source_holders"),
         ("durable-jobs", "crates/plurx-core/src/store/background_jobs.rs", "macro_rules! claim_maintenance_reader"),
         # Fixtures the conformance tests stand on.
-        ("worker-refinement", "crates/plurxd/src/library_work.rs", "fn spawn_worker"),
+        ("worker-refinement", "crates/plurxd-app/src/library_work.rs", "fn spawn_worker"),
         ("worker-refinement", "crates/plurx-core/tests/store_contract/formal_publication.rs", "fn enqueue_and_claim_library_work"),
     )
 

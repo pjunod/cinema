@@ -26,6 +26,8 @@ use std::path::{Component, Path, PathBuf};
 const DAEMON_CRATES: &[&str] = &[
     "plurx-core",
     "plurxd",
+    "plurxd-app",
+    "plurxd-http",
     "plurxd-base",
     "plurxd-cluster",
     "plurxd-playback",
@@ -850,6 +852,14 @@ fn clippy_refuses_every_spawning_method_outside_tests() {
         ),
         (
             "plurxd/src/lib.rs",
+            "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
+        ),
+        (
+            "plurxd-app/src/lib.rs",
+            "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
+        ),
+        (
+            "plurxd-http/src/lib.rs",
             "#![cfg_attr(test, allow(clippy::disallowed_methods))]",
         ),
         (

@@ -22,7 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MEMBERSHIP = ROOT / "crates/plurx-core/src/cluster/membership.rs"
-GATE = ROOT / "crates/plurxd/src/http/mod.rs"
+GATE = ROOT / "crates/plurxd-http/src/http/mod.rs"
 FACADE = ROOT / "crates/plurxd-cluster/src/cluster.rs"
 ACCESS = ROOT / "crates/plurx-core/src/cluster/membership/access.rs"
 

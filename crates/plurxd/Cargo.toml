@@ -33,12 +33,14 @@ doc = false
 # Separate-process daemon tests bind several loopback listeners, launch real
 # voters, and create media with ffmpeg. Keep them out of the ordinary unit lane;
 # validation targets enable them explicitly where those contracts belong.
-cluster-integration-tests = ["plurxd-playback/cluster-integration-tests", "plurxd-media-core/cluster-integration-tests"]
+cluster-integration-tests = ["plurxd-http/cluster-integration-tests", "plurxd-app/cluster-integration-tests", "plurxd-playback/cluster-integration-tests", "plurxd-media-core/cluster-integration-tests"]
 
 [dependencies]
+plurxd-http = { path = "../plurxd-http" }
 plurxd-catalog-http = { path = "../plurxd-catalog-http" }
 plurxd-playback = { path = "../plurxd-playback" }
 plurxd-admission = { path = "../plurxd-admission" }
+plurxd-app = { path = "../plurxd-app" }
 plurxd-media = { path = "../plurxd-media" }
 plurxd-media-core = { path = "../plurxd-media-core" }
 plurxd-telemetry = { path = "../plurxd-telemetry" }
@@ -52,13 +54,6 @@ plurxd-version = { path = "../plurxd-version" }
 dolby_vision = { workspace = true }
 async-trait = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# CPU-only inference, loaded only when semantic search is enabled.
-candle-core = { version = "=0.11.0", default-features = false }
-candle-nn = { version = "=0.11.0", default-features = false }
-candle-transformers = { version = "=0.11.0", default-features = false }
-tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
-# The embedder's own bounded inference pool (library_search::semantic).
-rayon = "1.12"
 toml = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
@@ -137,6 +132,7 @@ windows-sys = { version = "0.61", features = [
 wasmtime = { version = "=50.0.0", default-features = false, features = ["std", "runtime", "cranelift"] }
 
 [dev-dependencies]
+plurxd-app = { path = "../plurxd-app", features = ["test-support"] }
 plurxd-media-core = { path = "../plurxd-media-core", features = ["test-support"] }
 plurxd-media = { path = "../plurxd-media", features = ["test-support"] }
 plurxd-base = { path = "../plurxd-base", features = ["test-support"] }

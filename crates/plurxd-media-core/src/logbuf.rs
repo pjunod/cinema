@@ -38,7 +38,12 @@ impl Default for LogBuffers {
 /// except the cluster's playback cache, which only shares a name prefix.
 pub fn is_sharing_target(target: &str) -> bool {
     let mut segments = target.split("::");
-    if !matches!(segments.next(), Some("plurx" | "plurxd" | "plurx_core")) {
+    if !matches!(
+        segments.next(),
+        Some(
+            "plurx" | "plurxd" | "plurx_core" | "plurxd_app" | "plurxd_http" | "plurxd_media_core"
+        )
+    ) {
         return false;
     }
     segments.any(|segment| {
@@ -275,6 +280,10 @@ mod tests {
             "plurxd::sharing_diagnosis",
             "plurxd::http::sharing",
             "plurxd::http::shared_receiver_playback",
+            "plurxd_http::sharing_network",
+            "plurxd_http::http::shared_receiver_playback",
+            "plurxd_app::sharing_client",
+            "plurxd_media_core::sharing_connection_custody",
             "plurx::sharing",
             "plurx_core::sharing_tls",
         ] {
@@ -284,6 +293,9 @@ mod tests {
             "plurxd::shared_cache",
             "plurxd::scratch_put",
             "plurxd::transcode",
+            "plurxd_media_core::shared_cache",
+            "plurxd_http::http::stream",
+            "plurxd_unrelated::sharing",
             "hiqlite::sharing",
             "plurx_core::cluster::membership",
         ] {

@@ -164,7 +164,7 @@ class NextestShardContinuationTests(unittest.TestCase):
                 proof.current_census(record, listing, config)
 
     def test_every_changed_path_and_byte_hash_requires_review(self):
-        path = 'crates/plurxd/src/http/stream/tests.rs'
+        path = 'crates/plurxd-http/src/http/stream/tests.rs'
         record = {'prior': 'a' * 40, 'changes': {path: {'before': proof.retention.digest(b'old'),
                   'after': proof.retention.digest(b'new'), 'affected': ['bin body'], 'reason': 'changed regression'}}}
         with patch.object(proof.retention, 'changed', return_value={path}), patch.object(

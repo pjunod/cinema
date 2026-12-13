@@ -1,5 +1,7 @@
 //! The media runtime supplies the applied settings view for the shared playback cache.
 
+pub mod chapter_thumbs;
+
 pub use plurxd_media::playback_cache::*;
 
 use std::io;

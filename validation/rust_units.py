@@ -1017,6 +1017,7 @@ def crate_tests(suites, crate, serial):
 # `plurxd`, so a merge-base before S0 has only the old id and one after it
 # only the new one. nextest rejects a binary_id that matches nothing.
 RENAMED_BINARIES = {"plurxd": "plurxd::bin/plurxd"}
+HTTP_BINARY = "plurxd-http"
 
 
 def exact_binary(binary_id):
@@ -1646,8 +1647,8 @@ def command_verdict(args):
     return 0
 
 
-def base_binary_ids(path):
-    """Test binary ids the merge-base builds, from its `cargo nextest list --message-format json`."""
+def base_suites(path):
+    """Test binary and qualified case inventory from merge-base nextest discovery."""
     try:
         listing = read_json(path, limit=256 * 1024 * 1024)
     except (OSError, ValueError) as error:
@@ -1656,19 +1657,26 @@ def base_binary_ids(path):
             "merge-base nextest listing must contain a rust-suites object")
     # An empty listing would label every failure "new at head".
     require(listing["rust-suites"], "merge-base nextest listing names no test binaries")
-    return set(listing["rust-suites"])
+    return nextest_suites(listing)
 
 
-def merge_base_binary(test, present):
+def merge_base_binary(test, suites):
     """The id `test`'s binary has at the merge-base, or None when the merge-base does not build it.
 
     A binary new at head (a crate or target added since the merge-base) has
     no merge-base id. nextest rejects a binary_id matching nothing for the
     whole invocation (exit 94), so such tests are left out of the filter.
     """
-    binary = test.split(" ", 1)[0]
+    binary, name = test.split(" ", 1)
+    if binary == HTTP_BINARY:
+        # The daemon keeps its own library and tests after this extraction.
+        # Resolve the requested name within each actual base binary.
+        for candidate in (HTTP_BINARY, "plurxd", RENAMED_BINARIES["plurxd"]):
+            if name in suites.get(candidate, {}):
+                return candidate
+        return None
     for candidate in (binary, RENAMED_BINARIES.get(binary)):
-        if candidate is not None and candidate in present:
+        if candidate is not None and candidate in suites:
             return candidate
     return None
 
@@ -1679,14 +1687,16 @@ def command_baseline_filter(args):
     tests = sorted(t for tests in failures.values() for t in tests)
     require(tests, "no failures to check")
     if args.base_listing is None:
+        require(not any(crate_of(test.split(" ", 1)[0]) == HTTP_BINARY for test in tests),
+                "HTTP failures require exact merge-base nextest discovery")
         expressions = filter_expressions(tests, {}, binary=either_binary)
     else:
         # Exact merge-base ids, and only for binaries the merge-base builds;
         # no output means there is nothing to run there.
-        present = base_binary_ids(args.base_listing)
+        suites = base_suites(args.base_listing)
         runnable = []
         for test in tests:
-            binary = merge_base_binary(test, present)
+            binary = merge_base_binary(test, suites)
             if binary is not None:
                 runnable.append(binary + " " + test.split(" ", 1)[1])
         expressions = filter_expressions(runnable, {}) if runnable else []
@@ -1699,6 +1709,24 @@ def command_classify(args):
     """Classify failure provenance for diagnostics, never promotion authority."""
     failures = read_json(args.failures)
     head_failures = failures["failures"]
+    suites = base_suites(args.base_listing) if args.base_listing else None
+    relocated = {}
+    if suites is not None:
+        requested = {test for tests in head_failures.values() for test in tests}
+        for test in sorted(requested):
+            binary, name = test.split(" ", 1)
+            if binary != HTTP_BINARY:
+                continue
+            owner = merge_base_binary(test, suites)
+            if owner is not None and owner != binary:
+                base_key = f"{owner} {name}"
+                previous = RENAMED_BINARIES["plurxd"]
+                if owner == previous:
+                    require(f"plurxd {name}" not in requested,
+                            f"Merge-base case has multiple requested owners: {base_key}")
+                require(base_key not in requested,
+                        f"Merge-base case has multiple requested owners: {base_key}")
+                relocated[base_key] = test
     base_outcomes = {}
     if Path(args.log).exists():
         logged = baseline_outcomes(Path(args.log).read_text(encoding="utf-8", errors="replace"))
@@ -1706,11 +1734,10 @@ def command_classify(args):
         renamed = {old: new for new, old in RENAMED_BINARIES.items()}
         for key, status in logged.items():
             binary, name = key.split(" ", 1)
-            head_key = renamed.get(binary, binary) + " " + name
+            head_key = relocated.get(key, renamed.get(binary, binary) + " " + name)
             require(head_key not in base_outcomes,
                     f"merge-base log reports {head_key} under both its old and new binary id")
             base_outcomes[head_key] = status
-    present = base_binary_ids(args.base_listing) if args.base_listing else None
     pre_existing, new = {}, {}
     for crate, tests in sorted(head_failures.items()):
         for test in tests:
@@ -1722,8 +1749,9 @@ def command_classify(args):
         for test in tests:
             if base_outcomes.get(test) == "PASS":
                 state = "passes at the merge-base"
-            elif present is not None and merge_base_binary(test, present) is None:
-                state = "new at head: its test binary is absent at the merge-base"
+            elif suites is not None and merge_base_binary(test, suites) is None:
+                subject = "test case" if test.startswith(HTTP_BINARY + " ") else "test binary"
+                state = f"new at head: its {subject} is absent at the merge-base"
             else:
                 state = "not run at the merge-base (absent there, or it did not build)"
             lines.append(f"- NEW failure (`{crate}`, {state}): `{test}`")

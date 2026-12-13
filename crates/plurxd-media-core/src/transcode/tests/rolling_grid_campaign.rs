@@ -466,7 +466,7 @@ async fn owned_real_rolling_cell() {
         serde_json::to_vec(&caps).expect("caps json"),
     )
     .expect("caps receipt");
-    let state = crate::state::AppState::new(
+    let state = crate::test_state::new(
         "rolling-lab".into(),
         Arc::clone(&store),
         crate::create_dirs(&cell.root).expect("dirs"),

@@ -48,6 +48,8 @@ fn media_identity_reads_go_through_media_io() {
     let mut reached_fs_secure = false;
     let mut directories = vec![
         crates.join("plurxd/src"),
+        crates.join("plurxd-app/src"),
+        crates.join("plurxd-http/src"),
         crates.join("plurxd-base/src"),
         crates.join("plurxd-cluster/src"),
         crates.join("plurxd-playback/src"),

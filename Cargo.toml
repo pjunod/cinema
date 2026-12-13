@@ -10,6 +10,8 @@ members = [
     "crates/plurx-pgs",
     "crates/plurxd",
     "crates/plurxd-admission",
+    "crates/plurxd-app",
+    "crates/plurxd-http",
     "crates/plurxd-base",
     "crates/plurxd-catalog-http",
     "crates/plurxd-cluster",

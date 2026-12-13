@@ -915,15 +915,15 @@ fn http_hls_route_sites_are_recognised_in_the_parent_and_every_child() {
             .collect()
     };
     let both = ["complete_subtitle_playlist_response", "new_route"];
-    assert_eq!(counted("crates/plurxd/src/http/hls.rs"), both);
-    assert_eq!(counted("crates/plurxd/src/http/hls/new_file.rs"), both);
+    assert_eq!(counted("crates/plurxd-http/src/http/hls.rs"), both);
+    assert_eq!(counted("crates/plurxd-http/src/http/hls/new_file.rs"), both);
     assert_eq!(
-        counted("crates/plurxd/src/http/hls/subtitle_playlist.rs"),
+        counted("crates/plurxd-http/src/http/hls/subtitle_playlist.rs"),
         both,
         "no file of the route group is exempt"
     );
-    assert!(counted("crates/plurxd/src/http/hlsx.rs").is_empty());
-    assert!(counted("crates/plurxd/src/http/other.rs").is_empty());
+    assert!(counted("crates/plurxd-http/src/http/hlsx.rs").is_empty());
+    assert!(counted("crates/plurxd-http/src/http/other.rs").is_empty());
 }
 
 /// Whether a census owner is `TranscodeManager` itself: the struct, one of

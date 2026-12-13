@@ -695,7 +695,7 @@
       },
       {
         "anchor": "async fn process_library_requests(",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "table": "proposal \u00a74.1 library worker",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
@@ -703,31 +703,31 @@
       },
       {
         "anchor": "            Request::Bind => {",
-        "source": "crates/plurxd/src/library_work/env.rs",
-        "table": "review \u00a73 citation (was crates/plurxd/src/library_work.rs:257) now library_work/env.rs Request::Bind",
+        "source": "crates/plurxd-app/src/library_work/env.rs",
+        "table": "review \u00a73 citation (was crates/plurxd-app/src/library_work.rs:257) now library_work/env.rs Request::Bind",
         "scope": "arm",
         "item": "impl Environment for TokioEnvironment<'_> > fn perform > arm",
         "item_sha256": "64fd8044df57d32949722ac365f0fded2ccdde3bb4b9b78b0e3090c74849a221"
       },
       {
         "anchor": "\"library publication binding refused\"",
-        "source": "crates/plurxd/src/library_work/env.rs",
-        "table": "review \u00a73 citation (was crates/plurxd/src/library_work.rs:260) now library_work/env.rs bind refusal warning",
+        "source": "crates/plurxd-app/src/library_work/env.rs",
+        "table": "review \u00a73 citation (was crates/plurxd-app/src/library_work.rs:260) now library_work/env.rs bind refusal warning",
         "scope": "item",
         "item": "impl Environment for TokioEnvironment<'_> > fn perform",
         "item_sha256": "f6e936e2d1c2fa295795b0d8190c23baf106747d2921471d27e993f757f27f90"
       },
       {
         "anchor": "                let scan = self",
-        "source": "crates/plurxd/src/library_work.rs",
-        "table": "review \u00a73 citation crates/plurxd/src/library_work.rs:434",
+        "source": "crates/plurxd-app/src/library_work.rs",
+        "table": "review \u00a73 citation crates/plurxd-app/src/library_work.rs:434",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
         "item_sha256": "021ec1c774d62d55290c12dbbea6ee5773b7b48e62f1128e88b84b096d9bb3d4"
       },
       {
         "anchor": "    async fn run_targeted(",
-        "source": "crates/plurxd/src/state/job_manager.rs",
+        "source": "crates/plurxd-app/src/job_manager.rs",
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:5172",
         "scope": "item",
         "item": "impl JobManager > fn run_targeted",
@@ -735,7 +735,7 @@
       },
       {
         "anchor": "        };\n        let Some(lease) = self.acquire_job(\"provider:artwork\".to_owned()).await? else {\n            return Err(StoreError::Task(",
-        "source": "crates/plurxd/src/state/job_manager.rs",
+        "source": "crates/plurxd-app/src/job_manager.rs",
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:5478",
         "scope": "item",
         "item": "impl JobManager > fn refresh_item_artwork_inner",
@@ -743,7 +743,7 @@
       },
       {
         "anchor": "    async fn run_scan(",
-        "source": "crates/plurxd/src/state/job_manager.rs",
+        "source": "crates/plurxd-app/src/job_manager.rs",
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:5856",
         "scope": "item",
         "item": "impl JobManager > fn run_scan",
@@ -751,7 +751,7 @@
       },
       {
         "anchor": "        match self.acquire_job(\"provider:artwork\".to_owned()).await {",
-        "source": "crates/plurxd/src/state/job_manager.rs",
+        "source": "crates/plurxd-app/src/job_manager.rs",
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:6430",
         "scope": "item",
         "item": "impl JobManager > fn artwork_retry_pass",
@@ -759,7 +759,7 @@
       },
       {
         "anchor": "        let lease = match self.acquire_job(\"provider:genres\".to_owned()).await {",
-        "source": "crates/plurxd/src/state/job_manager.rs",
+        "source": "crates/plurxd-app/src/job_manager.rs",
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:6517",
         "scope": "item",
         "item": "impl JobManager > fn genre_backfill_pass",
@@ -1407,7 +1407,7 @@
       },
       {
         "table": "same-file dependency of process_library_requests: library_work.rs fn trigger",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "anchor": "pub(super) async fn trigger(",
         "scope": "item",
         "item": "impl JobManager > fn trigger",
@@ -1415,7 +1415,7 @@
       },
       {
         "table": "same-file dependency of process_library_requests: library_work.rs fn complete_library_request",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "anchor": "async fn complete_library_request(",
         "scope": "item",
         "item": "impl JobManager > fn complete_library_request",
@@ -1423,7 +1423,7 @@
       },
       {
         "table": "same-file dependency of process_library_requests: library_work.rs fn check_active",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "anchor": "pub(super) fn check_active() -> Result<(), StoreError> {",
         "scope": "item",
         "item": "fn check_active",
@@ -1431,7 +1431,7 @@
       },
       {
         "table": "same-file dependency of process_library_requests: library_work.rs fn settle_library",
-        "source": "crates/plurxd/src/library_work.rs",
+        "source": "crates/plurxd-app/src/library_work.rs",
         "anchor": "async fn settle_library(fence: &crate::background_jobs::JobFence, settlement: JobSettlement) {",
         "scope": "item",
         "item": "fn settle_library",
@@ -1439,7 +1439,7 @@
       },
       {
         "table": "same-file dependency of perform: env.rs fn is_targeted",
-        "source": "crates/plurxd/src/library_work/env.rs",
+        "source": "crates/plurxd-app/src/library_work/env.rs",
         "anchor": "pub(super) fn is_targeted(job: &plurx_core::store::background_jobs::BackgroundJob) -> bool {",
         "scope": "item",
         "item": "fn is_targeted",
@@ -1447,7 +1447,7 @@
       },
       {
         "table": "same-file dependency of perform: env.rs const TARGETED_FENCE_REPOLL_MS",
-        "source": "crates/plurxd/src/library_work/env.rs",
+        "source": "crates/plurxd-app/src/library_work/env.rs",
         "anchor": "const TARGETED_FENCE_REPOLL_MS: i64 = 250;",
         "scope": "item",
         "item": "const TARGETED_FENCE_REPOLL_MS",
@@ -1455,7 +1455,7 @@
       },
       {
         "table": "same-file dependency of perform: env.rs fn new",
-        "source": "crates/plurxd/src/library_work/env.rs",
+        "source": "crates/plurxd-app/src/library_work/env.rs",
         "anchor": "pub(super) fn new(",
         "scope": "item",
         "item": "impl<'a> TokioEnvironment<'a> > fn new",
@@ -1463,7 +1463,7 @@
       },
       {
         "table": "same-file dependency of perform: env.rs fn poll_work",
-        "source": "crates/plurxd/src/library_work/env.rs",
+        "source": "crates/plurxd-app/src/library_work/env.rs",
         "anchor": "async fn poll_work(&mut self) -> WorkOutcome {",
         "scope": "item",
         "item": "impl<'a> TokioEnvironment<'a> > fn poll_work",
@@ -1471,15 +1471,15 @@
       },
       {
         "table": "same-file dependency of artwork_retry_pass, genre_backfill_pass, refresh_item_artwork_inner: state.rs fn acquire_job",
-        "source": "crates/plurxd/src/state/job_manager.rs",
-        "anchor": "pub(crate) async fn acquire_job(",
+        "source": "crates/plurxd-app/src/job_manager.rs",
+        "anchor": "pub async fn acquire_job(",
         "scope": "item",
         "item": "impl JobManager > fn acquire_job",
-        "item_sha256": "086c276ee43e749e4937d3171e0de198feaca4aeae38db676c953c840cd0779e"
+        "item_sha256": "2cb583e108f2c22f06db0598c5509067635442e43fe8754ecf052ac09e24114c"
       },
       {
         "table": "same-file dependency of artwork_retry_pass: state.rs fn sweep_artwork_with_publication",
-        "source": "crates/plurxd/src/state/job_manager.rs",
+        "source": "crates/plurxd-app/src/job_manager.rs",
         "anchor": "async fn sweep_artwork_with_publication(",
         "scope": "item",
         "item": "impl JobManager > fn sweep_artwork_with_publication",
@@ -1695,7 +1695,7 @@
       },
       {
         "table": "model ExpireSweep: voter-only caller",
-        "source": "crates/plurxd/src/state/job_manager.rs",
+        "source": "crates/plurxd-app/src/job_manager.rs",
         "anchor": "self.store.requeue_expired_running_jobs(clock_ms())",
         "scope": "item",
         "item": "impl JobManager > fn maintain_background_queue",

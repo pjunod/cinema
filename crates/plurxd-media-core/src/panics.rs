@@ -33,7 +33,7 @@ const MAX_BACKTRACE_FRAME: usize = 200;
 
 /// The bounded subsystem vocabulary.
 ///
-/// A panic location is a source path such as `crates/plurxd/src/http/mod.rs`,
+/// A panic location is a source path such as `crates/plurxd-http/src/http/mod.rs`,
 /// and the label is the first module component after `crates/<crate>/src/`,
 /// kept only when it is on this list. Everything else — a panic in a
 /// dependency, in a module nobody listed here, or with no location at all —
@@ -130,7 +130,7 @@ fn panic_message(info: &PanicHookInfo<'_>) -> String {
     }
 }
 
-/// `crates/plurxd/src/http/mod.rs` → `http`;
+/// `crates/plurxd-http/src/http/mod.rs` → `http`;
 /// `crates/plurx-core/src/store/sqlite/media.rs` → `store`;
 /// `crates/plurxd-media-core/src/media_sessions.rs` → `media_sessions`.
 fn subsystem_of(file: Option<&str>) -> usize {
@@ -262,7 +262,7 @@ mod tests {
             assert_eq!(PANIC_SUBSYSTEMS[subsystem_of(Some(path))], "http");
         }
         assert_eq!(
-            PANIC_SUBSYSTEMS[subsystem_of(Some("crates/plurxd/src/http/mod.rs"))],
+            PANIC_SUBSYSTEMS[subsystem_of(Some("crates/plurxd-http/src/http/mod.rs"))],
             "http"
         );
         assert_eq!(
@@ -274,7 +274,7 @@ mod tests {
             "media_sessions"
         );
         assert_eq!(
-            PANIC_SUBSYSTEMS[subsystem_of(Some("crates\\plurxd\\src\\http\\mod.rs"))],
+            PANIC_SUBSYSTEMS[subsystem_of(Some("crates\\plurxd-http\\src\\http\\mod.rs"))],
             "http"
         );
         // A real admission module nobody listed, a dependency, and no location at

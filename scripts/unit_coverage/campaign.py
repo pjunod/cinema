@@ -57,7 +57,7 @@ NATIVE = (
     ('plurxd-media-core', 'live_tv::caption_probe::live_caption_audit_on_this_node', 600),
     ('plurxd-media-core', 'vodserve::tests::encoded_vod_two_hour_audio_restart_budget', 300),
     ('plurxd-media-core', 'storeprobe::tests::a_real_file_yields_a_real_throughput_and_seek_number', 120),
-    ('plurxd', 'http::publication::tests::epub_manifest_does_not_expand_large_resource', 180),
+    ('plurxd-http', 'http::publication::tests::epub_manifest_does_not_expand_large_resource', 180),
 )
 
 
@@ -666,10 +666,9 @@ class Campaign:
 
     def preflight(self, metadata, receipt):
         directories = self.test_env(metadata)
-        # store_result moved to plurxd-base in split S1b; its tests run from
-        # that crate's lib harness, the sharing test from plurxd's.
+        # The Store and sharing cases run in their owning lib harnesses.
         harnesses = (
-            ('daemon-preflight', 'plurxd', 'plurxd',
+            ('daemon-preflight', 'plurxd-http', 'plurxd_http',
              {'http::tests::sharing_http_claim_approval_rotation_and_pending_catalogue_denial'}, None),
             ('base-preflight', 'plurxd-base', 'plurxd_base',
              {'store_result::tests::production_store_results_never_use_bare_let_underscore',
@@ -698,13 +697,15 @@ class Campaign:
         self.verify_normal_bins(receipt)
         directories = self.test_env(metadata)
         failed = False
-        for target, kind, filters in [('plurxd', 'lib', ('sharing_',)),
-                                       ('sharing_daemon_restart', 'test', ())]:
-            binary = self.artifact(receipt, 'plurxd', target, kind)
-            names = self.names('sharing-' + target, binary, directories['plurxd'],
-                               ignored=True, filters=filters)
-            failed |= bool(self.run('sharing-' + target, [binary, '--ignored', '--exact',
-                           *sorted(names), '--test-threads=1'], cwd=directories['plurxd'],
+        harnesses = (
+            ('sharing-plurxd', 'plurxd-http', 'plurxd_http', 'lib', ('sharing_',)),
+            ('sharing-sharing_daemon_restart', 'plurxd', 'sharing_daemon_restart', 'test', ()),
+        )
+        for tag, package, target, kind, filters in harnesses:
+            binary = self.artifact(receipt, package, target, kind)
+            names = self.names(tag, binary, directories[package], ignored=True, filters=filters)
+            failed |= bool(self.run(tag, [binary, '--ignored', '--exact',
+                           *sorted(names), '--test-threads=1'], cwd=directories[package],
                            bound=3600, check=False))
         self.verify_normal_bins(receipt)
         if failed:

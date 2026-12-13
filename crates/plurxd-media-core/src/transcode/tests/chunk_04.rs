@@ -2672,10 +2672,15 @@ fn every_vod_refusal_code_is_classified() {
         literals
     }
 
-    fn refusal_source_roots() -> [std::path::PathBuf; 2] {
+    fn refusal_source_roots() -> [std::path::PathBuf; 4] {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let crates = manifest.parent().expect("workspace crates");
-        [manifest.join("src"), crates.join("plurxd/src")]
+        [
+            manifest.join("src"),
+            crates.join("plurxd/src"),
+            crates.join("plurxd-app/src"),
+            crates.join("plurxd-http/src"),
+        ]
     }
     let mut files = Vec::new();
     for root in refusal_source_roots() {

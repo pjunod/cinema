@@ -2854,7 +2854,7 @@ mod tests {
         let http = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace crates")
-            .join("plurxd/src/http");
+            .join("plurxd-http/src/http");
         let http_create =
             std::fs::read_to_string(http.join("hls/create.rs")).expect("read hls/create.rs");
         let files = [

@@ -510,7 +510,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         apple_view = self.read("clients/apple/Sources/PlayerView.swift")
         apple_adapter = self.read("clients/apple/Sources/PlayerRemoteAdapter.swift")
         apple_policy = self.read("clients/apple/Sources/PlayerInputRouting.swift")
-        hls = module_source("crates/plurxd/src/http/hls.rs")
+        hls = module_source("crates/plurxd-http/src/http/hls.rs")
 
         self.assertIn("return realMediaPositionMs(", android)
         self.assertIn("val timeline = sessionPlaybackTimeline(hls, requestedStartMs = ms)", android)
@@ -659,10 +659,10 @@ class EvidenceWorkflowCase(unittest.TestCase):
 
     def test_library_channel_collection_urls_match_router_and_fail_truthfully(self) -> None:
         # The router's tests moved into http/tests.rs on 2026-10-17.
-        http = self.read("crates/plurxd/src/http/mod.rs") + self.read(
-            "crates/plurxd/src/http/tests.rs"
+        http = self.read("crates/plurxd-http/src/http/mod.rs") + self.read(
+            "crates/plurxd-http/src/http/tests.rs"
         )
-        routes = self.read("crates/plurxd/src/http/library_channels.rs")
+        routes = self.read("crates/plurxd-http/src/http/library_channels.rs")
         web = self.read("crates/plurxd/src/web/pages/library-channels-page.js")
         web_errors = self.read("crates/plurxd/src/web/library-channels.js")
         apple = self.read("clients/apple/Sources/PlurxAPI.swift")

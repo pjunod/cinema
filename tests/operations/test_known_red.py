@@ -77,27 +77,41 @@ class KnownRedContractTest(unittest.TestCase):
             "crates/plurxd-media-core/src/transcoder_optimization/comparison.rs::transcoder_optimization::comparison::tests::real_media_production_tools_comparison",
             "crates/plurxd-media/src/pipeprobe.rs::pipeprobe::tests::real_neutral_peak_gate_rejects_old_metal_units",
             "crates/plurxd-media-core/src/subtitle_transcription.rs::subtitle_transcription::tests::managed_real_engine_held_fd_clean_environment_recognizes_fixture",
-            "crates/plurxd/src/http/shared_receiver_forwarding_fixture.rs::http::shared_receiver_fixture::forwarding_fixture::sharing_receiver_nonowner_signed_http_resource_and_end_require_actual_driver_closure",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_confirmed_end",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_busy_preserves_same_native_session",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_and_logs_one_stage",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_not_yet_rejoins_the_same_source_start",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_ready_in_retry_gap_is_retired_without_delivery",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_direct_range_head_through_b",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_quality_reopen_preserves_position_and_releases_slot",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_prepared_handoff_commit_and_abort",
-            "crates/plurxd/src/http/tests.rs::http::tests::sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart",
+            "crates/plurxd-http/src/http/shared_receiver_forwarding_fixture.rs::http::shared_receiver_fixture::forwarding_fixture::sharing_receiver_nonowner_signed_http_resource_and_end_require_actual_driver_closure",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_confirmed_end",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_busy_preserves_same_native_session",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_and_logs_one_stage",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_not_yet_rejoins_the_same_source_start",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_ready_in_retry_gap_is_retired_without_delivery",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_direct_range_head_through_b",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_quality_reopen_preserves_position_and_releases_slot",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_prepared_handoff_commit_and_abort",
+            "crates/plurxd-http/src/http/tests.rs::http::tests::sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart",
             "crates/plurxd/tests/sharing_daemon_restart.rs::sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart",
-            "crates/plurxd/src/http/sharing_start_decode.rs::http::sharing_start_decode::tests::sharing_start_transport_pinned_source_h1_and_receiver_h1_h2_preserve_raw_envelope",
-            "crates/plurxd/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_receiver_pinned_decision_http1_http2_revalidates_file_assignment_and_login",
-            "crates/plurxd/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_scope",
-            "crates/plurxd/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_admin_pinned_library_read_bootstraps_empty_matrix_and_fences_connection",
+            "crates/plurxd-http/src/http/sharing_start_decode.rs::http::sharing_start_decode::tests::sharing_start_transport_pinned_source_h1_and_receiver_h1_h2_preserve_raw_envelope",
+            "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_receiver_pinned_decision_http1_http2_revalidates_file_assignment_and_login",
+            "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_scope",
+            "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_admin_pinned_library_read_bootstraps_empty_matrix_and_fences_connection",
             "crates/plurxd-media-core/src/subtitle_text_translation/engine.rs::subtitle_text_translation::engine::qualification::pinned_publisher_bundle_passes_production_multilingual_self_test",
-            "crates/plurxd/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_whisper_install_and_verify_qualify_both_speech_tasks",
-            "crates/plurxd/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_progressive_worker_commits_both_tasks_for_selected_audio_two",
-            "crates/plurxd/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_progressive_worker_covers_advancing_playback_for_both_tasks",
+            "crates/plurxd-http/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_whisper_install_and_verify_qualify_both_speech_tasks",
+            "crates/plurxd-http/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_progressive_worker_commits_both_tasks_for_selected_audio_two",
+            "crates/plurxd-http/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_progressive_worker_covers_advancing_playback_for_both_tasks",
         })
+        # The pinned restart test is Linux-only. Its new module mount must
+        # allow absence on other hosts without exempting another source.
+        restart_name = (
+            "http::tests::sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart"
+        )
+        restart, = (test for test in ignored if test.cargo_name == restart_name)
+        validate_listed_tests((restart,), ())
+        validate_listed_tests((restart,), (restart_name,))
+        old_source = "crates/plurxd-http/src/http/mod.rs"
+        wrong_source = IgnoredTest(
+            f"{old_source}::{restart_name}", restart_name, restart.reason, old_source, restart.line
+        )
+        with self.assertRaisesRegex(KnownRedError, "absent"):
+            validate_listed_tests((wrong_source,), ())
         # #811 adds three ffmpeg 8 fixture checks of the repeated-HEVC
         # description collapse (generations, output, copy pipe), each needing
         # the captured ffmpeg 8 media its ignore reason names.
@@ -117,7 +131,7 @@ class KnownRedContractTest(unittest.TestCase):
         # product regression. Unlike S11, its source is not feature-gated:
         # it must resolve once in an ordinary Cargo listing, never be absent.
         public_wire_identity = (
-            "crates/plurxd/src/http/tests/public_copy_wire.rs::"
+            "crates/plurxd-http/src/http/tests/public_copy_wire.rs::"
             "http::tests::public_copy_wire::"
             "public_copy_new_retained_attachment_freezes_measured_master_and_exact_mux_wire"
         )
@@ -281,6 +295,20 @@ class KnownRedContractTest(unittest.TestCase):
         )
         # Main's native FFmpeg/libvmaf qualification remains independently
         # admitted; keep it in addition to effort's two acquisition identities.
+        # The pinned restart test is Linux-only. Its new module mount must
+        # allow absence on other hosts without exempting another source.
+        restart_name = (
+            "http::tests::sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart"
+        )
+        restart, = (test for test in ignored if test.cargo_name == restart_name)
+        validate_listed_tests((restart,), ())
+        validate_listed_tests((restart,), (restart_name,))
+        old_source = "crates/plurxd-http/src/http/mod.rs"
+        wrong_source = IgnoredTest(
+            f"{old_source}::{restart_name}", restart_name, restart.reason, old_source, restart.line
+        )
+        with self.assertRaisesRegex(KnownRedError, "absent"):
+            validate_listed_tests((wrong_source,), ())
         # #811 adds three operator-run ffmpeg 8 fixture checks (captured
         # generations, a captured output and a captured copy pipe), each
         # needing the capture its ignore reason names: 21 -> 24.
@@ -297,7 +325,7 @@ class KnownRedContractTest(unittest.TestCase):
             )
         }
         additional_fixture_reasons[
-            "crates/plurxd/src/http/remote/live_fixture.rs::http::remote::live_fixture::"
+            "crates/plurxd-http/src/http/remote/live_fixture.rs::http::remote::live_fixture::"
             "remote_live_server_fixture"
         ] = "explicit loopback-only synthetic acceptance server; stops by file, Ctrl-C or one hour"
         additional_fixture_reasons[
@@ -350,7 +378,7 @@ class KnownRedContractTest(unittest.TestCase):
         # Profile 7 FEL qualification (#1290) runs the deployed helper on a
         # radeonsi VA-API device against a real P7 FEL title.
         additional_fixture_reasons[
-            "crates/plurxd/src/state/source_probe_daemon_tests.rs::job_manager::tests::source_probe_daemon_tests::"
+            "crates/plurxd-http/src/state/source_probe_daemon_tests.rs::job_manager::tests::source_probe_daemon_tests::"
             "physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict"
         ] = "physical: the deployed processing helper, a radeonsi VA-API device and a P7 FEL title"
         # The title/index parity check (#1301) needs a real title, the
