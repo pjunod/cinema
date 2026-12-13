@@ -245,6 +245,17 @@ class CapsPolicyTest {
             (size == hd && rate <= 30.0) || (size != hd && rate <= 60.0)
         })
         assertTrue(Caps.fasterConstrainedAvcSizes(sizes, hd, 60.0) { _, _ -> true }.isEmpty())
+        val ntsc = 60_000.0 / 1001
+        val exactCadence = Caps.measuredDecoderFrameRate(ntsc, true) { it <= ntsc }
+        val fastRow = videoCodecCaps(listOf(
+            VideoDecoderLimit("h264", fast.second, profiles = listOf("constrainedbaseline"),
+                maxWidth = fast.first, maxFrameRate = exactCadence),
+        )).videoEntries(emptyList(), emptyList()).single()
+        assertEquals(DecoderFrameRate(60_000, 1001), fastRow.max_frame_rate)
+        assertEquals(1280, fastRow.max_width)
+        val roundedLimit = 59.94
+        assertEquals(DecoderFrameRate(59_940, 1000),
+            Caps.measuredDecoderFrameRate(roundedLimit, true) { it <= roundedLimit })
     }
 
     @Test

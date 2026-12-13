@@ -343,6 +343,7 @@ object Caps {
                                 admits(width, height, cadence)
                         }.getOrDefault(false)
                         val primary = sizes.firstOrNull { supports(it, 30.0) } ?: return@levelLoop
+                        val constrainedAvc = profile == "constrainedbaseline" || profile == "constrainedhigh"
                         // Unlike a successful query at one cadence, the platform
                         // ranges supply an advertised maximum for this rectangle.
                         // Intersect the component and profile-level envelopes, lower
@@ -355,14 +356,8 @@ object Caps {
                                         video.getSupportedFrameRatesFor(size.first, size.second).upper,
                                         profileVideo.getSupportedFrameRatesFor(size.first, size.second).upper,
                                     )) { rate -> admits(size.first, size.second, rate) }
-                                    if (!upper.isFinite() || upper <= 0.0 || upper > 1000.0) {
-                                        null
-                                    } else {
-                                        val numerator = kotlin.math.floor(upper * 1000.0).toInt()
-                                        val cadence = numerator / 1000.0
-                                        DecoderFrameRate(numerator, 1000).takeIf {
-                                            numerator > 0 && supports(size, cadence)
-                                        }
+                                    measuredDecoderFrameRate(upper, constrainedAvc) { cadence ->
+                                        supports(size, cadence)
                                     }
                                 }.getOrNull()
                             } else { null }
@@ -381,7 +376,7 @@ object Caps {
                         // mapped profile.
                         val primaryRate = measuredRate(primary)
                         add(limitFor(primary, primaryRate))
-                        if (profile == "constrainedbaseline" || profile == "constrainedhigh") {
+                        if (constrainedAvc) {
                             // Coded size and cadence trade off inside a profile level.
                             // Keep the widest verified raster for each common fast rate
                             // when the primary rectangle cannot carry that rate.
@@ -400,6 +395,25 @@ object Caps {
                 }
             }
         }
+
+    internal fun measuredDecoderFrameRate(
+        upper: Double,
+        retainStandardCadences: Boolean,
+        supports: (Double) -> Boolean,
+    ): DecoderFrameRate? {
+        if (!upper.isFinite() || upper <= 0.0 || upper > 1000.0) return null
+        val floor = DecoderFrameRate(kotlin.math.floor(upper * 1000.0).toInt(), 1000)
+        val standard = if (retainStandardCadences) {
+            // Rounding 60000/1001 to thousandths understates a decoder
+            // whose exact limit is the broadcast cadence.
+            listOf(DecoderFrameRate(60_000, 1001), DecoderFrameRate(30_000, 1001), DecoderFrameRate(24_000, 1001))
+        } else {
+            emptyList()
+        }
+        return (standard + floor)
+            .filter { it.numerator > 0 && supports(it.numerator.toDouble() / it.denominator) }
+            .maxByOrNull { it.numerator.toDouble() / it.denominator }
+    }
 
     internal fun fasterConstrainedAvcSizes(
         sizes: List<Pair<Int, Int>>,

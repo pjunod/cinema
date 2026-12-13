@@ -504,7 +504,8 @@ fn encoded_output_for_request(
                             entry.codec == "h264"
                                 && entry.present.contains(&Transfer::Sdr)
                                 && entry.accepts_h264_profile(Some(profile))
-                                && rate.is_some()
+                                && (profile != "constrainedbaseline" || rate.is_some())
+                                && (entry.max_frame_rate.is_none() || rate.is_some())
                                 && caps.video_geometry_admission(
                                     entry,
                                     u32::from(output.0),
@@ -1388,6 +1389,21 @@ mod tests {
         assert_eq!(plan.video_action, LiveTrackAction::Encode);
         assert!(plan.constrained_baseline);
         assert_eq!((plan.output.width, plan.output.height), (1276, 532));
+
+        input.frame_rate = None;
+        playback.caps["video"][0]
+            .as_object_mut()
+            .expect("High decoder row")
+            .remove("max_frame_rate");
+        let plan = resolve_live_delivery(
+            &input,
+            Some(&playback),
+            &LiveQualityPolicy::default(),
+            &support,
+        )
+        .expect("High with no measured cadence retains the ordinary encode");
+        assert!(!plan.constrained_baseline);
+        assert_eq!((plan.output.width, plan.output.height), (1920, 800));
     }
 
     #[test]
