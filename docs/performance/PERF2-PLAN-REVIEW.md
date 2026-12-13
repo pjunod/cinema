@@ -70,7 +70,7 @@ followed the risky mechanisms through their actual consumers.
 - HLS arguments, playlist publication, pruning, cache readers, and producer
   assembly:
   [`mod.rs`](../../crates/plurx-core/src/transcode/mod.rs),
-  [`produce.rs`](../../crates/plurxd/src/produce.rs), and
+  [`produce.rs`](../../crates/plurxd-base/src/produce.rs), and
   [`cache.rs`](../../crates/plurx-core/src/store/sqlite/cache.rs).
 - Request normalization and idempotency:
   [`hls.rs`](../../crates/plurxd/src/http/hls.rs) and
@@ -209,7 +209,7 @@ Current `Recipe::hash` includes the database file id, size, and mtime
 useful invalidation boundary after a scanner updates the row. The play-start
 availability cache, however, stores only “present” for 60 seconds. It calls
 metadata but discards the live size and mtime
-([`playstart.rs`](../../crates/plurxd/src/playstart.rs):18-64). Session start then
+([`playstart.rs`](../../crates/plurxd-telemetry/src/playstart.rs):18-64). Session start then
 hashes the database values and opens the path without comparing the live file
 identity
 ([`transcode.rs`](../../crates/plurxd/src/transcode.rs):3505-3554).
@@ -237,7 +237,7 @@ The cache lifecycle is also underspecified:
   or symlinks, nor when the guard may be released.
 - The producer currently publishes a completed VOD playlist assembled from
   parts. It writes `PLAYLIST-TYPE:VOD`, `MEDIA-SEQUENCE:0`, and `ENDLIST`
-  ([`produce.rs`](../../crates/plurxd/src/produce.rs):113-155). N3 must define how
+  ([`produce.rs`](../../crates/plurxd-base/src/produce.rs):113-155). N3 must define how
   that artifact becomes an open EVENT playlist without exposing `ENDLIST`.
 - Cache hit means `complete=1`
   ([`cache.rs`](../../crates/plurx-core/src/store/sqlite/cache.rs):35-59). N3 says
@@ -265,7 +265,7 @@ Every transcode creates a fresh AAC encoder
 ([`mod.rs`](../../crates/plurx-core/src/transcode/mod.rs):933-938). A continuation
 therefore creates a second priming boundary. The producer computes its resume
 point by summing decimal EXTINF values
-([`produce.rs`](../../crates/plurxd/src/produce.rs):103-111), not by retaining the
+([`produce.rs`](../../crates/plurxd-base/src/produce.rs):103-111), not by retaining the
 last packet timestamp or the exact keyframe selected by the next encoder.
 Apple's audio-preparation guidance specifically requires AAC priming samples
 before the first video frame and describes separate timestamp mechanisms for
@@ -448,7 +448,7 @@ That change reaches more than muxer flags:
 
 - The producer assembler moves numbered media segments and writes a new VOD
   playlist, but has no initialization-segment or `EXT-X-MAP` contract
-  ([`produce.rs`](../../crates/plurxd/src/produce.rs):113-155).
+  ([`produce.rs`](../../crates/plurxd-base/src/produce.rs):113-155).
 - Live and cached transcode Sessions hard-code
   `avc1.640034,mp4a.40.2`
   ([`transcode.rs`](../../crates/plurxd/src/transcode.rs):2496,3739). HEVC bytes

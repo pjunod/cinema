@@ -182,7 +182,7 @@ captions separately as IMSC1/TTML. A video-copy route does not invoke the
 failing VideoToolbox encoder. That is sufficient to explain the observed
 difference without claiming every ATSC 3.0 service uses the same route.
 
-The [delivery planner](../../crates/plurxd/src/live_tv_delivery.rs) decides
+The [delivery planner](../../crates/plurxd-base/src/live_tv_delivery.rs) decides
 copy versus encode from source facts, player capabilities and quality limits.
 Do not infer that all ATSC 3.0 always copies, that every ATSC 1.0 frame always
 has captions, or that every Mac/FFmpeg version must fail. The trigger is the

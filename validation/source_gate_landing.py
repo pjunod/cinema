@@ -66,7 +66,8 @@ def expected_paperwork(api, pull, binding, environment, root):
 
 WORKER_REQUIRED_PATHS = (
     'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/plurxd/Cargo.toml',
-    'crates/plurxd/src/library_work.rs', 'crates/plurxd/src/library_work/env.rs',
+    'crates/plurxd-app/Cargo.toml',
+    'crates/plurxd-app/src/library_work.rs', 'crates/plurxd-app/src/library_work/env.rs',
     'scripts/check-worker-control', 'validation/worker_control_resume.py',
     'tests/operations/test_worker_control_runner.py',
 )
