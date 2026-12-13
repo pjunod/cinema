@@ -13,3 +13,19 @@ source = "clients/apple/Sources/PlayerPlaybackInfo.swift"
 source_anchor = 'if raw == "complete" || raw == "vod"'
 test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
 test_anchor = "func testServerJobReadsTheWireStateWhileTheMoviePlays()"
+
+[[fixes]]
+id = "android.playback-info-missing-producer"
+commits = ["b56701cfd4670ae58d7c3c3e64b2a58ca00bf5ef"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = 'state == "running" || state == "producing"'
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun missingProducerStateDoesNotImplyCompletionOrRunning()"
+
+[[fixes]]
+id = "apple.playback-info-missing-producer"
+commits = ["ffa7efb6b62e7db41487e3f358c069e5608ac3c8"]
+source = "clients/apple/Sources/PlayerPlaybackInfo.swift"
+source_anchor = 'case "running", "producing":'
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testMissingProducerStateDoesNotImplyRunning()"
