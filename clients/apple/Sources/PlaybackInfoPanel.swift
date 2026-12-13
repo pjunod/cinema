@@ -8,7 +8,9 @@ struct PlaybackInfoFact: Identifiable {
     let value: String
     var note: String? = nil
     var group: String = "Picture & sound"
-    var diagnosticOnly = false
+    /// The reading levels this row belongs to, from the field contract. A row
+    /// outside the contract appears on every level of the list.
+    var modes: Set<PlaybackStatsMode> = [.standard, .details, .debug]
     /// Neutral secondary lines, each shown on its own line under the value
     /// (the Dolby Vision enhancement row's per-enhancement explanations).
     var lines: [String] = []
@@ -113,13 +115,20 @@ struct PlaybackInfoPanel: View {
                         Text("Source, stream and player observations are separate. Unavailable is not zero.")
                             .font(.system(size: labelSize)).foregroundStyle(muted)
                         ForEach(groups, id: \.self) { group in
-                            let rows = facts.filter { $0.group == group && (mode == .debug || !$0.diagnosticOnly) }
+                            let rows = Self.ledgerRows(facts, group: group, mode: mode)
                             if !rows.isEmpty { disclosure(group, rows: rows) }
                         }
                     }
                 }.padding(20)
             }
         }
+    }
+
+    /// One group of the list at one reading level. Membership is the row's own:
+    /// a field absent from Overview can still belong to Details.
+    static func ledgerRows(_ facts: [PlaybackInfoFact], group: String,
+                           mode: PlaybackStatsMode) -> [PlaybackInfoFact] {
+        facts.filter { $0.group == group && $0.modes.contains(mode) }
     }
 
     private var closeButton: some View {

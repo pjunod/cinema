@@ -3956,19 +3956,45 @@ struct PlaybackStatsView: View {
         }
     }
 
-    private var presentationFacts: [PlaybackInfoFact] {
+    var presentationFacts: [PlaybackInfoFact] {
         applePlaybackInfoFields.compactMap { field in
             let supplied = contractValue(for: field.id)
             guard let text = supplied?.value ?? (field.always ? "Not reported" : nil) else { return nil }
-            let notes = [playbackInfoExplanation(field.id), supplied?.note].compactMap { $0 }.joined(separator: " ")
-            return PlaybackInfoFact(
-                id: field.id, label: field.label, value: text,
-                note: notes.isEmpty ? nil : notes,
-                group: playbackInfoGroup(field.section),
-                diagnosticOnly: !field.modes.contains(.standard),
-                lines: supplied?.lines ?? []
-            )
+            return Self.fact(field, value: text, note: supplied?.note, lines: supplied?.lines ?? [])
         }
+    }
+
+    /// A contract field's reading as the panel draws it.
+    static func fact(_ field: ApplePlaybackInfoField, value: String, note: String? = nil,
+                     lines: [String] = []) -> PlaybackInfoFact {
+        let notes = [playbackInfoExplanation(field.id), note].compactMap { $0 }.joined(separator: " ")
+        return PlaybackInfoFact(
+            id: field.id, label: field.label, value: value,
+            note: notes.isEmpty ? nil : notes,
+            group: playbackInfoGroup(field.section),
+            modes: field.modes,
+            lines: lines
+        )
+    }
+
+    /// AVPlayer counts interruptions without saying why, so only the total is
+    /// reported: this client measures no supply/decode split.
+    static func interruptionsText(accessLog: Int?, player: Int?) -> (count: Int, text: String)? {
+        (accessLog ?? player).map { ($0, String($0)) }
+    }
+
+    /// `activeEncodeMilliRealtime` is media published per wall time of active
+    /// production, over at most the server's last 15 s (1000 = 1.0×). Ordinary
+    /// finite transcodes report only this; `recent_speed` and `speed` remain
+    /// the reading for a status that carries them without it.
+    static func encodeSpeedText(_ status: PlaybackSessionStatus) -> (speed: Double, text: String)? {
+        if let milli = status.activeEncodeMilliRealtime, milli >= 0 {
+            let speed = Double(milli) / 1_000
+            return (speed, String(format: "%.2f×", speed))
+        }
+        if let recent = status.recentSpeed { return (recent, String(format: "%.2f×", recent)) }
+        if let average = status.speed { return (average, String(format: "%.2f× (avg)", average)) }
+        return nil
     }
 
     // MARK: - Debug field set
@@ -4044,11 +4070,9 @@ struct PlaybackStatsView: View {
             return ContractFieldValue(value: "\(applied) ms", note: note)
         case "decode_resolution":
             return ContractFieldValue(value: playbackInfoResolution(controller.presentationSize))
-        case "stream_frame":
-            return ContractFieldValue(value: "Unavailable", tone: .muted,
-                note: "No verified encoded output dimensions")
-        case "stream_format":
-            return ContractFieldValue(value: "Not reported", tone: .muted)
+        // No decoded response model carries the sent frame or format yet.
+        case "stream_frame", "stream_format":
+            return nil
         case "device_audio":
             return ContractFieldValue(value: AudioRouteFacts.current().displayText)
         case "delivered_audio":
@@ -4151,11 +4175,9 @@ struct PlaybackStatsView: View {
         case "waiting_reason":
             return snapshot.waitingReason.map { ContractFieldValue(value: $0, tone: .warning) }
         case "stalls":
-            guard let supply = snapshot.accessStalls ?? controller.stalls else { return nil }
-            return ContractFieldValue(
-                value: "\(supply) (\(supply) supply · 0 decode)",
-                tone: stallTone(supply)
-            )
+            guard let reading = Self.interruptionsText(accessLog: snapshot.accessStalls,
+                                                       player: controller.stalls) else { return nil }
+            return ContractFieldValue(value: reading.text, tone: stallTone(reading.count))
         case "subtitles":
             let subtitle = selectedSubtitleParts
             return ContractFieldValue(value: subtitle.name, note: subtitle.delivery)
@@ -4190,13 +4212,8 @@ struct PlaybackStatsView: View {
         case "encoder":
             return (status?.encoder ?? controller.encoder).map { ContractFieldValue(value: $0) }
         case "encode_speed":
-            if let recent = status?.recentSpeed {
-                return ContractFieldValue(value: String(format: "%.2f×", recent), tone: encodeTone(speed: recent, status: status!))
-            }
-            if let average = status?.speed {
-                return ContractFieldValue(value: String(format: "%.2f× (avg)", average), tone: encodeTone(speed: average, status: status!))
-            }
-            return nil
+            guard let status, let reading = Self.encodeSpeedText(status) else { return nil }
+            return ContractFieldValue(value: reading.text, tone: encodeTone(speed: reading.speed, status: status))
         case "production_actual":
             return status?.productionAheadSeconds.map {
                 ContractFieldValue(value: String(format: "%.1f s", Double(max(0, $0))))
