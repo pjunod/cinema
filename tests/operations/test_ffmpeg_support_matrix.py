@@ -460,6 +460,13 @@ class SourceMediaPackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "current Plurx FFmpeg patches"):
             self.runtime.validate_media_package(self.package, "arm64")
 
+    def test_package_without_dolby_scene_peak_repair_is_rejected(self):
+        patch = "0008-recover-unusable-dolby-scene-peaks.patch"
+        self.manifest["compiled_source"]["local_patches"].pop(patch)
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, "current Plurx FFmpeg patches"):
+            self.runtime.validate_media_package(self.package, "arm64")
+
     def test_filter_declaration_without_reference_white_is_rejected(self):
         self.help["filter=tonemap_videotoolbox"] = "Filter tonemap_videotoolbox\n require_dovi <boolean> ...\n"
         with self.assertRaisesRegex(ValueError, "reference_white"):
