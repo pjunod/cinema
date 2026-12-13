@@ -2049,7 +2049,7 @@ qualification; the design is
   workers offer that recipe. Create sets the protocol only when a quality owner was negotiated
   (`crates/plurxd/src/http/hls/create.rs`). An optional candidate
   `planned_codec` describes its actual immutable output contract, such as
-  `h264` or `hevc`; it is not selection authority. Absent values preserve
+  `h264`, `h264-constrained-baseline` or `hevc`; it is not selection authority. Absent values preserve
   legacy handling. Candidate lookup still requires full recipe equality,
   source binding and current capability validation before starting a producer.
 - **Session create (§9).** An Auto ask for one candidate is

@@ -88,9 +88,11 @@ class CapsPolicyTest {
     fun decoderEnvelopeAsksMedia3AtEveryRectangleAndRate() {
         val source = java.io.File("src/main/java/tv/plurx/app/data/Caps.kt").readText()
         val limits = source.substringAfter("private fun videoDecoderLimits(").substringBefore("    /**")
-        assertEquals("both rectangle choices ask Media3", 2, Regex("admits\\(width, height, 30\\.0\\)").findAll(limits).count())
+        assertTrue(limits.contains("admits(width, height, 30.0)"))
+        assertTrue(limits.contains("supports(it, 30.0)"))
+        assertTrue(limits.contains("admits(width, height, cadence)"))
         assertTrue(limits.contains("highestAcceptedRate(minOf("))
-        assertTrue(limits.contains("admits(size.first, size.second, cadence)"))
+        assertTrue(limits.contains("supports(size, cadence)"))
         assertTrue(source.contains("selector.isVideoSizeAndRateSupportedV21(width, height, rate)"))
         val probe = source.substringAfter("private fun hlsHevcSampleEntries(").substringBefore("private fun ")
         assertTrue(probe.contains("val rate = entry.maxFrameRate"))
@@ -231,6 +233,18 @@ class CapsPolicyTest {
         val wire = videoCodecCaps(limits).videoEntries(emptyList(), emptyList())
         assertEquals(setOf("constrainedbaseline", "constrainedhigh"), wire.flatMap { it.profiles }.toSet())
         assertTrue(wire.all { it.max_width == 1920 && it.max_height == 1080 })
+    }
+
+    @Test
+    fun constrainedAvcKeepsTheSmallerVerifiedFastRaster() {
+        val hd = 1920 to 1080
+        val fast = 1280 to 720
+        val small = 854 to 480
+        val sizes = listOf(hd, fast, small)
+        assertEquals(listOf(fast), Caps.fasterConstrainedAvcSizes(sizes, hd, 30.0) { size, rate ->
+            (size == hd && rate <= 30.0) || (size != hd && rate <= 60.0)
+        })
+        assertTrue(Caps.fasterConstrainedAvcSizes(sizes, hd, 60.0) { _, _ -> true }.isEmpty())
     }
 
     @Test

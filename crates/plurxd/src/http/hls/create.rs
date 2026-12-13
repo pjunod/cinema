@@ -1529,6 +1529,19 @@ fn candidate_refusal_reason(
     "encode_route_unavailable"
 }
 
+pub(crate) fn exact_manual_encode_candidate(
+    catalog: &[plurx_core::playback::candidate::QualityCandidate],
+    height: i64,
+    hdr10_requested: bool,
+) -> Option<&plurx_core::playback::candidate::QualityCandidate> {
+    catalog.iter().find(|candidate| {
+        candidate.route == CandidateRoute::Encode
+            && candidate.decoder_compatible
+            && i64::from(candidate.target_height) == height
+            && (candidate.grade == plurx_core::transcode::OutputGrade::Hdr10) == hdr10_requested
+    })
+}
+
 /// Auto's choice when `select_quality_candidate` gives none: the displayed
 /// aspect is unknown, or no row is playable yet (the compatible rungs are
 /// neither cached nor proven sustainable). It is the highest decoder-compatible
@@ -1950,13 +1963,6 @@ pub async fn continuous_candidates(
         .as_ref()
         .filter(|caps| caps.v == plurx_core::playback::DeviceCaps::VERSION && !caps.is_empty())
         .ok_or_else(|| ApiError::BadRequest("continuous_catalog_requires_caps".into()))?;
-    if caps.needs_constrained_baseline_avc() {
-        return Ok(Json(ContinuousCandidatesResponse {
-            version: 1,
-            candidates: Vec::new(),
-            pairs: Vec::new(),
-        }));
-    }
     static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
     let _permit = SLOTS
         .get_or_init(|| tokio::sync::Semaphore::new(32))
@@ -1971,7 +1977,7 @@ pub async fn continuous_candidates(
         .transcode
         .candidate_audio_index(&source, body.start.audio)
         .await;
-    let workers = state
+    let mut workers = state
         .media_pool
         .quality_candidates(
             &state,
@@ -2004,6 +2010,17 @@ pub async fn continuous_candidates(
                 .then(|| facts.frame_rate().value())
                 .flatten()
         });
+    if caps.reports_constrained_avc() {
+        workers.retain(|entry| {
+            let row = &entry.candidate;
+            caps.admits_h264_sdr_output(
+                "high",
+                (row.width, row.height),
+                rate.map(|value| (value.numerator(), value.denominator())),
+                row.peak_bps,
+            )
+        });
+    }
     Ok(Json(continuous_candidates_from_workers(&workers, rate)))
 }
 
@@ -4040,9 +4057,16 @@ async fn resolve_plan_for_principal_with_local_evidence(
         let requested = continuous
             .map(|family| family.primary_candidate_id)
             .or(intent_candidate);
+        let constrained_manual_height = body.height.filter(|_| {
+            continuous.is_none()
+                && body.copy != Some(true)
+                && body.quality_auto != Some(true)
+                && caps.reports_constrained_avc()
+        });
         if !passive_compatibility
             && (auto_bootstrap_ceiling.is_some()
                 || requested.is_some()
+                || constrained_manual_height.is_some()
                 || body.height == Some(1440)
                 || (body.quality_auto == Some(true) && body.copy != Some(true)))
         {
@@ -4270,7 +4294,11 @@ async fn resolve_plan_for_principal_with_local_evidence(
                     proposed_height = height.min(ceiling),
                     "Auto bootstrap eligible catalog");
             }
-            let picked = if requested.is_none() && body.height != Some(1440) {
+            let picked = if let Some(manual_height) =
+                constrained_manual_height.filter(|_| requested.is_none())
+            {
+                exact_manual_encode_candidate(&catalog, manual_height, hdr10_requested)
+            } else if requested.is_none() && body.height != Some(1440) {
                 (if let Some(snapshot) = snapshot {
                     crate::transcode::TranscodeManager::quality_facts_from_snapshot(snapshot)
                         .filter(|facts| facts.normalization_transform_known())
@@ -4823,13 +4851,7 @@ pub async fn create_continuous(
     super::super::network::RemoteAddress(remote): super::super::network::RemoteAddress,
     Json(body): Json<CreateContinuousFamily>,
 ) -> Result<Json<CreateContinuousResponse>, ApiError> {
-    if !body.valid()
-        || body
-            .start
-            .caps
-            .as_ref()
-            .is_some_and(plurx_core::playback::DeviceCaps::needs_constrained_baseline_avc)
-    {
+    if !body.valid() {
         return Err(ApiError::BadRequest(
             "continuous_family_start_incompatible".into(),
         ));

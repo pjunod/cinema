@@ -645,13 +645,11 @@ impl CandidateExecutionContext {
     pub(in crate::transcode) fn uses_constrained_baseline(&self) -> bool {
         let candidate = &self.selected_candidate;
         candidate.route == plurx_core::playback::candidate::CandidateRoute::Encode
-            && candidate.planned_codec.as_deref() == Some("h264")
+            && candidate.planned_codec.as_deref()
+                == Some(plurx_core::playback::candidate::CONSTRAINED_BASELINE_CODEC)
             && candidate.normalized_geometry
             && candidate.grade == plurx_core::transcode::OutputGrade::Sdr
-            && self
-                .canonical_caps
-                .as_ref()
-                .is_some_and(plurx_core::playback::DeviceCaps::needs_constrained_baseline_avc)
+            && self.canonical_caps.is_some()
     }
 }
 

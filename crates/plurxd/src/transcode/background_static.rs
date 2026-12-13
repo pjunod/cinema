@@ -278,10 +278,12 @@ pub(super) fn restore_selected_candidate(
         || selected.grade != OutputGrade::Sdr
         || selected.processed_dv
         || !selected.decoder_compatible
-        || selected
-            .planned_codec
-            .as_deref()
-            .is_some_and(|codec| codec != "h264")
+        || selected.planned_codec.as_deref().is_some_and(|codec| {
+            !matches!(
+                codec,
+                "h264" | plurx_core::playback::candidate::CONSTRAINED_BASELINE_CODEC
+            )
+        })
         || !selected.normalized_geometry
         || !matches!(request.kind, SessionKind::Transcode { height }
             if height == i64::from(selected.target_height))

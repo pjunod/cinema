@@ -4721,6 +4721,26 @@ impl TranscodeManager {
             .then(|| transcode::Rational::new(grid.numerator, grid.denominator))
             .flatten();
         let plan = plan.with_sdr_avc_qualification(&self.caps, cadence, options.force_idr).with_vaapi_hdr_policy(&self.caps);
+        if req.continuous_media.as_ref().is_some_and(|media| media.role == ContinuousMediaRole::Video)
+            && req.candidate_context.as_ref().and_then(|context| context.canonical_caps.as_ref())
+                .filter(|caps| caps.reports_constrained_avc())
+                .is_some_and(|caps| {
+                    let output = plan.output_contract();
+                    output.effective_width().zip(output.effective_height()).is_none_or(|size| {
+                        !caps.admits_h264_sdr_output(
+                            "high",
+                            size,
+                            Some((grid.numerator, grid.denominator)),
+                            Some(transcode::vbv_maxrate_bps(plan.options().video_bitrate_kbps)),
+                        )
+                    })
+                })
+        {
+            return Err(vod_refusal_error(
+                "continuous_family_start_incompatible",
+                "the decoder does not admit the fixed High-profile rendition",
+            ));
+        }
         let reorder_frames = !constrained_baseline && Self::vod_reorder_from_snapshot(&planning);
         if let Some(context) = req.candidate_context.as_ref().filter(|_| !processed_trial) {
             // Continuous roles verify the muxed catalog plan; every other

@@ -426,25 +426,34 @@ impl DeviceCaps {
     /// The version this server understands.
     pub const VERSION: u8 = 2;
 
-    /// Whether an SDR AVC encode must use the Constrained Baseline recipe.
-    /// Keep this derived from the canonical request so catalog and worker
-    /// restoration require no additional field in a shared candidate.
-    pub fn needs_constrained_baseline_avc(&self) -> bool {
-        let mut sdr_avc = self
-            .video
-            .iter()
-            .filter(|entry| entry.codec == "h264" && entry.present.contains(&Transfer::Sdr));
-        !sdr_avc
-            .clone()
-            .any(|entry| entry.accepts_h264_profile(Some("high")))
-            && sdr_avc.any(|entry| {
-                entry.profiles.iter().any(|profile| {
-                    profile
-                        .split_whitespace()
-                        .collect::<String>()
-                        .eq_ignore_ascii_case("constrainedbaseline")
+    /// Whether the device reported a narrower AVC decoder profile explicitly.
+    pub fn reports_constrained_avc(&self) -> bool {
+        self.video.iter().any(|entry| {
+            entry.codec == "h264"
+                && entry
+                    .profiles
+                    .iter()
+                    .any(|profile| !h264_profile_accepts(profile, None))
+        })
+    }
+
+    pub fn admits_h264_sdr_output(
+        &self,
+        profile: &str,
+        (width, height): (u32, u32),
+        rate: Option<(u32, u32)>,
+        peak_bps: Option<u64>,
+    ) -> bool {
+        self.video.iter().any(|entry| {
+            entry.codec == "h264"
+                && entry.present.contains(&Transfer::Sdr)
+                && entry.accepts_h264_profile(Some(profile))
+                && self.video_geometry_admission(entry, width, height, rate) != Some(false)
+                && (entry.max_frame_rate.is_none() || rate.is_some())
+                && entry.max_bitrate_bps.is_none_or(|limit| {
+                    peak_bps.is_some_and(|peak| peak <= u64::try_from(limit).unwrap_or(0))
                 })
-            })
+        })
     }
 
     /// [`VideoCaps::geometry_admission`] for one of this document's entries,
