@@ -3012,6 +3012,8 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
+      # Cache setup reads rustc on the host to select its toolchain directory.
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - id: cargo-cache
         uses: ./.github/actions/cargo-cache
         with:

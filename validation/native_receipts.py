@@ -141,7 +141,8 @@ BUILD_SPECS = {
     # library (`-p plurxd --lib`); no native recipe changes.
     # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
     # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
-    'Makefile': '3804ab0dbbd87867cbe60b787352960809b77d8cee69e26692c6009fe215c98f',
+    # Only build stamp comments changed in the Makefile.
+    'Makefile': '8813d432a762ded26be54b080231d089d7f6c43d94d38f44ce807ea5fca0b417',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

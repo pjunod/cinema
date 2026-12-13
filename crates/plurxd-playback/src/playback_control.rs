@@ -6960,7 +6960,8 @@ pub struct RollingProducerOperationalSnapshot {
 
 #[cfg(target_os = "linux")]
 impl RollingProducerOperationalSnapshot {
-    pub(crate) fn verified_completion_matches(
+    /// Whether this producer verified the exact attempt, final segment and end time.
+    pub fn verified_completion_matches(
         &self,
         attempt: u64,
         last_segment: i64,
