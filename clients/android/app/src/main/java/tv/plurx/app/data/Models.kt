@@ -1241,6 +1241,8 @@ data class PlaybackSessionStatus(
     val production_ahead_seconds: Long? = null,
     val production_target_seconds: Long? = null,
     val producer_state: String? = null,
+    /** VOD arm: the session holds an admitted place in the title store (docs/API.md §9.5). */
+    val admitted: Boolean? = null,
     val ahead_seconds: Long? = null,
     val ahead_bytes: Long? = null,
     val hold_reason: String? = null,
