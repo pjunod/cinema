@@ -809,7 +809,8 @@ class CinemaControls(LauncherCase):
 
     def test_autoplay_advances_once_at_eof_and_saved_off_stays_on_predecessor(self):
         self.advertise_next()
-        self.clock.at(5, lambda: self.mpv.props(time_pos=7130))
+        self.server.producer_state = 'complete'
+        self.clock.at(5, lambda: self.mpv.props(time_pos=7139.8))
         eof = {'event': 'property-change', 'name': 'eof-reached', 'data': True}
         self.clock.at(6, lambda: self.mpv.emit(eof)); self.close_at(12)
         self.assertEqual(self.run_launcher(), 0)
@@ -817,11 +818,95 @@ class CinemaControls(LauncherCase):
 
     def test_autoplay_off_is_saved_and_eof_does_not_advance(self):
         self.advertise_next(); self.intent_at(4, 'cinema-autoplay', 'no')
-        self.clock.at(5, lambda: self.mpv.props(time_pos=7130))
+        self.server.producer_state = 'complete'
+        self.clock.at(5, lambda: self.mpv.props(time_pos=7139.8))
         self.clock.at(6, lambda: self.mpv.emit({'event': 'property-change', 'name': 'eof-reached', 'data': True}))
         self.close_at(12); self.assertEqual(self.run_launcher(), 0)
         self.assertFalse(self.server.calls('POST', pattern=r'/self/next$'))
         self.assertFalse(Preferences(self.config).autoplay_next)
+
+    def test_interrupted_short_clip_does_not_become_watched(self):
+        self.advertise_next()
+        self.server.origins = [0]
+        self.server.redeem_body['start_ms'] = 0
+        self.server.decision['source']['duration_ms'] = 12_000
+        self.mpv.props(time_pos=2)
+        self.clock.at(6, lambda: self.mpv.emit({'event': 'end-file', 'reason': 'eof'}))
+        self.close_at(12)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertFalse(self.server.calls('POST', pattern=r'/self/next$'))
+        self.assertTrue(self.chrome()[-1]['retryable'])
+        self.assertEqual(self.server.calls('POST', pattern=r'/progress$')[-1]['body']['position_ms'], 2000)
+
+    def test_failed_producer_near_end_does_not_advance(self):
+        self.advertise_next()
+        self.server.producer_state = 'failed'
+        self.mpv.props(time_pos=7139.8)
+        self.clock.at(6, lambda: self.mpv.emit({'event': 'property-change', 'name': 'eof-reached', 'data': True}))
+        self.close_at(12)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertFalse(self.server.calls('POST', pattern=r'/self/next$'))
+        self.assertTrue(self.chrome()[-1]['retryable'])
+        self.assertEqual(self.server.calls('POST', pattern=r'/progress$')[-1]['body']['position_ms'], 7_199_800)
+
+    def test_second_seek_replaces_stalled_open_and_ignores_late_failure(self):
+        self.server.origins = [60_000, 200_000, 440_000]
+        self.mpv.props(skip_restart_on=2)
+        self.intent_at(5, 'osc-film-seek', '201')
+        self.intent_at(8, 'osc-film-seek', '442')
+        self.clock.at(12, lambda: self.mpv.emit({'event': 'end-file', 'playlist_entry_id': 2,
+                                                'reason': 'error', 'file_error': 'aborted'}))
+        self.close_at(16)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual([r['body']['start'] for r in self.server.calls('POST', pattern=r'/hls/sessions$')],
+                         [65, 201, 442])
+        self.assertEqual(self.released_sessions(), [s['session_id'] for s in self.server.sessions])
+        self.assertFalse(self.chrome()[-1]['retryable'])
+        self.assertEqual(self.server.calls('POST', pattern=r'/progress$')[-1]['body']['position_ms'], 442_000)
+
+    def test_eof_before_reopen_plays_never_reports_the_requested_position(self):
+        self.advertise_next()
+        self.server.origins = [60_000, 7_190_000]
+        self.mpv.props(skip_restart_on=2)
+        self.clock.at(4, lambda: self.mpv.props(for_load=1, time_pos=12))
+        self.intent_at(5, 'osc-film-seek', '7197')
+        self.clock.at(8, lambda: self.mpv.emit({'event': 'end-file', 'playlist_entry_id': 2, 'reason': 'eof'}))
+        self.close_at(14)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertFalse(self.server.calls('POST', pattern=r'/self/next$'))
+        self.assertTrue(self.chrome()[-1]['retryable'])
+        progress = self.server.calls('POST', pattern=r'/progress$')
+        self.assertEqual([r['body']['position_ms'] for r in progress], [72_000])
+
+    def test_successful_third_open_retires_failed_seek_error_only_at_restart(self):
+        self.server.origins = [60_000, 200_000, 440_000]
+        self.mpv.props(skip_restart_on=2)
+        self.intent_at(5, 'osc-film-seek', '201')
+        self.clock.at(8, lambda: self.mpv.emit({'event': 'end-file', 'playlist_entry_id': 2, 'reason': 'eof'}))
+        self.clock.at(10, lambda: self.mpv.props(skip_restart_on=3))
+        self.intent_at(11, 'osc-film-seek', '442')
+        def restart():
+            self.assertTrue(self.chrome()[-1]['retryable'])
+            self.assertIn('Retry', self.chrome()[-1]['error'])
+            self.mpv.emit({'event': 'playback-restart'})
+        self.clock.at(14, restart)
+        self.close_at(18)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(len(self.server.sessions), 3)
+        self.assertFalse(self.chrome()[-1]['retryable'])
+        self.assertIsNone(self.chrome()[-1]['error'])
+        self.assertEqual(self.server.calls('POST', pattern=r'/progress$')[-1]['body']['position_ms'], 442_000)
+
+    def test_successful_reopen_preserves_library_notice(self):
+        self.server.context_status = 503
+        self.mpv.props(skip_restart_on=2)
+        self.intent_at(5, 'osc-film-seek', '201')
+        self.clock.at(8, lambda: self.mpv.emit({'event': 'end-file', 'playlist_entry_id': 2, 'reason': 'eof'}))
+        self.intent_at(11, 'osc-film-seek', '442')
+        self.close_at(16)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertFalse(self.chrome()[-1]['retryable'])
+        self.assertIn('library information', self.chrome()[-1]['error'])
 
     def test_early_live_eof_neither_marks_complete_nor_skips_episode(self):
         self.advertise_next()
@@ -907,7 +992,8 @@ class CinemaControls(LauncherCase):
 
     def test_replay_after_true_eof_keeps_the_new_resume_position_on_exit(self):
         self.intent_at(4, 'cinema-autoplay', 'no')
-        self.clock.at(5, lambda: self.mpv.props(time_pos=7130))
+        self.server.producer_state = 'complete'
+        self.clock.at(5, lambda: self.mpv.props(time_pos=7139.8))
         self.clock.at(6, lambda: self.mpv.emit({'event': 'property-change', 'name': 'eof-reached', 'data': True}))
         def replay():
             self.mpv.props(time_pos=30)

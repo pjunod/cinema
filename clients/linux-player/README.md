@@ -207,9 +207,15 @@ quality mode here.
 Next episode uses the server's immediate ordered successor, across season
 boundaries. It advances only this handoff token's file scope, with an atomic
 expected-predecessor check; expiry and sign-out revocation stay unchanged.
-It does not grant library browsing. Autoplay advances at the known film end,
-with the web player's 15-second tolerance. Early stream EOF retains resume
-position and offers Retry instead of marking the title complete or skipping.
+It does not grant library browsing. Autoplay requires a position within one
+second of the known film end, capped at 5% of the title. For a growing HLS
+playlist, the producer must also report completion. An interruption offers
+Retry and keeps the actual position. A seek target counts as progress only
+once the replacement starts playing.
+
+A newer film seek cancels a stalled rolling open before releasing its session.
+The launcher ignores events from the replaced mpv playlist entry. During a
+quality or audio route change, the latest seek waits for commit or rollback.
 Settings saves autoplay and the selected quality in `playback.json` beside
 `servers.json` only in older releases. Current builds store quality separately
 for each viewer, edition and output. See [Choices for this title](#choices-for-this-title).

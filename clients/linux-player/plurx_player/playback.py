@@ -199,10 +199,13 @@ class Playback:
         self.notice = None
         self.started = False
         self.loading = False
+        self.awaiting_start = False
+        self.entry_id = None
         self.ended = False
         self.paused = False
         self.seeking = False
         self.last_position_ms = None
+        self.opening_target_ms = None
         self.mapper = None
         self._video_published = None
         self.physical_target_nits = None
@@ -229,7 +232,7 @@ class Playback:
         self.chrome_error = None
         self.chrome_revision = 0
         self.eof_handled = False
-        self.retryable = False
+        self.stream_error = None
         self.pending_quality = None
         self.split_audio_probe = None
         self.split_audio_group = None
@@ -490,6 +493,7 @@ class Playback:
             self.mpv.set("http-header-fields", [f"Authorization: Bearer {self.http.token}"])
             self._auth_header = True
         self.loading = True
+        self.ended = False
         route = self.routes.current if self.routes is not None else NO_ROUTE
         self.apply_audio_route(route)
         if self.mode == "direct" and not self.speaker_atmos_unpinned:
@@ -505,6 +509,10 @@ class Playback:
             start_local_s = 0
         self.mpv.set("start", f"{max(0.0, start_local_s):.3f}")
         self.mpv.command("loadfile", url, "replace")
+        # loadfile replaces the single playlist entry. IPC can already have
+        # queued events for its predecessor, including an aborted open.
+        self.awaiting_start = True
+        self.entry_id = self.mpv.get("playlist/0/id")
 
     def start(self):
         self.decide()
@@ -562,13 +570,19 @@ class Playback:
         target = _number(_float(args[1]))
         if target is None:
             return
-        if self.started and self.loading:
+        if self.loading and (self.pending_quality is not None or self.session is None or self.session.get("vod")):
             # Cinema may have sent this from the incumbent while quality
             # admission blocked the event loop. Let the replacement or
             # rollback finish before seeking on the resulting media.
             self.deferred_film_seek = target
             return
-        self.seek_film(target)
+        # A rolling stream needs a new session for this seek. There is no
+        # reason to await playback-restart from an obsolete, possibly stalled
+        # open. Stop it before the release and admission network round trips.
+        if self.loading:
+            self.mpv.command("stop")
+            self.deferred_film_seek = None
+        self.seek_film(target, preserve_pause=self.loading)
 
     def seek_film(self, target, *, preserve_pause=False):
         duration = self.duration_ms()
@@ -581,6 +595,10 @@ class Playback:
         else:
             if preserve_pause:
                 self.paused = bool(self.mpv.get("pause", self.paused))
+            if self.started and not self.loading and not self.seeking:
+                # This is a film-timeline intent. Unlike mpv's seek event,
+                # time-pos still belongs to the playing incumbent.
+                self.position_ms()
             self.recreate(target_ms, paused=preserve_pause and self.paused)
 
     def on_file_loaded(self):
@@ -701,13 +719,17 @@ class Playback:
 
     # -- seeking --------------------------------------------------------------
 
-    def published_end_local_ms(self, session, timeout=3):
+    def session_status(self, session, timeout=3):
         sid = urllib.parse.quote(str(session.get("session_id")), safe="")
         try:
             status, body = self.http.request("GET", f"/api/v1/hls/{sid}/status", auth=False, timeout=timeout)
         except ApiError:
             return None
-        return _track(body.get("published_end_ms")) if status == 200 and isinstance(body, dict) else None
+        return body if status == 200 and isinstance(body, dict) else None
+
+    def published_end_local_ms(self, session, timeout=3):
+        status = self.session_status(session, timeout)
+        return _track(status.get("published_end_ms")) if status else None
 
     def available_end_local_ms(self):
         published = self.published_end_local_ms(self.session)
@@ -742,7 +764,9 @@ class Playback:
         self.delete_session(old)
         self.session = self.create_session(target_ms)
         self.origin_ms = max(0, _track(self.session.get("media_origin_ms")) or 0)
-        self.last_position_ms = target_ms
+        # Control and retries need the requested point. Exit still owes
+        # progress for the last picture of the incumbent until restart.
+        self.opening_target_ms = target_ms
         self.load(self.http.url(self.session["playlist_url"]), (target_ms - self.origin_ms) / 1000)
         self.show_film_timeline()
         self.mpv.set("pause", paused)
@@ -781,8 +805,8 @@ class Playback:
                                     "live" if self.session else "none" if self.mode == "direct" else None},
             "tone_mapping": bool(self.session and self.session.get("session_id") == self.tone_mapping_session),
             "quality": {"selected": self.quality, "choices": quality_choices(self.decision or {})},
-            "autoplay_next": self.autoplay_next, "busy": self.changing, "error": self.chrome_error,
-            "retryable": self.retryable, "revision": self.chrome_revision})
+            "autoplay_next": self.autoplay_next, "busy": self.changing, "error": self.stream_error or self.chrome_error,
+            "retryable": self.stream_error is not None, "revision": self.chrome_revision})
 
     def change_quality(self, choice):
         if self.changing:
@@ -930,7 +954,7 @@ class Playback:
             self.chrome_error = error
         else:
             self.delete_session(pending["saved"]["session"])
-            self.retryable = False
+            self.stream_error = None
             self.chrome_error = None
             if self.preferences and pending.get("updates"):
                 if self.title.current() and pending["scope"] == self.title.key():
@@ -941,18 +965,19 @@ class Playback:
         self.publish_chrome()
 
     def retry_playback(self):
-        if not self.retryable or self.changing:
+        if self.stream_error is None or self.changing:
             return
         self.changing = True
         self.publish_chrome()
         try:
-            target = self.last_position_ms or self.origin_ms
+            target = self.opening_target_ms
+            if target is None:
+                target = self.last_position_ms if self.last_position_ms is not None else self.origin_ms
             if self.session is not None:
                 self.recreate(target)
             else:
                 self.load(self.http.url(self.delivery.get("url")), target / 1000)
                 self.mpv.set("pause", False)
-            self.retryable, self.chrome_error, self.eof_handled = False, None, False
         finally:
             self.changing = False
             self.publish_chrome()
@@ -1019,9 +1044,15 @@ class Playback:
             return
         self.eof_handled = True
         position, duration = self.position_ms(), self.duration_ms()
-        if duration is None or position is None or position < max(0, duration - 15_000):
-            self.retryable = True
-            self.chrome_error = "The stream stopped before the end of the title. Retry to continue."
+        # A growing playlist can end independently of the title. Allow
+        # rounding at the last frame, never more than the catalog's final 5%.
+        at_end = duration is not None and position is not None and (
+            position >= duration - min(1000, duration // 20))
+        if at_end and self.session is not None and not self.session.get("vod"):
+            status = self.session_status(self.session)
+            at_end = status is not None and status.get("producer_state") == "complete"
+        if not at_end:
+            self.stream_error = "The stream stopped before the end of the title. Retry to continue."
             self.publish_chrome()
             return
         self.ended = True
@@ -1032,7 +1063,7 @@ class Playback:
     # -- reporting ------------------------------------------------------------
 
     def control_body(self):
-        position = self.position_ms()
+        position = self.opening_target_ms if self.opening_target_ms is not None else self.position_ms()
         position = max(0, position if position is not None else self.origin_ms)
         cached = _number(self.mpv.get("demuxer-cache-duration")) or 0
         seeking = self.seeking or bool(self.mpv.get("seeking", False))
@@ -1168,7 +1199,9 @@ class Playback:
         self.refresh_tone_mapping()
 
     def progress(self, reason):
-        if self.item_id is None:
+        # During a reopen the target drives control and retry, but it is
+        # still only a request. Posting it can mark an unseen title watched.
+        if self.item_id is None or (self.loading and reason != "exit"):
             return
         if reason == "exit":
             position = (self.duration_ms() or self.last_position_ms) if self.ended else self.last_position_ms
@@ -1288,6 +1321,15 @@ class Playback:
         name = event.get("event")
         if name == CLOSED:
             return False
+        if name in ("start-file", "end-file"):
+            entry_id = event.get("playlist_entry_id")
+            if self.entry_id is not None and entry_id is not None and entry_id != self.entry_id:
+                return True
+            if name == "start-file":
+                self.awaiting_start = False
+                self.entry_id = entry_id
+        if self.awaiting_start and name in ("file-loaded", "playback-restart", "seek", "end-file"):
+            return True
         if name == "playback-restart" and self.pending_quality is not None and not self.pending_quality["loaded"]:
             return True  # An already queued incumbent seek cannot commit its successor.
         if name == "start-file":
@@ -1306,6 +1348,10 @@ class Playback:
             if self.awaiting_file:
                 return True
             self.eof_handled, self.ended = False, False
+            self.opening_target_ms = None
+            if self.loading and self.stream_error is not None:
+                self.stream_error = None
+                self.publish_chrome()
             if self.pending_quality is not None and self.pending_quality["loaded"]:
                 self.settle_quality()
             first = not self.started
@@ -1332,6 +1378,10 @@ class Playback:
                 self.reached_end()
         elif name == "end-file":
             reason = event.get("reason")
+            if reason == "eof" and self.loading:
+                # The current entry ended without ever reaching playback.
+                # Use the normal failed-open path, including quality rollback.
+                reason = "error"
             if reason == "eof":
                 self.reached_end()
             elif reason == "error" and self.mode == "direct" and self.speaker_atmos.pin and not self.speaker_atmos_unpinned:
@@ -1344,8 +1394,8 @@ class Playback:
                 message = f"mpv could not play the stream ({event.get('file_error') or 'error'})"
                 if not self.started:
                     raise PlaybackError(message)
-                self.retryable, self.eof_handled = True, True
-                self.chrome_error = message + ". Retry to continue."
+                self.eof_handled = True
+                self.stream_error = message + ". Retry to continue."
                 self.publish_chrome()
         elif name == "log-message":
             self.on_log(event)
