@@ -2520,8 +2520,8 @@ internal fun playerSettingsFocusIndex(
 /**
  * The library player's readings, as the playback-info model takes them. The
  * session kind comes from what is attached: direct play, a copy (remux), or a
- * transcode, which is a cached transcode when the server is replaying a
- * finished VOD rendition. The sent stream is the session's own description,
+ * transcode, which is a cached transcode when the session's first status
+ * answer shows a finished, admitted VOD encode ([librarySessionKind]). The sent stream is the session's own description,
  * checked against the session being played, and never filled from the player.
  */
 @Composable
@@ -2578,11 +2578,7 @@ private fun playerPlaybackInfo(
     )
     val file = plan.source
     val sessionId = controller.currentSessionId
-    val kind = when (controller.deliveryMode) {
-        "direct" -> SessionKind.DirectPlay
-        "remux" -> SessionKind.DirectStream
-        else -> if (controller.currentSessionIsVod) SessionKind.CachedTranscode else SessionKind.Transcode
-    }
+    val kind = librarySessionKind(controller.deliveryMode, sessionId, controller.currentSessionIsVod, controller.serverStatus)
     // Direct play describes its response on the decision; an HLS session on its
     // status, for the rendition presenting when the player knows it; a
     // progressive remux on /stream/{id}/status, keyed to its own stream id.
@@ -3020,6 +3016,25 @@ private fun SharedChoiceMenu(
  * an answer or a failure left from the previous session is not one for this
  * session (design §4). [failedSessionId] is the session whose poll failed.
  */
+/**
+ * The library player's session kind (design §2.7). A whole-file (VOD) HLS
+ * encode is a cached transcode only when its session's first status answer
+ * was already a finished, admitted encode, decided once for [sessionId]: VOD
+ * says how the server encodes, not that it has finished. Before that answer
+ * the session reads as a transcode, and a previous session's answer never
+ * decides it. The web decides the same way (`cachedTranscodeSessions`).
+ */
+internal fun librarySessionKind(
+    deliveryMode: String,
+    sessionId: String?,
+    sessionIsVod: Boolean,
+    status: ServerStatusSample,
+): SessionKind = when (deliveryMode) {
+    "direct" -> SessionKind.DirectPlay
+    "remux" -> SessionKind.DirectStream
+    else -> if (sessionIsVod && status.finishedAtFirstAnswer(sessionId)) SessionKind.CachedTranscode else SessionKind.Transcode
+}
+
 internal fun sentStreamAnswered(
     kind: SessionKind,
     sessionId: String?,
