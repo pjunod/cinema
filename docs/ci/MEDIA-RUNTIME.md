@@ -34,7 +34,7 @@ vendored parser crates needs both images republished.
 
 The bundle at `/usr/lib/plurx/dv-processing` is application source.
 `plurxd` compiles the identity of `tools/dv_processing` into itself
-(`renderer_source_identity` in `crates/plurxd/src/dv_runtime.rs`) and refuses a
+(`renderer_source_identity` in `crates/plurxd-media-core/src/dv_runtime.rs`) and refuses a
 bundle whose `build-identity.json` names any other sources, so a bundle and the
 daemon that loads it must come from one tree. The `dv-processing-helpers` stage
 of `Dockerfile` therefore compiles the bundle from the build context against
