@@ -1257,6 +1257,7 @@ mod tests {
                 audio_channels: 6,
             },
             video_action,
+            constrained_baseline: false,
             audio_action,
             audio_track: 1,
             packaging: LivePackaging::Mpegts,
