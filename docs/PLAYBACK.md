@@ -1808,14 +1808,12 @@ encoder, timer or background task.
   remux/copy always transcodes that audio to AAC. Passthrough is a
   native-client concern (see [CLIENTS.md](CLIENTS.md)).
 
-Playback policy is verified without ffmpeg or a browser: the server decision,
-encoder, pipeline, and argument builders are Rust units; the web transport and
-fallback policy is a Node unit; Apple uses XCTest; Android uses JVM tests. Run
-the fast policy layer with:
+Run the fast playback policy checks without FFmpeg or a browser.
 
 ```bash
-cargo test -p plurx-core playback        # server verdicts and remux hint
-cargo test -p plurxd                     # execution plan and session routing
+cargo test -p plurx-core playback
+cargo test --locked -p plurxd-http --lib http::stream::tests::every_verdict_has_one_server_owned_execution_plan
+cargo test --locked -p plurxd-media-core --lib media_sessions::tests::
 node tests/playback/web-policy.test.js   # shipped browser policy
 make apple-test                          # Apple transport/fallback/subtitles
 make android-test                        # Android caps/fallback/subtitles

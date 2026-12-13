@@ -1236,9 +1236,7 @@ name a build. They are forward-looking instructions rather than evidence, so
 
 ## Add a functionality point — define the behavior before its command
 
-Start with the promise and the code capable of violating it. Then attach the
-smallest existing check that proves the promise. Add a new command only when
-the current test layers cannot observe the behavior.
+Identify the promise and the code that could break it. Use the smallest existing check that proves it. Add a command only for behavior those checks cannot observe.
 
 ```toml
 [[points]]
@@ -1246,7 +1244,7 @@ id = "search.results"
 title = "Cross-library search"
 contract = "A viewer sees authorized movies, series, and episodes ranked by a stable query."
 paths = [
-  "crates/plurxd/src/http/search.rs",
+  "crates/plurxd-http/src/http/browse.rs",
   "crates/plurx-core/src/store/sqlite/media.rs",
   "clients/**/Search*",
 ]
@@ -1260,7 +1258,7 @@ Checks are declared once and reused:
 [[checks]]
 id = "search-contract"
 title = "Search API contract cases"
-command = "cargo test -p plurxd http::search::tests -- --nocapture"
+command = "cargo test --locked -p plurxd-http --lib http::tests::local_search_defaults -- --nocapture"
 profiles = ["commit", "ci", "full", "nightly"]
 requires = ["cargo"]
 missing = "fail"
