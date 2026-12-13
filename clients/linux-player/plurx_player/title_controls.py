@@ -20,6 +20,7 @@ class TitleControls:
         self.edition = None
         self.editions = []
         self.first_edition = None
+        self.original_edition_option = None
         self.attachments = {}
         self.edition_change = False
         self.edition_records = {}
@@ -44,8 +45,17 @@ class TitleControls:
                 and (not self.editions or self.edition == self.read_edition()))
 
     def read_edition(self):
-        edition = self.player.mpv.get("edition")
+        # "edition" is the requested option, often "auto" even while
+        # playing a specific cut. Only the demuxer knows the active index.
+        edition = self.player.mpv.get("current-edition")
         return edition if type(edition) is int and edition in self.editions else None
+
+    def prepare_next(self):
+        """Undo this title's option before reusing the process for another file."""
+        if self.original_edition_option is not None:
+            # Writing edition while a file is active would reopen the old cut.
+            self.player.mpv.command("stop")
+            self.player.mpv.set("edition", self.original_edition_option)
 
     def key(self):
         p = self.player
@@ -182,8 +192,12 @@ class TitleControls:
                 if selected is not None:
                     tracks[kind] = selected
         if self.editions:
-            if edition_change:
-                p.seek_film(saved.get("resume", 0) / 1000)
+            if edition_change and saved.get("resume"):
+                # The transport seek margin protects growing streams. A known
+                # direct cut can resume exactly, including its last two seconds.
+                duration = p.duration_ms()
+                if duration is None or saved["resume"] < duration:
+                    p.mpv.command("seek", saved["resume"] / 1000, "absolute+exact")
             if tracks:
                 p.audio = tracks.get("audio", p.audio)
                 p.subtitle = tracks.get("subtitle", p.subtitle)
@@ -233,8 +247,15 @@ class TitleControls:
             self.track(name, value)
         elif name == "edition" and value in map(str, self.editions) and int(value) != self.edition:
             p.progress("seek")
+            if self.original_edition_option is None:
+                self.original_edition_option = p.mpv.get("edition", "auto")
+            # mpv reopens the file with its current --start. A shorter cut
+            # could otherwise reach EOF before we can seek to its own resume.
+            p.mpv.set("start", "0")
             p.mpv.set("edition", int(value))
             self.edition_change = True
+            p.awaiting_file = True
+            p.loading = True
             self.unmapped.clear()
             p.audio = p.requested_audio = self.handoff_audio
             p.subtitle = self.handoff_sub

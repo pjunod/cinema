@@ -142,6 +142,16 @@ class CinemaModel(unittest.TestCase):
         report['sdr_processed'] = False
         self.assertTrue(player.effective_tone_mapping())
 
+    def test_queued_restart_before_next_file_cannot_restore_previous_cut(self):
+        player = Playback(mock.Mock(), mock.Mock(), {'file_id': FILE_ID}, {}, lambda: 0, lambda _: None)
+        player.mode = "direct"
+        player.load("next.mkv", 0)
+        player.on_event({"event": "playback-restart"})
+        self.assertTrue(player.loading)
+        self.assertFalse(player.started)
+        player.on_event({"event": "file-loaded"})
+        self.assertFalse(player.awaiting_file)
+
     def test_queued_incumbent_restart_cannot_commit_unloaded_quality(self):
         player = Playback(mock.Mock(), mock.Mock(), {'file_id': FILE_ID}, {}, lambda: 0, lambda _: None)
         player.started, player.loading = True, True
@@ -333,21 +343,45 @@ class CinemaControls(LauncherCase):
             "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
         self.mpv.props(edition_list=[{}, {}], for_load=1,
                        track_list=[{"type": "audio", "id": 3}, {"type": "audio", "id": 7}])
-        self.mpv.props(edition=0)
-        self.clock.at(5, lambda: self.mpv.props(edition=1))
+        self.mpv.props(edition="auto", current_edition=0, duration=148.0)
+        self.clock.at(5, lambda: self.mpv.props(current_edition=1))
         key = title_key(self.server.origin, {"id": 42}, ITEM_ID, FILE_ID, 1, ["panel"], "speakers")
         TitleChoices(Path(self.config), key).save(resume=147_000, zoom=0.3)
         self.intent_at(4, "cinema-title", "edition:1")
-        for when, event in ((5, "file-loaded"), (6, "playback-restart")):
+        # A previous seek may finish before the new cut loads.
+        for when, event in ((4.5, "playback-restart"), (5, "file-loaded"), (6, "playback-restart")):
             self.clock.at(when, lambda event=event: self.mpv.emit({"event": event}))
         self.close_at(14)
         self.assertEqual(self.run_launcher(), 0)
-        self.assertIn(["seek", 147.0, "absolute+exact"], self.mpv.commands())
+        commands = self.mpv.commands()
+        self.assertLess(commands.index(["set_property", "start", "0"]),
+                        commands.index(["set_property", "edition", 1]))
+        self.assertIn(["seek", 147.0, "absolute+exact"], commands)
         self.assertEqual(self.saved_choices().values["resume"], 65_000)
         self.assertEqual(self.chrome()[-1]["edition"], 1)
         self.assertEqual(self.playback_commands("set_property", "video-zoom")[-1][2], 0.3)
         self.assertTrue(all(r["body"]["position_ms"] == 65_000
                             for r in self.server.calls("POST", pattern=r"/progress$")))
+
+    def test_title_auto_edition_uses_active_cut_and_resets_before_next(self):
+        self.advertise_quality()
+        self.advertise_next()
+        self.server.decision.update(method="direct_play", delivery={
+            "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
+        self.mpv.props(edition="auto", edition_list=[{}, {}], current_edition=1,
+                       track_list=[{"type": "audio", "id": 3}, {"type": "audio", "id": 7}])
+        self.intent_at(4, "cinema-title", "edition:0")
+        self.clock.at(5, lambda: self.mpv.props(current_edition=0))
+        for when, event in ((5, "file-loaded"), (6, "playback-restart")):
+            self.clock.at(when, lambda event=event: self.mpv.emit({"event": event}))
+        self.intent_at(9, "cinema-next")
+        self.close_at(14)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertTrue(any(c["edition"] == 1 for c in self.chrome()))
+        commands = self.mpv.commands()
+        restore = commands.index(["set_property", "edition", "auto"])
+        self.assertLess(commands.index(["stop"]), restore)
+        self.assertLess(restore, commands.index(self.playback_commands("loadfile")[-1]))
 
     def test_title_picked_tracks_survive_direct_to_hls_quality_change(self):
         self.advertise_quality()
@@ -467,10 +501,10 @@ class CinemaControls(LauncherCase):
         self.advertise_quality()
         self.server.decision.update(method="direct_play", delivery={
             "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
-        self.mpv.props(edition_list=[{}, {}], edition=1,
+        self.mpv.props(edition_list=[{}, {}], edition="auto", current_edition=1,
                        track_list=[{"type": "audio", "id": 3}, {"type": "audio", "id": 7}])
         self.saved_choices().save(zoom=0.5, resume=31_000)
-        self.clock.at(4, lambda: self.mpv.props(edition_list=None, edition=0))
+        self.clock.at(4, lambda: self.mpv.props(edition_list=None, current_edition=0))
         self.clock.at(5, lambda: self.mpv.emit({"event": "property-change", "name": "edition-list"}))
         self.close_at(14)
         self.assertEqual(self.run_launcher(), 0)

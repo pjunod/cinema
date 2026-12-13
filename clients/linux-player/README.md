@@ -45,6 +45,9 @@ Direct files exposing multiple mpv editions list them in Settings. Each cut
 has local resume and track choices. Only the initial edition reports progress
 to the server, whose item progress has no edition key. Stay in direct mode
 to retain edition selection. An HLS playlist does not expose the edition list.
+Advancing to Next restores the configured edition. From this directory,
+`python3 -B tests/check_mpv_editions.py` exercises two synthetic cuts using
+ffmpeg and software-only mpv with null audio and video outputs.
 
 Autoplay stays in `playback.json`. The old global quality is ignored.
 Private records under `titles/` use a hash of the server origin, viewer,

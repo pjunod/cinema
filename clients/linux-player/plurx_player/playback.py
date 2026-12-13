@@ -199,6 +199,7 @@ class Playback:
         self.notice = None
         self.started = False
         self.loading = False
+        self.awaiting_file = False
         self.ended = False
         self.paused = False
         self.seeking = False
@@ -489,6 +490,7 @@ class Playback:
             self.mpv.set("http-header-fields", [f"Authorization: Bearer {self.http.token}"])
             self._auth_header = True
         self.loading = True
+        self.awaiting_file = True
         route = self.routes.current if self.routes is not None else NO_ROUTE
         self.apply_audio_route(route)
         if self.mode == "direct" and not self.speaker_atmos_unpinned:
@@ -507,7 +509,7 @@ class Playback:
         self.mpv.command("observe_property", 1, "pause")
         self.mpv.command("observe_property", 2, "eof-reached")
         self.mpv.command("request_log_messages", "info")
-        for identifier, name in ((4, "display-names"), (5, "edition"), (6, "edition-list")):
+        for identifier, name in ((4, "display-names"), (5, "current-edition"), (6, "edition-list")):
             try:
                 self.mpv.command("observe_property", identifier, name)
             except MpvError:
@@ -581,6 +583,7 @@ class Playback:
         if self.pending_quality is not None:
             self.pending_quality["loaded"] = True
         self.title.refresh = True
+        self.awaiting_file = False
         self.title.attachments.clear()
         self.select_tracks()
 
@@ -1289,11 +1292,15 @@ class Playback:
             # A queued notification can predate a newer successful frame. Read
             # current authoritative state once, instead of trusting its old data.
             self.invalidate_native_target(self.read_native_target_state())
-        elif name == "property-change" and event.get("name") in ("display-names", "edition", "edition-list"):
+        elif name == "property-change" and event.get("name") in ("display-names", "current-edition", "edition-list"):
             self.title.refresh = True
         elif name == "file-loaded":
             self.on_file_loaded()
         elif name == "playback-restart":
+            # mpv can deliver a queued seek restart from the previous cut
+            # or episode before file-loaded binds the new tracks.
+            if self.awaiting_file:
+                return True
             self.eof_handled, self.ended = False, False
             if self.pending_quality is not None and self.pending_quality["loaded"]:
                 self.settle_quality()
