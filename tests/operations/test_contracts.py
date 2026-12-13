@@ -2506,6 +2506,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("timeout-minutes: 240", measure)
         self.assertIn("needs.scope.outputs.measure_coverage == 'true'", measure)
         self.assertIn("scripts/unit-coverage --qualification", measure)
+        # Coverage selects the cache on the host before launching the pinned image.
+        self.assertLess(measure.index("rust-toolchain@"), measure.index("uses: ./.github/actions/cargo-cache"))
         self.assertIn('lane: coverage', measure)
         image_digest = re.search(r"plurx-ci@sha256:[0-9a-f]{64}", jobs["check"])[0]
         self.assertIn(image_digest, measure)
@@ -6384,6 +6386,10 @@ assert.equal(context.ACT_TIMER, null);
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         checked = set()
         for name, block in jobs.items():
+            # Only job containers execute native dependency actions. The coverage
+            # host passes the same image to scripts/unit-coverage instead.
+            if not re.search(r"(?m)^    container:", block):
+                continue
             if "/noirr/plurx-ci@sha256:" not in block:
                 continue
             # The image is also the environment of the general lane's policy,
