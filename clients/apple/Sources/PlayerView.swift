@@ -1215,6 +1215,8 @@ struct PlayerView: View {
             remoteNavigation.contextChanged()
             attachRemotePlayback()
             openedAt = Date()
+            // The pin belongs to one playback (design §3): the next file starts unpinned.
+            stripPinned = false
         }
         .onGeometryChange(for: PlayerFrame.self) { proxy in
             PlayerFrame(size: CGSize(width: proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing,
@@ -3167,6 +3169,7 @@ struct PlayerView: View {
             #endif
         }
         .accessibilityLabel("Playback info")
+        .accessibilityIdentifier("player-playback-info")
         #if os(tvOS)
         .buttonStyle(TVPlayerControlButtonStyle())
         .focusEffectDisabled()
