@@ -3389,7 +3389,7 @@ assert.equal(context.ACT_TIMER, null);
                 self.assertIn("cargo test --locked -p plurxd-cluster --lib", command)
                 self.assertIn(f"serving_fence::tests::{test_name}", command)
             else:
-                self.assertIn("cargo test --locked -p plurxd --lib", command)
+                self.assertIn("cargo test --locked -p plurxd-http --lib", command)
             self.assertIn("-- --exact", command)
 
         core_snapshot_tests = (
