@@ -320,6 +320,8 @@ async fn queue_range(
     priority: u8,
 ) -> Result<(), StoreError> {
     recipe.validate()?;
+    // The range finishes the accepted translation operation it belongs to.
+    let parent = recipe.operation_id.clone();
     let now = crate::clock::clock_ms();
     let id = uuid::Uuid::new_v4().to_string();
     let digest = plurx_core::store::subtitle_translation::digest(
@@ -333,29 +335,32 @@ async fn queue_range(
     state
         .worker
         .store
-        .enqueue_job(EnqueueJob {
-            id: id.clone(),
-            payload: JobPayload::SubtitleTranslationRange {
-                file_id: recipe.source.file_id,
-                recipe,
-                producer_preparation_job_id,
-                target_node_id: state.worker.node_id.to_owned(),
+        .enqueue_continuation(
+            EnqueueJob {
+                id: id.clone(),
+                payload: JobPayload::SubtitleTranslationRange {
+                    file_id: recipe.source.file_id,
+                    recipe,
+                    producer_preparation_job_id,
+                    target_node_id: state.worker.node_id.to_owned(),
+                },
+                dedupe_key,
+                priority,
+                not_before_ms: now,
+                now_ms: now,
+                request: JobRequest {
+                    scope: "subtitle-translation-range".into(),
+                    request_id: id,
+                    request_digest: digest.clone(),
+                    consumer_kind: "subtitle_translation_range".into(),
+                    consumer_ref: digest,
+                    target_node_id: Some(state.worker.node_id.to_owned()),
+                    deadline_ms: None,
+                    retain_identity: false,
+                },
             },
-            dedupe_key,
-            priority,
-            not_before_ms: now,
-            now_ms: now,
-            request: JobRequest {
-                scope: "subtitle-translation-range".into(),
-                request_id: id,
-                request_digest: digest.clone(),
-                consumer_kind: "subtitle_translation_range".into(),
-                consumer_ref: digest,
-                target_node_id: Some(state.worker.node_id.to_owned()),
-                deadline_ms: None,
-                retain_identity: false,
-            },
-        })
+            &parent,
+        )
         .await?;
     Ok(())
 }

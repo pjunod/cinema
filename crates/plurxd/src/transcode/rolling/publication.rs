@@ -260,6 +260,10 @@ pub(super) struct RollingPublicationClock {
     pub(super) first_staged_at: Option<Instant>,
     pub(super) staged_last_segment: Option<i64>,
     pub(super) staged_end_ms: Option<i64>,
+    #[cfg(target_os = "linux")]
+    pub(super) staged_eof: Option<(i64, i64)>,
+    #[cfg(target_os = "linux")]
+    pub(super) fel_eof_wait_until: Option<Instant>,
     pub(super) next_publish_at: Option<Instant>,
     pub(super) hard_deadline: Option<Instant>,
     /// Logical prefix removal requested by the download-frontier retention
@@ -375,6 +379,11 @@ impl RollingPublicationClock {
             self.first_staged_at = None;
             self.staged_last_segment = None;
             self.staged_end_ms = None;
+            #[cfg(target_os = "linux")]
+            {
+                self.staged_eof = None;
+                self.fel_eof_wait_until = None;
+            }
             self.next_publish_at = None;
             self.hard_deadline = None;
             self.retention_first_segment = None;

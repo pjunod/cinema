@@ -20,8 +20,10 @@
 //     cluster path and "Technical details";
 //   * the Jobs workspace became Work, with Load more instead of cursor paging,
 //     so the pager cases and the per-job inspector's fetch races were dropped;
-//   * "Targeted scan" labelling, the "Source capacity unknown" sentence and
-//     the durable-reason source-recovery sentence no longer exist.
+//   * "Targeted scan" and "Source capacity unknown" came back as a job's kind
+//     label and the Readers section's unknown state; uncollected leases open
+//     in place, each with its job state, folder and lapse. The durable-reason
+//     source-recovery sentence no longer exists.
 
 const assert = require("node:assert/strict");
 const {test} = require("node:test");
@@ -666,12 +668,13 @@ test("source-root lease keys render as library paths", () => {
   assert.match(html, /Movies/);
   assert.match(html, /\/mnt\/movies/);
   assert.doesNotMatch(html, /source_io:root\/1\/2F/);
-  const settingsCard = h.run(`analysisSourceHolders(${j({source_io_holders: [holder], source_capacity: {roots}, node_hostnames: {[NODE_A]: "alpha"}, now_ms: Date.now()})})`);
-  assert.match(settingsCard, /Movies · \/mnt\/movies/);
-  assert.doesNotMatch(settingsCard, /source_io:root\/1\/2F/);
-  const fallback = h.run(`analysisSourceHolders(${j({source_io_holders: [holder], source_capacity: {roots: []}, now_ms: Date.now()})})`);
-  assert.match(fallback, /Source root/);
-  assert.doesNotMatch(fallback, /source_io:root\/1\/2F/);
+  // The uncollected-lease detail names the folder the same way.
+  const leases = h.run(`activityLeasesHtml(ACTIVITY_DATA.detail, ${j([{...holder, origin_job_kind: "library_scan", origin_job_state: "succeeded"}])})`);
+  assert.match(leases, /Movies · \/mnt\/movies/);
+  assert.match(leases, /succeeded/, "the job's own state");
+  assert.match(leases, /ago/, "how long ago the lease lapsed");
+  assert.doesNotMatch(leases, /source_io:root\/1\/2F/);
+  assert.equal(h.run(`analysisSourceResourceLabel(${j(key)}, [])`), "Source root");
 });
 
 test("the Now tab renders for an administrator", () => {
@@ -699,6 +702,16 @@ test("a source lease long past its expiry is flagged once the sweep is overdue, 
   ]) assert.equal(leases(sourceObservation([holder], {now_ms: observed})), 0);
   assert.equal(leases(sourceObservation([sourceHolder({phase: "reading", lease_expires_at_ms: observed - 180000})], {now_ms: observed})), 1);
   assert.equal(leases(sourceObservation([sourceHolder({active_occupancy: false, lease_expires_at_ms: observed - 180000})], {now_ms: observed})), 1, "a lease past its grace no longer counts but still shows the sweep is not running");
+});
+
+test("a missing reader observation reads as source capacity unknown, not as free folders", () => {
+  const h = load(baseDetail({local_node_id: NODE_A, analysis: undefined}));
+  h.run("ACTIVITY_UI.open.add('node:" + NODE_A + "')");
+  const html = nodesHtml(h);
+  assert.match(html, /Source capacity unknown/);
+  const fresh = load(baseDetail({local_node_id: NODE_A, analysis: sourceObservation([], {source_capacity: {roots: [{root_id: 1, library_name: "Movies", root_path: "/mnt/movies", readers: 2}]}})}));
+  fresh.run("ACTIVITY_UI.open.add('node:" + NODE_A + "')");
+  assert.doesNotMatch(nodesHtml(fresh), /Source capacity unknown/);
 });
 
 test("a missing, unavailable or stale reader observation raises no lease warning, and members never see one", () => {

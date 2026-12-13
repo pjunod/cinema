@@ -17,11 +17,16 @@ const ACTIVITY_UI={
   tab:"now",
   open:new Set(),          // keys of rows whose detail is open, on every tab
   selected:new Set(),      // Work rows ticked for a bulk action
-  work:{group:"all",state:"active",node:"",by:"",q:"",limit:50},
+  // `cause` narrows the failed list to one failure cause ({group, code}); it is
+  // a filter like the others, kept until it is removed or another group or
+  // state is picked.
+  work:{group:"all",state:"active",node:"",by:"",q:"",cause:null,limit:50},
   starts:{outcome:"all",slow:false,q:"",route:"",node:""},
   scope:"",                // "Show" select in the header: "" is all nodes
   paused:false,            // "Pause updates": the page stops polling
   frozen:new Map(),        // list key -> row order held while the pointer is in it
+  more:new Map(),          // opened recording key -> pages of its timeline asked for
+  reassign:false,          // Repairs: also move requests whose node is offline
 };
 
 // Every row that can open has a key; the key is the store's entry. A row that

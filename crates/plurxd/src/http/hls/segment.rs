@@ -558,6 +558,17 @@ async fn resurrect_vod_before(
         Ok(DurableRouteResolution::ActiveLocal(route)) => route,
         Err(_) => return VodResurrection::Unavailable,
     };
+    // Only a recipe the VOD engine delivered can be rebuilt here. A rolling
+    // one (a takeover's live recipe, or a VOD request that fell back to the
+    // rolling engine and sealed its layout) never ran on the VOD engine: a
+    // VOD rebuild would put a different presentation behind its URL, and each
+    // request paid a whole VOD preparation to be refused. Its worker belongs
+    // to the rolling registry, and an absent one is the owner lease's to
+    // settle: the lease loop ends the route, or holds it for a takeover while
+    // the client waits on this retryable answer.
+    if rolling_delivery_recipe(&route.recipe_json) {
+        return VodResurrection::Unavailable;
+    }
     let Some(local_user_id) = route.principal.local_user_id() else {
         return VodResurrection::Unavailable;
     };
@@ -577,6 +588,14 @@ async fn resurrect_vod_before(
         Ok(true) => VodResurrection::Resurrected,
         Ok(false) | Err(_) => VodResurrection::Unavailable,
     }
+}
+
+/// Whether a durable recipe is delivered by the rolling engine. One that does
+/// not parse is left to the VOD path, which refuses it.
+fn rolling_delivery_recipe(recipe_json: &str) -> bool {
+    serde_json::from_str::<crate::media_sessions::RemoteStartRequest>(recipe_json).is_ok_and(
+        |recipe| recipe.request.delivery_presentation() != crate::transcode::Presentation::Vod,
+    )
 }
 
 /// Map a VOD serving refusal to its typed response (plan §2.3).
