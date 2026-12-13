@@ -2168,7 +2168,10 @@ assert.equal(context.ACT_TIMER, null);
         vod_web = workflow.split("\n  vod_web:", 1)[1].split(
             "\n  web_layout:", 1
         )[0]
-        self.assertIn("needs: [scope, preflight, web_layout]", vod_web)
+        # A capacity edge: both Chromium gates pin the same four cores.
+        self.assertIn("needs: [scope, structure, web_layout]", vod_web)
+        self.assertIn("--cpuset-cpus 0-3", vod_web)
+        self.assertIn("--cpuset-cpus 0-3", web_layout)
         self.assertNotIn("group: plurx-browser-heavy", web_layout)
         self.assertNotIn("group: plurx-browser-heavy", vod_web)
         self.assertIn("--case suspend-resume", vod_web)
@@ -2364,7 +2367,7 @@ assert.equal(context.ACT_TIMER, null);
 
         package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         self.assertNotIn("needs: check", package)
-        self.assertIn("needs: [scope, preflight]", package)
+        self.assertIn("needs: [scope, structure]", package)
 
         preflight = workflow_job_blocks(".forgejo/workflows/ci.yml")["preflight"]
         operations_run = workflow_step_blocks(preflight)["Check CI, deploy, and shipping contracts"]
@@ -2619,9 +2622,23 @@ assert.equal(context.ACT_TIMER, null);
         for path in (".forgejo/workflows/ci.yml", ".forgejo/workflows/main-fast-lane.yml"):
             self.assertNotIn("compile_only", read(path), "main qualification has no task-unit bypass")
 
+    def test_final_ci_gates_require_the_structural_gate(self):
+        # Jobs that start on `structure` are skipped when it fails, and these
+        # gates accept skipped jobs, so each must name it and require success.
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        for name in ("publish_main", "pr_gate", "badge"):
+            with self.subTest(job=name):
+                job = jobs[name]
+                self.assertIn("      - structure\n", job)
+                self.assertIn("STRUCTURE_RESULT: ${{ needs.structure.result }}", job)
+        for name in ("publish_main", "pr_gate"):
+            self.assertIn('if [ "$STRUCTURE_RESULT" != success ]; then', jobs[name])
+        self.assertIn('"$PREFLIGHT_RESULT" "$STRUCTURE_RESULT"', jobs["badge"])
+
     def test_native_macos_tray_is_independent_of_retained_mobile_evidence(self):
         def enabled(expression, *, apple, desktop, retained, tv_adopted=False, native_adopted=False,
-                    preflight="success", requested=True, scope_success=True, cancelled=False):
+                    preflight="success", structure="success", requested=True, scope_success=True,
+                    cancelled=False):
             values = {"apple": apple, "desktop_macos": desktop, "retain_apple": retained,
                       "lane_requested": requested}
             expression = re.sub(
@@ -2633,6 +2650,7 @@ assert.equal(context.ACT_TIMER, null);
             expression = re.sub(r"needs\.preflight\.result == '(success|skipped)'",
                                 lambda match: str(preflight == match[1]), expression)
             expression = expression.replace("needs.scope.result == 'success'", str(scope_success))
+            expression = expression.replace("needs.structure.result == 'success'", str(structure == "success"))
             expression = expression.replace("needs.preflight.outputs.apple_native_retained != 'true'",
                                             str(not native_adopted))
             expression = expression.replace("!cancelled()", str(not cancelled))
@@ -2670,16 +2688,17 @@ assert.equal(context.ACT_TIMER, null);
                 self.assertFalse(enabled(workflow_step_scalar(desktop, "if"),
                                          apple=True, desktop=False, retained=False))
                 if path.endswith("main-fast-lane.yml"):
-                    self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
-                                             preflight="failure"))
-                    self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
-                                             preflight="skipped"))
+                    # The macOS job waits only for the structural gate (preflight
+                    # still gates promotion), and never runs when it did not pass.
+                    for structure in ("failure", "skipped"):
+                        self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
+                                                 structure=structure))
                     # Apple is a requested-lane job (docs/ci/REQUESTED-LANE.md):
                     # a cheap push run never allocates the macOS runner.
                     self.assertFalse(enabled(condition, apple=True, desktop=True, retained=False,
                                              requested=False))
                     self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
-                                             preflight="skipped", requested=False))
+                                             structure="skipped", requested=False))
                     self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
                                              cancelled=True))
                     receipts = steps["Authenticate compatible original native test receipts"]
@@ -3985,7 +4004,8 @@ assert.equal(context.ACT_TIMER, null);
         ):
             self.assertIn(condition, scope)
         lineage = shard_jobs["lineage"]
-        self.assertIn("needs: shard", lineage)
+        # Lineage reads nothing from the shards, so it must not wait for them.
+        self.assertNotIn("needs:", lineage)
         self.assertIn("inputs.execution-mode == 'official-image'", lineage)
         self.assertEqual(self_hosted_label_sets(lineage), [("ci-nonvoter-store",)])
         self.assertIn("inputs.execution-mode == 'promotion'", lineage)
@@ -4738,11 +4758,11 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn("uses: ./.github/actions/cargo-cache-finalize", job)
         self.assertEqual(
             workflow_job_needs(voter),
-            ("scope", "preflight", "cluster_transport_recovery_contracts"),
+            ("scope", "structure", "cluster_transport_recovery_contracts"),
         )
         self.assertEqual(
             workflow_job_needs(learner),
-            ("scope", "preflight", "cluster_transport_recovery_contracts"),
+            ("scope", "structure", "cluster_transport_recovery_contracts"),
         )
         self.assertNotIn("cluster_transport_recovery_learner", voter)
         self.assertNotIn("cluster_transport_recovery_voter", learner)

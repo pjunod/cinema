@@ -327,10 +327,39 @@ jobs:
           owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
-  # The failure history says policy mistakes are both common and cheap to
-  # detect. Run the structural contracts before provisioning Rust, browsers,
-  # simulators, emulators, cross compilers, or Docker builds, and make every
-  # expensive fan-out job in this workflow depend on this result.
+  # The failure history says structural mistakes are both common and cheap to
+  # detect. `structure` checks them in seconds before Rust, browsers,
+  # simulators, emulators, cross compilers or Docker builds are provisioned;
+  # every expensive job that reads nothing from preflight waits for this
+  # instead. Preflight's long Python, Node, history and formal suites run in
+  # parallel with those jobs, and the final gates still require preflight.
+  structure:
+    if: github.server_url != 'https://github.com'
+    name: structural gate
+    needs: scope
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check the image toolchain and runner roster
+        run: scripts/ci-structure-check
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
   preflight:
     if: github.server_url != 'https://github.com'
     name: fast policy and contract preflight
@@ -509,7 +538,7 @@ jobs:
 
   rust_compile:
     name: fast Rust gate
-    needs: [scope, preflight]
+    needs: [scope, structure]
     # Give main-bound pull requests an early, independent compiler verdict.
     # The full unit and SQLite suite continues below; contributors may merge
     # after this compile gate and policy pass, then watch that suite on main.
@@ -870,7 +899,7 @@ jobs:
   # promotion requires the full Store inventory and the separate lineage test.
   cluster_store_shards:
     name: required replicated Store shard graph
-    needs: [scope, preflight]
+    needs: [scope, structure]
     if: >-
       github.server_url != 'https://github.com' && (
       needs.scope.outputs.cluster_auth == 'true' &&
@@ -890,7 +919,7 @@ jobs:
   # delaying the legacy Store verdict or Main promotion gate.
   cluster_store_shadow:
     name: non-blocking replicated Store shard shadow
-    needs: [scope, preflight]
+    needs: [scope, structure]
     if: >-
       github.server_url != 'https://github.com' && (
       needs.scope.outputs.cluster_auth == 'true' &&
@@ -1094,7 +1123,7 @@ jobs:
 
   cluster_transport_recovery_contracts:
     name: cluster transport recovery contracts
-    needs: [scope, preflight]
+    needs: [scope, structure]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
     runs-on: [ci-nonvoter-store]
     timeout-minutes: 30
@@ -1146,7 +1175,10 @@ jobs:
 
   cluster_transport_recovery_voter:
     name: cluster transport recovery voter role
-    needs: [scope, preflight, cluster_transport_recovery_contracts]
+    # Cost gate, not data: no output or artifact of the contracts job is read.
+    # A 30 min contract failure stops two 240 min role campaigns on the
+    # saturated two-slot Store pool from starting for nothing.
+    needs: [scope, structure, cluster_transport_recovery_contracts]
     if: >-
       github.server_url != 'https://github.com' && (
       needs.scope.outputs.cluster_auth == 'true' &&
@@ -1215,7 +1247,10 @@ jobs:
 
   cluster_transport_recovery_learner:
     name: cluster transport recovery learner role
-    needs: [scope, preflight, cluster_transport_recovery_contracts]
+    # Cost gate, not data: no output or artifact of the contracts job is read.
+    # A 30 min contract failure stops two 240 min role campaigns on the
+    # saturated two-slot Store pool from starting for nothing.
+    needs: [scope, structure, cluster_transport_recovery_contracts]
     if: >-
       github.server_url != 'https://github.com' && (
       needs.scope.outputs.cluster_auth == 'true' &&
@@ -1286,7 +1321,7 @@ jobs:
     name: cluster transport recovery campaign
     needs:
       - scope
-      - preflight
+      - structure
       - cluster_transport_recovery_contracts
       - cluster_transport_recovery_voter
       - cluster_transport_recovery_learner
@@ -1402,7 +1437,7 @@ jobs:
 
   cluster_wal:
     name: replicated WAL recovery contracts
-    needs: [scope, preflight]
+    needs: [scope, structure]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
     # Retained outcomes still require compiling the large current native targets.
     runs-on: [ci-nonvoter-heavy-amd64]
@@ -1475,7 +1510,7 @@ jobs:
 
   cluster_daemon:
     name: cluster daemon contracts
-    needs: [scope, preflight]
+    needs: [scope, structure]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
     runs-on: [ci-nonvoter-compile-amd64]
     container:
@@ -1668,7 +1703,7 @@ jobs:
 
   web_layout:
     name: web layout and accessibility
-    needs: [scope, preflight]
+    needs: [scope, structure]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.web_layout == 'true')
     # Pinned for the same reason as `check`: a browser sweep still plays media
     # through ffmpeg. See .github/actions/ffmpeg.
@@ -1845,12 +1880,11 @@ jobs:
 
   vod_web:
     name: film-addressed VOD browser acceptance
-    # The eligible lab6 runners are separate VMs on one physical host. Running
-    # both Chromium-heavy gates together starved one player to 0.5% speed and
-    # made a settled layout capture see a transient activity-endpoint failure.
-    # A dependency is deliberate: Forgejo 16 accepted the same job-level
-    # concurrency group on both siblings but still executed them together.
-    needs: [scope, preflight, web_layout]
+    # A capacity edge, not a data edge: no data flows from web_layout. Both
+    # Chromium gates pin their containers to `--cpuset-cpus 0-3`, so two on one
+    # host would share the same four cores, which once starved a player to 0.5%
+    # speed. Drop this edge once each heavy slot gets cores of its own.
+    needs: [scope, structure, web_layout]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.web_layout == 'true')
     runs-on: [ci-nonvoter-heavy-amd64]
     container:
@@ -2405,7 +2439,7 @@ jobs:
       # template directly so ARM64 shares the full Apple and device group.
       group: ${{ format(matrix.concurrency_group, github.run_id) }}
       cancel-in-progress: false
-    needs: [scope, preflight]
+    needs: [scope, structure]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.release_build == 'true' || needs.scope.outputs.container == 'true')
     timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
@@ -2659,6 +2693,7 @@ jobs:
       - scope
       - mobile_version
       - preflight
+      - structure
       - check
       - rust_coverage_report
       - cluster_store
@@ -2716,6 +2751,7 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           MOBILE_VERSION_RESULT: ${{ needs.mobile_version.result }}
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          STRUCTURE_RESULT: ${{ needs.structure.result }}
           CHECK_RESULT: ${{ needs.check.result }}
           MEASURE_COVERAGE: ${{ inputs.measure_coverage }}
           COVERAGE_TEST_RESULT: ${{ needs.rust_coverage_report.result }}
@@ -2731,6 +2767,10 @@ jobs:
           ANDROID_DEVICE_RESULT: ${{ needs.android_device.result }}
           PACKAGE_SMOKE_RESULT: ${{ needs.package_smoke.result }}
         run: |
+          if [ "$STRUCTURE_RESULT" != success ]; then
+            echo "Structural gate did not pass: $STRUCTURE_RESULT" >&2
+            exit 1
+          fi
           if [ "$MEASURE_COVERAGE" = true ] && [ "$COVERAGE_TEST_RESULT" != success ]; then
             echo 'The complete instrumented Rust qualification did not pass.' >&2
             exit 1
@@ -2842,6 +2882,7 @@ jobs:
       - scope
       - mobile_version
       - preflight
+      - structure
       - check
       - rust_coverage_report
       - cluster_store
@@ -2873,6 +2914,7 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           MOBILE_VERSION_RESULT: ${{ needs.mobile_version.result }}
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          STRUCTURE_RESULT: ${{ needs.structure.result }}
           CHECK_RESULT: ${{ needs.check.result }}
           MEASURE_COVERAGE: ${{ needs.scope.outputs.measure_coverage }}
           COVERAGE_RESULT: ${{ needs.rust_coverage_report.result }}
@@ -2888,6 +2930,10 @@ jobs:
           ANDROID_DEVICE_RESULT: ${{ needs.android_device.result }}
           PACKAGE_SMOKE_RESULT: ${{ needs.package_smoke.result }}
         run: |
+          if [ "$STRUCTURE_RESULT" != success ]; then
+            echo "Structural gate did not pass: $STRUCTURE_RESULT" >&2
+            exit 1
+          fi
           if [ "$MEASURE_COVERAGE" = true ] && { [ "$CHECK_RESULT" != success ] || [ "$COVERAGE_RESULT" != success ]; }; then
             echo "Enrolled Rust qualification did not finish: checks=$CHECK_RESULT coverage=$COVERAGE_RESULT" >&2
             exit 1
@@ -3000,7 +3046,7 @@ jobs:
 
   rust_coverage:
     name: Rust workspace coverage evidence
-    needs: [scope, preflight]
+    needs: [scope, structure]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
     runs-on: [ci-nonvoter-heavy-amd64]
     timeout-minutes: 240
@@ -3122,6 +3168,7 @@ jobs:
       - scope
       - mobile_version
       - preflight
+      - structure
       - rust_compile
       - check
       - cluster_store
@@ -3157,6 +3204,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           SCOPE_RESULT: ${{ needs.scope.result }}
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          STRUCTURE_RESULT: ${{ needs.structure.result }}
           RUST_COMPILE_RESULT: ${{ needs.rust_compile.result }}
           RUST_TEST_RESULT: ${{ needs.check.result }}
           RESULTS: >-
@@ -3172,7 +3220,7 @@ jobs:
             ${{ needs.publish_main.result }} ${{ needs.pr_gate.result }}
         run: |
           message=passing; fill='#4c1'; color=brightgreen
-          for result in "$SCOPE_RESULT" "$PREFLIGHT_RESULT" "$RUST_COMPILE_RESULT" "$RUST_TEST_RESULT"; do
+          for result in "$SCOPE_RESULT" "$PREFLIGHT_RESULT" "$STRUCTURE_RESULT" "$RUST_COMPILE_RESULT" "$RUST_TEST_RESULT"; do
             if [ "$result" != success ]; then
               message=failing; fill='#e05d44'; color=red
             fi
