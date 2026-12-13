@@ -394,17 +394,20 @@ enum CaptionClearance {
     }
 
     /// Text style rules that centre AVFoundation's own captions in the
-    /// visible share and keep their lines inside it. Nil when nothing is
-    /// covered, so the viewer's caption style applies untouched.
-    static func textStyleRules(visibleFraction: CGFloat) -> [AVTextStyleRule]? {
-        guard visibleFraction < 1 else { return nil }
+    /// visible share and keep their lines inside it. Empty when nothing is
+    /// covered, so the viewer's caption style applies untouched. Never nil:
+    /// MediaToolbox reads a nil markup array as an array and crashes
+    /// (`CFArrayGetCount(NULL)` in `itemfig_setTextMarkupArray`) the moment
+    /// a panel that moved the captions closes.
+    static func textStyleRules(visibleFraction: CGFloat) -> [AVTextStyleRule] {
+        guard visibleFraction < 1 else { return [] }
         let size = max(10, visibleFraction * 100 - 4)
         let attributes: [String: Any] = [
             kCMTextMarkupAttribute_WritingDirectionSizePercentage as String: size,
             kCMTextMarkupAttribute_TextPositionPercentageRelativeToWritingDirection as String: visibleFraction * 50,
             kCMTextMarkupAttribute_Alignment as String: kCMTextMarkupAlignmentType_Middle,
         ]
-        return AVTextStyleRule(textMarkupAttributes: attributes).map { [$0] }
+        return AVTextStyleRule(textMarkupAttributes: attributes).map { [$0] } ?? []
     }
 }
 
