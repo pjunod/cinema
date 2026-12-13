@@ -9111,15 +9111,20 @@ final class AppleClientTests: XCTestCase {
         let report = EffectiveProcessingReport(generation: generation, hdr10Enhanced: true,
             felContributed: false, appliedOperations: ["DisplayTargetMapping:600"])
         func pills(_ peak: Int? = nil, _ source: String? = nil,
-                   _ processing: EffectiveProcessingReport? = nil, _ active: String? = nil) -> [PlayerMetadataBadge] {
+                   _ processing: EffectiveProcessingReport? = nil, _ active: String? = nil,
+                   toneMapped: Bool? = nil) -> [PlayerMetadataBadge] {
             PlayerView.playbackBadges(source: nil, audio: nil, delivered: "hdr10",
                 effectiveProcessing: processing, activeGeneration: active,
-                toneMapPeakNits: peak, toneMapPeakSource: source).filter { $0.kind == .toneMapping }
+                toneMapped: toneMapped, toneMapPeakNits: peak,
+                toneMapPeakSource: source).filter { $0.kind == .toneMapping }
         }
         XCTAssertTrue(pills().isEmpty)
         XCTAssertTrue(pills(0, "cll").isEmpty)
         XCTAssertTrue(pills(1000, "unknown").isEmpty)
         XCTAssertEqual(pills(1000, "cll").map(\.mark), ["Tone mapping"])
+        XCTAssertEqual(pills(toneMapped: true).map(\.mark), ["Tone mapping"])
+        XCTAssertTrue(pills(1000, "cll", toneMapped: false).isEmpty)
+        XCTAssertEqual(pills(nil, nil, report, generation, toneMapped: false).count, 1)
         XCTAssertEqual(pills(nil, nil, report, generation).map(\.accessibilityLabel), ["Cinema tone mapping active"])
         XCTAssertTrue(pills(nil, nil, report, "22222222-2222-4222-8222-222222222222").isEmpty)
         let enhancementOnly = EffectiveProcessingReport(generation: generation, hdr10Enhanced: true,
@@ -9407,9 +9412,14 @@ final class AppleClientTests: XCTestCase {
     func testToneMapPeakSummaryKeepsPolicyDistinctFromSourceTruth() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let hardware = try decoder.decode(PlaybackSessionStatus.self,
+            from: Data(#"{"id":"hardware","tone_mapped":true}"#.utf8))
+        XCTAssertEqual(hardware.toneMapped, true)
+        XCTAssertNil(hardware.toneMapPeakNits)
         let measured = try decoder.decode(PlaybackSessionStatus.self, from: Data(#"""
         {"id":"s1","tone_map_peak_nits":4000,"tone_map_peak_source":"cll"}
         """#.utf8))
+        XCTAssertNil(measured.toneMapped)
         XCTAssertEqual(
             PlayerView.toneMapPeakSummary(measured),
             "Tone-map peak 4,000 nits · source MaxCLL"
