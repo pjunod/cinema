@@ -3562,7 +3562,7 @@
         "scripts/registry-push",
         ".forgejo/workflows/ci.yml",
         ".forgejo/workflows/publish-release.yml",
-        "crates/plurxd/build.rs"
+        "crates/plurxd-version/build.rs"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "history": true

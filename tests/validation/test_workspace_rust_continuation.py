@@ -317,6 +317,17 @@ test deliberately_skipped ... ignored
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(changed)
 
+    def test_coverage_toolchain_pin_drift_cannot_reuse_native_passes(self):
+        raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        proof.selected_preflight_projection(raw)
+        before, coverage = raw.split(b'\n  rust_coverage:\n', 1)
+        action = b'https://github.com/dtolnay/rust-toolchain@'
+        setup = coverage.split(b'      - id: cargo-cache', 1)[0]
+        self.assertEqual(setup.count(action), 1)
+        changed = coverage.replace(action, action + b'0', 1)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(before + b'\n  rust_coverage:\n' + changed)
+
     def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
         raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         projected = proof.selected_preflight_projection(raw)

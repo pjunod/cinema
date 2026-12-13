@@ -21284,6 +21284,34 @@ async fn a_direct_play_is_one_viewer_however_many_ranges_it_takes() {
     );
 }
 
+// These tests check which engine serves the request. On a loaded runner
+// the 10 s create allowance can expire while that engine is still starting.
+// Follow the player by joining the same owner with the same request ID.
+async fn start_recovery_copy(
+    app: &Router,
+    admin: &str,
+    file: i64,
+    playback_id: &str,
+) -> (StatusCode, Value) {
+    let uri = format!("/api/v1/files/{file}/hls/sessions");
+    let request = json!({
+        "playback_id": playback_id,
+        "request_id": format!("{playback_id}-attempt"),
+        "copy": true
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let (status, body) = call(app, post(&uri, Some(admin), request.clone())).await;
+        if status != StatusCode::SERVICE_UNAVAILABLE
+            || body["code"] != "startup_timeout"
+            || std::time::Instant::now() >= deadline
+        {
+            return (status, body);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
 /// The shipped default, which no test had ever asserted.
 ///
 /// Not "never run" — the integration tests spawn real `plurxd` binaries,
@@ -21333,15 +21361,7 @@ async fn the_shipped_default_answers_an_index_refusal_with_the_retained_engine()
 
     // The absent index is a typed VOD prerequisite refusal, so the shipped
     // default answers it with the retained engine.
-    let (status, body) = call(
-        &app,
-        post(
-            &format!("/api/v1/files/{}/hls/sessions", s.file),
-            Some(&admin),
-            json!({ "playback_id": "pb-default-recovery", "copy": true }),
-        ),
-    )
-    .await;
+    let (status, body) = start_recovery_copy(&app, &admin, s.file, "pb-default-recovery").await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -22617,35 +22637,8 @@ async fn unproven_hevc_copy_uses_live_recovery() {
         "this asserts the shipped default"
     );
 
-    // The create answers within its fixed 10 s startup allowance; a loaded
-    // runner can need longer to start the retained engine, and the answer is
-    // then `startup_timeout` with the owner still working. Follow the client
-    // ladder every player runs: re-post the same request, which joins that
-    // owner. Only `startup_timeout` is retried, and the bound is liveness.
-    let ladder_bound = std::time::Instant::now() + std::time::Duration::from_secs(90);
-    let (status, started) = loop {
-        let (status, started) = call(
-            &app,
-            post(
-                &format!("/api/v1/files/{}/hls/sessions", seeded.file),
-                Some(&admin),
-                json!({
-                    "playback_id": "unproven-hevc-live-recovery",
-                    "request_id": "unproven-hevc-live-recovery-attempt",
-                    "copy": true
-                }),
-            ),
-        )
-        .await;
-        if status == StatusCode::SERVICE_UNAVAILABLE
-            && started["code"] == "startup_timeout"
-            && std::time::Instant::now() < ladder_bound
-        {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            continue;
-        }
-        break (status, started);
-    };
+    let (status, started) =
+        start_recovery_copy(&app, &admin, seeded.file, "unproven-hevc-live-recovery").await;
     assert_eq!(
         status,
         StatusCode::OK,

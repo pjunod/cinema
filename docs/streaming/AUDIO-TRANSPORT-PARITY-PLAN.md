@@ -161,7 +161,8 @@ renderer*. Ranking, first admitted wins:
    route takes an equivalent JOC track before FLAC 7.1.
 3. Lossless re-encode keeping the layout (FLAC, or PCM where the carrier
    allows), for a client that decodes it at that channel count, with the
-   encoder qualified for that target layout.
+   encoder qualified for that target layout. The channel count is the
+   client's decode ceiling (below), not its output's.
 4. A core extracted without re-encoding where the bitstream really embeds
    one: `dca_core` for DTS-HD MA/DTS:X carrying a compatible DTS core.
    TrueHD has no embedded AC-3 core (`truehd_core` only strips Atmos
@@ -175,6 +176,26 @@ renderer*. Ranking, first admitted wins:
 6. Lossy encode at the source layout up to the sink's channel ceiling
    (E-AC-3 7.1, then 5.1), with the encoder qualified for that layout.
 7. Today's ladder.
+
+**Decode ceiling.** A sink's `max_channels` is what the output route
+reproduces, and what a receiver takes when the bitstream is passed through.
+A client that decodes a codec itself folds the decoded layout to its output,
+so its output's channel count does not bound what it can be sent. Its
+evidence states `decode_max_channels`, the most channels its decoder takes
+for that codec, and every rank above judges a decoding client by it: the
+split TrueHD rendition, the lossless rank, the E-AC-3 and AC-3 layouts and
+the AAC tail. A stated ceiling also bounds a copy. A versioned claim that
+does not state it keeps `max_channels` for an encode, no ceiling for a copy
+and no decoded split TrueHD rendition, so a client's answers change only
+when it sends the field. A qualified split TrueHD decoder takes the
+untouched source even if the receiver supports another codec. When copy is
+unavailable, the fallback ranks prefer a codec the route plays at the
+layout (such as AC-3 5.1 to a receiver beside a stereo PCM output) over one
+the client would decode and fold. The Linux player sends 8; web, Apple and
+Android do not send it yet. A client that
+sends it no longer matches the stereo AAC artifacts the producers plan
+under the canonical claim for multichannel sources, so those sessions
+encode live.
 
 **Absent claims [F-7].** Clients that send no claim keep the legacy contract
 exactly (copy/remux preserved, AAC 5.1 320k on six-channel copy-video
@@ -304,6 +325,17 @@ its decision again. Direct play and progressive remux are not renegotiated
 (the same limitation as Apple); Live TV never enters the VOD player.
 
 ### 3.6 Relation to #2267 [F-11]
+
+For a preserved Dolby Vision copy with no conversion, a generic split
+preference on a multi-track title can coexist with a qualified muxed audio
+claim. The catalogue and session creation use the same selected track and
+carrier checks. A positive claim retires the split preference before recipe
+selection. Unqualified audio keeps its normal fallback.
+
+The native copy writer has a separate hard limit on one published segment.
+Before adding a GOP, account for the merged sample table, track boxes and
+payload. Cut before a GOP that would exceed the slot even below the preferred
+duration. Keep the pending-input budget and publication guard independent.
 
 #2267 admits the muxed TrueHD claim during Dolby Vision conversion when
 native FEL is ruled out. At `4239cc93f` the planner (`could_use_native_fel`)
