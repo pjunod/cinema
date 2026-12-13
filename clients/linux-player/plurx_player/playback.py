@@ -199,7 +199,6 @@ class Playback:
         self.notice = None
         self.started = False
         self.loading = False
-        self.awaiting_file = False
         self.ended = False
         self.paused = False
         self.seeking = False
@@ -225,6 +224,7 @@ class Playback:
         self.next_handoff = None
         self.quality = "auto"
         self.title = TitleControls(self, handoff)
+        self.awaiting_file = False
         self.changing = False
         self.chrome_error = None
         self.chrome_revision = 0
@@ -490,7 +490,6 @@ class Playback:
             self.mpv.set("http-header-fields", [f"Authorization: Bearer {self.http.token}"])
             self._auth_header = True
         self.loading = True
-        self.awaiting_file = True
         route = self.routes.current if self.routes is not None else NO_ROUTE
         self.apply_audio_route(route)
         if self.mode == "direct" and not self.speaker_atmos_unpinned:
@@ -499,6 +498,7 @@ class Playback:
             # Every session load (start, re-create, replacement or rollback)
             # binds that session's own render: its origin may differ.
             self.speaker_atmos.prepare_session(route, self.decision, self.audio, self.session)
+        self.awaiting_file = True
         self.mpv.set("start", f"{max(0.0, start_local_s):.3f}")
         self.mpv.command("loadfile", url, "replace")
 
