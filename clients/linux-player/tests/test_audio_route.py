@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import support
 from support import FILE_ID, LauncherCase, transcode_decision
 from plurx_player.audio_route import NO_ROUTE, Route, RouteMonitor, read_route, route_from_dump
-from plurx_player.caps import device_caps
+from plurx_player.caps import SAMPLE_RATES_HZ, device_caps
 from plurx_player.mpv import Mpv, MpvError
 from plurx_player.playback import Playback as SessionPlayback, claim_key, route_reopen_action
 
@@ -36,7 +36,7 @@ def sink(node_id, name, formats):
 RECEIVER = Route("hdmi", 8, ["AC3", "EAC3", "DTS", "TrueHD", "DTS-HD"])
 # The same receiver with the IEC carrier rates that let scoped Cinema claim passthrough.
 PROVED = Route("hdmi", 8, ["AC3", "EAC3", "DTS", "TrueHD"],
-               [("ac3", 48000), ("eac3", 48000), ("dts", 48000), ("truehd", 192000)])
+               [("ac3", 48000), ("eac3", 192000), ("dts", 48000), ("truehd", 192000)])
 SPEAKERS = Route("speakers", 2, [])
 
 
@@ -156,6 +156,31 @@ class Claims(unittest.TestCase):
                 self.assertEqual(truehd["max_channels"], 8 if passthrough else pcm_channels)
                 if passthrough:
                     self.assertEqual(truehd["sample_rates_hz"], [48000])
+
+    def test_eac3_requires_its_own_192khz_carrier_for_48khz_source(self):
+        for rate, expected in (
+            (None, False), (48000, False), (96000, False), (192000, True),
+            ([48000, 192000], True), ({"default": 48000, "alt1": 192000}, True),
+            ({"min": 48000, "max": 192000, "step": 48000}, True),
+            ({"min": 48000, "max": 192000, "step": 32000}, False),
+        ):
+            with self.subTest(rate=rate):
+                fmt = dict(IEC, iec958Codec="EAC3")
+                if rate is not None:
+                    fmt["rate"] = rate
+                formats = [RAW_2, fmt, dict(IEC, iec958Codec="TrueHD", rate=192000)]
+                route = route_from_dump([metadata("hdmi"), sink(6, "hdmi", formats)])
+                self.assertEqual(route.mpv_audio_spdif, "eac3,truehd")
+                caps = device_caps("t", split_truehd=True, route=route)
+                self.assertIn("eac3", caps["audio"])
+                entry = next(s for s in caps["audio_sinks"] if s["codec"] == "eac3")
+                self.assertEqual(entry["passthrough"], expected)
+                self.assertEqual(entry["evidence"]["passthrough"], expected)
+                self.assertTrue(entry["evidence"]["decode"])
+                self.assertFalse(entry["evidence"]["objects"])
+                self.assertEqual(entry["max_channels"], 8 if expected else 2)
+                self.assertEqual(entry["sample_rates_hz"], [48000] if expected else SAMPLE_RATES_HZ)
+                self.assertEqual([s["codec"] for s in caps["hls_audio_sinks"]], ["truehd"])
 
     def test_companion_muxed_claim_separates_demux_from_receiver_ability(self):
         route = Route("bench", 6, ("TrueHD", "DTS", "DTS-HD"),
@@ -424,6 +449,20 @@ class RouteRenegotiation(LauncherCase):
         self.assertEqual(self.server.calls("DELETE", pattern=r"/hls/[^/]+$")[0]["path"].rsplit("/", 1)[-1],
                          incumbent)
         self.assertEqual(sum(1 for c in self.mpv.commands() if c[0] == "loadfile"), 2)
+
+    def test_eac3_rate_only_changes_replace_the_session_when_the_claim_changes(self):
+        def receiver(*rates):
+            return Route("hdmi", 8, ["EAC3"], [("eac3", rate) for rate in rates])
+
+        routes = support.FakeRoutes(receiver(48000))
+        for when, route in [(4, receiver(192000)), (9, receiver(48000, 192000)), (14, receiver(48000))]:
+            self.clock.at(when, lambda r=route: setattr(routes, "current", r))
+        self.close_at(20)
+        self.assertEqual(self.run_scoped(routes), 0)
+        creates = self.server.calls("POST", pattern=r"/hls/sessions$")
+        claims = [s["passthrough"] for c in creates for s in c["body"]["caps"]["audio_sinks"]
+                  if s["codec"] == "eac3"]
+        self.assertEqual(claims, [False, True, False])
 
     def test_a_refused_replacement_keeps_the_incumbent_and_is_not_retried(self):
         routes = support.FakeRoutes(SPEAKERS)

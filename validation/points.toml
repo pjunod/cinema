@@ -943,6 +943,7 @@ paths = [
   "crates/plurxd/src/playstart.rs",
   "crates/plurxd/src/http/activity_starts.rs",
   "crates/plurxd/src/http/activity_starts/**",
+  "scripts/start-matrix",
   "crates/plurxd/src/http/activity_controls.rs",
   "crates/plurxd/src/http/activity_controls/**",
   "crates/plurxd/src/transcode.rs",

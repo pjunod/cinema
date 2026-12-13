@@ -10,6 +10,42 @@ pub(super) struct RollingHdr10PictureConstraints {
 }
 
 #[cfg(target_os = "linux")]
+async fn verified_native_fel_eof(
+    session: &Session,
+    attempt: u64,
+    index: u64,
+) -> Result<bool, String> {
+    let Ok(index) = i64::try_from(index) else {
+        return Ok(false);
+    };
+    let end_ms = {
+        let clock = session.publication.lock().await;
+        match clock.staged_eof {
+            Some((last, end_ms)) if clock.staged_attempt == Some(attempt) && last == index => {
+                end_ms
+            }
+            _ => return Ok(false),
+        }
+    };
+    // The actor only verifies duration after the exact child exited
+    // successfully and its copy reader flushed the complete playlist.
+    let Some(snapshot) = session.control.snapshot().await else {
+        return Ok(false);
+    };
+    let producer = snapshot.producer_control;
+    if snapshot.terminal.is_some()
+        || snapshot.delivery.producer_attempt != attempt
+        || producer.completion_attempt != Some(attempt)
+    {
+        return Ok(false);
+    }
+    if !producer.verified_completion_matches(attempt, index, end_ms) {
+        return Err("native splice EOF does not match a verified producer completion".into());
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
 async fn wait_for_native_fel_target_loss(
     session: &Session,
     split: &crate::copyseg::NativeSplitInventory,
@@ -1995,6 +2031,10 @@ impl TranscodeManager {
             .or(ordinary_init.as_ref())
             .ok_or("native splice has no committed initialization")?;
         let track = init.video().ok_or("native splice format has no video")?;
+        let profile81_tail = plan.destination() == DvDestination::Profile81;
+        let mut tail = profile81_tail
+            .then(|| split.arm_fel_tail(attempt))
+            .flatten();
         let grants = || {
             crate::copyseg::WriteGrants::new(
                 Arc::clone(permit.ledger()),
@@ -2185,6 +2225,13 @@ impl TranscodeManager {
                             if return_ready() {
                                 return verify_return().await;
                             }
+                            if profile81_tail
+                                && verified_native_fel_eof(&session, attempt, index).await?
+                            {
+                                return Ok(());
+                            }
+                            // Both the staged ENDLIST and the actor's exit
+                            // classification wake this exact candidate.
                             changed.await;
                         }
                     };
@@ -2294,6 +2341,7 @@ impl TranscodeManager {
                             preparation_decline_logged = true;
                         }
                         last_committed = None;
+                        drop(tail.take());
                         continue;
                     }
                 };
@@ -2356,12 +2404,14 @@ impl TranscodeManager {
                 rolling_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
             let eligible = !cancellation.is_cancelled()
                 && !candidate_expired
+                && !session.failed.load(Acquire)
                 && !session.replacing_child.load(Acquire)
                 && session.control.current_producer_attempt() == attempt
                 && !session.control.is_retired()
                 && runtime.source.unchanged_in_place()
                 && clock.served.as_ref().is_some_and(|snapshot| {
                     snapshot.producer_attempt == attempt
+                        && !snapshot.end_list
                         && u64::try_from(snapshot.last_segment).is_ok_and(|last| last < index)
                 });
             let installed = eligible
@@ -2399,9 +2449,13 @@ impl TranscodeManager {
                     let _ = tokio::fs::remove_file(session.directory().join(init)).await;
                 }
                 last_committed = None;
+                drop(tail.take());
                 continue;
             }
             last_committed = Some(index);
+            if profile81_tail && tail.is_none() {
+                tail = split.arm_fel_tail(attempt);
+            }
             if published_hdr10_init.is_none() {
                 published_hdr10_init = video_init;
             }

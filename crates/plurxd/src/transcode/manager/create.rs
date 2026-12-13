@@ -1329,6 +1329,15 @@ impl TranscodeManager {
             {
                 Ok(started) => {
                     crate::media_pool::mark_create_phase("rolling");
+                    crate::telemetry::emit(
+                        Arc::clone(&self.store),
+                        rolling_start_event(
+                            &started.session_id,
+                            req.file_id,
+                            "preferred_native_fel",
+                            None,
+                        ),
+                    );
                     Some(started)
                 }
                 Err(error) if native_fel_can_try_vod(&error, replacement_deadline) => {
@@ -1395,6 +1404,15 @@ impl TranscodeManager {
             {
                 Ok(started) => {
                     crate::media_pool::mark_create_phase("rolling");
+                    crate::telemetry::emit(
+                        Arc::clone(&self.store),
+                        rolling_start_event(
+                            &started.session_id,
+                            req.file_id,
+                            "preferred_browser_hdr10_split",
+                            None,
+                        ),
+                    );
                     Some(started)
                 }
                 Err(error)
@@ -1444,6 +1462,15 @@ impl TranscodeManager {
             // before it got here, and no setting was consulted. Counted after
             // the start succeeded, for the same reason as the arm below.
             record_live_recovery(LiveRecoveryReason::RequestedLive);
+            crate::telemetry::emit(
+                Arc::clone(&self.store),
+                rolling_start_event(
+                    &started.session_id,
+                    req.file_id,
+                    LiveRecoveryReason::RequestedLive.label(),
+                    None,
+                ),
+            );
             started
         } else {
             let (vod_lookup_at, vod_settings, live_recovery_enabled) =
@@ -1589,6 +1616,15 @@ impl TranscodeManager {
                                 fallback_interest.transfer(&session);
                             }
                             record_live_recovery(reason);
+                            crate::telemetry::emit(
+                                Arc::clone(&self.store),
+                                rolling_start_event(
+                                    &started.session_id,
+                                    req.file_id,
+                                    reason.label(),
+                                    refusal_detail.as_deref(),
+                                ),
+                            );
                             crate::media_pool::mark_create_phase("rolling");
                             started
                         } else {
@@ -2800,8 +2836,7 @@ impl TranscodeManager {
     /// for this node, so the next `Requalify` turn claims it first.
     #[cfg(target_os = "linux")]
     pub(crate) fn fel_requalification_yielded(&self, file_id: i64) {
-        self.fel_requalification_queue()
-            .yielded(file_id, std::time::Instant::now());
+        self.fel_requalification_queue().yielded(file_id);
     }
 
     #[cfg(target_os = "linux")]

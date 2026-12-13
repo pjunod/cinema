@@ -20,6 +20,8 @@ MAT_PATCH = "0002-preserve-pending-truehd-mat.patch"
 MAT_PATCH_SHA256 = "03c80a25bd4fe2a1b32f6fe35c0b0e73323a03e305286cfa9d64aa3e516754a4"
 HLS_SEEK_PATCH = "0003-anchor-hls-seeks-to-first-output-packet.patch"
 HLS_SEEK_PATCH_SHA256 = "1620cd241f08212e78d819aa42ae992b72ac9668d58d5fc7c944459e15a708c4"
+DOVI_FLAGS_PATCH = "0007-preserve-dovi-feature-flags.patch"
+DOVI_FLAGS_PATCH_SHA256 = "b643510a8299acc450c459170193e19e3ff7eebeb4fcb88be6f419a6ba980ceb"
 DOVI_SPLIT_PATCHES = {
     "0004-backport-dovi-split-bitstream-filter.patch":
         "9afd2adf8d4f1f4dac0d9991ef7071a5343f64ceff1408f5887d2e8d9e8fe1d5",
@@ -49,7 +51,10 @@ def prepare(archive, output):
     for name, expected in DOVI_SPLIT_PATCHES.items():
         if digest(local_patches / name) != expected:
             raise ValueError(f"pinned Dolby Vision splitter patch checksum mismatch: {name}")
-    cinema_patches = [dolby, mat, hls_seek, *(local_patches / name for name in DOVI_SPLIT_PATCHES)]
+    flags = local_patches / DOVI_FLAGS_PATCH
+    if digest(flags) != DOVI_FLAGS_PATCH_SHA256:
+        raise ValueError("pinned Dolby Vision feature flags patch checksum mismatch")
+    cinema_patches = [dolby, mat, hls_seek, *(local_patches / name for name in DOVI_SPLIT_PATCHES), flags]
     repo = Path(__file__).resolve().parent.parent
     if not output.is_absolute():
         raise ValueError("output must be a new absolute private directory")
@@ -135,6 +140,7 @@ esac
              "local_patch_sha256": digest(dolby), "mat_eof_patch_sha256": MAT_PATCH_SHA256,
              "hls_seek_patch_sha256": HLS_SEEK_PATCH_SHA256,
              "dovi_split_patch_sha256": DOVI_SPLIT_PATCHES,
+             "dovi_feature_flags_patch_sha256": DOVI_FLAGS_PATCH_SHA256,
              "jobs": 2,
              "preparer_sha256": digest(Path(__file__)),
              "strict_contract": ["-xerror", "-strict_dovi 1", "-err_detect explode",

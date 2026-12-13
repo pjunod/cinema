@@ -19673,13 +19673,17 @@ async fn wait_for_chapter_probe(
     pause: &tokio::sync::Barrier,
     worker: &mut tokio::task::JoinHandle<()>,
 ) {
-    tokio::select! {
+    let failure = tokio::select! {
         _ = pause.wait() => return,
-        _ = worker => {},
-        _ = tokio::time::sleep(Duration::from_secs(5)) => {},
-    }
+        result = worker => format!("chapter worker exited before reaching the probe: {result:?}"),
+        // This watchdog includes queue admission and opening the source. The
+        // probe fixture still sets its own deadline once the worker arrives.
+        _ = tokio::time::sleep(Duration::from_secs(30)) => {
+            "timed out waiting for the background chapter probe".to_owned()
+        },
+    };
     panic!(
-        "background chapter probe was never reached: {:?}",
+        "{failure}: {:?}",
         state
             .store
             .analysis_requests(10)

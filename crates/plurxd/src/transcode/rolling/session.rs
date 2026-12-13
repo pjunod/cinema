@@ -1384,7 +1384,7 @@ impl Session {
         // A global scratch hold explicitly suspends production service. Its
         // retained speed sample cannot establish the short MPV envelope.
         let admission_producer_speed = producer_speed.filter(|_| !held_for_scratch);
-        let (publish, expired, insufficient, retention_first_segment, budget) = {
+        let (publish, expired, insufficient, retention_first_segment, budget, fel_tail_frontier) = {
             let mut clock = self.publication.lock().await;
             clock.reset_for_attempt(producer_attempt);
             clock.first_staged_at.get_or_insert_with(Instant::now);
@@ -1418,6 +1418,65 @@ impl Session {
                 budget.desired_end_ms =
                     clock.first_ready_end_ms(&budget, lease.as_ref(), admission_producer_speed);
             }
+            #[cfg(target_os = "linux")]
+            let fel_tail_frontier = if end_list {
+                let eof = Some((last_segment, end_ms));
+                if clock.staged_eof != eof {
+                    clock.staged_eof = eof;
+                    if let Some(split) = self.native_split.as_ref() {
+                        split.changed.notify_waiters();
+                    }
+                }
+                let tail = clock.served.as_ref().and_then(|served| {
+                    let guard = (ROLLING_PUBLICATION_GUARD_MS as f64 * playback_rate).ceil() as i64;
+                    let fresh_viewer = lease.as_ref().is_some_and(|lease| {
+                        lease.demand_observation_age.is_some_and(|age| {
+                            age <= Duration::from_millis(
+                                crate::playback_control::ROLLING_EXPLICIT_LEASE_TIMEOUT_MS as u64,
+                            )
+                        })
+                    }) && budget.demand_sequence.is_some();
+                    (served.producer_attempt == producer_attempt
+                        && !served.end_list
+                        && fresh_viewer
+                        && served.end_ms.saturating_sub(budget.consumed_end_ms) > guard)
+                        .then_some(served.last_segment)
+                        .and_then(|served| {
+                            let frontier = self.native_split.as_ref()?.fel_tail_frontier(
+                                producer_attempt,
+                                served,
+                                last_segment,
+                            )?;
+                            Some(
+                                index
+                                    .segs
+                                    .iter()
+                                    .rev()
+                                    .find(|segment| {
+                                        segment.index <= frontier
+                                            && segment.end_ms <= budget.allowed_end_ms
+                                    })
+                                    .map_or(served, |segment| segment.index.max(served)),
+                            )
+                        })
+                });
+                tail.filter(|frontier| {
+                    let can_advance = clock
+                        .served
+                        .as_ref()
+                        .is_some_and(|served| *frontier > served.last_segment);
+                    let within_pacing = clock.hard_deadline.is_none_or(|deadline| now < deadline);
+                    (can_advance || within_pacing)
+                        && now
+                            < *clock
+                                .fel_eof_wait_until
+                                .get_or_insert(now + ROLLING_PUBLICATION_HARD)
+                })
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let fel_tail_frontier: Option<i64> = None;
             let publish = match clock.served.as_ref() {
                 None => {
                     let ordinary_ready = end_list || end_ms >= budget.desired_end_ms;
@@ -1433,7 +1492,7 @@ impl Session {
                 Some(served)
                     if end_list && (last_segment > served.last_segment || !served.end_list) =>
                 {
-                    true
+                    fel_tail_frontier.is_none_or(|frontier| frontier > served.last_segment)
                 }
                 Some(served) => {
                     (clock.startup_policy.uses_small_bootstrap()
@@ -1499,6 +1558,7 @@ impl Session {
                 insufficient,
                 clock.retention_first_segment,
                 budget,
+                fel_tail_frontier,
             )
         };
         if let Some(speed) = insufficient {
@@ -1529,7 +1589,7 @@ impl Session {
         let frozen_first_snapshot =
             previous_served.is_none() && initial_admission_policy.owns_bootstrap_position();
         let selected_last = if end_list {
-            last_segment
+            fel_tail_frontier.unwrap_or(last_segment)
         } else if budget.demand_sequence.is_none() && !frozen_first_snapshot {
             // A legacy viewer has no accepted playback position with which to
             // authorize a rounded-up segment.  Its fixed wall/download clock
@@ -1711,6 +1771,7 @@ impl Session {
             };
             selected.index
         };
+        let end_list = end_list && selected_last == last_segment;
         if previous_served.as_ref().is_some_and(|served| {
             selected_last <= served.last_segment && (served.end_list || !end_list)
         }) {
@@ -2072,6 +2133,24 @@ impl Session {
             .as_ref()
             .filter(|snapshot| snapshot.producer_attempt == producer_attempt)
             .map(|snapshot| Arc::clone(&snapshot.raw))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::transcode) async fn retains_native_fel_eof_frontier(
+        &self,
+        producer_attempt: u64,
+        final_segment: Option<i64>,
+    ) -> bool {
+        let Some(split) = self.native_split.as_ref() else {
+            return false;
+        };
+        let clock = self.publication.lock().await;
+        clock.served.as_ref().is_some_and(|served| {
+            served.producer_attempt == producer_attempt
+                && !served.end_list
+                && final_segment.is_some_and(|last| served.last_segment < last)
+                && (clock.fel_eof_wait_until.is_some() || split.owns_fel_tail(producer_attempt))
+        })
     }
 
     pub(super) async fn needs_native_fel_return(&self, producer_attempt: u64) -> bool {
@@ -2546,11 +2625,7 @@ impl Session {
             crate::playback_control::ControlStateError,
         >,
     > {
-        let metadata_bytes = request
-            .session_id
-            .len()
-            .checked_add(self.item_title.capacity())
-            .and_then(|bytes| bytes.checked_add(self.user_name.capacity()));
+        let metadata_bytes = self.live_metadata_bytes(request.session_id, self.placed_by.get());
         let outcome = match self
             .control
             .control_before_with_consumer(
@@ -3525,12 +3600,46 @@ pub(super) async fn delivery_wedge_signature(session: &Session) -> bool {
 }
 
 impl Session {
+    fn live_identity_reason(&self) -> Option<&'static str> {
+        matches!(
+            self.kind,
+            SessionKind::Copy {
+                convert_dolby_vision: true,
+                ..
+            }
+        )
+        .then_some("Live copy uses the v1 identity converter")
+    }
+
+    // The Live reply owns both the legacy reason and the report's reason.
+    // Project the strings from borrowed sources before actor admission.
+    pub(super) fn live_metadata_bytes(
+        &self,
+        id: &str,
+        placed_by: Option<&String>,
+    ) -> Option<usize> {
+        let predecessor = self
+            .takeover
+            .as_ref()
+            .and_then(|t| t.predecessor_node_id.as_ref());
+        id.len()
+            .checked_add(self.item_title.capacity())?
+            .checked_add(self.user_name.capacity())?
+            .checked_add(placed_by.map_or(0, String::len))?
+            .checked_add(predecessor.map_or(0, String::len))?
+            .checked_add(
+                self.live_identity_reason()
+                    .map_or(0, str::len)
+                    .checked_mul(2)?,
+            )
+    }
+
     /// How this session reached this node. A takeover outranks the remote
     /// START that created it: the successor exists because the original
     /// owner stopped answering, which is the fact the page must say.
-    pub(super) fn placement(&self) -> SessionPlacement {
+    pub(super) fn placement(&self, placed_by: Option<&String>) -> SessionPlacement {
         SessionPlacement {
-            placed_by_node_id: self.placed_by.get().cloned(),
+            placed_by_node_id: placed_by.cloned(),
             taken_over_from: self
                 .takeover
                 .as_ref()
@@ -3796,31 +3905,25 @@ pub(super) async fn session_info_owned(
     } else {
         "waiting"
     };
-    let dv_refit_identity_reason = matches!(
-        &s.kind,
-        SessionKind::Copy {
-            convert_dolby_vision: true,
-            ..
-        }
-    )
-    .then(|| "Live copy uses the v1 identity converter".to_owned());
+    // Pin the OnceLock observation across the encoder await. A remote START
+    // racing admission may add placement, so validate before cloning anything.
+    let placed_by = s.placed_by.get();
     #[cfg(target_os = "linux")]
     if let Some(allocation) = allocation.as_ref() {
         let bytes = std::mem::size_of::<SessionInfo>()
             .checked_add(moved_result_bytes)
-            .and_then(|value| value.checked_add(id.len()))
-            .and_then(|value| value.checked_add(s.item_title.capacity()))
-            .and_then(|value| value.checked_add(s.user_name.capacity()))
+            .and_then(|value| value.checked_add(s.live_metadata_bytes(id, placed_by)?))
             .and_then(|value| {
                 value.checked_add(lease.as_deref().map_or(Some(0), |lease| {
                     lease.producer_control.requested_heap_bytes()
                 })?)
             })
-            .expect("immutable preflight status layout");
+            .ok_or(crate::playback_control::ControlStateError::Unavailable)?;
         allocation
             .validate_actual(bytes)
-            .expect("accepted snapshot status exceeded pre-adoption consumer credit");
+            .map_err(|_| crate::playback_control::ControlStateError::Unavailable)?;
     }
+    let dv_refit_identity_reason = s.live_identity_reason().map(str::to_owned);
     let status = SessionInfo {
         dolby_vision_refit: dv_refit_identity_reason
             .clone()
@@ -3963,7 +4066,7 @@ pub(super) async fn session_info_owned(
         readrate: s.readrate,
         suspended,
         suspend_count: s.suspend_count.load(Relaxed),
-        placement: s.placement(),
+        placement: s.placement(placed_by),
     };
     #[cfg(target_os = "linux")]
     if let Some(allocation) = allocation.as_ref() {
