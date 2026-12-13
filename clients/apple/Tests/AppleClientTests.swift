@@ -5059,7 +5059,7 @@ final class AppleClientTests: XCTestCase {
             source.contains("healthLabel"),
             "the stall count is the Stalls row; the server status is server state"
         )
-        XCTAssertEqual(PlaybackServerJobState.reading(producerState: "failed", suspended: nil, holdReason: nil).value, "Failed")
+        XCTAssertEqual(PlaybackServerJobState.reading(producerState: "failed", suspended: nil, holdReason: nil)?.value, "Failed")
     }
 
     private func playerViewSource() throws -> String {

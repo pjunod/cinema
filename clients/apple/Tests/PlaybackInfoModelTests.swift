@@ -400,8 +400,15 @@ final class PlaybackInfoModelTests: XCTestCase {
         for (state, label) in [("held", "Paused"), ("waiting", "Queued"), ("running", "Running"),
                                ("complete", "Completed"), ("vod", "Completed"), ("failed", "Failed")] {
             let reading = PlaybackServerJobState.reading(producerState: state, suspended: nil, holdReason: nil)
-            XCTAssertEqual(reading.value, label)
+            XCTAssertEqual(reading?.value, label)
         }
+    }
+
+    func testMissingProducerStateDoesNotImplyRunning() {
+        for state: String? in [nil, "", "unknown", "exited", "absent", "producer_ended_with_proposal"] {
+            XCTAssertNil(PlaybackServerJobState.reading(producerState: state, suspended: false, holdReason: nil))
+        }
+        XCTAssertEqual(PlaybackServerJobState.reading(producerState: nil, suspended: true, holdReason: nil)?.value, "Paused")
     }
 
     func testTheLiveEdgeRowSaysWhatItMeasures() {

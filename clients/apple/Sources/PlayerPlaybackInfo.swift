@@ -309,10 +309,9 @@ struct PlayerPlaybackInfoSource {
             return controller.lastTTFFMs.map { PlaybackInfoReading(value: String(format: "%.1f s", Double($0) / 1_000)) }
         case "status":
             guard let status else { return nil }
-            guard !["unknown", "exited", "absent", "producer_ended_with_proposal"].contains(status.producerState ?? "") else { return nil }
             var reading = PlaybackServerJobState.reading(producerState: status.producerState,
                                                          suspended: status.suspended, holdReason: status.holdReason)
-            reading.ageSeconds = statusAge
+            reading?.ageSeconds = statusAge
             return reading
         case "encoder":
             return (status?.encoder ?? controller.encoder).map { PlaybackInfoReading(value: $0) }
@@ -441,7 +440,7 @@ enum PlaybackStatsReadings {
 /// Queued · Running · Paused (with the hold reason) · Completed · Stalled ·
 /// Failed, each with its glyph. `held` and `hold_reason` fold in here.
 enum PlaybackServerJobState {
-    static func reading(producerState: String?, suspended: Bool?, holdReason: String?) -> PlaybackInfoReading {
+    static func reading(producerState: String?, suspended: Bool?, holdReason: String?) -> PlaybackInfoReading? {
         let raw = producerState?.lowercased().replacingOccurrences(of: "_", with: " ") ?? ""
         if raw == "failed" {
             return PlaybackInfoReading(value: "Failed", tone: .danger, symbol: "xmark.octagon.fill")
@@ -462,8 +461,10 @@ enum PlaybackServerJobState {
             return PlaybackInfoReading(value: "Completed", tone: .ok, symbol: "checkmark.circle.fill")
         case let s where s.contains("queue") || s.contains("pending") || s.contains("start") || s.contains("wait"):
             return PlaybackInfoReading(value: "Queued", tone: .info, symbol: "clock")
-        default:
+        case "running", "producing":
             return PlaybackInfoReading(value: "Running", tone: .ok, symbol: "play.circle.fill")
+        default:
+            return nil
         }
     }
 
