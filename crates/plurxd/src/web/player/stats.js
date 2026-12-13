@@ -1143,10 +1143,13 @@ function playbackInfoHealthAges(p,values,notices){
   return ages;
 }
 // Started is a fact about the attached picture, not about the start-time
-// metric: a seek before the first frame leaves ttffMs unset for good.
+// metric: a seek before the first frame leaves ttffMs unset for good. A
+// decoded frame (HAVE_CURRENT_DATA) is the picture on screen, so it has
+// started even when paused at 0 with nothing played, as after an autoplay
+// refusal; Live TV uses the same rule.
 function playbackInfoPlayerStarted(p,v){
   if(!v) return false;
-  return p.ttffMs!=null||p.presentationAdvancedAt!=null||v.readyState>=2&&v.currentTime>0;
+  return p.ttffMs!=null||p.presentationAdvancedAt!=null||v.readyState>=2;
 }
 // The family rendition the player is on, from its media playlist URL
 // (/hls/{session}/video/{rendition}/index.m3u8, API §9.6). A single-rendition
@@ -1232,7 +1235,9 @@ function playbackInfoPlayerReadings(){
   if(values.frames==null&&!(v&&typeof v.getVideoPlaybackQuality==="function")) unsupported.frames="Not exposed by this browser";
   if(values.device_audio==null) unsupported.device_audio="Not reported by this browser";
   if(values.decoder==null) unsupported.decoder="This browser has made no prediction for this stream";
-  if(values.started_in==null&&state!=="failed"&&playbackInfoPlayerStarted(p,v)) unsupported.started_in="A seek came before the first frame, so no start time was measured";
+  // reportTtff clears playStartedAt when it takes the time or when a seek
+  // makes it meaningless; while it is still set the time is owed (pending).
+  if(values.started_in==null&&state!=="failed"&&p.playStartedAt==null&&playbackInfoPlayerStarted(p,v)) unsupported.started_in="A seek came before the first frame, so no start time was measured";
   if(values.observed_rate==null) unsupported.observed_rate=p.hls?"The player has no estimate yet":"This browser measures no download rate for a single-file stream";
   if(values.stream_rate==null) unsupported.stream_rate=p.hls?"The playing rendition declares no rate":"A single-file stream declares no rate";
   const notices=[{label:"Audio route",reason:"Not reported by the browser"}];

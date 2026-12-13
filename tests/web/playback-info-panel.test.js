@@ -505,6 +505,23 @@ test("a seek before the first frame does not leave the header at Starting", () =
   assert.ok(!availability(cold).some(([label]) => label === "Started in"));
 });
 
+test("a decoded first frame ends Starting even when the picture is paused at zero", () => {
+  // An autoplay refusal: the first frame is decoded and on screen, the clock
+  // has not moved, nothing has played, and no first-frame time was taken.
+  const p = { method: "transcode", sessionId: "s-1", ttffMs: null, playStartedAt: 4000, presentationAdvancedAt: null,
+    source: {}, reasons: [] };
+  const refused = playerReadings(p, { readyState: 2, currentTime: 0, paused: true, ended: false });
+  assert.equal(refused.state, "paused");
+  assert.notEqual(refused.reason, "Waiting for the first video frame.");
+  assert.equal(pi.playbackInfoModel(refused).state.word, "Paused");
+  // The start time is still owed, not lost to a seek: no row, and no
+  // Data availability line blaming one.
+  assert.ok(!availability(refused).some(([label]) => label === "Started in"));
+  // Without a decoded frame it is still starting.
+  const cold = playerReadings(p, { readyState: 1, currentTime: 0, paused: true, ended: false });
+  assert.equal(cold.state, "starting");
+});
+
 test("the Overview audio line and the strip never present the source track as what is sent", () => {
   // A TrueHD 7.1 file transcoded to AAC stereo. Without sent audio in the
   // description, the start response's delivery for the playing track comes
