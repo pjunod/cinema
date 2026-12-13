@@ -10,6 +10,11 @@ plurx-player \- play a plurx title handed over by the plurx web app
 .I URL
 .br
 .B plurx-player
+.B \-\-check-setup
+.RB [ \-\-mpv
+.IR PATH ]
+.br
+.B plurx-player
 .RB \-\-help " | " \-\-version
 .SH DESCRIPTION
 .B plurx-player
@@ -90,6 +95,12 @@ when a direct file exposes them. Alternate edition progress is local.
 Early stream EOF offers Retry rather than marking the whole title watched.
 .SH OPTIONS
 .TP
+.B \-\-check-setup
+Run Cinema Setup with bundled speaker and picture checks, without a server
+or handoff URL. Start at low volume. The guide distinguishes advertised
+capabilities, player output, independent signal measurements and viewer
+observations. Saving a redacted local report is optional.
+.TP
 .BI \-\-ca " FILE"
 Trust the CA certificate in
 .I FILE
@@ -106,6 +117,9 @@ Show a short usage message.
 .B \-\-version
 Show the version.
 .SH FILES
+.TP
+.I ~/.config/plurx-player/display-measurements.json
+Local meter notes by display nickname. Reset one display in Cinema Setup.
 .TP
 .I ~/.config/plurx-player/servers.json
 The servers this user allowed.
