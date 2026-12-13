@@ -130,6 +130,17 @@ internal class PlurxPlayerBuilder(private val context: Context, private val role
                 .setPreferredAudioLanguage(audioLanguage)
                 .setTunnelingEnabled(requestsTunneling(role, isTelevision(this@PlurxPlayerBuilder.context)))
                 .apply {
+                    // Continuous quality is the server's reservation; Media3's
+                    // display-size filter would drop a reserved rendition
+                    // larger than the screen and leave the selection without
+                    // its track. Only decoder support may exclude one. The
+                    // controller's ordinary sessions publish one variant, which
+                    // that filter never removes.
+                    if (continuousSources != null && role in setOf(PlayerRole.Finite, PlayerRole.Successor)) {
+                        clearViewportSizeConstraints()
+                    }
+                }
+                .apply {
                     // Controller-managed playback owns subtitle selection.
                     // Live TV, library channels and offline HLS need Media3 to
                     // discover and render the text renditions in their playlists.

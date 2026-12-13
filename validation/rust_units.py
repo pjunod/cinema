@@ -814,6 +814,8 @@ class Authenticator:
     def development_check(self, meta, receipt, run, name, crate):
         """The compile job published this receipt for the snapshot the forge dispatched it on."""
         inputs, units = self.dispatched_inputs(meta)
+        require(inputs.get("units_scope") == "workspace",
+                "the development check did not use the lane's workspace feature selection", NotAdopted)
         require(receipt["commit"] == inputs["commit"], "receipt commit is not the dispatched snapshot", NotAdopted)
         require(crate in units, f"the development check did not name {crate}", NotAdopted)
         # The check built the whole workspace and ran every named crate's tests
@@ -1763,7 +1765,9 @@ def command_devcheck_receipts(args):
     write_crate_receipts(args.output, out)
     failures = {r["crate"]: r["failed"] for r in out if r["failed"]}
     lines = [f"Rust units development check: {sum(len(r['passed']) for r in out)} passed, "
-             f"{sum(map(len, failures.values()))} failed. A lane on the same crate keys adopts the passes."]
+             f"{sum(map(len, failures.values()))} failed."]
+    if os.environ.get("UNITS_SCOPE") == "workspace":
+        lines.append("A lane on the same crate keys adopts the passes.")
     lines += [f"- `{crate}` failed: " + ", ".join(f"`{t}`" for t in tests[:20]) for crate, tests in failures.items()]
     lines += [f"- incomplete: {problem}" for problem in problems]
     summarize(lines)

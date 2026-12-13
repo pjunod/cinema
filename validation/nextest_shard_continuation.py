@@ -156,12 +156,15 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
 # and its comments leave the job (paperwork, scripts/land and main's landing check run the
 # audit now); every compile and test command, image and resource bound is unchanged.
+# rust_units.py re-reviewed for package-scoped development checks: only a
+# workspace-scope dispatch can supply merge evidence. The lane's archive,
+# shard, verdict and merge-base commands and the continuation schema are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
  '.github/workflows/rust-units.yml': '7550e6d0722de67ebbafa8cefa5095d735329c14168480d96b6a9dbfd7cc9a34',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
- 'validation/rust_units.py': '6cb12fb4370670c63d8c4a0be59da2f3eb1dbf837461bd0280241733cea3c112'}
+ 'validation/rust_units.py': '467ea5994b2bb173b7c30090662bcd1c8b00be0162929aa554a55bb57f753e7b'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
