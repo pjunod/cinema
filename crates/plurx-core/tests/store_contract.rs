@@ -33291,7 +33291,7 @@ async fn clustered_page_read_primitives_have_bounded_client_calls() {
     assert_eq!(counts.non_consistent_query_calls, 0);
     assert_eq!(counts.write_calls, 0);
 
-    // Home's catalog primitive is one window query whether the roster has
+    // Home's catalog primitive is one batched query whether the roster has
     // one library or fifty. Mixed Home rows keep every annotation primitive
     // non-vacuous so this also gates the handler-equivalent Store sequence.
     let dynamic_store: Arc<dyn Store> = Arc::new(store.clone());
@@ -37293,6 +37293,27 @@ async fn home_preview_contract_runs_through_dyn_store() {
             })
             .await
             .expect("empty preview library");
+        let child_only = store
+            .create_library(&NewLibrary {
+                name: "Home Preview Child Only".into(),
+                kind: LibraryKind::Shows,
+                paths: vec![PathBuf::from("/preview/child-only")],
+                anime: false,
+            })
+            .await
+            .expect("child-only preview library");
+        store
+            .insert_item(&NewItem {
+                library_id: child_only.id,
+                kind: ItemKind::Episode,
+                parent_id: None,
+                title: "Child without a top-level item".into(),
+                year: None,
+                season_number: Some(1),
+                episode_number: Some(1),
+            })
+            .await
+            .expect("child-only episode");
         let movies = store
             .create_library(&NewLibrary {
                 name: "Home Preview Movies".into(),
@@ -37391,7 +37412,9 @@ async fn home_preview_contract_runs_through_dyn_store() {
             .await
             .expect("populated Home previews");
         assert!(
-            previews.iter().all(|page| page.library_id != empty.id),
+            previews
+                .iter()
+                .all(|page| page.library_id != empty.id && page.library_id != child_only.id),
             "the Store result contains only populated pages on {backend}"
         );
         let movie_preview = previews
@@ -37417,6 +37440,24 @@ async fn home_preview_contract_runs_through_dyn_store() {
                 .collect::<Vec<_>>(),
             "Added ordering drifted on {backend}"
         );
+
+        assert!(
+            previews
+                .windows(2)
+                .all(|pages| pages[0].library_id < pages[1].library_id),
+            "library order drifted on {backend}"
+        );
+        let clamped_low = store
+            .home_preview_pages(0)
+            .await
+            .expect("minimum Home previews");
+        assert_eq!(clamped_low.len(), previews.len(), "backend {backend}");
+        for (first, page) in clamped_low.iter().zip(&previews) {
+            assert_eq!(first.library_id, page.library_id, "backend {backend}");
+            assert_eq!(first.total, page.total, "backend {backend}");
+            assert_eq!(first.items.len(), 1, "backend {backend}");
+            assert_eq!(first.items[0].id, page.items[0].id, "backend {backend}");
+        }
 
         let home_preview = previews
             .iter()

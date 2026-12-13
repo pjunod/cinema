@@ -2219,7 +2219,7 @@
             )
             .await
             .expect("publication with an old policy observation");
-        let clock = session.publication.lock().await;
+        let mut clock = session.publication.lock().await;
         let served = clock.served.as_ref().expect("served snapshot");
         assert!(served.available_at >= before_commit);
         assert_eq!(
@@ -2230,6 +2230,12 @@
             clock.hard_deadline,
             Some(served.available_at + ROLLING_PUBLICATION_HARD)
         );
+        let next_attempt = served.producer_attempt + 1;
+        clock.reset_for_attempt(next_attempt);
+        assert!(clock.served.is_none());
+        assert!(clock.has_published, "a replacement producer must not count as first publication");
+        clock.clear_attempt();
+        assert!(clock.has_published, "clearing the producer must retain session publication history");
     }
 
     #[tokio::test]
