@@ -296,8 +296,20 @@ function renderLiveEmbedBlock(contract) {
   ].join("\n");
 }
 
+// The served page draws Playback info from the same keys every client reads:
+// each field's home, group, applies_to, summary and folds_into, the page list,
+// the session kinds, the summary places and the planned Live TV readings
+// (docs/clients/PLAYBACK-INFO-DESIGN.md §2 and §5).
 function renderFieldsEmbedBlock(fields) {
-  return `${FIELDS_EMBED_BEGIN}\nconst PLAYBACK_INFO_FIELDS=${JSON.stringify(fields.fields)};\n${FIELDS_EMBED_END}`;
+  return [
+    FIELDS_EMBED_BEGIN,
+    `const PLAYBACK_INFO_FIELDS=${JSON.stringify(fields.fields)};`,
+    `const PLAYBACK_INFO_PAGES=${JSON.stringify(fields.pages)};`,
+    `const PLAYBACK_INFO_SESSION_KINDS=${JSON.stringify(fields.session_kinds)};`,
+    `const PLAYBACK_INFO_SUMMARY_PLACES=${JSON.stringify(fields.summary_places)};`,
+    `const PLAYBACK_INFO_PLANNED_FIELDS=${JSON.stringify(fields.planned_fields)};`,
+    FIELDS_EMBED_END,
+  ].join("\n");
 }
 
 

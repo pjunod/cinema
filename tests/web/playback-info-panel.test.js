@@ -1,0 +1,433 @@
+"use strict";
+// The web's Playback info page model (docs/clients/PLAYBACK-INFO-DESIGN.md
+// §1, §2, §3 "Stored setting"), executed from the shipped player script:
+// rows only for the session kinds a field applies to, no row without a value,
+// folds drawn once, Data availability, the stored-mode mapping, and the
+// server's sent_stream bound to its session and never replaced by a player
+// value. The Live TV readings are executed from the shipped Live TV page.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const web = path.resolve(__dirname, "../../crates/plurxd/src/web");
+const contract = require("../playback/playback-info-fields.json");
+const stats = fs.readFileSync(path.join(web, "player/stats.js"), "utf8");
+const liveTvPage = fs.readFileSync(path.join(web, "pages/live-tv.js"), "utf8");
+const PlurxLiveTv = require(path.join(web, "live-tv.js"));
+
+// The model, view and controller run from the top of stats.js to the end of
+// playbackInfoWire; nothing in that range runs at load except the tables.
+function playbackInfo(extra = {}) {
+  const end = stats.indexOf("\n}\n", stats.indexOf("\nfunction playbackInfoWire(")) + 3;
+  assert.ok(end > 3, "playbackInfoWire is shipped");
+  const store = new Map();
+  const context = vm.createContext({
+    esc: (value) => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;").replaceAll('"', "&quot;"),
+    localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
+    console, ...extra,
+  });
+  vm.runInContext(`${stats.slice(0, end)}
+    this.api={STATS_ROWS,PLAYBACK_INFO_PAGES,playbackInfoModel,playbackInfoSentStream,playbackInfoComparison,
+      playbackInfoPanelHtml,playbackInfoStripHtml,playbackInfoReport,playbackInfoStoredMode,playbackInfoOpeningPage,
+      playbackInfoModeFor,playbackInfoRemember,playbackInfoForm,playbackInfoMethod,playbackInfoState,playbackInfoJob};`, context);
+  return { ...context.api, store };
+}
+
+const pi = playbackInfo();
+// Values made in the script's realm, compared as plain data.
+const plain = (value) => (value === undefined ? value : JSON.parse(JSON.stringify(value)));
+const deepEqual = (actual, expected, ...message) => assert.deepEqual(plain(actual), plain(expected), ...message);
+const KINDS = ["D", "R", "T", "C", "L"];
+const webFields = contract.fields.filter((f) => !f.available_on || f.available_on.includes("web"));
+const allFields = webFields.concat(contract.planned_fields);
+const rowIds = (model) => model.pages.flatMap((page) => page.groups.flatMap((group) =>
+  group.rows.map((row) => row.id.replace(/\.\d+$/, ""))));
+
+// Every field carries a value, so only applies_to and folds can keep it off.
+function everything(kind) {
+  const values = {};
+  for (const field of allFields) values[field.id] = `v:${field.id}`;
+  return { kind, methodKind: kind === "L" ? "T" : kind, title: "Fixture", state: "playing", values,
+    source: { resolution: "3840×2160", codec: "HEVC Main 10", range: "HDR10", audio: { codec: "E-AC-3", channels: "5.1" } },
+    sent: null };
+}
+
+test("a row is offered only for the kinds its field applies to", () => {
+  for (const kind of KINDS) {
+    const ids = rowIds(pi.playbackInfoModel(everything(kind)));
+    for (const id of ids) {
+      if (id.startsWith("availability")) continue;
+      const field = allFields.find((f) => f.id === id);
+      assert.ok(field, `${id} is a contract field`);
+      assert.ok(field.applies_to.includes(kind), `${id} is drawn for ${kind} but applies to ${field.applies_to}`);
+    }
+    for (const field of allFields) {
+      if (!field.applies_to.includes(kind) || field.folds_into || field.home === "overview") continue;
+      if (field.group === "Data availability") continue; // a reserved reading; listed, never drawn as a row
+      if (["source_video", "source_resolution", "source_bitrate", "container", "stream_frame", "stream_format",
+        "frame_comparison", "source_audio", "delivered_audio"].includes(field.id)) continue; // drawn by the comparison
+      assert.ok(ids.includes(field.id), `${field.id} applies to ${kind} and has a value, so it is drawn`);
+    }
+  }
+});
+
+test("a row with no value is not drawn, and no placeholder stands in for one", () => {
+  for (const kind of KINDS) {
+    const model = pi.playbackInfoModel({ kind, methodKind: kind === "L" ? "R" : kind, title: "Bare", state: "playing",
+      values: { client_loaded: "4.0 s", stalls: "0" }, source: {}, sent: null });
+    const ids = rowIds(model).filter((id) => !id.startsWith("availability"));
+    deepEqual(ids.sort(), ["client_loaded", "stalls"].filter((id) =>
+      allFields.find((f) => f.id === id).applies_to.includes(kind)).sort());
+    for (const page of ["picture", "audio", "live"]) assert.ok(!model.tabs.includes(page), `${kind}: no empty ${page} page`);
+    const html = model.tabs.map((page) => pi.playbackInfoPanelHtml(model, page, "dock")).join("");
+    assert.doesNotMatch(html, />(Not reported|Unavailable|Not measured|—)</);
+  }
+});
+
+test("Player picture reads Not reported only while starting", () => {
+  const starting = pi.playbackInfoModel({ kind: "T", methodKind: "T", state: "starting", startingSeconds: 3,
+    values: {}, source: {}, sent: null });
+  const picture = starting.topics.find((t) => t.id === "picture");
+  assert.equal(picture.line, "Not reported");
+  assert.equal(starting.state.word, "Starting · 3 s");
+  const playing = pi.playbackInfoModel({ kind: "T", methodKind: "T", state: "playing", values: {}, source: {}, sent: null });
+  assert.equal(playing.topics.find((t) => t.id === "picture"), undefined);
+});
+
+test("a folded field is drawn once, in the field it folds into", () => {
+  const folded = allFields.filter((f) => f.folds_into);
+  deepEqual(folded.map((f) => [f.id, f.folds_into]).sort(),
+    [["held", "status"], ["hold_reason", "status"], ["presentation", "player_state"], ["ready_state", "server_ready"]]);
+  for (const kind of ["T", "L"]) {
+    const ids = rowIds(pi.playbackInfoModel(everything(kind)));
+    for (const field of folded) assert.ok(!ids.includes(field.id), `${field.id} is folded into ${field.folds_into}`);
+    assert.equal(ids.filter((id) => id === "status").length, 1);
+    assert.equal(ids.filter((id) => id === "server_ready").length, 1);
+  }
+  // A held VOD producer says so in the State row itself.
+  const job = pi.playbackInfoJob("paused", "holding ahead of playback");
+  const model = pi.playbackInfoModel({ kind: "T", methodKind: "T", state: "playing", values: { status: job }, source: {}, sent: null });
+  const row = model.pages.find((p) => p.id === "health").groups.find((g) => g.title === "Server").rows[0];
+  assert.equal(row.value, "Paused · holding ahead of playback");
+  assert.equal(row.glyph, "pause");
+});
+
+test("every field a kind offers is reachable on exactly one page", () => {
+  for (const kind of KINDS) {
+    const ids = rowIds(pi.playbackInfoModel(everything(kind)));
+    const counts = ids.reduce((m, id) => m.set(id, (m.get(id) || 0) + 1), new Map());
+    for (const [id, count] of counts) if (!id.startsWith("availability")) assert.equal(count, 1, `${kind}: ${id} once`);
+  }
+});
+
+test("Data availability lists what this session should have and does not, a whole group as one line", () => {
+  const model = pi.playbackInfoModel({ kind: "L", methodKind: "T", state: "playing", values: { live_edge: "3.0 s" },
+    unsupported: { source_read: "No measurement exists", reception_strength: "This tuner reports no signal data",
+      reception_quality: "This tuner reports no signal data", reception_symbol_quality: "This tuner reports no signal data",
+      device_audio: "Not reported by this browser" },
+    failed: {}, notices: [{ label: "Audio route", reason: "Not reported by the browser" }], source: {}, sent: null });
+  const group = model.pages.find((p) => p.id === "diagnostics").groups.find((g) => g.title === "Data availability");
+  deepEqual(group.rows.map((r) => [r.label, r.value]), [
+    ["Reception", "This tuner reports no signal data"],
+    ["Device audio output", "Not reported by this browser"],
+    ["Source read", "No measurement exists"],
+    ["Audio route", "Not reported by the browser"],
+  ].sort((a, b) => (a[0] === "Reception" ? -1 : b[0] === "Reception" ? 1 : 0)));
+  // A reading that is present is never also listed as missing.
+  const present = pi.playbackInfoModel({ kind: "L", methodKind: "T", state: "playing",
+    values: { reception_quality: "88%" }, unsupported: { reception_strength: "Not reported by this tuner",
+      reception_symbol_quality: "Not reported by this tuner", reception_quality: "should not show" }, source: {}, sent: null });
+  const rows = present.pages.find((p) => p.id === "diagnostics").groups.find((g) => g.title === "Data availability").rows;
+  deepEqual(rows.map((r) => r.label), ["Signal strength", "Symbol quality"]);
+});
+
+test("the four stored values keep working, mapped as the design says", () => {
+  const tabs = ["overview", "picture", "audio", "health", "diagnostics"];
+  assert.equal(pi.playbackInfoOpeningPage("mini", null, tabs), "overview");
+  assert.equal(pi.playbackInfoOpeningPage("standard", "audio", tabs), "overview");
+  assert.equal(pi.playbackInfoOpeningPage("details", "audio", tabs), "audio");
+  assert.equal(pi.playbackInfoOpeningPage("details", "live", tabs), "overview", "a topic this session lacks opens Overview");
+  assert.equal(pi.playbackInfoOpeningPage("details", null, tabs), "overview");
+  assert.equal(pi.playbackInfoOpeningPage("debug", null, tabs), "diagnostics");
+  assert.equal(pi.playbackInfoModeFor("overview"), "standard");
+  assert.equal(pi.playbackInfoModeFor("picture"), "details");
+  assert.equal(pi.playbackInfoModeFor("diagnostics"), "debug");
+  const fresh = playbackInfo();
+  assert.equal(fresh.playbackInfoStoredMode(), "standard");
+  fresh.store.set("plurx_stats_mode", "bogus");
+  assert.equal(fresh.playbackInfoStoredMode(), "standard");
+  for (const mode of ["mini", "standard", "details", "debug"]) {
+    fresh.playbackInfoRemember(mode, null);
+    assert.equal(fresh.playbackInfoStoredMode(), mode);
+  }
+});
+
+test("the panel docks only with 900 px of player left beside it", () => {
+  assert.equal(pi.playbackInfoForm(1440, 1440, 810), "dock");
+  assert.equal(pi.playbackInfoForm(1356, 1356, 800), "dock");
+  assert.equal(pi.playbackInfoForm(1355, 1355, 800), "side");
+  assert.equal(pi.playbackInfoForm(390, 390, 844), "bottom");
+});
+
+const hlsSent = (over = {}) => ({
+  session: { kind: "hls", id: "s-1" }, rendition: "v1080",
+  packaging: { value: "hls", basis: "sampled" }, container: { value: "fmp4", basis: "planned" },
+  video: { action: { value: "encode", basis: "planned" }, codec: { value: "h264", basis: "planned" },
+    profile: { value: "high", basis: "planned" }, width: { value: 1920, basis: "sampled" }, height: { value: 1080, basis: "sampled" },
+    dynamic_range: { value: "sdr", basis: "planned" }, bitrate_bps: { value: 8000000, basis: "sampled" } },
+  audio: { action: { value: "encode", basis: "planned" }, source_index: { value: 1, basis: "planned" },
+    codec: { value: "aac", basis: "planned" }, channels: { value: 2, basis: "planned" }, language: { value: "eng", basis: "planned" } },
+  ...over,
+});
+
+test("sent_stream is bound to its session and discarded whole on any mismatch", () => {
+  const bound = pi.playbackInfoSentStream(hlsSent(), { kind: "hls", id: "s-1", audioIndex: 1 });
+  assert.equal(bound.video.width, 1920);
+  assert.equal(bound.basis, "sampled");
+  for (const [why, raw, binding] of [
+    ["another session", hlsSent(), { kind: "hls", id: "s-2" }],
+    ["another kind", hlsSent(), { kind: "progressive", id: "s-1" }],
+    ["another rendition", hlsSent(), { kind: "hls", id: "s-1", rendition: "v720" }],
+    ["no session", { ...hlsSent(), session: null }, { kind: "hls", id: "s-1" }],
+    ["no packaging", { ...hlsSent(), packaging: null }, { kind: "hls", id: "s-1" }],
+    ["no binding", hlsSent(), null],
+  ]) assert.equal(pi.playbackInfoSentStream(raw, binding), null, why);
+});
+
+test("a description of another soundtrack drops only its audio", () => {
+  const other = pi.playbackInfoSentStream(hlsSent(), { kind: "hls", id: "s-1", audioIndex: 0 });
+  assert.equal(other.audio, null, "the player switched away from the default soundtrack");
+  assert.equal(other.video.width, 1920, "the picture is still this session's");
+  const table = pi.playbackInfoComparison("T", { audio: { codec: "TrueHD", channels: "7.1" } }, other).audio;
+  deepEqual(table.columns, ["Source"]);
+  assert.ok(table.rows.every((row) => row.sent == null));
+});
+
+test("a copy's planned signalling is drawn instead of the source's", () => {
+  const raw = { session: { kind: "progressive", id: "pb-1" }, packaging: { value: "progressive", basis: "planned" },
+    video: { action: { value: "copy", basis: "planned" }, dynamic_range: { value: "dolby_vision", basis: "planned" },
+      dolby_vision_profile: { value: 8, basis: "planned" } } };
+  const source = { resolution: "3840×2160", range: "Dolby Vision 7", codec: "HEVC Main 10" };
+  const picture = pi.playbackInfoComparison("R", source, pi.playbackInfoSentStream(raw, { kind: "progressive", id: "pb-1" })).picture;
+  deepEqual(picture.columns, ["Source", "Planned"]);
+  deepEqual(picture.rows.find((r) => r.id === "range"), { id: "range", label: "Range", source: "Dolby Vision 7", sent: "Dolby Vision 8", changed: true });
+  deepEqual(picture.rows.find((r) => r.id === "resolution"), { id: "resolution", label: "Resolution", source: "3840×2160", sent: "3840×2160", changed: false });
+  const base = { ...raw, video: { action: { value: "copy", basis: "planned" }, dynamic_range: { value: "hdr10", basis: "planned" } } };
+  const stripped = pi.playbackInfoComparison("R", source, pi.playbackInfoSentStream(base, { kind: "progressive", id: "pb-1" })).picture;
+  assert.equal(stripped.rows.find((r) => r.id === "range").sent, "HDR10", "Dolby Vision stripped to its HDR10 base");
+});
+
+test("without a description the Sent column is absent: a player value never stands in for it", () => {
+  const source = { resolution: "3840×2160", range: "HDR10", codec: "HEVC Main 10" };
+  const values = { decode_resolution: "1920×1080", dynamic_range: "SDR" };
+  const mismatched = pi.playbackInfoSentStream(hlsSent(), { kind: "hls", id: "other" });
+  const model = pi.playbackInfoModel({ kind: "T", methodKind: "T", state: "playing", values, source, sent: mismatched });
+  const table = model.pages.find((p) => p.id === "picture").groups[0].comparison;
+  deepEqual(table.columns, ["Source"]);
+  assert.ok(table.rows.every((row) => row.sent == null));
+  assert.equal(model.topics.find((t) => t.id === "picture").change, null);
+  // With the description: Source beside Sent, the change marked by an arrow
+  // and the changed colour, and a provenance line saying which column it is.
+  const sent = pi.playbackInfoSentStream(hlsSent(), { kind: "hls", id: "s-1", audioIndex: 1 });
+  const withSent = pi.playbackInfoModel({ kind: "T", methodKind: "T", state: "playing", values, source, sent });
+  const pair = withSent.pages.find((p) => p.id === "picture").groups[0].comparison;
+  deepEqual(pair.columns, ["Source", "Sent"]);
+  assert.equal(pair.provenance, "Sent: reported by the server for this session");
+  deepEqual(pair.rows.find((r) => r.id === "resolution"), { id: "resolution", label: "Resolution",
+    source: "3840×2160", sent: "1920×1080", changed: true });
+  deepEqual({ ...withSent.topics.find((t) => t.id === "picture").change }, { from: "4K HDR10", to: "1080p SDR" });
+  const html = pi.playbackInfoPanelHtml(withSent, "picture", "dock");
+  assert.match(html, /class="pi-chg"><span aria-hidden="true">→ <\/span>1920×1080<span class="pi-sr">, changed<\/span>/);
+  // A plan not yet sampled is labelled Planned, never Sent.
+  const planned = pi.playbackInfoSentStream({ ...hlsSent(), packaging: { value: "hls", basis: "planned" },
+    video: { action: { value: "encode", basis: "planned" }, width: { value: 1920, basis: "planned" }, height: { value: 1080, basis: "planned" } } },
+    { kind: "hls", id: "s-1" });
+  const plannedTable = pi.playbackInfoComparison("T", source, planned).picture;
+  deepEqual(plannedTable.columns, ["Source", "Planned"]);
+});
+
+test("direct play and copies draw one column; the badge's words name the method", () => {
+  const source = { resolution: "1920×1080", codec: "H.264 High", audio: { codec: "AAC", channels: "2.0" } };
+  const direct = pi.playbackInfoComparison("D", source, null);
+  deepEqual(direct.picture.columns, ["File, sent unchanged"]);
+  deepEqual(direct.audio.columns, ["Track, sent unchanged"]);
+  deepEqual({ ...direct.pictureChange }, { unchanged: true });
+  deepEqual([pi.playbackInfoMethod("D").word, pi.playbackInfoMethod("R").word, pi.playbackInfoMethod("T").word,
+    pi.playbackInfoMethod("C").word], ["Direct Play", "Direct Stream", "Transcode", "Transcode"]);
+  deepEqual([pi.playbackInfoMethod("D").glyph, pi.playbackInfoMethod("R").glyph, pi.playbackInfoMethod("T").glyph],
+    ["check", "swap", "warn"]);
+});
+
+test("the strip draws only the fields whose summary includes it", () => {
+  const strip = new Set(webFields.filter((f) => (f.summary || []).includes("strip")).map((f) => f.id));
+  const model = pi.playbackInfoModel(everything("D"));
+  const ids = model.strip.map((item) => item.id);
+  assert.equal(ids[0], "method");
+  const byField = { picture: "decode_resolution", buffer: "client_loaded", audio: "delivered_audio", rate: "observed_rate" };
+  for (const id of ids.slice(1)) assert.ok(strip.has(byField[id]), `${id} comes from a strip field`);
+  const html = pi.playbackInfoStripHtml(model);
+  assert.match(html, /aria-label="Open playback info"/);
+  assert.match(html, /aria-label="Hide stats strip"/);
+  assert.doesNotMatch(html, /Not reported/);
+});
+
+test("status is a glyph and a word, and every glyph is hidden from screen readers", () => {
+  for (const state of ["starting", "buffering", "failed", "paused", "playing", "ended"]) {
+    const word = pi.playbackInfoState(state, 0);
+    assert.ok(word.word && word.glyph, state);
+  }
+  const model = pi.playbackInfoModel(everything("T"));
+  const html = model.tabs.map((page) => pi.playbackInfoPanelHtml(model, page, "dock")).join("")
+    + pi.playbackInfoPanelHtml(model, "overview", "side");
+  for (const svg of html.match(/<svg[^>]*>/g)) assert.match(svg, /aria-hidden="true"/);
+  for (const button of html.match(/<button[^>]*class="pi-ibtn"[^>]*>/g)) assert.match(button, /aria-label="[^"]+"/);
+  assert.match(html, /role="tablist"/);
+  assert.match(html, /role="tab"[^>]*aria-selected="true"/);
+});
+
+// ---- Live TV: the shipped readings producer against a stubbed page ----
+function liveReadings({ signal, state = "active", sent = true, seekable = true }) {
+  const start = liveTvPage.indexOf("const LIVE_TV_INFO_STARTED=");
+  const end = liveTvPage.indexOf("// Full presentation docks the panel");
+  const video = { videoWidth: 1920, videoHeight: 1080, readyState: 4, currentTime: 100, paused: false, ended: false,
+    error: null, currentSrc: "blob:live", seekable: seekable ? { length: 1, end: () => 104.25 } : { length: 0 },
+    getVideoPlaybackQuality: () => ({ droppedVideoFrames: 2, totalVideoFrames: 900 }) };
+  const current = { session_id: "live-9", channel: { id: "c1" } };
+  const status = { state, encoder: "libx264", signal,
+    delivery: { video_action: "encode", audio_action: "encode", reasons: [{ code: "interlaced", explanation: "The broadcast is interlaced" }],
+      source: { video_codec: "mpeg2video", width: 1920, height: 1080, field_order: "tt", audio_codec: "ac3", audio_channels: 6, sample_aspect_ratio: "1:1" },
+      output: { video_codec: "h264", width: 1920, height: 1080, audio_codec: "aac", audio_channels: 2 } },
+    sent_stream: sent ? { session: { kind: "live_tv", id: "live-9" }, packaging: { value: "hls", basis: "sampled" },
+      video: { action: { value: "encode", basis: "planned" }, codec: { value: "h264", basis: "planned" },
+        width: { value: 1920, basis: "planned" }, height: { value: 1080, basis: "planned" } },
+      audio: { action: { value: "encode", basis: "planned" }, codec: { value: "aac", basis: "planned" }, channels: { value: 2, basis: "planned" } } } : undefined };
+  const context = vm.createContext({ ...vm.runInContext("this", vm.createContext({})), console });
+  const host = playbackInfo();
+  Object.assign(context, {
+    playbackInfoSentStream: host.playbackInfoSentStream, playbackInfoMethod: host.playbackInfoMethod,
+    playbackInfoJob: host.playbackInfoJob, PlurxLiveTv,
+    document: { getElementById: (id) => (id === "live-tv-video" ? video : null) },
+    LIVE_TV_LEASE: { current }, LIVE_TV: { status, selected: "c1", hls: { bandwidthEstimate: 9e6, currentLevel: 0, levels: [{ bitrate: 6e6 }] } },
+    liveTvChannelById: () => ({ id: "c1", guide_number: "7.1", guide_name: "KQED" }),
+    liveTvNowSeconds: () => 1000, liveTvSourceProgrammeEnd: () => null, bufferRunway: () => 4.25,
+    liveTvCaptionTracks: () => [], liveTvCaptionTrackLabel: () => "", fmtMbps: (bps) => `${(bps / 1e6).toFixed(1)} Mb/s`,
+    liveTvProgramme: () => ({ now: { title: "Evening news" } }), langName: (code) => code, performance: { now: () => 5000 },
+  });
+  // The producer reads the shared helpers it is served beside.
+  const helpers = ["piName", "piChannels"].map((name) => {
+    const at = stats.indexOf(`\nfunction ${name}(`); return stats.slice(at, stats.indexOf("\n}\n", at) + 3);
+  }).join("\n");
+  const tables = ["PI_VIDEO_CODEC", "PI_AUDIO_CODEC"].map((name) => /`/.test(name) ? "" :
+    stats.slice(stats.indexOf(`\nconst ${name}=`), stats.indexOf(";\n", stats.indexOf(`\nconst ${name}=`)) + 2)).join("\n");
+  vm.runInContext(`${tables}\n${helpers}\nfunction liveTvHasAttachedMedia(){return true;}\n${liveTvPage.slice(start, end)}\nthis.read=liveTvPlaybackInfoReadings;`, context);
+  const readings = context.read();
+  return { readings, model: host.playbackInfoModel(readings) };
+}
+
+test("Live TV with full reception data draws the Live topic from the planned fields", () => {
+  const { readings, model } = liveReadings({ signal: { strength_percent: 92, quality_percent: 88, symbol_quality_percent: 100 } });
+  assert.equal(readings.kind, "L");
+  assert.equal(model.method.word, "Transcode");
+  assert.equal(model.title, "7.1 KQED · Evening news");
+  assert.equal(model.reason, "The broadcast is interlaced.");
+  const live = model.pages.find((p) => p.id === "live");
+  deepEqual(live.groups.map((g) => [g.title, g.rows.map((r) => [r.label, r.value])]), [
+    ["Live edge", [["Behind the live edge", "4.3 s"]]],
+    ["Reception", [["Strength", "92%"], ["Quality", "88%"], ["Symbol quality", "100%"]]],
+  ]);
+  assert.equal(model.topics.find((t) => t.id === "live").line, "4.3 s behind live edge · 88% quality");
+  const availability = model.pages.find((p) => p.id === "diagnostics").groups.find((g) => g.title === "Data availability");
+  assert.ok(!availability.rows.some((r) => /Reception|Signal|Symbol/.test(r.label)));
+  const picture = model.pages.find((p) => p.id === "picture").groups[0].comparison;
+  deepEqual(picture.columns, ["Source", "Planned"]);
+  assert.equal(picture.rows.find((r) => r.id === "codec").sent, "H.264");
+});
+
+test("Live TV with partial reception lists only the missing readings", () => {
+  const { model } = liveReadings({ signal: { quality_percent: 70 } });
+  deepEqual(model.pages.find((p) => p.id === "live").groups.find((g) => g.title === "Reception").rows.map((r) => r.label),
+    ["Quality"]);
+  const rows = model.pages.find((p) => p.id === "diagnostics").groups.find((g) => g.title === "Data availability").rows;
+  deepEqual(rows.filter((r) => /Signal|Symbol/.test(r.label)).map((r) => [r.label, r.value]),
+    [["Signal strength", "Not reported by this tuner"], ["Symbol quality", "Not reported by this tuner"]]);
+});
+
+test("Live TV with no reception data has no Reception group and one availability line", () => {
+  const { model } = liveReadings({ signal: null, sent: false, seekable: false });
+  assert.ok(!model.tabs.includes("live"), "neither the live edge nor reception is reported");
+  const rows = model.pages.find((p) => p.id === "diagnostics").groups.find((g) => g.title === "Data availability").rows;
+  assert.ok(rows.some((r) => r.label === "Reception" && r.value === "This tuner reports no signal data"));
+  assert.ok(rows.some((r) => r.label === "Live edge" && r.value === "Not reported by this player"));
+  assert.ok(rows.some((r) => r.label === "Sent" && r.value === "The server has not described this session"));
+  const html = model.tabs.map((page) => playbackInfo().playbackInfoPanelHtml(model, page, "dock")).join("");
+  assert.doesNotMatch(html, />(Not reported|Unavailable|Not measured)</);
+});
+
+test("the Live TV page has no placeholder readings left", () => {
+  assert.doesNotMatch(liveTvPage, /:"Not reported"|\?"Not reported"|\|\|"Not reported"/);
+  assert.doesNotMatch(liveTvPage, /function liveTvStatsTelemetry\(/);
+  assert.doesNotMatch(PlurxLiveTv.liveTvPictureFieldValues.toString(), /Unavailable"\s*[,}]|"Not measured"/);
+  const values = PlurxLiveTv.liveTvPictureFieldValues(PlurxLiveTv.normalizeLiveTvPictureFacts({
+    delivery: null, presentation: null, channelObservation: null, attachmentCurrent: true, nowSeconds: 0 })).values;
+  assert.ok(Object.values(values).every((value) => value == null));
+});
+
+test("failed health polls age the last sample without claiming completion and clear on recovery", async () => {
+  const p = { sessionId: "active", mediaAttachment: {} };
+  let now = 0, logs = 0, updates = 0;
+  const fail = async () => { throw Error("network"); };
+  const ctx = vm.createContext({
+    PLAYER: p, api: fail, performance: { now: () => now },
+    playbackOwnsAttachedMedia: () => true, observeDiagnosticPlayback() {},
+    playbackFileContextForPlayer: () => ({ source_ref: { kind: "local" } }),
+    statsStreamFormat: () => null, playerToneMapping: () => false,
+    playbackSurfaceGeneration: () => 1, updateStats() { updates++; },
+    raisePlaybackSurface(kind) { assert.equal(kind, "log_only"); logs++; },
+  });
+  for (const [start, end] of [
+    ["const PI_STALE_MS=", "function playbackInfoPlayerKind("],
+    ["function playbackInfoHealthAges(", "function playbackInfoPlayerReadings("],
+    ["async function pollSessionHealth(", "setInterval(()=>{ pollSessionHealth()"],
+  ]) {
+    assert.ok(stats.indexOf(start) >= 0 && stats.indexOf(end) > stats.indexOf(start));
+    vm.runInContext(stats.slice(stats.indexOf(start), stats.indexOf(end)), ctx);
+  }
+  function check(failed, age) {
+    const notices = [];
+    const ages = ctx.playbackInfoHealthAges(p, { delivered: 0, frames: 1 }, notices);
+    deepEqual(notices, failed ? [{ label: "Server status", reason: "The last request failed" }] : []);
+    deepEqual(ages, age ? { delivered: age } : {});
+  }
+  await ctx.pollSessionHealth(true);
+  check(true);
+  assert.equal(updates, 1);
+  const sample = Object.freeze({ id: "active", producer_state: "running" });
+  ctx.api = async () => sample;
+  await ctx.pollSessionHealth(true);
+  check(false);
+  now = 2000;
+  ctx.api = fail;
+  await ctx.pollSessionHealth(true);
+  await ctx.pollSessionHealth(true);
+  assert.equal(p.health, sample);
+  assert.equal(logs, 2);
+  check(true, "2 s ago");
+  ctx.api = async () => sample;
+  await ctx.pollSessionHealth(true);
+  check(false);
+  now += 7000;
+  check(false, "7 s ago");
+  ctx.api = async () => ({ id: "active", producer_state: "complete" });
+  await ctx.pollSessionHealth(true);
+  ctx.api = fail;
+  await ctx.pollSessionHealth(true);
+  check(true);
+  p.mediaAttachment = {};
+  check(false);
+  ctx.api = async () => { p.mediaAttachment = {}; throw Error("retired"); };
+  await ctx.pollSessionHealth(true);
+  check(false);
+});

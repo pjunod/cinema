@@ -1609,6 +1609,25 @@ subtitle-generation-browser-check: # Run subtitle setup and attached playback re
 		ffmpeg -nostdin -v error -f lavfi -i 'color=c=black:s=640x360:r=24:d=120' -f lavfi -i 'anullsrc=r=48000:cl=stereo' -shortest -t 120 -c:a aac -threads 2 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -movflags +faststart "$$fixture_dir/watch.mp4" || { echo 'subtitle browser check could not generate its bounded H.264 fixture' >&2; exit 2; }; \
 		PLAYWRIGHT_MODULE="$$pw_module" WATCH_MEDIA="$$fixture_dir/watch.mp4" "$$pw_node" --test --test-concurrency=1 tests/web/subtitle-generation.browser.cjs tests/web/watch-subtitle-generation.browser.cjs tests/web/subtitle-translation.browser.cjs
 
+# Playback info over real local playback: the keyboard, pointer, strip and
+# docking path (PLAYBACK-INFO-DESIGN.md §9 item 4). The fixture is one bounded
+# file under TMPDIR, rewritten on each run.
+.PHONY: playback-info-browser-check
+playback-info-browser-check: # Run Playback info's keyboard, pointer, strip and docking path in provisioned Chromium
+	@set -eu; \
+		pw_module="$${PLAYWRIGHT_MODULE:-}"; pw_node="$${PLAYWRIGHT_NODE:-}"; \
+		if [ -z "$$pw_module" ]; then \
+			pw_module="$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')" || { echo 'playback info browser check requires provisioned Python Playwright or PLAYWRIGHT_MODULE' >&2; exit 2; }; \
+		fi; \
+		if [ -z "$$pw_node" ]; then \
+			pw_node="$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')" || { echo 'playback info browser check requires provisioned Playwright Node or PLAYWRIGHT_NODE' >&2; exit 2; }; \
+		fi; \
+		[ -x "$$pw_node" ] || { echo 'playback info browser check: PLAYWRIGHT_NODE must name an executable runtime' >&2; exit 2; }; \
+		command -v ffmpeg >/dev/null 2>&1 || { echo 'playback info browser check requires provisioned FFmpeg with the libx264 encoder' >&2; exit 2; }; \
+		fixture="$${TMPDIR:-/tmp}/plurx-playback-info-browser.mp4"; \
+		ffmpeg -nostdin -v error -y -f lavfi -i 'testsrc2=s=1280x720:r=24:d=120' -f lavfi -i 'sine=frequency=440:sample_rate=48000' -shortest -t 120 -c:a aac -b:a 64k -c:v libx264 -preset veryfast -crf 38 -g 48 -pix_fmt yuv420p -movflags +faststart "$$fixture" || { echo 'playback info browser check could not generate its bounded H.264 fixture' >&2; exit 2; }; \
+		PLAYWRIGHT_MODULE="$$pw_module" WATCH_MEDIA="$$fixture" "$$pw_node" --test --test-concurrency=1 tests/web/playback-info-panel.browser.cjs
+
 # Regenerating the golden is a deliberate act that shows up in a git diff, never
 # a side effect of a normal run — a golden that rewrites itself asserts nothing.
 # Run this when you MEANT to change the UI, then read the diff before committing.
@@ -1720,6 +1739,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/dv-provenance-rows.test.js
 	# The HDR10+ metadata row shows the server's two sub-rows, or nothing.
 	@node --test tests/web/hdr10plus-row.test.js
+	# Playback info's page model: applies_to, no placeholder rows, folds, Data availability, sent_stream binding.
+	@node --test tests/web/playback-info-panel.test.js
 	@node --test tests/web/hdr-display-peak.test.js
 	# The HDR display claim follows (dynamic-range: high) after boot (Linux Chrome, monitor moves).
 	@node --test tests/web/hdr-display-change.test.js

@@ -3794,15 +3794,17 @@ test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvInputPolicyT
 test_anchor = "tuning and layout changes do not force television fullscreen"
 
 [[fixes]]
-# This regression proves the reviewed presentation keeps unknown picture size
-# distinct from original metadata and retains every diagnostic field. Native
-# layout/focus evidence is compilation plus the fixture captures, not unit coverage.
+# This regression proves the page model keeps unknown picture size distinct
+# from original metadata: without the server's description the Sent column is
+# absent and no player value stands in for it, and every diagnostic field a
+# session offers stays reachable exactly once. Native layout/focus evidence is
+# compilation plus the fixture captures, not unit coverage.
 id = "clients.playback-info-picture-provenance"
 commits = ["104c8d0c", "daf9e789"]
 source = "crates/plurxd/src/web/player/stats.js"
-source_anchor = "function playbackInfoOverview("
-test = "tests/web/player-dom.test.js"
-test_anchor = "const missingPicture = info.playbackInfoOverview({"
+source_anchor = "function playbackInfoComparison("
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "without a description the Sent column is absent: a player value never stands in for it"
 
 [[fixes]]
 # Documentation-only correction: native README claims must agree with release
@@ -8460,7 +8462,7 @@ commits = ["be22abfc847809fb017b1ce3744c3cee474f6d6a"]
 source = "crates/plurxd/src/web/player/stats.js"
 source_anchor = "const stream=statsStreamFormat(p);"
 test = "tests/playback/web-policy.test.js"
-test_anchor = "attached cached output reports its frozen frame and Metal renderer"
+test_anchor = "attached cached output reports its Metal renderer; the Sent column is the server's description only"
 
 [[fixes]]
 # Both mobile counters must exceed current main; the collision fixture also
