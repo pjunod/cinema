@@ -192,7 +192,11 @@ function playbackInfoComparison(kind,source,sent,language){
       ["codec","Codec",src.codec,sentVideo.codec],["bitrate","Bitrate",src.bitrate,sentVideo.bitrate],
       ["frame_rate","Frame rate",src.frameRate,sentVideo.frameRate],["container","Container",src.container,sentVideo.container]])
   };
-  const sa=src.audio||{},acopy=!!audio&&audio.action==="copy";
+  // A copy is the track sent unchanged, unless it names another codec: the
+  // server copies a companion of the same program (the AC-3 an HDMV TrueHD
+  // stream interleaves), and that is what is sent.
+  const sa=src.audio||{};
+  const acopy=!!audio&&audio.action==="copy"&&(!audio.codec||piName(PI_AUDIO_CODEC,audio.codec)===sa.codec);
   const apair=pair&&!!audio&&!acopy;
   const audioRows=[["codec","Codec",sa.codec,apair&&audio.codec?piName(PI_AUDIO_CODEC,audio.codec):null],
     ["channels","Channels",sa.channels,apair?piChannels(audio.channels):null],
@@ -365,7 +369,9 @@ function playbackInfoModel(r){
   }
   if(pageIds.includes("audio")){
     const language=comparison.sentLanguage;
-    const audioLine=join([language,comparison.sentAudio]);
+    // The readings' delivered audio carries the fallbacks a description
+    // lacks (the start response, the loaded rendition); never the source.
+    const audioLine=join([language,has("delivered_audio")?piValueText(values.delivered_audio):comparison.sentAudio]);
     topics.push({id:"audio",title:"Audio",page:"audio",line:audioLine||null,change:comparison.audioChange});
   }
   if(has("subtitles")) topics.push({id:"subtitles",title:"Subtitles",page:pageIds.includes("audio")?"audio":null,
@@ -1150,6 +1156,44 @@ function playbackInfoPlayingRendition(p){
   const match=typeof url==="string"?url.match(/\/hls\/[^/?#]+\/video\/([0-9a-f]{64})\/index\.m3u8/):null;
   return match?match[1]:null;
 }
+// The audio codec an HLS playlist declares (RFC 6381), by family.
+function piRenditionCodec(codecs){
+  if(typeof codecs!=="string") return null;
+  const code=codecs.split(",").map(c=>c.trim().toLowerCase()).find(c=>/^(mp4a|ac-3|ec-3|opus|flac|alac)/.test(c));
+  return !code?null:code==="mp4a.40.34"?"MP3":code.startsWith("mp4a")?"AAC":code==="ac-3"?"AC-3":code==="ec-3"?"E-AC-3"
+    :piName(PI_AUDIO_CODEC,code);
+}
+// The audio this session delivers, best evidence first:
+// 1. the server's description of what it sends (the source track only where
+//    the source is what is sent: direct play, or a copy);
+// 2. the start response's delivery, while this session plays the track it
+//    was started for (a split session's soundtrack switch leaves it behind);
+// 3. the rendition the player loaded, as its playlist declares it.
+// Without any of them there is no reading: the source track never stands in.
+function playbackInfoDeliveredAudio(p,sentAudio){
+  if(sentAudio) return sentAudio;
+  const action=p.deliveredAudio&&p.deliveredAudio.action,bound=p.deliveredAudioFor;
+  const track=p.audio&&p.audio[p.curAudio];
+  if(action&&(action.kind==="copy"||action.kind==="encode")&&bound&&p.sessionId&&bound.session===p.sessionId
+    &&track&&bound.track===track.index){
+    const text=[piName(PI_AUDIO_CODEC,action.codec),piChannels(action.channels)].filter(Boolean).join(" ");
+    if(text) return text;
+  }
+  const hls=p.hls;
+  if(!hls) return null;
+  const tracks=Array.isArray(hls.audioTracks)?hls.audioTracks:[];
+  const rendition=tracks.length?(p.selectedAudioRendition
+    ?tracks.find(t=>t&&t.attrs&&t.attrs["STABLE-RENDITION-ID"]===p.selectedAudioRendition):tracks[hls.audioTrack]):null;
+  if(rendition){
+    const declared=rendition.attrs&&rendition.attrs.CHANNELS;
+    // "16/JOC" counts objects, not channels.
+    const channels=typeof declared==="string"&&/^\d+$/.test(declared)?piChannels(Number(declared)):null;
+    return [piRenditionCodec(rendition.audioCodec||(rendition.attrs&&rendition.attrs.CODECS)),channels].filter(Boolean).join(" ")||null;
+  }
+  const levels=Array.isArray(hls.levels)?hls.levels:[];
+  const level=levels[hls.currentLevel>=0?hls.currentLevel:hls.loadLevel];
+  return level?piRenditionCodec(level.audioCodec):null;
+}
 function playbackInfoPlayerReadings(){
   const p=/** @type {Player} */(PLAYER);
   if(!p) return null;
@@ -1177,7 +1221,7 @@ function playbackInfoPlayerReadings(){
   };
   const comparison=playbackInfoComparison(kind,source,sent,langName);
   values.method=playbackInfoMethod(kind).word;
-  values.delivered_audio=comparison.sentAudio;
+  values.delivered_audio=playbackInfoDeliveredAudio(p,comparison.sentAudio);
   values.status=playbackInfoServerJob(p,h);
   const notes={};
   for(const id of Object.keys(values)) if(id.endsWith("_note")){ if(values[id]) notes[id.slice(0,-5)]=values[id]; delete values[id]; }

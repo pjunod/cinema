@@ -484,6 +484,63 @@ test("a seek before the first frame does not leave the header at Starting", () =
   assert.ok(!availability(cold).some(([label]) => label === "Started in"));
 });
 
+test("the Overview audio line and the strip never present the source track as what is sent", () => {
+  // A TrueHD 7.1 file transcoded to AAC stereo. Without sent audio in the
+  // description, the start response's delivery for the playing track comes
+  // next, then the rendition the player loaded; otherwise there is no reading.
+  const play = (extra) => {
+    const p = { method: "transcode", sessionId: "s-1", ttffMs: 700, presentationAdvancedAt: 9000, source: {}, reasons: [],
+      audio: [{ index: 1, codec: "truehd", channels: 8, language: "eng" }, { index: 2, codec: "ac3", channels: 6, language: "fra" }],
+      curAudio: 0, ...extra };
+    const readings = playerReadings(p, { readyState: 4, currentTime: 60, paused: false, ended: false });
+    const model = pi.playbackInfoModel(readings);
+    return { line: model.topics.find((topic) => topic.id === "audio").line,
+      strip: (model.strip.find((item) => item.id === "audio") || {}).text ?? null };
+  };
+  const encode = { action: { kind: "encode", codec: "aac", channels: 2, bitrate_kbps: 160, sample_rate: 48000 }, reason: "client cannot decode TrueHD" };
+  const tracks = [{ attrs: { "STABLE-RENDITION-ID": "r-eng", CHANNELS: "2" }, audioCodec: "mp4a.40.2" },
+    { attrs: { "STABLE-RENDITION-ID": "r-fra", CHANNELS: "6" }, audioCodec: "ac-3" }];
+  const never = (got, label) => {
+    assert.doesNotMatch(String(got.line), /TrueHD|7\.1/, `${label}: Overview`);
+    assert.doesNotMatch(String(got.strip), /TrueHD|7\.1/, `${label}: strip`);
+  };
+
+  // Older server or before the first status: no description, no start delivery.
+  const bare = play({});
+  never(bare, "no description");
+  assert.equal(bare.strip, null, "no reading, so no strip item");
+  assert.equal(bare.line, "eng");
+
+  // The start response's delivery, for the track it was started for.
+  const started = play({ deliveredAudio: encode, deliveredAudioFor: { session: "s-1", track: 1 } });
+  assert.equal(started.line, "eng · AAC 2.0");
+  assert.equal(started.strip, "AAC 2.0");
+  // ...and not for another session's start.
+  never(play({ deliveredAudio: encode, deliveredAudioFor: { session: "s-0", track: 1 } }), "another session");
+
+  // The rolling arm with no sent_stream: the rendition the player loaded.
+  const rolling = play({ hls: { audioTracks: tracks, audioTrack: 0, levels: [] }, selectedAudioRendition: "r-eng" });
+  assert.equal(rolling.strip, "AAC 2.0");
+  // A muxed level declares the codec only.
+  assert.equal(play({ hls: { audioTracks: [], levels: [{ audioCodec: "mp4a.40.2" }], currentLevel: 0 } }).strip, "AAC");
+
+  // A split session after a soundtrack switch: the start delivery describes
+  // the first track and the description drops audio for another index, so
+  // the loaded rendition of the new track is what is drawn.
+  const switched = play({ curAudio: 1, deliveredAudio: encode, deliveredAudioFor: { session: "s-1", track: 1 },
+    hls: { audioTracks: tracks, audioTrack: 1, levels: [] }, selectedAudioRendition: "r-fra",
+    health: { sent_stream: { session_id: "s-1", packaging: { value: "hls", basis: "sampled" },
+      audio: { index: { value: 1, basis: "sampled" }, action: { value: "encode", basis: "sampled" },
+        codec: { value: "aac", basis: "sampled" }, channels: { value: 2, basis: "sampled" } } } } });
+  assert.equal(switched.strip, "AC-3 5.1");
+  assert.doesNotMatch(String(switched.line), /AAC/, "the first track's delivery is not the new track's");
+
+  // A copy of a companion stream draws the companion, not the source codec.
+  const companion = pi.playbackInfoComparison("R", { audio: { codec: "TrueHD", channels: "7.1" } },
+    { packaging: "hls", video: null, audio: { action: "copy", codec: "ac3", channels: 6 }, basis: "sampled", audioBasis: "sampled" });
+  assert.equal(companion.sentAudio, "AC-3 5.1");
+});
+
 test("direct play lists the network readings it cannot measure", () => {
   const readings = playerReadings({ method: "direct_play", fileId: 7, ttffMs: 800, source: {} },
     { readyState: 4, currentTime: 5, paused: false, ended: false }, { telemetry: { started_in: "0.8 s" } });
@@ -566,6 +623,12 @@ test("a re-opened session or remux never draws the previous producer's sample", 
   assert.equal(p.health, null);
   assert.equal(p.healthObservedAt, null);
   assert.equal(p.healthPollFailed, undefined);
+  assert.equal(p.deliveredAudioFor, null, "no delivery reported, nothing bound");
+  // A start delivery is bound to the session and the track it was started for.
+  Object.assign(p, { audio: [{ index: 1 }, { index: 2 }], curAudio: 1 });
+  ctx.attach({}, p, { session_id: "s-3", playlist_url: "/hls/s-3/master.m3u8", vod: true,
+    delivered_audio: { action: { kind: "encode", codec: "aac", channels: 2 }, reason: "" } }, 0);
+  assert.deepEqual({ ...p.deliveredAudioFor }, { session: "s-3", track: 2 });
   // A progressive seek or audio switch mints a new remux.
   Object.assign(p, { health: old, healthObservedAt: 5 });
   ctx.remux({}, 1, 30);
