@@ -2861,3 +2861,17 @@ to = "crates/plurxd-http/src/transcoder_optimization/fixtures/prepare.sh"
 [[moves]]
 from = "crates/plurxd/src/vod/marker_dispatch.rs"
 to = "crates/plurxd-media-core/src/vod/marker_dispatch.rs"
+
+# The Plex source connector (effort/plex-source) moved with the crate split when
+# it merged #2443; the moves happened inside that merge, so detection misses them.
+[[moves]]
+from = "crates/plurxd/src/plex_source/"
+to = "crates/plurxd-http/src/plex_source/"
+
+[[moves]]
+from = "crates/plurxd/src/plex_account.rs"
+to = "crates/plurxd-app/src/plex_account.rs"
+
+[[moves]]
+from = "crates/plurxd/src/http/plex_account.rs"
+to = "crates/plurxd-http/src/http/plex_account.rs"
