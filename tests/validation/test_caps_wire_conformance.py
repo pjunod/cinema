@@ -58,34 +58,6 @@ def read(path: pathlib.Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def strip_js_line_comments(source: str) -> tuple[str, str]:
-    """Split JavaScript into (code, comments) on `//` line comments.
-
-    Deliberately crude — it is not a parser and does not need to be. It skips a
-    `//` that follows a colon so a `https://` in a string is not mistaken for a
-    comment, which is the only false positive this file has ever had to care
-    about. It is used to ask one question: does the web player *mention* the
-    field in prose while *not* emitting it as a key. Both halves of that stay
-    true through reformatting, reordering and renamed neighbours, which a
-    fixed-offset window around a sibling key does not.
-    """
-    code_lines: list[str] = []
-    comment_lines: list[str] = []
-    for line in source.splitlines():
-        cut = None
-        for match in re.finditer(r"//", line):
-            if match.start() > 0 and line[match.start() - 1] == ":":
-                continue
-            cut = match.start()
-            break
-        if cut is None:
-            code_lines.append(line)
-        else:
-            code_lines.append(line[:cut])
-            comment_lines.append(line[cut:])
-    return "\n".join(code_lines), "\n".join(comment_lines)
-
-
 class CapsWireConformance(unittest.TestCase):
     def test_the_server_reads_the_snake_case_name(self) -> None:
         source = read(SERVER)
@@ -184,21 +156,21 @@ class CapsWireConformance(unittest.TestCase):
             "Apple's caps document must claim the protocol by its constant",
         )
 
-    def test_the_web_claims_nothing_and_says_why(self) -> None:
-        code, comments = strip_js_line_comments(read(WEB))
-        self.assertNotIn(
-            FIELD,
-            code,
-            "the web player has no PGS renderer; claiming one would earn it a "
-            "delivery it cannot paint. Delete this assertion the day "
-            "`decode-tiers.js` gains a renderer — not before.",
-        )
+    def test_web_claims_the_wire_protocol_only_with_inline_pgs_support(self) -> None:
+        # A runtime capability must disappear from the wire on unsupported surfaces.
+        source = read(WEB)
+        start = source.index("function capsDocument(")
+        body = source[start:source.index("\n}", start)]
+        code = re.sub(r"//[^\n]*", "", body)
+        self.assertEqual(code.count(FIELD), 1)
         self.assertIn(
-            FIELD,
-            comments,
-            "the absence must be deliberate and commented, not an oversight — "
-            f"name {FIELD!r} in a comment saying why it is not claimed",
+            f'&&pgsOverlaySupported()?{{{FIELD}:["{PROTOCOL}"]}}:{{}}',
+            re.sub(r"\s+", "", code),
         )
+        self.assertIn("function pgsOverlaySupported(", source)
+        renderer = read(WEB.parent / "audio-sync.js")
+        self.assertIn("function attachPgsOverlay(", renderer)
+        self.assertIn(f'overlay==="{PROTOCOL}"', renderer)
 
 
 if __name__ == "__main__":

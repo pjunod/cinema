@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 TRANSCODE = ROOT / "crates/plurxd/src/transcode.rs"
 CONTROL = ROOT / "crates/plurxd/src/playback_control.rs"
 FLOW_FN = "async fn apply_ahead_window("
+BACKING_FN = "async fn signal_backing_flow("
+DISPATCH = ".signal_backing_flow("
 
 
 # A raw string may hold quotes (`r#"if test "$1""#`) and a char literal may be
@@ -104,6 +106,7 @@ class ProducerFlowAuthorizationTest(unittest.TestCase):
         cls.transcode = module_source(TRANSCODE)
         cls.control = CONTROL.read_text(encoding="utf-8")
         cls.flow = function_body(cls.transcode, FLOW_FN)
+        cls.backing = function_body(cls.transcode, BACKING_FN)
 
     def test_the_flow_evaluator_asks_the_actor_before_it_signals(self) -> None:
         masked = strip_rust(self.flow)
@@ -111,8 +114,8 @@ class ProducerFlowAuthorizationTest(unittest.TestCase):
         self.assertNotEqual(
             request, -1, f"{FLOW_FN} must ask the actor for authorization"
         )
-        signal = masked.find(".signal(")
-        self.assertNotEqual(signal, -1, f"{FLOW_FN} must still be the caller that signals")
+        signal = masked.find(DISPATCH)
+        self.assertNotEqual(signal, -1, f"{FLOW_FN} must still dispatch the authorized signal")
         self.assertLess(
             request,
             signal,
@@ -124,8 +127,8 @@ class ProducerFlowAuthorizationTest(unittest.TestCase):
     def test_every_non_issue_outcome_returns_without_signalling(self) -> None:
         masked = strip_rust(self.flow)
         request = masked.index("request_producer_flow_before(")
-        signal = masked.index(".signal(")
-        between = self.flow[request:signal]
+        signal = masked.index(DISPATCH)
+        between = masked[request:signal]
         for outcome in ("Coalesced", "Settled", "Rejected"):
             with self.subTest(outcome=outcome):
                 self.assertIn(
@@ -149,40 +152,25 @@ class ProducerFlowAuthorizationTest(unittest.TestCase):
             "every later desire coalesces behind a signal that no longer exists",
         )
 
-    def test_the_actor_is_the_only_thing_that_authorizes_a_signal(self) -> None:
-        """Only the flow evaluator may reach the producer signal.
+    def test_deferred_refill_releases_the_unsent_resume_claim(self) -> None:
+        flow = strip_rust(self.flow)
+        self.assertRegex(
+            flow[flow.index(DISPATCH):],
+            r"BackingFlow::RefillDeferred\s*\|\s*BackingFlow::NotSignalled\s*=>\s*\{"
+            r"\s*let _ = session\s*\.control\s*\.settle_producer_flow_signal_before\(",
+        )
 
-        A second call site would be a second decider, which is the whole
-        defect. `AttemptChild::signal` is the supervisor's own method and is
-        exempt; every other use has to be this one.
-        """
+    def test_the_actor_is_the_only_thing_that_authorizes_a_signal(self) -> None:
+        # module_source omits split test children. Count both edges across the
+        # entire module, including production code after inline test modules.
         masked = strip_rust(self.transcode)
-        # `.signal(` with an argument SENDS one. `status.signal()` with none
-        # READS which signal killed a process — a different method on a
-        # different type, and not a decider.
-        callers = [m.start() for m in re.finditer(r"\.signal\(\s*[^)\s]", masked)]
-        self.assertGreaterEqual(len(callers), 1, "the signal call site vanished")
-        flow_start = self.transcode.index(FLOW_FN)
-        flow_end = flow_start + len(self.flow)
-        tests_start = masked.find("mod tests {")
-        for at in callers:
-            if flow_start <= at <= flow_end:
-                continue
-            if tests_start != -1 and at > tests_start:
-                continue
-            line = self.transcode.count("\n", 0, at) + 1
-            line_start = self.transcode.rfind("\n", 0, at) + 1
-            line_end = self.transcode.find("\n", at)
-            context = self.transcode[max(0, at - 400) : at]
-            # The supervisor's own dispatch owns the PID and is the thing the
-            # actor authorizes; it is not a competing decider.
-            if "AttemptChildCommand::Signal" in context or "fn signal" in context:
-                continue
-            self.fail(
-                f"transcode.rs:{line} signals a producer outside the "
-                f"authorized flow path: "
-                f"{self.transcode[line_start:line_end].strip()!r}"
-            )
+        dispatch = r"\.\s*signal_backing_flow\s*\("
+        # status.signal() reads an exit status and sends nothing.
+        signal = r"\.\s*signal\s*\(\s*[^)\s]"
+        for pattern, owner in ((dispatch, self.flow), (signal, self.backing)):
+            with self.subTest(edge=pattern):
+                self.assertEqual(len(re.findall(pattern, masked)), 1)
+                self.assertEqual(len(re.findall(pattern, strip_rust(owner))), 1)
 
     def test_the_authorization_reply_is_the_only_licence(self) -> None:
         """The actor must not hand out a second licence while one is out."""

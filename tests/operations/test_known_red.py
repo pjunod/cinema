@@ -265,11 +265,32 @@ class KnownRedContractTest(unittest.TestCase):
             },
             adaptive_environment_reasons,
         )
+        # These tests run normally on Linux. A blanket ignore, a renamed
+        # test or a different platform condition must fail the inventory.
+        source = "crates/plurxd/src/copyrange/local_tests.rs"
+        prefix = f"{source}::copyrange::local::tests::engine::"
+        linux_ranges = {prefix + name for name in (
+            "a_local_range_charges_the_source_as_a_rolling_local_session_does",
+            "a_local_range_reads_its_census_and_primary_under_one_custody",
+            "a_dropped_local_range_releases_its_custody_and_leaves_its_files",
+            "a_rolling_session_serves_and_retires_its_local_range",
+            "a_local_range_runs_under_its_own_request_and_settles_to_nothing",
+        )}
+        range_tests = [item for item in ignored if item.identity in linux_ranges]
+        self.assertCountEqual([item.identity for item in range_tests], linux_ranges)
+        lines = (ROOT / source).read_text(encoding="utf-8").splitlines()
+        for item in range_tests:
+            self.assertEqual(item.reason, "requires the Linux FFmpeg fixture")
+            self.assertEqual(
+                lines[item.line - 1].strip(),
+                '#[cfg_attr(not(target_os = "linux"), ignore = "requires the Linux FFmpeg fixture")]',
+            )
         admitted_identities = (
             {capture_identity, public_wire_identity}
             | fixture_ids
             | desktop_harness_reasons.keys()
             | adaptive_environment_reasons.keys()
+            | linux_ranges
         )
         # Main's native FFmpeg/libvmaf qualification remains independently
         # admitted; keep it in addition to effort's two acquisition identities.
