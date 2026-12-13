@@ -636,7 +636,14 @@ async fn prepare_fragment_index_on_voter(
         .send()
         .await
         .expect("request analysis on the playback voter");
-    assert_eq!(request.status(), StatusCode::ACCEPTED);
+    let status = request.status();
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "fragment-index request on the playback voter returned {status}: {}\n{}",
+        request.text().await.unwrap_or_default(),
+        daemon.diagnostics(),
+    );
     let request = request
         .json::<Value>()
         .await
@@ -909,12 +916,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     a_http.release();
     a_raft.release();
     a_api.release();
-    let mut node_a = Daemon::spawn_with_scheduler(
-        &a_config,
-        root.path().join("node-a.log"),
-        "plurx-node-a",
-        SchedulerCadence::Accelerated,
-    );
+    let mut node_a = Daemon::spawn(&a_config, root.path().join("node-a.log"), "plurx-node-a");
     wait_ready(&client, &mut node_a, a_http_port).await;
     let a_base = format!("http://127.0.0.1:{a_http_port}");
     let setup = client
@@ -972,12 +974,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     b_http.release();
     b_raft.release();
     b_api.release();
-    let mut node_b = Daemon::spawn_with_scheduler(
-        &b_config,
-        root.path().join("node-b.log"),
-        "plurx-node-b",
-        SchedulerCadence::Accelerated,
-    );
+    let mut node_b = Daemon::spawn(&b_config, root.path().join("node-b.log"), "plurx-node-b");
     wait_ready(&client, &mut node_b, b_http_port).await;
     let roster = wait_for_voters(&client, &mut node_a, &a_base, &token, 2).await;
     let local_node = roster["local_node_id"].as_str().expect("local node id");
@@ -1043,10 +1040,9 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     // analysis history.
     wait_for_remote_file(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
 
-    // VOD deliberately refuses to start until this prerequisite is durable.
-    // The indexing lease is cluster-wide, so the journal can show either
-    // voter's publication to node B.
-    wait_for_fragment_index(&client, &mut node_b, &b_base, &token, file_id).await;
+    // This test measures Activity delivery. Request the durable index directly
+    // on the voter that will serve playback.
+    prepare_fragment_index_on_voter(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
 
     // The joined voter has proved its replicated file row and index, but its
     // short-lived serving fence may still be refreshing after quorum startup.
@@ -1091,7 +1087,15 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .send()
         .await
         .expect("start node B direct play");
-    assert_eq!(direct.status(), StatusCode::PARTIAL_CONTENT);
+    let status = direct.status();
+    assert_eq!(
+        status,
+        StatusCode::PARTIAL_CONTENT,
+        "node B direct Range request returned {status}: {}\nnode A log:\n{}\nnode B log:\n{}",
+        direct.text().await.unwrap_or_default(),
+        node_a.diagnostics(),
+        node_b.diagnostics(),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let healthy = loop {
@@ -2888,12 +2892,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     a_http.release();
     a_raft.release();
     a_api.release();
-    let mut node_a = Daemon::spawn_with_scheduler(
-        &a_config,
-        root.path().join("node-a.log"),
-        "plurx-node-a",
-        SchedulerCadence::Accelerated,
-    );
+    let mut node_a = Daemon::spawn(&a_config, root.path().join("node-a.log"), "plurx-node-a");
     wait_ready(&client, &mut node_a, a_http_port).await;
     let a_base = format!("http://127.0.0.1:{a_http_port}");
     let setup = client
@@ -2950,12 +2949,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     b_http.release();
     b_raft.release();
     b_api.release();
-    let mut node_b = Daemon::spawn_with_scheduler(
-        &b_config,
-        root.path().join("node-b.log"),
-        "plurx-node-b",
-        SchedulerCadence::Accelerated,
-    );
+    let mut node_b = Daemon::spawn(&b_config, root.path().join("node-b.log"), "plurx-node-b");
     wait_ready(&client, &mut node_b, b_http_port).await;
     wait_for_voters(&client, &mut node_a, &a_base, &token, 2).await;
     let b_base = format!("http://127.0.0.1:{b_http_port}");
