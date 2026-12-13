@@ -164,7 +164,7 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # their existing 8 MiB test stack.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
- '.github/workflows/rust-units.yml': '7b92b69c2e9171dfce8a10632b3a5f7dc8f145243fa00211856fd8735abfad96',
+ '.github/workflows/rust-units.yml': 'd912e21dc60897884dbdf36ae3dc2c45783a5fd05a61fc8c18f860414e167a22',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/rust_units.py': '467ea5994b2bb173b7c30090662bcd1c8b00be0162929aa554a55bb57f753e7b'}

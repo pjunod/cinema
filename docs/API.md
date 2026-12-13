@@ -2038,7 +2038,13 @@ qualification; the design is
   display's `presentation_target` (`DisplayCaps`) and `audio_sinks`
   (`DeviceCaps`; at most 16 entries), in
   `crates/plurx-core/src/playback/caps.rs`. A presentation target describes
-  the display; it grants no codec capability.
+  the display; it grants no codec capability. Under `audio_sink_version: 2`
+  each sink's `evidence` may state `decode_max_channels` (1–16, only with
+  `decode` or `offload`): the most channels the client's own decoder takes
+  for that codec. `max_channels` stays the output route's channel count. The
+  server encodes for a decoding client up to its decode ceiling and leaves
+  the fold to the client; without the field an encode stops at `max_channels`
+  and a copy has no ceiling.
 - **Decision and session responses.** `DecisionResponse`
   (`crates/plurxd/src/http/stream.rs`) and the session-create `StartResponse`
   (`crates/plurxd/src/http/hls/session_guard.rs`) may carry
