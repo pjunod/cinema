@@ -283,6 +283,12 @@ RUN --mount=from=linux-dolby-package,target=/tmp/linux-dolby-package,ro \
         --root /usr/lib/jellyfin-ffmpeg --output /tmp/linux-dolby-package \
     && rm /usr/local/libexec/build-linux-dolby-ffmpeg
 
+# Check the installed muxer on the wire before copying it into the runtime.
+RUN --mount=type=bind,source=tests/operations/test_linux_dolby_source.py,target=/audit/tests/operations/test_linux_dolby_source.py,ro \
+    --mount=type=bind,source=crates/plurx-core/tests/fixtures/dv-synthetic/SYNTHETIC-cm4plus-p81.mp4,target=/audit/crates/plurx-core/tests/fixtures/dv-synthetic/SYNTHETIC-cm4plus-p81.mp4,ro \
+    PLURX_TEST_MANAGED_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg \
+    python3 -B /audit/tests/operations/test_linux_dolby_source.py LinuxDolbySourceCase.test_dovi_feature_flags_survive_managed_copy
+
 FROM runtime-assets AS runtime-assets-dolby-amd64
 USER root
 RUN rm -rf /usr/lib/jellyfin-ffmpeg/lib
