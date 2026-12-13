@@ -741,7 +741,7 @@ Session kinds: **D** Direct play: the file is sent as stored. **R** Direct strea
 | `Source bitrate` | – | ✓ | ✓ | ✓ | bitrate | grid | all | Picture | all |  |
 | `Container` | – | ✓ | ✓ | ✓ | text | grid | all | Picture | all |  |
 | `Source audio track` | – | ✓ | ✓ | ✓ | list | notes | all | Audio and subtitles | all | Repeats on: overview. codec · channels · language, "+N tracks" when more exist. |
-| `File` | – | – | – | ✓ | text | notes | all | Diagnostics / Session | D R T C O |  |
+| `File` | – | – | – | ✓ | text | notes | android | Diagnostics / Session | D R T C | The library file's name, from the title's file list. Only the Android player has it: no playback response carries a file name, the web reads none, and a playback URL is not a file name. A Live TV channel has no file, and no offline player reads one for a downloaded copy. |
 | `AV offset` | – | – | – | ✓ | millis | grid | all | Diagnostics / Player | all | Applied offset; the container-declared value follows in parentheses when it differs. |
 
 **NOW DECODING**

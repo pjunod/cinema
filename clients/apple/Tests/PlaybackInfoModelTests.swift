@@ -46,6 +46,14 @@ final class PlaybackInfoModelTests: XCTestCase {
         }
     }
 
+    /// No playback response carries a file name and a playback URL is not
+    /// one, so the File row is offered on no session kind here.
+    func testFileRowIsNotOfferedOnApple() {
+        for kind in PlaybackSessionKind.allCases {
+            XCTAssertFalse(PlaybackInfoModel.offered(kind).contains { $0.id == "source_file" }, "\(kind)")
+        }
+    }
+
     func testNoRowWithoutAValueAndNoPlaceholderWords() {
         for kind in PlaybackSessionKind.allCases {
             let document = PlaybackInfoModel.build(snapshot(kind, readings: []))
