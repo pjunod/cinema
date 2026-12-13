@@ -349,7 +349,11 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
             # a stop clears it, like `playbackEnhancement`.
             "hdr10PlusRows",
             "isChangingStream", "isPlaying", "isVOD",
-            "knownDurationMs", "lastTTFFMs", "pgsOverlayStatus", "pgsOverlayWindow",
+            "knownDurationMs", "lastTTFFMs",
+            # The info panel reads session-scoped measurements and their age.
+            # This sample cannot present a playback fault or trigger recovery.
+            "panelStatusPoll",
+            "pgsOverlayStatus", "pgsOverlayWindow",
             "playbackControlSummary",
             # Not a surface: the server's FEL / RPU / DYN enhancement answer
             # behind the media-fact pills. No fault prose; a stop clears it.

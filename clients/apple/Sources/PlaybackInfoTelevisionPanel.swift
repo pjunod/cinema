@@ -184,7 +184,7 @@ struct PlaybackInfoTelevisionPanel: View {
                     .accessibilityLabel(group.title ?? navigation.page.label)
             }
         }
-        .onMoveCommand { direction in move(direction, screens: screens) }
+        .playbackInfoDirections { direction in move(direction, screens: screens) }
         .onAppear { focusFirst(of: visible, preferring: navigation.group) }
         .onChange(of: navigation.page) { _, _ in
             screen = 0
@@ -199,7 +199,7 @@ struct PlaybackInfoTelevisionPanel: View {
         Task { @MainActor in await Task.yield(); focusedGroup = target }
     }
 
-    private func move(_ direction: MoveCommandDirection, screens: [[PlaybackInfoGroup]]) {
+    private func move(_ direction: PlayerContractInput, screens: [[PlaybackInfoGroup]]) {
         let index = max(0, min(screen, screens.count - 1))
         let visible = screens[index]
         let position = visible.firstIndex { $0.id == focusedGroup } ?? 0
@@ -223,7 +223,7 @@ struct PlaybackInfoTelevisionPanel: View {
                 screen = index - 1
                 setFocus(screens[index - 1].last?.id)
             }
-        @unknown default:
+        default:
             break
         }
     }
