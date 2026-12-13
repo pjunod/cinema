@@ -2281,13 +2281,13 @@ impl AttemptRestrictions {
 pub enum VideoSampleEnvelope {
     EncoderDefault,
     ContinuousAvcHigh50,
-    AvcConstrainedBaseline40,
+    AvcConstrainedBaseline,
 }
 
 impl VideoSampleEnvelope {
     pub(super) fn avc_output_profile(self) -> Option<&'static str> {
         match self {
-            Self::AvcConstrainedBaseline40 => Some("constrainedbaseline"),
+            Self::AvcConstrainedBaseline => Some("constrainedbaseline"),
             Self::ContinuousAvcHigh50 => Some("high"),
             Self::EncoderDefault => None,
         }
@@ -3282,8 +3282,8 @@ impl ResolvedTranscode {
                     b"continuous-avc-high50-bt709-colr-v4",
                 );
             }
-            VideoSampleEnvelope::AvcConstrainedBaseline40 => {
-                feed("video_sample_envelope", b"avc-constrained-baseline40-v1");
+            VideoSampleEnvelope::AvcConstrainedBaseline => {
+                feed("video_sample_envelope", b"avc-constrained-baseline-v1");
             }
         }
 
@@ -4059,7 +4059,7 @@ pub fn resolve_transcode(
             return Err(PlanError::IncompatibleRenderer);
         }
     }
-    if options.video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline40 {
+    if options.video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline {
         validate_constrained_baseline(request, facts, effective_geometry, deinterlace)?;
     }
     if options.video_sample_envelope == VideoSampleEnvelope::ContinuousAvcHigh50 {

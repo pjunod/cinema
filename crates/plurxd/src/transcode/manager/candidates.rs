@@ -2328,7 +2328,7 @@ impl TranscodeManager {
 
     pub(in crate::transcode) fn apply_constrained_baseline_options(options: &mut TranscodeOptions) {
         options.normalized_geometry = true;
-        options.video_sample_envelope = transcode::VideoSampleEnvelope::AvcConstrainedBaseline40;
+        options.video_sample_envelope = transcode::VideoSampleEnvelope::AvcConstrainedBaseline;
         options.auto_quality_rate_profile = None;
         options.effective_rate_control = transcode::EffectiveRateControl::Vbr;
     }

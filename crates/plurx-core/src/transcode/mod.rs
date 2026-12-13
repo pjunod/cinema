@@ -2313,9 +2313,12 @@ fn hls_args_inner(
     }
 
     if plan.is_some_and(|plan| {
-        plan.options().video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline40
+        plan.options().video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline
     }) {
-        args.extend(["-profile:v", "baseline", "-level:v", "4.0", "-bf", "0"].map(str::to_owned));
+        // Allow libx264 to signal the level this rendition actually needs.
+        // The planner bounds the top of the ladder at Level 4.0; a smaller
+        // rendition must still work for a decoder below that level.
+        args.extend(["-profile:v", "baseline", "-bf", "0"].map(str::to_owned));
     }
 
     if plan

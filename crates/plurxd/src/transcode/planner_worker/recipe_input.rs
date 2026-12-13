@@ -271,7 +271,7 @@ impl<'a> WireOptions<'a> {
         Ok(Self {
             rate_profile: options.auto_quality_rate_profile.is_some(),
             constrained_baseline: options.video_sample_envelope
-                == VideoSampleEnvelope::AvcConstrainedBaseline40,
+                == VideoSampleEnvelope::AvcConstrainedBaseline,
             normalized_geometry: options.normalized_geometry,
             target_height: options.target_height,
             video_bitrate_kbps: options.video_bitrate_kbps,
@@ -299,7 +299,7 @@ impl<'a> WireOptions<'a> {
     fn into_options(self) -> TranscodeOptions {
         TranscodeOptions {
             video_sample_envelope: if self.constrained_baseline {
-                VideoSampleEnvelope::AvcConstrainedBaseline40
+                VideoSampleEnvelope::AvcConstrainedBaseline
             } else {
                 VideoSampleEnvelope::EncoderDefault
             },
@@ -376,7 +376,7 @@ pub(in crate::transcode) fn encode(
                     normalized_geometry: candidate.normalized_geometry,
                     rate_profile: candidate.profile.is_some()
                         && options.video_sample_envelope
-                            != VideoSampleEnvelope::AvcConstrainedBaseline40,
+                            != VideoSampleEnvelope::AvcConstrainedBaseline,
                     processed_dv: candidate.selected_candidate.processed_dv,
                 }),
         },
@@ -565,7 +565,7 @@ mod tests {
             options
         );
         let constrained = TranscodeOptions {
-            video_sample_envelope: VideoSampleEnvelope::AvcConstrainedBaseline40,
+            video_sample_envelope: VideoSampleEnvelope::AvcConstrainedBaseline,
             effective_rate_control: EffectiveRateControl::Vbr,
             normalized_geometry: true,
             ..options

@@ -303,8 +303,7 @@ impl TranscodeManager {
             options,
         )?;
         if let Some(candidate) = intent.candidate.as_ref().filter(|_| {
-            options.video_sample_envelope
-                != transcode::VideoSampleEnvelope::AvcConstrainedBaseline40
+            options.video_sample_envelope != transcode::VideoSampleEnvelope::AvcConstrainedBaseline
         }) {
             options.normalized_geometry = candidate.normalized;
             if let Some(profile) = candidate.profile {

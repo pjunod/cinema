@@ -2076,7 +2076,7 @@ pub fn vod_pipe_args_with_source_clock(
         args.extend(["-tag:v".to_owned(), VOD_HEVC_SAMPLE_ENTRY.to_owned()]);
     }
     let reorder = reorder
-        && media.video_sample_envelope != super::VideoSampleEnvelope::AvcConstrainedBaseline40
+        && media.video_sample_envelope != super::VideoSampleEnvelope::AvcConstrainedBaseline
         && args
             .windows(2)
             .any(|pair| pair[0] == "-c:v" && pair[1] == "libx264");
@@ -3458,7 +3458,7 @@ mod tests {
         )
         .expect("decoder facts");
         let mut options = ordinary.options().clone();
-        options.video_sample_envelope = VideoSampleEnvelope::AvcConstrainedBaseline40;
+        options.video_sample_envelope = VideoSampleEnvelope::AvcConstrainedBaseline;
         let policy = DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, None);
         let plan = resolve_transcode(
             &TranscodeRequest::new(Encoder::Software, options).with_normalized_geometry(),
@@ -3490,9 +3490,16 @@ mod tests {
         let Some(Unit::Init(init)) = reader.next_unit().expect("parse emitted init") else {
             panic!("production output must begin with init");
         };
-        assert_eq!(
-            avc_rfc6381_codec(&init).expect("AVC codec").as_deref(),
-            Some("avc1.42c028")
+        let codec = avc_rfc6381_codec(&init)
+            .expect("AVC codec")
+            .expect("AVC video");
+        let level = codec
+            .strip_prefix("avc1.42c0")
+            .and_then(|value| u8::from_str_radix(value, 16).ok())
+            .expect("Constrained Baseline with the actual encoded level");
+        assert!(
+            level < 40,
+            "the small rendition should signal a lower level: {codec}"
         );
     }
 

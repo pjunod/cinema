@@ -340,7 +340,7 @@ fn validate_cadence(
 ) -> Result<(), PlanError> {
     let options = &request.options;
     let continuous = options.video_sample_envelope == VideoSampleEnvelope::ContinuousAvcHigh50;
-    if options.video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline40 {
+    if options.video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline {
         return validate_constrained_baseline(request, facts, dimensions, deinterlace);
     }
     if !continuous && request.rate_profile.is_none() {
