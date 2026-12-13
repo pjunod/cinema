@@ -267,7 +267,7 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   The token in it is the same never-stored server token. The sweep and a
   superseding Start's End may use a viewer's token for that **viewer's own**
   session only: the row records the Plex account it played as
-  (`playing_account_uuid`, v166), and a token is fetched for it only while
+  (`playing_account_uuid`, v167), and a token is fetched for it only while
   the viewer's current link is still that account; otherwise no stop is
   sent and the row settles `expired`. This is still the viewer's own
   playback, so the "own requests only" rule below holds.

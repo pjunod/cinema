@@ -14,7 +14,14 @@ function pbTotalSec(){ const v=document.getElementById("video");
   // none: pbTick draws an indeterminate bar and seekTo refuses fraction seeks.
   if(PLAYER&&PLAYER.method&&PLAYER.method!=='direct_play') return 0;
   return (v&&isFinite(v.duration)&&v.duration>0)?((PLAYER&&PLAYER.offset)||0)+v.duration:0; }
-function pbPosSec(){ const v=document.getElementById("video"); if(PLAYER?.mediaAttachment?.nativePositionPending)return ((PLAYER.bookOffset||0)/1000)+(PLAYER.controlPositionHintSec||0); return Math.max(0,((PLAYER&&PLAYER.bookOffset)||0)/1000+((PLAYER&&PLAYER.offset)||0)+((v&&v.currentTime)||0)); }
+function pbPosSec(){
+  const v=document.getElementById("video");
+  const bookOffset=(PLAYER?.bookOffset||0)/1000;
+  const attachment=PLAYER?.mediaAttachment;
+  if(attachment?.naturalEndMs!=null) return bookOffset+attachment.naturalEndMs/1000;
+  if(attachment?.nativePositionPending) return bookOffset+(PLAYER.controlPositionHintSec||0);
+  return Math.max(0,bookOffset+(PLAYER?.offset||0)+(v?.currentTime||0));
+}
 // A stream-changing command issued while a seek is still landing belongs at
 // the seek destination, not at the predecessor element's last observed clock.
 // The committed target is the playback intent; currentTime is only evidence
@@ -338,7 +345,8 @@ function playbackProgressTick(v,p,frameSample=false){
   // measured from.
   if(!frameSample) samplePreparedSwitchFrames(p,v);
   const pending=p.controlSeek;
-  const active=(p.wantsPlayback??!v.paused)&&!v.ended&&!document.hidden
+  const active=p.mediaAttachment?.naturalEndMs==null
+    &&(p.wantsPlayback??!v.paused)&&!v.ended&&!document.hidden
     &&(p.started||pending?.executed);
   if(!active){
     if(frameSample) return;
@@ -587,7 +595,8 @@ function replayEnded(){
   p.wantsPlayback=true;
   PENDING_ATTEMPT_REASON="replay";
   const opening=Promise.resolve(
-    play(p.fileId,p.title||"",0,p.knownDur||p.durMs||0,p.meta,openAttempt));
+    play(p.fileId,p.title||"",0,p.knownDur||p.durMs||0,p.meta,openAttempt,
+      {wantsPlayback:true,freshControl:true}));
   opening.catch(()=>{}).finally(()=>{
     PLAY_OPEN_GATE.finish(openAttempt);
   });
@@ -602,7 +611,7 @@ function replayEnded(){
 function playerWantsPlayback(v){
   const pending=typeof play==='function'&&play.pendingIntent;
   if(pending&&PLAY_OPEN_GATE.current(pending.attempt)) return !!pending.wantsPlayback;
-  if(!v||v.ended) return false;
+  if(!v||v.ended||PLAYER?.mediaAttachment?.naturalEndMs!=null) return false;
   if(PLAYER&&typeof PLAYER.wantsPlayback==="boolean") return PLAYER.wantsPlayback;
   return !v.paused;
 }
@@ -660,7 +669,7 @@ function togglePlay(origin="viewer_control"){
   if(pending&&PLAY_OPEN_GATE.current(pending.attempt)){
     pending.wantsPlayback=!pending.wantsPlayback;
     if(PLAYER){PLAYER.wantsPlayback=pending.wantsPlayback;applyPlaybackTransportIntent(v,PLAYER);}
-  }else if(v.ended) replayEnded();
+  }else if(v.ended||PLAYER?.mediaAttachment?.naturalEndMs!=null) replayEnded();
   else if(PLAYER){
     rememberPlaybackTransportIntent(v,PLAYER);
     PLAYER.wantsPlayback=!PLAYER.wantsPlayback;
@@ -921,7 +930,7 @@ function wirePlayerMedia(v){
   v.addEventListener("waiting",()=>{
     const p=PLAYER;
     if(!playbackOwnsAttachedMedia(p)||document.getElementById("video")!==v
-      ||v.paused||p.wantsPlayback===false) return;
+      ||v.paused||p.wantsPlayback===false||p.mediaAttachment?.naturalEndMs!=null) return;
     const action=PlaybackPolicy.waitingOverlayAction({
       started:p.started, promptUp:playbackSurfacePromptUp()
     });
@@ -965,7 +974,8 @@ function wirePlayerMedia(v){
     const nativePlayer=PLAYER,episode=nativePlayer?.hlsStartup;
     const sourceOwner=episode?.transport==='native'
       ?nativeHlsSourceOwner(v,nativePlayer,episode,episode.native.execution,true):null;
-    if(sourceOwner?!sourceOwner.current():!playbackOwnsAttachedMedia(nativePlayer)) return;
+    if((sourceOwner?!sourceOwner.current():!playbackOwnsAttachedMedia(nativePlayer))
+      ||nativePlayer?.mediaAttachment?.naturalEndMs!=null) return;
     // Detaching the source on purpose (the reset a remux seek does before
     // handing over the next stream) can raise an error event with no source
     // attached. That is us, not a broken file — never rescue-transcode on it.
@@ -976,7 +986,8 @@ function wirePlayerMedia(v){
     if(nativePlayer.sessionTerminal&&recoverServingFencedAttachment(v,nativePlayer,sourceOwner)) return;
     if(nativePlayer?.hlsStartup?.transport==='native'&&!playbackIsReal()
       &&await classifyNativeHlsError(v,nativePlayer,code,msg,sourceOwner)) return;
-    if(PLAYER!==nativePlayer||(sourceOwner&&!sourceOwner.current())||!playbackOwnsAttachedMedia(nativePlayer)) return;
+    if(PLAYER!==nativePlayer||(sourceOwner&&!sourceOwner.current())||!playbackOwnsAttachedMedia(nativePlayer)
+      ||nativePlayer.mediaAttachment?.naturalEndMs!=null) return;
     const controlTrigger=notifyPlaybackControl("failed");
     clearStall();
     const src=(v.currentSrc||"").split("?")[0];
@@ -1087,7 +1098,7 @@ function markerAutoSkipEligible(m){
   return m.chapter!==false;
 }
 function playbackMarkersUsable(p){
-  if(p&&p.libraryChannel)return false;
+  if(p?.libraryChannel||p?.mediaAttachment?.naturalEndMs!=null)return false;
   return playbackOwnsAttachedMedia(p)&&!p.controlSeek;
 }
 function checkMarkers(){
@@ -1199,6 +1210,8 @@ async function seekTo(targetSec, forceReopen=false, autoHeightOverride=null, vie
   // The element at the press. Only the synchronous routes below use it; the
   // media route re-reads #video once the awaits are behind it.
   const pressed=document.getElementById("video"); if(!pressed||!PLAYER) return;
+  const endedSession=PLAYER.mediaAttachment?.naturalEndMs!=null;
+  if(endedSession&&!viewerInitiated) return;
   if(viewerInitiated&&PLAYER.abr) PLAYER.abr.switchBudgetTimes=[];
   targetSec=Math.max(0,targetSec);
   const markerEnd=Number(PLAYER._lastMarkerSkipEndMs)||0;
@@ -1233,6 +1246,14 @@ async function seekTo(targetSec, forceReopen=false, autoHeightOverride=null, vie
         {wantsPlayback:PLAYER.wantsPlayback,audioOffsetMs:PLAYER.aoffset,controlSeek:pending});
     }
     targetSec=local;
+  }
+  if(endedSession){
+    // The session ended even if Safari reset the element's clock. Start a
+    // fresh presentation at this viewer-selected position.
+    const p=PLAYER;
+    PENDING_ATTEMPT_REASON="seek";
+    return play(p.fileId,p.title,Math.round(targetSec*1000),p.knownDur||p.durMs,p.meta,null,
+      {wantsPlayback:p.wantsPlayback,audioOffsetMs:p.aoffset,freshControl:true});
   }
   // An identical request whose create is still open is the same command, not
   // a new one. Checked here rather than at the top of the function because

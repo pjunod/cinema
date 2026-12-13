@@ -162,6 +162,8 @@ pub(crate) const VOD_REFUSAL_CODES: &[(&str, VodRefusalClass)] = {
         ("vod_processed_contract_invalid", Refuse),
         ("vod_continuous_recipe_invalid", Refuse),
         ("vod_continuous_audio_invalid", Refuse),
+        // Rolling cannot satisfy a request for this fixed continuous family.
+        ("continuous_family_start_incompatible", Refuse),
         ("vod_family_invalid", Refuse),
         ("vod_family_capacity", Refuse),
         // A processed (FEL) preparation found no admitted worker here: the
@@ -246,6 +248,52 @@ pub(crate) fn rolling_start_event(
                 .take(200)
                 .collect()
         }),
+        ..plurx_core::domain::PlaybackEvent::default()
+    }
+}
+
+/// The event name of [`rolling_first_publication_event`].
+pub(crate) const ROLLING_FIRST_PUBLICATION_EVENT: &str = "rolling_first_publication";
+
+/// What the first served playlist of a rolling session cost the server.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RollingFirstPublication {
+    /// `native`, `hlsjs`, `mpv` or `conservative`: the startup window the
+    /// playlist had to fill before it was served.
+    pub(crate) policy: &'static str,
+    /// From the producer's first staged media to the served playlist.
+    pub(crate) staged_ms: Option<i64>,
+    /// Media the first playlist names.
+    pub(crate) media_ms: i64,
+    /// Output bytes of the media the playlist names.
+    pub(crate) bytes: i64,
+    /// The producer's recent speed as a multiple of real time.
+    pub(crate) speed: Option<f64>,
+}
+
+/// The moment a rolling session first had a playlist to serve, as a row
+/// beside its `session_start`. Its timestamp and the create's arrival
+/// bound the measured server interval.
+pub(crate) fn rolling_first_publication_event(
+    session_id: &str,
+    file_id: i64,
+    publication: RollingFirstPublication,
+) -> plurx_core::domain::PlaybackEvent {
+    plurx_core::domain::PlaybackEvent {
+        at_unix_ms: crate::state::clock_ms(),
+        session_id: Some(session_log_id(session_id)),
+        file_id: Some(file_id),
+        event: ROLLING_FIRST_PUBLICATION_EVENT.to_owned(),
+        reason: Some(publication.policy.to_owned()),
+        ms: publication.staged_ms,
+        speed_recent: publication.speed.filter(|speed| speed.is_finite()),
+        extra: Some(
+            serde_json::json!({
+                "media_ms": publication.media_ms,
+                "bytes": publication.bytes,
+            })
+            .to_string(),
+        ),
         ..plurx_core::domain::PlaybackEvent::default()
     }
 }

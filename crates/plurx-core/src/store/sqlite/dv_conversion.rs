@@ -1841,18 +1841,21 @@ mod tests {
             // v159 adds the Activity later-run indexes; the source-tail
             // rewind drops both.
             "CREATE INDEX IF NOT EXISTS background_jobs_later_run",
-            // v160–v162: the Plex accounts and the Plex import/session
+            // v160 installs command dispatch. Both historical fixtures use
+            // the shared rewind to remove its exact empty catalogue first.
+            "CREATE TABLE job_dispatch_schema",
+            // v161–v163: the Plex accounts and the Plex import/session
             // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
-            // v163: Plex server epochs, also dropped while empty.
+            // v164: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
-            // v164: the Plex session player key, dropped with its table.
+            // v165: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
-            // v165: the Plex session predecessor, dropped with its table.
+            // v166: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
-            // v166: the Plex session's playing account, dropped with its table.
+            // v167: the Plex session's playing account, dropped with its table.
             "ADD COLUMN playing_account_uuid",
         ];
 

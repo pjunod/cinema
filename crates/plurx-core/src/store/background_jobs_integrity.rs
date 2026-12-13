@@ -90,7 +90,9 @@ pub(super) async fn verify_transcode<T: QueueSql>(
         "location_generation":generation, "valid":input.valid, "next_object_index":input.next_object_index});
     let rows = store
         .queue_sql(
-            VERIFY_SQL.replace("/* location predicate */", TRANSCODE_LOCATOR_SQL),
+            VERIFY_SQL
+                .replace("/* location predicate */", TRANSCODE_LOCATOR_SQL)
+                .replace("{family}", "transcode"),
             encode(&body)?,
             true,
             true,
@@ -140,8 +142,8 @@ WITH input AS (SELECT json($1) AS body), observation AS (
  SELECT *, CASE WHEN state = 'succeeded' AND same_attempt AND result_ref = output THEN 'already_published'
   WHEN NOT COALESCE(owns,0) THEN 'lost_ownership' ELSE 'published' END AS outcome FROM observation
 )
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
-SELECT json_extract(body,'$.token.claim_id'), 'verify_transcode', body,
+INSERT INTO background_job_{family}_commands(id,operation,request_json,result_json)
+SELECT json_extract(body,'$.token.claim_id'), 'verify_{family}', body,
  CASE WHEN outcome IN ('published','already_published') THEN json_object('outcome',outcome,'job_id',id,'result_ref',output || '')
  ELSE json_object('outcome',outcome) END FROM verdict RETURNING result_json
 "#;
@@ -315,14 +317,14 @@ pub(super) async fn verify_artwork<T: QueueSql>(
     })
     .map_err(|error| StoreError::Task(error.to_string()))?;
     body["output"] = serde_json::json!({"artifact_kind":"verification","artifact_key":key,"node_id":input.token.node_id,"location_generation":generation,"valid":input.valid});
-    // Lease, attempt, reservations, waiter and replay checks
-    // are identical for both artifact types; only the physical locator differs.
+    // Both artifact types share the authority checks. The same substitution
+    // binds the verification operation to the command table that handles it.
     let sql = VERIFY_SQL.replace("/* location predicate */", r#"  AND EXISTS (SELECT 1 FROM background_artwork_locations location WHERE
     location.artifact_key = json_extract(body,'$.location.artifact_key') AND location.node_id = json_extract(body,'$.token.node_id')
     AND location.spec_json = json_extract(body,'$.location.spec') AND location.blob_sha256 = json_extract(body,'$.location.blob_sha256')
     AND location.bytes = json_extract(body,'$.location.bytes') AND location.built_by_node_id = json_extract(body,'$.location.built_by_node_id')
     AND location.built_at_ms = json_extract(body,'$.location.built_at_ms') AND location.verified_at_ms = json_extract(body,'$.location.verified_at_ms'))
-"#).replace("'verify_transcode'", "'verify_artwork'");
+"#).replace("{family}", "artwork");
     let rows = store.queue_sql(sql, encode(&body)?, true, true).await?;
     decode(
         rows.first()

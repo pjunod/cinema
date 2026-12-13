@@ -671,7 +671,8 @@ async function reportProgress(fileId, ended, attachedOwner){
   const fileContext=playbackFileContextForPlayer(p),shared=fileContext.source_ref.kind!=="local";
   if(shared&&!fileContext.session_id)return;
   const video=document.getElementById("video");
-  const posMs=Math.round((p.bookOffset||0)+((p.offset||0)+ (video.currentTime||0))*1000);
+  const posMs=(p.bookOffset||0)+(p.mediaAttachment?.naturalEndMs
+    ??Math.round(((p.offset||0)+(video.currentTime||0))*1000));
   // A zero beat needs a witness; a beat with a position in it does not.
   //
   // When a session never publishes a playlist the element sits at readyState 0
@@ -835,7 +836,13 @@ function closePlayer(options={}){
   clearInterval(STATS_TIMER); STATS_TIMER=null; teardownHls();
   // Native pipelines have no hls.js instance, so timer/control teardown may
   // perform the first rollback and restore a handle after the early clear.
-  if(PLAYER){PLAYER.sessionId=null;PLAYER.sharedDirect=null;}
+  if(PLAYER){
+    PLAYER.sessionId=null;
+    PLAYER.sharedDirect=null;
+    // The next Play or Resume is a fresh start even though Close keeps PLAYER.
+    // Sending the old reporter's ordering floor makes it look like an in-play restart.
+    PLAYER.controlSequenceFloor=0;
+  }
   // First-frame rollback can have replaced #video since Close began. Clear
   // the restored authoritative source, rather than its disposed successor.
   video=document.getElementById("video")||video;

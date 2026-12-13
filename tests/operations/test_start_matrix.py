@@ -92,6 +92,49 @@ class MatrixTests(unittest.TestCase):
         self.assertNotIn("refused", reading["by_path"])
         self.assertEqual(reading["refusals"], {"startup_timeout": 1})
 
+    def test_a_rolling_start_is_split_into_server_time_and_the_remainder(self):
+        rows = self.rows() + [
+            start(
+                "published",
+                route="rolling",
+                ttff_ms=21000,
+                first_publication_ms=9000,
+                startup_policy="native",
+                first_publication_bytes=54_000_000,
+            ),
+            start(
+                "never-seen",
+                route="rolling",
+                outcome="unobserved",
+                ttff_ms=None,
+                first_publication_ms=3000,
+                startup_policy="native",
+                first_publication_bytes=60_000_000,
+            ),
+            start(
+                "inconsistent",
+                route="rolling",
+                ttff_ms=2000,
+                first_publication_ms=3000,
+                startup_policy="hlsjs",
+            ),
+        ]
+        reading = MATRIX.build(rows, 14, NOW)
+        native = reading["rolling_server_share"]["native"]
+        self.assertEqual(native["starts"], 2)
+        self.assertEqual(native["paired"], 1)
+        self.assertEqual(native["rated"], 2)
+        self.assertEqual((native["server_p50_ms"], native["server_p90_ms"]), (3000, 9000))
+        self.assertEqual(native["outside_server_p50_ms"], 12000)
+        self.assertIsNone(reading["rolling_server_share"]["hlsjs"]["outside_server_p50_ms"])
+        self.assertEqual(reading["rolling_server_share"]["hlsjs"]["paired"], 0)
+        self.assertEqual(reading["rolling_server_share"]["hlsjs"]["rated"], 0)
+        self.assertEqual(native["output_p10_bytes_per_s"], 6_000_000)
+        self.assertIn("server time to the first playlist (3/5 observed)", MATRIX.render(reading))
+        # Rows from before the field carry no share and add no table.
+        self.assertEqual(MATRIX.build(self.rows(), 14, NOW)["rolling_server_share"], {})
+        self.assertNotIn("first playlist", MATRIX.render(MATRIX.build(self.rows(), 14, NOW)))
+
     def test_a_rolling_start_names_why_the_index_did_not_serve_it(self):
         reading = MATRIX.build(self.rows(), 14, NOW)
         self.assertEqual(reading["rolling_reasons"], {"vod_index_pending": 1, "not recorded": 1})
@@ -105,6 +148,15 @@ class MatrixTests(unittest.TestCase):
         text = MATRIX.render(after, json.loads(json.dumps(before)))
         self.assertIn("median before", text)
         self.assertIn("5.0 s (-3.0 s)", text)
+
+    def test_a_comparison_keeps_paths_seen_only_in_the_saved_reading(self):
+        before = MATRIX.build(
+            [start(f"was-{i}", route="rolling", ttff_ms=5000) for i in range(3)], 14, NOW
+        )
+        after = MATRIX.build([start("now")], 14, NOW)
+        text = MATRIX.render(after, before)
+        row = next(line for line in text.splitlines() if "rolling copy | sdr-h264 | tvos" in line)
+        self.assertEqual(row.split()[-9:], ["tvos", "0", "0", "-", "-", "0", "3", "5.0", "s"])
 
     def test_a_comparison_shows_current_and_saved_fleet_coverage(self):
         before = MATRIX.build(self.rows(), 14, NOW)

@@ -1,5 +1,7 @@
 use super::*;
-use plurx_core::playback::candidate::{CandidateId, CandidateRoute, QualityCandidate};
+use plurx_core::playback::candidate::{
+    CandidateId, CandidateRoute, QualityCandidate, CONSTRAINED_BASELINE_CODEC,
+};
 
 // Scoped to the test's original decision future; never shared across tests.
 #[cfg(test)]
@@ -1343,13 +1345,22 @@ impl TranscodeManager {
                     .sample_aspect_ratio()
                     .is_some_and(|sar| sar.numerator() == sar.denominator())
         });
-        for (height, hdr_requested, normalized_geometry, offer_hevc) in
+        let offer_baseline = caps.reports_constrained_avc()
+            && caps.video.iter().any(|entry| {
+                entry.codec == "h264" && entry.accepts_h264_profile(Some("constrainedbaseline"))
+            });
+        for (height, hdr_requested, normalized_geometry, offer_hevc, constrained_baseline) in
             heights.into_iter().flat_map(|height| {
                 [false, true].into_iter().flat_map(move |hdr| {
                     [true, false].into_iter().flat_map(move |normalized| {
-                        [false, true]
-                            .into_iter()
-                            .map(move |hevc| (height, hdr, normalized, hevc))
+                        [
+                            Some((height, hdr, normalized, false, false)),
+                            Some((height, hdr, normalized, true, false)),
+                            (offer_baseline && !hdr && normalized)
+                                .then_some((height, hdr, normalized, false, true)),
+                        ]
+                        .into_iter()
+                        .flatten()
                     })
                 })
             })
@@ -1359,32 +1370,38 @@ impl TranscodeManager {
                     || i64::from(candidate.target_height) != height
                     || (candidate.grade == OutputGrade::Hdr10) != hdr_requested
                     || candidate.normalized_geometry != normalized_geometry
+                    || (candidate.planned_codec.as_deref() == Some(CONSTRAINED_BASELINE_CODEC))
+                        != constrained_baseline
             }) {
                 continue;
             }
             if !normalized_geometry && !legacy_geometry_known {
                 continue;
             }
-            let (encoder, grade) = match self
-                .encoder_and_grade_for_with_preference(
-                    file,
-                    hdr_requested,
-                    height,
-                    subtitle.is_some(),
-                    preference,
-                )
-                .await
-            {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    #[cfg(test)]
-                    if normalized_geometry {
-                        note_catalog_omission(height, "encoder_and_grade", &error);
+            let (encoder, grade) = if constrained_baseline {
+                (Encoder::Software, OutputGrade::Sdr)
+            } else {
+                match self
+                    .encoder_and_grade_for_with_preference(
+                        file,
+                        hdr_requested,
+                        height,
+                        subtitle.is_some(),
+                        preference,
+                    )
+                    .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        #[cfg(test)]
+                        if normalized_geometry {
+                            note_catalog_omission(height, "encoder_and_grade", &error);
+                        }
+                        if selected.is_some() {
+                            selected_unavailable = Some(error);
+                        }
+                        continue;
                     }
-                    if selected.is_some() {
-                        selected_unavailable = Some(error);
-                    }
-                    continue;
                 }
             };
             if hdr_requested && grade != OutputGrade::Hdr10 {
@@ -1444,7 +1461,9 @@ impl TranscodeManager {
                     continue;
                 }
             };
-            if normalized_geometry && grade == OutputGrade::Sdr && height == 1440 {
+            if constrained_baseline {
+                Self::apply_constrained_baseline_options(&mut options);
+            } else if normalized_geometry && grade == OutputGrade::Sdr && height == 1440 {
                 let profile = transcode::AutoQualityRateProfile::H264Sdr1440P30V1;
                 options.auto_quality_rate_profile = Some(profile);
                 options.video_bitrate_kbps = profile.video_bitrate_kbps();
@@ -1508,6 +1527,19 @@ impl TranscodeManager {
                 continue;
             }
             let decoder_compatible = encoded_client_compatible(caps, &plan, facts);
+            if constrained_baseline
+                && (!decoder_compatible
+                    || result.iter().any(|candidate| {
+                        candidate.target_height == height as u32
+                            && candidate.normalized_geometry
+                            && candidate.planned_codec.as_deref() == Some("h264")
+                            && candidate.grade == grade
+                            && candidate.decoder_compatible
+                    }))
+            {
+                continue;
+            }
+            let reorder_frames = reorder_frames && !constrained_baseline;
             let recipe_digest =
                 match self.candidate_recipe_digest(&plan, presentation, reorder_frames) {
                     Ok(digest) => digest,
@@ -1557,7 +1589,11 @@ impl TranscodeManager {
                 id: CandidateId::for_recipe_digest(recipe_digest),
                 recipe_digest,
                 route: CandidateRoute::Encode,
-                planned_codec: Some(contract.output_codec().to_owned()),
+                planned_codec: Some(if constrained_baseline {
+                    CONSTRAINED_BASELINE_CODEC.to_owned()
+                } else {
+                    contract.output_codec().to_owned()
+                }),
                 normalized_geometry,
                 width,
                 height: height_px,
@@ -2056,7 +2092,7 @@ impl TranscodeManager {
             })
             .ok_or_else(|| incompatible("autonomous companion recipe or decoder changed"))?;
         let mut context = Self::candidate_context(companion);
-        context.canonical_caps = Some(canonical_caps.clone());
+        context.bind_canonical_caps(canonical_caps.clone());
         context.planning_binding = primary.planning_binding.clone();
         context.planning_snapshot = Some(Arc::clone(planning));
         Ok(ContinuousCompanionContext {
@@ -2227,7 +2263,7 @@ impl TranscodeManager {
             }
             let mut context = Self::candidate_context(candidate);
             context.catalog_query = Some(query);
-            context.canonical_caps = Some(canonical_caps);
+            context.bind_canonical_caps(canonical_caps);
             context.planning_binding =
                 Some(crate::media_pool::PlanningBinding::from_snapshot(&planning));
             context.planning_snapshot = Some(planning);
@@ -2310,6 +2346,19 @@ impl TranscodeManager {
         })
     }
 
+    pub(in crate::transcode) fn selected_constrained_baseline(
+        context: Option<&CandidateExecutionContext>,
+    ) -> bool {
+        context.is_some_and(CandidateExecutionContext::uses_constrained_baseline)
+    }
+
+    pub(in crate::transcode) fn apply_constrained_baseline_options(options: &mut TranscodeOptions) {
+        options.normalized_geometry = true;
+        options.video_sample_envelope = transcode::VideoSampleEnvelope::AvcConstrainedBaseline;
+        options.auto_quality_rate_profile = None;
+        options.effective_rate_control = transcode::EffectiveRateControl::Vbr;
+    }
+
     pub(crate) fn candidate_context(candidate: &QualityCandidate) -> CandidateExecutionContext {
         CandidateExecutionContext {
             required_fel_qualification: None,
@@ -2364,7 +2413,7 @@ pub(super) fn processed_audio_client_compatible(
                 ..
             } => claim.sinks.iter().any(|sink| {
                 &sink.codec == codec
-                    && sink.max_channels >= *channels
+                    && sink.channel_ceiling() >= *channels
                     && sink.sample_rates_hz.contains(sample_rate)
                     && (sink.passthrough || claim.decoders.contains(codec))
             }),
@@ -2588,14 +2637,19 @@ fn encoded_client_compatible_for_grade(
             && caps.transports.iter().any(|transport| transport == "hls")
             && caps.containers.iter().any(|container| container == "mp4")))
         && caps.video.iter().any(|entry| {
-            entry.codec == contract.output_codec()
-                && contract.output_profile().is_none_or(|profile| {
+            let profile_fits = if entry.codec == "h264" {
+                entry.accepts_h264_profile(contract.output_profile())
+            } else {
+                contract.output_profile().is_none_or(|profile| {
                     (!explicit_hevc && entry.profiles.is_empty())
                         || entry
                             .profiles
                             .iter()
                             .any(|value| normalized_profile(value) == normalized_profile(profile))
                 })
+            };
+            entry.codec == contract.output_codec()
+                && profile_fits
                 && caps.video_geometry_admission(entry, width, height_px, rate) != Some(false)
                 && (entry.max_frame_rate.is_none() || rate.is_some())
                 && entry.max_bitrate_bps.is_none_or(|ceiling| {
@@ -2634,6 +2688,17 @@ fn copy_decoder_compatible(
         _ => plurx_core::playback::Transfer::Sdr,
     };
     caps.video.iter().any(|entry| {
+        let profile_fits = if entry.codec == "h264" {
+            entry.accepts_h264_profile(file.video_profile.as_deref())
+        } else {
+            file.video_profile.as_ref().is_none_or(|profile| {
+                entry.profiles.is_empty()
+                    || entry
+                        .profiles
+                        .iter()
+                        .any(|claim| normalized_profile(claim) == normalized_profile(profile))
+            })
+        };
         file.video_codec.as_deref() == Some(entry.codec.as_str())
             && caps.video_geometry_admission(entry, width, height, coded_rate) != Some(false)
             && (entry.max_frame_rate.is_none() || coded_rate.is_some())
@@ -2641,13 +2706,7 @@ fn copy_decoder_compatible(
                 .max_bitrate_bps
                 .is_none_or(|ceiling| file.bitrate.is_some_and(|bitrate| bitrate <= ceiling))
             && entry.present.contains(&transfer)
-            && file.video_profile.as_ref().is_none_or(|profile| {
-                entry.profiles.is_empty()
-                    || entry
-                        .profiles
-                        .iter()
-                        .any(|claim| normalized_profile(claim) == normalized_profile(profile))
-            })
+            && profile_fits
     })
 }
 
@@ -6517,6 +6576,56 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                 None,
             )
             .await;
+        let constrained: plurx_core::playback::DeviceCaps =
+            serde_json::from_value(serde_json::json!({
+                "v":2, "video":[
+                    {"codec":"h264","profiles":["constrainedhigh"],"max_width":1920,"max_height":1080,"present":["sdr"]},
+                    {"codec":"h264","profiles":["high"],"max_width":1280,"max_height":1080,"present":["sdr"]},
+                    {"codec":"h264","profiles":["constrainedbaseline"],"max_width":1920,"max_height":1080,"present":["sdr"]}
+                ], "audio":["aac"], "containers":["mp4"], "transports":["hls"]
+            }))
+            .expect("explicit tablet caps");
+        let constrained_rows = manager
+            .quality_candidates_from_snapshot_progress(
+                &planning,
+                &constrained,
+                Some(1),
+                0,
+                None,
+                Presentation::Vod,
+                None,
+                None,
+                None,
+            )
+            .await;
+        let constrained_rung = constrained_rows
+            .iter()
+            .filter(|row| row.route == CandidateRoute::Encode && row.decoder_compatible)
+            .max_by_key(|row| row.height)
+            .expect("explicit constrained claims keep a playable encode");
+        assert_eq!(constrained_rung.target_height, 720);
+        assert_eq!(
+            constrained_rung.planned_codec.as_deref(),
+            Some(CONSTRAINED_BASELINE_CODEC)
+        );
+        assert!(constrained_rung.width <= 1920);
+        assert_eq!(
+            crate::http::hls::exact_manual_encode_candidate(&constrained_rows, 720, false)
+                .map(|candidate| candidate.id),
+            Some(constrained_rung.id)
+        );
+        assert!(
+            crate::http::hls::exact_manual_encode_candidate(&constrained_rows, 1080, false)
+                .is_none()
+        );
+        let mut constrained_context = TranscodeManager::candidate_context(constrained_rung);
+        constrained_context.bind_canonical_caps(constrained);
+        assert!(TranscodeManager::selected_constrained_baseline(Some(
+            &constrained_context
+        )));
+        assert!(!rows
+            .iter()
+            .any(|ordinary| ordinary.id == constrained_rung.id));
         let mut context =
             TranscodeManager::candidate_context(rows.first().expect("healthy catalog control"));
         context.canonical_caps = Some(caps.clone());

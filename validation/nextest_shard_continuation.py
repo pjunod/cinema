@@ -153,18 +153,22 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # second step fails the job on a runner that is not its route's. On both routes the archive
 # command, its filter and the image are unchanged; the build step also prints its time and
 # peak memory. No select, shard, verdict or merge-base step changes.
+# rust-units.yml re-reviewed for #2509: request two days for the shard archive
+# so Forgejo retains it for one full day. Test execution and verdict are unchanged.
 # main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
 # and its comments leave the job (paperwork, scripts/land and main's landing check run the
 # audit now); every compile and test command, image and resource bound is unchanged.
 # rust-units.yml re-reviewed for the Plex source connector: one more receipt publish
 # step, for the new plurx-plex crate, copied from its siblings; no select, archive,
 # shard, verdict or merge-base step changes.
+# rust-units.yml pin re-taken when main merged into the Plex effort: the bytes
+# are exactly #2509's retention change plus the Plex receipt step above.
 # rust_units.py re-reviewed for package-scoped development checks: only a
 # workspace-scope dispatch can supply merge evidence. The lane's archive,
 # shard, verdict and merge-base commands and the continuation schema are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
- '.github/workflows/rust-units.yml': '89f150b4058aef562c658dcc97ce48fe8f674110b3a9b62bad3e096dad2f01be',
+ '.github/workflows/rust-units.yml': '49b22fafe2e05e97b6865d1929bc922ec32a72b63315b0a7dac389c00d115e31',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/rust_units.py': '467ea5994b2bb173b7c30090662bcd1c8b00be0162929aa554a55bb57f753e7b'}
