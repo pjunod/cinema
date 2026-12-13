@@ -78,13 +78,21 @@ def _carrier_rates(value):
     return rates
 
 
+def _default_metadata(obj):
+    props = obj.get("props") or _props(obj)
+    return obj.get("type") == "PipeWire:Interface:Metadata" and props.get("metadata.name") == "default"
+
+
+def _sink_key(entry):
+    return entry.get("subject", 0) == 0 and entry.get("key") == "default.audio.sink"
+
+
 def default_sink_name(objects):
     for obj in objects:
-        props = obj.get("props") or _props(obj)
-        if obj.get("type") != "PipeWire:Interface:Metadata" or props.get("metadata.name") != "default":
+        if not _default_metadata(obj):
             continue
         for entry in obj.get("metadata") or []:
-            if entry.get("key") != "default.audio.sink":
+            if not _sink_key(entry):
                 continue
             value = entry.get("value")
             if isinstance(value, str):
@@ -149,18 +157,45 @@ def route_from_dump(objects):
     return NO_ROUTE
 
 
+def _snapshot(pw_dump, run, timeout=10):
+    proc = run([pw_dump, "--no-colors"], capture_output=True, text=True, timeout=timeout, check=False)
+    return json.loads(proc.stdout) if proc.returncode == 0 else []
+
+
 def read_route(pw_dump="pw-dump", run=subprocess.run):
-    """The route now; NO_ROUTE when PipeWire cannot be read."""
+    """The route now, or NO_ROUTE when PipeWire cannot be read."""
     try:
-        proc = run([pw_dump, "--no-colors"], capture_output=True, text=True, timeout=10, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+        return route_from_dump(_snapshot(pw_dump, run))
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError, TypeError):
         return NO_ROUTE
-    if proc.returncode != 0:
-        return NO_ROUTE
-    try:
-        return route_from_dump(json.loads(proc.stdout))
-    except (ValueError, AttributeError, TypeError):
-        return NO_ROUTE
+
+
+def _frames(stream):
+    """Decode each monitor array or object once, including pretty-printed dumps."""
+    parts = []
+    depth = 0
+    quoted = escaped = False
+    for line in iter(stream.readline, ""):
+        start = 0
+        for i, char in enumerate(line):
+            if escaped:
+                escaped = False
+            elif quoted and char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = not quoted
+            elif not quoted:
+                if char in "[{":
+                    depth += 1
+                elif char in "]}":
+                    depth -= 1
+                    if depth == 0:
+                        parts.append(line[start:i + 1])
+                        yield json.loads("".join(parts))
+                        parts.clear()
+                        start = i + 1
+        if line[start:].strip():
+            parts.append(line[start:])
 
 
 def _merge(old, new):
@@ -216,31 +251,35 @@ class RouteMonitor:
             self.current = route
             self.on_change(route)
 
+    def _update(self, old, obj):
+        merged = _merge(old, obj)
+        if old is None or "metadata" not in obj or not _default_metadata(merged):
+            return merged
+        # Monitor metadata is a delta. Opening a stream can report only its
+        # target, and a deletion can arrive as an empty list with no key.
+        # Resolve ambiguous updates from the same metadata object's snapshot.
+        if not any(map(_sink_key, obj.get("metadata") or [])):
+            try:
+                snapshot = _snapshot(self._pw_dump, self._run_once, timeout=2)
+                merged["metadata"] = next((x.get("metadata") for x in snapshot
+                                           if x.get("id") == obj["id"] and _default_metadata(x)), [])
+            except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError, TypeError):
+                # Fail closed, but keep following subsequent monitor events.
+                merged["metadata"] = []
+        return merged
+
     def _run(self):
-        decoder = json.JSONDecoder()
         state = {}
-        buffer = ""
         try:
-            for line in iter(self._proc.stdout.readline, ""):
-                buffer += line
-                while True:
-                    text = buffer.lstrip()
-                    if not text:
-                        buffer = ""
-                        break
-                    try:
-                        update, end = decoder.raw_decode(text)
-                    except ValueError:
-                        break
-                    buffer = text[end:]
-                    for obj in update if isinstance(update, list) else [update]:
-                        if not isinstance(obj, dict) or "id" not in obj:
-                            continue
-                        if obj.get("info") is None and "metadata" not in obj:
-                            state.pop(obj["id"], None)
-                        else:
-                            state[obj["id"]] = _merge(state.get(obj["id"]), obj)
-                    self._publish(route_from_dump(list(state.values())))
+            for update in _frames(self._proc.stdout):
+                for obj in update if isinstance(update, list) else [update]:
+                    if not isinstance(obj, dict) or "id" not in obj:
+                        continue
+                    if obj.get("info") is None and "metadata" not in obj:
+                        state.pop(obj["id"], None)
+                    else:
+                        state[obj["id"]] = self._update(state.get(obj["id"]), obj)
+                self._publish(route_from_dump(list(state.values())))
         except (OSError, ValueError, AttributeError, TypeError):
             # The last route is no longer trustworthy if monitoring fails.
             pass
