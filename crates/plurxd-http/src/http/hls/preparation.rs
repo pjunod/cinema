@@ -2913,6 +2913,7 @@ pub(super) enum PreparationStageRefusal {
     RefitUnavailable,
     PrincipalUnsupported,
     RollingRemoteOwner,
+    ProcessedCapabilitiesChanged,
     RecipeSerialization,
     ResponseSerialization,
     PlanningCapsSerialization,
@@ -3273,6 +3274,32 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         staged_request.split_audio = false;
         staged_request.vod_copy_layout = None;
     }
+    let mut decoder_caps = predecessor.decoder_caps.clone();
+    if processing.is_some() && deferred_fel.is_none() && candidate.candidate_context.is_some() {
+        if let Some(runtime) = state
+            .transcode
+            .vod_accepted_capabilities(session_id, &route.incarnation_id, route.owner_epoch)
+            .await
+        {
+            if let (Some(planned), Some(accepted)) =
+                (decoder_caps.as_ref(), runtime.decoder_caps.as_ref())
+            {
+                // Create and control number decoder observations independently.
+                // The verified recipe remains valid only for the same decoder
+                // constraints and presentation target. Bind the successor to
+                // the accepted control revision used by the commit fence.
+                if planned.video != accepted.video
+                    || predecessor.presentation_target != runtime.presentation_target
+                {
+                    return PreparationStageOutcome::refused(
+                        session_id,
+                        PreparationStageRefusal::ProcessedCapabilitiesChanged,
+                    );
+                }
+                decoder_caps = runtime.decoder_caps;
+            }
+        }
+    }
     let staged_recipe = RemoteStartRequest {
         retained_output: None,
         retained_output_receiver: Some(1),
@@ -3289,7 +3316,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             .as_ref()
             .map(|context| context.candidate_id),
         presentation_target: predecessor.presentation_target,
-        decoder_caps: predecessor.decoder_caps.clone(),
+        decoder_caps,
         protocol_version: crate::media_pool::PROTOCOL_VERSION,
         incarnation_id: staged_incarnation_id.clone(),
         principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {

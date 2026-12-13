@@ -108,6 +108,19 @@ impl VodServe {
         ))
     }
 
+    pub(crate) async fn accepted_capabilities(
+        &self,
+        session_id: &str,
+        generation: &str,
+        owner_epoch: i64,
+    ) -> Option<crate::playback_control::DynamicCapabilities> {
+        let sessions = self.shared.sessions.lock().await;
+        let control = sessions.get(session_id)?.control.lock().ok()?;
+        control
+            .accepted_capabilities_for_owner(generation, owner_epoch)
+            .cloned()
+    }
+
     /// Apply one fenced control exchange without conflating a replay or stale
     /// request with a media-object touch. Only a newly accepted non-terminal
     /// sequence moves the existing five-minute VOD activity clock. A fresh

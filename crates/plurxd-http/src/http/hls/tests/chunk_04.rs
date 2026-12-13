@@ -1539,6 +1539,7 @@ async fn a_committed_successor_survives_the_predecessors_retirement() {
 /// The descriptor is synthetic; this proves commit identity, not GPU output.
 #[tokio::test]
 async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance() {
+    use super::preparation::{PreparationStageOutcome, PreparationStageRefusal};
     use crate::transcode::{SessionKind, TranscodeManager};
     use plurx_core::playback::audio::{AudioClaim, AudioRoute};
     use plurx_core::playback::candidate::{CandidateId, CandidateRoute, QualityCandidate};
@@ -1680,34 +1681,85 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
             .any(|row| row.id == candidate.id),
         "the actual description cache holds the recipe"
     );
+    let target = plurx_core::playback::candidate::PresentationTarget {
+        width_px: 3840,
+        height_px: 2160,
+        revision: 5,
+    };
     let decoder = crate::playback_control::DecoderCapsSnapshot::from_device_caps(&caps, 1)
         .expect("decoder snapshot");
     let mut predecessor = staged_predecessor_recipe(&route);
-    predecessor.decoder_caps = Some(decoder.clone());
+    predecessor.presentation_target = Some(target);
+    predecessor.decoder_caps = Some(crate::playback_control::DecoderCapsSnapshot {
+        revision: target.revision,
+        ..decoder.clone()
+    });
     fixture
         .state
         .transcode
         .vod_for_test()
         .install_http_test_session(&session_id, source.clone(), dir.path())
         .await;
-    stage_prepared_successor(
-        &fixture.state,
-        &session_id,
-        &route,
-        &predecessor,
-        &processed,
-        Some(source),
-        AcceptedAsk {
-            platform: None,
-            prepared_proof: None,
-            planning_registration: None,
-            quality_intent: None,
-            planning_cancellation: None,
-            film_time_ms: STAGED_ACCEPTED_FILM_TIME_MS,
-            desired_digest: None,
-        },
-    )
-    .await;
+
+    let mut request = control_request(route.incarnation_id.clone());
+    request.supported_actions = Some(vec![
+        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned()
+    ]);
+    let capabilities = request.capabilities.as_mut().expect("dynamic caps");
+    capabilities.presentation_target = Some(target);
+    capabilities.decoder_caps = Some(decoder);
+    capabilities.max_height = 2160;
+    capabilities.codecs = vec![crate::playback_control::CodecPolicy::Hevc];
+    capabilities.dynamic_ranges = vec![crate::playback_control::DynamicRangePolicy::Hdr10];
+    capabilities.dual_player_preparation = true;
+    let initial = accepted_exchange(&fixture, &route, &request).await;
+    assert_eq!(initial["action"]["type"], "none");
+
+    let stale_predecessor = RemoteStartRequest {
+        presentation_target: Some(plurx_core::playback::candidate::PresentationTarget {
+            width_px: 1920,
+            revision: 4,
+            ..target
+        }),
+        ..predecessor.clone()
+    };
+    for (predecessor, expected) in [
+        (
+            stale_predecessor,
+            PreparationStageOutcome::Refused(PreparationStageRefusal::ProcessedCapabilitiesChanged),
+        ),
+        (predecessor, PreparationStageOutcome::Staged),
+    ] {
+        let outcome = super::preparation::stage_prepared_successor_with_delivery_as(
+            &fixture.state,
+            &session_id,
+            &route,
+            &predecessor,
+            &processed,
+            Some(source),
+            &fixture.state.node_id,
+            super::preparation::PreparationPurpose::SelectionChange,
+            AcceptedAsk {
+                platform: None,
+                prepared_proof: None,
+                planning_registration: None,
+                quality_intent: None,
+                planning_cancellation: None,
+                film_time_ms: STAGED_ACCEPTED_FILM_TIME_MS,
+                desired_digest: None,
+            },
+            false,
+            super::preparation::StagedSuccessorIds::mint(),
+            Some(super::preparation::StagedProcessingDelivery {
+                dolby_vision_profile: None,
+                fel: None,
+                may_wait_for_private_runway: false,
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(outcome, expected);
+    }
     let staged = fixture
         .store
         .staged_media_session_for_playback(&route.principal, &playback)
@@ -1742,20 +1794,12 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
         caps.hls_hevc_sample_entries
     );
 
-    let mut request = control_request(route.incarnation_id.clone());
-    request.supported_actions = Some(vec![
-        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned()
-    ]);
-    let capabilities = request.capabilities.as_mut().expect("dynamic caps");
-    capabilities.decoder_caps = Some(decoder);
-    capabilities.max_height = 2160;
-    capabilities.codecs = vec![crate::playback_control::CodecPolicy::Hevc];
-    capabilities.dynamic_ranges = vec![crate::playback_control::DynamicRangePolicy::Hdr10];
-    capabilities.dual_player_preparation = true;
+    pace_control_exchanges().await;
+    request.sequence = 2;
     let offered = accepted_exchange(&fixture, &route, &request).await;
     assert_eq!(offered["action"]["type"], "prepare");
     pace_control_exchanges().await;
-    request.sequence = 2;
+    request.sequence = 3;
     request.capabilities = None;
     request.acknowledgement = Some(crate::playback_control::ActionAcknowledgement {
         action_id: offered["action"]["action_id"]

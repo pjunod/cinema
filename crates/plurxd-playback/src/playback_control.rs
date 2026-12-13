@@ -3977,6 +3977,21 @@ impl ControlState {
         ))
     }
 
+    /// The latest merged capabilities for the named owner and generation.
+    pub fn accepted_capabilities_for_owner(
+        &self,
+        generation: &str,
+        owner_epoch: i64,
+    ) -> Option<&DynamicCapabilities> {
+        if self.generation.as_deref() != Some(generation)
+            || u64::try_from(owner_epoch).ok() != Some(self.owner_epoch)
+        {
+            return None;
+        }
+        self.last_accepted_at?;
+        self.last_capabilities.as_ref()
+    }
+
     /// The typed platform accepted for this session's current control epoch.
     pub fn client_platform(&self) -> Option<ClientPlatform> {
         self.client_platform
