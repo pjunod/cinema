@@ -255,8 +255,15 @@ in place) is:
 1. every tracked file outside `crates/` that no `exempt` glob matches — so
    `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`,
    `vendor/**` and anything new at the top level re-key **every** crate;
-2. every workspace member manifest (Cargo unifies features across the whole
-   workspace archive build), plus the `harness`: this workflow (which pins the CI image digest and the
+2. every workspace member manifest, because Cargo unifies features across
+   the workspace archive build. For unrelated crates under resolver 2, the
+   selector can omit a feature forwarding edge when the same direct
+   path dependency already receives that feature unconditionally through
+   the member's dev-dependencies. The member must have a tested library.
+   Host builds, ambiguous declarations and other feature changes keep the
+   conservative rule. The member, consumers, explicit file readers and
+   workspace checks still use the original manifest bytes.
+   The key also includes the `harness`: this workflow (which pins the CI image digest and the
    nextest release), `compile.yml` (§4a), `.config/nextest.toml`, the FFmpeg,
    native-deps and Cargo cache actions, the scripts the build runs,
    `validation/rust_units.py` and the inputs file itself;
@@ -280,6 +287,13 @@ in place) is:
    site appears, moves function, or disappears without the declaration
    changing; the archive job fails when a named test does not exist.
 
+For a follow-up commit on an open PR, the merge-base can predate an
+already-tested parent. If a crate's non-dynamic inputs match that first
+parent, the selector also checks the parent's authenticated receipts. It
+can reuse individual passes outside the declared readers. It never transfers
+the old listing, a reader, or a case with a current-key failure. The current
+archive still supplies the inventory, so a missing or new case remains due.
+
 Consequences worth knowing: a change under `crates/plurxd/src` also makes
 plurx-core's three census tests due (they read plurxd's sources), and any
 crate's `src` change makes plurxd's seam census test due, but not the rest of
@@ -298,7 +312,10 @@ evidence, the crate's full test listing digest, and the passed and failed
 test ids (`<binary-id> <test name>`). The name is content-addressed, so
 `select` finds every earlier result for exactly these inputs with one
 `GET /actions/artifacts?name=…` per due crate, whatever branch, PR or session
-produced it.
+produced it. If a first parent differs only in dynamic reads, the selector
+can also query the parent key for non-reader passes. Both lookups use the
+same authentication checks. Updating the selector itself changes a harness
+input, so the first run after rollout cannot reuse earlier selector results.
 
 A receipt is adopted only when all of these hold (`Authenticator`):
 the run exists in this repository and its commit is the receipt's commit; the

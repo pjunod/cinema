@@ -11,7 +11,9 @@
 #   1. every tracked file outside `crates/` that no `exempt` glob matches
 #      (anything not explicitly exempted is an input of every crate);
 #   2. every `harness` file, exempt or not, and every workspace member manifest
-#      (workspace archive builds unify features requested by all members);
+#      (workspace archive builds unify features requested by all members).
+#      For indirect manifests only, shared_manifest_keys omits feature
+#      forwarding already enabled by an unconditional dev dependency;
 #   3. the directory of C and of every workspace crate in C's dependency
 #      closure (C's normal, build and dev dependencies, then their normal and
 #      build dependencies), plus external path dependencies;

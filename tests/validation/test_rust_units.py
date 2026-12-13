@@ -6,6 +6,7 @@ objects, the same way CI does; nothing here mocks a key or a boolean.
 
 from __future__ import annotations
 
+from contextlib import chdir
 import io
 import json
 import os
@@ -141,6 +142,33 @@ core = { path = "crates/core" }
     return repo
 
 
+def forwarding_workspace(repo, owner="core", *, dev_table="dev-dependencies", normal="", extra=""):
+    """Mirror the split's test-support edit with direct path dependencies."""
+    root = (repo.root / "Cargo.toml").read_text()
+    if 'resolver = "2"' not in root:
+        repo.write("Cargo.toml", root.replace("[workspace]", '[workspace]\nresolver = "2"'))
+    repo.write("crates/devonly/Cargo.toml", crate("devonly")[0] + """
+[features]
+test-support = []
+other = []
+""")
+    manifest = crate(owner)[0] + f"""
+[features]
+test-support = ["local"]
+local = []
+
+[dependencies]
+devonly = {{ path = "../devonly"{normal} }}
+
+[{dev_table}]
+devonly = {{ path = "../devonly", features = ["test-support"] }}
+{extra}
+"""
+    path = f"crates/{owner}/Cargo.toml"
+    repo.write(path, manifest)
+    return path, manifest.replace('["local"]', '["local", "devonly/test-support"]')
+
+
 class SelectionTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -172,6 +200,83 @@ class SelectionTests(unittest.TestCase):
             )}),
             ["app", "core", "devonly", "leaf"],
         )
+
+    def test_redundant_forwarding_rekeys_owner_and_consumers_but_preserves_unrelated_keys(self):
+        path, forwarded = forwarding_workspace(self.repo)
+        self.repo.write("crates/app/Cargo.toml", crate(
+            "app", deps='core = { path = "../core", features = ["test-support"] }')[0])
+        before = self.repo.commit()
+        self.repo.write(path, forwarded)
+        after = self.repo.commit()
+        for head, base in ((after, before), (before, after)):
+            doc = ru.selection(head, base, repository=self.repo.root)
+            self.assertEqual({name for name, c in doc["crates"].items() if c["due"]}, {"core", "app"})
+            previous = ru.Keys(ru.Tree(base, self.repo.root), ru.Config.load(CONFIG))
+            self.assertNotEqual(doc["workspace"], previous.workspace_key())
+
+    def test_forwarding_uses_the_declared_features_not_a_fixed_name(self):
+        path, forwarded = forwarding_workspace(self.repo)
+        def rename(text):
+            return (text.replace("test-support =", "integration =")
+                    .replace("devonly/test-support", "devonly/other")
+                    .replace('features = ["test-support"]', 'features = ["other"]'))
+        self.repo.write(path, rename((self.repo.root / path).read_text()))
+        self.base = self.repo.commit()
+        self.assertEqual(self.due_after({path: rename(forwarded)}), ["app", "core"])
+
+    def test_redundant_forwarding_still_rekeys_literal_manifest_readers(self):
+        path, forwarded = forwarding_workspace(self.repo)
+        self.repo.write("crates/leaf/src/lib.rs", 'pub const M: &str = include_str!("../../core/Cargo.toml");')
+        self.base = self.repo.commit()
+        self.assertEqual(self.due_after({path: forwarded}), ["app", "core", "leaf"])
+
+    def test_redundant_forwarding_selects_declared_manifest_readers_only(self):
+        path, forwarded = forwarding_workspace(self.repo)
+        self.repo.write("validation/rust-unit-inputs.toml", CONFIG + """
+[[dynamic]]
+crate = "leaf"
+file = "crates/leaf/src/lib.rs"
+function = "walk"
+reads = ["crates/*/Cargo.toml"]
+tests = ["walk::reads_manifests"]
+reason = "reads member manifests"
+""")
+        base = self.repo.commit()
+        self.repo.write(path, forwarded)
+        doc = ru.selection(self.repo.commit(), base, repository=self.repo.root)
+        self.assertEqual(doc["crates"]["leaf"]["only"], ["walk::reads_manifests"])
+        self.assertIsNone(doc["crates"]["app"]["only"])
+
+    def test_forwarding_a_different_feature_rekeys_every_crate(self):
+        path, forwarded = forwarding_workspace(self.repo)
+        self.base = self.repo.commit()
+        changed = forwarded.replace("devonly/test-support", "devonly/other")
+        self.assertEqual(self.due_after({path: changed}), ["app", "core", "devonly", "leaf"])
+
+    def test_forwarding_without_an_unconditional_dev_feature_rekeys_every_crate(self):
+        for options in ({"dev_table": 'target."cfg(windows)".dev-dependencies'},
+                        {"normal": ", optional = true"}, {"owner": "harness"},
+                        {"extra": "[lib]\ntest = false"}):
+            with self.subTest(options=options):
+                path, forwarded = forwarding_workspace(self.repo, **options)
+                self.base = self.repo.commit()
+                self.assertEqual(self.due_after({path: forwarded}), ["app", "core", "devonly", "leaf"])
+
+    def test_host_features_are_not_proven_by_a_target_dev_dependency(self):
+        path, forwarded = forwarding_workspace(self.repo)
+        self.repo.write("crates/app/Cargo.toml", crate(
+            "app", build='core = { path = "../core", features = ["test-support"] }')[0])
+        self.repo.write("crates/app/build.rs", "fn main() {}")
+        self.base = self.repo.commit()
+        self.assertEqual(self.due_after({path: forwarded}), ["app", "core", "devonly", "leaf"])
+
+    def test_host_features_include_proc_macro_consumers_with_legacy_crate_type(self):
+        path, forwarded = forwarding_workspace(self.repo)
+        self.repo.write("crates/app/Cargo.toml", crate(
+            "app", deps='core = { path = "../core", features = ["test-support"] }')[0]
+            + '\n[lib]\ncrate_type = ["proc-macro"]\n')
+        self.base = self.repo.commit()
+        self.assertEqual(self.due_after({path: forwarded}), ["app", "core", "devonly", "leaf"])
 
     def test_an_unrelated_crate_change_selects_only_that_crate(self):
         self.assertEqual(self.due_after({"crates/app/src/lib.rs": "pub fn app() { /* new */ }\n"}), ["app"])
@@ -260,12 +365,13 @@ class ReceiptAuthenticationTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def forge(self, receipt=None, shard_log=None, publisher_log=None, run_commit=None,
-              workflow="rust-units.yml", shard_job="shard", event="workflow_dispatch"):
+              workflow="rust-units.yml", shard_job="shard", event="workflow_dispatch", receipt_listing=None):
         name = ru.receipt_name("app", self.key)
         receipt = receipt or {
             "schema": 1, "producer": "validation.rust_units", "crate": "app", "key": self.key,
             "commit": self.commit, "run": 41, "publisher": ru.JOB_VERDICT,
-            "evidence_jobs": [ru.JOB_SHARD.format(index=1)], "listing": {"count": 2, "sha256": "0" * 64},
+            "evidence_jobs": [ru.JOB_SHARD.format(index=1)],
+            "listing": receipt_listing or {"count": 2, "sha256": "0" * 64},
             "passed": self.passes, "failed": []}
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
@@ -310,6 +416,97 @@ class ReceiptAuthenticationTests(unittest.TestCase):
 
     def test_an_authenticated_receipt_is_adopted(self):
         self.assertEqual(self.adopted(self.forge()), set(self.passes))
+
+    def test_authenticated_passes_survive_only_redundant_unrelated_forwarding(self):
+        path, forwarded = forwarding_workspace(self.repo, owner="leaf")
+        self.commit = self.repo.commit()
+        self.key = ru.Keys(ru.Tree(self.commit, self.repo.root), self.config).key("app")
+        for feature, expected in (("test-support", set(self.passes)), ("other", set())):
+            with self.subTest(feature=feature):
+                self.repo.write(path, forwarded.replace("devonly/test-support", f"devonly/{feature}"))
+                head = ru.Keys(ru.Tree(self.repo.commit(), self.repo.root), self.config)
+                forge = self.forge()
+                auth = ru.Authenticator(forge, current_run=99, config=self.config,
+                                        repository=str(self.repo.root), workspace_key=head.workspace_key())
+                self.assertEqual(ru.history(forge, auth, "app", head.key("app"))["passed"], expected)
+
+    def manifest_revisions(self, *, static_change=False, forward=True):
+        path, forwarded = forwarding_workspace(self.repo, owner="leaf")
+        config = CONFIG + """
+[[dynamic]]
+crate = "app"
+file = "crates/app/src/lib.rs"
+function = "walk"
+reads = ["crates/*/Cargo.toml"]
+tests = ["aa::second"]
+reason = "reads member manifests"
+"""
+        self.repo.write("validation/rust-unit-inputs.toml", config)
+        self.config = ru.Config.load(config)
+        self.commit = self.repo.commit("parent with manifest reader")
+        previous = ru.Keys(ru.Tree(self.commit, self.repo.root), self.config)
+        self.key = previous.key("app")
+        if forward:
+            self.repo.write(path, forwarded)
+        if static_change:
+            self.repo.write("crates/core/src/lib.rs", "pub fn changed() {}\n")
+        current = ru.Keys(ru.Tree(self.repo.commit(), self.repo.root), self.config)
+        self.assertEqual(current.key("app", dynamic=False) != previous.key("app", dynamic=False), static_change)
+        self.assertEqual(current.key("app") != self.key, forward or static_change)
+        return current, previous
+
+    def previous_manifest_passes(self, *, static_change=False, forward=True, **forge_options):
+        current, previous = self.manifest_revisions(static_change=static_change, forward=forward)
+        forge = self.forge(**forge_options)
+        auth = ru.Authenticator(forge, current_run=99, config=self.config,
+                                repository=str(self.repo.root), workspace_key=current.workspace_key())
+        return ru.previous_passes(forge, auth, "app", current, previous)
+
+    def test_previous_passes_keep_only_non_readers_across_a_manifest_read_change(self):
+        self.passes = ["app aa::first", "app::integration aa::second"]
+        self.assertEqual(self.previous_manifest_passes(), {"app aa::first"})
+
+    def test_previous_passes_reject_a_static_dependency_change_alongside_a_dynamic_change(self):
+        self.assertEqual(self.previous_manifest_passes(static_change=True), set())
+
+    def test_previous_passes_skip_the_already_identical_key(self):
+        self.assertEqual(self.previous_manifest_passes(forward=False), set())
+
+    def test_previous_passes_reject_a_claimed_pass_that_failed_in_the_shard(self):
+        log = evidence_log({"app aa::first": "FAIL", "app aa::second": "PASS"}, 100)
+        self.assertEqual(self.previous_manifest_passes(shard_log=log), set())
+
+    def test_previous_passes_require_an_authenticated_upload(self):
+        self.assertEqual(self.previous_manifest_passes(publisher_log="no upload"), set())
+
+    def test_adopt_and_plan_keep_manifest_readers_and_current_failures_despite_parent_passes(self):
+        base = self.commit
+        current, _ = self.manifest_revisions()
+        doc = ru.selection(current.tree.commit, base, repository=self.repo.root)
+        self.assertIsNone(doc["crates"]["app"]["only"])
+        self.passes = ["app aa::first", "app aa::second", "app aa::third"]
+        stable = {"count": len(self.passes), "sha256": ru.digest_lines(sorted(self.passes))}
+        forge = self.forge(receipt_listing=stable)
+        history = ru.history
+
+        def with_current_failure(forge, auth, crate, key):
+            if crate == "app" and key == current.key("app"):
+                return {"passed": set(), "failed": {"app aa::third"}, "listings": [stable], "runs": [42]}
+            return history(forge, auth, crate, key)
+
+        args = SimpleNamespace(selection="selection.json", output="pending.json")
+        with chdir(self.repo.root), mock.patch.dict(os.environ, {"GITHUB_TOKEN": "fixture"}, clear=True), \
+                mock.patch.object(ru, "forge_from_environment", return_value=forge), \
+                mock.patch.object(ru, "history", side_effect=with_current_failure), mock.patch.object(ru, "emit"):
+            ru.write_json(args.selection, doc)
+            self.assertEqual(ru.command_adopt(args), 0)
+            pending = ru.read_json(args.output)
+        suites = {crate: [("other", False)] for crate in pending["crates"]}
+        suites["app"] = [("aa::first", False), ("aa::second", False), ("aa::third", False)]
+        planned = ru.make_plan(doc, pending, listing(**suites), self.config, run=99)["crates"]["app"]
+        self.assertEqual(planned["listing"], stable)
+        self.assertEqual(planned["adopted"], ["app aa::first"])
+        self.assertEqual(planned["remaining"], ["app aa::second", "app aa::third"])
 
     def test_receipts_from_the_main_lane_reusable_stage_are_adopted(self):
         for event in ("workflow_call", "pull_request"):

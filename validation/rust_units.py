@@ -10,7 +10,9 @@ Four steps, one module (docs/ci/RUST-UNIT-FANOUT.md is the operating guide):
 * ``adopt`` looks up authenticated receipts for each due crate's head key.
   A test that already passed under that exact key — in any earlier run, on any
   branch — is not run again. A crate whose whole test listing passed is
-  dropped. Anything that cannot be authenticated is simply not adopted.
+  dropped. When only declared run-time reads changed from the first parent,
+  authenticated parent passes outside the reader set are also eligible.
+  Anything that cannot be authenticated runs again.
 * ``plan`` / ``shard`` build one cargo-nextest archive of the due crates and
   run it in ``slice:i/N`` partitions on idle runners. A shard checkpoints each
   pass in its job log as it happens, so one that is killed keeps them.
@@ -412,6 +414,78 @@ def dynamic_sites(tree, crate):
     return sites
 
 
+def shared_manifest_keys(tree, crates, config):
+    """Remove redundant feature forwarding only from the workspace-wide contribution.
+
+    The archive builds every included member's test targets together. For a
+    direct dependency used normally and in tests, its unconditional dev feature
+    is already enabled. A new forwarding edge to that feature cannot enable
+    anything else. This proof does not apply to host builds under resolver 2.
+    """
+    if tomllib.loads(tree.text("Cargo.toml"))["workspace"].get("resolver") != "2":
+        return {}
+    manifests = {n: tomllib.loads(tree.text(c.directory + "/Cargo.toml"))
+                 for n, c in crates.items()}
+    host = {n for n, m in manifests.items()
+            if m.get("lib", {}).get("proc-macro") or m.get("lib", {}).get("proc_macro")
+            or any("proc-macro" in m.get("lib", {}).get(field, [])
+                   for field in ("crate-type", "crate_type"))}
+    for crate in crates.values():
+        host.update(crate.deps["build"])
+    host = {member for root in host for member in closure(crates, root)}
+    result = {}
+    for name, manifest in manifests.items():
+        crate = crates[name]
+        path = crate.directory + "/Cargo.toml"
+        lib = manifest.get("lib", {})
+        features = manifest.get("features", {})
+        if (name in config.excluded or name in host or not features
+                or matches(path, config.harness) or not crate.directory.startswith("crates/")
+                or manifest["package"].get("autolib") is False
+                or not lib.get("test", True) or "path" in lib or "required-features" in lib
+                or crate.directory + "/src/lib.rs" not in tree.entries):
+            continue
+        redundant = set()
+        for dep in crate.deps["normal"] & crate.deps["dev"]:
+            normal = manifest.get("dependencies", {}).get(dep)
+            dev = manifest.get("dev-dependencies", {}).get(dep)
+            if not all(isinstance(d, dict) and set(d) <= {"path", "features"}
+                       and d.get("path") == "../" + dep for d in (normal, dev)):
+                continue
+            if (dep in config.excluded or dep in host or crates[dep].directory != "crates/" + dep
+                    or posixpath.dirname(crate.directory) != "crates"
+                    or dep in manifest.get("build-dependencies", {})
+                    or any(dep in deps for t in manifest.get("target", {}).values()
+                           for _, deps in _dependency_tables(t))
+                    or not isinstance(dev.get("features"), list)):
+                continue
+            redundant.update(f"{dep}/{feature}" for feature in dev["features"])
+        if not redundant:
+            continue
+        # Keep all bytes outside simple feature arrays. Verify the edit
+        # against parsed TOML to reject lookalikes in strings or other tables.
+        source = tree.text(path)
+        canonical = source
+        for feature, edges in features.items():
+            if not isinstance(edges, list) or not all(isinstance(e, str) for e in edges):
+                continue
+            pattern = rf"(?m)^{re.escape(feature)}[ \t]*=[ \t]*(\[[^\]\r\n]*\])"
+            arrays = list(re.finditer(pattern, canonical))
+            if len(arrays) != 1:
+                continue
+            start, end = arrays[0].span(1)
+            kept = [edge for edge in edges if edge not in redundant]
+            canonical = canonical[:start] + json.dumps(kept) + canonical[end:]
+            features[feature] = kept
+        try:
+            if tomllib.loads(canonical) != manifest:
+                continue
+        except tomllib.TOMLDecodeError:
+            continue
+        result[path] = "unified-" + hashlib.sha256(canonical.encode()).hexdigest()
+    return result
+
+
 class Keys:
     """Content keys for every unit crate of one tree."""
 
@@ -433,6 +507,7 @@ class Keys:
             crate.directory + "/Cargo.toml" for crate in self.crates.values()
         }
         self._own = {}
+        self.unified = shared_manifest_keys(tree, self.crates, config)
 
     def own_inputs(self, name):
         """Inputs a crate contributes to every crate whose closure holds it."""
@@ -468,18 +543,29 @@ class Keys:
         return sorted({test for site in self.config.dynamic if site["crate"] == name and site["reads"]
                        for test in site["tests"]})
 
-    def inputs(self, name, dynamic=True):
-        paths = set(self.shared)
+    def direct_inputs(self, name, dynamic=True):
+        paths = set()
         for member in closure(self.crates, name):
             paths |= self.own_inputs(member)
         if dynamic:
             paths |= self.dynamic_inputs(name)
         return paths
 
+    def inputs(self, name, dynamic=True):
+        return self.shared | self.direct_inputs(name, dynamic)
+
+    def contributions(self, name, dynamic=True):
+        # Direct inputs win even if the same path also contributes globally.
+        direct = self.direct_inputs(name, dynamic)
+        entries = {path: self.tree.entries[path] for path in self.shared | direct}
+        for path, key in self.unified.items():
+            if path not in direct:
+                entries[path] = (entries[path][0], key)
+        return entries
+
     def key(self, name, dynamic=True):
         lines = [KEY_VERSION, f"crate {name}"]
-        for path in sorted(self.inputs(name, dynamic)):
-            mode, oid = self.tree.entries[path]
+        for path, (mode, oid) in sorted(self.contributions(name, dynamic).items()):
             lines.append(f"{mode} {oid} {path}")
         return digest_lines(lines)
 
@@ -518,10 +604,8 @@ def changed_inputs(head, base, name, limit=5):
     """A few input paths that differ, to say why a crate is due."""
     if name not in base.crates:
         return ["(crate is new)"]
-    now, before = head.inputs(name), base.inputs(name)
-    changed = sorted(p for p in now | before
-                     if head.tree.entries.get(p) != base.tree.entries.get(p)
-                     or (p in now) != (p in before))
+    now, before = head.contributions(name), base.contributions(name)
+    changed = sorted(p for p in now.keys() | before.keys() if now.get(p) != before.get(p))
     return changed[:limit] + ([f"... {len(changed) - limit} more"] if len(changed) > limit else [])
 
 
@@ -949,6 +1033,21 @@ def history(forge, authenticator, crate, key):
     # A pass recorded anywhere under this key outranks a failure elsewhere:
     # every test only has to pass once on these exact inputs.
     return {"passed": passed, "failed": failed - passed, "listings": listings, "runs": runs}
+
+
+def previous_passes(forge, authenticator, crate, current_keys, previous_keys):
+    """Credit only non-readers when a parent differs solely in run-time reads."""
+    readers = set(current_keys.dynamic_tests(crate))
+    if not readers or crate not in previous_keys.units:
+        return set()
+    previous = previous_keys.key(crate)
+    if (previous == current_keys.key(crate)
+            or current_keys.key(crate, dynamic=False) != previous_keys.key(crate, dynamic=False)):
+        return set()
+    # The old full key authenticates the original evidence. Never credit a
+    # previous listing or a test that could have observed the modified files.
+    found = history(forge, authenticator, crate, previous)
+    return {case for case in found["passed"] if case.split(" ", 1)[1] not in readers}
 
 
 def fully_passed(listing_options, passed):
@@ -1539,12 +1638,21 @@ def command_select(args):
 
 def command_adopt(args):
     doc = read_json(args.selection)
-    config = Config.load(Tree(doc["head"]).text(str(CONFIG)))
+    tree = Tree(doc["head"])
+    config = Config.load(tree.text(str(CONFIG)))
+    current = Keys(tree, config)
     pending = {"schema": SCHEMA, "head": doc["head"], "base": doc["base"], "crates": {}, "adopted": {}}
     forge = forge_from_environment() if os.environ.get("GITHUB_TOKEN") else None
-    workspace_key = doc.get("workspace") or Keys(Tree(doc["head"]), config).workspace_key()
+    workspace_key = doc.get("workspace") or current.workspace_key()
     authenticator = (Authenticator(forge, int(os.environ.get("GITHUB_RUN_ID", "0")), config,
                                    workspace_key=workspace_key) if forge else None)
+    previous = None
+    if forge and any(entry["due"] and entry.get("only") is None and current.dynamic_tests(crate)
+                     for crate, entry in doc["crates"].items()):
+        try:
+            previous = Keys(Tree(tree.commit + "^1"), config)
+        except (UnitsError, KeyError, tomllib.TOMLDecodeError):
+            print("No usable first parent for dynamic reads; keeping the ordinary selection")
     for crate, entry in sorted(doc["crates"].items()):
         if not entry["due"]:
             continue
@@ -1555,6 +1663,12 @@ def command_adopt(args):
                                          "passed": len(found["passed"])}
             print(f"{crate}: every test already passed under key {entry['key'][:16]}; not run")
             continue
+        if previous and entry.get("only") is None and current.key(crate) == entry["key"]:
+            reusable = previous_passes(forge, authenticator, crate, current, previous)
+            additional = reusable - found["failed"] - found["passed"]
+            if additional:
+                print(f"{crate}: reused {len(additional)} non-reader passes from the parent key")
+                found["passed"].update(additional)
         pending["crates"][crate] = {"key": entry["key"], "passed": sorted(found["passed"]),
                                     "only": entry.get("only")}
     write_json(args.output, pending)
@@ -1574,7 +1688,7 @@ def command_plan(args):
     adopted = sum(len(c["adopted"]) for c in plan["crates"].values())
     where = "on spot VMs (AWS fan-out)" if plan["executor"] == "fanout" else f"in {plan['shards']} shard(s)"
     summarize([f"Rust units plan: {total} tests to run {where}; "
-               f"{adopted} already passed under the same keys."] +
+               f"{adopted} already passed with matching test inputs."] +
               [f"- `{name}`: {len(c['remaining']) + len(c['serial'])} to run of {c['listing']['count']}"
                for name, c in sorted(plan["crates"].items())])
     emit("shards", list(range(1, plan["shards"] + 1)) if total else [])
@@ -1619,10 +1733,8 @@ def command_verdict(args):
     shards = [JOB_SHARD.format(index=i) for i in sorted(reported | set(checkpoints))]
     out = []
     for crate in sorted(plan["crates"]):
-        # This run's own outcomes only. The adopted passes stay provable from
-        # their original receipts under the same name; a later lookup unions
-        # them, which is what lets a whole crate be skipped once its listing
-        # has passed piecewise.
+        # Publish only this run's own outcomes. Reused passes remain tied to
+        # the original receipts and logs, including non-readers from a parent.
         out.append(crate_receipt(plan, crate, claimed, run, JOB_VERDICT, shards))
     write_crate_receipts(args.output, out)
     failures = {crate: r["failed"] for crate, r in zip(sorted(plan["crates"]), out) if r["failed"]}
