@@ -720,29 +720,24 @@ impl DvrStore for SqliteStore {
             .map(|(start, id)| (start, id.to_owned()))
             .unwrap_or((i64::MAX, String::new()));
         let limit = limit.clamp(1, DVR_RECORDINGS_LIST_PAGE);
-        let states = state_json(&filter.states)?;
-        // An explicit list is honoured as written — naming `deleted` is how a
-        // caller asks for history — and `include_deleted` only decides what an
-        // empty list means.
-        let state_clause = if filter.states.is_empty() {
-            if filter.include_deleted {
-                "1 = 1"
-            } else {
-                "state <> 'deleted'"
-            }
-        } else {
-            "state IN (SELECT value FROM json_each(?3))"
-        };
+        let states = (!filter.states.is_empty())
+            .then(|| state_json(&filter.states))
+            .transpose()?;
         let before = filter.before_capture_start;
-        let default_page = filter.states.is_empty() && !filter.include_deleted && before.is_none();
+        let include_deleted = filter.include_deleted;
         self.with_read(move |conn| {
-            let sql = recording_page_sql(state_clause, default_page);
-            let mut statement = conn.prepare(&sql)?;
-            let rows = statement.query_map(
-                params![after_start, after_id, states, before, limit],
-                recording_from_row,
-            )?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            with_recording_page(
+                (after_start, &after_id),
+                states.as_deref(),
+                include_deleted,
+                before,
+                limit,
+                |sql, values| {
+                    let mut statement = conn.prepare(sql)?;
+                    let rows = statement.query_map(values, recording_from_row)?;
+                    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+                },
+            )
         })
         .await
     }
@@ -1681,24 +1676,54 @@ mod catalog_purge_tests {
     }
 }
 
-fn recording_page_sql(state_clause: &str, default_page: bool) -> String {
-    // Only the default page uses the partial index. State and cutoff filters
-    // keep the planner free to drive from their existing indexes.
-    let (cursor, state_clause) = if default_page {
-        (
-            "airing_start <= ?1 AND (airing_start < ?1 OR id > ?2)",
-            crate::dvr::DVR_DEFAULT_RECORDING_PAGE_STATE,
-        )
+fn with_recording_page<T>(
+    cursor: (i64, &str),
+    states: Option<&str>,
+    include_deleted: bool,
+    before: Option<i64>,
+    limit: i64,
+    run: impl FnOnce(&str, &[&dyn rusqlite::ToSql]) -> T,
+) -> T {
+    let (start, id) = cursor;
+    if let Some(states) = states {
+        // An explicit list controls state visibility, including deleted rows.
+        return run(
+            &format!(
+                "SELECT {RECORDING_COLS} FROM dvr_recordings \
+                 WHERE (airing_start < ?1 OR (airing_start = ?1 AND id > ?2)) \
+                   AND state IN (SELECT value FROM json_each(?3)) \
+                   AND (?4 IS NULL OR capture_start < ?4) \
+                 ORDER BY airing_start DESC, id LIMIT ?5"
+            ),
+            params![start, id, states, before, limit],
+        );
+    }
+    if !include_deleted && before.is_none() {
+        // The exact predicate and airing bound let the default page seek the
+        // partial index without sorting the latest recordings.
+        let state = crate::dvr::DVR_DEFAULT_RECORDING_PAGE_STATE;
+        return run(
+            &format!(
+                "SELECT {RECORDING_COLS} FROM dvr_recordings \
+                 WHERE airing_start <= ?1 AND (airing_start < ?1 OR id > ?2) AND {state} \
+                 ORDER BY airing_start DESC, id LIMIT ?3"
+            ),
+            params![start, id, limit],
+        );
+    }
+    let visibility = if include_deleted {
+        "1 = 1"
     } else {
-        (
-            "(airing_start < ?1 OR (airing_start = ?1 AND id > ?2))",
-            state_clause,
-        )
+        "state <> 'deleted'"
     };
-    format!(
-        "SELECT {RECORDING_COLS} FROM dvr_recordings \
-         WHERE {cursor} AND {state_clause} AND (?4 IS NULL OR capture_start < ?4) \
-         ORDER BY airing_start DESC, id LIMIT ?5"
+    run(
+        &format!(
+            "SELECT {RECORDING_COLS} FROM dvr_recordings \
+             WHERE (airing_start < ?1 OR (airing_start = ?1 AND id > ?2)) \
+               AND {visibility} AND (?3 IS NULL OR capture_start < ?3) \
+             ORDER BY airing_start DESC, id LIMIT ?4"
+        ),
+        params![start, id, before, limit],
     )
 }
 
@@ -1731,14 +1756,19 @@ mod recording_page_tests {
                     "DROP INDEX dvr_recordings_airing_page; PRAGMA user_version=160;",
                 )?;
                 SqliteStore::migrate(connection)?;
-                let sql = recording_page_sql("state <> 'deleted'", true);
-                let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                let plan = statement
-                    .query_map(params![300_i64, "a", "[]", None::<i64>, 2_i64], |row| {
-                        row.get::<_, String>(3)
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?
-                    .join("\n");
+                let plan = with_recording_page(
+                    (300, "a"),
+                    None,
+                    false,
+                    None,
+                    2,
+                    |sql, values| -> rusqlite::Result<String> {
+                        let mut statement =
+                            connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                        let rows = statement.query_map(values, |row| row.get::<_, String>(3))?;
+                        Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
+                    },
+                )?;
                 assert!(
                     plan.contains("SEARCH dvr_recordings USING INDEX dvr_recordings_airing_page")
                         && !plan.contains("TEMP B-TREE"),
