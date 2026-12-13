@@ -44,6 +44,15 @@ enum PlaybackInfoPager {
         return refocus(target, previous: previous, current: current)
     }
 
+    /// The Overview row focus moves to when the topic rows change under it
+    /// (§4), or nil to leave it: the same rule as a topic page's groups. The
+    /// Stats strip row is not a topic and never moves, and with no row
+    /// focused there is nothing to move.
+    static func rowFocus(_ focused: String?, previous: [String], current: [String]) -> String? {
+        guard let focused, focused != "strip" else { return nil }
+        return retarget(focused, previous: previous, current: current)
+    }
+
     /// A new page's focus: the group the topic named, else its first group.
     static func firstFocus(_ groups: [PlaybackInfoGroup], preferring title: String?) -> String? {
         groups.first { $0.title == title }?.id ?? groups.first?.id
@@ -202,11 +211,10 @@ struct PlaybackInfoTelevisionPanel: View {
                 ?? document.topics.first?.id
             Task { @MainActor in await Task.yield(); focusedTopic = target }
         }
-        .onChange(of: document.topics.map(\.id)) { _, ids in
+        .onChange(of: document.topics.map(\.id)) { previous, ids in
             // A focused row that disappears hands focus to the nearest one.
-            if let current = focusedTopic, current != "strip", !ids.contains(current) {
-                focusedTopic = ids.first
-            }
+            guard let target = PlaybackInfoPager.rowFocus(focusedTopic, previous: previous, current: ids) else { return }
+            focusedTopic = target
         }
     }
 

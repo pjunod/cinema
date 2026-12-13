@@ -726,6 +726,22 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertEqual(PlaybackInfoPager.retarget("b", previous: ["a", "b", "c"], current: ["a", "c"]), "c")
     }
 
+    func testALostOverviewRowHandsFocusToTheNearestRow() {
+        let rows = ["picture", "audio", "audio.Subtitles", "health", "diagnostics"]
+        // The next row, then the previous one: never the first row.
+        XCTAssertEqual(PlaybackInfoPager.rowFocus("audio.Subtitles", previous: rows,
+                                                  current: ["picture", "audio", "health", "diagnostics"]), "health")
+        XCTAssertEqual(PlaybackInfoPager.rowFocus("diagnostics", previous: ["picture", "audio", "diagnostics"],
+                                                  current: ["picture", "audio"]), "audio")
+        // The same answer the topic page gives a lost group.
+        XCTAssertEqual(PlaybackInfoPager.rowFocus("audio", previous: rows, current: ["picture", "health"]),
+                       PlaybackInfoPager.retarget("audio", previous: rows, current: ["picture", "health"]))
+        // A row still there, the Stats strip row and no focus stay put.
+        XCTAssertNil(PlaybackInfoPager.rowFocus("health", previous: rows, current: ["health", "diagnostics"]))
+        XCTAssertNil(PlaybackInfoPager.rowFocus("strip", previous: rows, current: ["diagnostics"]))
+        XCTAssertNil(PlaybackInfoPager.rowFocus(nil, previous: rows, current: ["diagnostics"]))
+    }
+
     func testAPageChangeEndsOnItsFirstGroupInEitherOrder() {
         let old = ["p.1", "p.2", "p.3"]
         let groups = [PlaybackInfoGroup(id: "q.1", title: "One", rows: []), PlaybackInfoGroup(id: "q.2", title: "Two", rows: [])]
