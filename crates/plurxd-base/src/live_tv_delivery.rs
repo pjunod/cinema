@@ -395,7 +395,7 @@ impl LiveDeliveryPlan {
     /// unscaled encode keeps whatever frame the tuner delivers, which the plan
     /// only probed, and no filter fixes the frame rate, so neither is a value
     /// the plan decides.
-    pub(crate) fn sent_stream(
+    pub fn sent_stream(
         &self,
         session_id: &str,
     ) -> plurx_core::playback::sent_stream::SentStream {

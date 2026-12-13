@@ -4222,7 +4222,7 @@ fn hls_master_advertises_the_output_frame_size_or_omits_it() {
         frame_rate: None,
     };
     let master = |file: &plurx_core::domain::MediaFile, context: &HlsContext| {
-        String::from_utf8(crate::http::hls::source_native_master(
+        String::from_utf8(crate::transcode::playlist_text::source_native_master(
             file,
             None,
             context,
