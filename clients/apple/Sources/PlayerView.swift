@@ -3169,6 +3169,7 @@ struct PlayerView: View {
             #endif
         }
         .accessibilityLabel("Playback info")
+        .accessibilityIdentifier("player-playback-info")
         #if os(tvOS)
         .buttonStyle(TVPlayerControlButtonStyle())
         .focusEffectDisabled()

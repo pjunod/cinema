@@ -39,6 +39,9 @@ function harness(route="#/"){
     TOKEN:"token",ME:{id:1,is_admin:true},location:{hash:route},PLAYER:{fileId:1,sessionId:"session",_seekPending:null},
     LIVE_TV:{serial:1,pendingChannel:null},LIVE_TV_LEASE:{current:null},LIB_VIEW:null,LIB_PER:"all",LIB_PAGE_AT:0,WATCH_ITEM_PAGE:null,AUTOPLAY:null,
     PlaybackPolicy:policy,liveTvHost:()=>host,playerInputState:()=>player.classList.contains("idle")?"hidden":"transport",
+    // No Playback info panel is open in this harness, so the panel's own
+    // outcomes (Back closes it, idle waits) never apply.
+    playerPanelOutcome:()=>null,
     playerSeekPending:()=>context.PLAYER._seekPending!=null,
     applyPlayerOutcome:(outcome,ctx)=>{calls.push(outcome);if(outcome==="reveal")player.classList.remove("idle");if(outcome==="preview")context.PLAYER._seekPending=20;return true;},
     liveTvInputState:()=>"fullscreen_controls",liveTvApplyOutcome:outcome=>{calls.push(outcome);return true;},

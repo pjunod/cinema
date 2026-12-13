@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.playback-info-tv-focus-review-20261213"
+commits = ["05df0c6188dceeeaf14e73b3802ff8469f22f845"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "fun resolve(shown: List<String>, keyPages: Map<String, Int>): String? = if (landed) null else"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTvFocusTest.kt"
+test_anchor = "fun aGroupAppearingAboveTheFocusedOneDoesNotMoveFocus()"

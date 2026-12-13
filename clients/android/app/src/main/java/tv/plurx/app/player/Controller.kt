@@ -830,6 +830,16 @@ class Controller internal constructor(
     val progressiveStreamId: String?
         get() = progressiveStreamIdState?.takeIf { progressiveTransport }
 
+    /**
+     * The continuous HLS rendition presenting, by its server key (the row's
+     * `rendition_id`, the key a session's `sent_stream.rendition` names). Null
+     * when this player is not on a continuous attachment or the rendition
+     * cannot be told apart by its height: then no rendition is compared.
+     */
+    val presentingRenditionId: String?
+        get() = continuousAttachment?.takeIf { player === continuousPlayer }
+            ?.rendition(player.videoSize.height)?.text("rendition_id")
+
     var encoder: String? = null
         private set
 
@@ -1026,8 +1036,12 @@ class Controller internal constructor(
     var statusPollingVisible: () -> Boolean = { false }
     var playbackStallCount by mutableIntStateOf(0)
         private set
-    var lastTimeToFirstFrameMs by mutableStateOf<Long?>(null)
-        private set
+    /** Whether a frame has been presented, and the opening's time to first frame. */
+    private val firstFrame = FirstFrameRecord()
+    val lastTimeToFirstFrameMs: Long?
+        get() = firstFrame.timeToFirstFrameMs
+    val presentedFirstFrame: Boolean
+        get() = firstFrame.presented
 
     /**
      * This player's passive control reporting. Nothing about playback depends
@@ -1592,7 +1606,8 @@ class Controller internal constructor(
             establishedPlayback = true
             openingDestinationMs = null
             openStallTracker.reset()
-            lastTimeToFirstFrameMs = playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs
+            // A seek's first frame is unmeasured and must not read as not started.
+            firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)
             // The client's own presentation proof: an actual frame on the
             // surface, on the generation that is attached, foreground, with
             // playback requested (contract §3.4).

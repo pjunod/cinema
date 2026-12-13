@@ -68,4 +68,45 @@ class PlaybackInfoNavigationTest {
         navigator.reconcile(listOf(InfoPage.Overview, InfoPage.Diagnostics))
         assertEquals(InfoPage.Overview, navigator.page)
     }
+
+    @Test
+    fun onlyTheViewersMovesAreVisits() {
+        // The page the panel opens on is not a visit, so a stored Details is
+        // not rewritten to Standard by opening (§3).
+        val navigator = PlaybackInfoNavigator(InfoPage.Overview)
+        assertEquals(null, navigator.visit)
+        navigator.open(InfoPage.Audio)
+        assertEquals(InfoPage.Audio, navigator.visit?.page)
+        val number = navigator.visit?.number
+        // A fallback when the page's readings go is not a visit either.
+        navigator.reconcile(listOf(InfoPage.Overview, InfoPage.Diagnostics))
+        assertEquals(InfoPage.Overview, navigator.page)
+        assertEquals(number, navigator.visit?.number)
+    }
+
+    @Test
+    fun aReturnTopicWhosePageWentIsForgotten() {
+        val navigator = PlaybackInfoNavigator()
+        navigator.open(InfoPage.Audio)
+        navigator.backToOverview()
+        assertEquals(InfoPage.Audio, navigator.returnTopic)
+        navigator.reconcile(listOf(InfoPage.Overview, InfoPage.Diagnostics))
+        assertEquals(null, navigator.returnTopic)
+    }
+
+    @Test
+    fun aStepEitherChangesThePageOrDoesNothing() {
+        // A step never "moves" to the page already shown, which would leave
+        // a television's focus waiting on a turn node for an entry that the
+        // page does not bring (§3).
+        val pages = listOf(InfoPage.Overview, InfoPage.Picture, InfoPage.Audio, InfoPage.Health, InfoPage.Diagnostics)
+        (InfoPage.entries).forEach { from ->
+            listOf(-1, 1).forEach { delta ->
+                val navigator = PlaybackInfoNavigator(from)
+                val moved = navigator.step(delta, pages)
+                if (moved) org.junit.Assert.assertNotEquals("$from by $delta", from, navigator.page)
+                else org.junit.Assert.assertEquals("$from by $delta", from, navigator.page)
+            }
+        }
+    }
 }

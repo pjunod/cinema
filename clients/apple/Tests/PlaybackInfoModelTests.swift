@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 @testable import plurx
 
 /// The playback info page model (docs/clients/PLAYBACK-INFO-DESIGN.md §2):
@@ -358,8 +359,7 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertEqual(bitmap.maxY, 1080, accuracy: 0.5, "bitmap subtitles stay on the picture's bottom edge")
         XCTAssertEqual(bitmap.width, 1152, accuracy: 0.5)
         XCTAssertEqual(CaptionClearance.visibleFraction(videoRect: bounds, bounds: bounds, clearance: 0.4), 0.6, accuracy: 0.001)
-        XCTAssertNil(CaptionClearance.textStyleRules(visibleFraction: 1))
-        XCTAssertEqual(CaptionClearance.textStyleRules(visibleFraction: 0.6)?.count, 1)
+        XCTAssertEqual(CaptionClearance.textStyleRules(visibleFraction: 0.6).count, 1)
     }
 
     // MARK: Television paging
@@ -752,5 +752,14 @@ final class PlaybackInfoModelTests: XCTestCase {
         let end = try XCTUnwrap(body.range(of: "\n        }"))
         XCTAssertTrue(body[..<end.lowerBound].contains("stripPinned = false"))
         XCTAssertTrue(source.contains("        showStats = false\n        stripPinned = false"), "and at teardown")
+    }
+
+    func testClosingThePanelClearsCaptionRulesWithAnEmptyList() {
+        // Nil reaches MediaToolbox as a NULL array and crashes the app when
+        // the panel closes; an empty list clears the override safely.
+        let rules: [AVTextStyleRule]? = CaptionClearance.textStyleRules(visibleFraction: 1)
+        XCTAssertNotNil(rules)
+        XCTAssertEqual(rules?.isEmpty, true)
+        XCTAssertEqual(CaptionClearance.textStyleRules(visibleFraction: 2).isEmpty, true)
     }
 }

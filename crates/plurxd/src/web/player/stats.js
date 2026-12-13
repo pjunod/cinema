@@ -157,7 +157,7 @@ function playbackInfoSentStream(raw,binding){
       if(binding.audioIndex!=null&&index!=null&&index!==binding.audioIndex){ audio=null; leaves.audio=[]; }
     }
   }
-  const basis=list=>list.some(leaf=>leaf.basis==="sampled")?"sampled":"planned";
+  const basis=list=>list.length&&list.every(leaf=>leaf.basis==="sampled")?"sampled":"planned";
   return {packaging,container,video,audio,basis:basis(leaves.video.length?leaves.video:leaves.stream),
     audioBasis:basis(leaves.audio)};
 }
@@ -192,7 +192,11 @@ function playbackInfoComparison(kind,source,sent,language){
       ["codec","Codec",src.codec,sentVideo.codec],["bitrate","Bitrate",src.bitrate,sentVideo.bitrate],
       ["frame_rate","Frame rate",src.frameRate,sentVideo.frameRate],["container","Container",src.container,sentVideo.container]])
   };
-  const sa=src.audio||{},acopy=!!audio&&audio.action==="copy";
+  // A copy is the track sent unchanged, unless it names another codec: the
+  // server copies a companion of the same program (the AC-3 an HDMV TrueHD
+  // stream interleaves), and that is what is sent.
+  const sa=src.audio||{};
+  const acopy=!!audio&&audio.action==="copy"&&(!audio.codec||piName(PI_AUDIO_CODEC,audio.codec)===sa.codec);
   const apair=pair&&!!audio&&!acopy;
   const audioRows=[["codec","Codec",sa.codec,apair&&audio.codec?piName(PI_AUDIO_CODEC,audio.codec):null],
     ["channels","Channels",sa.channels,apair?piChannels(audio.channels):null],
@@ -365,7 +369,9 @@ function playbackInfoModel(r){
   }
   if(pageIds.includes("audio")){
     const language=comparison.sentLanguage;
-    const audioLine=join([language,comparison.sentAudio]);
+    // The readings' delivered audio carries the fallbacks a description
+    // lacks (the start response, the loaded rendition); never the source.
+    const audioLine=join([language,has("delivered_audio")?piValueText(values.delivered_audio):comparison.sentAudio]);
     topics.push({id:"audio",title:"Audio",page:"audio",line:audioLine||null,change:comparison.audioChange});
   }
   if(has("subtitles")) topics.push({id:"subtitles",title:"Subtitles",page:pageIds.includes("audio")?"audio":null,
@@ -529,7 +535,10 @@ function piTabbables(root){
   return piFocusables(root).filter(node=>node.tabIndex>=0);
 }
 // Tab and Shift+Tab cycle inside an open panel and never walk out of it.
+// A sheet covers the player's controls and is modal, so Tab cycles inside it;
+// the docked panel sits beside the picture and Tab walks out of it.
 function piCycleTab(root,event){
+  if(root.getAttribute("aria-modal")!=="true") return;
   const items=piTabbables(root);
   if(!items.length) return;
   const at=items.indexOf(document.activeElement),step=event.shiftKey?-1:1;
@@ -577,7 +586,7 @@ function playbackInfoModeFor(page){
 }
 function playbackInfoRemember(mode,topic){
   try{
-    localStorage.setItem("plurx_stats_mode",mode);
+    if(mode) localStorage.setItem("plurx_stats_mode",mode);
     if(topic) localStorage.setItem("plurx_stats_topic",topic);
   }catch(e){}
 }
@@ -594,7 +603,11 @@ function createPlaybackInfoView(options){
 }
 function playbackInfoRefresh(view){
   const readings=view.readings();
-  if(!readings){ if(view.open||view.pinned) playbackInfoClose(view,{restore:view.open,unpin:true}); return; }
+  if(!readings){
+    if(view.open||view.pinned) playbackInfoClose(view,{restore:view.open,unpin:true});
+    const strip=view.strip&&view.strip(); if(strip) strip.hidden=true;
+    return;
+  }
   const model=playbackInfoModel(readings);
   view.model=model;
   if(view.open){
@@ -603,7 +616,8 @@ function playbackInfoRefresh(view){
     if(panel){
       playbackInfoLayout(view);
       playbackInfoMorph(panel,playbackInfoPanelHtml(model,view.page,view.form,
-        {idPrefix:view.idPrefix,pin:view.strip!=null,copyLabel:view.copied?"Copied":"Copy report"}));
+        {idPrefix:view.idPrefix,pin:view.strip!=null,
+          copyLabel:view.copied==="failed"?"Couldn't copy: the browser refused":view.copied?"Copied":"Copy report"}));
     }
   }
   const strip=view.strip&&view.strip();
@@ -624,9 +638,18 @@ function playbackInfoLayout(view){
     panel.classList.remove("pi-dock","pi-side","pi-bottom");
     panel.classList.add(`pi-${form}`);
   }
+  panel.setAttribute("aria-modal",form==="dock"?"false":"true");
   // Docking refits the picture's box and nothing else: the player element,
   // its measured size and the stream stay as they are.
   if(container) container.classList.toggle("pi-docked",view.open&&form==="dock");
+}
+// Geometry moved (a scroll, a resize): refit the form and rebuild only when
+// the form itself changed, since the tab row belongs to the docked form.
+function playbackInfoReposition(view){
+  if(!view.open) return;
+  const before=view.form;
+  playbackInfoLayout(view);
+  if(view.form!==before) playbackInfoRefresh(view);
 }
 function playbackInfoTick(view){
   clearInterval(view.timer); view.timer=null;
@@ -668,7 +691,9 @@ function playbackInfoClose(view,{restore=true,unpin=false}={}){
 function playbackInfoGo(view,page,group){
   if(!view.model||!view.model.tabs.includes(page)) return;
   view.page=page;
-  if(view.persist) playbackInfoRemember(playbackInfoModeFor(page),PI_TOPICS.includes(page)?page:null);
+  // While the strip is pinned the stored mode stays "mini": browsing the
+  // panel remembers the topic, not a mode the pin contradicts.
+  if(view.persist) playbackInfoRemember(view.pinned?null:playbackInfoModeFor(page),PI_TOPICS.includes(page)?page:null);
   playbackInfoRefresh(view);
   const panel=view.panel(),body=panel&&panel.querySelector(".pi-body");
   if(body) body.scrollTop=0;
@@ -710,11 +735,15 @@ function playbackInfoExpand(view){
 }
 async function playbackInfoCopy(view){
   if(!view.model) return;
-  try{ await navigator.clipboard.writeText(playbackInfoReport(view.model)); view.copied=true; }
-  catch(e){ view.copied=false; }
+  // The clipboard exists only on a secure origin; a refusal is said, not hidden.
+  try{
+    if(!navigator.clipboard||typeof navigator.clipboard.writeText!=="function") throw new Error("no clipboard");
+    await navigator.clipboard.writeText(playbackInfoReport(view.model)); view.copied=true;
+  }
+  catch(e){ view.copied="failed"; }
   playbackInfoRefresh(view);
   clearTimeout(view.copyTimer);
-  view.copyTimer=setTimeout(()=>{ view.copied=false; playbackInfoRefresh(view); },2000);
+  view.copyTimer=setTimeout(()=>{ view.copied=false; playbackInfoRefresh(view); },view.copied==="failed"?4000:2000);
 }
 // One delegated listener per element: tabs, topic rows and header actions.
 function playbackInfoWire(view,panel,strip){
@@ -1060,8 +1089,9 @@ function playbackInfoPlayerKind(p,sent,stream){
   const action=sent&&sent.video?sent.video.action:stream?stream.action:null;
   if(action==="copy") return "R";
   if(!action&&p.method==="remux") return "R";
-  const h=p.health;
-  if(p.vod&&h&&h.producer_state==="complete"&&h.admitted) return "C";
+  // Decided once per session from its first sample: a transcode that
+  // finishes while it plays stays a transcode (design §2.7).
+  if(p.vod&&p.sessionId&&p.cachedTranscodeSessions?.get(p.sessionId)) return "C";
   return "T";
 }
 // The server's job state in the suite's words, the hold folded in (§5).
@@ -1112,6 +1142,61 @@ function playbackInfoHealthAges(p,values,notices){
   if(failed||age>PI_STALE_MS) for(const id of PI_SERVER_FIELDS) if(values[id]!=null) ages[id]=`${Math.round(age/1000)} s ago`;
   return ages;
 }
+// Started is a fact about the attached picture, not about the start-time
+// metric: a seek before the first frame leaves ttffMs unset for good.
+function playbackInfoPlayerStarted(p,v){
+  if(!v) return false;
+  return p.ttffMs!=null||p.presentationAdvancedAt!=null||v.readyState>=2&&v.currentTime>0;
+}
+// The family rendition the player is on, from its media playlist URL
+// (/hls/{session}/video/{rendition}/index.m3u8, API §9.6). A single-rendition
+// session's playlist and a browser's own HLS name none, so there is nothing
+// to compare and the session key alone binds the description.
+function playbackInfoPlayingRendition(p){
+  const level=p.hls&&p.hls.levels&&p.hls.levels[p.hls.currentLevel];
+  const raw=level&&(level.uri||level.url);
+  const url=Array.isArray(raw)?raw[0]:raw;
+  const match=typeof url==="string"?url.match(/\/hls\/[^/?#]+\/video\/([0-9a-f]{64})\/index\.m3u8/):null;
+  return match?match[1]:null;
+}
+// The audio codec an HLS playlist declares (RFC 6381), by family.
+function piRenditionCodec(codecs){
+  if(typeof codecs!=="string") return null;
+  const code=codecs.split(",").map(c=>c.trim().toLowerCase()).find(c=>/^(mp4a|ac-3|ec-3|opus|flac|alac)/.test(c));
+  return !code?null:code==="mp4a.40.34"?"MP3":code.startsWith("mp4a")?"AAC":code==="ac-3"?"AC-3":code==="ec-3"?"E-AC-3"
+    :piName(PI_AUDIO_CODEC,code);
+}
+// The audio this session delivers, best evidence first:
+// 1. the server's description of what it sends (the source track only where
+//    the source is what is sent: direct play, or a copy);
+// 2. the start response's delivery, while this session plays the track it
+//    was started for (a split session's soundtrack switch leaves it behind);
+// 3. the rendition the player loaded, as its playlist declares it.
+// Without any of them there is no reading: the source track never stands in.
+function playbackInfoDeliveredAudio(p,sentAudio){
+  if(sentAudio) return sentAudio;
+  const action=p.deliveredAudio&&p.deliveredAudio.action,bound=p.deliveredAudioFor;
+  const track=p.audio&&p.audio[p.curAudio];
+  if(action&&(action.kind==="copy"||action.kind==="encode")&&bound&&p.sessionId&&bound.session===p.sessionId
+    &&track&&bound.track===track.index){
+    const text=[piName(PI_AUDIO_CODEC,action.codec),piChannels(action.channels)].filter(Boolean).join(" ");
+    if(text) return text;
+  }
+  const hls=p.hls;
+  if(!hls) return null;
+  const tracks=Array.isArray(hls.audioTracks)?hls.audioTracks:[];
+  const rendition=tracks.length?(p.selectedAudioRendition
+    ?tracks.find(t=>t&&t.attrs&&t.attrs["STABLE-RENDITION-ID"]===p.selectedAudioRendition):tracks[hls.audioTrack]):null;
+  if(rendition){
+    const declared=rendition.attrs&&rendition.attrs.CHANNELS;
+    // "16/JOC" counts objects, not channels.
+    const channels=typeof declared==="string"&&/^\d+$/.test(declared)?piChannels(Number(declared)):null;
+    return [piRenditionCodec(rendition.audioCodec||(rendition.attrs&&rendition.attrs.CODECS)),channels].filter(Boolean).join(" ")||null;
+  }
+  const levels=Array.isArray(hls.levels)?hls.levels:[];
+  const level=levels[hls.currentLevel>=0?hls.currentLevel:hls.loadLevel];
+  return level?piRenditionCodec(level.audioCodec):null;
+}
 function playbackInfoPlayerReadings(){
   const p=/** @type {Player} */(PLAYER);
   if(!p) return null;
@@ -1121,12 +1206,13 @@ function playbackInfoPlayerReadings(){
   const binding=p.sessionId?{kind:"hls",id:p.sessionId}:p.streamId?{kind:"progressive",id:p.streamId}
     :p.method==="direct_play"&&p.fileId!=null?{kind:"direct_file",id:String(p.fileId)}:null;
   if(binding&&track&&Number.isSafeInteger(track.index)) binding.audioIndex=track.index;
+  if(binding&&binding.kind==="hls"){ const rendition=playbackInfoPlayingRendition(p); if(rendition) binding.rendition=rendition; }
   const sent=playbackInfoSentStream(binding&&binding.kind==="direct_file"?p.decisionSentStream:h&&h.sent_stream,binding);
   const kind=playbackInfoPlayerKind(p,sent,statsStreamFormat(p));
   const values=playbackStatsTelemetry();
   const surface=PLAYBACK_SURFACE.surface;
   const elapsed=Math.max(0,(performance.now()-(p.playStartedAt||performance.now()))/1000);
-  const state=PlaybackPolicy.surfaceEntersFailedRouting(surface)?"failed":!v||p.ttffMs==null?"starting"
+  const state=PlaybackPolicy.surfaceEntersFailedRouting(surface)?"failed":!playbackInfoPlayerStarted(p,v)?"starting"
     :v.ended?"ended":v.paused?"paused":v.readyState<3?"buffering":"playing";
   const source={
     resolution:s.width&&s.height?`${s.width}×${s.height}`:null,
@@ -1138,7 +1224,7 @@ function playbackInfoPlayerReadings(){
   };
   const comparison=playbackInfoComparison(kind,source,sent,langName);
   values.method=playbackInfoMethod(kind).word;
-  values.delivered_audio=comparison.sentAudio;
+  values.delivered_audio=playbackInfoDeliveredAudio(p,comparison.sentAudio);
   values.status=playbackInfoServerJob(p,h);
   const notes={};
   for(const id of Object.keys(values)) if(id.endsWith("_note")){ if(values[id]) notes[id.slice(0,-5)]=values[id]; delete values[id]; }
@@ -1146,6 +1232,9 @@ function playbackInfoPlayerReadings(){
   if(values.frames==null&&!(v&&typeof v.getVideoPlaybackQuality==="function")) unsupported.frames="Not exposed by this browser";
   if(values.device_audio==null) unsupported.device_audio="Not reported by this browser";
   if(values.decoder==null) unsupported.decoder="This browser has made no prediction for this stream";
+  if(values.started_in==null&&state!=="failed"&&playbackInfoPlayerStarted(p,v)) unsupported.started_in="A seek came before the first frame, so no start time was measured";
+  if(values.observed_rate==null) unsupported.observed_rate=p.hls?"The player has no estimate yet":"This browser measures no download rate for a single-file stream";
+  if(values.stream_rate==null) unsupported.stream_rate=p.hls?"The playing rendition declares no rate":"A single-file stream declares no rate";
   const notices=[{label:"Audio route",reason:"Not reported by the browser"}];
   if(kind!=="D"&&h&&!sent) notices.push({label:"Sent",reason:"The server has not described this session"});
   const ages=playbackInfoHealthAges(p,values,notices);
@@ -1242,6 +1331,11 @@ async function pollSessionHealth(force){
         &&typeof renderPlayerInfo==="function")renderPlayerInfo();
       delete p.healthPollFailed;
       p.healthObservedAt=performance.now();
+      // A cached transcode is one whose first sample is already complete.
+      if(p.sessionId){
+        const decided=p.cachedTranscodeSessions||(p.cachedTranscodeSessions=new Map());
+        if(!decided.has(p.sessionId)) decided.set(p.sessionId,!!(p.vod&&p.health&&p.health.producer_state==="complete"&&p.health.admitted));
+      }
       // No surface is raised or restated here: a fault is raised by the event
       // that caused it. A live media wait reads this sample through the
       // sampling tick (playbackWaitLiveDetail), which is why the poll also

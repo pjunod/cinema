@@ -3589,6 +3589,9 @@
 .player.pi-docked :is(.pbar,.ptimeline,.ptransport,.ploading){right:456px}
 .player.pi-docked .pskip{right:480px}
 .player.pi-docked :is(.psurface,.pindicator){margin-right:456px}
+/* The side sheet covers the right of the picture: the fault notice and the
+   buffering indicator move aside of it, as they do of the docked panel. */
+.player.statson:has(>.pi-panel.pi-side.on) :is(.psurface,.pindicator){margin-right:min(364px,100%)}
 .player.pi-docked .pquality-notice{left:calc(50% - 228px)}
 .player.pi-docked .pi-strip{display:none}
 .player.statson:has(.pi-panel.pi-bottom) .pinfo{display:none}

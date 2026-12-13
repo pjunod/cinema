@@ -186,6 +186,183 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         XCTAssertEqual(try timelineSeconds(position), reversed, accuracy: 1)
     }
 
+    /// Playback info (design §3, Apple TV): Select opens a topic, Left and
+    /// Right step through every page, Up and Down page long content and land
+    /// on the first group of the next screen or the last of the previous one,
+    /// Left from the first topic returns to the Overview row it came from, and
+    /// Back closes from any depth with focus back on Info. Asserted by the
+    /// focused element alone, never by which view receives the command.
+    func testPlaybackInfoTopicsPagingAndBackKeepNativeFocus() throws {
+        executionTimeAllowance = 300
+        let server = try TVNavigationServer(playableTitles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openLibrary(origin: origin)
+        defer { app.terminate() }
+        let movie = app.buttons["item:1"]
+        reachForSetup(movie, in: app, limit: 8)
+        assertFocus(movie, in: app, context: "Playback info movie opener")
+        remote.press(.select)
+        let play = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "Play")).firstMatch
+        reachForSetup(play, in: app, limit: 8)
+        assertFocus(play, in: app, context: "Playback info movie Play")
+        remote.press(.select)
+        let pause = app.buttons["player-play-pause"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 20), app.debugDescription)
+        // Paused, the transport stays up while setup reaches Info.
+        reachForSetup(pause, in: app, limit: 8)
+        remote.press(.select)
+        waitUntil("Paused before Playback info", app: app, timeout: 5) { pause.label == "Play" }
+        let info = app.buttons["player-playback-info"]
+        reachForSetup(info, in: app, limit: 10)
+        assertFocus(info, in: app, context: "Playback info opener")
+        remote.press(.select)
+
+        let rows = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH %@", "playback-info-topic:"))
+        let position = app.staticTexts["playback-info-position"]
+        waitUntil("A first open lands on Overview", app: app, timeout: 10) { rows.count > 0 }
+        let rowIDs = orderedIdentifiers(rows)
+        XCTAssertGreaterThanOrEqual(rowIDs.count, 2, "Overview lists its topics: \(rowIDs)")
+        assertFocus(identified(rowIDs[0], in: app), in: app, context: "tv-sim-focus-overview-first-row")
+        remote.press(.down)
+        let opener = identified(rowIDs[1], in: app)
+        assertFocus(opener, in: app, context: "Overview second row")
+        remote.press(.select)
+        waitUntil("Select opens the topic", app: app, timeout: 5) { position.exists }
+
+        // Right through every page to the last, paging the first long one.
+        var page = pagePosition(position).page
+        let pages = pagePosition(position).pages
+        let opened = page
+        var paged = false
+        var visited: [String] = []
+        while true {
+            let focused = focusedGroup(in: app, context: "tv-sim-focus-page-\(page)")
+            visited.append("\(page): \(position.label) [\(focused ?? "nothing")]")
+            if !paged && pagePosition(position).screens > 1 {
+                assertPaging(in: app, position: position, page: page)
+                paged = true
+            }
+            guard page < pages else { break }
+            remote.press(.right)
+            let next = page + 1
+            waitUntil("Right steps to page \(next)", app: app, timeout: 5) {
+                position.exists && self.pagePosition(position).page == next
+            }
+            page = next
+        }
+        XCTAssertTrue(paged, "A page long enough to split must be reached: \(visited)")
+        remote.press(.right)
+        XCTAssertEqual(pagePosition(position).page, pages, "Right at the last page stays there")
+
+        // Left back through every page to Overview, landing on the opener row.
+        while page > 2 {
+            remote.press(.left)
+            let previous = page - 1
+            waitUntil("Left steps to page \(previous)", app: app, timeout: 5) {
+                position.exists && self.pagePosition(position).page == previous
+            }
+            page = previous
+            _ = focusedGroup(in: app, context: "Left page \(page)")
+        }
+        XCTAssertLessThanOrEqual(opened, pages)
+        remote.press(.left)
+        waitUntil("Left from the first topic returns to Overview", app: app, timeout: 5) { !position.exists }
+        assertFocus(opener, in: app, context: "tv-sim-focus-overview-return-row")
+
+        // Back closes from any depth and gives focus back to Info.
+        remote.press(.select)
+        waitUntil("The topic opens again", app: app, timeout: 5) { position.exists }
+        _ = focusedGroup(in: app, context: "Topic before Back")
+        remote.press(.menu)
+        waitUntil("Back closes the panel", app: app, timeout: 5) { !position.exists && rows.count == 0 }
+        assertFocus(info, in: app, context: "tv-sim-focus-closed-returns-to-info")
+    }
+
+    private func identified(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    private func orderedIdentifiers(_ query: XCUIElementQuery) -> [String] {
+        var seen = Set<String>()
+        return query.allElementsBoundByIndex.map(\.identifier).filter { seen.insert($0).inserted }
+    }
+
+    /// "3 of 5 · page 1 of 2" as numbers; one screen when there is no page part.
+    private func pagePosition(_ element: XCUIElement) -> (page: Int, pages: Int, screen: Int, screens: Int) {
+        let numbers = element.label.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        XCTAssertTrue(numbers.count == 2 || numbers.count == 4, "Unexpected position: \(element.label)")
+        guard numbers.count >= 2 else { return (0, 0, 1, 1) }
+        return numbers.count == 4
+            ? (numbers[0], numbers[1], numbers[2], numbers[3])
+            : (numbers[0], numbers[1], 1, 1)
+    }
+
+    /// The visible group holding native focus, as the panel's focus state
+    /// reports it (a plain focusable view gives XCUITest no `hasFocus`);
+    /// fails when the page has none. Keeps a screenshot under `context`.
+    @discardableResult
+    private func focusedGroup(in app: XCUIApplication, context: String) -> String? {
+        var found: String?
+        let focused = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            found = self.currentFocusedGroup(in: app)
+            return found != nil
+        }, object: nil)
+        let result = XCTWaiter.wait(for: [focused], timeout: 5)
+        capture(context, in: app)
+        XCTAssertEqual(result, .completed, "\(context): a topic page must keep a visible group focused: \(app.debugDescription)")
+        return found
+    }
+
+    private func currentFocusedGroup(in app: XCUIApplication) -> String? {
+        let report = app.staticTexts["playback-info-focus-debug"]
+        guard report.exists else { return nil }
+        let id = "playback-info-group:" + report.label
+        return identified(id, in: app).exists ? id : nil
+    }
+
+    private func capture(_ context: String, in app: XCUIApplication) {
+        let screenshot = app.screenshot()
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("PlurxNavigationCaptures")
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent(context.replacingOccurrences(of: "/", with: "-") + ".png")
+        try? screenshot.pngRepresentation.write(to: path)
+        print("NAVIGATION_SCREENSHOT_PATH=\(path.path)")
+        let attachment = XCTAttachment(screenshot: screenshot)
+        attachment.name = context
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    /// Down to the last group of the first screen and across, then Up back.
+    private func assertPaging(in app: XCUIApplication, position: XCUIElement, page: Int) {
+        let groups = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH %@", "playback-info-group:"))
+        var lastOnFirst = focusedGroup(in: app, context: "Paging start, page \(page)")
+        for _ in 0..<16 where pagePosition(position).screen == 1 {
+            let before = lastOnFirst
+            remote.press(.down)
+            waitUntil("Down moves within or past the first screen", app: app, timeout: 5) {
+                self.pagePosition(position).screen == 2
+                    || self.currentFocusedGroup(in: app).map { $0 != before } == true
+            }
+            if pagePosition(position).screen == 1 {
+                lastOnFirst = focusedGroup(in: app, context: "Down within the first screen, page \(page)")
+            }
+        }
+        XCTAssertEqual(pagePosition(position).screen, 2, "Down past the last group pages: \(position.label)")
+        let second = orderedIdentifiers(groups)
+        XCTAssertFalse(second.contains(lastOnFirst ?? ""), "The second screen shows new groups")
+        XCTAssertEqual(focusedGroup(in: app, context: "tv-sim-focus-page-\(page)-screen-2-first-group"), second.first,
+                       "Down past the last group lands on the next screen's first group")
+        remote.press(.up)
+        waitUntil("Up from the first group pages back", app: app, timeout: 5) { self.pagePosition(position).screen == 1 }
+        XCTAssertEqual(orderedIdentifiers(groups).last, lastOnFirst, "The first screen's last group is the one Down left")
+        XCTAssertEqual(focusedGroup(in: app, context: "tv-sim-focus-page-\(page)-screen-1-last-group"), lastOnFirst,
+                       "Up lands on the previous screen's last group")
+    }
+
     private func timelineSeconds(_ element: XCUIElement) throws -> Double {
         let label = element.label
         let parts = label.split(separator: ":").compactMap { Double($0) }
