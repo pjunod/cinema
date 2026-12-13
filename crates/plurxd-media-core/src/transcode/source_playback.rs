@@ -6,6 +6,20 @@ use super::start_response::DecisionResponse;
 /// create and, on a shared create, from the receiver on to the Source.
 pub const STARTUP_REMAINING_HEADER: &str = "x-plurx-startup-remaining-ms";
 
+pub fn exact_manual_encode_candidate(
+    catalog: &[plurx_core::playback::candidate::QualityCandidate],
+    height: i64,
+    hdr10_requested: bool,
+) -> Option<&plurx_core::playback::candidate::QualityCandidate> {
+    use plurx_core::playback::candidate::CandidateRoute;
+    catalog.iter().find(|candidate| {
+        candidate.route == CandidateRoute::Encode
+            && candidate.decoder_compatible
+            && i64::from(candidate.target_height) == height
+            && (candidate.grade == plurx_core::transcode::OutputGrade::Hdr10) == hdr10_requested
+    })
+}
+
 /// One resolved plan: the recipe a create body would produce right now.
 ///
 /// M6's preparation decision has to ask *"if this client's selection were
@@ -538,9 +552,23 @@ pub fn validate_prepared_copy_head(
         transcode::OutputGrade,
     };
     let (codec, profile) = match (facts.codec, facts.profile_idc) {
+        (VideoCodec::H264, 66)
+            if facts
+                .avc_profile_compatibility
+                .is_some_and(|flags| flags & 0x40 != 0) =>
+        {
+            ("h264", "constrainedbaseline")
+        }
         (VideoCodec::H264, 66) => ("h264", "baseline"),
         (VideoCodec::H264, 77) => ("h264", "main"),
         (VideoCodec::H264, 88) => ("h264", "extended"),
+        (VideoCodec::H264, 100)
+            if facts
+                .avc_profile_compatibility
+                .is_some_and(|flags| flags & 0x0c == 0x0c) =>
+        {
+            ("h264", "constrainedhigh")
+        }
         (VideoCodec::H264, 100) => ("h264", "high"),
         (VideoCodec::H264, 110) => ("h264", "high10"),
         (VideoCodec::Hevc, 1) => ("hevc", "main"),
@@ -568,11 +596,14 @@ pub fn validate_prepared_copy_head(
             .flat_map(char::to_lowercase)
             .collect::<String>()
     });
-    // FFprobe names constrained-baseline separately although avcC carries
-    // profile_idc 66 plus constraints. Both name the same prepared family;
-    // constraint-bit admission remains the decoder's AVC contract.
+    // FFprobe can report the broader family even when the validated AVC
+    // configuration proves its constrained subset.
     let profile_matches = normalized_profile.as_deref().is_some_and(|value| {
-        value == profile || (profile == "baseline" && value == "constrainedbaseline")
+        value == profile
+            || matches!(
+                (value, profile),
+                ("baseline", "constrainedbaseline") | ("high", "constrainedhigh")
+            )
     });
     if !profile_matches {
         return Err(CopyHeadRefusal::Profile {
@@ -677,8 +708,13 @@ pub fn validate_prepared_copy_head(
         }
     }
     if !caps.video.iter().any(|entry| {
+        let profile_fits = if codec == "h264" {
+            entry.accepts_h264_profile(Some(profile))
+        } else {
+            entry.profiles.is_empty() || entry.profiles.iter().any(|claim| claim == profile)
+        };
         entry.codec == codec
-            && (entry.profiles.is_empty() || entry.profiles.iter().any(|claim| claim == profile))
+            && profile_fits
             && caps.video_geometry_admission(
                 entry,
                 u32::from(facts.width),

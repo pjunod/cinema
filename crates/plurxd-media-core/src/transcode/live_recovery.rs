@@ -162,6 +162,8 @@ pub(crate) const VOD_REFUSAL_CODES: &[(&str, VodRefusalClass)] = {
         ("vod_processed_contract_invalid", Refuse),
         ("vod_continuous_recipe_invalid", Refuse),
         ("vod_continuous_audio_invalid", Refuse),
+        // Rolling cannot satisfy a request for this fixed continuous family.
+        ("continuous_family_start_incompatible", Refuse),
         ("vod_family_invalid", Refuse),
         ("vod_family_capacity", Refuse),
         // A processed (FEL) preparation found no admitted worker here: the

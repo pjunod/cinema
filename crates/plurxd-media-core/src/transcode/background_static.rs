@@ -278,10 +278,12 @@ pub(super) fn restore_selected_candidate(
         || selected.grade != OutputGrade::Sdr
         || selected.processed_dv
         || !selected.decoder_compatible
-        || selected
-            .planned_codec
-            .as_deref()
-            .is_some_and(|codec| codec != "h264")
+        || selected.planned_codec.as_deref().is_some_and(|codec| {
+            !matches!(
+                codec,
+                "h264" | plurx_core::playback::candidate::CONSTRAINED_BASELINE_CODEC
+            )
+        })
         || !selected.normalized_geometry
         || !matches!(request.kind, SessionKind::Transcode { height }
             if height == i64::from(selected.target_height))
@@ -307,7 +309,7 @@ pub(super) fn restore_selected_candidate(
         .validate()
         .map_err(|_| "static candidate capability query changed")?;
     let mut context = TranscodeManager::candidate_context(selected);
-    context.canonical_caps = Some(query.caps);
+    context.bind_canonical_caps(query.caps);
     context.planning_binding = Some(catalog.binding);
     context.planning_snapshot = Some(snapshot);
     context.owner_node_id = Some(node.to_owned());

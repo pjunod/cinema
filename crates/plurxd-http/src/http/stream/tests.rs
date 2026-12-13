@@ -1404,6 +1404,43 @@ fn runtime_caps_parse_per_codec_height_limits() {
     assert!(!profile.video_max_heights.contains_key("empty"));
 }
 
+#[test]
+fn constrained_avc_decision_does_not_admit_the_broader_profile() {
+    let caps = Caps {
+        caps_v2: Some(
+            serde_json::from_value(serde_json::json!({
+                "v": 2, "containers": ["mp4"], "transports": ["progressive"],
+                "video": [{"codec": "h264", "profiles": ["constrainedhigh"],
+                           "max_height": 1080, "max_width": 1920, "present": ["sdr"]}]
+            }))
+            .expect("valid Constrained High decoder caps"),
+        ),
+        ..Default::default()
+    };
+    let mut source = hevc_file(None);
+    source.video_codec = Some("h264".into());
+    source.video_codec_tag = Some("avc1".into());
+    source.width = Some(1920);
+    source.height = Some(1080);
+    source.bit_depth = Some(8);
+    let decide = |source: &plurx_core::domain::MediaFile| {
+        capability_verdict(
+            source,
+            &caps,
+            playback::RenderCaps::proven(true),
+            NOW_MS,
+            None,
+        )
+        .method
+    };
+    source.video_profile = Some("High".into());
+    assert_eq!(decide(&source), playback::PlaybackMethod::Transcode);
+    source.video_profile = Some("Constrained High".into());
+    assert_ne!(decide(&source), playback::PlaybackMethod::Transcode);
+    source.video_profile = None;
+    assert_eq!(decide(&source), playback::PlaybackMethod::Transcode);
+}
+
 /// ffmpeg's `-progress` shares stderr with its diagnostics here, because
 /// stdout is the MP4. Telling them apart is the whole trick, and getting it
 /// wrong in either direction is silent: a misread error line vanishes from

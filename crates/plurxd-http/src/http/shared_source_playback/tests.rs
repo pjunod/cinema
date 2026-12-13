@@ -1573,6 +1573,7 @@ async fn sharing_source_auto_profile7_copy_head_is_judged_by_the_source_not_the_
         width: 3840,
         height: 2160,
         profile_idc: 2,
+        avc_profile_compatibility: None,
         level_idc: 153,
         bit_depth: 10,
         chroma_format_idc: 1,

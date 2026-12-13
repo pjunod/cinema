@@ -1455,6 +1455,7 @@ impl crate::live_tv::LiveTvEncoding for TranscodeManager {
         codec: &str,
         hdr: Option<&str>,
         target_height: u16,
+        constrained_baseline: bool,
         max_wait: std::time::Duration,
     ) -> Result<crate::live_tv::LiveVideoAdmission, String> {
         let admission = TranscodeManager::admit_live_tv(
@@ -1463,6 +1464,7 @@ impl crate::live_tv::LiveTvEncoding for TranscodeManager {
             codec,
             hdr,
             target_height,
+            constrained_baseline,
             max_wait,
         )
         .await?;

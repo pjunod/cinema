@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::transcode::source_playback::exact_manual_encode_candidate;
 pub(crate) use crate::transcode::source_playback::STARTUP_REMAINING_HEADER;
 
 use crate::transcode::session_description::selected_copy_audio;
@@ -1975,7 +1976,7 @@ pub async fn continuous_candidates(
         .transcode
         .candidate_audio_index(&source, body.start.audio)
         .await;
-    let workers = state
+    let mut workers = state
         .media_pool
         .quality_candidates(
             &state,
@@ -2008,6 +2009,17 @@ pub async fn continuous_candidates(
                 .then(|| facts.frame_rate().value())
                 .flatten()
         });
+    if caps.reports_constrained_avc() {
+        workers.retain(|entry| {
+            let row = &entry.candidate;
+            caps.admits_h264_sdr_output(
+                "high",
+                (row.width, row.height),
+                rate.map(|value| (value.numerator(), value.denominator())),
+                row.peak_bps,
+            )
+        });
+    }
     Ok(Json(continuous_candidates_from_workers(&workers, rate)))
 }
 
@@ -3786,9 +3798,16 @@ async fn resolve_plan_for_principal_with_local_evidence(
         let requested = continuous
             .map(|family| family.primary_candidate_id)
             .or(intent_candidate);
+        let constrained_manual_height = body.height.filter(|_| {
+            continuous.is_none()
+                && body.copy != Some(true)
+                && body.quality_auto != Some(true)
+                && caps.reports_constrained_avc()
+        });
         if !passive_compatibility
             && (auto_bootstrap_ceiling.is_some()
                 || requested.is_some()
+                || constrained_manual_height.is_some()
                 || body.height == Some(1440)
                 || (body.quality_auto == Some(true) && body.copy != Some(true)))
         {
@@ -4019,7 +4038,11 @@ async fn resolve_plan_for_principal_with_local_evidence(
                     proposed_height = height.min(ceiling),
                     "Auto bootstrap eligible catalog");
             }
-            let picked = if requested.is_none() && body.height != Some(1440) {
+            let picked = if let Some(manual_height) =
+                constrained_manual_height.filter(|_| requested.is_none())
+            {
+                exact_manual_encode_candidate(&catalog, manual_height, hdr10_requested)
+            } else if requested.is_none() && body.height != Some(1440) {
                 (if let Some(snapshot) = snapshot {
                     crate::transcode::TranscodeManager::quality_facts_from_snapshot(snapshot)
                         .filter(|facts| facts.normalization_transform_known())
@@ -4147,7 +4170,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
                 let mut companion_context =
                     crate::transcode::TranscodeManager::candidate_context(&companion.candidate);
                 companion_context.owner_node_id = Some(companion.node_id.clone());
-                companion_context.canonical_caps = Some(caps.clone());
+                companion_context.bind_canonical_caps(caps.clone());
                 companion_context.planning_binding = companion.binding.clone();
                 continuous_media = Some(Box::new(crate::transcode::ContinuousMediaRequest {
                     version: u32::from(family.version),
@@ -4165,7 +4188,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
                     )),
                 }));
             }
-            context.canonical_caps = Some(caps.clone());
+            context.bind_canonical_caps(caps.clone());
             context.planning_binding = worker_catalog
                 .iter()
                 .find(|entry| {
@@ -10370,6 +10393,7 @@ mod source_copy_head_tests {
             width: 1920,
             height: 1080,
             profile_idc: 100,
+            avc_profile_compatibility: Some(0),
             level_idc: 40,
             bit_depth: 8,
             chroma_format_idc: 1,
@@ -10438,6 +10462,29 @@ mod source_copy_head_tests {
         assert!(validate_prepared_copy_head(&source, &caps, (false, false), &good).is_err());
     }
 
+    #[test]
+    fn prepared_copy_head_requires_avc_constraints_for_constrained_decoder_claims() {
+        for (id, flags, broad, constrained) in [
+            (66, 0x40, "Baseline", "constrainedbaseline"),
+            (100, 0x0c, "High", "constrainedhigh"),
+        ] {
+            let mut source = file();
+            source.video_profile = Some(broad.into());
+            let mut head = facts();
+            head.profile_idc = id;
+            let mut device = caps();
+            device.video[0].profiles = vec![constrained.into()];
+            assert!(matches!(
+                validate_prepared_copy_head(&source, &device, (false, false), &head),
+                Err(CopyHeadRefusal::ClientDecoder { .. })
+            ));
+            head.avc_profile_compatibility = Some(flags);
+            assert!(validate_prepared_copy_head(&source, &device, (false, false), &head).is_ok());
+            device.video[0].profiles = vec![broad.to_ascii_lowercase()];
+            assert!(validate_prepared_copy_head(&source, &device, (false, false), &head).is_ok());
+        }
+    }
+
     /// A 4K HEVC Main10 Dolby Vision source with the given profile, base
     /// compatibility id and label.
     fn dolby_vision_file(profile: i64, compat: i64, label: &str) -> MediaFile {
@@ -10471,6 +10518,7 @@ mod source_copy_head_tests {
             width: 3840,
             height: 2160,
             profile_idc: 2,
+            avc_profile_compatibility: None,
             level_idc: 153,
             bit_depth: 10,
             chroma_format_idc: 1,
