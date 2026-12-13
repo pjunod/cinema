@@ -4,11 +4,14 @@
 //! verdict for this node's FEL identity. The stale-FEL pass lists them; the
 //! title loop then gives each one a targeted turn that requests the
 //! measurement and claims it in the same turn
-//! (`TitleDispatch::Requalify`), as the native FEL prewarm does. A request
-//! issued without its own turn waits behind the maintenance walk and lapses
-//! at its waiter deadline before the walk reaches it.
+//! (`TitleDispatch::Requalify`), as the native FEL prewarm does. The reopen
+//! has no deadline: it is this node's maintenance work, claimable only here,
+//! and its claim waits for a source reader like any other maintenance job.
+//! (A 30-minute reopen lapsed unclaimed behind the per-root reader cap on
+//! 2026-12-10, after which any node's walk could take the title and measure
+//! its own recipe instead of this node's.)
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// How long this node leaves a stale title whose turn could not start
@@ -23,12 +26,6 @@ pub(crate) const REQUALIFY_BACKOFF: Duration = Duration::from_secs(30);
 /// as long.
 pub(crate) const REQUALIFY_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// How long a yielded measurement keeps its place: the lifetime of the
-/// reopen's waiter (`request_fel_head` caps it at 30 minutes). Its job is
-/// queued again, so the stale listing no longer shows the title; the next
-/// turn claims the same reopen.
-pub(crate) const REQUALIFY_RESUME: Duration = Duration::from_secs(30 * 60);
-
 #[derive(Debug, Default)]
 pub(crate) struct FelRequalification {
     /// The last stale listing, oldest title revision first, less the titles
@@ -39,8 +36,9 @@ pub(crate) struct FelRequalification {
     attempted: HashMap<i64, Instant>,
     /// Titles whose turn could not start, until when they wait.
     deferred: HashMap<i64, Instant>,
-    /// Titles whose measurement yielded, until their reopen lapses.
-    resume: HashMap<i64, Instant>,
+    /// Titles whose measurement yielded: their reopen stays queued for this
+    /// node until a turn claims it again.
+    resume: HashSet<i64>,
 }
 
 impl FelRequalification {
@@ -51,19 +49,20 @@ impl FelRequalification {
     pub(crate) fn replace(&mut self, titles: Vec<i64>, now: Instant) {
         self.attempted
             .retain(|_, at| now.saturating_duration_since(*at) < REQUALIFY_RETRY);
-        self.resume.retain(|_, until| *until > now);
         self.deferred.retain(|file_id, until| {
-            *until > now && (titles.contains(file_id) || self.resume.contains_key(file_id))
+            *until > now && (titles.contains(file_id) || self.resume.contains(file_id))
         });
         let mut resumed: Vec<i64> = self
             .queue
             .iter()
             .copied()
-            .filter(|file_id| self.resume.contains_key(file_id))
+            .filter(|file_id| self.resume.contains(file_id))
             .collect();
-        for file_id in self.resume.keys() {
-            if !resumed.contains(file_id) {
-                resumed.push(*file_id);
+        let mut rest: Vec<i64> = self.resume.iter().copied().collect();
+        rest.sort_unstable();
+        for file_id in rest {
+            if !resumed.contains(&file_id) {
+                resumed.push(file_id);
             }
         }
         self.queue = resumed.into_iter().collect();
@@ -101,12 +100,12 @@ impl FelRequalification {
     }
 
     /// `file_id`'s measurement yielded the lane (a probe or a viewer took
-    /// it): its reopen stays queued for this node, so offer it first again,
-    /// as long as that reopen lives.
-    pub(crate) fn yielded(&mut self, file_id: i64, now: Instant) {
+    /// it): its reopen stays queued for this node, so offer it first again
+    /// until a turn claims it or finds nothing left to claim.
+    pub(crate) fn yielded(&mut self, file_id: i64) {
         self.attempted.remove(&file_id);
         self.deferred.remove(&file_id);
-        self.resume.insert(file_id, now + REQUALIFY_RESUME);
+        self.resume.insert(file_id);
         self.queue.retain(|id| *id != file_id);
         self.queue.push_front(file_id);
     }
@@ -171,25 +170,25 @@ mod tests {
     }
 
     #[test]
-    fn a_yielded_measurement_goes_first_while_its_reopen_lives() {
+    fn a_yielded_measurement_goes_first_until_a_turn_takes_it() {
         let now = Instant::now();
         let mut queue = FelRequalification::default();
         queue.replace(vec![1, 2], now);
         queue.attempted(1, now);
-        queue.yielded(1, now);
+        queue.yielded(1);
         assert_eq!(queue.next(now), Some(1));
-        // Its job is queued again, so the pass no longer lists it.
+        // Its job is queued again, so the pass no longer lists it. Its
+        // reopen has no deadline: hours later it still goes first.
         let pass = now + Duration::from_secs(600);
         queue.replace(vec![2], pass);
         assert_eq!(queue.next(pass), Some(1));
-        queue.replace(Vec::new(), pass);
-        assert_eq!(queue.next(pass), Some(1));
-        // Once the reopen has lapsed the title is stale again and listed.
-        let lapsed = now + REQUALIFY_RESUME;
-        queue.replace(vec![2], lapsed);
-        assert_eq!(queue.next(lapsed), Some(2));
-        queue.replace(vec![1, 2], lapsed);
-        assert_eq!(queue.next(lapsed), Some(1));
+        let hours = now + Duration::from_secs(5 * 60 * 60);
+        queue.replace(Vec::new(), hours);
+        assert_eq!(queue.next(hours), Some(1));
+        // A turn that claims it (or finds nothing left to claim) ends it.
+        queue.attempted(1, hours);
+        queue.replace(vec![2], hours);
+        assert_eq!(queue.next(hours), Some(2));
     }
 
     #[test]

@@ -777,6 +777,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "put_dv_fel_verdict",
     "request_dv_fel_variant",
     "request_dv_fel_head",
+    "retire_dv_fel_requalification",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
     "retire_obsolete_dv_fel",
@@ -933,6 +934,12 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "pin_background_job",
     "job_overview",
     "list_job_rows",
+    // Activity later runs, request-only failures and drain continuations:
+    // activity_later_runs_request_failures_and_continuations_agree (both
+    // backends) and store::background_jobs_activity_tests (SQLite).
+    "latest_job_run",
+    "analysis_request_failures",
+    "enqueue_continuation",
     "claim_job",
     // The same claim, reporting proposed / settled / skipped on the local
     // verdict: tests/claim_local_verdict.rs drives it on both backends.
@@ -6168,6 +6175,48 @@ async fn media_session_maintenance_reaps_an_abandoned_preparation() {
             .unwrap_or_else(|| panic!("{backend}: the current stream survives"));
         assert_eq!(current.incarnation_id, predecessor, "{backend}");
         assert_eq!(current.state, "active", "{backend}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn media_session_maintenance_prunes_only_stale_session_orphan_leases() {
+    use plurx_core::cluster::coordination::LeaseClaim;
+
+    for_each_backend(|store, backend| async move {
+        const NOW: i64 = 86_410_000;
+        let cases = [
+            ("session:orphan-census", 1_000, 1),
+            ("SESSION:orphan-census", 1_000, 1),
+            ("session:fresh-orphan-census", NOW - 1_000, 2),
+            ("catalogue:unrelated-census", 1_000, 2),
+        ];
+        for (resource, started, _) in cases {
+            assert!(
+                matches!(
+                    store.acquire_lease(resource, "census-first", started, started + 100)
+                        .await.expect("seed lease"),
+                    LeaseClaim::Acquired(lease) if lease.fence == 1
+                ),
+                "{backend}: seed {resource}"
+            );
+        }
+
+        store
+            .maintain_media_sessions(NOW)
+            .await
+            .expect("maintain sessions");
+
+        for (resource, _, expected_fence) in cases {
+            let LeaseClaim::Acquired(lease) = store
+                .acquire_lease(resource, "census-second", NOW, NOW + 100)
+                .await
+                .expect("check existing lease fence")
+            else {
+                panic!("{backend}: {resource} should be available");
+            };
+            assert_eq!(lease.fence, expected_fence, "{backend}: {resource}");
+        }
     })
     .await;
 }
@@ -12908,10 +12957,11 @@ async fn api_key_activity_authority_read_burst_survives_on_one_store() {
         .path()
         .join("api-key-authority-read-burst-telemetry.db");
     let store = bootstrap_contract_hiqlite_store_at(client, &telemetry, 1_000).await;
-    store
-        .validation_reset_contract_state()
+    assert!(store
+        .list_api_keys()
         .await
-        .expect("reset replicated API-key authority-read state");
+        .expect("fresh API-key fixture")
+        .is_empty());
     let key = store
         .create_api_key(
             "authority-read-burst",
@@ -14788,9 +14838,10 @@ async fn drop_post_v39_extension_schema(client: &Client) -> Vec<(String, String)
     triggers
 }
 
-/// The apply-path index extension and the terminal history sweep sit on
-/// `analysis_requests` and the fragment tables the historical downgrade
-/// rebuilds. Remove both whole (the indexes and marker; the cursor, its
+/// The apply-path index extension, the terminal history sweep and the
+/// Activity later-run indexes sit on `analysis_requests`, `background_jobs`
+/// and the fragment tables the historical downgrade rebuilds. Remove them
+/// whole (the indexes and marker; the cursor, its
 /// marker and the replacement trigger, restoring the trigger the v47 step
 /// published) so the reopen finds neither half-present and reinstalls both.
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -14833,6 +14884,14 @@ async fn rewind_apply_path_extensions(client: &Client) {
             ),
             (
                 "DROP TABLE analysis_history_sweep_schema".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX background_jobs_later_run".to_owned(),
+                hiqlite::params!(),
+            ),
+            (
+                "DROP INDEX analysis_requests_later_run".to_owned(),
                 hiqlite::params!(),
             ),
         ])
@@ -19468,10 +19527,11 @@ async fn replicated_analysis_handoff_is_atomic_and_fenced() {
     let store = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
         .await
         .expect("bootstrap analysis handoff store");
-    store
-        .validation_reset_contract_state()
+    assert!(store
+        .list_libraries()
         .await
-        .expect("empty analysis handoff fixture");
+        .expect("fresh analysis handoff fixture")
+        .is_empty());
     client
         .txn([
             (
@@ -23418,7 +23478,17 @@ fn contract_inventory_matches_every_store_method() {
     // local revision key) and `discard_provisional_translation_sources`
     // (retire a dead boot's unpromoted local proofs), both on the
     // background-job store beside `bind_translation_source`.
-    assert_eq!(declared.len(), 686, "review the Store method count");
+    // 686 -> 689: the Activity gap batch adds `latest_job_run` (a failure's
+    // newest later run), `analysis_request_failures` (request-only failures
+    // a cause retry acts on) and `enqueue_continuation` (a follow-on a drain
+    // never declines). Named in BACKGROUND_JOB_METHODS, covered on both
+    // backends by activity_later_runs_request_failures_and_continuations_agree.
+    // No new trait or supertrait of `Store`.
+    // 689 -> 690: `retire_dv_fel_requalification` ends a node's own
+    // stale-verdict sweep reopens once it can no longer measure (upkeep ends
+    // a removed node's). Exercised on both backends by
+    // stale_sweep_reopen_waits_for_its_node_without_lapsing.
+    assert_eq!(declared.len(), 690, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -33072,7 +33142,7 @@ async fn clustered_page_read_primitives_have_bounded_client_calls() {
     assert_eq!(counts.non_consistent_query_calls, 0);
     assert_eq!(counts.write_calls, 0);
 
-    // Home's catalog primitive is one window query whether the roster has
+    // Home's catalog primitive is one batched query whether the roster has
     // one library or fifty. Mixed Home rows keep every annotation primitive
     // non-vacuous so this also gates the handler-equivalent Store sequence.
     let dynamic_store: Arc<dyn Store> = Arc::new(store.clone());
@@ -37074,6 +37144,27 @@ async fn home_preview_contract_runs_through_dyn_store() {
             })
             .await
             .expect("empty preview library");
+        let child_only = store
+            .create_library(&NewLibrary {
+                name: "Home Preview Child Only".into(),
+                kind: LibraryKind::Shows,
+                paths: vec![PathBuf::from("/preview/child-only")],
+                anime: false,
+            })
+            .await
+            .expect("child-only preview library");
+        store
+            .insert_item(&NewItem {
+                library_id: child_only.id,
+                kind: ItemKind::Episode,
+                parent_id: None,
+                title: "Child without a top-level item".into(),
+                year: None,
+                season_number: Some(1),
+                episode_number: Some(1),
+            })
+            .await
+            .expect("child-only episode");
         let movies = store
             .create_library(&NewLibrary {
                 name: "Home Preview Movies".into(),
@@ -37172,7 +37263,9 @@ async fn home_preview_contract_runs_through_dyn_store() {
             .await
             .expect("populated Home previews");
         assert!(
-            previews.iter().all(|page| page.library_id != empty.id),
+            previews
+                .iter()
+                .all(|page| page.library_id != empty.id && page.library_id != child_only.id),
             "the Store result contains only populated pages on {backend}"
         );
         let movie_preview = previews
@@ -37198,6 +37291,24 @@ async fn home_preview_contract_runs_through_dyn_store() {
                 .collect::<Vec<_>>(),
             "Added ordering drifted on {backend}"
         );
+
+        assert!(
+            previews
+                .windows(2)
+                .all(|pages| pages[0].library_id < pages[1].library_id),
+            "library order drifted on {backend}"
+        );
+        let clamped_low = store
+            .home_preview_pages(0)
+            .await
+            .expect("minimum Home previews");
+        assert_eq!(clamped_low.len(), previews.len(), "backend {backend}");
+        for (first, page) in clamped_low.iter().zip(&previews) {
+            assert_eq!(first.library_id, page.library_id, "backend {backend}");
+            assert_eq!(first.total, page.total, "backend {backend}");
+            assert_eq!(first.items.len(), 1, "backend {backend}");
+            assert_eq!(first.items[0].id, page.items[0].id, "backend {backend}");
+        }
 
         let home_preview = previews
             .iter()
@@ -44266,6 +44377,53 @@ async fn subtitle_backfill_never_selects_active_or_unexpired_terminal_request() 
 }
 
 #[tokio::test]
+async fn subtitle_backfill_queued_counts_only_unclaimed_background_requests() {
+    for_each_backend(|store, backend| async move {
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("empty"),
+            0,
+            "{backend}"
+        );
+        for prefix in ["backfill-depth-a", "backfill-depth-b"] {
+            let id = seed_backfill_file(&store, prefix, &["subrip"]).await;
+            store
+                .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(id), "normal", 10)
+                .await
+                .expect("background enqueue")
+                .expect("request");
+        }
+        let viewer = seed_backfill_file(&store, "backfill-depth-viewer", &["ass"]).await;
+        store
+            .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(viewer), "foreground", 10)
+            .await
+            .expect("foreground enqueue")
+            .expect("request");
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("queued"),
+            2,
+            "{backend}: a viewer's request is not backfill"
+        );
+        let claimed = seed_backfill_file(&store, "backfill-depth-claimed", &["subrip"]).await;
+        let request = store
+            .enqueue_or_promote_subtitle_source(&subtitle_source_stamp(claimed), "normal", 10)
+            .await
+            .expect("background enqueue")
+            .expect("request");
+        store
+            .claim_subtitle_fixture(&request.request_id, "node-a", 11, 1000)
+            .await
+            .expect("claim")
+            .expect("running");
+        assert_eq!(
+            store.subtitle_backfill_queued().await.expect("queued"),
+            2,
+            "{backend}: a claimed request no longer waits"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn subtitle_backfill_pgs_only_coverage_still_selects_uncovered_text_ordinal() {
     for_each_backend(|store, backend| async move {
         let id =
@@ -47700,6 +47858,133 @@ async fn library_path_removal_runs_through_dyn_store() {
             RootFingerprintStatus::Established,
             "{backend}"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn library_path_removal_only_prunes_tv_parents_without_qualifying_children() {
+    for_each_backend(|store, backend| async move {
+        let root = PathBuf::from(format!("/contract/tv-prune-{backend}"));
+        let retained_root = root.join("retained");
+        let retired_root = root.join("retired");
+        let other_root = root.join("other");
+        let library = store
+            .create_library(&NewLibrary {
+                name: format!("TV parent prune {backend}"),
+                kind: LibraryKind::Shows,
+                paths: vec![retained_root.clone(), retired_root.clone()],
+                anime: false,
+            })
+            .await
+            .expect("target library");
+        let other = store
+            .create_library(&NewLibrary {
+                name: format!("Related TV {backend}"),
+                kind: LibraryKind::Shows,
+                paths: vec![other_root.clone()],
+                anime: false,
+            })
+            .await
+            .expect("other library");
+        let mut retained = Vec::new();
+        let mut removed = Vec::new();
+        let mut outside = Vec::new();
+        for (name, ids, file_root, retire) in [
+            (
+                "Retained season",
+                [library.id, library.id, other.id],
+                &other_root,
+                false,
+            ),
+            (
+                "Retained show",
+                [library.id, other.id, other.id],
+                &other_root,
+                false,
+            ),
+            (
+                "Retired show",
+                [library.id, library.id, library.id],
+                &retired_root,
+                true,
+            ),
+        ] {
+            let mut parent = None;
+            for (library_id, kind, season_number, episode_number) in [
+                (ids[0], ItemKind::Show, None, None),
+                (ids[1], ItemKind::Season, Some(1), None),
+                (ids[2], ItemKind::Episode, Some(1), Some(1)),
+            ] {
+                let id = store
+                    .insert_item(&NewItem {
+                        library_id,
+                        kind,
+                        parent_id: parent,
+                        title: format!("{name} {kind:?}"),
+                        year: None,
+                        season_number,
+                        episode_number,
+                    })
+                    .await
+                    .expect("hierarchy item");
+                parent = Some(id);
+                if retire {
+                    removed.push(id);
+                } else {
+                    retained.push(id);
+                }
+            }
+            let file = store
+                .upsert_file(
+                    parent.expect("episode"),
+                    &file_root.join(format!("{name}.mkv")).to_string_lossy(),
+                    1,
+                    1,
+                    &ProbeResult::default(),
+                )
+                .await
+                .expect("episode file");
+            if retire {
+                outside.push(file);
+            }
+        }
+        let current = store
+            .update_library(
+                library.id,
+                &NewLibrary {
+                    name: library.name.clone(),
+                    kind: library.kind,
+                    paths: vec![retained_root],
+                    anime: false,
+                },
+            )
+            .await
+            .expect("update library")
+            .expect("current library");
+        assert_eq!(
+            store
+                .remove_files_outside_library_roots(library.id, &current.paths, &outside)
+                .await
+                .expect("remove retired files"),
+            RootRemovalOutcome::Applied {
+                deleted_files: 1,
+                pruned_items: 3,
+            },
+            "{backend}"
+        );
+        for id in retained {
+            assert!(
+                store.get_item(id).await.expect("retained item").is_some(),
+                "{backend}"
+            );
+        }
+        for id in removed {
+            assert!(
+                store.get_item(id).await.expect("removed item").is_none(),
+                "{backend}"
+            );
+        }
     })
     .await;
 }

@@ -740,6 +740,14 @@ impl TranscodeManager {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How many VOD rebuilds from a durable recipe public requests began.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_vod_recipe_resurrections(&self) -> usize {
+        self.test_hooks()
+            .vod_recipe_resurrections
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(super) fn rate_control_snapshot(&self) -> RateControlSnapshot {
         *self
             .rate_control

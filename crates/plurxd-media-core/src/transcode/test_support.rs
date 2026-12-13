@@ -63,9 +63,13 @@ impl HlsDeliveryFixtureHost for MediaHlsDeliveryFixtureHost {
 
 enum DeliveryFixtureKind {
     Hooked,
+    #[cfg(feature = "test-support")]
     Unhooked,
+    #[cfg(feature = "test-support")]
     ProcessFree,
+    #[cfg(feature = "test-support")]
     NativeSplit,
+    #[cfg(feature = "test-support")]
     WriterNativeSplit(Vec<plurx_core::domain::DownloadedSubtitle>),
 }
 
@@ -73,6 +77,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
     /// Install a compatibility serving window without publishing first media
     /// to the control actor. Response-race tests use this narrow state to open
     /// predecessor bytes before an actor-authorized successor attempt begins.
+    #[cfg(feature = "test-support")]
     pub async fn make_segment_window_servable(&self) {
         let mut index = self.session.segments.lock().await;
         if index.segs.is_empty() {
@@ -187,6 +192,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
     /// C06 pressure proof needs a published session without an OS descendant:
     /// its bounded test-process parent may kill it on failure. Ordinary
     /// producer-less fixtures still retain their historical idle stand-in.
+    #[cfg(feature = "test-support")]
     pub async fn publish_without_process(dir: &std::path::Path, session_id: &str) -> Self {
         let fixture = Self::publish_with_takeover_and_state_root(
             dir,
@@ -209,10 +215,12 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
         Self::publish_with_takeover(dir, session_id, None, false, true).await
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn publish_copy_actor_managed(dir: &std::path::Path, session_id: &str) -> Self {
         Self::publish_with_takeover(dir, session_id, None, true, true).await
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn publish_native_split_actor_managed(
         dir: &std::path::Path,
         session_id: &str,
@@ -251,6 +259,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
         (fixture, ids)
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn publish_writer_native_split_actor_managed(
         dir: &std::path::Path,
         session_id: &str,
@@ -289,6 +298,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
         (fixture, ids)
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn publish_takeover(
         dir: &std::path::Path,
         session_id: &str,
@@ -354,6 +364,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
     /// [`Self::publish`], with the state built by
     /// the daemon host's unhooked constructor. Every HLS route point reads
     /// the no-op production installs.
+    #[cfg(feature = "test-support")]
     pub async fn publish_unhooked(dir: &std::path::Path, session_id: &str) -> Self {
         Self::publish_with_takeover_and_state_root(
             dir,
@@ -367,6 +378,58 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
         .await
     }
 
+    /// An actor-managed transcode generation that owns a durable route the
+    /// way a started one does: it names the route's incarnation at the first
+    /// owner epoch and retires through its manager. Its prepublication executor runs
+    /// only once [`Self::spawn_prepublication_executor`] starts it.
+    #[cfg(feature = "test-support")]
+    pub async fn publish_actor_managed_route_owner(
+        dir: &std::path::Path,
+        session_id: &str,
+        recovery: SessionRecoveryIdentity,
+    ) -> Self {
+        Self::publish_fixture(
+            dir,
+            dir,
+            session_id,
+            None,
+            false,
+            true,
+            DeliveryFixtureKind::Hooked,
+            Some(recovery),
+        )
+        .await
+    }
+
+    /// Start the real prepublication executor on this fixture's registration.
+    /// It acts once the returned sender is sent on, the manager publication
+    /// a real start signals.
+    #[cfg(feature = "test-support")]
+    pub fn spawn_prepublication_executor(
+        &mut self,
+        session_id: &str,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let registration = self
+            ._executor_registration
+            .take()
+            .expect("an actor-managed fixture holds its executor registration");
+        let (activation, manager_publication) = tokio::sync::oneshot::channel();
+        spawn_prepublication_executor_owner(
+            &self.session,
+            registration,
+            manager_publication,
+            None,
+            session_id.to_owned(),
+        );
+        activation
+    }
+
+    /// The fixture's actor, for a test that drives its decisions.
+    #[cfg(feature = "test-support")]
+    pub fn control(&self) -> &crate::playback_control::RollingControlHandle {
+        &self.session.control
+    }
+
     async fn publish_with_takeover_and_state_root(
         session_dir: &std::path::Path,
         state_root: &std::path::Path,
@@ -374,10 +437,39 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
         takeover: Option<SessionTakeoverStart>,
         copy: bool,
         actor_managed: bool,
-        mut fixture_kind: DeliveryFixtureKind,
+        fixture_kind: DeliveryFixtureKind,
+    ) -> Self {
+        Self::publish_fixture(
+            session_dir,
+            state_root,
+            session_id,
+            takeover,
+            copy,
+            actor_managed,
+            fixture_kind,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_fixture(
+        session_dir: &std::path::Path,
+        state_root: &std::path::Path,
+        session_id: &str,
+        takeover: Option<SessionTakeoverStart>,
+        copy: bool,
+        actor_managed: bool,
+        fixture_kind: DeliveryFixtureKind,
+        route_owner: Option<SessionRecoveryIdentity>,
     ) -> Self {
         use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
         use plurx_core::store::SqliteStore;
+
+        #[cfg(feature = "test-support")]
+        let mut fixture_kind = fixture_kind;
+        #[cfg(not(feature = "test-support"))]
+        let DeliveryFixtureKind::Hooked = fixture_kind;
 
         let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
         let library = store
@@ -415,8 +507,10 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
                 stamp.mtime,
                 &ProbeResult {
                     duration_ms: Some(6_000_000),
+                    #[cfg(feature = "test-support")]
                     video_codec: matches!(fixture_kind, DeliveryFixtureKind::WriterNativeSplit(_))
                         .then(|| "hevc".into()),
+                    #[cfg(feature = "test-support")]
                     raw_json: matches!(&fixture_kind, DeliveryFixtureKind::WriterNativeSplit(tracks) if !tracks.is_empty())
                         .then(|| r#"{"streams":[]}"#.into()),
                     ..ProbeResult::default()
@@ -424,6 +518,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             )
             .await
             .expect("file");
+        #[cfg(feature = "test-support")]
         if let DeliveryFixtureKind::WriterNativeSplit(subtitles) = &mut fixture_kind {
             for track in subtitles {
                 track.source_size = stamp.size as i64;
@@ -456,21 +551,29 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
                 None,
             )
         };
-        let mut raw_session = test_session_with_optional_child(
-            session_dir.to_path_buf(),
-            control,
+        #[cfg(feature = "test-support")]
+        let (spawn_idle_child, unhooked) = (
             !matches!(fixture_kind, DeliveryFixtureKind::ProcessFree),
+            matches!(fixture_kind, DeliveryFixtureKind::Unhooked),
         );
+        #[cfg(not(feature = "test-support"))]
+        let (spawn_idle_child, unhooked) = (true, false);
+        let mut raw_session =
+            test_session_with_optional_child(session_dir.to_path_buf(), control, spawn_idle_child);
         raw_session.takeover = takeover;
-        raw_session.native_split = match fixture_kind {
-            DeliveryFixtureKind::NativeSplit => {
-                Some(Arc::new(crate::copyseg::NativeSplitInventory::default()))
-            }
-            DeliveryFixtureKind::WriterNativeSplit(_) => Some(Arc::new(
-                crate::copyseg::NativeSplitInventory::with_budget(0, u64::MAX).with_writer_layout(),
-            )),
-            _ => None,
-        };
+        #[cfg(feature = "test-support")]
+        {
+            raw_session.native_split = match fixture_kind {
+                DeliveryFixtureKind::NativeSplit => {
+                    Some(Arc::new(crate::copyseg::NativeSplitInventory::default()))
+                }
+                DeliveryFixtureKind::WriterNativeSplit(_) => Some(Arc::new(
+                    crate::copyseg::NativeSplitInventory::with_budget(0, u64::MAX)
+                        .with_writer_layout(),
+                )),
+                _ => None,
+            };
+        }
         raw_session.file_id = file_id;
         if copy {
             raw_session.kind = SessionKind::Copy {
@@ -487,6 +590,14 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             .await
             .expect("fixture file lookup")
             .expect("fixture file");
+        let codecs = "avc1.640034,mp4a.40.2";
+        #[cfg(feature = "test-support")]
+        let codecs = match fixture_kind {
+            DeliveryFixtureKind::NativeSplit | DeliveryFixtureKind::WriterNativeSplit(_) => {
+                "hvc1.2.4.L153.B0,mp4a.40.2"
+            }
+            _ => codecs,
+        };
         raw_session.frozen_presentation = Some(FrozenHlsPresentation::new(
             frozen_file,
             HlsContext {
@@ -495,13 +606,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
                 file_id,
                 start_seconds: 0.0,
                 media_origin_seconds: 0.0,
-                codecs: match fixture_kind {
-                    DeliveryFixtureKind::NativeSplit
-                    | DeliveryFixtureKind::WriterNativeSplit(_) => {
-                        "hvc1.2.4.L153.B0,mp4a.40.2".into()
-                    }
-                    _ => "avc1.640034,mp4a.40.2".into(),
-                },
+                codecs: codecs.into(),
                 supplemental_codecs: None,
                 frame_rate: None,
             },
@@ -559,7 +664,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
                 runtime_cache: state_root.join("runtime"),
                 renditions: state_root.join("renditions"),
             },
-            matches!(fixture_kind, DeliveryFixtureKind::Unhooked),
+            unhooked,
         );
         // On Linux a non-cached rolling session without scratch is, by
         // construction, a selected core copy that owns `core_copy`; publication
@@ -577,6 +682,10 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
                     .bound_to(session_id, 0),
             );
         }
+        if let Some(recovery) = route_owner {
+            raw_session.recovery = Some(recovery);
+            raw_session.retirement_context = Some(state.transcode().rolling_retirement_context());
+        }
         let session = Arc::new(raw_session);
         state
             .transcode()
@@ -590,6 +699,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
         }
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn hold_actor_managed_producer(&self) {
         let attempt = self.session.control.current_producer_attempt();
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -630,12 +740,14 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
 
     /// What this session's delivery meter has recorded — the figure behind
     /// `delivered_bps` in status and in every playback event.
+    #[cfg(feature = "test-support")]
     pub fn delivered_bytes(&self) -> i64 {
         self.session.delivery.total_bytes()
     }
 
     /// Seed one closed delivery-rate window without making an HTTP test sleep
     /// for the meter's 1.5-second minimum.
+    #[cfg(feature = "test-support")]
     pub fn set_delivered_bps_for_test(&self, bits_per_second: i64) {
         self.session.delivery.idle_for_test(2_000);
         self.session
@@ -643,10 +755,12 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             .note(u64::try_from(bits_per_second / 4).unwrap_or_default());
     }
 
+    #[cfg(feature = "test-support")]
     pub fn file_id(&self) -> i64 {
         self.session.file_id
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn last_renewal_kind(&self) -> &'static str {
         self.session
             .control
@@ -656,6 +770,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             .last_renewal_kind
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn actor_snapshot(&self) -> crate::playback_control::RollingLeaseSnapshot {
         self.session
             .control
@@ -664,10 +779,12 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             .expect("fixture control actor")
     }
 
+    #[cfg(feature = "test-support")]
     pub fn fetched_segment(&self) -> i64 {
         self.session.high_segment.load(Relaxed)
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn actor_delivery(&self) -> crate::playback_control::RollingDeliverySnapshot {
         self.session
             .control
@@ -677,6 +794,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             .delivery
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn wait_for_delivery_projection(
         &self,
         expected_kind: &'static str,
@@ -702,6 +820,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
         .expect("detached response completion reached the control actor")
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn refresh_frozen_presentation_from_store(&mut self, session_id: &str) {
         let file = self
             .store
@@ -736,6 +855,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             .await;
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn begin_producer_attempt(
         &self,
     ) -> Result<u64, crate::playback_control::ProducerAttemptRejection> {
@@ -746,10 +866,12 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
         Ok(producer_attempt)
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn hold_child_transition(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.session.child_transition.lock().await
     }
 
+    #[cfg(feature = "test-support")]
     pub fn pause_response_projection(&self) -> Arc<crate::seam_hooks::AsyncPause> {
         self.session
             .test_hooks()
@@ -757,6 +879,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             .arm("media_committed")
     }
 
+    #[cfg(feature = "test-support")]
     pub fn pause_playlist_publication(&self) -> Arc<crate::seam_hooks::AsyncPause> {
         self.session
             .test_hooks()
@@ -764,6 +887,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             .arm("playlist_publication")
     }
 
+    #[cfg(feature = "test-support")]
     pub fn pause_control_after_acceptance(&self) -> Arc<crate::seam_hooks::AsyncPause> {
         self.session
             .test_hooks()
@@ -771,6 +895,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             .arm("control_applied")
     }
 
+    #[cfg(feature = "test-support")]
     pub fn worker_retirement_debug(&self, session_id: &str) -> String {
         format!(
             "registered={:?} retired={} cleanup_started={} cleanup_finished={} child_present={:?} child_transition_available={}",
@@ -783,6 +908,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
         )
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn worker_is_registered(&self, session_id: &str) -> bool {
         self.state
             .transcode()
@@ -792,6 +918,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             .contains_key(session_id)
     }
 
+    #[cfg(feature = "test-support")]
     pub async fn reaper_pass_keeps_worker(&self, session_id: &str) -> bool {
         let Some(session) = self
             .state
@@ -815,6 +942,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
 
     /// Every `segment_delivery_*` row recorded so far, once at least `want` of
     /// them have landed. Telemetry is written off the request path.
+    #[cfg(feature = "test-support")]
     pub async fn delivery_events(&self, want: usize) -> Vec<PlaybackEvent> {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -843,6 +971,7 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
 
     /// The same read, after giving any pending telemetry a chance to land —
     /// for asserting that a path recorded *nothing*.
+    #[cfg(feature = "test-support")]
     pub async fn settle(&self) -> Vec<PlaybackEvent> {
         tokio::time::sleep(Duration::from_millis(250)).await;
         self.store
@@ -920,6 +1049,7 @@ fn test_session_with_optional_child(
     stand_in_child: bool,
 ) -> Session {
     let child = stand_in_child.then(|| {
+        #[allow(clippy::disallowed_methods)] // AttemptChild owns this fixture process.
         let child = tokio::process::Command::new("sleep")
             .process_group(0)
             .arg("30")
@@ -1013,6 +1143,7 @@ fn test_session_with_optional_child(
         target_height: 720,
         tone_map_peak_nits: None,
         tone_map_peak_source: None,
+        tone_mapped: false,
         encoder_label: Mutex::new("test"),
         started_unix: 0,
         failed: Arc::new(AtomicBool::new(false)),
@@ -1063,12 +1194,13 @@ fn test_session_with_optional_child(
 /// transcode paths without having run any of them.
 pub fn require_ffmpeg() {
     let bin = ffmpeg_bin();
-    if let Err(err) = std::process::Command::new(&bin)
+    #[allow(clippy::disallowed_methods)] // This test prerequisite probe waits for ffmpeg to exit.
+    let probe = std::process::Command::new(&bin)
         .arg("-version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-    {
+        .status();
+    if let Err(err) = probe {
         panic!(
             "this test needs ffmpeg, and running `{bin}` failed: {err}\n\
              install it (`apt-get install ffmpeg`, `brew install ffmpeg`) or point \

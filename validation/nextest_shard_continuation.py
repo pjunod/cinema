@@ -154,6 +154,8 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # second step fails the job on a runner that is not its route's. On both routes the archive
 # command, its filter and the image are unchanged; the build step also prints its time and
 # peak memory. No select, shard, verdict or merge-base step changes.
+# rust-units.yml re-reviewed for #2509: request two days for the shard archive
+# so Forgejo retains it for one full day. Test execution and verdict are unchanged.
 # main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
 # and its comments leave the job (paperwork, scripts/land and main's landing check run the
 # audit now); every compile and test command, image and resource bound is unchanged.
@@ -180,12 +182,17 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # The S4 split adds the plurxd-media-core receipt to both workflows.
 # The upload uses its own crate key and path. Existing build and test steps,
 # historical binary IDs, source pairs and original run bindings stay fixed.
+# rust_units.py re-reviewed for package-scoped development checks: only a
+# workspace-scope dispatch can supply merge evidence. The lane's archive,
+# shard, verdict and merge-base commands and the continuation schema are unchanged.
+# #2509 extends archive retention to two days to cover Forgejo rounding.
+# The archive command, selected tests, runner bounds and verdict are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e607787831e76448de36fbd0565cc51c055e97dd8ea787edbfa0de4bc81af30b',
- '.github/workflows/rust-units.yml': 'a521f839cb6db8875ca9cdf21d883e620e10790a383519b80ff602ecd8783609',
+ '.github/workflows/rust-units.yml': 'ec19515e8d674bee7035c16ab082805742d8124a76b7750774484c948afd3df9',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
- 'validation/rust_units.py': 'eac2e46f330f8d75205650a75e2c9b7a9ea09303e0630821c6683f121dcd8695'}
+ 'validation/rust_units.py': '0040b722c3bf2094c87042ac88218c26143aebfd1107d47a1946df62f5f0825e'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.

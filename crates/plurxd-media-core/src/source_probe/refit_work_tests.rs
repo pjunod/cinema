@@ -2,6 +2,8 @@
 //! helper contract through the bounded child owner, classification,
 //! publication, refusal, the spool and resume, preemption and cancellation
 //! through `execute`, and the durable terminal outcome.
+#![cfg_attr(not(test), allow(dead_code, unused_imports))]
+
 #[cfg(all(not(test), feature = "test-support"))]
 use super::super::daemon_tests::test_tempdir;
 use super::super::dv_refit::{classify, settle_child, spawn, HelperRun, RunError, Spool};
@@ -209,7 +211,7 @@ async fn title(fx: &Fixture, name: &str, profile: i64, fel: bool) -> MediaFile {
         })
         .await
         .expect("item");
-    let path = fx.root.join(format!("{name}.mkv"));
+    let path = fx.dir.path().join(format!("{name}.mkv"));
     tokio::fs::write(&path, name.as_bytes())
         .await
         .expect("source");

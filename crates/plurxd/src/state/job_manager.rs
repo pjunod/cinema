@@ -1076,6 +1076,24 @@ const INDEX_FILE_HEADROOM_SECS: u64 = 30;
 /// under the slowest disk rate measured there, so a healthy first read is not
 /// cut off at the very end.
 const INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC: u64 = 24 * 1024 * 1024;
+/// The slowest rate a by-size budget will plan for, however slow this node's
+/// measured reads have been: below it the 6-hour ceiling governs anyway.
+const INDEX_PLANNED_READ_FLOOR_BYTES_PER_SEC: u64 = 1024 * 1024;
+/// The rate a first attempt plans its by-size budget for: the expected
+/// minimum, or three quarters of what this node has measured if that is lower.
+fn planned_index_read_rate() -> u64 {
+    planned_index_read_rate_from(crate::fragindex::measured_index_read_rate())
+}
+
+fn planned_index_read_rate_from(measured: u64) -> u64 {
+    if measured == 0 {
+        return INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC;
+    }
+    (measured / 4 * 3).clamp(
+        INDEX_PLANNED_READ_FLOOR_BYTES_PER_SEC,
+        INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC,
+    )
+}
 /// The ceiling a budget derived from the file's size or from a measured read
 /// may reach. The 30-minute ceiling is a guess about time; these budgets are
 /// derived from what the file and this node actually are, and both local and
@@ -1086,7 +1104,8 @@ const INDEX_MEASURED_BUDGET_CEILING_SECS: u64 = 6 * 60 * 60;
 ///
 /// Three bounds, the largest wins: the film's length read at eight times real
 /// time (capped at 30 minutes, as before); the file's size read at the slowest
-/// rate a network mount is expected to sustain; and, after an attempt that ran
+/// rate a network mount is expected to sustain, or this node's measured rate
+/// when that is slower (`planned_index_read_rate`); and, after an attempt that ran
 /// out of budget, what that attempt measured. The last two are capped
 /// separately and higher, because they are derived from this file and this
 /// node rather than guessed.
@@ -1094,6 +1113,15 @@ fn index_file_budget(
     duration_ms: Option<i64>,
     size_bytes: i64,
     previous: Option<&plurx_core::segplan::FragmentIndexOutcome>,
+) -> Duration {
+    index_file_budget_at(duration_ms, size_bytes, previous, planned_index_read_rate())
+}
+
+fn index_file_budget_at(
+    duration_ms: Option<i64>,
+    size_bytes: i64,
+    previous: Option<&plurx_core::segplan::FragmentIndexOutcome>,
+    read_bytes_per_sec: u64,
 ) -> Duration {
     let film_secs = duration_ms
         .filter(|milliseconds| *milliseconds > 0)
@@ -1104,7 +1132,7 @@ fn index_file_budget(
         .clamp(INDEX_FILE_BUDGET_FLOOR_SECS, INDEX_FILE_BUDGET_CEILING_SECS);
     let by_size = u64::try_from(size_bytes.max(0))
         .unwrap_or(0)
-        .div_ceil(INDEX_EXPECTED_MIN_READ_BYTES_PER_SEC)
+        .div_ceil(read_bytes_per_sec.max(1))
         .saturating_add(INDEX_FILE_HEADROOM_SECS)
         .min(INDEX_MEASURED_BUDGET_CEILING_SECS);
     let measured = previous
@@ -7930,6 +7958,12 @@ impl JobManager {
         transcode: Arc<TranscodeManager>,
     ) {
         const BACKFILL_PER_TICK: i64 = 8;
+        // Backfill is maintenance: it uses capacity left over (JOB-QUEUE
+        // §5.1). Workers drain a few dozen of these a day, at the speed the
+        // shared source storage allows, so queueing the whole uncovered
+        // library only fills the shared analysis ceiling that fragment-index
+        // discovery and viewers also need. Keep a short runway and top it up.
+        const BACKFILL_QUEUE_DEPTH: i64 = 32;
         if !self.subtitle_source_queue_enabled().await
             || !setting_enabled(
                 self.store
@@ -7955,10 +7989,20 @@ impl JobManager {
         };
         let lost = lease.loss_token();
         let now = clock_ms();
-        let candidates = self
-            .store
-            .subtitle_backfill_candidates(i64::MAX, i64::MAX, now, BACKFILL_PER_TICK)
-            .await;
+        let room = match self.store.subtitle_backfill_queued().await {
+            Ok(queued) => BACKFILL_QUEUE_DEPTH.saturating_sub(queued),
+            Err(error) => {
+                tracing::warn!(%error, "counting queued subtitle-source backfill");
+                0
+            }
+        };
+        let candidates = if room > 0 {
+            self.store
+                .subtitle_backfill_candidates(i64::MAX, i64::MAX, now, room.min(BACKFILL_PER_TICK))
+                .await
+        } else {
+            Ok(Vec::new())
+        };
         let pipeline_version = crate::subtitle_source::subtitle_source_pipeline_version().await;
         let mut enqueued = 0_i64;
         let mut considered = 0_i64;

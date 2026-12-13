@@ -546,7 +546,7 @@ pub struct Encoding {
     /// switch or catalog DV label cannot create a selected backend plan.
     pub dv_processing: plurx_core::transcode::dv_processing::DvSelection,
     #[cfg(target_os = "linux")]
-    pub dv_runtime: Option<Arc<dv_runtime::RuntimeRecipe>>,
+    pub(crate) dv_runtime: Option<Arc<dv_runtime::RuntimeRecipe>>,
     /// A soundtrack producer owns its AAC recipe independently of video.
     pub shared_audio: Option<plurx_core::transcode::VodSharedAudioRecipe>,
     #[cfg(unix)]

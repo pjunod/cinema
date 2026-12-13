@@ -1,7 +1,0 @@
-[[fixes]]
-id = "android.prepared-fel-initial-rendezvous"
-commits = ["f6432eac69a85b9128c7bc0c810ba92aacab1624"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "val lead = if (privateVod) PROCESSED_VOD_INITIAL_LEAD_MS else RENDEZVOUS_LEAD_MS"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/RendezvousModelTest.kt"
-test_anchor = "fun optionalVodMakesRoomForTheFirstColdSeekWithoutExtendingRetries()"

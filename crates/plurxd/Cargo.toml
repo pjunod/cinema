@@ -61,7 +61,6 @@ tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 rayon = "1.12"
 toml = { workspace = true }
 anyhow = { workspace = true }
-thiserror = { workspace = true }
 axum = { workspace = true }
 # The response-body wrapper that times delivery implements `http_body::Body`
 # directly so it can delegate `size_hint`; the crate is already in the tree
@@ -85,7 +84,6 @@ hiqlite-wal = { workspace = true }
 plurx-compat-plex = { path = "../plurx-compat-plex" }
 plurx-compat-jellyfin = { path = "../plurx-compat-jellyfin" }
 serde_urlencoded = { workspace = true }
-plurx-pgs = { path = "../plurx-pgs" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ipnet = { workspace = true }
@@ -108,7 +106,6 @@ hmac = { workspace = true }
 base64 = "0.22"
 hex = { workspace = true }
 flate2 = { workspace = true }
-crc32fast = { workspace = true }
 quick-xml = { workspace = true }
 zip = { workspace = true }
 tempfile = { workspace = true }

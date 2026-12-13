@@ -48,11 +48,14 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # The Store query-efficiency change adds only a cluster-wal-check run.
 # plurx#1988 renames the docker-up image helper to scripts/shared-image and
 # rewords its comment; no web command changes.
+# PR #2328 adds the Activity gap-fix Node test to web-unit-check.
+# PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
 # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
 # library (`-p plurxd --lib` for `-p plurxd --bin plurxd`); no web command changes.
 # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
 # cluster-wal-check at `-p plurxd-cluster --lib`; no web command changes.
-MAKEFILE_SHA256 = '0e9863af24e4421b72f0332657fd4342dba31fbb1049fb8c9c37d0584cad36c5'
+# Only build stamp comments changed in the Makefile.
+MAKEFILE_SHA256 = '8813d432a762ded26be54b080231d089d7f6c43d94d38f44ce807ea5fca0b417'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

@@ -1194,6 +1194,8 @@ data class PlaybackSessionStatus(
     /** Explicit CPU tone-map input; `default` is policy, not source truth. */
     val tone_map_peak_nits: Long? = null,
     val tone_map_peak_source: String? = null,
+    /** HDR input delivered as SDR on any server pipeline. Absent from older servers. */
+    val tone_mapped: Boolean? = null,
     val speed: Double? = null,
     val recent_speed: Double? = null,
     val out_time_ms: Long? = null,

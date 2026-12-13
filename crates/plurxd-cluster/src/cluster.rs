@@ -3622,6 +3622,25 @@ pub mod calls {
     }
 }
 
+/// Test peers bound to one membership, with an uncached directory like
+/// the one a standalone subsystem would use.
+#[cfg(any(test, feature = "test-support"))]
+pub struct TestPeers {
+    pub transport: calls::PeerTransport,
+    pub directory: Directory,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl From<MembershipManager> for TestPeers {
+    fn from(manager: MembershipManager) -> Self {
+        let directory = Directory::new(manager.clone());
+        Self {
+            transport: test_calls(manager),
+            directory,
+        }
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_calls(membership: MembershipManager) -> calls::PeerTransport {
     calls::PeerTransport::new(membership)

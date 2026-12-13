@@ -121,6 +121,12 @@ pub(super) fn recent_rate_step(prev_ewma: i64, d_wall_ms: i64, d_out_ms: i64) ->
     })
 }
 
+impl Default for Progress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Progress {
     pub fn new() -> Progress {
         Progress {

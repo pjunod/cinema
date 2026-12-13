@@ -541,8 +541,7 @@ async fn remote_running_beyond_wait_bound_never_starts_inline_producer() {
     )
     .await
     .expect("bounded burn wait")
-    .err()
-    .expect("active worker cannot release burn inline");
+    .expect_err("active worker cannot release burn inline");
     assert!(error.contains("still running"), "{error}");
     let rows = store.analysis_requests(10).await.expect("requests");
     assert_eq!(rows.len(), 1, "neither consumer forked a producer");

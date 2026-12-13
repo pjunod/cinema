@@ -45,7 +45,7 @@ trait SourceProbeHooks: std::any::Any + Send + Sync {
     fn before_fixed_inputs(&self) -> crate::seam_hooks::HookFuture<'_>;
     #[cfg(target_os = "linux")]
     fn before_fixed_collect(&self) -> crate::seam_hooks::HookFuture<'_>;
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     fn as_any(&self) -> &dyn std::any::Any;
 }
 struct NoSourceProbeHooks;
@@ -92,7 +92,7 @@ impl SourceProbeHooks for NoSourceProbeHooks {
     fn before_fixed_collect(&self) -> crate::seam_hooks::HookFuture<'_> {
         Box::pin(crate::seam_hooks::HookReady)
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -109,7 +109,7 @@ impl Default for SourceProbeHookOwner {
         }
     }
 }
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 #[derive(Default)]
 struct PausingSourceProbeHooks {
     before: crate::seam_hooks::PauseSlot,
@@ -138,7 +138,7 @@ struct PausingSourceProbeHooks {
     #[cfg(target_os = "linux")]
     fixed_refusal: Mutex<Option<String>>,
 }
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 impl SourceProbeHooks for PausingSourceProbeHooks {
     fn before_spawn(&self) -> crate::seam_hooks::HookFuture<'_> {
         self.before.hold()
@@ -232,7 +232,7 @@ impl SourceProbeHooks for PausingSourceProbeHooks {
 }
 impl SourceProbeHookOwner {
     pub(crate) fn record_parent_closed(&self, _closed: bool) {
-        #[cfg(all(any(test, feature = "test-support"), unix))]
+        #[cfg(all(feature = "test-support", unix))]
         {
             let hooks = self.test_hooks();
             hooks
@@ -266,7 +266,7 @@ impl SourceProbeHookOwner {
         self.slot.get().before_fixed_collect().await;
     }
 }
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 impl SourceProbeHookOwner {
     fn test_hooks(&self) -> &PausingSourceProbeHooks {
         self.slot
@@ -308,11 +308,11 @@ impl SourceProbeHookOwner {
 
 /// Fixture handle releases the SAME original native gate on assertion failure,
 /// even while the manager's diagnostic slot still retains a cheap Arc alias.
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(feature = "test-support", target_os = "linux"))]
 pub struct SourceFixedNativeGate(
     Arc<plurx_core::adaptive_resources::runtime::planning_probe::FixedPlanningNativeGate>,
 );
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(feature = "test-support", target_os = "linux"))]
 impl SourceFixedNativeGate {
     pub async fn started(
         &self,
@@ -323,13 +323,13 @@ impl SourceFixedNativeGate {
         self.0.release();
     }
 }
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(feature = "test-support", target_os = "linux"))]
 impl Drop for SourceFixedNativeGate {
     fn drop(&mut self) {
         self.0.release();
     }
 }
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(feature = "test-support", target_os = "linux"))]
 impl SourceProbeHookOwner {
     pub fn arm_fixed_cpu_denial(&self) {
         self.test_hooks()
@@ -380,7 +380,7 @@ impl SourceProbeHookOwner {
     }
 }
 
-#[cfg(all(any(test, feature = "test-support"), unix))]
+#[cfg(all(feature = "test-support", unix))]
 impl SourceProbeHookOwner {
     pub fn assert_closed_parent_settlements(&self) {
         let hooks = self.test_hooks();
@@ -1931,10 +1931,10 @@ mod dv_source_origin_tests {
     }
 }
 
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(feature = "test-support", target_os = "linux"))]
 #[path = "source_preparation/fixed_tests.rs"]
 mod fixed_tests;
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[cfg(all(feature = "test-support", target_os = "linux"))]
 pub(in crate::transcode) use fixed_tests::{
     source_application_lease_refusal_cleanup_fixture, source_before_reservation_refusal_fixture,
     source_fixed_planning_fixture, source_native_cancelled_collector_cleanup_fixture,

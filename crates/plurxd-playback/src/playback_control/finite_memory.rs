@@ -205,6 +205,7 @@ impl PreparedActionBinding {
 }
 
 impl PreparationDirective {
+    #[cfg(target_os = "linux")]
     pub(super) fn requested_finite_heap_bytes(&self) -> usize {
         self.requested_heap_bytes()
     }
@@ -588,6 +589,7 @@ impl ControlResponseV1 {
 }
 
 impl ControlState {
+    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn initial_finite_heap_bytes() -> Option<usize> {
         // Exactly the two Arc<AtomicBool> allocations in Default. No state
         // constructor is invoked before this reservation is taken.
@@ -740,6 +742,7 @@ impl SessionInfo {
             encoder: _,
             tone_map_peak_nits: _,
             tone_map_peak_source: _,
+            tone_mapped: _,
             started_unix: _,
             idle_seconds: _,
             last_request: _,
@@ -854,6 +857,7 @@ impl SessionInfo {
 }
 
 impl PreparedFiniteControl {
+    #[cfg(target_os = "linux")]
     pub(super) fn retained_state_bytes(&self) -> Option<usize> {
         self.next.requested_heap_bytes()
     }
@@ -862,6 +866,7 @@ impl PreparedFiniteControl {
 impl ControlState {
     /// Same private-token step as finite VOD, preserving the actor's original
     /// directive-before-observation order and published ingress timestamp.
+    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn prepare_finite_actor_control_at(
         &self,
         now: Instant,
@@ -1048,6 +1053,7 @@ impl OwnedLocalControlRequest {
         )
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn projected_borrowed_bytes(request: &LocalControlRequest<'_>) -> Option<usize> {
         let LocalControlRequest {
             generation,

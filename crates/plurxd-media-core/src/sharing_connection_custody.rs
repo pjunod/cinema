@@ -46,6 +46,11 @@ impl Drop for SharingConnectionMonitors {
         }
     }
 }
+impl Default for SharingConnectionCancellation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl SharingConnectionCancellation {
     pub fn new() -> Self {
         Self(
@@ -99,6 +104,10 @@ impl SharingConnectionCancellation {
         })
         .await;
     }
+    #[allow(
+        clippy::result_unit_err,
+        reason = "Capacity and connection closure both refuse monitor registration"
+    )]
     pub fn monitor(
         &self,
         future: impl std::future::Future<Output = ()> + Send + 'static,
@@ -266,6 +275,10 @@ impl CapturedIngressObligation {
     /// Caller invokes only after its exact durable closure ack applied/replayed.
     /// Local actual closure is checked independently; a supplied hash is never
     /// enough to acknowledge an open driver.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "Callers require positive release confirmation and retain custody on any refusal"
+    )]
     pub fn release_after_ack(&self, receipt: &DriverClosureReceipt) -> Result<(), ()> {
         if !self.driver.closed.is_closed() || !receipt.matches(&self.driver.id) {
             return Err(());
@@ -274,6 +287,10 @@ impl CapturedIngressObligation {
     }
     /// Only a definitive never-registered refusal may discharge this reservation.
     /// A lost answer or transport failure must retain the prepared obligation.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "A failed release cannot discharge the reservation, regardless of cause"
+    )]
     pub fn release_refused_registration(&self) -> Result<(), ()> {
         self.release()
     }
@@ -328,6 +345,10 @@ impl CapturedDriver {
             identity,
         })
     }
+    #[allow(
+        clippy::result_unit_err,
+        reason = "Every refusal denies the same ingress reservation to the caller"
+    )]
     pub fn prepare_obligation(
         &self,
         permit: &mut RegistrationPermit,
@@ -498,6 +519,10 @@ impl AcceptedDriverRegistry {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "Only an exact match can supply an obligation to the caller"
+    )]
     pub fn existing_obligation(
         &self,
         driver: &AcceptedDriverId,
@@ -520,6 +545,10 @@ impl AcceptedDriverRegistry {
     }
     /// Capture one actual transport. Multiple resources/principals on it share
     /// the same physical identity; each principal owns its own durable slot.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "All capture failures leave the caller without a driver handle"
+    )]
     pub fn capture(
         &self,
         connection: &SharingConnectionCancellation,
@@ -601,6 +630,10 @@ impl AcceptedDriverRegistry {
     /// Caller already verified exact current cleanup owner/epoch and original
     /// durable principal obligation. This authorizes close only; it never
     /// captures a writer, creates an actor, or supplies closure evidence.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "The caller needs only the decision to allow or deny cleanup"
+    )]
     pub fn authorize_current_cleanup_owner(
         &self,
         owner: &str,

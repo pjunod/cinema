@@ -290,6 +290,7 @@ pub async fn source_processed_assignment_settlement(
         assignment.clone(),
         Instant::now() + Duration::from_secs(30),
         move |producer, cancel| async move {
+            #[allow(clippy::disallowed_methods)] // The fixture checks producer reap and reader EOF.
             let mut child = tokio::process::Command::new("sleep")
                 .arg("30")
                 .stdout(std::process::Stdio::piped())
@@ -370,6 +371,7 @@ pub async fn source_processed_deadline_settlement(
                 .acquire_owned()
                 .await
                 .map_err(|error| error.to_string())?;
+            #[allow(clippy::disallowed_methods)] // The fixture checks producer reap and reader EOF.
             let mut child = tokio::process::Command::new("sleep")
                 .arg("30")
                 .stdout(std::process::Stdio::piped())

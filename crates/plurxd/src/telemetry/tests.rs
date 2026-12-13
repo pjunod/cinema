@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::writer_pressure;
 use std::time::Duration;
 

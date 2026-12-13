@@ -2,7 +2,9 @@
 //! ledger, retirement and settlement as a Source VOD owner, with no producer:
 //! the held file is the fence. HTTP callers only wait.
 use super::*;
-use crate::transcode::source_playback::{SourceCopyPresentation, SourcePlaybackTarget};
+use crate::transcode::source_playback::{
+    SourceCopyPresentation, SourceInvocationMismatch, SourcePlaybackTarget,
+};
 use crate::transcode::start_response::SourceDirectStart;
 #[cfg(target_os = "linux")]
 use futures_util::FutureExt;
@@ -131,9 +133,9 @@ impl PreparedSourceDirect {
         &mut self,
         binding: &SourceBindingHandle,
         presentation: SourceCopyPresentation,
-    ) -> Result<(), ()> {
+    ) -> Result<(), SourceInvocationMismatch> {
         if presentation != SourceCopyPresentation::FullVod || !self.matches_binding(binding) {
-            return Err(());
+            return Err(SourceInvocationMismatch);
         }
         self.invocation_fingerprint = Some(binding.request_fingerprint().to_owned());
         Ok(())
@@ -1096,6 +1098,7 @@ impl TranscodeManager {
         owner: &Arc<SourceViewerInner>,
         direct: &SourceDirectFile,
         unowned_existing: &mut bool,
+        deadline: Instant,
     ) -> Result<SourceDirectStart, SourceWorkerError> {
         let incarnation = owner.assignment.binding().incarnation_id().to_string();
         if self
@@ -1164,12 +1167,10 @@ impl TranscodeManager {
             .lock()
             .expect("Source worker state")
             .planned_session = Some(session_id.clone());
-        let outcome = self
-            .store
-            .activate_source_media_session(&authority, &activation)
+        let (outcome, authority) = self
+            .activate_source_exactly(owner, deadline, authority, activation)
             .await
-            .map_err(|_| SourceWorkerError::Unresolved)?
-            .ok_or(SourceWorkerError::Unavailable)?;
+            .map_err(|refusal| refusal.class)?;
         if outcome.route.session_id != session_id {
             return Err(SourceWorkerError::Conflict);
         }
@@ -1249,7 +1250,7 @@ impl TranscodeManager {
             Box::pin(async {
                 #[cfg(target_os = "linux")]
                 self.open_admitted_source_direct(&direct, deadline).await?;
-                self.publish_source_direct(&owner, &direct, &mut unowned_existing)
+                self.publish_source_direct(&owner, &direct, &mut unowned_existing, deadline)
                     .await
             }),
         )

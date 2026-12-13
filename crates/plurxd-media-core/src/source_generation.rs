@@ -235,7 +235,7 @@ impl SourceRenditionOwners {
     /// Test-only observation of this exact original assignment after all of
     /// its real dispatch/child associations have positively retired. This
     /// cannot detach an owner or manufacture any producer-close receipt.
-    #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
     pub(super) fn settled_assignment_for_actor_test(
         &self,
         assignment: &SourceDispatchAssignment,

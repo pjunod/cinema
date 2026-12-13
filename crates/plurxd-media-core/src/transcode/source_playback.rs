@@ -63,6 +63,10 @@ pub enum SourceCopyPresentation {
     BoundedRange,
 }
 
+/// The prepared playback cannot be bound to this invocation and presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceInvocationMismatch;
+
 /// Prepared by current Source authority and the actual shared planning engine.
 /// No wire constructor, serialization, local account, physical readiness or
 /// replicated-write authority is carried by this observation.
@@ -179,7 +183,7 @@ impl PreparedSourcePlayback {
         &mut self,
         binding: &plurx_core::sharing_source_sessions::SourceBindingHandle,
         presentation: SourceCopyPresentation,
-    ) -> Result<(), ()> {
+    ) -> Result<(), SourceInvocationMismatch> {
         if self
             .source_presentation
             .is_some_and(|current| current != presentation)
@@ -197,7 +201,7 @@ impl PreparedSourcePlayback {
             || binding.playback_id() != self.resolved.request.playback_id
             || Some(binding.request_id()) != self.resolved.request.request_id.as_deref()
         {
-            return Err(());
+            return Err(SourceInvocationMismatch);
         }
         self.source_invocation_fingerprint = Some(binding.request_fingerprint().to_owned());
         self.source_presentation = Some(presentation);
@@ -671,8 +675,12 @@ pub fn validate_prepared_copy_head(
     if !caps.video.iter().any(|entry| {
         entry.codec == codec
             && (entry.profiles.is_empty() || entry.profiles.iter().any(|claim| claim == profile))
-            && entry.geometry_admission(u32::from(facts.width), u32::from(facts.height), None)
-                != Some(false)
+            && caps.video_geometry_admission(
+                entry,
+                u32::from(facts.width),
+                u32::from(facts.height),
+                None,
+            ) != Some(false)
             && match dolby_vision_profile {
                 Some(delivered) => entry.dv_profiles.contains(&delivered),
                 None => actual_transfer.is_some_and(|actual| entry.present.contains(&actual)),

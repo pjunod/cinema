@@ -66,16 +66,19 @@ pub struct ToolSet {
 /// until it is bumped and re-pinned.
 pub const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// Source hash reviewed for [`REFIT_MODE_VERSION`], computed over
-/// `refit_mode.h` followed by `refit_compose.h`. The v3 mapping cross-check
+/// `refit_mode.h`, `refit_compose.h`, then `refit_picture.h`. The v3 mapping cross-check
 /// accumulates libdovi's delta-coded pivots so it can handle multi-pivot titles.
 /// The diagnostic TopLeft export and M7 sample modes preserve the v2
 /// statistics and pooling.
 /// Their representations are versioned in `refit_topleft.h` and `m7_sample_v1.h`.
 /// Re-pinned without a bump for the EL pairing exit status (4): a run prints
 /// the same statistics, and only the class of an existing refusal changed.
+/// Re-pinned again without a bump when an access unit with no EL picture
+/// became that pairing refusal: such a run already refused, later, as a
+/// generic decode error; every run that completes prints the same lines.
 #[cfg(test)]
 pub(crate) const REFIT_MODE_SOURCES: &str =
-    "252d87b339b4ac80120a5d5faaaa3023c070e9eadfc330429da7f00f2cb2fcc9";
+    "0dd7ac770d4b04bb2cf055cac111a9b1168608c91ae62c3ec7811f7d5f9d3ecf";
 
 /// The version of the picture a FEL qualification measures: the
 /// `pq-bilinear` reconstruction `segment_decode_render` exports and the
@@ -318,6 +321,10 @@ fn renderer_source_identity() -> String {
         (
             "refit_mode.h",
             include_bytes!("../../../tools/dv_processing/refit_mode.h"),
+        ),
+        (
+            "refit_picture.h",
+            include_bytes!("../../../tools/dv_processing/refit_picture.h"),
         ),
         (
             "refit_topleft.h",
@@ -895,6 +902,9 @@ mod title_scanner_identity_tests {
         sources.update(include_bytes!("../../../tools/dv_processing/refit_mode.h"));
         sources.update(include_bytes!(
             "../../../tools/dv_processing/refit_compose.h"
+        ));
+        sources.update(include_bytes!(
+            "../../../tools/dv_processing/refit_picture.h"
         ));
         assert_eq!(
             hex::encode(sources.finalize()),

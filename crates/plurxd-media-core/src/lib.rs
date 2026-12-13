@@ -131,9 +131,9 @@ pub(crate) use s4_test_tempdir::test_tempdir;
 #[cfg(test)]
 pub(crate) use s4_test_tempdir::test_tracing_default;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use plurx_core as observer_core;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[allow(dead_code)]
 #[path = "../../plurx-core/tests/fixtures/startup_observer.rs"]
 mod sharing_fixture_clock;
@@ -147,8 +147,25 @@ pub(crate) use owned_loopback::owned_loopback_config;
 #[cfg(test)]
 #[path = "vod/tests/runtime_startup.rs"]
 mod test_runtime_startup;
+#[cfg(all(
+    test,
+    not(all(target_os = "linux", feature = "cluster-integration-tests"))
+))]
+pub(crate) use test_runtime_startup::canonicalize_storage_roots;
 #[cfg(test)]
-pub(crate) use test_runtime_startup::{canonicalize_storage_roots, resource_runtime};
+pub(crate) use test_runtime_startup::resource_runtime;
+
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+#[path = "../../plurxd/src/storage_startup.rs"]
+mod storage_startup;
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+use dirs::configured_dirs;
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+use owned_loopback::owned_cluster_config;
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+use storage_startup::{
+    canonicalize_storage_roots, create_dirs_for_config, create_dirs_for_config_with_runtime,
+};
 
 #[cfg(test)]
 #[path = "../../plurxd/src/test_runtime.rs"]

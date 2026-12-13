@@ -1329,6 +1329,15 @@ impl TranscodeManager {
             {
                 Ok(started) => {
                     crate::media_pool::mark_create_phase("rolling");
+                    crate::telemetry::emit(
+                        Arc::clone(&self.store),
+                        rolling_start_event(
+                            &started.session_id,
+                            req.file_id,
+                            "preferred_native_fel",
+                            None,
+                        ),
+                    );
                     Some(started)
                 }
                 Err(error) if native_fel_can_try_vod(&error, replacement_deadline) => {
@@ -1394,6 +1403,15 @@ impl TranscodeManager {
             {
                 Ok(started) => {
                     crate::media_pool::mark_create_phase("rolling");
+                    crate::telemetry::emit(
+                        Arc::clone(&self.store),
+                        rolling_start_event(
+                            &started.session_id,
+                            req.file_id,
+                            "preferred_browser_hdr10_split",
+                            None,
+                        ),
+                    );
                     Some(started)
                 }
                 Err(error)
@@ -1441,6 +1459,15 @@ impl TranscodeManager {
             // before it got here, and no setting was consulted. Counted after
             // the start succeeded, for the same reason as the arm below.
             record_live_recovery(LiveRecoveryReason::RequestedLive);
+            crate::telemetry::emit(
+                Arc::clone(&self.store),
+                rolling_start_event(
+                    &started.session_id,
+                    req.file_id,
+                    LiveRecoveryReason::RequestedLive.label(),
+                    None,
+                ),
+            );
             started
         } else {
             let (vod_lookup_at, vod_settings, live_recovery_enabled) =
@@ -1582,6 +1609,15 @@ impl TranscodeManager {
                                 fallback_interest.transfer(&session);
                             }
                             record_live_recovery(reason);
+                            crate::telemetry::emit(
+                                Arc::clone(&self.store),
+                                rolling_start_event(
+                                    &started.session_id,
+                                    req.file_id,
+                                    reason.label(),
+                                    refusal_detail.as_deref(),
+                                ),
+                            );
                             crate::media_pool::mark_create_phase("rolling");
                             started
                         } else {
@@ -2077,7 +2113,7 @@ impl TranscodeManager {
         /// viewer's first frame). Every ordinary start, with or without an Auto
         /// candidate, reaches processing through that post-first-frame upgrade;
         /// a Source never renders one here, outside its custody.
-        #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+        #[cfg(any(target_os = "linux", feature = "test-support"))]
         pub(crate) fn start_renders_a_processed_window(
             selection: &plurx_core::transcode::dv_processing::DvSelection,
             processed_trial: bool,
@@ -2790,8 +2826,7 @@ impl TranscodeManager {
     /// for this node, so the next `Requalify` turn claims it first.
     #[cfg(target_os = "linux")]
     pub(crate) fn fel_requalification_yielded(&self, file_id: i64) {
-        self.fel_requalification_queue()
-            .yielded(file_id, std::time::Instant::now());
+        self.fel_requalification_queue().yielded(file_id);
     }
 
     #[cfg(target_os = "linux")]
@@ -7068,6 +7103,7 @@ impl TranscodeManager {
         adoption: SessionAdoptionToken,
         deadline: Instant,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        self.hooks.get().vod_recipe_resurrection_attempted();
         Box::pin(self.resurrect_vod_from_recipe_before(
             recipe_json,
             session_id,

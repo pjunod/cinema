@@ -137,6 +137,12 @@ RUN cc -std=c11 -O2 -Wall -Wextra -Werror -I/opt/dv-dependencies/include \
 RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
         /build-inputs/dv_processing/controls/test_scan_segment_endpoint.py \
         --scanner /opt/dv-bundle/bin/scan_title
+# The F+ statistics pass classes an access unit without its enhancement-layer
+# picture as a pairing refusal (exit 4), not a generic decode failure. Its
+# --refit-stats mode decodes in software, so CPU only.
+RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
+        /build-inputs/dv_processing/controls/test_refit_pairing_exit.py \
+        --helper /opt/dv-bundle/bin/segment_decode_render
 # The base reconstruction control drives the production base renderer, which
 # needs a Vulkan device. This stage has the compiler and headers but no
 # Vulkan driver, so it only compiles the control, with the helper's own

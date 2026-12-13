@@ -338,7 +338,7 @@ timeout_seconds = 28800
 [[checks]]
 id = "offline-contract"
 title = "Offline package persistence, ownership, lease, and media boundary"
-command = "cargo test -p plurx-core store::sqlite::offline -- --nocapture && cargo test -p plurx-core v14_offline -- --nocapture && cargo test -p plurxd offline -- --nocapture"
+command = "cargo test -p plurx-core store::sqlite::offline -- --nocapture && cargo test -p plurx-core v14_offline -- --nocapture && cargo test -p plurxd -p plurxd-cluster -p plurxd-media-core offline -- --nocapture"
 profiles = ["commit", "ci", "full", "nightly"]
 requires = ["cargo"]
 missing = "fail"
@@ -384,7 +384,7 @@ timeout_seconds = 1800
 [[checks]]
 id = "resource-bounds"
 title = "Session registries, hardware slots, and memory work stay bounded"
-command = "cargo test -p plurxd cannot_grow_the_registry_without_bound -- --nocapture && cargo test -p plurxd-media-core progressive::tests::one_user_cannot_grow_the_registry_without_bound -- --exact --nocapture && cargo test -p plurxd-media-core transcode::tests::concurrent_starts_cannot_exceed_the_hardware_slot_cap -- --exact --nocapture && cargo test -p plurxd http::publication::tests::epub_manifest_does_not_expand_large_resource -- --exact --ignored --nocapture"
+command = "cargo test -p plurxd -p plurxd-base cannot_grow_the_registry_without_bound -- --nocapture && cargo test -p plurxd-media-core progressive::tests::one_user_cannot_grow_the_registry_without_bound -- --exact --nocapture && cargo test -p plurxd-media-core transcode::tests::concurrent_starts_cannot_exceed_the_hardware_slot_cap -- --exact --nocapture && cargo test -p plurxd http::publication::tests::epub_manifest_does_not_expand_large_resource -- --exact --ignored --nocapture"
 profiles = ["nightly"]
 requires = ["cargo"]
 missing = "fail"
@@ -584,7 +584,7 @@ paths = [
   "crates/plurx-core/src/store/sqlite/{cache,pretranscode}.rs",
   "crates/plurx-core/src/store/hiqlite_pretranscode.rs",
   "crates/plurx-core/src/store/background_jobs{,_tests,_activity_tests,_maintenance,_publication,_copy_output,_pretranscode,_fragment,_delivery,_fragment_admission,_observation,_migration,_offline,_domain,_library,_resources,_provider,_subtitle,_transcription,_artwork,_transcode,_preparation,_predictions,_embeddings,_probe,_integrity}.rs",
-  "crates/plurx-core/src/store/background_jobs{_schema,_domain,_library,_resources,_provider,_subtitle,_subtitle_reconcile,_retention,_receipt_pressure,_viewer_analysis,_copy_output,_encoded_output,_artwork,_transcode,_predictions,_embeddings,_probe,_integrity}.sql",
+  "crates/plurx-core/src/store/background_jobs{_schema,_domain,_library,_resources,_provider,_subtitle,_subtitle_reconcile,_retention,_receipt_pressure,_viewer_analysis,_copy_output,_encoded_output,_artwork,_transcode,_predictions,_embeddings,_probe,_integrity,_activity_indexes}.sql",
   "crates/plurx-core/src/store/storage_domain_pending{,_api}.rs",
   "crates/plurx-core/src/store/storage_domain_pending.sql",
   "crates/plurx-core/src/store/background_job_turns.{rs,sql}",
@@ -827,7 +827,7 @@ paths = [
   "crates/plurx-core/src/store/hiqlite_publication.rs",
   "crates/plurx-core/src/store/hiqlite_pretranscode.rs",
   "crates/plurx-core/src/store/background_jobs{,_tests,_activity_tests,_maintenance,_publication,_copy_output,_pretranscode,_fragment,_delivery,_fragment_admission,_observation,_migration,_offline,_domain,_library,_resources,_provider,_subtitle,_transcription,_artwork,_transcode,_preparation,_predictions,_embeddings,_probe,_integrity}.rs",
-  "crates/plurx-core/src/store/background_jobs{_schema,_domain,_library,_resources,_provider,_subtitle,_subtitle_reconcile,_retention,_receipt_pressure,_viewer_analysis,_copy_output,_encoded_output,_artwork,_transcode,_predictions,_embeddings,_probe,_integrity}.sql",
+  "crates/plurx-core/src/store/background_jobs{_schema,_domain,_library,_resources,_provider,_subtitle,_subtitle_reconcile,_retention,_receipt_pressure,_viewer_analysis,_copy_output,_encoded_output,_artwork,_transcode,_predictions,_embeddings,_probe,_integrity,_activity_indexes}.sql",
   "crates/plurx-core/src/store/storage_domain_pending{,_api}.rs",
   "crates/plurx-core/src/store/storage_domain_pending.sql",
   "crates/plurx-core/src/store/background_job_turns.{rs,sql}",
@@ -886,6 +886,7 @@ paths = [
   "tests/validation/test_store_shard.py",
   "validation/store_shard.py",
   "crates/plurxd/src/lib.rs",
+  "crates/plurxd/src/storage_startup.rs",
   "crates/plurxd/src/main.rs",
   "crates/plurxd/src/state.rs",
   "crates/plurxd-media-core/src/cachekeep.rs",
@@ -961,6 +962,7 @@ paths = [
   "crates/plurxd-telemetry/src/playstart.rs",
   "crates/plurxd/src/http/activity_starts.rs",
   "crates/plurxd/src/http/activity_starts/**",
+  "scripts/start-matrix",
   "crates/plurxd/src/http/activity_controls.rs",
   "crates/plurxd/src/http/activity_controls/**",
   "crates/plurxd-admission/src/fragment_admission.rs",
@@ -1075,6 +1077,7 @@ paths = [
   "crates/plurxd/src/http/peer_transport.rs",
   "crates/plurxd/src/main.rs",
   "crates/plurxd/src/lib.rs",
+  "crates/plurxd/src/storage_startup.rs",
   "crates/plurxd-base/src/lib.rs",
   "tests/support/plurxd_test_tempdir.rs",
   "crates/plurxd-media-core/src/test_files.rs",
@@ -1262,6 +1265,7 @@ paths = [
   "crates/plurxd-media-core/src/availability.rs",
   "crates/plurxd/src/https.rs",
   "crates/plurxd/src/lib.rs",
+  "crates/plurxd/src/storage_startup.rs",
   "crates/plurxd/src/main.rs",
   "crates/plurxd/src/state.rs",
   "crates/plurxd-media-core/src/cachekeep.rs",

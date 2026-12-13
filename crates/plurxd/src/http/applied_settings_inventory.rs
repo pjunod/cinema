@@ -461,6 +461,43 @@ fn blank(out: &mut [u8], from: usize, to: usize) {
     }
 }
 
+/// The extracted crates expose fixtures to dev-dependencies through
+/// `test-support`. Only skip a disjunction if *every* alternative requires
+/// tests or that feature. A platform arm alone can ship in production.
+fn requires_test_support(condition: &syn::Meta) -> bool {
+    match condition {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::NameValue(value) if value.path.is_ident("feature") => {
+            matches!(&value.value, syn::Expr::Lit(lit)
+                if matches!(&lit.lit, syn::Lit::Str(name) if name.value() == "test-support"))
+        }
+        syn::Meta::List(list) => {
+            let Ok(parts) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return false;
+            };
+            (list.path.is_ident("any")
+                && !parts.is_empty()
+                && parts.iter().all(requires_test_support))
+                || (list.path.is_ident("all") && parts.iter().any(requires_test_support))
+        }
+        _ => false,
+    }
+}
+
+/// Read the real feature name before string masking. Unrecognized forms
+/// stay in the inventory. Leave every following byte at its original offset.
+fn fixture_gate(src: &str) -> Option<usize> {
+    let attr = src.strip_prefix("#[cfg(")?.split_once(']')?.0;
+    let condition = attr.strip_suffix(')')?;
+    if !condition.contains("test-support") {
+        return None;
+    }
+    let meta = syn::parse_str::<syn::Meta>(condition).ok()?;
+    requires_test_support(&meta).then_some("#[cfg(".len() + attr.len() + 1)
+}
+
 /// The source with comment and literal contents blanked, offsets kept, so
 /// nothing inside a string or a comment can look like code.
 pub(super) fn mask(src: &str) -> String {
@@ -470,6 +507,15 @@ pub(super) fn mask(src: &str) -> String {
     let ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     while i < bytes.len() {
         let rest = &bytes[i..];
+        if rest[0] == b'#' {
+            if let Some(len) = fixture_gate(&src[i..]) {
+                let gate = b"#[cfg(test)]";
+                blank(&mut out, i, i + len);
+                out[i..i + gate.len()].copy_from_slice(gate);
+                i += len;
+                continue;
+            }
+        }
         if rest.starts_with(b"//") {
             let end = rest
                 .iter()
@@ -539,7 +585,8 @@ pub(super) fn mask(src: &str) -> String {
 
 /// The next test-only attribute at or after `from`: `#[cfg(test)]`, or a
 /// `#[cfg(all(test, ...))]` conjunction, which is just as test-only. (An
-/// `any(test, ...)` can be production and is not one.) Returns where the
+/// `any(test, ...)` can be production unless normalized by [`mask`].)
+/// Returns where the
 /// attribute starts and where its item starts.
 fn next_test_attribute(masked: &str, from: usize) -> Option<(usize, usize)> {
     let plain = masked[from..]
@@ -1367,6 +1414,28 @@ fn the_save_response_fences_and_admission_stay_quorum_reads() {
 
 #[test]
 fn the_census_masks_literals_and_skips_test_items() {
+    let fixture_cases = r#"
+        #[cfg(any(test, feature = "test-support"))]
+        fn route() { self.raw_route_before(); }
+        #[cfg(any(
+            test,
+            all(unix, feature = "test-support", feature = "cluster-integration-tests")
+        ))]
+        fn create_session() { self.create_session_inner(None); }
+        #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+        fn production_route() { self.raw_route_before(); }
+        #[cfg(any(test, feature = "cluster-integration-tests"))]
+        fn cluster_route() { self.raw_route_before(); }
+        #[cfg(not(feature = "test-support"))]
+        fn normal_route() { self.raw_route_before(); }
+    "#;
+    let visible = production(&mask(fixture_cases));
+    assert!(!visible.contains("fn route("));
+    assert!(!visible.contains("fn create_session("));
+    assert!(visible.contains("fn production_route("));
+    assert!(visible.contains("fn cluster_route("));
+    assert!(visible.contains("fn normal_route("));
+
     let source = "fn a() { state.applied.setting(k); s.applied.settings_snapshot(); }\n\
                   fn b() { let x = \"applied.setting(\"; // applied.setting(\n }\n\
                   #[cfg(test)]\nmod tests {\n    fn t() { state.applied.setting(k); { } }\n}\n\
@@ -1387,7 +1456,7 @@ fn the_census_masks_literals_and_skips_test_items() {
         // A `#[cfg(test)]` struct field or literal entry blanks only itself.
         (("x.rs".to_owned(), "e".to_owned()), 1),
         (("x.rs".to_owned(), "f".to_owned()), 1),
-        // A `cfg(all(test, ...))` item is test-only; `any(test, ...)` is not.
+        // The fixtures feature can still ship without test-support.
         (("x.rs".to_owned(), "i".to_owned()), 1),
     ]
     .into_iter()

@@ -450,6 +450,9 @@ impl Declarations {
             self.unparsed += 1;
             return;
         };
+        if is_cfg_test(&file.attrs) {
+            return;
+        }
         let mut reader = DeclarationReader {
             declarations: self,
             scope,
@@ -1086,6 +1089,11 @@ fn census_with(
     inside_facade: bool,
 ) -> BTreeMap<Class, usize> {
     let file = syn::parse_file(source).expect("a production file parses");
+    // A test mounted from another crate can carry its own inner cfg.
+    // Require the same unambiguous test-only condition as for an item.
+    if is_cfg_test(&file.attrs) {
+        return BTreeMap::new();
+    }
     let mut counter = Counter {
         counts: BTreeMap::new(),
         declarations,
@@ -1096,10 +1104,26 @@ fn census_with(
     counter.counts
 }
 
-/// The packages this crate's manifest names as production dependencies, in
-/// `[dependencies]` and every `[target.*.dependencies]`.
+/// Relative roots also declare the sibling inputs to the test key scanner.
+const CENSUS_SIBLINGS: &[(&str, &str)] = &[("plurxd-media-core/", "../plurxd-media-core/src")];
+
+/// Include production dependencies from every audited crate, on every target.
 fn nameable_packages() -> BTreeSet<String> {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut names = production_dependencies(here);
+    for (_, sibling) in CENSUS_SIBLINGS {
+        let src = here.join(sibling);
+        names.extend(production_dependencies(source_crate(&src)));
+    }
+    names
+}
+
+fn source_crate(src: &Path) -> &Path {
+    src.parent().expect("crate owning the source directory")
+}
+
+fn production_dependencies(directory: &Path) -> BTreeSet<String> {
+    let manifest = directory.join("Cargo.toml");
     let manifest: toml::Table = std::fs::read_to_string(&manifest)
         .expect("read this crate's manifest")
         .parse()
@@ -1127,7 +1151,7 @@ fn nameable_packages() -> BTreeSet<String> {
 
 /// The `[package] name` of the crate whose `src/` is `src`.
 fn package_name(src: &Path) -> String {
-    let manifest = src.parent().expect("a crate directory").join("Cargo.toml");
+    let manifest = source_crate(src).join("Cargo.toml");
     let manifest: toml::Table = std::fs::read_to_string(&manifest)
         .expect("read a dependency manifest")
         .parse()
@@ -1139,7 +1163,7 @@ fn package_name(src: &Path) -> String {
 }
 
 /// Production sources of every other workspace and vendored crate, whose
-/// `pub` fields this crate can reach, each with whether this crate's manifest
+/// `pub` fields the audited crates can reach, each with whether any of them
 /// names its package (see [`Declarations::read_unnameable`]).
 fn dependency_sources() -> Vec<(String, bool)> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1202,14 +1226,17 @@ fn src_root() -> std::path::PathBuf {
 
 /// Every production file's reach-arounds.
 fn census() -> Census {
-    // Moved daemon code still belongs to the census. Only daemon paths
-    // may claim a facade or transport exemption.
-    let media = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../plurxd-media-core/src")
-        .canonicalize()
-        .expect("media source directory");
+    // Only the local HTTP transport can claim its exemption.
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let siblings = CENSUS_SIBLINGS.iter().map(|(prefix, sibling)| {
+        let root = here
+            .join(sibling)
+            .canonicalize()
+            .expect("sibling source directory");
+        (*prefix, root)
+    });
     let mut files = Vec::new();
-    for (prefix, root) in [("", src_root()), ("plurxd-media-core/", media)] {
+    for (prefix, root) in std::iter::once(("", src_root())).chain(siblings) {
         for path in source_inventory::production_files(&root, &[]) {
             let rel = path
                 .strip_prefix(&root)
@@ -1417,6 +1444,15 @@ fn a_new_reach_around_fails_naming_its_file_and_class() {
 
 #[test]
 fn test_only_items_are_not_counted() {
+    let body = "fn f(s: &S) { let _ = s.membership; }";
+    assert!(census_of(&format!("#![cfg(test)] {body}")).is_empty());
+    assert_eq!(
+        census_of(&format!(
+            r#"#![cfg(any(test, feature = "test-support"))] {body}"#
+        ))
+        .get(&Class::Membership),
+        Some(&1)
+    );
     let source =
         "#[cfg(test)] mod tests { fn f(s: &S) { let _ = s.membership.activity_peers(); } }\n\
                   impl S { #[cfg(test)] fn g(&self) { let _ = self.serving.is_ready(); } }\n\
@@ -1693,8 +1729,8 @@ fn an_unnameable_crate_s_generic_fields_are_resolved() {
     );
 }
 
-/// Every vendored crate plurxd names directly is read as nameable, and
-/// OpenRaft, which it reaches only through Hiqlite, is not.
+/// Direct production dependencies are nameable across the entire census.
+/// The daemon names Hiqlite directly and reaches OpenRaft through Hiqlite.
 #[test]
 fn nameable_packages_follow_this_crate_s_manifest() {
     let names = nameable_packages();

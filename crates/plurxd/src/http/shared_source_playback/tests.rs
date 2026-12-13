@@ -1004,7 +1004,10 @@ async fn sharing_source_http_real_encoded_h1_h2_playlist_init_and_segment() {
 async fn sharing_source_http_split_finite_serves_both_children() {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
-        .with_env_filter("warn,hiqlite=error,plurxd::vodserve=info,plurxd::copyrange=info")
+        .with_env_filter(concat!(
+            "warn,hiqlite=error,plurxd::vodserve=info,plurxd::copyrange=info,",
+            "plurxd_media_core::vodserve=info,plurxd_media_core::copyrange=info",
+        ))
         .try_init();
     for mode in [
         SourceFixtureMode::SplitCopy,
@@ -1018,7 +1021,10 @@ async fn sharing_source_http_split_finite_serves_both_children() {
 async fn sharing_source_http_growing_split_reads_a_committed_pair() {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()
-        .with_env_filter("warn,hiqlite=error,plurxd::vodserve=info,plurxd::copyrange=info")
+        .with_env_filter(concat!(
+            "warn,hiqlite=error,plurxd::vodserve=info,plurxd::copyrange=info,",
+            "plurxd_media_core::vodserve=info,plurxd_media_core::copyrange=info",
+        ))
         .try_init();
     Box::pin(actual_source_split_delivery(
         SourceFixtureMode::RangeSplitCopy,

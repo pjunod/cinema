@@ -223,7 +223,7 @@ impl PendingFelQualification {
             && !self.source_object_version.chars().any(char::is_control)
     }
     export_for_test_support! {
-        #[cfg_attr(not(any(target_os = "linux", test, feature = "test-support")), allow(dead_code))]
+        #[cfg(any(target_os = "linux", feature = "test-support"))]
         pub(crate) fn matches(
             &self,
             file_id: i64,
@@ -244,7 +244,7 @@ impl PendingFelQualification {
 }
 
 export_for_test_support! {
-    #[cfg_attr(not(any(target_os = "linux", test, feature = "test-support")), allow(dead_code))]
+    #[cfg(any(target_os = "linux", feature = "test-support"))]
     pub(crate) fn pending_fel_qualification_error(wait: PendingFelQualification) -> String {
         debug_assert!(wait.valid());
         vod_refusal_error(

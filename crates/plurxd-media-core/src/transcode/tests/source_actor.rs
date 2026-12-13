@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 #[cfg(target_os = "linux")]
 #[path = "../source_actor/restart_admission_tests.rs"]
 mod restart_admission_tests;

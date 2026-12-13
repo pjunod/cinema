@@ -5039,7 +5039,7 @@ impl VodServe {
     /// Observe the same cached M-backed Encoding only after the actual Source
     /// assignment's dispatch/child associations and reader demand retired.
     /// Weak observation adds no metadata/application owner or close witness.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "test-support", target_os = "linux"))]
     pub(crate) async fn settled_source_recipe_for_actor_test(
         &self,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,

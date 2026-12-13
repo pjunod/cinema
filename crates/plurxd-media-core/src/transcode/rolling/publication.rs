@@ -155,6 +155,19 @@ pub(super) enum RollingStartupPolicy {
 }
 
 impl RollingStartupPolicy {
+    /// The name telemetry gives the startup window.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Conservative => "conservative",
+            Self::NativePresentationWindow => "native",
+            Self::FirstReloadWindow => "hlsjs",
+            Self::MpvReload => "mpv",
+            #[cfg(test)]
+            Self::WebFixedHlsV1 => "web_fixed_hls_v1",
+        }
+    }
+
     pub(super) fn uses_small_bootstrap(self) -> bool {
         match self {
             #[cfg(any(test, feature = "test-support"))]
@@ -254,12 +267,18 @@ pub(super) struct RollingPublicationClock {
     /// deadline behavior without pretending the speed was measured.
     pub(super) initial_capacity_pending_after_short_admission: bool,
     pub(super) served: Option<ServedPlaylistSnapshot>,
+    /// The session's first publication is recorded once across producer attempts.
+    pub(super) has_published: bool,
     pub(super) staged_attempt: Option<u64>,
     /// Actual monotonic observation of the writer's first gated inventory.
     /// Diagnostic only; never used to grant publication or reset a deadline.
     pub(super) first_staged_at: Option<Instant>,
     pub(super) staged_last_segment: Option<i64>,
     pub(super) staged_end_ms: Option<i64>,
+    #[cfg(target_os = "linux")]
+    pub(super) staged_eof: Option<(i64, i64)>,
+    #[cfg(target_os = "linux")]
+    pub(super) fel_eof_wait_until: Option<Instant>,
     pub(super) next_publish_at: Option<Instant>,
     pub(super) hard_deadline: Option<Instant>,
     /// Logical prefix removal requested by the download-frontier retention
@@ -316,6 +335,7 @@ impl RollingPublicationClock {
         *self = Self {
             startup_policy: policy,
             startup_policy_bound: bound,
+            has_published: self.has_published,
             ..Self::default()
         };
     }
@@ -375,6 +395,11 @@ impl RollingPublicationClock {
             self.first_staged_at = None;
             self.staged_last_segment = None;
             self.staged_end_ms = None;
+            #[cfg(target_os = "linux")]
+            {
+                self.staged_eof = None;
+                self.fel_eof_wait_until = None;
+            }
             self.next_publish_at = None;
             self.hard_deadline = None;
             self.retention_first_segment = None;

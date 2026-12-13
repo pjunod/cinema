@@ -1,8 +1,4 @@
-use plurx_core as observer_core;
-
-#[allow(dead_code)]
-#[path = "../../../../plurx-core/tests/fixtures/startup_observer.rs"]
-mod sharing_fixture_clock;
+use crate::sharing_fixture_clock;
 
 pub fn source_http_fixture_store<C: crate::cluster::StartupClock + ?Sized + 'static>(
     config: plurx_core::config::Config,

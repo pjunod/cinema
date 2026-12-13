@@ -1433,6 +1433,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v158: the terminal history sweep carries the whole retention rule; the
     // hourly prune that ranked all terminal history is gone.
     super::analysis_history_sweep::MIGRATION_V2,
+    // v159: indexes for the Activity view's later-run lookups.
+    super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

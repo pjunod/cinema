@@ -5,14 +5,13 @@ use hiqlite::macros::params;
 use hiqlite::Row;
 
 use super::fragment_index_cluster::{
-    analysis_request_id_is_valid, bounded_analysis_backoff_base_secs,
+    analysis_request_id_is_valid, analysis_status_summary_sql, bounded_analysis_backoff_base_secs,
     bounded_analysis_backoff_max_secs, bounded_analysis_max_attempts,
     new_analysis_request_id_is_valid, valid_subtitle_source_publication,
 };
 use super::fragment_index_cluster::{
-    ANALYSIS_CANONICAL_CTE, ANALYSIS_SUMMARY_CTE, ANALYSIS_TERMINAL_IDENTITY_INDEX_SCHEMA,
-    SUBTITLE_BACKFILL_CANDIDATES, SUBTITLE_BACKFILL_DIAGNOSTICS,
-    SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS,
+    ANALYSIS_CANONICAL_CTE, ANALYSIS_TERMINAL_IDENTITY_INDEX_SCHEMA, SUBTITLE_BACKFILL_CANDIDATES,
+    SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_QUEUED, SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS,
 };
 use super::hiqlite::{database_error, validate_sql, HiqliteAuthStore};
 use super::{
@@ -1873,6 +1872,22 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .collect())
     }
 
+    async fn subtitle_backfill_queued(&self) -> Result<i64, StoreError> {
+        // A local replica read: it only sizes the backfill runway. See the
+        // trait method for why a stale answer is safe.
+        Ok(self
+            .client()
+            .query_map::<SchemaCountRow, _>(
+                "subtitle_backfill_queued",
+                SUBTITLE_BACKFILL_QUEUED,
+                params!(),
+            )
+            .await?
+            .into_iter()
+            .next()
+            .map_or(0, |row| row.0))
+    }
+
     async fn enqueue_or_promote_subtitle_source_with(
         &self,
         stamp: &SubtitleSourceStamp,
@@ -2105,6 +2120,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         }
         let live = super::live_engines_param(live_engines);
         let stranded = super::fragment_index_cluster::analysis_request_stranded_sql("$18");
+        let draining = super::background_jobs_observation::analysis_lane_draining_sql("$9", "$10");
         let semantic_fingerprint = crate::segplan::argv_fingerprint(&[
             "timeline-annotations".to_owned(),
             request.pipeline_version.clone(),
@@ -2158,6 +2174,8 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                     ) ELSE NULL END,
                     NULL, 0, $15, $15
               WHERE EXISTS (SELECT 1 FROM files WHERE id = $2 AND size = $3 AND mtime = $4)
+                -- A draining analysis group takes no new request.
+                AND NOT {draining}
                 AND ($8 NOT LIKE 'predict:%' OR EXISTS (
                     SELECT 1 FROM background_predictions prediction WHERE prediction.request_id = $1
                       AND prediction.state = 'pending' AND prediction.expires_ms > $15
@@ -2242,7 +2260,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                     // Encode the bounded refusal code in that count, in the same
                     // snapshot as the INSERT. A successful INSERT skips all diagnosis.
                     (
-                        format!("SELECT 1 FROM (VALUES (1),(2),(3),(4),(5)) LIMIT ({refusal})"),
+                        format!("SELECT 1 FROM (VALUES (1),(2),(3),(4),(5),(6)) LIMIT ({refusal})"),
                         params!(input, live, super::fragment_index_cluster::analysis_headroom(request), hiqlite::Param::StmtOutputIndexed(2, 0)),
                     ),
                     (
@@ -3740,25 +3758,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
     }
 
     async fn analysis_status_summary(&self) -> Result<AnalysisStatusSummary, StoreError> {
-        let sql = format!(
-            "{ANALYSIS_SUMMARY_CTE}
-             SELECT COUNT(*) AS total,
-                    COALESCE(SUM(CASE WHEN disposition IN ('working', 'automatic') THEN 1 ELSE 0 END), 0) AS working,
-                    COALESCE(SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
-                    COALESCE(SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END), 0) AS running,
-                    COALESCE(SUM(CASE WHEN state = 'submitted' THEN 1 ELSE 0 END), 0) AS submitted,
-                    COALESCE(SUM(CASE WHEN disposition = 'attention' THEN 1 ELSE 0 END), 0) AS attention,
-                    COALESCE(SUM(CASE WHEN disposition IN ('expected', 'unsupported') THEN 1 ELSE 0 END), 0) AS expected,
-                    COALESCE(SUM(CASE WHEN disposition = 'ready' THEN 1 ELSE 0 END), 0) AS ready,
-                    COALESCE((SELECT COALESCE(NULLIF(job_error_code, ''), request_error_code)
-                      FROM summary_classified WHERE disposition = 'attention'
-                      ORDER BY updated_at_ms DESC, row_key LIMIT 1), '') AS latest_error_code,
-                    COALESCE((SELECT file_id FROM summary_classified WHERE disposition = 'attention'
-                      ORDER BY updated_at_ms DESC, row_key LIMIT 1), 0) AS latest_error_file_id,
-                    COALESCE((SELECT updated_at_ms FROM summary_classified WHERE disposition = 'attention'
-                      ORDER BY updated_at_ms DESC, row_key LIMIT 1), 0) AS latest_error_updated_at_ms
-               FROM summary_classified"
-        );
+        let sql = analysis_status_summary_sql();
         self.client()
             .query_consistent_map::<StatusSummaryRow, _>("analysis_status_summary", sql, params!())
             .await?

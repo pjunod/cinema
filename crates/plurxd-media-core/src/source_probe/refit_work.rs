@@ -15,7 +15,6 @@
 //! background-jobs page; a failed or cancelled identity is not demanded
 //! again until its source changes or an administrator retries it.
 #[cfg(any(test, feature = "test-support"))]
-#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 #[path = "refit_work_tests.rs"]
 pub mod tests;
 

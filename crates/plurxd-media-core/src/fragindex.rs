@@ -55,6 +55,49 @@ type SourceFd = i32;
 /// `read` rather than holding a large buffer.
 const READ_CHUNK: usize = 256 * 1024;
 const PACKET_PROBE_WALL_BUDGET: Duration = Duration::from_secs(30);
+
+/// Smallest pass worth measuring: short reads are dominated by open and seek.
+const INDEX_RATE_SAMPLE_MIN_BYTES: u64 = 256 * 1024 * 1024;
+const INDEX_RATE_SAMPLE_MIN_SECS: f64 = 30.0;
+
+/// Whole-file read rate this node's index passes have measured, in bytes per
+/// second (an exponentially weighted mean; 0 until the first sample).
+///
+/// The by-size budget used to plan for a fixed 24 MiB/s. Shared network
+/// storage serving several background readers can sustain a third of that
+/// (Cinema, December 2026: 7-10 MB/s per stream), so every large first pass
+/// was killed with `index_budget_exceeded` a third of the way in and reread
+/// from byte 0 with a measured budget, taking any ride-along title scan down
+/// with it. Planning from the rate this node actually sees removes that
+/// wasted read without loosening the bound on a pass that stops progressing
+/// relative to its peers.
+static INDEX_READ_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record what one index pass read in its active (unpaused) time.
+pub(crate) fn observe_index_read_rate(bytes: u64, active: Duration) {
+    let secs = active.as_secs_f64();
+    if bytes < INDEX_RATE_SAMPLE_MIN_BYTES || secs < INDEX_RATE_SAMPLE_MIN_SECS {
+        return;
+    }
+    let sample = (bytes as f64 / secs) as u64;
+    let _ = INDEX_READ_RATE.try_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |current| {
+            Some(if current == 0 {
+                sample
+            } else {
+                // Weight 1/4: a few passes move it, one outlier does not.
+                current - current / 4 + sample / 4
+            })
+        },
+    );
+}
+
+/// Return the smoothed local index rate, or zero before the first sample.
+pub fn measured_index_read_rate() -> u64 {
+    INDEX_READ_RATE.load(std::sync::atomic::Ordering::Relaxed)
+}
 const PACKET_PROBE_HEAD_PACKETS: u32 = 256;
 const PACKET_PROBE_ATTEMPT_MAX_BYTES: u64 = 1024 * 1024;
 const PACKET_PROBE_AGGREGATE_MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -3738,6 +3781,12 @@ async fn build_with_args_owned(
         }
     }
     let source_pause = plurx_core::process::bounded::source_pause_controller();
+    // The read-rate sample below times this read alone, and only when no pause
+    // was asked for during it: an uncredited hold would count as reading.
+    let read_started = std::time::Instant::now();
+    let pause_revision_at_start = source_pause
+        .as_ref()
+        .map(|control| control.observation().revision);
     let source_cancel = cancel.cloned().unwrap_or_default();
     let source_pause_guard = match source_pause.as_ref() {
         Some(control) => match control.enlist(&source_cancel).await {
@@ -3970,6 +4019,27 @@ async fn build_with_args_owned(
         () = async { match cancel { Some(token) => token.cancelled().await, None => std::future::pending().await } } => None,
     };
     let mut early = vec![false; identities.len()];
+    if result.is_some()
+        && source_pause
+            .as_ref()
+            .map(|control| control.observation().revision)
+            == pause_revision_at_start
+    {
+        // A finished or budget-ended pass that ran unpaused measured this
+        // node's read rate; a cancelled or held one (playback, lost claim,
+        // source pressure) says nothing about storage.
+        // Source bytes, estimated from the share of the film covered: the
+        // counted bytes are the index output, which omits every other track.
+        let (output_bytes, media_ms, _) = observed.lock().map(|value| *value).unwrap_or_default();
+        let bytes = match (file.duration_ms, u64::try_from(file.size)) {
+            (Some(duration), Ok(size)) if duration > 0 && media_ms > 0 => {
+                (u128::from(size) * u128::from(media_ms.min(duration) as u64)
+                    / u128::from(duration as u64)) as u64
+            }
+            _ => output_bytes,
+        };
+        observe_index_read_rate(bytes, read_started.elapsed());
+    }
     let (mut outcomes, deadline_fired) = match result {
         Some(Ok(answers)) => {
             let mut outcomes = Vec::with_capacity(answers.len());

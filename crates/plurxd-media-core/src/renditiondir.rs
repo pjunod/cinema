@@ -617,6 +617,49 @@ impl Reconciled {
     }
 }
 
+#[async_trait::async_trait]
+impl crate::source_probe::rendition::RenditionInit for RenditionDir {
+    fn root(&self) -> &Path {
+        self.path()
+    }
+
+    fn init_path(&self) -> PathBuf {
+        self.path().join(INIT_NAME)
+    }
+
+    async fn publish_init(
+        &self,
+        init: &plurx_core::fmp4::Init,
+        promotion: plurx_core::fmp4::PromotionInputs,
+    ) -> Result<
+        (
+            plurx_core::vod_generation::identity::InitIdentity,
+            plurx_core::fmp4::Init,
+        ),
+        String,
+    > {
+        let identity =
+            plurx_core::vod_generation::identity::InitIdentity::establish(init, promotion)
+                .map_err(|e| e.to_string())?;
+        let served = identity.served_init_for(init).map_err(|e| e.to_string())?;
+        self.write_init(&served.bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((identity, served))
+    }
+
+    async fn publish_segment(
+        &self,
+        manifest: &mut Manifest,
+        entry: u32,
+        bytes: Vec<u8>,
+        at_ms: i64,
+    ) -> io::Result<()> {
+        self.materialize_owned(manifest, entry, bytes, at_ms, None)
+            .await
+    }
+}
+
 #[cfg(test)]
 #[path = "renditiondir/owned_writes_tests.rs"]
 mod owned_writes_tests;
@@ -1307,48 +1350,5 @@ mod tests {
             .expect("reconcile");
         assert!(rendition.path().join("notes.txt").exists());
         assert!(rendition.has_init().await);
-    }
-}
-
-#[async_trait::async_trait]
-impl crate::source_probe::rendition::RenditionInit for RenditionDir {
-    fn root(&self) -> &Path {
-        self.path()
-    }
-
-    fn init_path(&self) -> PathBuf {
-        self.path().join(INIT_NAME)
-    }
-
-    async fn publish_init(
-        &self,
-        init: &plurx_core::fmp4::Init,
-        promotion: plurx_core::fmp4::PromotionInputs,
-    ) -> Result<
-        (
-            plurx_core::vod_generation::identity::InitIdentity,
-            plurx_core::fmp4::Init,
-        ),
-        String,
-    > {
-        let identity =
-            plurx_core::vod_generation::identity::InitIdentity::establish(init, promotion)
-                .map_err(|e| e.to_string())?;
-        let served = identity.served_init_for(init).map_err(|e| e.to_string())?;
-        self.write_init(&served.bytes)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok((identity, served))
-    }
-
-    async fn publish_segment(
-        &self,
-        manifest: &mut Manifest,
-        entry: u32,
-        bytes: Vec<u8>,
-        at_ms: i64,
-    ) -> io::Result<()> {
-        self.materialize_owned(manifest, entry, bytes, at_ms, None)
-            .await
     }
 }

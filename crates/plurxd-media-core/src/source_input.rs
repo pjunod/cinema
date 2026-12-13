@@ -6,10 +6,11 @@ use crate::source_custody::{SourceCustody, SourceObserver, SourceRequest};
 use crate::source_fence::{self, SourceFence};
 use axum::{
     body::Body,
-    extract::{ConnectInfo, State},
+    extract::{connect_info::Connected, ConnectInfo, State},
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::any,
+    serve::{IncomingStream, Listener},
     Router,
 };
 use plurx_core::store::background_jobs_resources::SourceServiceGrant;
@@ -17,11 +18,122 @@ use plurx_core::store::background_jobs_resources::{BackgroundSourceOwner, Foregr
 use plurx_core::store::Store;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use plurxd_base::source_input::SourceInputRangeReader;
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpSocket, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 use tokio_util::sync::CancellationToken;
 const SOURCE_WINDOW_MAX: usize = 4 * 1024 * 1024;
 const SOURCE_WINDOW_CONTROL: usize = 256 * 1024;
 const SOURCE_HTTP_CHUNK: usize = 256 * 1024;
+// One physical input can be shared by both split demuxer arms. Keep a
+// separate limit for connection tasks since idle sockets hold no body slots.
+const SOURCE_HTTP_CONNECTIONS: usize = 32;
+const SOURCE_HTTP_BACKLOG: u32 = 32;
+
+struct BoundedSourceListener {
+    listener: TcpListener,
+    sockets: Arc<Semaphore>,
+}
+
+impl BoundedSourceListener {
+    fn bind(connection_limit: usize) -> io::Result<Self> {
+        let socket = TcpSocket::new_v4()?;
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        Ok(Self {
+            listener: socket.listen(SOURCE_HTTP_BACKLOG)?,
+            sockets: Arc::new(Semaphore::new(connection_limit)),
+        })
+    }
+}
+
+impl Listener for BoundedSourceListener {
+    type Io = AcceptedSourceSocket;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        // Reserve before accepting, so excess connections stay in the
+        // socket backlog without creating HTTP tasks or per-connection state.
+        let slot = Arc::clone(&self.sockets)
+            .acquire_owned()
+            .await
+            .expect("Source socket semaphore is never closed");
+        let (socket, peer) = Listener::accept(&mut self.listener).await;
+        (
+            AcceptedSourceSocket {
+                socket,
+                _slot: slot,
+            },
+            peer,
+        )
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+}
+
+#[derive(Clone)]
+struct SourcePeer(SocketAddr);
+
+impl Connected<IncomingStream<'_, BoundedSourceListener>> for SourcePeer {
+    fn connect_info(stream: IncomingStream<'_, BoundedSourceListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+struct AcceptedSourceSocket {
+    socket: TcpStream,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl AsyncRead for AcceptedSourceSocket {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().socket).poll_read(cx, buffer)
+    }
+}
+
+impl AsyncWrite for AcceptedSourceSocket {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().socket).poll_write(cx, bytes)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().socket).poll_write_vectored(cx, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().socket).poll_shutdown(cx)
+    }
+}
 
 #[derive(Clone)]
 struct SourceHttpState {
@@ -406,7 +518,7 @@ impl SourceInput {
             #[cfg(test)]
             read_gate: None,
         });
-        Self::launch(state).await
+        Self::launch(state)
     }
     pub async fn open_current_held(
         handle: &std::fs::File,
@@ -475,7 +587,7 @@ impl SourceInput {
             #[cfg(test)]
             read_gate: None,
         });
-        Self::launch(state).await
+        Self::launch(state)
     }
     pub(crate) async fn open_background(
         file: &plurx_core::domain::MediaFile,
@@ -529,11 +641,10 @@ impl SourceInput {
             #[cfg(test)]
             read_gate: None,
         });
-        Self::launch(state).await
+        Self::launch(state)
     }
-    async fn launch(state: Arc<InputState>) -> Result<Self, String> {
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
+    fn launch(state: Arc<InputState>) -> Result<Self, String> {
+        let listener = BoundedSourceListener::bind(SOURCE_HTTP_CONNECTIONS)
             .map_err(|error| error.to_string())?;
         let address = listener.local_addr().map_err(|error| error.to_string())?;
         let route = format!("/{}", uuid::Uuid::new_v4().simple());
@@ -570,7 +681,7 @@ impl SourceInput {
         let server = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
+                router.into_make_service_with_connect_info::<SourcePeer>(),
             )
             .with_graceful_shutdown(async move {
                 shutdown.cancelled().await;
@@ -883,7 +994,7 @@ impl Drop for SourceInput {
 
 async fn serve_input(
     State(http): State<SourceHttpState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ConnectInfo(SourcePeer(peer)): ConnectInfo<SourcePeer>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {

@@ -271,6 +271,7 @@ class _Batch:
             self.proc.stdin.close()
         except (BrokenPipeError, OSError):
             pass  # it died; wait() reports how
+        self.proc.stdout.close()
         return self.proc.wait()
 
 

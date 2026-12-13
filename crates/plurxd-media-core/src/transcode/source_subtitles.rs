@@ -85,7 +85,7 @@ impl SourceNativeTracks {
             span
         ))
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn take_held_revision_for_test(&self) -> String {
         let mut windows = self.windows.lock().expect("Source caption cache");
         let revision = windows
@@ -96,7 +96,7 @@ impl SourceNativeTracks {
         windows.clear();
         revision
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn revision_for_object_for_test(&self, object: &str) -> String {
         Self::revision(&self.window_path(0, 0, 200, object)).expect("Source object revision")
     }
