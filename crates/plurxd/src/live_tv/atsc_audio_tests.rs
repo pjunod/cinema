@@ -786,6 +786,7 @@ fn atsc3_103_1_plan(audio_action: LiveTrackAction) -> LiveDeliveryPlan {
             audio_channels: 2,
         },
         video_action: LiveTrackAction::Copy,
+        constrained_baseline: false,
         audio_action,
         audio_track: 0,
         packaging: LivePackaging::Fmp4,

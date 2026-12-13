@@ -33277,7 +33277,7 @@ async fn clustered_page_read_primitives_have_bounded_client_calls() {
     assert_eq!(counts.non_consistent_query_calls, 0);
     assert_eq!(counts.write_calls, 0);
 
-    // Home's catalog primitive is one window query whether the roster has
+    // Home's catalog primitive is one batched query whether the roster has
     // one library or fifty. Mixed Home rows keep every annotation primitive
     // non-vacuous so this also gates the handler-equivalent Store sequence.
     let dynamic_store: Arc<dyn Store> = Arc::new(store.clone());
@@ -37279,6 +37279,27 @@ async fn home_preview_contract_runs_through_dyn_store() {
             })
             .await
             .expect("empty preview library");
+        let child_only = store
+            .create_library(&NewLibrary {
+                name: "Home Preview Child Only".into(),
+                kind: LibraryKind::Shows,
+                paths: vec![PathBuf::from("/preview/child-only")],
+                anime: false,
+            })
+            .await
+            .expect("child-only preview library");
+        store
+            .insert_item(&NewItem {
+                library_id: child_only.id,
+                kind: ItemKind::Episode,
+                parent_id: None,
+                title: "Child without a top-level item".into(),
+                year: None,
+                season_number: Some(1),
+                episode_number: Some(1),
+            })
+            .await
+            .expect("child-only episode");
         let movies = store
             .create_library(&NewLibrary {
                 name: "Home Preview Movies".into(),
@@ -37377,7 +37398,9 @@ async fn home_preview_contract_runs_through_dyn_store() {
             .await
             .expect("populated Home previews");
         assert!(
-            previews.iter().all(|page| page.library_id != empty.id),
+            previews
+                .iter()
+                .all(|page| page.library_id != empty.id && page.library_id != child_only.id),
             "the Store result contains only populated pages on {backend}"
         );
         let movie_preview = previews
@@ -37403,6 +37426,24 @@ async fn home_preview_contract_runs_through_dyn_store() {
                 .collect::<Vec<_>>(),
             "Added ordering drifted on {backend}"
         );
+
+        assert!(
+            previews
+                .windows(2)
+                .all(|pages| pages[0].library_id < pages[1].library_id),
+            "library order drifted on {backend}"
+        );
+        let clamped_low = store
+            .home_preview_pages(0)
+            .await
+            .expect("minimum Home previews");
+        assert_eq!(clamped_low.len(), previews.len(), "backend {backend}");
+        for (first, page) in clamped_low.iter().zip(&previews) {
+            assert_eq!(first.library_id, page.library_id, "backend {backend}");
+            assert_eq!(first.total, page.total, "backend {backend}");
+            assert_eq!(first.items.len(), 1, "backend {backend}");
+            assert_eq!(first.items[0].id, page.items[0].id, "backend {backend}");
+        }
 
         let home_preview = previews
             .iter()
@@ -47952,6 +47993,133 @@ async fn library_path_removal_runs_through_dyn_store() {
             RootFingerprintStatus::Established,
             "{backend}"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn library_path_removal_only_prunes_tv_parents_without_qualifying_children() {
+    for_each_backend(|store, backend| async move {
+        let root = PathBuf::from(format!("/contract/tv-prune-{backend}"));
+        let retained_root = root.join("retained");
+        let retired_root = root.join("retired");
+        let other_root = root.join("other");
+        let library = store
+            .create_library(&NewLibrary {
+                name: format!("TV parent prune {backend}"),
+                kind: LibraryKind::Shows,
+                paths: vec![retained_root.clone(), retired_root.clone()],
+                anime: false,
+            })
+            .await
+            .expect("target library");
+        let other = store
+            .create_library(&NewLibrary {
+                name: format!("Related TV {backend}"),
+                kind: LibraryKind::Shows,
+                paths: vec![other_root.clone()],
+                anime: false,
+            })
+            .await
+            .expect("other library");
+        let mut retained = Vec::new();
+        let mut removed = Vec::new();
+        let mut outside = Vec::new();
+        for (name, ids, file_root, retire) in [
+            (
+                "Retained season",
+                [library.id, library.id, other.id],
+                &other_root,
+                false,
+            ),
+            (
+                "Retained show",
+                [library.id, other.id, other.id],
+                &other_root,
+                false,
+            ),
+            (
+                "Retired show",
+                [library.id, library.id, library.id],
+                &retired_root,
+                true,
+            ),
+        ] {
+            let mut parent = None;
+            for (library_id, kind, season_number, episode_number) in [
+                (ids[0], ItemKind::Show, None, None),
+                (ids[1], ItemKind::Season, Some(1), None),
+                (ids[2], ItemKind::Episode, Some(1), Some(1)),
+            ] {
+                let id = store
+                    .insert_item(&NewItem {
+                        library_id,
+                        kind,
+                        parent_id: parent,
+                        title: format!("{name} {kind:?}"),
+                        year: None,
+                        season_number,
+                        episode_number,
+                    })
+                    .await
+                    .expect("hierarchy item");
+                parent = Some(id);
+                if retire {
+                    removed.push(id);
+                } else {
+                    retained.push(id);
+                }
+            }
+            let file = store
+                .upsert_file(
+                    parent.expect("episode"),
+                    &file_root.join(format!("{name}.mkv")).to_string_lossy(),
+                    1,
+                    1,
+                    &ProbeResult::default(),
+                )
+                .await
+                .expect("episode file");
+            if retire {
+                outside.push(file);
+            }
+        }
+        let current = store
+            .update_library(
+                library.id,
+                &NewLibrary {
+                    name: library.name.clone(),
+                    kind: library.kind,
+                    paths: vec![retained_root],
+                    anime: false,
+                },
+            )
+            .await
+            .expect("update library")
+            .expect("current library");
+        assert_eq!(
+            store
+                .remove_files_outside_library_roots(library.id, &current.paths, &outside)
+                .await
+                .expect("remove retired files"),
+            RootRemovalOutcome::Applied {
+                deleted_files: 1,
+                pruned_items: 3,
+            },
+            "{backend}"
+        );
+        for id in retained {
+            assert!(
+                store.get_item(id).await.expect("retained item").is_some(),
+                "{backend}"
+            );
+        }
+        for id in removed {
+            assert!(
+                store.get_item(id).await.expect("removed item").is_none(),
+                "{backend}"
+            );
+        }
     })
     .await;
 }

@@ -1595,9 +1595,14 @@ impl TranscodeManager {
         codec: &str,
         hdr: Option<&str>,
         target_height: u16,
+        constrained_baseline: bool,
         max_wait: Duration,
     ) -> Result<LiveAdmission, String> {
-        let preferred = self.encoder().await;
+        let preferred = if constrained_baseline {
+            Encoder::Software
+        } else {
+            self.encoder().await
+        };
         let work = Workload {
             source_height: i64::from(source_height),
             codec,
@@ -1768,15 +1773,19 @@ impl TranscodeManager {
         // the one thing this cache exists to prevent.
         // Resolved together, once, before the cache lookup: the grade and
         // encoder both change the bytes and therefore the recipe identity.
-        let (mut encoder, grade) = self
-            .encoder_and_grade_for_with_preference(
+        let constrained_baseline = Self::selected_constrained_baseline(candidate_context);
+        let (mut encoder, grade) = if constrained_baseline {
+            (Encoder::Software, OutputGrade::Sdr)
+        } else {
+            self.encoder_and_grade_for_with_preference(
                 &file,
                 hdr10,
                 target_height,
                 subtitle_burn.is_some(),
                 &preference,
             )
-            .await?;
+            .await?
+        };
         let mut opts = self.live_lookup_options(
             rate_control,
             encoder,
@@ -1788,7 +1797,9 @@ impl TranscodeManager {
             None,
             grade,
         );
-        if let Some(context) = candidate_context {
+        if constrained_baseline {
+            Self::apply_constrained_baseline_options(&mut opts);
+        } else if let Some(context) = candidate_context {
             opts.normalized_geometry = context.normalized_geometry;
             if let Some(profile) = context.profile {
                 opts.auto_quality_rate_profile = Some(profile);
@@ -2101,7 +2112,9 @@ impl TranscodeManager {
         if let Some(audio) = &audio_delivery {
             opts.set_audio_delivery(audio.clone());
         }
-        if let Some(context) = candidate_context {
+        if constrained_baseline {
+            Self::apply_constrained_baseline_options(&mut opts);
+        } else if let Some(context) = candidate_context {
             opts.normalized_geometry = context.normalized_geometry;
             if let Some(profile) = context.profile {
                 opts.auto_quality_rate_profile = Some(profile);

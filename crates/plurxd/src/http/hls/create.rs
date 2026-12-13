@@ -1529,6 +1529,20 @@ fn candidate_refusal_reason(
     "encode_route_unavailable"
 }
 
+pub(crate) fn exact_manual_encode_candidate(
+    catalog: &[plurx_core::playback::candidate::QualityCandidate],
+    height: i64,
+    hdr10_requested: bool,
+) -> Option<&plurx_core::playback::candidate::QualityCandidate> {
+    use plurx_core::playback::candidate::CandidateRoute;
+    catalog.iter().find(|candidate| {
+        candidate.route == CandidateRoute::Encode
+            && candidate.decoder_compatible
+            && i64::from(candidate.target_height) == height
+            && (candidate.grade == plurx_core::transcode::OutputGrade::Hdr10) == hdr10_requested
+    })
+}
+
 /// Auto's choice when `select_quality_candidate` gives none: the displayed
 /// aspect is unknown, or no row is playable yet (the compatible rungs are
 /// neither cached nor proven sustainable). It is the highest decoder-compatible
@@ -1964,7 +1978,7 @@ pub async fn continuous_candidates(
         .transcode
         .candidate_audio_index(&source, body.start.audio)
         .await;
-    let workers = state
+    let mut workers = state
         .media_pool
         .quality_candidates(
             &state,
@@ -1997,6 +2011,17 @@ pub async fn continuous_candidates(
                 .then(|| facts.frame_rate().value())
                 .flatten()
         });
+    if caps.reports_constrained_avc() {
+        workers.retain(|entry| {
+            let row = &entry.candidate;
+            caps.admits_h264_sdr_output(
+                "high",
+                (row.width, row.height),
+                rate.map(|value| (value.numerator(), value.denominator())),
+                row.peak_bps,
+            )
+        });
+    }
     Ok(Json(continuous_candidates_from_workers(&workers, rate)))
 }
 
@@ -4035,9 +4060,16 @@ async fn resolve_plan_for_principal_with_local_evidence(
         let requested = continuous
             .map(|family| family.primary_candidate_id)
             .or(intent_candidate);
+        let constrained_manual_height = body.height.filter(|_| {
+            continuous.is_none()
+                && body.copy != Some(true)
+                && body.quality_auto != Some(true)
+                && caps.reports_constrained_avc()
+        });
         if !passive_compatibility
             && (auto_bootstrap_ceiling.is_some()
                 || requested.is_some()
+                || constrained_manual_height.is_some()
                 || body.height == Some(1440)
                 || (body.quality_auto == Some(true) && body.copy != Some(true)))
         {
@@ -4265,7 +4297,11 @@ async fn resolve_plan_for_principal_with_local_evidence(
                     proposed_height = height.min(ceiling),
                     "Auto bootstrap eligible catalog");
             }
-            let picked = if requested.is_none() && body.height != Some(1440) {
+            let picked = if let Some(manual_height) =
+                constrained_manual_height.filter(|_| requested.is_none())
+            {
+                exact_manual_encode_candidate(&catalog, manual_height, hdr10_requested)
+            } else if requested.is_none() && body.height != Some(1440) {
                 (if let Some(snapshot) = snapshot {
                     crate::transcode::TranscodeManager::quality_facts_from_snapshot(snapshot)
                         .filter(|facts| facts.normalization_transform_known())
@@ -4393,7 +4429,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
                 let mut companion_context =
                     crate::transcode::TranscodeManager::candidate_context(&companion.candidate);
                 companion_context.owner_node_id = Some(companion.node_id.clone());
-                companion_context.canonical_caps = Some(caps.clone());
+                companion_context.bind_canonical_caps(caps.clone());
                 companion_context.planning_binding = companion.binding.clone();
                 continuous_media = Some(Box::new(crate::transcode::ContinuousMediaRequest {
                     version: u32::from(family.version),
@@ -4411,7 +4447,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
                     )),
                 }));
             }
-            context.canonical_caps = Some(caps.clone());
+            context.bind_canonical_caps(caps.clone());
             context.planning_binding = worker_catalog
                 .iter()
                 .find(|entry| {
@@ -10462,9 +10498,23 @@ fn validate_prepared_copy_head(
         transcode::OutputGrade,
     };
     let (codec, profile) = match (facts.codec, facts.profile_idc) {
+        (VideoCodec::H264, 66)
+            if facts
+                .avc_profile_compatibility
+                .is_some_and(|flags| flags & 0x40 != 0) =>
+        {
+            ("h264", "constrainedbaseline")
+        }
         (VideoCodec::H264, 66) => ("h264", "baseline"),
         (VideoCodec::H264, 77) => ("h264", "main"),
         (VideoCodec::H264, 88) => ("h264", "extended"),
+        (VideoCodec::H264, 100)
+            if facts
+                .avc_profile_compatibility
+                .is_some_and(|flags| flags & 0x0c == 0x0c) =>
+        {
+            ("h264", "constrainedhigh")
+        }
         (VideoCodec::H264, 100) => ("h264", "high"),
         (VideoCodec::H264, 110) => ("h264", "high10"),
         (VideoCodec::Hevc, 1) => ("hevc", "main"),
@@ -10492,11 +10542,14 @@ fn validate_prepared_copy_head(
             .flat_map(char::to_lowercase)
             .collect::<String>()
     });
-    // FFprobe names constrained-baseline separately although avcC carries
-    // profile_idc 66 plus constraints. Both name the same prepared family;
-    // constraint-bit admission remains the decoder's AVC contract.
+    // FFprobe can report the broader family even when the validated AVC
+    // configuration proves its constrained subset.
     let profile_matches = normalized_profile.as_deref().is_some_and(|value| {
-        value == profile || (profile == "baseline" && value == "constrainedbaseline")
+        value == profile
+            || matches!(
+                (value, profile),
+                ("baseline", "constrainedbaseline") | ("high", "constrainedhigh")
+            )
     });
     if !profile_matches {
         return Err(CopyHeadRefusal::Profile {
@@ -10601,8 +10654,13 @@ fn validate_prepared_copy_head(
         }
     }
     if !caps.video.iter().any(|entry| {
+        let profile_fits = if codec == "h264" {
+            entry.accepts_h264_profile(Some(profile))
+        } else {
+            entry.profiles.is_empty() || entry.profiles.iter().any(|claim| claim == profile)
+        };
         entry.codec == codec
-            && (entry.profiles.is_empty() || entry.profiles.iter().any(|claim| claim == profile))
+            && profile_fits
             && caps.video_geometry_admission(
                 entry,
                 u32::from(facts.width),
@@ -11215,6 +11273,7 @@ mod source_copy_head_tests {
             width: 1920,
             height: 1080,
             profile_idc: 100,
+            avc_profile_compatibility: Some(0),
             level_idc: 40,
             bit_depth: 8,
             chroma_format_idc: 1,
@@ -11283,6 +11342,29 @@ mod source_copy_head_tests {
         assert!(validate_prepared_copy_head(&source, &caps, (false, false), &good).is_err());
     }
 
+    #[test]
+    fn prepared_copy_head_requires_avc_constraints_for_constrained_decoder_claims() {
+        for (id, flags, broad, constrained) in [
+            (66, 0x40, "Baseline", "constrainedbaseline"),
+            (100, 0x0c, "High", "constrainedhigh"),
+        ] {
+            let mut source = file();
+            source.video_profile = Some(broad.into());
+            let mut head = facts();
+            head.profile_idc = id;
+            let mut device = caps();
+            device.video[0].profiles = vec![constrained.into()];
+            assert!(matches!(
+                validate_prepared_copy_head(&source, &device, (false, false), &head),
+                Err(CopyHeadRefusal::ClientDecoder { .. })
+            ));
+            head.avc_profile_compatibility = Some(flags);
+            assert!(validate_prepared_copy_head(&source, &device, (false, false), &head).is_ok());
+            device.video[0].profiles = vec![broad.to_ascii_lowercase()];
+            assert!(validate_prepared_copy_head(&source, &device, (false, false), &head).is_ok());
+        }
+    }
+
     /// A 4K HEVC Main10 Dolby Vision source with the given profile, base
     /// compatibility id and label.
     fn dolby_vision_file(profile: i64, compat: i64, label: &str) -> MediaFile {
@@ -11316,6 +11398,7 @@ mod source_copy_head_tests {
             width: 3840,
             height: 2160,
             profile_idc: 2,
+            avc_profile_compatibility: None,
             level_idc: 153,
             bit_depth: 10,
             chroma_format_idc: 1,
