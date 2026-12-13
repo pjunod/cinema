@@ -620,17 +620,21 @@ disables the user's enable control.
 The expanded panel is the `info` state of §2: Back closes it, focus returns
 to the Info button, and playback chrome does not auto-hide underneath it.
 
-On the web the panel takes two forms. A sheet covers the player's controls
-and is modal: `info` holds whenever it is open, and Tab cycles inside it. The
-docked panel sits beside the picture and is not modal: `info` holds only while
-focus is inside it (the state's definition in the fixture), Tab walks out of
-it, and with focus on the transport or timeline beside it the arrows seek as
-they do without it. Wherever focus is, an open panel keeps two things: Back
-closes it before it can leave the player (§2.2's scrub → menu → info
-precedence), and the chrome does not hide beside it. The Live TV panel follows
-the same rule.
-TV disclosure buttons and observation rows are focusable so the remote can
-reach every row in the scroll view. Phone rows stack; wider displays keep
+The fixture's definition of `info` covers both forms a panel takes, and the
+web's `playerInputState` and `playerPanelOutcome` implement it. A modal panel,
+the web's side or bottom sheet, covers the player's controls: it is `info`
+wherever focus is, and Tab cycles inside it. The docked panel sits beside the
+picture and is not modal: it is `info` only while focus is inside it, Tab
+walks out of it, and with focus on the transport or timeline beside it that
+state routes the input, so the arrows seek as they do without it and a tap on
+the picture toggles play and leaves the panel open. Wherever focus is, an open
+panel keeps two things: Back closes it before it can leave the player (§2.2's
+scrub → menu → info precedence), and the chrome does not hide beside it. The
+reason for the split: a sheet hides the transport, so nothing else can take
+the input, while a docked panel leaves the transport usable and must not
+steal its keys. The Live TV panel follows the same rule.
+On televisions each group is one focus stop, every row stays reachable to
+VoiceOver and TalkBack, and pages never scroll (design §3). Phone rows stack; wider displays keep
 source and player measurements beside each other.
 
 | Stored mode | Displayed name | Purpose |
