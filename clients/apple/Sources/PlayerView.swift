@@ -2236,6 +2236,7 @@ struct PlayerView: View {
             effectiveProcessing: controller.effectiveProcessing,
             activeGeneration: controller.effectiveProcessingGeneration,
             enhancement: controller.playbackEnhancement,
+            toneMapped: status?.toneMapped,
             toneMapPeakNits: status?.toneMapPeakNits,
             toneMapPeakSource: status?.toneMapPeakSource
         )
@@ -2333,6 +2334,7 @@ struct PlayerView: View {
         effectiveProcessing: EffectiveProcessingReport? = nil,
         activeGeneration: String? = nil,
         enhancement: PlaybackEnhancement? = nil,
+        toneMapped: Bool? = nil,
         toneMapPeakNits: Int? = nil,
         toneMapPeakSource: String? = nil
     ) -> [PlayerMetadataBadge] {
@@ -2362,7 +2364,7 @@ struct PlayerView: View {
             activeGeneration: activeGeneration,
             delivered: delivered
         )
-        if toneMappingActive(peakNits: toneMapPeakNits, peakSource: toneMapPeakSource,
+        if toneMappingActive(toneMapped: toneMapped, peakNits: toneMapPeakNits, peakSource: toneMapPeakSource,
                              effectiveProcessing: effectiveProcessing,
                              activeGeneration: activeGeneration, delivered: delivered) {
             badges.append(PlayerMetadataBadge(kind: .toneMapping, tone: .enhancement,
@@ -2379,14 +2381,16 @@ struct PlayerView: View {
         return badges
     }
 
-    /// Peak metadata belongs to the active session; generation-validated reports
+    /// Older sessions report only peak metadata. Generation-validated reports
     /// also identify mapping on the enhanced Dolby Vision processing routes.
     static func toneMappingActive(
+        toneMapped: Bool? = nil,
         peakNits: Int?, peakSource: String?,
         effectiveProcessing: EffectiveProcessingReport?, activeGeneration: String?, delivered: String?
     ) -> Bool {
-        if let peakNits, peakNits > 0,
-           ["cll", "mdcv", "default"].contains(peakSource?.lowercased() ?? "") { return true }
+        let legacyMapping = (peakNits ?? 0) > 0
+            && ["cll", "mdcv", "default"].contains(peakSource?.lowercased() ?? "")
+        if toneMapped ?? legacyMapping { return true }
         guard let report = effectiveProcessing,
               report.matches(generation: activeGeneration, delivered: delivered) else { return false }
         return report.appliedOperations.contains {
