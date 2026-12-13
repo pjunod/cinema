@@ -62,6 +62,17 @@ class PlaybackInfoModelTest {
     private fun PlaybackInfo.lines() = pages.flatMap { page -> page.groups.flatMap { group -> group.lines.map { page.page to it } } }
 
     @Test
+    fun missingProducerStateDoesNotImplyCompletionOrRunning() {
+        val sample = PlaybackSessionStatus(id = "s-1", recent_speed = 3.2)
+        for (kind in listOf(SessionKind.Transcode, SessionKind.CachedTranscode)) {
+            val details = rich.copy(kind = kind, sessionStatus = sample)
+            assertNull(serverJobState(details))
+            assertFalse(playbackInfoRows(details).any { it.value?.contains(" · final") == true })
+            assertEquals("Paused", serverJobState(details.copy(sessionStatus = sample.copy(suspended = true)))?.word)
+        }
+    }
+
+    @Test
     fun producerStateIsIndependentOfPlaybackAndCacheKind() {
         fun details(state: String) = rich.copy(
             sessionStatus = PlaybackSessionStatus(id = "s-1", producer_state = state, recent_speed = 3.2),

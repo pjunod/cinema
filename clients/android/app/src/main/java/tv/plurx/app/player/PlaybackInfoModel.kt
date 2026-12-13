@@ -601,7 +601,6 @@ internal fun methodReason(details: PlaybackInfoDetails): String? {
 private fun serverProducerCompleted(details: PlaybackInfoDetails): Boolean =
     when (details.sessionStatus?.producer_state?.lowercase(Locale.US)) {
         "complete", "vod" -> true
-        null -> details.kind == SessionKind.CachedTranscode
         else -> false
     }
 
