@@ -959,35 +959,42 @@ fn capability_verdict(
 ) -> Decision {
     let node = decision_render_caps(node, q.caps_v2.as_ref());
     let mut decision = q.decide(file, &node, now_ms);
-    let (Some(caps), Some(facts)) = (q.caps_v2.as_ref(), geometry) else {
+    let Some(caps) = q.caps_v2.as_ref() else {
         return decision;
     };
-    if !caps_limit_geometry(Some(caps)) {
+    let h264 = file.video_codec.as_deref() == Some("h264");
+    let measured = geometry
+        .filter(|_| caps_limit_geometry(Some(caps)))
+        .and_then(|facts| {
+            let rate = facts
+                .frame_rate()
+                .value()
+                .map(|rate| (rate.numerator(), rate.denominator()));
+            Some((facts.width()?, facts.height()?, rate))
+        });
+    if !h264 && measured.is_none() {
         return decision;
     }
-    let (Some(width), Some(height)) = (facts.width(), facts.height()) else {
-        return decision;
-    };
-    let rate = facts
-        .frame_rate()
-        .value()
-        .map(|rate| (rate.numerator(), rate.denominator()));
-    let geometry_fits = caps
+    let decoder_fits = caps
         .video
         .iter()
         .filter(|entry| file.video_codec.as_deref() == Some(entry.codec.as_str()))
         .any(|entry| {
-            caps.video_geometry_admission(entry, width, height, rate) != Some(false)
-                && (entry.max_frame_rate.is_none() || rate.is_some())
+            (!h264 || entry.accepts_h264_profile(file.video_profile.as_deref()))
+                && measured.is_none_or(|(width, height, rate)| {
+                    caps.video_geometry_admission(entry, width, height, rate) != Some(false)
+                        && (entry.max_frame_rate.is_none() || rate.is_some())
+                })
         });
-    if !geometry_fits && decision.method != playback::PlaybackMethod::Transcode {
+    if !decoder_fits && decision.method != playback::PlaybackMethod::Transcode {
         decision.method = playback::PlaybackMethod::Transcode;
         decision.preserve_dolby_vision = false;
         decision.convert_dolby_vision = false;
         decision.delivered_dynamic_range = "sdr";
         decision.delivered_dolby_vision_profile = None;
         decision.reasons.push(
-            "the measured coded frame exceeds the current decoder geometry or cadence".to_owned(),
+            "the coded profile, frame size or cadence is outside the current decoder claims"
+                .to_owned(),
         );
     }
     decision
