@@ -693,6 +693,15 @@ local function bind_mouse(wanted)
     -- still reach the binding of the frame before.
     mp.flush_keybindings()
 end
+-- Local presentation snapshots need to distinguish shown and hidden controls.
+-- Publish only transitions, after submitting the overlay. The sequence also
+-- detects a hide/show cycle between two reads. Never query the VO here.
+local visibility, transition = nil, 0
+local function report_visibility(shown)
+    if visibility == shown then return end
+    visibility, transition = shown, transition + 1
+    mp.set_property_native('user-data/cinema-controls', {shown=shown, transition=transition})
+end
 render = function()
     local w, h = mp.get_osd_size()
     if not w or not h or w <= 0 or h <= 0 then return end
@@ -700,7 +709,12 @@ render = function()
     H = 720; W = math.max(560, H*w/h)
     overlay.res_x, overlay.res_y, overlay.z = W, H, 1000
     S.buttons = {}
-    if not S.shown then overlay:remove(); bind_mouse(false); return end
+    if not S.shown then
+        overlay:remove()
+        report_visibility(false)
+        bind_mouse(false)
+        return
+    end
     local a = assdraw.ass_new()
     for n=0,23 do
         draw_rect(a, 0, n*4, W, 4, '000000', math.floor(65+n*190/24))
@@ -834,6 +848,7 @@ render = function()
         if #items > visible then text(a,mx+mw-14,my+22,string.format('%d / %d',S.row,#items),13,nil,6) end
     end
     overlay.data = a.text; overlay:update()
+    report_visibility(true)
     local mx,my = coords(); bind_mouse(S.dragging or hit(mx,my) ~= nil)
 end
 activity = function()

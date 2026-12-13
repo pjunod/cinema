@@ -183,6 +183,84 @@ lua5.2 clients/linux-player/tests/test_cinema.lua clients/linux-player/plurx_pla
 The virtual-display render checks layout/input only. HDR-display visual
 acceptance and installation are recorded separately in the release ledger.
 
+## Local presentation snapshot
+
+During playback, use the private `mpv.sock` for the Cinema instance under
+test. From this directory (or `/usr/lib/plurx-player` after installation), run
+
+```bash
+python3 -m plurx_player.presentation "$XDG_RUNTIME_DIR/plurx-player-XXXXXXXX/mpv.sock"
+```
+
+Replace the example directory with the actual runtime directory. Each invocation
+reads one batch plus a final visibility check on a separate connection and
+prints one local JSON object.
+It never starts a sampler in the playback loop or sends results to the server.
+VO queries can take video-thread time. Take spaced snapshots, once after the
+controls settle and once after auto-hide. The overlay publishes only visibility
+transitions. `controls_shown` is null if the two reads disagree or the marker is
+absent. Sample start and duration use the monotonic clock in nanoseconds.
+
+- A null field means no usable observation. Zero drops and an explicitly
+  inactive enhancement layer remain distinct from missing evidence. Decoder
+  drops, VO drops, pause, cache wait and seek are separate. Display-sync
+  mistiming and estimated delays cannot confirm missed refreshes.
+- `vo_pass_history` gives each fresh or redraw pass's own sample count, last
+  time and nearest-rank p95/p99 in nanoseconds from [mpv](https://mpv.io/manual/stable/#command-interface-vo-passes).
+  Pass order can change and histories can overlap controls states or earlier
+  snapshots. Do not sum them, assign them to individual frames, or infer
+  composition counts from them.
+- `outputs` lists displays covered by the window. `loaded_interop` lists
+  loaded drivers. The native renderer's active generation can report current
+  EL composition and NLQ. None establishes a direct import or plane layout.
+- On Linux, `rss_kib` and [DRM client statistics](https://docs.kernel.org/gpu/drm-usage-stats.html)
+  come from the socket peer's procfs records when readable. Compare cumulative
+  engine busy time only within the same device and client. Memory regions can
+  be shared. A GPU with an open descriptor may have no work on the current frame.
+- For each identified PCI device, the snapshot includes the kernel module
+  version where available. When runtime power management reports it active,
+  the probe reads [hwmon](https://docs.kernel.org/hwmon/sysfs-interface.html)
+  power inputs and averages in microwatts. Each sensor covers its own hardware
+  domain. Keep readings separate, including instantaneous and averaged values.
+  Per-process power remains unknown.
+
+## Wayland presentation feedback
+
+For a **single client connection** with a private, complete
+`WAYLAND_DEBUG=client` trace, run this offline from the same directory.
+
+```bash
+python3 -m plurx_player.wayland_presentation < "$trace"
+```
+
+Raw logs may contain private text. Keep them local. The tool prints a numeric
+summary and never saves the input. Protocol logging adds overhead, so use
+these traces for diagnosis only. Normal playback and the snapshot command
+leave protocol logging alone.
+
+The reader matches [presentation feedback](https://wayland.app/protocols/presentation-time)
+to the next commit of its surface. Each row covers one surface lifetime.
+Identify the video surface before drawing conclusions. Missing feedback gives
+`surfaces: null`. Unanswered or invalid committed requests stay unresolved.
+Multiple requests for the same commit count once. Discarded updates are
+separate from presented updates and hardware-signalled completions.
+
+Only consecutive commits with hardware timestamps, hardware completion and
+matching sync output IDs contribute to p95/p99 intervals. Times come from
+the compositor's presentation events. They can include time spent paused or
+waiting for input. Retrace gaps alone cannot prove a missed deadline.
+
+`output_dmabufs` describes [DMA-BUF](https://wayland.app/protocols/linux-dmabuf-v1)
+layouts attached to presented commits. Plane order follows the plane index.
+Offsets and strides are bytes and opaque modifiers are hexadecimal strings.
+An implicit modifier is unknown. Zero-copy flags refer to the final surface.
+Decoded base and enhancement layer imports and composition counts require
+separate evidence from the renderer.
+
+Hardware qualification still needs device roles, actual layer imports,
+deadlines, composition counts, GPU frame timings and power with controls
+shown and hidden. Telemetry never changes display mode or quality.
+
 ## What it does, in order
 
 1. **Parse and trust.** The URL must be exactly `plurx-player://play?server=…&code=…`; `server` must be an http(s) origin with no path, user information, query or fragment. Anything else is refused before any network or dialog. The origin must be in `~/.config/plurx-player/servers.json` (`$XDG_CONFIG_HOME` respected); the first time a new origin appears, a `zenity --question` names it and the player refuses unless the user allows it. Plain http is allowed only through that same question, which says the connection is not encrypted. Any web page can navigate to this scheme, so without the list a hostile page could point mpv and libavcodec at its own server.
