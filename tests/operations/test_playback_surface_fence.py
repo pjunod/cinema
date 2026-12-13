@@ -316,9 +316,9 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
         self.assertIn("final class SharedPlayerController", shared_source)
         self.assertNotIn("final class SharedPlayerController", local)
         published = sorted(set(re.findall(
-            r"@Published\s+(?:private\(set\)\s+)?var\s+(\w+)", local)))
+            r"@Published\s+(?:private(?:\(set\))?\s+)?var\s+(\w+)", local)))
         shared = sorted(set(re.findall(
-            r"@Published\s+(?:private\(set\)\s+)?var\s+(\w+)", shared_source)))
+            r"@Published\s+(?:private(?:\(set\))?\s+)?var\s+(\w+)", shared_source)))
         # The Shared player owns its own fixed state and never reaches Local
         # recovery. Whether its `failure` text should render through the one
         # PlaybackSurfaceModel instead is an open question for its lane.
@@ -328,7 +328,9 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
         # that has not reached its switch; it draws no surface.
         self.assertEqual(shared, ["busy", "failure", "notice", "plan", "playback", "playing", "preparing", "starting", "statusSummary"])
         self.assertEqual(published, [
-            "currentMs", "decision",
+            # Private publications also refresh the UI. Include the existing
+            # split-audio selection and the new first-output measurement.
+            "confirmedSplitAudio", "currentMs", "decision",
             # Not a surface: the server's delivered-audio answer (copy or
             # encode, codec, channels, reason) behind the Playback info
             # "Delivered audio" row (E-7C1CCB6AAD). No fault prose; a stop or a
@@ -343,7 +345,7 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
             "encoder",
             # The pending processed upgrade's stage feeds the enhancement
             # chip. A new session or a current report clears it.
-            "enhancementStatus", "finished",
+            "enhancementStatus", "finished", "firstOutput",
             # Not a surface: the server's HDR10+ metadata row (E-3EDECE2CA6)
             # behind the Playback info sub-rows. It carries no fault prose and
             # a stop clears it, like `playbackEnhancement`.

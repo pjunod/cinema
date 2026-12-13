@@ -1,5 +1,15 @@
 import SwiftUI
 
+extension DeliveredAudio {
+    /// The session's `delivered_audio` describes the soundtrack it was opened
+    /// with; after an in-master switch to another track it describes nothing
+    /// being played.
+    static func forSelection(_ delivered: DeliveredAudio?, openedWith opened: Int?, selected: Int?) -> DeliveredAudio? {
+        if let opened, let selected, opened != selected { return nil }
+        return delivered
+    }
+}
+
 /// The HLS status poll as the Playback info panel sees it (design §2.7). A
 /// failed poll keeps the last sample for this session, now stale, so the
 /// panel can show it with its age and say the request failed; a success
@@ -50,7 +60,8 @@ struct PlayerPlaybackInfoSource {
         case .offline: return .offline
         case .directPlay: return .directPlay
         case .directStream: return .directStream
-        case .transcode: return controller.isVOD ? .cachedTranscode : .transcode
+        // `classify` never answers pending: the player always has a verdict.
+        case .transcode, .pending: return controller.isVOD ? .cachedTranscode : .transcode
         }
     }
 
@@ -64,7 +75,10 @@ struct PlayerPlaybackInfoSource {
         case .directStream, .transcode, .cachedTranscode:
             guard let session = controller.currentSessionId,
                   let status = polledStatus, status.id == session else { return nil }
-            return SentStreamKey(kind: "hls", id: session, audioSourceIndex: controller.selectedAudio)
+            let variant = controller.player.currentItem?.accessLog()?.events.last?.uri
+            return SentStreamKey(kind: "hls", id: session,
+                                 rendition: SentStreamKey.rendition(fromVariantURI: variant),
+                                 audioSourceIndex: controller.selectedAudio)
                 .accept(status.sentStream)
         case .liveTv, .offline:
             return nil
@@ -75,7 +89,10 @@ struct PlayerPlaybackInfoSource {
         if controller.isPlaybackBlocked { return .failed(controller.surface.surface.fault?.detail) }
         if controller.finished { return .ended }
         let snapshot = controller.currentDiagnosticSnapshot
-        if controller.lastTTFFMs == nil && kind != .offline {
+        // Starting ends at the first presented output and never returns for
+        // this attachment: a seek, a reopen or a failure's reset of the TTFF
+        // metric does not bring it back.
+        if !controller.hasPresentedFirstOutput && kind != .offline {
             return .starting(elapsedSeconds: max(0, Int(now.timeIntervalSince(openedAt))), awaiting: nil)
         }
         if snapshot.timeControlStatus?.lowercased().contains("wait") == true { return .buffering }
@@ -102,7 +119,7 @@ struct PlayerPlaybackInfoSource {
         let track = selectedAudioTrack
         let source = PlaybackSourceFacts(
             width: decisionSource?.width, height: decisionSource?.height,
-            dynamicRange: decisionSource?.hdr,
+            dynamicRange: decisionSource?.hdr, dolbyVisionProfile: decisionSource?.dvProfile,
             videoCodec: decisionSource?.videoCodec, videoProfile: decisionSource?.videoProfile,
             bitrateBps: decisionSource?.bitrate, frameRate: nil,
             container: decisionSource?.container,
@@ -206,10 +223,8 @@ struct PlayerPlaybackInfoSource {
             guard let raw = controller.decision?.delivery?.url ?? controller.decision?.playUrl else { return nil }
             return PlaybackInfoReading(value: raw.removingPercentEncoding ?? raw)
         case "av_offset":
-            guard let decision = controller.decision else { return nil }
-            let applied = decision.audioOffsetMs ?? 0
-            let note = decision.declaredOffsetMs.flatMap { $0 != applied ? "Container declared \($0) ms" : nil }
-            return PlaybackInfoReading(value: "\(applied) ms", note: note)
+            return Self.avOffsetReading(applied: controller.decision?.audioOffsetMs,
+                                        declared: controller.decision?.declaredOffsetMs)
         case "decode_resolution":
             let size = controller.presentationSize
             return PlaybackInfoFormat.resolution(Int(size.width), Int(size.height)).map { PlaybackInfoReading(value: $0) }
@@ -220,7 +235,7 @@ struct PlayerPlaybackInfoSource {
             let route = AudioRouteFacts.current().displayText
             return route.isEmpty ? nil : PlaybackInfoReading(value: route, note: "Reported by the device")
         case "delivered_audio":
-            let row = PlayerView.deliveredAudioRow(controller.deliveredAudio)
+            let row = PlayerView.deliveredAudioRow(controller.deliveredAudioForSelectedTrack)
             return row.available ? PlaybackInfoReading(value: row.value, note: row.note) : nil
         case "dynamic_range":
             guard let range = PlayerView.dynamicRangeSummary(
@@ -248,7 +263,10 @@ struct PlayerPlaybackInfoSource {
         case "dv_refit":
             return status?.dolbyVisionRefit?.label.map { PlaybackInfoReading(value: $0, note: Self.refitNote) }
         case "decode_audio":
-            return controller.selectedSplitAudioRendition.map { PlaybackInfoReading(value: $0) }
+            // The track's own words, never a rendition id ("a2").
+            guard let index = controller.selectedSplitAudioIndex,
+                  let track = controller.audioTracks.first(where: { $0.index == index }) else { return nil }
+            return PlaybackInfoReading(value: Self.trackName(track))
         case "server_ready":
             // `ready_state` folds in here: one reading, drawn once.
             switch status?.serverReadyState?.lowercased() {
@@ -347,9 +365,11 @@ struct PlayerPlaybackInfoSource {
         case "control":
             return controller.playbackControlSummary.map { PlaybackInfoReading(value: $0) }
         case "surface_kind":
-            let surface = controller.surface.surface
-            return PlaybackInfoReading(value: surface.kind.rawValue)
+            // The Surface group appears only after a surface event (§2.6).
+            guard surfaceEventSeen else { return nil }
+            return PlaybackInfoReading(value: controller.surface.surface.kind.rawValue)
         case "surface_class":
+            guard surfaceEventSeen else { return nil }
             guard let fault = controller.surface.surface.fault else { return PlaybackInfoReading(value: "None") }
             let demoted = fault.demoted ? " · demoted" : ""
             let stopped = fault.playerStopped ? " · owner stopped" : ""
@@ -377,6 +397,24 @@ struct PlayerPlaybackInfoSource {
     }
 
     // MARK: - Shared values
+
+    /// An offset the server did not report is unknown, never zero (§2.7).
+    static func avOffsetReading(applied: Int?, declared: Int?) -> PlaybackInfoReading? {
+        guard let applied else { return nil }
+        let note = declared.flatMap { $0 != applied ? "Container declared \($0) ms" : nil }
+        return PlaybackInfoReading(value: "\(applied) ms", note: note)
+    }
+
+    /// A surface fault now, or one recorded earlier in this playback.
+    private var surfaceEventSeen: Bool {
+        controller.surface.surface.fault != nil || !controller.surfaceHistory.entries.isEmpty
+    }
+
+    /// "English · TrueHD · 7.1 · Atmos".
+    static func trackName(_ track: AudioTrack) -> String {
+        [PlaybackInfoFormat.language(track.language), PlaybackInfoFormat.codec(track.codec),
+         PlaybackInfoFormat.channels(track.channels), track.title].compactMap { $0 }.joined(separator: " · ")
+    }
 
     private var selectedAudioTrack: AudioTrack? {
         controller.audioTracks.first(where: { $0.index == controller.selectedAudio })
