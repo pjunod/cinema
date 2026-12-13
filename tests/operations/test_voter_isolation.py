@@ -531,10 +531,10 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
 
-    def test_store_routes_exclude_legacy_voter_labels_and_preserve_two_shards(self):
+    def test_store_routes_exclude_legacy_voter_labels_and_fan_shards_out_on_general(self):
         from validation.runner_fleet import eligible, self_hosted_label_sets
         jobs = ((".forgejo/workflows/ci.yml", "cluster_store_legacy"),
-                (".forgejo/workflows/store-shards.yml", "shard"),
+                (".forgejo/workflows/store-shards.yml", "build"),
                 (".forgejo/workflows/cluster-store-backstop.yml", "cluster-store-backstop"),
                 (".forgejo/workflows/ci.yml", "cluster_topology"),
                 (".forgejo/workflows/ci.yml", "cluster_transport_recovery_contracts"),
@@ -551,8 +551,12 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                 self.assertFalse(eligible(legacy, selectors[0]))
                 self.assertEqual(selectors[0], ("ci-nonvoter-store",))
         shards = self.job(".forgejo/workflows/store-shards.yml", "shard")
-        self.assertEqual(re.findall(r'(?m)^      SHARD_COUNT: "(\d+)"$', shards), ["2"])
-        self.assertEqual(re.findall(r"(?m)^        shard_index: \[(.+)\]$", shards), ["0, 1"])
+        # The shards run the shared binary on the general pool, never on a voter label.
+        self.assertEqual(self_hosted_label_sets(shards), [("self-hosted", "Linux", "X64", "lab", "general")])
+        count = int(re.findall(r'(?m)^      SHARD_COUNT: "(\d+)"$', shards)[0])
+        self.assertGreater(count, 2)
+        self.assertEqual(re.findall(r"(?m)^        shard_index: \[(.+)\]$", shards),
+                         [", ".join(map(str, range(count)))])
 
     def test_release_rust_invocations_keep_their_profile_and_leave_parallelism_to_the_builder(self):
         # The Dockerfile's build stage is what `make docker-up` compiles on a
