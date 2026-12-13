@@ -93,7 +93,7 @@ class PlaybackInfoTvKeysTest {
         sessionId = "session-42",
         sessionStatus = PlaybackSessionStatus(id = "session-42", encoder = "nvenc", recent_speed = 1.25, producer_state = "Producing"),
     )
-    private val info = buildPlaybackInfo(details)
+    private var info by mutableStateOf(buildPlaybackInfo(details))
 
     private fun host(fontScale: Float = 1f, opening: InfoPage = InfoPage.Overview) {
         navigator = PlaybackInfoNavigator(opening)
@@ -155,10 +155,17 @@ class PlaybackInfoTvKeysTest {
     private fun focusedInPanel(): SemanticsNodeInteractionCollection =
         compose.onAllNodes(isFocused() and hasAnyAncestor(hasTestTag(PANEL)))
 
-    /** Exactly one node inside the panel holds focus; returns its spoken name. */
+    /**
+     * Exactly one node inside the panel holds focus, and nothing outside it
+     * (the Info button stands for the transport); returns its spoken name.
+     */
     private fun oneFocused(step: String): String {
         val nodes = focusedInPanel().fetchSemanticsNodes()
         assertEquals("$step: nodes focused inside the panel", 1, nodes.size)
+        assertFalse(
+            "$step: focus is outside the panel",
+            compose.onNodeWithTag("info-button").fetchSemanticsNode().config.getOrNull(SemanticsProperties.Focused) == true,
+        )
         return nodes.single().config.getOrNull(SemanticsProperties.ContentDescription)?.firstOrNull()
             ?: nodes.single().config.getOrNull(SemanticsProperties.Text)?.firstOrNull()?.text
             ?: ""
@@ -244,10 +251,14 @@ class PlaybackInfoTvKeysTest {
         var current = 1
         var guard = 0
         while (current < pages && guard++ < 40) {
+            val before = oneFocused("before Down on page $current")
             press(Key.DirectionDown)
-            oneFocused("Down on page $current")
+            val after = oneFocused("Down on page $current")
             val (now, _) = subPage()
-            if (now == current) continue
+            if (now == current) {
+                assertTrue("no dead press: Down on page $current moved from $before", after != before)
+                continue
+            }
             assertEquals("Down turns to the next page", current + 1, now)
             // Landed on the first group: Up turns straight back.
             val landed = oneFocused("landed on page $now")
@@ -306,7 +317,86 @@ class PlaybackInfoTvKeysTest {
         oneFocused("back on page 1")
     }
 
+    @Test
+    fun upFromPageTwosFirstRowLandsOnPageOnesLastRow() {
+        host(fontScale = 1.4f)
+        assertTrue("Overview pages at this text size", subPage().second >= 2)
+        var lastOnFirst = oneFocused("opened")
+        var guard = 0
+        while (subPage().first == 1 && guard++ < 20) {
+            lastOnFirst = oneFocused("on page 1")
+            press(Key.DirectionDown)
+        }
+        assertEquals(2, subPage().first)
+        oneFocused("page 2's first row")
+        press(Key.DirectionUp)
+        assertEquals(1, subPage().first)
+        assertEquals("Up lands on page 1's last row", lastOnFirst, oneFocused("Up to page 1"))
+    }
+
+    @Test
+    fun selectAudioThenAnImmediateDownStaysOnAudio() {
+        host()
+        press(Key.DirectionDown)
+        assertTrue(oneFocused("Down to Audio").startsWith("Audio"))
+        // Both keys in one burst: Down arrives before the Audio page's first
+        // group has taken focus.
+        compose.onRoot().performKeyInput {
+            pressKey(Key.DirectionCenter)
+            pressKey(Key.DirectionDown)
+        }
+        compose.waitForIdle()
+        assertEquals("still on Audio, not Picture", InfoPage.Audio, navigator.page)
+        oneFocused("Select then Down")
+    }
+
+    @Test
+    fun aGroupAppearingAboveTheFocusedOneLeavesFocusAlone() {
+        info = buildPlaybackInfo(details.copy(sessionId = null, transport = null, build = null, decoder = null, encoder = null, sessionStatus = null))
+        // Diagnostics: Session, Player, Data availability.
+        host(opening = InfoPage.Diagnostics)
+        var guard = 0
+        while (oneFocused("Down to Data availability") != "Data availability" && guard++ < 6) press(Key.DirectionDown)
+        assertEquals("Data availability", oneFocused("focused"))
+        // The server's readings arrive: a Production group appears above it.
+        compose.runOnIdle { info = buildPlaybackInfo(details) }
+        compose.waitForIdle()
+        compose.onNode(androidx.compose.ui.test.hasContentDescription("Production")).assertExists()
+        assertEquals("focus stayed where the viewer put it", "Data availability", oneFocused("after Production appeared"))
+    }
+
+    @Test
+    fun upLeftAndRightOnOverviewNeverStrandFocus() {
+        host()
+        val first = oneFocused("opened")
+        press(Key.DirectionUp)
+        assertEquals("Up from the first row stays", first, oneFocused("Up from the first row"))
+        press(Key.DirectionDown)
+        val second = oneFocused("Down")
+        assertTrue(second != first)
+        press(Key.DirectionLeft)
+        press(Key.DirectionRight)
+        assertEquals(InfoPage.Overview, navigator.page)
+        assertEquals(second, oneFocused("Left and Right on a row"))
+        press(Key.DirectionDown)
+        assertTrue("one Down still moves focus", oneFocused("Down afterwards") != second)
+    }
+
+    @Test
+    fun backOnALaterSubPageClosesThePanelAndFocusesInfo() {
+        host(fontScale = 1.6f, opening = InfoPage.Diagnostics)
+        assertTrue(subPage().second >= 2)
+        var guard = 0
+        while (subPage().first == 1 && guard++ < 20) press(Key.DirectionDown)
+        assertTrue("on a later sub-page", subPage().first >= 2)
+        press(Key.Back)
+        assertFalse(panelOpen)
+        assertTrue(focusedInPanel().fetchSemanticsNodes().isEmpty())
+        assertTrue(compose.onNodeWithTag("info-button").fetchSemanticsNode().config.getOrNull(SemanticsProperties.Focused) == true)
+    }
+
     private companion object {
         const val PANEL = "playback-info-panel"
     }
 }
+
