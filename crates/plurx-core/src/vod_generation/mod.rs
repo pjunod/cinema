@@ -410,23 +410,7 @@ where
     R: AsyncRead + Unpin,
     S: Sink,
 {
-    run_inner(src, generation, sink, session_log, None, None).await
-}
-
-/// The indexed copy engine proves every row from the exact plan entry, and
-/// attests EOF only after the child and all of its output checks are complete.
-pub async fn run_with_verified_input<R, S>(
-    src: R,
-    generation: Generation,
-    sink: &S,
-    session_log: &str,
-    verified_eof: &std::sync::atomic::AtomicBool,
-) -> Outcome
-where
-    R: AsyncRead + Unpin,
-    S: Sink,
-{
-    run_inner(src, generation, sink, session_log, None, Some(verified_eof)).await
+    run_inner(src, generation, sink, session_log, None).await
 }
 
 /// Finite parser/retention path; the caller reserves this partition separately
@@ -447,7 +431,7 @@ where
             "F+ conversion is outside the bounded generation profile".into(),
         ));
     }
-    run_inner(src, generation, sink, session_log, Some(limits), None).await
+    run_inner(src, generation, sink, session_log, Some(limits)).await
 }
 
 async fn run_inner<R, S>(
@@ -456,7 +440,6 @@ async fn run_inner<R, S>(
     sink: &S,
     session_log: &str,
     memory_limits: Option<GenerationMemoryLimits>,
-    verified_eof: Option<&std::sync::atomic::AtomicBool>,
 ) -> Outcome
 where
     R: AsyncRead + Unpin,
@@ -529,7 +512,6 @@ where
         hdr10plus,
         generated_copy: None,
         generation,
-        verified_landing: verified_eof.is_some(),
         landing_clock,
         fitted_landing_time: None,
         fitted_init: None,
@@ -616,12 +598,8 @@ where
     // of an entry's media under its real index — a permanent cache hit,
     // which admission can then make durable — while dropping it merely
     // leaves a segment unmaterialized for a later generation to redo. So:
-    // trailer or nothing. The indexed engine instead attests that its child
-    // exited cleanly and proved the entire remaining suffix.
-    let complete = verified_eof.map_or_else(
-        || reader.saw_trailer(),
-        |eof| eof.load(std::sync::atomic::Ordering::Acquire),
-    );
+    // trailer or nothing.
+    let complete = reader.saw_trailer();
     state.finish(complete).await
 }
 
@@ -629,7 +607,6 @@ where
 /// producing — read as methods rather than as one loop with six locals.
 struct GenerationRun<'a, S> {
     generation: Generation,
-    verified_landing: bool,
     memory_limits: Option<GenerationMemoryLimits>,
     transferring_fragment_memory_bytes: usize,
     transferring_fragments: usize,
@@ -1392,9 +1369,7 @@ impl<S: Sink> GenerationRun<'_, S> {
             // Copy's demuxer may land before, but never after, the plan RAP,
             // so the target row bounds every possible landing.
             let readable = !at_end && self.landing_bytes < self.generation.policy.max_bytes;
-            let row = if self.verified_landing {
-                target
-            } else if self.fitted() {
+            let row = if self.fitted() {
                 let index = index.clone();
                 let Some(row) = self.match_fitted_landing(&index, target, readable).await? else {
                     return Ok(());
@@ -1505,13 +1480,7 @@ impl<S: Sink> GenerationRun<'_, S> {
                 )))
             })?
             .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets);
-        self.segmenter = Some(if self.verified_landing {
-            // The source clock can put audio ahead of the first video frame.
-            // Allow up to a second of muxer or priming offset at the head.
-            segmenter.trimming_head_audio(u64::from(self.generation.plan.timescale))
-        } else {
-            segmenter
-        });
+        self.segmenter = Some(segmenter);
 
         // Drop the first `discards` video-carrying fragments — the index
         // counts fragments of the video-only pipe, so a fragment without
@@ -1614,14 +1583,6 @@ impl<S: Sink> GenerationRun<'_, S> {
                 ))))
             }
         };
-        if let Some(trim) = segmenter.take_head_audio_trim() {
-            tracing::info!(
-                session = %session_log_id(self.session_log),
-                samples = trim.samples,
-                video_ticks = trim.video_ticks,
-                "title head dropped the audio that leads its first video frame"
-            );
-        }
         if let Some(published) = published {
             self.deliver(published).await?;
         }
