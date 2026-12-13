@@ -84,3 +84,46 @@ At 2 s, replay from the base cluster omits the other track's 1.5 s key.
 Replay from the selected cluster exposes both. A second seek at 38 s exercises
 nonzero preroll. These tracks establish packet access only. They carry no
 actual enhancement residual.
+
+## Authored FEL replay and catalog control
+
+The additional control uses only the repository-authored
+`tools/dv_quality/backends/combined/source.mkv` from `83e95f163`. Its
+`source-definition.json` records the synthetic 64×64 Main10 base ramp,
+nonzero enhancement checker and independent native hashes. The six authored
+RPU tags in `rpu-tags/` identify the corresponding pictures. No outside
+media is needed.
+
+With FFmpeg 9.1, split the two coded layers without re-encoding. Repeat the
+group once and mux EL first, BL with RPUs second, in separate clusters. Both
+second-group keyframes start at 249 ms. At 333 ms, starting from the BL
+cluster misses the EL reference. Starting at the selected EL cluster gives
+six pairs in presentation order, including the pair at 332 ms. Compare all
+12 decoded 10-bit YUV picture hashes with the native definitions. Independently
+match each encoded RPU by PTS with its expected Annex B bytes. On each
+decoded base picture, compare the decoder-attached RPU payload byte for byte
+with the authored tag after removing its two-byte HEVC header. Check parsed
+level 1 minimum, maximum and average PQ against that picture’s unique values,
+including delayed pictures emitted during decoder drain. The test requires
+a C11 compiler, pkg-config and the matching FFmpeg development libraries
+(libavformat, libavcodec and libavutil). It covers real HEVC layer decoding
+on synthetic content. It does not establish automatic track discovery,
+composed pixel fidelity or behavior on commercial titles.
+
+```sh
+python3 -B -m unittest -v tools.dv_processing.diagnostics.source_evidence.test_fel_seek
+cargo test --locked -p plurx-core --example dv_source_catalog
+cargo run --locked -p plurx-core --example dv_source_catalog
+```
+
+The Rust catalog example runs the single-threaded probe on four fixtures.
+Only the two raw HEVC files need the bounded Python verifier. Both MP4
+files already declare their profile and skip that step. A separate
+`plurx_dv_packet_sample_v1` observation applies only to the selected stream
+of a source lacking a configuration record. The example
+checks reporter and stream identity, preserves all source measurements,
+and verifies the stored document still yields the original DV facts and no
+title-wide evidence. It never writes to a library. The Python child is a lab
+adapter only. Before deployment, a native sample read must share the
+scanner's prepared input and publication fence. Changing catalog conclusions
+would also require updating the portable leaf probe identity.
