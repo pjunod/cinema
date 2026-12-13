@@ -93,6 +93,9 @@ internal class PlaybackInfoNavigator(initial: InfoPage = InfoPage.Overview) {
             returnTopic = from
         }
         page = target
+        // A page opens on its first sub-page; focus enters at its first stop
+        // (or, on Overview, at the topic's row, which shows its own sub-page).
+        subPages.remove(target)
         visit = InfoVisit((visit?.number ?: 0) + 1, target)
     }
 

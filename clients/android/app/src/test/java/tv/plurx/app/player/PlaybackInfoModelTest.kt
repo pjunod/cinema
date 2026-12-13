@@ -352,4 +352,15 @@ class PlaybackInfoModelTest {
         val pages = info.pages.map { it.page }.toSet()
         topics.filter { it.opens }.forEach { assertTrue("${it.title} opens ${it.page}", it.page in pages) }
     }
+
+    @Test
+    fun aPreviousSessionsStatusIsNotAnAnswerForThisOne() {
+        // After a session switch the old status is still held: it does not
+        // answer for the new session, so "Not reported" waits (§2.7, §4).
+        assertFalse(sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = "session-1", statusFailed = false, progressiveAnswered = false))
+        assertTrue(sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = "session-2", statusFailed = false, progressiveAnswered = false))
+        assertTrue("this session's poll failed", sentStreamAnswered(SessionKind.Transcode, "session-2", statusSessionId = null, statusFailed = true, progressiveAnswered = false))
+        assertFalse(sentStreamAnswered(SessionKind.DirectStream, null, statusSessionId = null, statusFailed = false, progressiveAnswered = false))
+        assertTrue(sentStreamAnswered(SessionKind.DirectStream, null, statusSessionId = null, statusFailed = false, progressiveAnswered = true))
+    }
 }

@@ -77,6 +77,9 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.focus.focusTarget
 import androidx.compose.ui.focus.FocusDirection
@@ -768,8 +771,12 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
     val colors = VideoChrome
     val type = infoType(true)
     val configuration = LocalConfiguration.current
-    var subPages by remember { mutableIntStateOf(1) }
+    // Sub-page counts per page, from each page's last layout: a page's first
+    // frame uses its own count, not the previous page's (header, routes).
+    val subPagesOf = remember { mutableStateMapOf<InfoPage, Int>() }
     val page = info.page(navigator.page) ?: info.pages.first()
+    val subPages = subPagesOf[page.page] ?: 1
+    val onPages: (Int) -> Unit = { count -> if (subPagesOf[page.page] != count) subPagesOf[page.page] = count }
     val index = info.pages.indexOf(page) + 1
     val sub = navigator.subPage(page.page).coerceAtMost((subPages - 1).coerceAtLeast(0))
     // Where focus enters, as one request at a time: the first stop of a page,
@@ -786,12 +793,22 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
     var entryLanded by remember { mutableStateOf(false) }
     var panelFocused by remember { mutableStateOf(false) }
     var lastFocusedKey by remember { mutableStateOf<String?>(null) }
-    // The sub-page each stop of this page sits on, from the last layout.
+    // The stops nearest the focused one, nearest first: the next stops, then
+    // the earlier ones. If the focused stop goes, focus moves to the nearest
+    // that remains (design §4), not to the page's first.
+    var lastNear by remember { mutableStateOf<List<String>>(emptyList()) }
+    // The sub-page each stop of this page sits on, in page order, from the last layout.
     var keyPages by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    fun nearest(order: List<String>, key: String): List<String> {
+        val at = order.indexOf(key)
+        return if (at < 0) emptyList() else order.drop(at + 1) + order.take(at).reversed()
+    }
     fun request(target: TvTarget) {
         entry = TvEntry(entry.token + 1, target)
         entryLanded = false
     }
+    // Where focus goes back to: the stop last focused, or its nearest.
+    fun back(): TvTarget = lastFocusedKey?.let { TvTarget.Key(it, lastNear) } ?: TvTarget.First
 
     LaunchedEffect(page.page) {
         // A new page: the first Overview row or the topic row just left; on a
@@ -806,10 +823,12 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
         )
     }
     // An entry by key on another sub-page of this page shows that sub-page;
-    // a group a rewrap pushed to the next page is followed there.
-    LaunchedEffect(entry, keyPages) {
-        val key = (entry.target as? TvTarget.Key)?.key ?: return@LaunchedEffect
-        val target = keyPages[key] ?: return@LaunchedEffect
+    // a group a rewrap pushed to the next page is followed there. Only until
+    // the entry lands: after that the viewer's own moves decide (a key that
+    // moves later must not flip the page out from under them).
+    LaunchedEffect(entry, keyPages, entryLanded) {
+        if (entryLanded) return@LaunchedEffect
+        val target = (entry.target as? TvTarget.Key)?.candidates?.firstNotNullOfOrNull { keyPages[it] } ?: return@LaunchedEffect
         if (target != navigator.subPage(page.page)) navigator.setSubPage(target, page.page)
     }
     // A move off the edge of a page turns it: Left and Right step through the
@@ -825,15 +844,38 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
         up = if (sub > 0) turns.up else FocusRequester.Cancel,
         down = if (sub < subPages - 1) turns.down else FocusRequester.Cancel,
     )
+    // The same moves as accessibility actions on every stop, for a TalkBack
+    // user who does not drive the focus engine: sub-pages that are not shown
+    // are not composed, so without these they could not be reached (§3).
+    fun turnPage(delta: Int): Boolean {
+        val to = sub + delta
+        if (to !in 0 until subPages) return false
+        request(if (delta > 0) TvTarget.First else TvTarget.Last)
+        navigator.setSubPage(to, page.page)
+        return true
+    }
+    val actions = buildList {
+        if (sub < subPages - 1) add(CustomAccessibilityAction("Next page") { turnPage(1) })
+        if (sub > 0) add(CustomAccessibilityAction("Previous page") { turnPage(-1) })
+        if (canStep(1)) add(CustomAccessibilityAction("Next topic") { navigator.step(1, info.topics) })
+        if (canStep(-1)) add(CustomAccessibilityAction("Previous topic") { navigator.step(-1, info.topics) })
+    }
     val itemFocus = TvFocusHost(
-        entry, routes,
+        entry, entryLanded, routes, actions,
         onFocused = { key, token ->
+            if (key != lastFocusedKey) lastNear = nearest(keyPages.keys.toList(), key)
             lastFocusedKey = key
             // Read now, not when the stop was composed: a stop composed for
             // an earlier request must not count as this one landing.
             if (token == entry.token) entryLanded = true
         },
-        onKeyPages = { keyPages = it },
+        onKeyPages = { pages ->
+            lastFocusedKey?.takeIf { it in pages }?.let { key ->
+                val near = nearest(pages.keys.toList(), key)
+                if (near != lastNear) lastNear = near
+            }
+            if (pages != keyPages) keyPages = pages
+        },
     )
 
     Column(
@@ -850,7 +892,7 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
                 // The focused stop left (a new session cleared the Server
                 // group, a topic row went): enter again at the same stop, on
                 // whichever sub-page it now sits, or at the page's first.
-                if (panelFocused && !it.hasFocus && entryLanded) request(lastFocusedKey?.let { key -> TvTarget.Key(key) } ?: TvTarget.First)
+                if (panelFocused && !it.hasFocus && entryLanded) request(back())
                 panelFocused = it.hasFocus
             }
             // The player routes every arrow in the Info state to the focus
@@ -877,27 +919,23 @@ private fun TelevisionPanel(info: PlaybackInfo, navigator: PlaybackInfoNavigator
         }
         Spacer(Modifier.size(if (page.page == InfoPage.Overview) 16.dp else 8.dp))
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            TvTurn(turns.left) { navigator.step(-1, info.topics) }
-            TvTurn(turns.right) { navigator.step(1, info.topics) }
-            TvTurn(turns.down) {
-                if (sub < subPages - 1) {
-                    request(TvTarget.First)
-                    navigator.setSubPage(sub + 1, page.page)
-                }
-            }
-            TvTurn(turns.up) {
-                if (sub > 0) {
-                    request(TvTarget.Last)
-                    navigator.setSubPage(sub - 1, page.page)
-                }
-            }
+            // A turn node takes focus only from an edge stop's route, while
+            // the panel holds focus: with nothing focused, a search from the
+            // root never lands on one. Each turn ends with an entry request,
+            // so a turn that cannot happen (the page count changed since the
+            // route was set) gives focus straight back instead of parking it.
+            val armed = { panelFocused }
+            TvTurn(turns.left, armed) { if (!navigator.step(-1, info.topics)) request(back()) }
+            TvTurn(turns.right, armed) { if (!navigator.step(1, info.topics)) request(back()) }
+            TvTurn(turns.down, armed) { if (!turnPage(1)) request(back()) }
+            TvTurn(turns.up, armed) { if (!turnPage(-1)) request(back()) }
             if (page.page == InfoPage.Overview) {
                 // A long reason, the Live row or a larger text size can outgrow
                 // the panel: Overview then pages like a topic, whole rows to a
                 // page, and never draws under the key hints.
-                TvPagedOverview(info, navigator, sub, stripPinned, onToggleStrip, onPages = { subPages = it }, focus = itemFocus)
+                TvPagedOverview(info, navigator, sub, stripPinned, onToggleStrip, onPages = onPages, focus = itemFocus)
             } else {
-                TvPagedGroups(page = page, sub = sub, onPages = { subPages = it }, focus = itemFocus)
+                TvPagedGroups(page = page, sub = sub, onPages = onPages, focus = itemFocus)
             }
         }
         Spacer(Modifier.size(16.dp))
@@ -1013,7 +1051,10 @@ private fun TvPagedGroups(
 private sealed interface TvTarget {
     data object First : TvTarget
     data object Last : TvTarget
-    data class Key(val key: String) : TvTarget
+    /** A stop by key, or failing that the first of `near` that remains. */
+    data class Key(val key: String, val near: List<String> = emptyList()) : TvTarget {
+        val candidates: List<String> get() = listOf(key) + near
+    }
 }
 
 /** One request for focus to enter; a new token is a new request. */
@@ -1022,7 +1063,10 @@ private data class TvEntry(val token: Int, val target: TvTarget)
 /** What a paged television layout needs to place focus. */
 private class TvFocusHost(
     val entry: TvEntry,
+    /** The entry has landed: no stop takes it again, whatever the layout does. */
+    val landed: Boolean,
     val routes: TvRoutes,
+    val actions: List<CustomAccessibilityAction>,
     /** A stop took focus; `token` is the request it was composed to take, if any. */
     val onFocused: (key: String, token: Int?) -> Unit,
     val onKeyPages: (Map<String, Int>) -> Unit,
@@ -1031,13 +1075,13 @@ private class TvFocusHost(
      * The stop on this sub-page that takes the entry, or null: a key that
      * sits on another sub-page waits for that sub-page to show.
      */
-    fun resolve(shown: List<String>, keyPages: Map<String, Int>): String? = when (val target = entry.target) {
+    fun resolve(shown: List<String>, keyPages: Map<String, Int>): String? = if (landed) null else when (val target = entry.target) {
         TvTarget.First -> shown.firstOrNull()
         TvTarget.Last -> shown.lastOrNull()
-        is TvTarget.Key -> when (target.key) {
-            in shown -> target.key
-            in keyPages -> null
-            else -> shown.firstOrNull()
+        is TvTarget.Key -> when (val key = target.candidates.firstOrNull { it in keyPages }) {
+            null -> shown.firstOrNull()
+            in shown -> key
+            else -> null
         }
     }
 
@@ -1048,6 +1092,7 @@ private class TvFocusHost(
             onFocused = { onFocused(key, token) },
             left = routes.left, right = routes.right,
             up = routes.up.takeIf { first }, down = routes.down.takeIf { last },
+            actions = actions,
         )
     }
 }
@@ -1068,9 +1113,23 @@ private class TvTurns {
  * focus only until the new page's entry stop takes it; it has no semantics.
  */
 @Composable
-private fun TvTurn(requester: FocusRequester, turn: () -> Unit) {
+private fun TvTurn(requester: FocusRequester, armed: () -> Boolean, turn: () -> Unit) {
     val action by rememberUpdatedState(turn)
-    Box(Modifier.size(0.dp).focusRequester(requester).onFocusChanged { if (it.isFocused) action() }.focusTarget())
+    Box(
+        Modifier.size(0.dp)
+            .focusProperties {
+                canFocus = armed()
+                // A press while focus waits here for the new page does nothing:
+                // the entry request places focus.
+                left = FocusRequester.Cancel
+                right = FocusRequester.Cancel
+                up = FocusRequester.Cancel
+                down = FocusRequester.Cancel
+            }
+            .focusRequester(requester)
+            .onFocusChanged { if (it.isFocused) action() }
+            .focusTarget(),
+    )
 }
 
 /**
@@ -1086,6 +1145,7 @@ private class TvItemFocus(
     val right: FocusRequester? = null,
     val up: FocusRequester? = null,
     val down: FocusRequester? = null,
+    val actions: List<CustomAccessibilityAction> = emptyList(),
 ) {
     companion object {
         val Measuring = TvItemFocus(null, {}, measuring = true)
@@ -1097,13 +1157,18 @@ private class TvItemFocus(
 private fun Modifier.tvEntryTarget(focus: TvItemFocus?): Modifier {
     if (focus == null || focus.measuring) return this
     val requester = remember { FocusRequester() }
+    var holds by remember { mutableStateOf(false) }
     LaunchedEffect(focus.entryToken) {
         if (focus.entryToken != null) {
             withFrameNanos { }
             requester.requestFocus(FocusDirection.Enter)
+            // A stop that already held focus gets no focus change; it has
+            // still taken the entry.
+            if (holds) focus.onFocused()
         }
     }
     return this
+        .semantics { if (focus.actions.isNotEmpty()) customActions = focus.actions }
         .focusProperties {
             focus.left?.let { left = it }
             focus.right?.let { right = it }
@@ -1111,7 +1176,10 @@ private fun Modifier.tvEntryTarget(focus: TvItemFocus?): Modifier {
             focus.down?.let { down = it }
         }
         .focusRequester(requester)
-        .onFocusChanged { if (it.isFocused) focus.onFocused() }
+        .onFocusChanged {
+            holds = it.isFocused
+            if (it.isFocused) focus.onFocused()
+        }
 }
 
 /**
@@ -1143,7 +1211,10 @@ private fun TvPagedOverview(
         val height = constraints.maxHeight
         val headerGap = 16.dp.roundToPx()
         val headerHeight = subcompose("measure-header") { OverviewHeader(info, tv = true) }.maxOfOrNull { it.measure(loose).height } ?: 0
-        val heights = keys.map { key -> subcompose("measure-$key") { Stop(key, TvItemFocus.Measuring) }.maxOfOrNull { it.measure(loose).height } ?: 0 }
+        // A focused row is 24 dp narrower inside (12 dp of fill each side), so
+        // a reading near the wrap point can gain a line: measure at that width.
+        val focusedWidth = Constraints(maxWidth = (constraints.maxWidth - 24.dp.roundToPx()).coerceAtLeast(0))
+        val heights = keys.map { key -> subcompose("measure-$key") { Stop(key, TvItemFocus.Measuring) }.maxOfOrNull { it.measure(focusedWidth).height } ?: 0 }
         // Page 1 opens with the header; every page holds whole rows.
         val pages = mutableListOf<MutableList<Int>>(mutableListOf())
         var used = headerHeight + headerGap

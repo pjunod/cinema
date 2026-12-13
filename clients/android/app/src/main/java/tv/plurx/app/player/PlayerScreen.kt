@@ -1741,7 +1741,9 @@ private fun PlayerContent(
             }
         }
 
-        if (!isInPip && controlsVisible && blockingFault == null && activeMarker != null && pendingMs == null &&
+        // Not while a panel is open: like the transport row, the chip would be
+        // a focus target outside the panel (on a television, under it).
+        if (!isInPip && controlsVisible && panel == null && blockingFault == null && activeMarker != null && pendingMs == null &&
             !(preferences.autoSkip && activeMarker.isAutoSkipEligible)
         ) {
             TvButton(
@@ -2670,11 +2672,7 @@ private fun playerPlaybackInfo(
         sessionId = sessionId,
         sentStream = sentStream,
         sentStreamGap = sentStreamGap,
-        sentStreamAnswered = when {
-            kind == SessionKind.DirectPlay -> true
-            sessionId != null -> controller.sessionStatus != null || controller.serverStatus.failed
-            else -> progressiveAnswered
-        },
+        sentStreamAnswered = sentStreamAnswered(kind, sessionId, controller.sessionStatus?.id, controller.serverStatus.failed, progressiveAnswered),
         control = sessionId?.let { "Client reporting active" },
         surfaceKind = surfaceKindLabel(surface),
         surfaceClass = surfaceFault?.cls?.wire,
@@ -3009,4 +3007,22 @@ private fun SharedChoiceMenu(
             }
         }
     }
+}
+
+/**
+ * Whether the status a description of the sent stream comes from has
+ * answered, so a missing description is missing rather than pending (§2.7).
+ * Only this session's status counts: a late answer for the previous session
+ * is discarded (design §4).
+ */
+internal fun sentStreamAnswered(
+    kind: SessionKind,
+    sessionId: String?,
+    statusSessionId: String?,
+    statusFailed: Boolean,
+    progressiveAnswered: Boolean,
+): Boolean = when {
+    kind == SessionKind.DirectPlay -> true
+    sessionId != null -> statusSessionId == sessionId || statusFailed
+    else -> progressiveAnswered
 }
