@@ -996,6 +996,7 @@ fn vod_status_delivering(
         dv_refit_digest: None,
         dv_refit_identity_reason: None,
         stream_format: None,
+        sent_stream: None,
         active_encode_milli_realtime: None,
         active_encode_age_ms: None,
         active_encode_active_ms: None,
