@@ -47,6 +47,7 @@ pub(super) async fn actual_request(
         serde_json::from_slice(&bytes).expect("actual probe document");
     let probe = crate::scan::probe::parse_probe_json(&document);
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         id: 1,
         item_id: 1,
         path: source.clone(),
