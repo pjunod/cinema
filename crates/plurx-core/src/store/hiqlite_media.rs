@@ -1292,27 +1292,7 @@ impl HiqliteAuthStore {
         limit_per_library: i64,
     ) -> Result<Vec<HomePreviewPage>, StoreError> {
         let limit_per_library = limit_per_library.clamp(1, 24);
-        let sql = format!(
-            "WITH ranked AS (
-                 SELECT id, library_id,
-                        COUNT(*) OVER (PARTITION BY library_id) AS library_total,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY library_id
-                            ORDER BY added_at DESC, id DESC
-                        ) AS preview_rank
-                   FROM items
-                  WHERE {TOP_LEVEL_ITEM_PREDICATE}
-             ), selected AS (
-                 SELECT id, library_id, library_total, preview_rank
-                   FROM ranked
-                  WHERE preview_rank <= $1
-             )
-             SELECT {}, selected.library_total
-               FROM selected
-               JOIN items i ON i.id = selected.id
-              ORDER BY selected.library_id, selected.preview_rank",
-            item_cols("i")
-        );
+        let sql = crate::store::home_preview_sql(&item_cols("i"), "$1");
         validate_sql(&sql)?;
         trace_statement("home_preview_pages", &sql);
         let rows = self
@@ -2652,27 +2632,7 @@ impl MediaStore for HiqliteAuthStore {
         limit_per_library: i64,
     ) -> Result<Vec<HomePreviewPage>, StoreError> {
         let limit_per_library = limit_per_library.clamp(1, 24);
-        let sql = format!(
-            "WITH ranked AS (
-                 SELECT id, library_id,
-                        COUNT(*) OVER (PARTITION BY library_id) AS library_total,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY library_id
-                            ORDER BY added_at DESC, id DESC
-                        ) AS preview_rank
-                   FROM items
-                  WHERE {TOP_LEVEL_ITEM_PREDICATE}
-             ), selected AS (
-                 SELECT id, library_id, library_total, preview_rank
-                   FROM ranked
-                  WHERE preview_rank <= $1
-             )
-             SELECT {}, selected.library_total
-               FROM selected
-               JOIN items i ON i.id = selected.id
-              ORDER BY selected.library_id, selected.preview_rank",
-            item_cols("i")
-        );
+        let sql = crate::store::home_preview_sql(&item_cols("i"), "$1");
         validate_sql(&sql)?;
         trace_statement("home_preview_pages", &sql);
         let rows = self
