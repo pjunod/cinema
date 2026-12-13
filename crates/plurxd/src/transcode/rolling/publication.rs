@@ -155,6 +155,19 @@ pub(super) enum RollingStartupPolicy {
 }
 
 impl RollingStartupPolicy {
+    /// The name telemetry gives the startup window.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            #[cfg(test)]
+            Self::Conservative => "conservative",
+            Self::NativePresentationWindow => "native",
+            Self::FirstReloadWindow => "hlsjs",
+            Self::MpvReload => "mpv",
+            #[cfg(test)]
+            Self::WebFixedHlsV1 => "web_fixed_hls_v1",
+        }
+    }
+
     pub(super) fn uses_small_bootstrap(self) -> bool {
         match self {
             #[cfg(test)]
@@ -254,6 +267,8 @@ pub(super) struct RollingPublicationClock {
     /// deadline behavior without pretending the speed was measured.
     pub(super) initial_capacity_pending_after_short_admission: bool,
     pub(super) served: Option<ServedPlaylistSnapshot>,
+    /// The session's first publication is recorded once across producer attempts.
+    pub(super) has_published: bool,
     pub(super) staged_attempt: Option<u64>,
     /// Actual monotonic observation of the writer's first gated inventory.
     /// Diagnostic only; never used to grant publication or reset a deadline.
@@ -320,6 +335,7 @@ impl RollingPublicationClock {
         *self = Self {
             startup_policy: policy,
             startup_policy_bound: bound,
+            has_published: self.has_published,
             ..Self::default()
         };
     }

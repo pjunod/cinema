@@ -117,6 +117,45 @@ def summarize(rows):
     }
 
 
+def server_share(rows):
+    """Measure the server's interval and the rest of the reported start.
+
+    The server interval runs from create to first playlist. The rest can
+    include time before create and network or client work. The output rate
+    divides the bytes in the published playlist by the server interval.
+    """
+    cells = {}
+    for row in rows:
+        if isinstance(row.get("first_publication_ms"), (int, float)):
+            cells.setdefault(row.get("startup_policy") or "unknown", []).append(row)
+    out = {}
+    for policy, members in cells.items():
+        server = [row["first_publication_ms"] for row in members]
+        outside_server = [
+            row["ttff_ms"] - row["first_publication_ms"]
+            for row in members
+            if row.get("outcome") == "presented"
+            and isinstance(row.get("ttff_ms"), (int, float))
+            and row["ttff_ms"] >= row["first_publication_ms"]
+        ]
+        rates = [
+            row["first_publication_bytes"] / row["first_publication_ms"] * 1000
+            for row in members
+            if row.get("first_publication_bytes") and row["first_publication_ms"] > 0
+        ]
+        out[policy] = {
+            "starts": len(members),
+            "paired": len(outside_server),
+            "rated": len(rates),
+            "server_p50_ms": percentile(server, 0.5),
+            "server_p90_ms": percentile(server, 0.9),
+            "outside_server_p50_ms": percentile(outside_server, 0.5) if outside_server else None,
+            "output_p50_bytes_per_s": percentile(rates, 0.5) if rates else None,
+            "output_p10_bytes_per_s": percentile(rates, 0.1) if rates else None,
+        }
+    return out
+
+
 def group(rows, key):
     cells = {}
     for row in rows:
@@ -143,6 +182,7 @@ def build(rows, days, now_ms, all_clients=False):
             [row for row in played if row.get("start_kind")],
             lambda row: " | ".join((path_of(row), row["start_kind"])),
         ),
+        "rolling_server_share": server_share(rolling),
         "rolling_reasons": counts(row.get("rolling_reason") or "not recorded" for row in rolling),
         "refusals": counts(
             row.get("refusal") or "unknown" for row in rows if row.get("outcome") == "refused"
@@ -213,25 +253,47 @@ def render(reading, previous=None):
         lines.append("")
         lines.append(title)
         header = f"  {'path':58} {'starts':>6} {'seen':>5} {'median':>8} {'p90':>8} {'over':>5}"
-        lines.append(header + ("   median before" if previous else ""))
-        for key, cell in sorted(cells.items(), key=lambda kv: -kv[1]["starts"]):
-            if cell["starts"] < minimum:
+        lines.append(header + ("   starts before   median before" if previous else ""))
+        keys = sorted(cells.keys() | old.keys(), key=lambda key: (-cells.get(key, {}).get("starts", 0), key))
+        for key in keys:
+            cell = cells.get(key) or summarize([])
+            previous_cell = old.get(key, {})
+            previous_starts = previous_cell.get("starts", 0)
+            if max(cell["starts"], previous_starts) < minimum:
                 continue
             line = (
                 f"  {key:58} {cell['starts']:>6} {cell['presented']:>5} "
                 f"{seconds(cell['p50_ms']):>8} {seconds(cell['p90_ms']):>8} {cell['over_budget']:>5}"
             )
             if previous:
-                before = old.get(key, {}).get("p50_ms")
+                before = previous_cell.get("p50_ms")
                 change = ""
                 if before is not None and cell["p50_ms"] is not None:
                     change = f" ({(cell['p50_ms'] - before) / 1000:+.1f} s)"
-                line += f"   {seconds(before)}{change}"
+                line += f"   {previous_starts:>13}   {seconds(before)}{change}"
             lines.append(line)
 
     table("By engine", "by_path", 1)
     table("By engine, media and client (3 starts or more)", "by_path_media_client", 3)
     table("Cold start against resume", "by_path_start_kind", 3)
+    shares = reading.get("rolling_server_share") or {}
+    if shares:
+        megabytes = lambda rate: "-" if rate is None else f"{rate / 1e6:.1f}"
+        recorded = sum(cell["starts"] for cell in shares.values())
+        rolling = sum(reading["rolling_reasons"].values())
+        lines.append("")
+        lines.append(f"Rolling starts by server time to the first playlist ({recorded}/{rolling} observed)")
+        lines.append(
+            f"  {'startup window':16} {'starts':>6} {'paired':>6} {'server':>8} {'p90':>8} {'outside server':>14} "
+            f"{'rated':>6} {'output MB/s':>12} {'slowest 10%':>12}"
+        )
+        for policy, cell in sorted(shares.items()):
+            lines.append(
+                f"  {policy:16} {cell['starts']:>6} {cell['paired']:>6} {seconds(cell['server_p50_ms']):>8} "
+                f"{seconds(cell['server_p90_ms']):>8} {seconds(cell['outside_server_p50_ms']):>14} "
+                f"{cell['rated']:>6} {megabytes(cell['output_p50_bytes_per_s']):>12} "
+                f"{megabytes(cell['output_p10_bytes_per_s']):>12}"
+            )
     for title, name in (
         ("Why rolling starts were not served from the index", "rolling_reasons"),
         ("Refused starts", "refusals"),

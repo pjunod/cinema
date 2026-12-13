@@ -1714,8 +1714,30 @@ impl Session {
             .served
             .as_ref()
             .map_or(served_duration_ms, |served| served.duration_ms);
+        // The first served playlist is the server's share of a rolling start.
+        // Its facts are taken here, under the locks this commit already
+        // holds, and written once the publication clock is released.
+        let mut first_publication =
+            (!clock.has_published).then(|| crate::transcode::RollingFirstPublication {
+                policy: initial_admission_policy.label(),
+                staged_ms: clock.first_staged_at.map(|at| {
+                    i64::try_from(available_at.saturating_duration_since(at).as_millis())
+                        .unwrap_or(i64::MAX)
+                }),
+                media_ms: served_duration_ms,
+                bytes: 0,
+                speed: producer_speed,
+            });
         {
             let mut segments = self.segments.lock().await;
+            if let Some(publication) = first_publication.as_mut() {
+                publication.bytes = segments
+                    .segs
+                    .iter()
+                    .filter(|segment| (served_first..=served_last).contains(&segment.index))
+                    .map(|segment| segment.bytes)
+                    .sum();
+            }
             for segment in segments.segs.iter_mut().filter(|segment| {
                 segment.visibility.is_advertised() && segment.index < served_first
             }) {
@@ -1745,6 +1767,7 @@ impl Session {
             }
         }
         clock.deferred_since = None;
+        clock.has_published = true;
         clock.served = Some(ServedPlaylistSnapshot {
             raw: Arc::from(served_raw),
             producer_attempt,
@@ -1780,6 +1803,18 @@ impl Session {
         let carried_surplus_ms = clock.carried_surplus_ms;
         drop(clock);
         self.control.request_flow();
+        if let (Some(publication), Some(context)) =
+            (first_publication, self.retirement_context.as_ref())
+        {
+            crate::telemetry::emit(
+                Arc::clone(&context.store),
+                crate::transcode::rolling_first_publication_event(
+                    session_id,
+                    self.file_id,
+                    publication,
+                ),
+            );
+        }
         tracing::debug!(
             target: "plurxd::transcode",
             session = %session_log_id(session_id),
