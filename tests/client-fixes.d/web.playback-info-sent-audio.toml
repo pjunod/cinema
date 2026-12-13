@@ -1,0 +1,11 @@
+# A sent description that copied a companion stream drew the source track
+# as the sent audio. Without sent audio the panel now falls back to the
+# start response's delivery for the playing track, then the loaded
+# rendition, and never to the source.
+[[fixes]]
+id = "web.playback-info-sent-audio"
+commits = ["d9e5fd08d635d8630d74227fa3c47457be72947a"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = "function playbackInfoDeliveredAudio(p,sentAudio){"
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "the Overview audio line and the strip never present the source track as what is sent"

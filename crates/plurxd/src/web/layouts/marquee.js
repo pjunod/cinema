@@ -301,7 +301,11 @@ function marqueePlayerFacts(){
   let pills="";
   try{pills=playerFactBadges();}catch(e){pills="";}
   const html=`${badge}${pills?`<span class="vbadges">${pills}</span>`:""}`;
-  if(row.innerHTML!==html)row.innerHTML=html;
+  if(row.innerHTML===html)return;
+  // The badge is rebuilt when its words change; a viewer on it stays on it.
+  const focused=document.activeElement instanceof HTMLElement&&document.activeElement.classList.contains("mq-method")&&row.contains(document.activeElement);
+  row.innerHTML=html;
+  if(focused)/** @type {HTMLElement|null} */(row.querySelector(".mq-method"))?.focus({preventScroll:true});
 }
 function marqueeOpenPlaybackInfo(){
   if(typeof PI_PLAYER==="undefined")return;

@@ -32,8 +32,9 @@ function playbackInfo(extra = {}) {
   vm.runInContext(`${stats.slice(0, end)}
     this.api={STATS_ROWS,PLAYBACK_INFO_PAGES,playbackInfoModel,playbackInfoSentStream,playbackInfoComparison,
       playbackInfoPanelHtml,playbackInfoStripHtml,playbackInfoReport,playbackInfoStoredMode,playbackInfoOpeningPage,
-      playbackInfoModeFor,playbackInfoRemember,playbackInfoForm,playbackInfoMethod,playbackInfoState,playbackInfoJob};`, context);
-  return { ...context.api, store };
+      playbackInfoModeFor,playbackInfoRemember,playbackInfoForm,playbackInfoMethod,playbackInfoState,playbackInfoJob,
+      createPlaybackInfoView,playbackInfoRefresh,playbackInfoReposition,playbackInfoGo};`, context);
+  return { ...context.api, store, context };
 }
 
 const pi = playbackInfo();
@@ -183,8 +184,12 @@ const hlsSent = (over = {}) => ({
   ...over,
 });
 
+// Every leaf of the video section sampled, as a producer that measures them.
+const sampledVideo = (raw) => ({ ...raw, video: Object.fromEntries(Object.entries(raw.video)
+  .map(([key, leaf]) => [key, { ...leaf, basis: "sampled" }])) });
+
 test("sent_stream is bound to its session and discarded whole on any mismatch", () => {
-  const bound = pi.playbackInfoSentStream(hlsSent(), { kind: "hls", id: "s-1", audioIndex: 1 });
+  const bound = pi.playbackInfoSentStream(sampledVideo(hlsSent()), { kind: "hls", id: "s-1", audioIndex: 1 });
   assert.equal(bound.video.width, 1920);
   assert.equal(bound.basis, "sampled");
   for (const [why, raw, binding] of [
@@ -195,6 +200,17 @@ test("sent_stream is bound to its session and discarded whole on any mismatch", 
     ["no packaging", { ...hlsSent(), packaging: null }, { kind: "hls", id: "s-1" }],
     ["no binding", hlsSent(), null],
   ]) assert.equal(pi.playbackInfoSentStream(raw, binding), null, why);
+});
+
+test("a column says Sent only when every one of its readings was sampled", () => {
+  // The fixture samples only the video bitrate: one leaf does not make the
+  // whole column a measurement (design §1 rule 3).
+  const mixed = pi.playbackInfoSentStream(hlsSent(), { kind: "hls", id: "s-1", audioIndex: 1 });
+  assert.equal(mixed.basis, "planned");
+  assert.equal(mixed.audioBasis, "planned");
+  const table = pi.playbackInfoComparison("T", { resolution: "3840×2160" }, mixed).picture;
+  deepEqual(table.columns, ["Source", "Planned"]);
+  assert.equal(pi.playbackInfoSentStream(sampledVideo(hlsSent()), { kind: "hls", id: "s-1", audioIndex: 1 }).basis, "sampled");
 });
 
 test("a description of another soundtrack drops only its audio", () => {
@@ -231,7 +247,7 @@ test("without a description the Sent column is absent: a player value never stan
   assert.equal(model.topics.find((t) => t.id === "picture").change, null);
   // With the description: Source beside Sent, the change marked by an arrow
   // and the changed colour, and a provenance line saying which column it is.
-  const sent = pi.playbackInfoSentStream(hlsSent(), { kind: "hls", id: "s-1", audioIndex: 1 });
+  const sent = pi.playbackInfoSentStream(sampledVideo(hlsSent()), { kind: "hls", id: "s-1", audioIndex: 1 });
   const withSent = pi.playbackInfoModel({ kind: "T", methodKind: "T", state: "playing", values, source, sent });
   const pair = withSent.pages.find((p) => p.id === "picture").groups[0].comparison;
   deepEqual(pair.columns, ["Source", "Sent"]);
@@ -290,7 +306,7 @@ test("status is a glyph and a word, and every glyph is hidden from screen reader
 
 // ---- Live TV: the shipped readings producer against a stubbed page ----
 function liveReadings({ signal, state = "active", sent = true, seekable = true }) {
-  const start = liveTvPage.indexOf("const LIVE_TV_INFO_STARTED=");
+  const start = liveTvPage.indexOf("function liveTvPercent(");
   const end = liveTvPage.indexOf("// Full presentation docks the panel");
   const video = { videoWidth: 1920, videoHeight: 1080, readyState: 4, currentTime: 100, paused: false, ended: false,
     error: null, currentSrc: "blob:live", seekable: seekable ? { length: 1, end: () => 104.25 } : { length: 0 },
@@ -430,4 +446,289 @@ test("failed health polls age the last sample without claiming completion and cl
   ctx.api = async () => { p.mediaAttachment = {}; throw Error("retired"); };
   await ctx.pollSessionHealth(true);
   check(false);
+});
+
+// ---- the player's readings, executed against a stubbed attachment ----
+function playerReadings(p, video, { telemetry = {}, now = 10000 } = {}) {
+  const top = stats.indexOf("\n}\n", stats.indexOf("\nfunction playbackInfoWire(")) + 3;
+  const from = stats.indexOf("const PI_STALE_MS="), to = stats.indexOf("// ---- the player's panel and strip ----");
+  assert.ok(from > top && to > from);
+  const ctx = vm.createContext({
+    esc: (value) => String(value ?? ""), localStorage: { getItem: () => null, setItem() {} }, console,
+    PLAYER: p, document: { getElementById: (id) => (id === "video" ? video : null) },
+    playbackOwnsAttachedMedia: () => !!video, statsStreamFormat: () => null,
+    playbackStatsTelemetry: () => ({ ...telemetry }), PLAYBACK_SURFACE: { surface: null },
+    PlaybackPolicy: { surfaceEntersFailedRouting: () => false }, performance: { now: () => now },
+    hdrLabel: (h) => h, langName: (code) => code,
+  });
+  vm.runInContext(`${stats.slice(0, top)}\n${stats.slice(from, to)}\nthis.read=playbackInfoPlayerReadings;`, ctx);
+  return ctx.read();
+}
+const availability = (readings) => pi.playbackInfoModel(readings).pages.find((page) => page.id === "diagnostics")
+  .groups.find((group) => group.title === "Data availability").rows.map((row) => [row.label, row.value]);
+
+test("a seek before the first frame does not leave the header at Starting", () => {
+  // reportTtff skips a seek attempt, so ttffMs stays unset for the session;
+  // the picture moving is what says playback started.
+  const p = { method: "transcode", sessionId: "s-1", ttffMs: null, playStartedAt: null, presentationAdvancedAt: 9000,
+    source: {}, reasons: [] };
+  const video = { readyState: 4, currentTime: 312, paused: false, ended: false };
+  const readings = playerReadings(p, video);
+  assert.equal(readings.state, "playing");
+  assert.notEqual(readings.reason, "Waiting for the first video frame.");
+  assert.equal(pi.playbackInfoModel(readings).state.word, "Playing");
+  assert.ok(availability(readings).some(([label, value]) => label === "Started in" && /seek came before the first frame/.test(value)));
+  // Before any picture it is still starting, and nothing claims a start time.
+  const cold = playerReadings({ ...p, presentationAdvancedAt: null }, { readyState: 1, currentTime: 0, paused: false, ended: false });
+  assert.equal(cold.state, "starting");
+  assert.ok(!availability(cold).some(([label]) => label === "Started in"));
+});
+
+test("the Overview audio line and the strip never present the source track as what is sent", () => {
+  // A TrueHD 7.1 file transcoded to AAC stereo. Without sent audio in the
+  // description, the start response's delivery for the playing track comes
+  // next, then the rendition the player loaded; otherwise there is no reading.
+  const play = (extra) => {
+    const p = { method: "transcode", sessionId: "s-1", ttffMs: 700, presentationAdvancedAt: 9000, source: {}, reasons: [],
+      audio: [{ index: 1, codec: "truehd", channels: 8, language: "eng" }, { index: 2, codec: "ac3", channels: 6, language: "fra" }],
+      curAudio: 0, ...extra };
+    const readings = playerReadings(p, { readyState: 4, currentTime: 60, paused: false, ended: false });
+    const model = pi.playbackInfoModel(readings);
+    return { line: model.topics.find((topic) => topic.id === "audio").line,
+      strip: (model.strip.find((item) => item.id === "audio") || {}).text ?? null };
+  };
+  const encode = { action: { kind: "encode", codec: "aac", channels: 2, bitrate_kbps: 160, sample_rate: 48000 }, reason: "client cannot decode TrueHD" };
+  const tracks = [{ attrs: { "STABLE-RENDITION-ID": "r-eng", CHANNELS: "2" }, audioCodec: "mp4a.40.2" },
+    { attrs: { "STABLE-RENDITION-ID": "r-fra", CHANNELS: "6" }, audioCodec: "ac-3" }];
+  const never = (got, label) => {
+    assert.doesNotMatch(String(got.line), /TrueHD|7\.1/, `${label}: Overview`);
+    assert.doesNotMatch(String(got.strip), /TrueHD|7\.1/, `${label}: strip`);
+  };
+
+  // Older server or before the first status: no description, no start delivery.
+  const bare = play({});
+  never(bare, "no description");
+  assert.equal(bare.strip, null, "no reading, so no strip item");
+  assert.equal(bare.line, "eng");
+
+  // The start response's delivery, for the track it was started for.
+  const started = play({ deliveredAudio: encode, deliveredAudioFor: { session: "s-1", track: 1 } });
+  assert.equal(started.line, "eng · AAC 2.0");
+  assert.equal(started.strip, "AAC 2.0");
+  // ...and not for another session's start.
+  never(play({ deliveredAudio: encode, deliveredAudioFor: { session: "s-0", track: 1 } }), "another session");
+
+  // The rolling arm with no sent_stream: the rendition the player loaded.
+  const rolling = play({ hls: { audioTracks: tracks, audioTrack: 0, levels: [] }, selectedAudioRendition: "r-eng" });
+  assert.equal(rolling.strip, "AAC 2.0");
+  // A muxed level declares the codec only.
+  assert.equal(play({ hls: { audioTracks: [], levels: [{ audioCodec: "mp4a.40.2" }], currentLevel: 0 } }).strip, "AAC");
+
+  // A split session after a soundtrack switch: the start delivery describes
+  // the first track and the description drops audio for another index, so
+  // the loaded rendition of the new track is what is drawn.
+  const switched = play({ curAudio: 1, deliveredAudio: encode, deliveredAudioFor: { session: "s-1", track: 1 },
+    hls: { audioTracks: tracks, audioTrack: 1, levels: [] }, selectedAudioRendition: "r-fra",
+    health: { sent_stream: { session_id: "s-1", packaging: { value: "hls", basis: "sampled" },
+      audio: { index: { value: 1, basis: "sampled" }, action: { value: "encode", basis: "sampled" },
+        codec: { value: "aac", basis: "sampled" }, channels: { value: 2, basis: "sampled" } } } } });
+  assert.equal(switched.strip, "AC-3 5.1");
+  assert.doesNotMatch(String(switched.line), /AAC/, "the first track's delivery is not the new track's");
+
+  // A copy of a companion stream draws the companion, not the source codec.
+  const companion = pi.playbackInfoComparison("R", { audio: { codec: "TrueHD", channels: "7.1" } },
+    { packaging: "hls", video: null, audio: { action: "copy", codec: "ac3", channels: 6 }, basis: "sampled", audioBasis: "sampled" });
+  assert.equal(companion.sentAudio, "AC-3 5.1");
+});
+
+test("direct play lists the network readings it cannot measure", () => {
+  const readings = playerReadings({ method: "direct_play", fileId: 7, ttffMs: 800, source: {} },
+    { readyState: 4, currentTime: 5, paused: false, ended: false }, { telemetry: { started_in: "0.8 s" } });
+  const rows = availability(readings);
+  assert.ok(rows.some(([label, value]) => label === "Observed download rate" && /single-file stream/.test(value)), JSON.stringify(rows));
+  assert.ok(rows.some(([label, value]) => label === "Stream rate" && /single-file stream/.test(value)));
+  assert.ok(!rows.some(([label]) => label === "Started in"), "measured, so drawn rather than listed");
+});
+
+test("an HLS description is bound to the family rendition the player is on", () => {
+  const key = "a".repeat(64), other = "b".repeat(64);
+  const hls = (rendition) => ({ currentLevel: 0, levels: [{ uri: `/api/v1/hls/s-1/video/${rendition}/index.m3u8?t=x` }] });
+  const p = { method: "transcode", sessionId: "s-1", ttffMs: 500, source: { width: 3840, height: 2160 }, reasons: [],
+    health: { id: "s-1", sent_stream: { ...hlsSent(), rendition: key } }, hls: hls(key) };
+  const video = { readyState: 4, currentTime: 5, paused: false, ended: false };
+  assert.equal(playerReadings(p, video).sent.video.width, 1920);
+  assert.equal(playerReadings({ ...p, hls: hls(other) }, video).sent, null, "another rung's description is not drawn");
+  assert.equal(playerReadings({ ...p, hls: { currentLevel: 0, levels: [{ uri: "/api/v1/hls/s-1/video.m3u8" }] } }, video).sent.video.width,
+    1920, "a single-rendition playlist names no rendition, so the session binds it");
+});
+
+// pollSessionHealth and the kind, executed together over a scripted server.
+function healthHarness(p) {
+  const ctx = vm.createContext({
+    PLAYER: p, api: async () => { throw Error("unset"); }, performance: { now: () => 0 },
+    playbackOwnsAttachedMedia: () => true, observeDiagnosticPlayback() {},
+    playbackFileContextForPlayer: () => ({ source_ref: { kind: "local" } }),
+    statsStreamFormat: () => null, playerToneMapping: () => false,
+    playbackSurfaceGeneration: () => 1, updateStats() {}, raisePlaybackSurface() {},
+    PI_PLAYER: { open: true }, playbackInfoStripOn: () => false, playbackWaitSurfaceLive: () => false,
+  });
+  for (const [start, end] of [
+    ["const PI_STALE_MS=", "function playbackInfoServerJob("],
+    ["async function pollSessionHealth(", "setInterval(()=>{ pollSessionHealth()"],
+  ]) vm.runInContext(stats.slice(stats.indexOf(start), stats.indexOf(end)), ctx);
+  return ctx;
+}
+
+test("a transcode that finishes while it plays is not re-labelled as a cached one", async () => {
+  const p = { sessionId: "s-1", vod: true, method: "transcode", mediaAttachment: {} };
+  const ctx = healthHarness(p);
+  ctx.api = async () => ({ id: "s-1", producer_state: "running", admitted: true });
+  await ctx.pollSessionHealth(true);
+  assert.equal(ctx.playbackInfoPlayerKind(p, null, null), "T");
+  ctx.api = async () => ({ id: "s-1", producer_state: "complete", admitted: true });
+  await ctx.pollSessionHealth(true);
+  assert.equal(ctx.playbackInfoPlayerKind(p, null, null), "T", "finished mid-film: still this transcode (design §2.7)");
+  // A session whose first answer is already complete plays a finished conversion.
+  p.sessionId = "s-2";
+  await ctx.pollSessionHealth(true);
+  assert.equal(ctx.playbackInfoPlayerKind(p, null, null), "C");
+  ctx.api = async () => ({ id: "s-2", producer_state: "running", admitted: true });
+  await ctx.pollSessionHealth(true);
+  assert.equal(ctx.playbackInfoPlayerKind(p, null, null), "C", "decided once for the session");
+});
+
+test("a re-opened session or remux never draws the previous producer's sample", () => {
+  const web = path.resolve(__dirname, "../../crates/plurxd/src/web");
+  const shippedFn = (file, name) => {
+    const text = fs.readFileSync(path.join(web, file), "utf8");
+    const at = text.indexOf(`function ${name}(`);
+    assert.ok(at >= 0, `${file}::${name}`);
+    return text.slice(at, text.indexOf("\n}\n", at) + 3);
+  };
+  const old = Object.freeze({ id: "s-1", producer_state: "running", recent_speed: 3.2, server_ready_seconds: 40 });
+  const p = { sessionId: "s-1", streamId: null, vod: true, health: old, healthObservedAt: 5, healthPollFailed: () => true };
+  const noop = () => {};
+  const ctx = vm.createContext({
+    PLAYER: p, clearEffectiveProcessing: noop, stopPlaybackControl: noop, playbackEnhancementFromWire: () => null,
+    attachHls: noop, startPlaybackControl: noop, effectiveHdrProcessing: () => null, renderPlayerInfo: noop,
+    markPlaybackControlSeekExecuted: noop, qualityCatalogSelectionKey: () => null,
+    newStreamId: () => "pb-2", playbackFileQueryFromLegacy: () => ({}), CAPS_Q: "",
+    playbackFileUrl: (_c, name, q) => `${name}?${new URLSearchParams(q)}`, tok: (url) => url,
+  });
+  vm.runInContext(`${shippedFn("player/directed-change.js", "attachSession")}\n${shippedFn("player/session.js", "remuxUrl")}
+    this.attach=attachSession;this.remux=remuxUrl;`, ctx);
+  // The live-recovery arm and every HLS reopen pass through attachSession.
+  ctx.attach({}, p, { session_id: "s-2", playlist_url: "/hls/s-2/master.m3u8", vod: true }, 0);
+  assert.equal(p.sessionId, "s-2");
+  assert.equal(p.health, null);
+  assert.equal(p.healthObservedAt, null);
+  assert.equal(p.healthPollFailed, undefined);
+  assert.equal(p.deliveredAudioFor, null, "no delivery reported, nothing bound");
+  // A start delivery is bound to the session and the track it was started for.
+  Object.assign(p, { audio: [{ index: 1 }, { index: 2 }], curAudio: 1 });
+  ctx.attach({}, p, { session_id: "s-3", playlist_url: "/hls/s-3/master.m3u8", vod: true,
+    delivered_audio: { action: { kind: "encode", codec: "aac", channels: 2 }, reason: "" } }, 0);
+  assert.deepEqual({ ...p.deliveredAudioFor }, { session: "s-3", track: 2 });
+  // A progressive seek or audio switch mints a new remux.
+  Object.assign(p, { health: old, healthObservedAt: 5 });
+  ctx.remux({}, 1, 30);
+  assert.equal(p.streamId, "pb-2");
+  assert.equal(p.health, null);
+  assert.equal(p.healthObservedAt, null);
+});
+
+// ---- the view controller over stand-in elements ----
+function element() {
+  const classes = new Set(), attributes = new Map();
+  return { hidden: false, tagName: "DIV", children: [], innerHTML: "", morphs: 0,
+    classList: { add: (...c) => c.forEach((x) => classes.add(x)), remove: (...c) => c.forEach((x) => classes.delete(x)),
+      contains: (c) => classes.has(c), toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)) },
+    setAttribute: (k, v) => attributes.set(k, String(v)), getAttribute: (k) => attributes.get(k) ?? null,
+    getBoundingClientRect: () => ({ width: 1440, height: 810 }), contains: () => false, querySelector: () => null };
+}
+function controller(extra = {}) {
+  return playbackInfo({ setInterval: () => 1, clearInterval() {}, window: { innerWidth: 1440, innerHeight: 810 },
+    document: { activeElement: null, createElement: () => element() }, ...extra });
+}
+
+test("the strip never keeps old content when the readings go away", () => {
+  const view = controller();
+  const strip = element(), live = { readings: { kind: "D", methodKind: "D", state: "playing", values: { method: "Direct Play" } } };
+  const v = view.createPlaybackInfoView({ persist: false, panel: () => null, strip: () => strip, container: () => null,
+    opener: () => null, readings: () => live.readings });
+  // Pinned and drawn; then the session ends and there is nothing to read.
+  v.pinned = true;
+  live.readings = null;
+  view.playbackInfoRefresh(v);
+  assert.equal(strip.hidden, true, "the pinned strip is hidden, not left drawn");
+  assert.equal(v.pinned, false);
+});
+
+test("geometry moving refits the panel and rebuilds it only when the form changes", () => {
+  const box = { width: 1440, height: 810 };
+  const view = controller();
+  const panel = element(), container = element();
+  container.getBoundingClientRect = () => box;
+  let reads = 0, morphs = 0;
+  view.context.playbackInfoMorph = () => { morphs++; };
+  const v = view.createPlaybackInfoView({ persist: false, panel: () => panel, strip: null, container: () => container,
+    opener: () => null, readings: () => { reads++; return { kind: "D", methodKind: "D", state: "playing", values: {} }; } });
+  v.open = true; v.form = "dock"; panel.classList.add("pi-dock");
+  for (let i = 0; i < 20; i++) view.playbackInfoReposition(v);
+  assert.equal(reads, 0, "a scroll does not rebuild the model");
+  assert.equal(panel.getAttribute("aria-modal"), "false");
+  box.width = 1200;
+  view.playbackInfoReposition(v);
+  assert.equal(v.form, "side");
+  assert.equal(reads, 1, "a new form is drawn once");
+  assert.equal(morphs, 1);
+  assert.equal(panel.getAttribute("aria-modal"), "true", "the sheet covers the controls and is modal");
+});
+
+test("browsing the panel over a pinned strip keeps the stored mode Compact", () => {
+  const view = controller();
+  view.store.set("plurx_stats_mode", "mini");
+  const v = view.createPlaybackInfoView({ persist: true, panel: () => null, strip: null, container: () => null, opener: () => null,
+    readings: () => null });
+  v.model = { tabs: ["overview", "picture", "diagnostics"] };
+  v.readings = () => ({ kind: "D", methodKind: "D", state: "playing", values: { decode_resolution: "1280×720" } });
+  v.pinned = true;
+  view.playbackInfoGo(v, "picture");
+  assert.equal(view.store.get("plurx_stats_mode"), "mini");
+  assert.equal(view.store.get("plurx_stats_topic"), "picture");
+  v.pinned = false;
+  view.playbackInfoGo(v, "diagnostics");
+  assert.equal(view.store.get("plurx_stats_mode"), "debug");
+});
+
+test("Live TV counts Starting from the tune press and lists what it does not measure", () => {
+  const start = liveTvPage.indexOf("function liveTvPercent(");
+  const end = liveTvPage.indexOf("// Full presentation docks the panel");
+  const read = (tune, video, serial = 4) => {
+    const host = playbackInfo();
+    const context = vm.createContext({ console, playbackInfoSentStream: host.playbackInfoSentStream, playbackInfoMethod: host.playbackInfoMethod,
+      playbackInfoJob: host.playbackInfoJob, PlurxLiveTv, document: { getElementById: () => video },
+      LIVE_TV_LEASE: { current: { session_id: "live-9" } }, LIVE_TV: { status: { state: "active" }, selected: "c1", serial, tune, hls: null },
+      liveTvChannelById: () => null, liveTvNowSeconds: () => 0, liveTvSourceProgrammeEnd: () => null, bufferRunway: () => 0,
+      liveTvCaptionTracks: () => [], liveTvCaptionTrackLabel: () => "", fmtMbps: String, liveTvProgramme: () => ({ now: null }),
+      langName: String, performance: { now: () => 7600 } });
+    const helpers = ["piName", "piChannels"].map((name) => {
+      const at = stats.indexOf(`\nfunction ${name}(`); return stats.slice(at, stats.indexOf("\n}\n", at) + 3); }).join("\n");
+    const tables = ["PI_VIDEO_CODEC", "PI_AUDIO_CODEC"].map((name) =>
+      stats.slice(stats.indexOf(`\nconst ${name}=`), stats.indexOf(";\n", stats.indexOf(`\nconst ${name}=`)) + 2)).join("\n");
+    vm.runInContext(`${tables}\n${helpers}\nfunction liveTvHasAttachedMedia(){return true;}\n${liveTvPage.slice(start, end)}\nthis.read=liveTvPlaybackInfoReadings;`, context);
+    return context.read();
+  };
+  const tuning = { readyState: 0, currentTime: 0, paused: false, ended: false, error: null, seekable: { length: 0 } };
+  const starting = read({ serial: 4, at: 1000, startedIn: null }, tuning);
+  assert.equal(starting.state, "starting");
+  assert.equal(pi.playbackInfoModel(starting).state.word, "Starting · 6 s", "six seconds since the press, not since the panel opened");
+  assert.equal(pi.playbackInfoModel(read(null, tuning)).state.word, "Starting", "a resumed session has no press to count from");
+  const playing = { ...tuning, readyState: 4, currentTime: 30 };
+  const timed = read({ serial: 4, at: 1000, startedIn: 2400 }, playing);
+  assert.equal(timed.values.started_in, "2.4 s");
+  const rows = availability(timed);
+  assert.ok(rows.some(([label, value]) => label === "Buffering interruptions" && /does not count/.test(value)), JSON.stringify(rows));
+  assert.ok(!rows.some(([label]) => label === "Started in"));
+  assert.ok(availability(read(null, playing)).some(([label, value]) => label === "Started in" && /resumed/.test(value)));
 });

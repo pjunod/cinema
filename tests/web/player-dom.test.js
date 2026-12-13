@@ -381,13 +381,13 @@ function mediaSessionHarness(navigatorStub, { state = "transport", autoNext = tr
       "function nudge(d){log.push(d);}",
       "function autoNextOn(){return world.autoNext;}",
       "function playNextEpisode(){log.push('next');}",
-      shipped("playerInputSurface"), shipped("watchRouteInput"), shipped("playerWantsPlayback"),
+      shipped("playerInputSurface"), shipped("playerPanelOutcome"), shipped("watchRouteInput"), shipped("playerWantsPlayback"),
       shipped("setPlayerMediaAction"), shipped("playerMediaPlayPause"), shipped("playerMediaSkip"),
       shipped("playerNextTrackOffered"), shipped("syncPlayerNextTrack"),
       shipped("installPlayerMediaSession"), shipped("clearPlayerMediaSession"),
       "return {installPlayerMediaSession, clearPlayerMediaSession, syncPlayerNextTrack};",
     ].join("\n"),
-  )(navigatorStub, { getElementById: () => video }, PlaybackPolicy, PLAYER, world, log);
+  )(navigatorStub, { getElementById: (id) => (id === "statsov" ? null : video) }, PlaybackPolicy, PLAYER, world, log);
   return { run, log, world, video, PLAYER };
 }
 function recordingNavigator({ refuse = [] } = {}) {
