@@ -22,18 +22,21 @@ impl Fixture {
                     .id,
             );
         }
-        let [eligible, queued, running, waiting, boundary] = owners.try_into().unwrap();
+        let [eligible, queued, running, waiting, boundary] =
+            owners.try_into().expect("five fixture owners");
         let old = CUTOFF - 2;
         let newer = CUTOFF - 1;
         let job_old = NOW - 2;
         let job_oldest = NOW - 3;
         let future = NOW + 1;
+        // Insert the equal-expiry tail in reverse so rowid order cannot
+        // select the expected boundary rows by accident.
         let seed = format!(
             "WITH RECURSIVE sequence(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM sequence WHERE n<201)
              INSERT INTO library_channel_subject_jobs
                  (id,owner_user_id,identity,state,payload,available_ms,updated_ms,expires_ms,claim_expires_ms)
              SELECT printf('expired-%03d',n),{eligible},printf('expired-%03d',n),'complete','{{}}',0,0,
-                    CASE WHEN n<200 THEN {job_old} ELSE {NOW} END,{NOW} FROM sequence;
+                    CASE WHEN n<199 THEN {job_old} ELSE {NOW} END,{NOW} FROM sequence ORDER BY n DESC;
              INSERT INTO library_channel_subject_jobs
                  (id,owner_user_id,identity,state,payload,available_ms,updated_ms,expires_ms,claim_expires_ms)
              VALUES ('expired-000',{queued},'expired-000','complete','{{}}',0,0,{job_oldest},0),
@@ -47,7 +50,7 @@ impl Fixture {
              INSERT INTO library_channel_subject_decisions
                  (owner_user_id,subject_digest,item_id,metadata_digest,classifier_profile,payload,last_used_ms)
              SELECT {eligible},'subject',n,'metadata','profile','{{}}',
-                    CASE WHEN n<200 THEN {old} ELSE {newer} END FROM sequence;
+                    CASE WHEN n<200 THEN {old} ELSE {newer} END FROM sequence ORDER BY n DESC;
              INSERT INTO library_channel_subject_decisions
                  (owner_user_id,subject_digest,item_id,metadata_digest,classifier_profile,payload,last_used_ms)
              VALUES ({queued},'subject',600,'metadata','profile','{{}}',{old}),
@@ -94,18 +97,18 @@ fn snapshot(path: &std::path::Path, mark: &str) -> Option<Snapshot> {
     }
     let jobs = transaction
         .prepare("SELECT id FROM library_channel_subject_jobs ORDER BY id")
-        .unwrap()
+        .expect("prepare retained job read")
         .query_map([], |row| row.get(0))
-        .unwrap()
+        .expect("read retained jobs")
         .collect::<Result<_, _>>()
-        .unwrap();
+        .expect("decode retained job IDs");
     let decisions = transaction
         .prepare("SELECT owner_user_id,item_id FROM library_channel_subject_decisions ORDER BY 1,2")
-        .unwrap()
+        .expect("prepare retained decision read")
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap()
+        .expect("read retained decisions")
         .collect::<Result<_, _>>()
-        .unwrap();
+        .expect("decode retained decision keys");
     Some(Snapshot { jobs, decisions })
 }
 
@@ -115,14 +118,14 @@ async fn assert_prune_batches(store: &dyn Store, paths: &[PathBuf], fixture: &Fi
             store
                 .subject_write(JobWrite::Prune { now: NOW })
                 .await
-                .unwrap(),
+                .expect("prune channel-subject retention batch"),
             batch < 2
         );
         let mark = batch.to_string();
         store
             .put_setting("test.subject-prune", &mark)
             .await
-            .unwrap();
+            .expect("write replicated marker after prune");
         let mut jobs = vec![
             "active-queued",
             "active-queued-duplicate",
