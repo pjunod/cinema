@@ -629,21 +629,41 @@ async fn prepare_fragment_index_on_voter(
     item_id: i64,
     file_id: i64,
 ) {
-    let request = client
-        .post(format!("{base}/api/v1/files/{file_id}/analysis"))
-        .bearer_auth(token)
-        .json(&json!({"components":["fragment_index"]}))
-        .send()
-        .await
-        .expect("request analysis on the playback voter");
-    let status = request.status();
-    assert_eq!(
-        status,
-        StatusCode::ACCEPTED,
-        "fragment-index request on the playback voter returned {status}: {}\n{}",
-        request.text().await.unwrap_or_default(),
-        daemon.diagnostics(),
-    );
+    // The serving gate can refuse this setup request before it creates an
+    // analysis job. Wait for the voter to regain authority and keep every
+    // other rejection fatal.
+    let setup_deadline = Instant::now() + Duration::from_secs(30);
+    let retry_delay = Duration::from_secs(1);
+    let request = loop {
+        daemon.assert_running("requesting an index on the playback voter");
+        let response = client
+            .post(format!("{base}/api/v1/files/{file_id}/analysis"))
+            .bearer_auth(token)
+            .json(&json!({"components":["fragment_index"]}))
+            .timeout(setup_deadline.saturating_duration_since(Instant::now()))
+            .send()
+            .await
+            .expect("request analysis on the playback voter");
+        let status = response.status();
+        if status == StatusCode::ACCEPTED {
+            break response;
+        }
+        let gate_retry = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .is_some_and(|value| value == "1");
+        let body = response.text().await.expect("read analysis refusal");
+        let fenced = status == StatusCode::SERVICE_UNAVAILABLE
+            && gate_retry
+            && serde_json::from_str::<Value>(&body)
+                .is_ok_and(|error| error["code"] == "serving_fenced");
+        assert!(
+            fenced && setup_deadline.saturating_duration_since(Instant::now()) > retry_delay,
+            "fragment-index request on the playback voter returned {status}: {body}\n{}",
+            daemon.diagnostics(),
+        );
+        tokio::time::sleep(retry_delay).await;
+    };
     let request = request
         .json::<Value>()
         .await
