@@ -273,7 +273,7 @@ function fullOpenHarness() {
     shippedSource("seekTo"), shippedSource("switchAudio"), shippedSource("splitAudioTrackFor"),shippedSource("requestSplitAudio"),shippedSource("splitAudioSwitched"),shippedSource("splitAudioRefused"), shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),shippedSource("renderPlaybackVtt"),shippedSource("burnSub"),
     shippedSource("offsetLabel"), shippedSource("setSync"),
     shippedSource("playerWantsPlayback"), transportTelemetrySources(),shippedSource("resumeQualityBoundary"),shippedSource("togglePlay"),
-    shippedSource("playerInputSurface"), shippedSource("watchRouteInput"),
+    shippedSource("playerInputSurface"), shippedSource("playerPanelOutcome"), shippedSource("watchRouteInput"),
     shippedSource("setPlayerMediaAction"), shippedSource("playerMediaPlayPause"), shippedSource("playerMediaSkip"),
     shippedSource("playerNextTrackOffered"), shippedSource("syncPlayerNextTrack"),
     shippedSource("installPlayerMediaSession"), shippedSource("clearPlayerMediaSession"),

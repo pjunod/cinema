@@ -351,6 +351,9 @@ function liveTvSetMode(mode){
   host.hidden=false;
   if(mode==="slot") liveTvTrackSlot();
   liveTvPaint();
+  // Fullscreen, the page slot and the dock each hold the panel differently;
+  // an open panel follows the picture or it is left outside it, unseen.
+  updateLiveTvStats();
 }
 // Leaving the route no longer tears the stream down: it moves the picture into
 // a dock. Stopping stays explicit — the stop button here, on the overlay, or
@@ -639,7 +642,10 @@ function liveTvStatsOpener(){
 function liveTvStatsMount(){
   const panel=document.getElementById("live-tv-stats"); if(!panel) return;
   const parent=liveTvStatsParent();
+  // Moving a node drops its focus; the viewer keeps their place in the panel.
+  const focused=panel.contains(document.activeElement)?/** @type {HTMLElement} */(document.activeElement):null;
   if(panel.parentElement!==parent) parent.append(panel);
+  if(focused&&focused.isConnected&&document.activeElement!==focused) focused.focus({preventScroll:true});
   panel.classList.toggle("pi-fixed",parent===document.body);
 }
 const PI_LIVE=createPlaybackInfoView({
@@ -1247,6 +1253,7 @@ function wireLiveTvStatsKeys(panel){
     if(event.key==="Escape"||event.key==="BrowserBack"||event.key==="GoBack"){
       event.preventDefault(); event.stopPropagation(); playbackInfoClose(PI_LIVE); return;
     }
+    // A sheet keeps Tab inside; Tab walks out of the docked panel.
     if(event.key==="Tab"){ piCycleTab(panel,event); event.stopPropagation(); return; }
     const step=event.key==="ArrowDown"||event.key==="ArrowRight"?1:event.key==="ArrowUp"||event.key==="ArrowLeft"?-1:0;
     if(step){
@@ -1261,7 +1268,12 @@ function wireLiveTvStatsKeys(panel){
   });
 }
 function liveTvKeydown(event){
-  if(document.getElementById("live-tv-stats")) return;
+  // Keys inside the panel are its own. A sheet covers the controls and keeps
+  // them; beside a docked panel the hotkeys and arrows work, and Escape
+  // closes the panel before it leaves the picture.
+  const stats=document.getElementById("live-tv-stats");
+  if(stats&&(stats.getAttribute("aria-modal")==="true"||stats.contains(/** @type {Node} */(event.target)))) return;
+  if(stats&&event.key==="Escape"&&PI_LIVE.open){ event.preventDefault(); playbackInfoClose(PI_LIVE); return; }
   const state=liveTvInputState();
   if(state===null) return;
   LIVE_TV.controlsInput="keyboard";

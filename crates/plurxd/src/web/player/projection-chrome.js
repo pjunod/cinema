@@ -105,11 +105,25 @@ function playerInputState(){
   if(onSeek&&playerSeekPending()) return "scrub";
   const menu=document.getElementById("pmenu");
   if(menu&&menu.classList.contains("on")) return "menu";
+  // `info` is focus inside the panel (contract §1). A sheet covers the
+  // controls and is modal; the docked panel is not, so with focus on the
+  // transport beside it the arrows seek as they would without it.
   const so=document.getElementById("statsov");
-  if(so&&so.classList.contains("on")) return "info";
+  if(so&&so.classList.contains("on")&&(so.getAttribute("aria-modal")==="true"||so.contains(document.activeElement))) return "info";
   if(onSeek) return "timeline";
   if(p&&p.classList.contains("idle")) return "hidden";
   return "transport";
+}
+// What an open docked panel still owns while focus is outside it: Back
+// closes playback info before it leaves the player (§2.2, scrub → menu →
+// info), and the chrome does not hide beside it (hide_after_ms). Null when
+// the routing table answers alone.
+function playerPanelOutcome(state,input){
+  const so=document.getElementById("statsov");
+  if(!so||!so.classList.contains("on")||!["hidden","transport","timeline"].includes(state)) return null;
+  if(input==="back") return "close_info";
+  if(input==="idle") return "ignore";
+  return null;
 }
 // ---- title info panel -----------------------------------------------------
 // What you're watching, sat above the transport: title (series + SxEyy for an

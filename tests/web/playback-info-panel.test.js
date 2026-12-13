@@ -32,8 +32,9 @@ function playbackInfo(extra = {}) {
   vm.runInContext(`${stats.slice(0, end)}
     this.api={STATS_ROWS,PLAYBACK_INFO_PAGES,playbackInfoModel,playbackInfoSentStream,playbackInfoComparison,
       playbackInfoPanelHtml,playbackInfoStripHtml,playbackInfoReport,playbackInfoStoredMode,playbackInfoOpeningPage,
-      playbackInfoModeFor,playbackInfoRemember,playbackInfoForm,playbackInfoMethod,playbackInfoState,playbackInfoJob};`, context);
-  return { ...context.api, store };
+      playbackInfoModeFor,playbackInfoRemember,playbackInfoForm,playbackInfoMethod,playbackInfoState,playbackInfoJob,
+      createPlaybackInfoView,playbackInfoRefresh,playbackInfoReposition,playbackInfoGo};`, context);
+  return { ...context.api, store, context };
 }
 
 const pi = playbackInfo();
@@ -571,6 +572,70 @@ test("a re-opened session or remux never draws the previous producer's sample", 
   assert.equal(p.streamId, "pb-2");
   assert.equal(p.health, null);
   assert.equal(p.healthObservedAt, null);
+});
+
+// ---- the view controller over stand-in elements ----
+function element() {
+  const classes = new Set(), attributes = new Map();
+  return { hidden: false, tagName: "DIV", children: [], innerHTML: "", morphs: 0,
+    classList: { add: (...c) => c.forEach((x) => classes.add(x)), remove: (...c) => c.forEach((x) => classes.delete(x)),
+      contains: (c) => classes.has(c), toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)) },
+    setAttribute: (k, v) => attributes.set(k, String(v)), getAttribute: (k) => attributes.get(k) ?? null,
+    getBoundingClientRect: () => ({ width: 1440, height: 810 }), contains: () => false, querySelector: () => null };
+}
+function controller(extra = {}) {
+  return playbackInfo({ setInterval: () => 1, clearInterval() {}, window: { innerWidth: 1440, innerHeight: 810 },
+    document: { activeElement: null, createElement: () => element() }, ...extra });
+}
+
+test("the strip never keeps old content when the readings go away", () => {
+  const view = controller();
+  const strip = element(), live = { readings: { kind: "D", methodKind: "D", state: "playing", values: { method: "Direct Play" } } };
+  const v = view.createPlaybackInfoView({ persist: false, panel: () => null, strip: () => strip, container: () => null,
+    opener: () => null, readings: () => live.readings });
+  // Pinned and drawn; then the session ends and there is nothing to read.
+  v.pinned = true;
+  live.readings = null;
+  view.playbackInfoRefresh(v);
+  assert.equal(strip.hidden, true, "the pinned strip is hidden, not left drawn");
+  assert.equal(v.pinned, false);
+});
+
+test("geometry moving refits the panel and rebuilds it only when the form changes", () => {
+  const box = { width: 1440, height: 810 };
+  const view = controller();
+  const panel = element(), container = element();
+  container.getBoundingClientRect = () => box;
+  let reads = 0, morphs = 0;
+  view.context.playbackInfoMorph = () => { morphs++; };
+  const v = view.createPlaybackInfoView({ persist: false, panel: () => panel, strip: null, container: () => container,
+    opener: () => null, readings: () => { reads++; return { kind: "D", methodKind: "D", state: "playing", values: {} }; } });
+  v.open = true; v.form = "dock"; panel.classList.add("pi-dock");
+  for (let i = 0; i < 20; i++) view.playbackInfoReposition(v);
+  assert.equal(reads, 0, "a scroll does not rebuild the model");
+  assert.equal(panel.getAttribute("aria-modal"), "false");
+  box.width = 1200;
+  view.playbackInfoReposition(v);
+  assert.equal(v.form, "side");
+  assert.equal(reads, 1, "a new form is drawn once");
+  assert.equal(morphs, 1);
+  assert.equal(panel.getAttribute("aria-modal"), "true", "the sheet covers the controls and is modal");
+});
+
+test("browsing the panel over a pinned strip keeps the stored mode Compact", () => {
+  const view = controller();
+  view.store.set("plurx_stats_mode", "mini");
+  const v = view.createPlaybackInfoView({ persist: true, panel: () => null, strip: null, container: () => null, opener: () => null,
+    readings: () => null });
+  v.model = { tabs: ["overview", "picture", "diagnostics"] };
+  v.readings = () => ({ kind: "D", methodKind: "D", state: "playing", values: { decode_resolution: "1280×720" } });
+  v.pinned = true;
+  view.playbackInfoGo(v, "picture");
+  assert.equal(view.store.get("plurx_stats_mode"), "mini");
+  assert.equal(view.store.get("plurx_stats_topic"), "picture");
+  v.pinned = false;
+  view.playbackInfoGo(v, "diagnostics");
+  assert.equal(view.store.get("plurx_stats_mode"), "debug");
 });
 
 test("Live TV counts Starting from the tune press and lists what it does not measure", () => {

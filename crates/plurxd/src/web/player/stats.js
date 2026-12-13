@@ -528,7 +528,10 @@ function piTabbables(root){
   return piFocusables(root).filter(node=>node.tabIndex>=0);
 }
 // Tab and Shift+Tab cycle inside an open panel and never walk out of it.
+// A sheet covers the player's controls and is modal, so Tab cycles inside it;
+// the docked panel sits beside the picture and Tab walks out of it.
 function piCycleTab(root,event){
+  if(root.getAttribute("aria-modal")!=="true") return;
   const items=piTabbables(root);
   if(!items.length) return;
   const at=items.indexOf(document.activeElement),step=event.shiftKey?-1:1;
@@ -576,7 +579,7 @@ function playbackInfoModeFor(page){
 }
 function playbackInfoRemember(mode,topic){
   try{
-    localStorage.setItem("plurx_stats_mode",mode);
+    if(mode) localStorage.setItem("plurx_stats_mode",mode);
     if(topic) localStorage.setItem("plurx_stats_topic",topic);
   }catch(e){}
 }
@@ -593,7 +596,11 @@ function createPlaybackInfoView(options){
 }
 function playbackInfoRefresh(view){
   const readings=view.readings();
-  if(!readings){ if(view.open||view.pinned) playbackInfoClose(view,{restore:view.open,unpin:true}); return; }
+  if(!readings){
+    if(view.open||view.pinned) playbackInfoClose(view,{restore:view.open,unpin:true});
+    const strip=view.strip&&view.strip(); if(strip) strip.hidden=true;
+    return;
+  }
   const model=playbackInfoModel(readings);
   view.model=model;
   if(view.open){
@@ -602,7 +609,8 @@ function playbackInfoRefresh(view){
     if(panel){
       playbackInfoLayout(view);
       playbackInfoMorph(panel,playbackInfoPanelHtml(model,view.page,view.form,
-        {idPrefix:view.idPrefix,pin:view.strip!=null,copyLabel:view.copied?"Copied":"Copy report"}));
+        {idPrefix:view.idPrefix,pin:view.strip!=null,
+          copyLabel:view.copied==="failed"?"Couldn't copy: the browser refused":view.copied?"Copied":"Copy report"}));
     }
   }
   const strip=view.strip&&view.strip();
@@ -623,9 +631,18 @@ function playbackInfoLayout(view){
     panel.classList.remove("pi-dock","pi-side","pi-bottom");
     panel.classList.add(`pi-${form}`);
   }
+  panel.setAttribute("aria-modal",form==="dock"?"false":"true");
   // Docking refits the picture's box and nothing else: the player element,
   // its measured size and the stream stay as they are.
   if(container) container.classList.toggle("pi-docked",view.open&&form==="dock");
+}
+// Geometry moved (a scroll, a resize): refit the form and rebuild only when
+// the form itself changed, since the tab row belongs to the docked form.
+function playbackInfoReposition(view){
+  if(!view.open) return;
+  const before=view.form;
+  playbackInfoLayout(view);
+  if(view.form!==before) playbackInfoRefresh(view);
 }
 function playbackInfoTick(view){
   clearInterval(view.timer); view.timer=null;
@@ -667,7 +684,9 @@ function playbackInfoClose(view,{restore=true,unpin=false}={}){
 function playbackInfoGo(view,page,group){
   if(!view.model||!view.model.tabs.includes(page)) return;
   view.page=page;
-  if(view.persist) playbackInfoRemember(playbackInfoModeFor(page),PI_TOPICS.includes(page)?page:null);
+  // While the strip is pinned the stored mode stays "mini": browsing the
+  // panel remembers the topic, not a mode the pin contradicts.
+  if(view.persist) playbackInfoRemember(view.pinned?null:playbackInfoModeFor(page),PI_TOPICS.includes(page)?page:null);
   playbackInfoRefresh(view);
   const panel=view.panel(),body=panel&&panel.querySelector(".pi-body");
   if(body) body.scrollTop=0;
@@ -709,11 +728,15 @@ function playbackInfoExpand(view){
 }
 async function playbackInfoCopy(view){
   if(!view.model) return;
-  try{ await navigator.clipboard.writeText(playbackInfoReport(view.model)); view.copied=true; }
-  catch(e){ view.copied=false; }
+  // The clipboard exists only on a secure origin; a refusal is said, not hidden.
+  try{
+    if(!navigator.clipboard||typeof navigator.clipboard.writeText!=="function") throw new Error("no clipboard");
+    await navigator.clipboard.writeText(playbackInfoReport(view.model)); view.copied=true;
+  }
+  catch(e){ view.copied="failed"; }
   playbackInfoRefresh(view);
   clearTimeout(view.copyTimer);
-  view.copyTimer=setTimeout(()=>{ view.copied=false; playbackInfoRefresh(view); },2000);
+  view.copyTimer=setTimeout(()=>{ view.copied=false; playbackInfoRefresh(view); },view.copied==="failed"?4000:2000);
 }
 // One delegated listener per element: tabs, topic rows and header actions.
 function playbackInfoWire(view,panel,strip){

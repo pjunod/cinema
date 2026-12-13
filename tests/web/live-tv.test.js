@@ -185,7 +185,7 @@ async function main() {
     // The readings vanish with the session, and a refresh without readings
     // closes the panel rather than drawing empty tuner fields.
     assert.match(shipped("liveTvPlaybackInfoReadings"),/^function liveTvPlaybackInfoReadings\(\)\{\n  if\(!liveTvHasAttachedMedia\(\)\) return null;/);
-    assert.match(shell,/function playbackInfoRefresh\(view\)\{\n  const readings=view\.readings\(\);\n  if\(!readings\)\{ if\(view\.open\|\|view\.pinned\) playbackInfoClose\(/);
+    assert.match(shell,/function playbackInfoRefresh\(view\)\{\n  const readings=view\.readings\(\);\n  if\(!readings\)\{\n    if\(view\.open\|\|view\.pinned\) playbackInfoClose\(/);
   });
 
   await test("picture facts keep broadcast, planned frame and browser display distinct", () => {
