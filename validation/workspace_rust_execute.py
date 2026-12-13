@@ -56,8 +56,11 @@ def exact_selection(universe, retained):
 
 
 def compiled_targets():
+    # The Linux compiler needs more stack for the daemon test binary. Only
+    # the build subprocess uses this stack; the runner inherits the test setting.
     result = subprocess.run(['cargo','test',*WORKSPACE,'--no-fail-fast','--no-run','--message-format=json'],
-                            cwd=ROOT, stdout=subprocess.PIPE, check=True, text=True)
+                            cwd=ROOT, stdout=subprocess.PIPE, check=True, text=True,
+                            env={**os.environ, 'RUST_MIN_STACK': '16777216'})
     metadata = json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps',
                           '--format-version','1'], cwd=ROOT))
     packages = {p['id']:Path(p['manifest_path']).parent for p in metadata['packages']}

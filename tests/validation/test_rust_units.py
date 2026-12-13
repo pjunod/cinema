@@ -1344,6 +1344,13 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertIn("--profile ci", listing)
         self.assertIn("--run-ignored all", listing)
 
+    def test_archive_uses_the_larger_stack_only_for_compilation(self):
+        archive = self.workflow.split("      - name: Build the due crates' tests into one nextest archive\n", 1)[1]
+        archive = archive.split("      - name:", 1)[0]
+        self.assertIn('  RUST_MIN_STACK: "8388608"', self.workflow)
+        self.assertIn("RUST_MIN_STACK=16777216 cargo nextest archive", archive)
+        self.assertEqual(self.workflow.count("RUST_MIN_STACK=16777216"), 1)
+
     def test_unit_selection_is_independent_of_the_compile_surface_scope(self):
         lane = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
         unit_job = lane.split("\n  rust_units:\n", 1)[1].split("\n  web_compile:", 1)[0]

@@ -205,7 +205,7 @@ jobs:
           filter="$(python3 -m validation.rust_units archive-filter)"
           echo "archive filterset: $filter"
           started="$(date +%s)"
-          cargo nextest archive --locked --workspace --exclude plurx-cluster-check --features plurxd/cluster \
+          RUST_MIN_STACK=16777216 cargo nextest archive --locked --workspace --exclude plurx-cluster-check --features plurxd/cluster \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           ls -l target/rust-units/archive.tar.zst
           # Each build measures the rule that sized it (scripts/ci-cargo-jobs). The line is
