@@ -153,6 +153,8 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # second step fails the job on a runner that is not its route's. On both routes the archive
 # command, its filter and the image are unchanged; the build step also prints its time and
 # peak memory. No select, shard, verdict or merge-base step changes.
+# rust-units.yml re-reviewed for #2509: request two days for the shard archive
+# so Forgejo retains it for one full day. Test execution and verdict are unchanged.
 # main-fast-lane.yml re-reviewed for #2298: the preflight's `make history-check` step
 # and its comments leave the job (paperwork, scripts/land and main's landing check run the
 # audit now); every compile and test command, image and resource bound is unchanged.
