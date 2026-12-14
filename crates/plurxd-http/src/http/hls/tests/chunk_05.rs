@@ -1016,7 +1016,7 @@ fn the_shared_media_read_is_128_kib_and_the_delivery_proof_stays_4_kib() {
         "/../plurxd-media-core/src/media_sessions.rs"
     ));
     let definition = source
-        .split_once("pub(crate) const MEDIA_BODY_ACK_GRANULARITY: usize =")
+        .split_once("pub const MEDIA_BODY_ACK_GRANULARITY: usize =")
         .and_then(|(_, rest)| rest.split_once(';'))
         .map(|(value, _)| value.trim())
         .expect("MEDIA_BODY_ACK_GRANULARITY is defined in media_sessions.rs");

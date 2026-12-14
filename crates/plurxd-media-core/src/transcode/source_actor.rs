@@ -1903,7 +1903,7 @@ impl SourceViewerActor {
         // Couple delivery liveness to current Source authority; the response
         // token is checked again immediately before its Local VOD touch.
         let renewal = self.0.gate.renew_with(&self.0.assignment, &proof);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let renewal =
             plurx_core::store::HiqliteAuthStore::validation_scope_resource_renewal(renewal);
         let route = renewal.await?;
