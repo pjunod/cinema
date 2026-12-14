@@ -77,6 +77,9 @@ struct Failure {
     permanent: bool,
     /// Curator's `Retry-After`, in seconds, on a 408 or 429.
     retry_after: Option<Duration>,
+    /// A 408 or 429: Curator is up and asked for time. It does not count
+    /// toward the attempt limit.
+    busy: bool,
 }
 
 impl Failure {
@@ -85,6 +88,7 @@ impl Failure {
             message: message.into(),
             permanent,
             retry_after: None,
+            busy: false,
         }
     }
 }
@@ -375,8 +379,9 @@ impl WatchedNotifier {
             Some(Failure {
                 message: msg,
                 permanent,
+                busy,
                 ..
-            }) if permanent || exhausted => {
+            }) if permanent || (exhausted && !busy) => {
                 entry.status = "failed".to_owned();
                 entry.last_error = msg.clone();
                 entry.next_at = 0;
@@ -567,6 +572,7 @@ async fn post(url: &str, key: &str, payload: &str) -> Result<(), Failure> {
         message: format!("monarr returned {status}"),
         permanent: status.is_client_error() && !busy,
         retry_after: busy.then(|| retry_after(resp.headers())).flatten(),
+        busy,
     })
 }
 
@@ -932,12 +938,14 @@ mod tests {
             consent(&store).await;
             let notifier = WatchedNotifier::new(Arc::clone(&store));
             store.enqueue_watched("{}").await.expect("enqueue");
-            let entry = store
+            let mut entry = store
                 .due_watched(1)
                 .await
                 .expect("claim")
                 .pop()
                 .expect("row");
+            // Past the attempt limit: a busy answer does not count toward it.
+            entry.attempts = BACKOFF.len() as i64;
             notifier
                 .attempt(entry, &serve_retry_after(status, seconds).await, "key")
                 .await;

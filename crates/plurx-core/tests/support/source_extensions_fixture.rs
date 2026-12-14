@@ -1415,7 +1415,8 @@ pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
 }
 
 /// Remove the v161 watch signals (binge phase 1): four triggers, three outbox
-/// indexes, the empty per-(user, show) counter and eight additive columns.
+/// indexes, the empty per-(user, show) counter, the object-set marker and
+/// eight additive columns.
 /// The columns' values are derived markers and outbox bookkeeping; a counter
 /// row would be Curator ordering state, so the counter must be empty.
 pub(super) fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
@@ -1438,6 +1439,7 @@ pub(super) fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
          DROP INDEX watched_outbox_seq; \
          DROP INDEX watched_outbox_done; \
          DROP TABLE watched_seq; \
+         DROP TABLE watch_signal_schema; \
          ALTER TABLE watch_state DROP COLUMN signal_phase; \
          ALTER TABLE watch_state DROP COLUMN signal_watched; \
          ALTER TABLE watch_state DROP COLUMN signal_source; \

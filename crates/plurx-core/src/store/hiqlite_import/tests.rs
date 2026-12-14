@@ -589,6 +589,8 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // 131 with the per-(user, show) watch signal counter (SQLite v161).
     assert_eq!(names.len(), 131, "review every imported durable table");
     assert!(names.contains(&"watched_seq"));
+    // The watch-signal object-set marker is installed by the target itself.
+    assert!(!names.contains(&"watch_signal_schema"));
     assert!(names.contains(&"subtitle_translation_stored_tracks"));
     assert!(!names.contains(&"subtitle_translation_source_bindings"));
     assert!(!names.contains(&"subtitle_translation_read_leases"));

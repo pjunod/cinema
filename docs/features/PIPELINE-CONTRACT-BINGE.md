@@ -56,13 +56,19 @@ nothing. `unwatched` comes only from a manual unmark.
 - **Delivery.** Consent is checked again at delivery. A row queued while
   "Send watch state to Curator" was on is marked failed, not sent, once it is
   off. A 408 or 429 is retried after its `Retry-After` in seconds (at most
-  10 minutes). Other 4xx answers are terminal. Rule 2 is the `plan_show`
+  10 minutes) and does not count toward the attempt limit. Other 4xx answers
+  are terminal. Rule 2 is the `plan_show`
   column and its retry rule. Nothing sets the column until phase 2 reads
   `plan_shows`. Curator's `200 {"matched":true,"applied":false}` counts as
   delivered.
 - **Housekeeping.** Deleting a user deletes that user's pending rows and
   counters. Delivered and failed rows are deleted 30 days after they
   settled.
+- **Upgrades.** The triggers, indexes and counter are versioned as one set
+  (`watch_signal_schema`). A node replaces only an older set, so in a rolling
+  upgrade or rollback an older node leaves a newer set alone. A future
+  rebuild or copy of `watch_state` must write `signal_source` as `NULL`, as
+  imports do, or the insert trigger treats the copied row as a new watch.
 
 ## What cinema sends
 

@@ -78,8 +78,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Apply-path indexes check their shape and marker: two more.
     // The terminal history sweep checks its shape and marker: two more.
     // Command family dispatch checks its committed shape and marker: two more.
-    // Watch signals (binge phase 1) check their columns and objects: two more.
-    ("hiqlite.rs", 115),
+    // Watch signals (binge phase 1) check their columns, objects and object-set
+    // version: three more.
+    ("hiqlite.rs", 116),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.

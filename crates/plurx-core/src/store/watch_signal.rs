@@ -51,6 +51,13 @@
 //! backup's newer events. Both terms are values in the database, so every
 //! voter computes the same number.
 //!
+//! **Versioned objects.** The triggers, indexes and counter are one set with
+//! a version in `watch_signal_schema`. The replicated install replaces only
+//! an older set, so an older node restarting during a rolling upgrade or a
+//! rollback leaves a newer set alone. A rebuild or copy of `watch_state`
+//! must write `signal_source` as `NULL`, as the import does, or the insert
+//! trigger takes the copied row for a new watch.
+//!
 //! **Housekeeping.** Deleting a user deletes that user's pending outbox rows
 //! and counters (`users.id` can be reused). A delivered or failed row is
 //! deleted 30 days after it settled, by the settle of a later row.
@@ -418,11 +425,46 @@ pub(crate) const COLUMN_PRESENT_SQL: &str = "SELECT 'watch_state.' || name AS na
      UNION ALL SELECT 'watched_outbox.' || name AS name FROM pragma_table_info('watched_outbox') \
      WHERE name IN ('event', 'user_ref', 'show_ref', 'seq', 'plan_show')";
 
-/// The installed text of every object in [`OBJECTS`], by name.
+/// The version of the object set below: the trigger bodies, indexes and
+/// counter as one unit. A release that changes any of them raises it (and,
+/// for SQLite, ships a migration that installs the new set).
+pub(crate) const OBJECT_SET_VERSION: i64 = 1;
+macro_rules! object_set_version {
+    () => {
+        "1"
+    };
+}
+
+macro_rules! marker_table {
+    () => {
+        "CREATE TABLE IF NOT EXISTS watch_signal_schema (\
+         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL) STRICT"
+    };
+}
+macro_rules! marker_set {
+    () => {
+        concat!(
+            "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, ",
+            object_set_version!(),
+            ") ON CONFLICT(singleton) DO UPDATE SET version = excluded.version"
+        )
+    };
+}
+
+/// The installed object-set version, as `count` (read only when the marker
+/// table exists).
+pub(crate) const VERSION_SQL: &str =
+    "SELECT version AS count FROM watch_signal_schema WHERE singleton = 1";
+
+/// The installed text of every object in [`OBJECTS`] and of the version
+/// marker, by name.
 pub(crate) const SHAPE_SQL: &str = "SELECT name, sql FROM sqlite_master WHERE name IN \
      ('watched_seq', 'watched_outbox_head', 'watched_outbox_seq', 'watched_outbox_done', \
       'watch_signal_insert', 'watch_signal_update', 'watch_signal_user_delete', \
-      'watched_outbox_purge')";
+      'watched_outbox_purge', 'watch_signal_schema')";
+
+/// The version marker's table name in [`SHAPE_SQL`].
+pub(crate) const MARKER_NAME: &str = "watch_signal_schema";
 
 /// The objects, in install order, after the columns, each with its name and
 /// kind. Each statement is idempotent.
@@ -453,14 +495,28 @@ fn canonical(sql: &str) -> String {
 }
 
 /// What brings the installed objects to [`OBJECTS`], given `(name, sql)` for
-/// those present: a missing one is created, and an index or trigger whose
-/// text differs is dropped and created again in the same transaction, so a
-/// later release can change a trigger body (the fragment-publication
-/// precedent). The counter table holds state and is never replaced; a table
-/// of another shape is refused.
+/// those present and the installed object-set version (`0` without a
+/// marker), or `None` when a newer release installed a newer set.
+///
+/// - Installed version lower than [`OBJECT_SET_VERSION`]: a missing object is
+///   created, and an index or trigger whose text differs is dropped and
+///   created again in the same transaction (the fragment-publication
+///   precedent), then the marker is raised.
+/// - The same version: only a missing object is created.
+/// - Higher: nothing. In a rolling upgrade or a rollback an older node that
+///   restarts must not reinstall its older bodies over the newer ones for the
+///   whole cluster, so it leaves them alone and keeps running.
+///
+/// The counter table holds state and is never replaced; a table of another
+/// shape is refused.
 pub(crate) fn object_plan(
     present: &[(String, String)],
-) -> Result<Vec<String>, crate::error::StoreError> {
+    installed_version: i64,
+) -> Result<Option<Vec<String>>, crate::error::StoreError> {
+    if installed_version > OBJECT_SET_VERSION {
+        return Ok(None);
+    }
+    let replace = installed_version < OBJECT_SET_VERSION;
     let mut plan = Vec::new();
     for (name, kind, sql) in OBJECTS {
         match present.iter().find(|(found, _)| found == name) {
@@ -470,14 +526,21 @@ pub(crate) fn object_plan(
                     "watch signal table {name} has an unexpected shape"
                 )));
             }
-            Some(_) => {
+            Some(_) if replace => {
                 plan.push(format!("DROP {kind} {name}"));
                 plan.push(sql.to_owned());
             }
+            Some(_) => {}
             None => plan.push(sql.to_owned()),
         }
     }
-    Ok(plan)
+    if !present.iter().any(|(found, _)| found == MARKER_NAME) {
+        plan.push(marker_table!().to_owned());
+    }
+    if replace {
+        plan.push(marker_set!().to_owned());
+    }
+    Ok(Some(plan))
 }
 
 /// Run once, in the transaction that adds the marker columns: what each
@@ -511,6 +574,10 @@ pub(crate) const SQLITE_MIGRATION: &str = concat!(
     user_delete_trigger!(),
     ";\n",
     purge_trigger!(),
+    ";\n",
+    marker_table!(),
+    ";\n",
+    marker_set!(),
     ";\n",
 );
 
@@ -613,42 +680,67 @@ mod tests {
             .expect("shape")
     }
 
-    /// A trigger body from an older release is replaced, a missing object is
-    /// created, and the current migration's own text is recognised as
-    /// current, so the replicated install changes nothing on a current tree.
+    fn version(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row(super::VERSION_SQL, [], |row| row.get(0))
+            .expect("object-set version")
+    }
+
+    /// The current migration's own text is recognised as current. A newer
+    /// installed set is left alone by this (older) binary, whatever its
+    /// bodies say. An older set has a stale body replaced and a missing
+    /// object created, and its marker raised.
     #[test]
-    fn an_older_trigger_body_is_dropped_and_created_again() {
+    fn only_an_older_object_set_is_replaced() {
         let conn = rusqlite::Connection::open_in_memory().expect("catalogue");
         crate::store::sqlite::SqliteStore::migrate(&conn).expect("current schema");
-        assert!(
-            super::object_plan(&installed(&conn))
-                .expect("plan")
-                .is_empty(),
+        assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
+        assert_eq!(
+            super::object_plan(&installed(&conn), version(&conn)).expect("plan"),
+            Some(vec![]),
             "the migrated objects are the current ones"
         );
 
-        conn.execute_batch(
-            "DROP TRIGGER watch_signal_update;
+        let other_body = "DROP TRIGGER watch_signal_update;
              CREATE TRIGGER watch_signal_update AFTER UPDATE OF signal_source ON watch_state
-             WHEN NEW.signal_source IS NOT NULL BEGIN SELECT 1; END;
-             DROP INDEX watched_outbox_done;",
+             WHEN NEW.signal_source IS NOT NULL BEGIN SELECT 1; END;";
+        // A newer release's set: an older binary restarting changes nothing.
+        conn.execute_batch(other_body).expect("newer body");
+        conn.execute_batch(&format!(
+            "UPDATE watch_signal_schema SET version = {}",
+            super::OBJECT_SET_VERSION + 1
+        ))
+        .expect("newer set");
+        assert_eq!(
+            super::object_plan(&installed(&conn), version(&conn)).expect("newer plan"),
+            None,
+            "an older binary reinstalled its bodies over a newer set"
+        );
+
+        // An older release's set: this binary replaces it.
+        conn.execute_batch(
+            "DROP INDEX watched_outbox_done; UPDATE watch_signal_schema SET version = 0;",
         )
-        .expect("older release");
-        let plan = super::object_plan(&installed(&conn)).expect("upgrade plan");
+        .expect("older set");
+        let plan = super::object_plan(&installed(&conn), version(&conn))
+            .expect("upgrade plan")
+            .expect("older sets are replaced");
         assert_eq!(
             plan,
             vec![
                 super::OBJECTS[3].2.to_owned(),
                 "DROP TRIGGER watch_signal_update".to_owned(),
                 super::OBJECTS[5].2.to_owned(),
+                marker_set!().to_owned(),
             ]
         );
         for statement in &plan {
             conn.execute_batch(statement).expect("apply upgrade");
         }
-        assert!(super::object_plan(&installed(&conn))
-            .expect("settled")
-            .is_empty());
+        assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
+        assert_eq!(
+            super::object_plan(&installed(&conn), version(&conn)).expect("settled"),
+            Some(vec![])
+        );
         let body: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE name = 'watch_signal_update'",
@@ -658,8 +750,28 @@ mod tests {
             .expect("replaced trigger");
         assert!(body.contains("watched_outbox"), "{body}");
 
+        // A tree with no marker at all (a fresh replicated install) gets the
+        // whole set and the marker.
+        conn.execute_batch("DROP TABLE watch_signal_schema;")
+            .expect("no marker");
+        let fresh = super::object_plan(&installed(&conn), 0)
+            .expect("fresh plan")
+            .expect("unversioned sets are replaced");
+        assert_eq!(
+            fresh,
+            vec![marker_table!().to_owned(), marker_set!().to_owned()]
+        );
+
         conn.execute_batch("DROP TABLE watched_seq; CREATE TABLE watched_seq (x INTEGER);")
             .expect("foreign counter");
-        assert!(super::object_plan(&installed(&conn)).is_err());
+        assert!(super::object_plan(&installed(&conn), 0).is_err());
+    }
+
+    #[test]
+    fn the_object_set_version_literal_matches_the_constant() {
+        assert_eq!(
+            object_set_version!().parse::<i64>().expect("literal"),
+            super::OBJECT_SET_VERSION
+        );
     }
 }

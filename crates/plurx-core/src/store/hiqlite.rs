@@ -6187,6 +6187,8 @@ impl HiqliteAuthStore {
         &self,
         admission: SchemaMigrationAdmission<'_>,
     ) -> Result<(), StoreError> {
+        /// A node that keeps meeting a newer set says so once.
+        static NEWER_WATCH_SIGNALS_LOGGED: AtomicBool = AtomicBool::new(false);
         async fn present(store: &HiqliteAuthStore) -> Result<Vec<String>, StoreError> {
             Ok(store
                 .client()
@@ -6201,7 +6203,8 @@ impl HiqliteAuthStore {
                 .map(|row| row.name)
                 .collect())
         }
-        async fn object_plan(store: &HiqliteAuthStore) -> Result<Vec<String>, StoreError> {
+        /// `None` when a newer release installed a newer object set.
+        async fn object_plan(store: &HiqliteAuthStore) -> Result<Option<Vec<String>>, StoreError> {
             let shapes = store
                 .client()
                 // authority: the committed object text decides what is created or replaced.
@@ -6214,7 +6217,33 @@ impl HiqliteAuthStore {
                 .into_iter()
                 .map(|row| (row.name, row.sql))
                 .collect::<Vec<_>>();
-            super::watch_signal::object_plan(&shapes)
+            let version = if shapes
+                .iter()
+                .any(|(name, _)| name == super::watch_signal::MARKER_NAME)
+            {
+                store
+                    .client()
+                    // authority: the committed object-set version decides whether this binary may replace it.
+                    .query_consistent_map::<CountRow, _>(
+                        "watch_signal_schema_installed",
+                        super::watch_signal::VERSION_SQL,
+                        params!(),
+                    )
+                    .await?
+                    .first()
+                    .map_or(0, |row| row.count)
+            } else {
+                0
+            };
+            let plan = super::watch_signal::object_plan(&shapes, version)?;
+            if plan.is_none() && !NEWER_WATCH_SIGNALS_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    installed = version,
+                    supported = super::watch_signal::OBJECT_SET_VERSION,
+                    "a newer release installed the watch-signal triggers; leaving them as they are"
+                );
+            }
+            Ok(plan)
         }
         fn settle(
             result: Result<Vec<Result<usize, hiqlite::Error>>, StoreError>,
@@ -6232,7 +6261,7 @@ impl HiqliteAuthStore {
             .into_iter()
             .filter(|(table, column, _)| !columns.contains(&format!("{table}.{column}")))
             .collect::<Vec<_>>();
-        let plan = object_plan(self).await?;
+        let plan = object_plan(self).await?.unwrap_or_default();
         if missing.is_empty() && plan.is_empty() {
             return Ok(());
         }
@@ -6256,7 +6285,7 @@ impl HiqliteAuthStore {
             return result;
         }
         // Another node won the race for the columns; finish the objects.
-        let plan = object_plan(self).await?;
+        let plan = object_plan(self).await?.unwrap_or_default();
         if plan.is_empty() {
             return Ok(());
         }
