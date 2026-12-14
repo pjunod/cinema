@@ -48,6 +48,7 @@ impl WatchedOutboxStore for SqliteStore {
                         claim_until: row.get(6)?,
                         user_ref: row.get(7)?,
                         plan_show: row.get::<_, i64>(8)? != 0,
+                        created_at: row.get(9)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

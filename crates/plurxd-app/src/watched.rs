@@ -63,6 +63,11 @@ fn retry_delay(attempts: i64) -> Duration {
 /// The most a `Retry-After` from Curator can push a retry out.
 const RETRY_AFTER_CAP: Duration = Duration::from_secs(600);
 
+/// How long a normal row may keep meeting busy answers (408/429) once its
+/// attempts are spent, counted from when it was queued. A binge-plan row
+/// keeps trying.
+const BUSY_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// When to try a retryable failure again: the backoff step, or Curator's
 /// `Retry-After` when it asked for longer, capped at [`RETRY_AFTER_CAP`].
 fn retry_wait(attempts: i64, retry_after: Option<Duration>) -> Duration {
@@ -370,6 +375,10 @@ impl WatchedNotifier {
 
         entry.attempts += 1;
         let exhausted = !entry.plan_show && entry.attempts as usize > BACKOFF.len();
+        // Busy answers do not spend attempts, but a normal row does not wait
+        // on them for more than a day.
+        let busy_too_long =
+            exhausted && now().saturating_sub(entry.created_at) >= BUSY_LIMIT.as_secs() as i64;
         match err {
             None => {
                 entry.status = "ok".to_owned();
@@ -381,7 +390,7 @@ impl WatchedNotifier {
                 permanent,
                 busy,
                 ..
-            }) if permanent || (exhausted && !busy) => {
+            }) if permanent || (exhausted && (!busy || busy_too_long)) => {
                 entry.status = "failed".to_owned();
                 entry.last_error = msg.clone();
                 entry.next_at = 0;
@@ -975,6 +984,43 @@ mod tests {
         }
     }
 
+    /// Busy answers do not spend a normal row's attempts, but a day after it
+    /// was queued the next one fails it. A binge-plan row keeps waiting.
+    #[tokio::test]
+    async fn busy_answers_give_up_on_a_normal_row_after_a_day_but_not_on_a_plan_row() {
+        for (plan_show, age, failed) in [
+            (false, BUSY_LIMIT.as_secs() as i64 - 60, false),
+            (false, BUSY_LIMIT.as_secs() as i64, true),
+            (true, 30 * BUSY_LIMIT.as_secs() as i64, false),
+        ] {
+            let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+            consent(&store).await;
+            let notifier = WatchedNotifier::new(Arc::clone(&store));
+            store.enqueue_watched("{}").await.expect("enqueue");
+            let mut entry = store
+                .due_watched(1)
+                .await
+                .expect("claim")
+                .pop()
+                .expect("row");
+            entry.attempts = BACKOFF.len() as i64;
+            entry.plan_show = plan_show;
+            entry.created_at = now() - age;
+            notifier
+                .attempt(
+                    entry,
+                    &serve_retry_after(StatusCode::TOO_MANY_REQUESTS, "1").await,
+                    "key",
+                )
+                .await;
+            assert_eq!(
+                store.watched_outbox_counts().await.expect("counts"),
+                if failed { (0, 0, 1) } else { (1, 0, 0) },
+                "plan_show={plan_show}, queued {age}s ago"
+            );
+        }
+    }
+
     /// The consent covers sending: a row queued while "Send watch state to
     /// Curator" was on is not sent once it is turned off.
     #[tokio::test]
@@ -1273,6 +1319,7 @@ mod tests {
                     claim_until: 60,
                     user_ref: None,
                     plan_show: false,
+                    created_at: 0,
                 })
                 .collect())
         }

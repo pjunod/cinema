@@ -6265,10 +6265,15 @@ impl HiqliteAuthStore {
         if missing.is_empty() && plan.is_empty() {
             return Ok(());
         }
-        let mut statements: Vec<(Cow<'static, str>, hiqlite::Params)> = missing
-            .iter()
-            .map(|(_, _, sql)| (Cow::Borrowed(*sql), params!()))
-            .collect();
+        // The guard goes first: a newer set installed since the version was
+        // read fails the whole transaction, and the re-read below then finds
+        // it and leaves it alone.
+        let mut statements: Vec<(Cow<'static, str>, hiqlite::Params)> =
+            super::watch_signal::INSTALL_GUARD
+                .into_iter()
+                .chain(missing.iter().map(|(_, _, sql)| *sql))
+                .map(|sql| (Cow::Borrowed(sql), params!()))
+                .collect();
         if missing
             .iter()
             .any(|(_, column, _)| *column == "signal_phase")
@@ -6284,15 +6289,23 @@ impl HiqliteAuthStore {
         if result.is_ok() || present(self).await?.len() != super::watch_signal::COLUMNS.len() {
             return result;
         }
-        // Another node won the race for the columns; finish the objects.
+        // Another node won the race for the columns, or installed a newer
+        // set (the guard refused this plan; the re-read returns `None`, says
+        // so once and keeps running): finish the objects if any are left.
         let plan = object_plan(self).await?.unwrap_or_default();
         if plan.is_empty() {
             return Ok(());
         }
         admit_schema_migration(admission)?;
         settle(
-            self.schema_migration_transaction(plan.into_iter().map(|sql| (sql, params!())))
-                .await,
+            self.schema_migration_transaction(
+                super::watch_signal::INSTALL_GUARD
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain(plan)
+                    .map(|sql| (sql, params!())),
+            )
+            .await,
         )
     }
 

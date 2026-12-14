@@ -4921,6 +4921,9 @@ pub struct OutboxEntry {
     /// A row about a show with an open binge plan: a transport error or a
     /// 5xx never fails it (docs/features/PIPELINE-CONTRACT-BINGE.md).
     pub plan_show: bool,
+    /// When the row was queued (Unix seconds). A normal row that Curator
+    /// keeps answering busy is failed a day after this.
+    pub created_at: i64,
 }
 
 /// The outbox for watched notifications (master plan §11.1).

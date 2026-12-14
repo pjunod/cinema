@@ -857,6 +857,7 @@ struct OutboxRow {
     claim_until: i64,
     user_ref: Option<i64>,
     plan_show: bool,
+    created_at: i64,
 }
 
 impl From<&mut Row<'_>> for OutboxRow {
@@ -871,6 +872,7 @@ impl From<&mut Row<'_>> for OutboxRow {
             claim_until: row.get("claim_until"),
             user_ref: row.get("user_ref"),
             plan_show: row.get::<i64>("plan_show") != 0,
+            created_at: row.get("created_at"),
         }
     }
 }
@@ -887,6 +889,7 @@ impl From<OutboxRow> for OutboxEntry {
             claim_until: row.claim_until,
             user_ref: row.user_ref,
             plan_show: row.plan_show,
+            created_at: row.created_at,
         }
     }
 }

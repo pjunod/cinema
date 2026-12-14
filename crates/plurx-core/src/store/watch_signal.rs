@@ -446,10 +446,32 @@ macro_rules! marker_set {
         concat!(
             "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, ",
             object_set_version!(),
-            ") ON CONFLICT(singleton) DO UPDATE SET version = excluded.version"
+            ") ON CONFLICT(singleton) DO UPDATE SET version = excluded.version \
+             WHERE watch_signal_schema.version < excluded.version"
         )
     };
 }
+/// Fails, by the marker's own `CHECK (singleton = 1)`, when the stored
+/// version is higher than this binary's; otherwise leaves it as it is (and
+/// writes version 0 when there is no row yet, raised later in the same
+/// transaction).
+macro_rules! version_guard {
+    () => {
+        concat!(
+            "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 0) \
+             ON CONFLICT(singleton) DO UPDATE SET singleton = \
+             CASE WHEN watch_signal_schema.version > ",
+            object_set_version!(),
+            " THEN 0 ELSE 1 END"
+        )
+    };
+}
+
+/// The statements every install transaction starts with. The version read
+/// that chose the plan happened outside the transaction, so another node may
+/// have installed a newer set since; the guard then fails and the whole
+/// transaction rolls back, leaving the newer set and its marker alone.
+pub(crate) const INSTALL_GUARD: [&str; 2] = [marker_table!(), version_guard!()];
 
 /// The installed object-set version, as `count` (read only when the marker
 /// table exists).
@@ -507,6 +529,9 @@ fn canonical(sql: &str) -> String {
 ///   restarts must not reinstall its older bodies over the newer ones for the
 ///   whole cluster, so it leaves them alone and keeps running.
 ///
+/// A non-empty plan runs after [`INSTALL_GUARD`] in one transaction, which
+/// refuses it if a newer set was installed after the version was read.
+///
 /// The counter table holds state and is never replaced; a table of another
 /// shape is refused.
 pub(crate) fn object_plan(
@@ -533,9 +558,6 @@ pub(crate) fn object_plan(
             Some(_) => {}
             None => plan.push(sql.to_owned()),
         }
-    }
-    if !present.iter().any(|(found, _)| found == MARKER_NAME) {
-        plan.push(marker_table!().to_owned());
     }
     if replace {
         plan.push(marker_set!().to_owned());
@@ -601,7 +623,8 @@ pub(crate) const CLAIM_SQL: &str = concat!(
        WHERE o.status = 'pending' AND o.next_at <= $2 AND o.claim_until <= $2 AND ",
     head_of_line!(),
     " ORDER BY o.next_at, o.id LIMIT $3) \
-     RETURNING id, payload, attempts, last_error, status, next_at, claim_until, user_ref, plan_show"
+     RETURNING id, payload, attempts, last_error, status, next_at, claim_until, user_ref, plan_show, \
+     created_at"
 );
 
 /// The local hint, with the claim's own head-of-line rule: a row queued
@@ -680,6 +703,72 @@ mod tests {
             .expect("shape")
     }
 
+    /// One install transaction: the guard, then the plan.
+    fn apply(conn: &rusqlite::Connection, plan: &[String]) -> rusqlite::Result<()> {
+        let mut batch = String::from("BEGIN;\n");
+        for statement in super::INSTALL_GUARD
+            .iter()
+            .copied()
+            .chain(plan.iter().map(String::as_str))
+        {
+            batch.push_str(statement);
+            batch.push_str(";\n");
+        }
+        batch.push_str("COMMIT;");
+        conn.execute_batch(&batch).inspect_err(|_| {
+            let _ = conn.execute_batch("ROLLBACK;");
+        })
+    }
+
+    fn update_body(conn: &rusqlite::Connection) -> String {
+        conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'watch_signal_update'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("update trigger")
+    }
+
+    /// Two nodes read version 0 at startup; the newer one commits first. The
+    /// older one's plan, chosen at version 0, is refused whole: the newer
+    /// bodies and marker stay.
+    #[test]
+    fn a_plan_chosen_before_a_newer_install_is_refused_whole() {
+        let conn = rusqlite::Connection::open_in_memory().expect("catalogue");
+        crate::store::sqlite::SqliteStore::migrate(&conn).expect("current schema");
+        conn.execute_batch("UPDATE watch_signal_schema SET version = 0;")
+            .expect("older set");
+        let stale = super::object_plan(&installed(&conn), version(&conn))
+            .expect("plan")
+            .expect("older sets are replaced");
+
+        conn.execute_batch(&format!(
+            "DROP TRIGGER watch_signal_update;
+             CREATE TRIGGER watch_signal_update AFTER UPDATE OF signal_source ON watch_state
+             WHEN NEW.signal_source IS NOT NULL BEGIN SELECT 2; END;
+             DROP INDEX watched_outbox_done;
+             UPDATE watch_signal_schema SET version = {};",
+            super::OBJECT_SET_VERSION + 1
+        ))
+        .expect("the newer node commits first");
+        let newer = update_body(&conn);
+
+        let refused = apply(&conn, &stale).expect_err("a newer set was installed");
+        assert!(refused.to_string().contains("CHECK"), "{refused}");
+        assert_eq!(update_body(&conn), newer, "the newer body was replaced");
+        assert_eq!(version(&conn), super::OBJECT_SET_VERSION + 1);
+        assert!(
+            !installed(&conn)
+                .iter()
+                .any(|(name, _)| name == "watched_outbox_done"),
+            "part of the refused plan was applied"
+        );
+
+        // The marker never goes down, even without the guard.
+        conn.execute_batch(marker_set!()).expect("upsert");
+        assert_eq!(version(&conn), super::OBJECT_SET_VERSION + 1);
+    }
+
     fn version(conn: &rusqlite::Connection) -> i64 {
         conn.query_row(super::VERSION_SQL, [], |row| row.get(0))
             .expect("object-set version")
@@ -733,9 +822,7 @@ mod tests {
                 marker_set!().to_owned(),
             ]
         );
-        for statement in &plan {
-            conn.execute_batch(statement).expect("apply upgrade");
-        }
+        apply(&conn, &plan).expect("apply upgrade");
         assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
         assert_eq!(
             super::object_plan(&installed(&conn), version(&conn)).expect("settled"),
@@ -757,10 +844,9 @@ mod tests {
         let fresh = super::object_plan(&installed(&conn), 0)
             .expect("fresh plan")
             .expect("unversioned sets are replaced");
-        assert_eq!(
-            fresh,
-            vec![marker_table!().to_owned(), marker_set!().to_owned()]
-        );
+        assert_eq!(fresh, vec![marker_set!().to_owned()]);
+        apply(&conn, &fresh).expect("guard creates the marker");
+        assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
 
         conn.execute_batch("DROP TABLE watched_seq; CREATE TABLE watched_seq (x INTEGER);")
             .expect("foreign counter");
