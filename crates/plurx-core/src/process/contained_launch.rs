@@ -23,7 +23,9 @@ mod linux;
 mod pipes;
 mod sandbox;
 pub(super) use finite_profile::interpreter_path;
-pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile, FixedEngineCommand};
+pub(crate) use finite_profile::{
+    FiniteNativeAllowance, FiniteNativeCommand, FiniteNativeProfile, FixedEngineCommand,
+};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use finite_profile::{
     FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES,

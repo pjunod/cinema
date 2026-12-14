@@ -180,7 +180,11 @@ const BACKGROUND_DISPATCH_VERSION: i64 = 160;
 /// The private native v160 carried the identity table before published main
 /// took v160 for command dispatch.
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION: i64 = BACKGROUND_DISPATCH_VERSION;
-const NATIVE_AUTHORITY_VERSION: i64 = 161;
+const DVR_AIRING_INDEX_VERSION: i64 = 161;
+/// The private native v161 carried the identity table before published main
+/// took v161 for the DVR airing page index.
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION: i64 = DVR_AIRING_INDEX_VERSION;
+const NATIVE_AUTHORITY_VERSION: i64 = 162;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
@@ -205,6 +209,10 @@ const _: () = assert!(migration_is(
 const _: () = assert!(migration_is(
     BACKGROUND_DISPATCH_VERSION,
     super::background_job_dispatch::SCHEMA
+));
+const _: () = assert!(migration_is(
+    DVR_AIRING_INDEX_VERSION,
+    crate::dvr::DVR_RECORDING_AIRING_INDEX
 ));
 const _: () = assert!(migration_is(
     NATIVE_AUTHORITY_VERSION,
@@ -1494,7 +1502,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
     // v160: dispatch background commands to their own family tables.
     super::background_job_dispatch::SCHEMA,
-    // v161: database identity and generation bound by the native storage manifest.
+    // v161: seek the cursor in newest-airing DVR recording pages.
+    crate::dvr::DVR_RECORDING_AIRING_INDEX,
+    // v162: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
 ];
 
@@ -2095,6 +2105,23 @@ impl SqliteStore {
             && !super::background_job_dispatch::installed_sqlite(conn)?)
     }
 
+    /// The private native v161 put the identity table at the ordinal
+    /// published main later gave the DVR airing page index.
+    pub(super) fn is_native_preview_v161(conn: &Connection) -> Result<bool, StoreError> {
+        Ok(Self::native_authority_schema_exists(conn)?
+            && super::background_job_dispatch::installed_sqlite(conn)?
+            && !Self::dvr_airing_index_exists(conn)?)
+    }
+
+    fn dvr_airing_index_exists(conn: &Connection) -> Result<bool, StoreError> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' \
+             AND name = 'dvr_recordings_airing_page')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Apply one migration step and stamp its `user_version` in the same
     /// transaction. Dropping the uncommitted transaction on any error rolls
     /// the DDL and the marker back together. A step whose shape a published
@@ -2233,6 +2260,13 @@ impl SqliteStore {
                 // Published v160 precedes the identity table as well; a
                 // private native v160 must have replayed it completely.
                 super::background_job_dispatch::verify_sqlite(&tx)?;
+                // Published v161 precedes it too; a private native v161 must
+                // have replayed the DVR airing page index.
+                if !Self::dvr_airing_index_exists(&tx)? {
+                    return Err(StoreError::Migration(
+                        "DVR airing page index is missing".into(),
+                    ));
+                }
                 Self::native_authority_schema_exists(&tx)?
             } else {
                 false
@@ -2383,7 +2417,14 @@ impl SqliteStore {
         {
             // The private native v160 carried the identity table before
             // published main took v160 (command dispatch). Replay it with
-            // the identity row intact; v161 then keeps the original binding.
+            // the identity row intact; v162 then keeps the original binding.
+            current - 1
+        } else if current == PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION
+            && Self::is_native_preview_v161(conn)?
+        {
+            // The private native v161 carried the identity table before
+            // published main took v161 (DVR airing page index). Replay it
+            // with the identity row intact; v162 keeps the original binding.
             current - 1
         } else {
             current

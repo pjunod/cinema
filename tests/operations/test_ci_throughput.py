@@ -149,17 +149,19 @@ class RustGateTests(unittest.TestCase):
             (root / "cpu.max").write_text("max 100000\n")
             (root / "memory.max").write_text("max\n")
             self.assertEqual(jobs.jobs(root)[0], len(os.sched_getaffinity(0)))
-        # The archive profile knows two measured points and does not interpolate: every CPU up to
-        # 16 in the measured 56 GiB or more, and one job in anything smaller. The default rule's
+        # The archive profile knows its measured points and does not interpolate: every CPU up to
+        # 16 in 56 GiB or more, up to 4 in 20 GiB or more (the split workspace), else one job. The default rule's
         # two jobs in 24 GiB are not for this build: two were OOM-killed in 20 GiB.
         archive_cases = [
             ("1600000 100000", str(56 * gib), 16, 4),  # the archive VM's container
-            ("1600000 100000", str(56 * gib - 1), 1, 4),
-            ("1600000 100000", str(40 * gib), 1, 3),
+            ("1600000 100000", str(56 * gib - 1), 4, 4),
+            ("1600000 100000", str(40 * gib), 4, 3),
+            ("1600000 100000", str(20 * gib - 1), 1, 1),
             ("3200000 100000", str(120 * gib), 16, 10),  # no more jobs than were measured
             ("800000 100000", str(56 * gib), 8, 4),
-            ("400000 100000", str(20 * gib), 1, 1),    # the compile pool route
-            ("400000 100000", str(24 * gib), 1, 2),
+            ("400000 100000", str(20 * gib), 4, 1),    # the compile pool route (split measurement)
+            ("400000 100000", str(24 * gib), 4, 2),
+            ("200000 100000", str(20 * gib), 2, 1),
             ("1600000 100000", "max", 16, 16),
         ]
         for cpu, memory, expected, default in archive_cases:

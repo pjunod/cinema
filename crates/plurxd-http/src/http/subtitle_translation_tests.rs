@@ -11,9 +11,11 @@ use plurx_core::{
             SettleJob,
         },
         subtitle_translation::{
-            cue_id, ExecutionProvenance, RangeRecipe, SegmentDraft, TranslationCue,
+            cue_id, ExecutionProvenance, RangeRecipe, SegmentDraft, SourceProofKind, TranslationCue,
         },
-        subtitle_translation_publication::{BindTranslationSource, PublishTranslationSegment},
+        subtitle_translation_publication::{
+            BindTranslationSource, PromoteTranslationSource, PublishTranslationSegment,
+        },
         subtitle_translation_settings::{TranslationSettings, SETTINGS_KEY},
     },
 };
@@ -263,6 +265,11 @@ async fn claim(f: &Fixture, id: &str, kind: JobKind) -> BackgroundJob {
     }
 }
 async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
+    bound_with(f, language, SourceProofKind::Sha256, &f.sha256).await
+}
+/// Bind a fresh operation under `proof`: the complete digest, or a
+/// provisional revision key `key` attested by this node and boot.
+async fn bound_with(f: &Fixture, language: &str, proof: SourceProofKind, key: &str) -> RangeRecipe {
     let (_, receipt) = seed_operation(f, language).await;
     let job = claim(
         f,
@@ -295,8 +302,8 @@ async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
             source_size,
             source_mtime,
         },
-        source_sha256: f.sha256.clone(),
-        source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+        source_sha256: key.into(),
+        source_proof: proof,
         profile,
         audio_index,
         spoken_language,
@@ -310,8 +317,8 @@ async fn bound(f: &Fixture, language: &str) -> RangeRecipe {
         .bind_translation_source(BindTranslationSource {
             token: job.token.expect("job token"),
             source,
-            source_sha256: f.sha256.clone(),
-            proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+            source_sha256: key.into(),
+            proof,
             content_sha256: None,
             resolved_language: None,
             local_identity: "synthetic-claimed-source-publication".into(),
@@ -2188,4 +2195,78 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
             .await;
         })
         .await;
+}
+
+#[tokio::test]
+async fn after_restart_local_asset_reads_return_source_unverified_without_starting_read_attestation(
+) {
+    let f = fixture().await;
+    // A provisional asset whose attestation this process does not hold, as
+    // after a restart: only the attesting node and boot could vouch for it.
+    let key = "c".repeat(64);
+    let recipe = bound_with(&f, "de", SourceProofKind::Local, &key).await;
+    // The same node after a restart: the same store, a new boot.
+    let directory = f
+        ._root
+        .path()
+        .canonicalize()
+        .expect("canonical fixture root");
+    let restarted = crate::test_state::new(
+        "test".into(),
+        Arc::clone(&f.state.store),
+        crate::dirs::Dirs {
+            artwork: directory.join("artwork"),
+            transcode: directory.join("transcode"),
+            cache: directory.join("cache"),
+            subs: directory.join("subs"),
+            runtime_cache: directory.join("runtime"),
+            renditions: directory.join("renditions"),
+        },
+        f.state.node_id.clone(),
+        Default::default(),
+        Default::default(),
+        Arc::new(crate::logbuf::LogBuffer::new(64)),
+    );
+    refused(
+        authorize_asset_source(&restarted, &recipe.asset_id).await,
+        StatusCode::CONFLICT,
+        "source_unverified",
+    )
+    .await;
+    refused(
+        asset_row(&restarted, f.viewer.id, &recipe.asset_id).await,
+        StatusCode::CONFLICT,
+        "source_unverified",
+    )
+    .await;
+    assert_eq!(
+        restarted
+            .subtitle_models
+            .translation
+            .read_attestation_count(),
+        0,
+        "an unpromoted key has no digest to attest"
+    );
+    restarted.shutdown.cancel();
+    // Once promoted, its complete digest is attested like any stored asset.
+    assert!(f
+        .state
+        .store
+        .promote_translation_source(PromoteTranslationSource {
+            asset_id: recipe.asset_id.clone(),
+            operation_id: recipe.operation_id.clone(),
+            node_id: f.state.node_id.clone(),
+            boot_id: f.state.subtitle_models.boot_id.clone(),
+            local_identity: "synthetic-claimed-source-publication".into(),
+            revision_key: key,
+            sha256: f.sha256.clone(),
+            now_ms: crate::clock::clock_ms(),
+        })
+        .await
+        .expect("promotion"));
+    authorize(&f, &recipe.asset_id).await;
+    assert_eq!(
+        f.state.subtitle_models.translation.read_attestation_count(),
+        1
+    );
 }

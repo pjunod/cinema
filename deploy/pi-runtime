@@ -22,7 +22,7 @@ GPU_SOURCES = {
     "vulkan_headers": {"version": "1.4.355", "url": "https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/refs/tags/v1.4.355", "sha256": "0820d86608b1f94bb84f8f7b39c6e190c4397d5cd967d60c10fb7df8351ba475"},
     "libplacebo": {"version": "7.360.1", "revision": "cee9b076f2c63104ccfd497fa79c39a867293ec4", "url": "https://codeload.github.com/haasn/libplacebo/tar.gz/cee9b076f2c63104ccfd497fa79c39a867293ec4", "sha256": "6f8fa218cbafd8e5f50b8a82d918e1d8bbb92f9f980820bc0b34d92e9b79e484"},
 }
-GPU_PATCH = {"url": "https://raw.githubusercontent.com/jellyfin/jellyfin-ffmpeg/253db2a7b0a8045c54ce68ce33d7f601229b1822/builder/patches/libplacebo/0001-libav-utils-fix-non-multiplane-fmt-bit_shift-in-pl_m.patch", "sha256": "c9ba5eb29194fd4d84dbee63ede7ac328f43bc26b016b11458e4684388617f43"}
+GPU_PATCH = {"url": "https://raw.githubusercontent.com/jellyfin/jellyfin-ffmpeg/7250de8375a4959ac1c25c139ce9789fdac199fb/builder/patches/libplacebo/0001-libav-utils-fix-non-multiplane-fmt-bit_shift-in-pl_m.patch", "sha256": "c9ba5eb29194fd4d84dbee63ede7ac328f43bc26b016b11458e4684388617f43"}
 GPU_BUILD_PACKAGES = ["cmake", "meson", "ninja-build", "python3-jinja2", "libfast-float-dev", "glslang-dev", "spirv-tools", "libvulkan-dev"]
 BUILD_PACKAGES += GPU_BUILD_PACKAGES
 GPU_RUNTIME_PACKAGES = ["mesa-vulkan-drivers", "libvulkan1"]

@@ -60,7 +60,12 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # Only build stamp comments changed in the Makefile.
 # The SQLite promotion adds `--features cluster` to the daemon unit recipes;
 # no web command changes.
-MAKEFILE_SHA256 = '23d6ab8219297e19fcfcfec7f7137ef40698eb2f629e760fe4c95940b71998ec'
+# Playback info adds its page-model Node test to web-unit-check and the
+# separate playback-info-browser-check target, whose fixture lives in a
+# private mktemp directory.
+# Playback info also runs android-test's Kotlin compiler out of process (one
+# GRADLE_OPTS line); no web command changes.
+MAKEFILE_SHA256 = 'f351dc4f876092aced271ed663b01ea1f19f65e48fd34be789db3de0be6bd563'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

@@ -3641,6 +3641,13 @@ fn open_validated_source(
         // command dispatch catalogue: project it as v159.
         super::subtitle_translation_schema::verify_sqlite(&source)?;
         schema_version - 1
+    } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION
+        && super::SqliteStore::is_native_preview_v161(&source)?
+    {
+        // The private native v161 has the published v160 dispatch catalogue
+        // and no DVR airing page index: project it as v160.
+        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        schema_version - 1
     } else {
         if schema_version >= provisional_version {
             super::subtitle_translation_schema::verify_sqlite(&source)?;

@@ -12,10 +12,32 @@ from validation import workspace_rust_partitions as release
 class OfficialWorkspaceRustTests(unittest.TestCase):
     def test_large_server_library_stays_in_daemon_shards_after_http_extraction(self):
         for name in release.DAEMON_PARTITIONS:
-            self.assertTrue(release.target_belongs_to("plurxd-http@src/lib.rs", name))
+            self.assertTrue(release.target_belongs_to("plurxd_http@src/lib.rs", name))
             self.assertFalse(release.target_belongs_to("plurxd@src/lib.rs", name))
         self.assertTrue(release.target_belongs_to("plurxd@src/lib.rs", "core"))
-        self.assertFalse(release.target_belongs_to("plurxd-http@src/lib.rs", "core"))
+        self.assertFalse(release.target_belongs_to("plurxd_http@src/lib.rs", "core"))
+
+    def test_daemon_target_matches_the_key_cargo_compiles_for_plurxd_http(self):
+        # Cargo names the plurxd-http test executable plurxd_http-<hash>; the
+        # partition key must be derived the same way or the daemon shards
+        # receive no target and fail as incomplete.
+        workspace = release.workspace
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            crate = root / "crates/plurxd-http"
+            metadata = {"packages": [{"id": "plurxd-http", "manifest_path": str(crate / "Cargo.toml")}]}
+            binary = root / "plurxd_http-0123456789abcdef"
+            binary.touch()
+            event = {"reason": "compiler-artifact", "profile": {"test": True},
+                     "package_id": "plurxd-http", "executable": str(binary),
+                     "target": {"src_path": str(crate / "src/lib.rs"), "kind": ["lib"]}}
+            with patch.object(workspace.subprocess, "run", return_value=Mock(stdout=json.dumps(event))), \
+                    patch.object(workspace.subprocess, "check_output", return_value=json.dumps(metadata)):
+                key = workspace.compiled_targets()[str(binary)]
+        self.assertEqual(key, release.DAEMON_TARGET)
+        for name in release.DAEMON_PARTITIONS:
+            self.assertTrue(release.target_belongs_to(key, name))
+        self.assertFalse(release.target_belongs_to(key, "core"))
 
     daemon_inventory = sorted(f"daemon::case_{index}" for index in range(30))
     daemon_ignored = {daemon_inventory[0]}

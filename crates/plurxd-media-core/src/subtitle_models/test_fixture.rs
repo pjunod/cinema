@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     cluster::{Cluster, ClusterParts},
-    subtitle_translation::LocalWorker,
+    subtitle_translation::{LocalWorker, ReadServices},
     transcode::TranscodeManager,
 };
 
@@ -88,9 +88,21 @@ impl SubtitleWorkerFixture {
             server_name: &self.server_name,
             models: &self.subtitle_models,
             transcode: self.transcode.as_ref(),
+            reads: self.transcode.clone(),
             shutdown: &self.shutdown,
             authority: self.execution_authority(),
             cache_root: &self.runtime_cache_dir,
+        }
+    }
+
+    pub(crate) fn read_services(&self) -> ReadServices<'_> {
+        ReadServices {
+            store: &self.store,
+            runtime: &self.subtitle_models.translation,
+            transcode: self.transcode.clone(),
+            node_id: &self.node_id,
+            boot_id: &self.subtitle_models.boot_id,
+            shutdown: &self.shutdown,
         }
     }
 

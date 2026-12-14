@@ -1397,7 +1397,7 @@ pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("dispatch ordinal");
-    if version != 160 {
+    if !matches!(version, 160 | 161) {
         return;
     }
     let shape = dispatch_fixture_shape(conn);
@@ -1407,6 +1407,9 @@ pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
             .query_row(&query, [], |row| row.get(0))
             .expect("dispatch envelope inventory");
         assert_eq!(count, 0, "dispatch family must be empty: {query}");
+    }
+    if version == 161 {
+        plan.push("DROP INDEX dvr_recordings_airing_page;".to_owned());
     }
     plan.push("PRAGMA user_version=159;".to_owned());
     conn.execute_batch(&plan.join("\n"))
@@ -1892,11 +1895,11 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 }
 
 /// Remove the empty native identity extension from a historical Store fixture.
-pub(super) fn rewind_empty_native_identity_to_v160(conn: &rusqlite::Connection) {
+pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("native identity ordinal");
-    if version != 161 {
+    if version != 162 {
         return;
     }
     within_fixture_savepoint(conn, || {
@@ -1907,7 +1910,7 @@ pub(super) fn rewind_empty_native_identity_to_v160(conn: &rusqlite::Connection) 
             identities, 0,
             "historical fixture must not discard a native identity"
         );
-        conn.execute_batch("DROP TABLE storage_identity; PRAGMA user_version=160;")
+        conn.execute_batch("DROP TABLE storage_identity; PRAGMA user_version=161;")
             .expect("rewind the unused native identity extension");
     });
 }
@@ -1915,18 +1918,19 @@ pub(super) fn rewind_empty_native_identity_to_v160(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: native identity (v161)
-    // is the newest, then dispatch (v160), the Activity later-run indexes
-    // (v159), then terminal history sweep version 2 (v158), then provisional
-    // subtitle source proofs (v157), then F+ retention by key (v156), then the
-    // terminal history sweep (v155), then the apply-path indexes (v154), then
-    // per-job required resources (v153), then access tokens (v152), then the
-    // title Prepare request (v151), then the AI authority overlay and older
-    // ones. Keep the lease rewind inside the same savepoint.
+    // Rewind appended extensions in reverse order: native identity (v162)
+    // is the newest, then DVR paging (v161) and dispatch (v160), the Activity
+    // later-run indexes (v159), then terminal history sweep version 2 (v158),
+    // then provisional subtitle source proofs (v157), then F+ retention by key
+    // (v156), then the terminal history sweep (v155), then the apply-path
+    // indexes (v154), then per-job required resources (v153), then access
+    // tokens (v152), then the title Prepare request (v151), then the AI
+    // authority overlay and older ones. Keep the lease rewind inside the same
+    // savepoint.
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
-        rewind_empty_native_identity_to_v160(conn);
+        rewind_empty_native_identity_to_v161(conn);
         rewind_dispatch_to_v159(conn);
         rewind_later_run_indexes_to_v158(conn);
         rewind_history_sweep_v2_to_v157(conn);

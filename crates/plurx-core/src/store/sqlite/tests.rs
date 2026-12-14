@@ -892,9 +892,10 @@ async fn v6_rebuild_preserves_everything() {
     // v158 carries the whole terminal-history retention rule in the sweep.
     // v159 indexes the Activity view's later-run lookups.
     // v160 expands command-family dispatch.
-    // v161 records native storage identity and generation.
+    // v161 seeks the cursor in newest-airing DVR recording pages.
+    // v162 records native storage identity and generation.
     assert_eq!(
-        version, 161,
+        version, 162,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2792,7 +2793,7 @@ fn sqlite_v158_replays_published_sweep_and_indexes_under_native_preview_identity
 }
 
 /// Published v160 (dispatch), the private native v160 (identity before
-/// dispatch) and a native v160 that already replayed dispatch all reach v161
+/// dispatch) and a native v160 that already replayed dispatch all reach v162
 /// with their rows and the original identity binding intact.
 #[test]
 fn sqlite_v160_replays_published_dispatch_under_native_preview_identity() {
@@ -2846,6 +2847,86 @@ fn sqlite_v160_replays_published_dispatch_under_native_preview_identity() {
                 SqliteStore::later_run_index_count(&db).expect("later-run indexes"),
                 2
             );
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("identity binding");
+            assert_eq!(
+                binding,
+                (shape != Shape::Published).then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+/// Published v161 (DVR airing page index), the private native v161 (identity
+/// before that index) and a native v161 that already replayed it all reach
+/// v162 with the index and the original identity binding intact.
+#[test]
+fn sqlite_v161_replays_published_dvr_index_under_native_preview_identity() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Shape {
+        Published,
+        NativePreview,
+        NativeReplayed,
+    }
+    let dvr_index = |db: &rusqlite::Connection| -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name='dvr_recordings_airing_page'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("DVR airing page index")
+    };
+    for shape in [
+        Shape::Published,
+        Shape::NativePreview,
+        Shape::NativeReplayed,
+    ] {
+        let predecessor = if shape == Shape::NativePreview {
+            PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v161 predecessor");
+        if shape != Shape::Published {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a')",
+                [],
+            )
+            .expect("bind native identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION,
+            )
+            .expect("stamp native v161");
+        }
+        assert_eq!(
+            SqliteStore::is_native_preview_v161(&db).expect("classify v161"),
+            shape == Shape::NativePreview
+        );
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v161");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                NATIVE_AUTHORITY_VERSION
+            );
+            super::super::background_job_dispatch::verify_sqlite(&db)
+                .expect("published command dispatch");
+            assert_eq!(dvr_index(&db), 1);
             let binding: Option<(String, String, String)> = db
                 .query_row(
                     "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",

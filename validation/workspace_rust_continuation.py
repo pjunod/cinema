@@ -351,6 +351,13 @@ RELEASE_CARRIER_WITH_PROMOTION_PARTITIONS_WORKFLOW_SHA256 = 'e6d108ee6fc4b1fada1
 RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256 = 'b3ab1044856ebc1f731f4de6c28a9d0810f3172059fceea0c7846c884d9ab609'
 # The combined promotion retains both sets of reviewed workflow changes.
 RELEASE_CARRIER_WITH_CLUSTER_RESOURCES_WORKFLOW_SHA256 = '5e53d66ca632f10508177fe86ef33f99725d3fbaaf6daa0c44503ab20b02fd1c'
+# Playback info adds only the playback-info-browser-check step to the
+# independently run web_layout job. Removing that step restores the release
+# cluster resource workflow byte for byte.
+PLAYBACK_INFO_BROWSER_WORKFLOW_SHA256 = '1bcd5ef70ffc767a638b6d0c82ffbcf23332ecbd229366a271b232bbc5b877c4'
+# The same step on the crate split's workflow: removing it restores the
+# split's measured rust_coverage workflow byte for byte.
+PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256 = '934b96097613e522ac6b5b73ed057866cc6416d81e62727580888bdabff92f85'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
 COVERAGE_WORKFLOW_BASES = {
     # The fresh cluster daemon job uses the pinned static parser. These
@@ -479,6 +486,14 @@ COVERAGE_WORKFLOW_BASES = {
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     RELEASE_CARRIER_WITH_CLUSTER_RESOURCES_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    PLAYBACK_INFO_BROWSER_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The crate split's measured rust_coverage workflow (c6f51da4 above) plus
+    # only Playback info's playback-info-browser-check step in web_layout.
+    PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }

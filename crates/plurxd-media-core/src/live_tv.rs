@@ -1343,6 +1343,10 @@ pub struct LiveTvSessionStatus {
     pub delivery: Option<LiveDeliveryPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_master: Option<String>,
+    /// What this session sends, keyed to its session id; see
+    /// [`plurx_core::playback::sent_stream`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_stream: Option<plurx_core::playback::sent_stream::SentStream>,
     pub(crate) media_sequence: u64,
     pub(crate) age_seconds: u64,
     pub(crate) idle_seconds: u64,
@@ -2030,6 +2034,9 @@ impl LiveTvSession {
             owner_node_id: owner_node_id.to_owned(),
             encoder: state.encoder.clone(),
             output_height: self.output().height,
+            sent_stream: self
+                .delivery()
+                .map(|plan| plan.sent_stream(&self.capability)),
             delivery: self.delivery(),
             split_master: state
                 .publication
