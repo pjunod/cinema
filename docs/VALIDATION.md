@@ -354,7 +354,8 @@ test binary once on a `ci-nonvoter-store` slot and runs its shards on the
 bounded nonvoter compile pool, which has one runner per host and none on a
 voter. With the repository variable `CI_FLEET_STORE_SHARDS` set
 to `firecracker`, each shard instead runs in a fresh one-job CI Fleet
-Firecracker VM (2 vCPU / 6 GiB, the container gets 2 CPUs and 4 GiB) on a
+Firecracker VM (2 vCPU / 5 GiB, the container gets 2 CPUs and 3 GiB; two
+whole CPUs is the floor below which a three-voter startup times out) on a
 non-voter slot that the fleet's Store policy lists; the slot's budget is what
 keeps several shards on one machine from oversubscribing it. `make operations-check` rejects a shard selector that a voter, or two
 runners on one host, could answer. The worked example below is from when the

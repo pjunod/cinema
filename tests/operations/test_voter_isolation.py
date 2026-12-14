@@ -266,9 +266,9 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     STORE_SWITCH = "vars.CI_FLEET_STORE_SHARDS == 'firecracker'"
     STORE_RUNS_ON = ("${{ fromJSON(" + STORE_SWITCH + " && '[\"ci-fleet-plurx-store-v1\"]'"
                      " || '[\"ci-nonvoter-compile-amd64\"]') }}")
-    STORE_VM_CAPS = {"--memory": "4096m", "--memory-swap": "4096m", "--cpus": "2",
+    STORE_VM_CAPS = {"--memory": "3072m", "--memory-swap": "3072m", "--cpus": "2",
                      "--cpuset-cpus": "0-1", "--pids-limit": "4096"}
-    STORE_VM_EFFECTIVE = {"memory.max": "4294967296", "memory.swap.max": "0",
+    STORE_VM_EFFECTIVE = {"memory.max": "3221225472", "memory.swap.max": "0",
                           "cpu.max": "200000 100000", "cpuset.cpus.effective": "0-1",
                           "pids.max": "4096"}
 

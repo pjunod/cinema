@@ -105,14 +105,17 @@ jobs:
     # Fleet's ephemeral label: its scheduler boots a fresh one-job Firecracker
     # VM for the shard on a non-voter slot its Store policy lists, and deletes
     # it after (validation/runner-fleet.toml `[[ephemeral_jobs]]`). The VM is
-    # 2 vCPU / 6 GiB; the guest gives the container 2 CPUs and 4 GiB. Otherwise
+    # 2 vCPU / 5 GiB; the guest gives the container 2 CPUs and 3 GiB. Two whole
+    # CPUs is the floor: at 1.5 a three-voter startup times out even alone,
+    # while ten 2-CPU shards on one host ran three clean passes, each shard
+    # peaking under 1 GiB (Billy measurement, 2026-12-13). Otherwise
     # the shards use the bounded nonvoter compile pool: no production voter
     # carries that label and each host has one such runner, so two
     # replicated-cluster runs never share a host.
     runs-on: ${{ fromJSON(vars.CI_FLEET_STORE_SHARDS == 'firecracker' && '["ci-fleet-plurx-store-v1"]' || '["ci-nonvoter-compile-amd64"]') }}
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: ${{ vars.CI_FLEET_STORE_SHARDS == 'firecracker' && '--memory 4096m --memory-swap 4096m --cpus 2 --cpuset-cpus 0-1 --pids-limit 4096' || '--memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096' }}
+      options: ${{ vars.CI_FLEET_STORE_SHARDS == 'firecracker' && '--memory 3072m --memory-swap 3072m --cpus 2 --cpuset-cpus 0-1 --pids-limit 4096' || '--memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096' }}
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -129,11 +132,11 @@ jobs:
       # dropping tests: `validation/store_shard.py` rejects a receipt set whose
       # size or index set disagrees with the count the receipts declare. The
       # floor is two, enforced in `assigned_tests` and the aggregate validator.
-      SHARD_COUNT: "8"
+      SHARD_COUNT: "12"
     strategy:
       fail-fast: false
       matrix:
-        shard_index: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - name: Verify effective nonvoter resource bounds
         shell: sh
@@ -153,7 +156,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in ${{ vars.CI_FLEET_STORE_SHARDS == 'firecracker' && 'memory.max=4294967296 memory.swap.max=0 ''cpu.max=200000 100000'' cpuset.cpus.effective=0-1 pids.max=4096' || 'memory.max=21474836480 memory.swap.max=0 ''cpu.max=400000 100000'' cpuset.cpus.effective=0-3 pids.max=4096' }}; do
+          for limit in ${{ vars.CI_FLEET_STORE_SHARDS == 'firecracker' && 'memory.max=3221225472 memory.swap.max=0 ''cpu.max=200000 100000'' cpuset.cpus.effective=0-1 pids.max=4096' || 'memory.max=21474836480 memory.swap.max=0 ''cpu.max=400000 100000'' cpuset.cpus.effective=0-3 pids.max=4096' }}; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
