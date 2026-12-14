@@ -1397,7 +1397,7 @@ pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("dispatch ordinal");
-    if version != 160 {
+    if !matches!(version, 160 | 161) {
         return;
     }
     let shape = dispatch_fixture_shape(conn);
@@ -1407,6 +1407,9 @@ pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
             .query_row(&query, [], |row| row.get(0))
             .expect("dispatch envelope inventory");
         assert_eq!(count, 0, "dispatch family must be empty: {query}");
+    }
+    if version == 161 {
+        plan.push("DROP INDEX dvr_recordings_airing_page;".to_owned());
     }
     plan.push("PRAGMA user_version=159;".to_owned());
     conn.execute_batch(&plan.join("\n"))
@@ -1894,7 +1897,7 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: dispatch (v160), the
+    // Rewind appended extensions in reverse order: DVR paging (v161), dispatch (v160), the
     // Activity later-run indexes (v159), then terminal history sweep version 2
     // (v158), then provisional subtitle source proofs (v157), then F+
     // retention by key (v156), then the terminal history sweep (v155), then the

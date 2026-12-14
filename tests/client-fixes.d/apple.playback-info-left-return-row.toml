@@ -1,9 +1,0 @@
-# Left from the first Apple TV topic page returned focus to the Overview row
-# first opened rather than the row of the page being left.
-[[fixes]]
-id = "apple.playback-info-left-return-row"
-commits = ["f9b890014132ae1c6a0d52c7ca34d74d870d7d25"]
-source = "clients/apple/Sources/PlaybackInfoTelevisionPanel.swift"
-source_anchor = "static func returnRow(leaving page: PlaybackInfoPage, opened: String?, topics: [PlaybackInfoTopic]) -> String?"
-test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
-test_anchor = "func testLeftFromTheFirstTopicReturnsToTheRowOfThePageItLeaves()"
