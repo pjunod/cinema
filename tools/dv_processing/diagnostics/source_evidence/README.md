@@ -58,7 +58,7 @@ and HDR10+. The separate `scan/dv_levels.rs` pass reports levels without
 authorizing playback. `hdr10plus_gen.rs` generates picture-derived metadata
 and `transcode/mod.rs` tracks its digest separately from preserved DV.
 
-`crates/plurxd/src/mkv_sparse.rs` covers subtitle cues. The window reader in
+`crates/plurxd-base/src/mkv_sparse.rs` covers subtitle cues. The window reader in
 `tools/dv_processing/segment_decode_render.c` discards other streams and
 seeks the selected one. Its single-stream contract cannot consume a second
 track by changing the seek time alone. The diagnostic leaves that reader,

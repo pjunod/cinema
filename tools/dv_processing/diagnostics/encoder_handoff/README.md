@@ -12,7 +12,7 @@ Three quantities are kept apart throughout. Do not read one as another.
 
 ## Current route — traced from source
 
-The production streaming window, from `crates/plurxd/src/dv_segment.rs` ("Owned FEL helper -> timestamped NUT -> existing encoder"):
+The production streaming window, from `crates/plurxd-media-core/src/dv_segment.rs` ("Owned FEL helper -> timestamped NUT -> existing encoder"):
 
 1. **Decode.** VA-API surfaces on the admitted render node are mapped into the renderer without a host copy (`segment_decode_render.c`, around `PLURX_DV_DECODE_DEVICE`).
 2. **Compose and convert on the GPU.** libplacebo composes the FEL into a 16-bit RGBA texture. `yuv420p10.h` converts it to BT.2020 NCL limited-range 10-bit 4:2:0 in three R16 planes: one compute pass, or one fragment pass per plane.

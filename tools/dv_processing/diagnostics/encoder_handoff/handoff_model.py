@@ -126,7 +126,7 @@ class RouteModel:
 
 
 HELPER = "tools/dv_processing"
-SEGMENT = "crates/plurxd/src/dv_segment.rs"
+SEGMENT = "crates/plurxd-media-core/src/dv_segment.rs"
 VOD = "crates/plurx-core/src/transcode/vod.rs"
 BURN = "crates/plurx-core/src/transcode/mod.rs"
 
