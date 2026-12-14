@@ -2076,6 +2076,9 @@ async fn place_item(
                     .find_movies_by_directory(library.id, &directory)
                     .await?;
                 if let Some(existing) = candidates.first().cloned() {
+                    // One report per family, as for shows: a base folder and
+                    // its generated copies are one directory.
+                    let directory = crate::store::directory_family_identity(&directory);
                     return Ok(directory_placement(existing, directory, &candidates));
                 }
             }

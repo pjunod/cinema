@@ -344,7 +344,8 @@ pub fn parse_movie(path: &Path) -> ParsedMovie {
 /// `Title Subtitle` or `Title.Subtitle`, and a manager may pick a different
 /// spelling for the folder than for a later file in it. Only letters and
 /// digits are compared, case-insensitively, so punctuation and spacing never
-/// split one title's files across items; different words still disagree.
+/// split one title's files across items; different words still disagree. A
+/// title with no letters or digits at all (`$`, `?`) is compared whole.
 fn same_title_words(a: &str, b: &str) -> bool {
     let words = |s: &str| {
         s.chars()
@@ -352,8 +353,11 @@ fn same_title_words(a: &str, b: &str) -> bool {
             .flat_map(char::to_lowercase)
             .collect::<String>()
     };
-    let (a, b) = (words(a), words(b));
-    !a.is_empty() && a == b
+    let (words_a, words_b) = (words(a), words(b));
+    if words_a.is_empty() || words_b.is_empty() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    words_a == words_b
 }
 
 fn show_source_directory(path: &Path) -> Option<std::path::PathBuf> {
@@ -1166,5 +1170,10 @@ mod tests {
             dir("/m/Rook Lane Backroom (2022)/Rook Lane Backroom (2021).mkv"),
             None
         );
+        assert_eq!(
+            dir("/m/$ (1971)/$ (1971).mkv"),
+            Some(PathBuf::from("/m/$ (1971)"))
+        );
+        assert_eq!(dir("/m/$ (1971)/? (1971).mkv"), None);
     }
 }
