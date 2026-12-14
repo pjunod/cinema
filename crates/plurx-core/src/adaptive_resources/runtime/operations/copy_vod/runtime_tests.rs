@@ -17,6 +17,348 @@ async fn original(root: &Path) -> (Arc<NodeResourceRuntime>, CopyVodOwner, Owned
     let preparation = NodeResourceRuntime::fixture_copy_original_preparation(&owner);
     (runtime, owner, preparation)
 }
+#[cfg(target_arch = "x86_64")]
+const MAX_NATIVE_COPY_TEST_FILE: usize = 4 * 1024 * 1024;
+
+#[cfg(target_arch = "x86_64")]
+async fn native_copy_fixture(
+    root: &Path,
+    delegated: &Path,
+    limits: crate::process::containment::NativeDomainLimits,
+    publish: bool,
+) -> (Arc<NodeResourceRuntime>, CopyVodOwner, OwnedPreparation) {
+    use crate::adaptive_resources::runtime::planning_probe::FixedPlanningEngineAttestation;
+    use crate::source_identity::SourceIdentity;
+
+    let (mut runtime, mut request) = if publish {
+        let (runtime, mut request) =
+            super::physical_tests::positive_publication_request(root).await;
+        request.output.response_memory_bytes =
+            crate::adaptive_resources::runtime::finite_vod::FiniteResponseBuffer::required_partition_bytes(
+                MAX_NATIVE_COPY_TEST_FILE, 2,
+            ).expect("charge the published init and media responses");
+        (runtime, request)
+    } else {
+        NodeResourceRuntime::fixture_actual_copy_request(root, false).await
+    };
+    Arc::get_mut(&mut runtime)
+        .expect("unshared startup runtime")
+        .configure_finite_native_root(Some(delegated.to_owned()), Some(limits))
+        .expect("actual delegated parent and leaf");
+    let binary = request.command.program();
+    let report = crate::testfixtures::run(std::process::Command::new("ldd").arg(binary));
+    let report = std::str::from_utf8(&report).expect("actual loader dependencies");
+    assert!(!report.contains("not found"), "{report}");
+    let mut paths = vec![binary.to_owned()];
+    for line in report.lines() {
+        let field = line.split_once("=>").map_or(line, |(_, resolved)| resolved);
+        if let Some(path) = field
+            .split_whitespace()
+            .next()
+            .filter(|path| path.starts_with('/'))
+        {
+            paths.push(
+                Path::new(path)
+                    .canonicalize()
+                    .expect("actual loader object"),
+            );
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    let objects = paths
+        .into_iter()
+        .map(|path| {
+            let identity =
+                SourceIdentity::from_metadata(&path.metadata().expect("loader identity"));
+            let version = identity.render_s1();
+            (
+                path,
+                version
+                    .strip_prefix("s1:")
+                    .expect("source version")
+                    .to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let reporter = std::path::PathBuf::from(crate::testfixtures::ffprobe());
+    let reporter = if reporter.components().count() == 1 {
+        std::env::split_paths(&std::env::var_os("PATH").expect("fixture PATH"))
+            .map(|directory| directory.join(&reporter))
+            .find(|path| path.is_file())
+            .expect("installed fixture FFprobe")
+    } else {
+        reporter
+    };
+    let mut engine = FixedPlanningEngineAttestation::fixture_for_copy_selector(
+        request.command.executable(),
+        reporter.canonicalize().expect("canonical FFprobe"),
+        objects,
+    );
+    let before = runtime.accounting().unwrap().used;
+    let (handles, memory) = runtime
+        .select_copy_native_resources(&mut request.command, &engine)
+        .expect("charge native handles and memory for the actual FFmpeg");
+    engine.fixture_swap_executables();
+    assert_eq!(
+        runtime.select_copy_native_resources(&mut request.command, &engine),
+        None,
+        "FFprobe cannot attest the FFmpeg loader inventory"
+    );
+    assert!(
+        request.command.native_engine.is_none(),
+        "ineligible reselection clears the previous native plan"
+    );
+    engine.fixture_swap_executables();
+    assert_eq!(
+        runtime.select_copy_native_resources(&mut request.command, &engine),
+        Some((handles, memory)),
+        "fresh eligible selection restores the same resource charge"
+    );
+    assert!(handles > 0 && memory > limits.memory_bytes());
+    assert_eq!(runtime.accounting().unwrap().used, before);
+    let copy_memory = runtime.copy_vod_known_memory_bytes(&request).unwrap();
+    let Metric::Known(resources) = &mut request.demand.resources else {
+        panic!("bounded copy inventory");
+    };
+    resources.handles = u64::from(request.output.live_handles) + 9 + handles;
+    resources.peak_memory_bytes = copy_memory + memory;
+    let charged = *resources;
+    request.demand.limit_epoch = runtime
+        .refresh_admission_capacity(deadline())
+        .await
+        .expect("real node capacity and task observation");
+    let owner = runtime
+        .prepare_copy_vod(request, deadline())
+        .await
+        .expect("contained copy R");
+    let charged_now = runtime.accounting().unwrap();
+    assert_eq!(charged_now.used, charged);
+    assert_eq!(charged_now.unknown_peak_producers, 0);
+    assert_eq!(charged_now.unknown_task_peak_producers, 0);
+    let preparation = NodeResourceRuntime::fixture_copy_original_preparation(&owner);
+    {
+        let bundle = preparation.state.lock().await;
+        let root = bundle.roles[0]
+            .members
+            .iter()
+            .find(|member| member.kind == crate::resource_custody::MemberKind::Root)
+            .expect("original typed root");
+        assert!(
+            matches!(&root.recovery, crate::resource_custody::RecoveryMethod::LiveOnly { reason }
+            if reason == v2::FINITE_NATIVE_LIVE_ONLY_REASON)
+        );
+    }
+    (runtime, owner, preparation)
+}
+
+#[cfg(target_arch = "x86_64")]
+enum NativeCopyTrial {
+    RefuseAfterSetup,
+    CancelRootOnly,
+    Publish,
+}
+
+#[cfg(target_arch = "x86_64")]
+async fn native_copy_trial(trial: NativeCopyTrial) {
+    use crate::adaptive_resources::physical_graph::finite_native::REFUSE_AFTER_NATIVE_SETUP;
+    use crate::process::containment::NativeDomainLimits;
+    let delegated = std::path::PathBuf::from(
+        std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("isolated finite cgroup"),
+    );
+    let children = || {
+        std::fs::read_dir(&delegated)
+            .expect("original delegated root")
+            .map(|entry| entry.expect("delegated root entry").path())
+            .filter(|path| {
+                path.is_dir()
+                    && path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("plurx-")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(children().is_empty());
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/finite-vod-fixtures");
+    std::fs::create_dir_all(&parent).expect("repo-local native fixture parent");
+    let root = tempfile::tempdir_in(parent.canonicalize().unwrap()).expect("actual copy root");
+    let limits = NativeDomainLimits::new(128 * 1024 * 1024, 16).expect("copy leaf limits");
+    let publish = matches!(trial, NativeCopyTrial::Publish);
+    let (runtime, mut owner, preparation) =
+        native_copy_fixture(root.path(), &delegated, limits, publish).await;
+    assert!(children().is_empty(), "projection leaves no native owner");
+    if matches!(trial, NativeCopyTrial::RefuseAfterSetup) {
+        let error = REFUSE_AFTER_NATIVE_SETUP
+            .scope((), owner.start(deadline()))
+            .await
+            .expect_err("refuse before clone");
+        assert_eq!(
+            error.into_io_error().to_string(),
+            "fixture refusal after original native domain setup"
+        );
+        assert!(
+            children().is_empty(),
+            "failed setup removed the original leaf"
+        );
+    } else {
+        if publish {
+            // Create the native factory first (that refreshes capacity), then
+            // let the observation go stale. start() reuses the factory, so
+            // only its own refresh before native entry can pass the
+            // freshness check, as for every copy after the first.
+            owner
+                .prepare_inputs(deadline())
+                .await
+                .expect("original copy inputs and native factory");
+            tokio::time::sleep(
+                crate::adaptive_resources::finalization_support::FRESH_FOR
+                    + std::time::Duration::from_millis(250),
+            )
+            .await;
+            owner.start(deadline()).await.expect("sealed copy starts");
+        } else {
+            cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::RootRegistered).await;
+        }
+        let leaves = children();
+        let [leaf] = leaves.as_slice() else {
+            panic!("expected one original native copy leaf, got {leaves:?}");
+        };
+        for (name, ceiling) in [
+            ("memory.max", limits.memory_bytes()),
+            ("pids.max", u64::from(limits.tasks())),
+        ] {
+            let actual =
+                std::fs::read_to_string(leaf.join(name)).expect("kernel enforcement interface");
+            assert_eq!(actual.trim().parse::<u64>().unwrap(), ceiling, "{name}");
+        }
+    }
+    let before_close = runtime.accounting().unwrap();
+    if publish {
+        let terminal = owner
+            .wait_producer_result(deadline())
+            .await
+            .expect("original parser result");
+        assert!(terminal.completed && terminal.segments > 0, "{terminal:?}");
+        // New copy readers can enter while this original R is still active.
+        // Joining the producer keeps R held and fences further reader entry.
+        assert_native_copy_output(&owner, terminal.segments).await;
+        let joined = tokio::time::timeout_at(deadline().into(), owner.stop_producer(false))
+            .await
+            .expect("original producer join deadline")
+            .expect("original producer joined with its checked native close");
+        assert_eq!(
+            joined, terminal,
+            "the contained FFmpeg must also exit successfully"
+        );
+        assert!(
+            children().is_empty(),
+            "joined native producer closes its leaf"
+        );
+        assert_eq!(runtime.accounting().unwrap().used, before_close.used);
+    }
+    let mut ticket = owner
+        .prepare_retirement(!publish, deadline())
+        .await
+        .expect("same original root or preclone setup close");
+    if matches!(trial, NativeCopyTrial::RefuseAfterSetup) {
+        let bundle = preparation.state.lock().await;
+        let role = &bundle.roles[0];
+        let copy = role
+            .copy_vod
+            .as_ref()
+            .expect("original preclone copy owner");
+        let proof = copy
+            .never_root_closure
+            .as_ref()
+            .expect("original no-root proof");
+        assert!(proof.native_setup_closed() && role.armed.contains(&copy.root_member));
+    }
+    assert!(
+        children().is_empty(),
+        "native leaf removed before settlement"
+    );
+    assert_eq!(runtime.accounting().unwrap().used, before_close.used);
+    drop((owner, preparation));
+    ticket
+        .finish_retirement(deadline())
+        .await
+        .expect("same original typed close and refund");
+    let after = runtime.accounting().unwrap();
+    let support = after
+        .native_factory_support
+        .expect("standing reaper stays charged");
+    assert_eq!(after.held, 0);
+    assert_eq!(after.used.processes, 0);
+    assert_eq!(after.used.peak_memory_bytes, support.requested_bytes);
+    assert_eq!(after.used.handles, support.handles);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_copy_root_only_cancel_closes_enforced_leaf_and_refunds() {
+    native_copy_trial(NativeCopyTrial::CancelRootOnly).await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_copy_preclone_refusal_closes_exact_original_arm_and_refunds() {
+    native_copy_trial(NativeCopyTrial::RefuseAfterSetup).await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_copy_publishes_valid_media_and_refunds_after_leaf_close() {
+    native_copy_trial(NativeCopyTrial::Publish).await;
+}
+
+#[cfg(target_arch = "x86_64")]
+async fn assert_native_copy_output(owner: &CopyVodOwner, expected_segments: u64) {
+    use crate::adaptive_resources::runtime::copy_vod::CopyFile;
+    use crate::fmp4::{FragmentReader, Unit, VideoCodec};
+
+    let output = owner.output();
+    let segments = output
+        .produced_segment_lengths()
+        .await
+        .expect("journaled segment inventory");
+    assert_eq!(segments.len() as u64, expected_segments);
+    let (index, length) = segments[0];
+    let init = output
+        .read_all_bounded(CopyFile::Init, 64 * 1024, deadline())
+        .await
+        .expect("read original init")
+        .expect("published init");
+    let media = output
+        .read_all_bounded(
+            CopyFile::Segment(index),
+            MAX_NATIVE_COPY_TEST_FILE,
+            deadline(),
+        )
+        .await
+        .expect("read original media")
+        .expect("published media");
+    assert_eq!(media.len() as u64, length);
+    let mut reader = FragmentReader::new();
+    reader.push(init.as_ref());
+    let Some(Unit::Init(init)) = reader.next_unit().expect("valid published init") else {
+        panic!("first published object must initialize fMP4");
+    };
+    assert_eq!(
+        init.video().and_then(|track| track.codec),
+        Some(VideoCodec::H264)
+    );
+    reader.push(media.as_ref());
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("valid published media") else {
+        panic!("first published media contains no fMP4 fragment");
+    };
+    assert!(fragment.video_duration(&init) > 0 && !fragment.mdat_payload.is_empty());
+}
+
 async fn cancel_actual_start(
     runtime: &NodeResourceRuntime,
     owner: &mut CopyVodOwner,
