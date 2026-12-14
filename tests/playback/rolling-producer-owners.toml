@@ -5510,7 +5510,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/generation.rs" = 4
 "crates/plurxd-media-core/src/vod/generation/owner.rs" = 1
 # Bounds and observation polling for the isolated real indexed VOD fixture.
-"crates/plurxd-media-core/src/vod/indexed_generation.rs" = 2
+"crates/plurxd-media-core/src/vod/indexed_generation_tests.rs" = 2
 "crates/plurxd-media-core/src/vod/init.rs" = 1
 # The cold hardware test waits for the live waiter before releasing indexing.
 "crates/plurxd-media-core/src/vod/preparation_storage.rs" = 3

@@ -140,6 +140,7 @@ impl TranscodeManager {
         if let Some(result) = session.backing.apply_local_range_flow(&lease).await {
             if let Err(error) = result {
                 tracing::debug!(
+                    target: "plurxd::transcode",
                     session = %session_log_id(session_id),
                     %error,
                     "local copy range flow did not settle"

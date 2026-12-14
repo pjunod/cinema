@@ -1118,7 +1118,8 @@ fn seam_census_of_the_workspace() {
         "the HLS route group keeps no test-only site: {routes:?}"
     );
     // The manager keeps six normalized-catalog omission records, the
-    // Source Activity record, and two Chrome split startup faults. The
+    // Source Activity record, the split planner's count, and two Chrome
+    // split startup faults. The
     // task-local faults are reachable only in Linux test builds and exercise
     // the real scratch binding and producer launch failure paths.
     // Pin exact files, owners, classes and multiplicity for these sites.
@@ -1138,6 +1139,14 @@ fn seam_census_of_the_workspace() {
         owner: "TranscodeManager::prepare_source_encoded_recipe".to_owned(),
         seam: Seam::Record,
     };
+    // The split planner's task-local count lets the unindexed split-start
+    // regression prove soundtrack planning waits for the video index;
+    // planning leaves no other trace a test could observe.
+    let expected_split_plan_count = Site {
+        file: "crates/plurxd-media-core/src/transcode/manager/create.rs".to_owned(),
+        owner: "TranscodeManager::prepare_vod_split_soundtracks".to_owned(),
+        seam: Seam::Plumbing,
+    };
     let expected_browser_start_fault = Site {
         file: "crates/plurxd-media-core/src/transcode/manager/start.rs".to_owned(),
         owner: "TranscodeManager::start_copy_with_audio_offset".to_owned(),
@@ -1152,6 +1161,7 @@ fn seam_census_of_the_workspace() {
             &expected_catalog_record,
             &expected_catalog_record,
             &expected_catalog_record,
+            &expected_split_plan_count,
             &expected_browser_start_fault,
             &expected_browser_start_fault,
             &expected_record,

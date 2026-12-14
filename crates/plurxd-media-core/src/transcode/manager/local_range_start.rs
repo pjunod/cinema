@@ -43,7 +43,8 @@ impl Drop for PendingLocalRange {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
                     if let Err(error) = range.settle_for_rolling().await {
-                        tracing::warn!(%error, "cancelled local copy range cleanup did not settle");
+                        tracing::warn!(
+                            target: "plurxd::transcode",%error, "cancelled local copy range cleanup did not settle");
                     }
                 });
             }

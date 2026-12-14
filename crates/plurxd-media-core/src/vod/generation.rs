@@ -7,7 +7,7 @@ mod owner;
 use owner::{GenerationOutput, GenerationResources, VodGenerationOwner};
 
 #[cfg(all(test, unix))]
-#[path = "indexed_generation.rs"]
+#[path = "indexed_generation_tests.rs"]
 mod indexed_generation_tests;
 
 /// Spawn a real generation positioned at plan entry `at` and hand its stdout
