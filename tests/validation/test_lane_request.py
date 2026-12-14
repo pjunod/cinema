@@ -78,8 +78,9 @@ class RequestedCase(unittest.TestCase):
         out = dict(line.split("=", 1) for line in scope(lines, event()))
         self.assertEqual((out["preflight"], out["worker_control"], out["rust_units"]), ("true", "true", "true"))
 
-    def test_the_gate_requires_the_requested_preflight_to_pass(self):
+    def test_the_gate_requires_the_requested_preflight_and_structure_to_pass(self):
         self.assertIn('if [ "$PREFLIGHT_RESULT" != success ]', job_block("promotion_gate"))
+        self.assertIn('if [ "$STRUCTURE_RESULT" != success ]', job_block("promotion_gate"))
 
     def test_the_command_writes_github_output_lines(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -121,19 +122,20 @@ class WorkflowCase(unittest.TestCase):
         self.assertIn("needs.scope.outputs.worker_control == 'true'", condition("worker_control_proof"))
         self.assertIn("needs.scope.outputs.apple == 'true'", condition("apple_compile"))
         for job in ("rust_units", "apple_compile"):
-            self.assertIn("needs.preflight.result == 'success'", condition(job))
+            self.assertIn("needs.structure.result == 'success'", condition(job))
+            self.assertNotIn("needs.preflight", condition(job))
         suite = re.search(r"(?ms)- name: Run every Node web and playback test\n(.*?)\n      - ", job_block("web_compile"))
         self.assertIn("if: needs.scope.outputs.lane_requested == 'true'", suite.group(1))
 
-    def test_cheap_jobs_run_on_every_ready_push_and_wait_for_a_requested_preflight(self):
+    def test_cheap_jobs_run_on_every_ready_push_and_wait_only_for_the_structural_gate(self):
         for job, output in zip(CHEAP, ("rust", "web_layout", "android_jvm")):
             with self.subTest(job=job):
                 text = condition(job)
                 self.assertIn("!cancelled()", text)
                 self.assertIn("needs.scope.result == 'success'", text)
                 self.assertIn(f"needs.scope.outputs.{output} == 'true'", text)
-                self.assertIn("needs.preflight.result == 'success' || "
-                              "(needs.scope.outputs.lane_requested != 'true' && needs.preflight.result == 'skipped')", text)
+                self.assertIn("needs.structure.result == 'success'", text)
+                self.assertNotIn("needs.preflight", text)
 
     def test_the_promotion_gate_is_the_requested_run_alone(self):
         self.assertIn("needs.scope.outputs.lane_requested == 'true'", condition("promotion_gate"))

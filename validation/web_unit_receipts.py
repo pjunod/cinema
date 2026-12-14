@@ -31,9 +31,10 @@ COMMANDS = {
 }
 LEGACY_JOB_SHA256 = '438b7d51e99d364e7f7ba1c2ea287d1872b9f18d2b0732d1e9eba04a7071f793'
 WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa8722194f3'
-# Reviewed Main ff74993e3 requested-lane producer. The full shared-workflow
+# Reviewed Main ff74993e3 requested-lane producer, waiting on the structural
+# gate instead of preflight; its steps are unchanged. The full shared-workflow
 # and original-execution checks still bind receipt reuse.
-CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
+CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b387942'
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
 # PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
 # PR #2179 changes only the android and android-release recipes.
