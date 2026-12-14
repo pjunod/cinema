@@ -702,7 +702,7 @@ async fn start_next(worker: &LocalWorker<'_>) {
         translation.promotions().hold_back(&chosen.0.source, false);
     };
     let limits = worker.reads.read_attestation_limits().await;
-    let Some(lane) = read_attestation::try_hash_lane() else {
+    let Some(lane) = translation.reads.try_hash_lane() else {
         return;
     };
     let Some(permit) = worker.reads.admit_read_attestation(limits) else {
@@ -744,24 +744,34 @@ async fn start_next(worker: &LocalWorker<'_>) {
             yield_demand: (!demanded).then_some(demand_yield),
         };
         let scope = owned.scope();
-        let outcome = hash(scope, &promotion, hash_scope, lane, permit).await;
-        let translation = scope.translation;
-        {
-            let mut promotions = translation.promotions();
-            promotions.running = None;
-            match &outcome {
-                Outcome::Paused => promotions.hold_back(&promotion.source, false),
-                Outcome::Failed => promotions.hold_back(&promotion.source, true),
-                Outcome::Hashed(_) | Outcome::Changed => {}
-            }
-        }
-        match outcome {
+        // The node's one running promotion ends only once its outcome is
+        // recorded, and on every exit, a panic included: a pass never sees a
+        // finished hash as unhashed, and promotion never stalls for the boot.
+        let _running = Finish(scope.translation);
+        match hash(scope, &promotion, hash_scope, lane, permit).await {
             Outcome::Hashed(sha256) => promotion.source.set_content_sha256(sha256),
             Outcome::Changed => discard(scope, &promotion.source).await,
-            Outcome::Paused | Outcome::Failed => {}
+            Outcome::Paused => scope
+                .translation
+                .promotions()
+                .hold_back(&promotion.source, false),
+            Outcome::Failed => scope
+                .translation
+                .promotions()
+                .hold_back(&promotion.source, true),
         }
-        translation.wake.notify_one();
     });
+}
+
+/// Clears the running promotion and wakes the worker when the spawned hash
+/// task ends, however it ends.
+struct Finish<'a>(&'a super::Runtime);
+
+impl Drop for Finish<'_> {
+    fn drop(&mut self) {
+        self.0.promotions().running = None;
+        self.0.wake.notify_one();
+    }
 }
 
 /// Hash the held object of `promotion.source` to its end on an independent

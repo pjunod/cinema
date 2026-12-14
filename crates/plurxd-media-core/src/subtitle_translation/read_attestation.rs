@@ -29,21 +29,6 @@ const NO_BORROWED_SLOT: u8 = MAX_ENTRIES as u8;
 /// Read attestations and borrowed slots never use it, so a long promotion
 /// hash takes no slot from playback preparation.
 const PROMOTION_SLOT: u8 = MAX_ENTRIES as u8 - 1;
-static HASH_IO: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
-/// The node's one full-source hash I/O lane, taken without waiting. Read
-/// attestation and provisional-source promotion share it.
-pub(super) fn try_hash_lane() -> Option<tokio::sync::OwnedSemaphorePermit> {
-    Arc::clone(&HASH_IO).try_acquire_owned().ok()
-}
-/// Wait for the node's hash lane: tests that must hold it queue behind any
-/// other test's hash instead of polling.
-#[cfg(test)]
-pub(super) async fn hash_lane() -> tokio::sync::OwnedSemaphorePermit {
-    Arc::clone(&HASH_IO)
-        .acquire_owned()
-        .await
-        .expect("the hash lane is never closed")
-}
 /// The coordinator lease resource of the node's one promotion hash.
 pub(super) fn promotion_resource(node_id: &str) -> String {
     format!("subtitle-read-attest:{node_id}:{PROMOTION_SLOT}")
@@ -133,6 +118,10 @@ pub(crate) struct ReadAttestations {
     borrowed_slot: AtomicU8,
     cancel: CancellationToken,
     waiting: Arc<YieldSignal>,
+    /// The node's one full-source hash I/O lane. Read attestation and
+    /// provisional-source promotion share it; it belongs to the node's
+    /// runtime, so separate nodes (and test fixtures) never contend.
+    hash_io: Arc<Semaphore>,
 }
 pub struct ReadPreparationSlot {
     owner: Arc<ReadAttestations>,
@@ -176,7 +165,18 @@ impl ReadAttestations {
             borrowed_slot: AtomicU8::new(NO_BORROWED_SLOT),
             cancel: CancellationToken::new(),
             waiting: Arc::new(YieldSignal::new()),
+            hash_io: Arc::new(Semaphore::new(1)),
         })
+    }
+    /// The node's hash lane, taken without waiting.
+    pub(super) fn try_hash_lane(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.hash_io).try_acquire_owned().ok()
+    }
+    /// Hold the node's hash lane, as a long hash would.
+    #[cfg(test)]
+    pub(super) fn hash_lane(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.try_hash_lane()
+            .expect("a fresh node's hash lane is free")
     }
     /// Allocation shares the subtitle cache lock and its existing lease keys.
     pub(super) fn try_borrow_slot(self: &Arc<Self>) -> Option<ReadPreparationSlot> {
@@ -326,7 +326,7 @@ impl ReadAttestations {
             return result;
         }
         let limits = services.transcode.read_attestation_limits().await;
-        let Ok(lane) = Arc::clone(&HASH_IO).try_acquire_owned() else {
+        let Some(lane) = self.try_hash_lane() else {
             // A background promotion yields the lane to this reader.
             self.waiting.signal();
             return Err(pending());

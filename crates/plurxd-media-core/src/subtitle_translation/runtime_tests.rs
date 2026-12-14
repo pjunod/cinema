@@ -1643,13 +1643,12 @@ async fn promotion_survives_a_same_boot_retry_and_a_lost_queue() {
 
 #[tokio::test]
 async fn a_waiting_reader_preempts_promotion_and_the_hash_parks_its_prefix() {
-    use super::super::read_attestation::{hash_lane, promotion_resource, HashScope, Hashed, Work};
+    use super::super::read_attestation::{promotion_resource, HashScope, Hashed, Work};
     let mut f = registered_fixture().await;
     let (held, _asset) = provisional(&mut f).await;
     let translation = &f.state.subtitle_models.translation;
-    // The node's one hash lane is busy. Another test's hash may hold the
-    // process-wide lane first: queue behind it rather than poll.
-    let lane = hash_lane().await;
+    // The node's one hash lane is busy.
+    let lane = translation.reads.hash_lane();
     // A foreground read attestation finds it held and says it waits...
     assert!(translation
         .reads
