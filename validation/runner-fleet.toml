@@ -109,6 +109,19 @@ job = "uncapped"
 label = "ci-fleet-plurx-uncapped-v1"
 trust = "same_repository"
 
+# The replicated Store shards, on CI Fleet's Firecracker scheduler. Trusted
+# as the persistent runners trust this repository's own pull requests (never
+# a fork). The switch routes every shard to this label; with it off they keep
+# the bounded nonvoter compile pool. CI Fleet places them only on the
+# non-voter slots its Store policy lists in `hosts`.
+[[ephemeral_jobs]]
+workflow = ".forgejo/workflows/store-shards.yml"
+job = "shard"
+label = "ci-fleet-plurx-store-v1"
+trust = "same_repository"
+switch_variable = "CI_FLEET_STORE_SHARDS"
+switch_value = "firecracker"
+
 # A targeted WAL workflow on main. CI Fleet checks reviewed workflow content
 # before offering this job to an ephemeral Firecracker runner.
 [[ephemeral_jobs]]

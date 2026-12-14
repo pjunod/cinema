@@ -259,12 +259,49 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                          "cpu.max": "1600000 100000", "cpuset.cpus.effective": "0-15",
                          "pids.max": "8192"}
 
-    def job(self, path, name, *, archive_vm=False):
+    # The Store shards have two routes as well: the compile pool, or a one-job CI Fleet
+    # Firecracker VM. The guest gives the container the VM's vCPUs and its memory less 2 GiB,
+    # so on that route the container options and the checked bounds are the VM's.
+    STORE_JOB = (".forgejo/workflows/store-shards.yml", "shard")
+    STORE_SWITCH = "vars.CI_FLEET_STORE_SHARDS == 'firecracker'"
+    STORE_RUNS_ON = ("${{ fromJSON(" + STORE_SWITCH + " && '[\"ci-fleet-plurx-store-v1\"]'"
+                     " || '[\"ci-nonvoter-compile-amd64\"]') }}")
+    STORE_VM_CAPS = {"--memory": "4096m", "--memory-swap": "4096m", "--cpus": "2",
+                     "--cpuset-cpus": "0-1", "--pids-limit": "4096"}
+    STORE_VM_EFFECTIVE = {"memory.max": "4294967296", "memory.swap.max": "0",
+                          "cpu.max": "200000 100000", "cpuset.cpus.effective": "0-1",
+                          "pids.max": "4096"}
+
+    def store_route(self, block, store_vm):
+        """The Store shard job as its runner reads it on one route."""
+        self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", block), [self.STORE_RUNS_ON])
+        block = block.replace("    runs-on: " + self.STORE_RUNS_ON,
+                              "    runs-on: " + ("[ci-fleet-plurx-store-v1]" if store_vm else self.COMPILE_ROUTE))
+        choice = re.compile(r"\$\{\{ " + re.escape(self.STORE_SWITCH)
+                            + r" && '((?:[^'\n]|'')*)' \|\| '((?:[^'\n]|'')*)' \}\}")
+        # Two choices besides the runner: the container's options and the bounds the first step checks.
+        self.assertEqual(len(choice.findall(block)), 2)
+        block = choice.sub(lambda match: match[1 if store_vm else 2].replace("''", "'"), block)
+        code = "\n".join(line for line in block.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("CI_FLEET_STORE_SHARDS", code)
+        return block
+
+    def test_the_store_shard_vm_route_checks_the_container_its_guest_sizes(self):
+        block = self.job(*self.STORE_JOB, store_vm=True)
+        header = block.split("    steps:\n", 1)[0]
+        options = re.search(r"(?m)^      options: (.+)$", header)[1].split()
+        self.assertEqual(dict(zip(options[::2], options[1::2])), self.STORE_VM_CAPS)
+        for name, value in self.STORE_VM_EFFECTIVE.items():
+            self.assertIn(f"{name}={value}" if " " not in value else f"'{name}={value}'", block)
+
+    def job(self, path, name, *, archive_vm=False, store_vm=False):
         workflow = (ROOT / path).read_text()
         matches = re.findall(r"(?ms)^  " + name + r":\n.*?(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
         self.assertEqual(len(matches), 1)
         if (path, name) == self.ARCHIVE_JOB:
             return self.archive_route(matches[0], archive_vm)
+        if (path, name) == self.STORE_JOB:
+            return self.store_route(matches[0], store_vm)
         self.assertNotIn("RUST_UNITS_ARCHIVE", matches[0])
         return matches[0]
 
@@ -369,6 +406,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                 name, block = match.groups()
                 if (".forgejo/workflows/" + path.name, name) == self.ARCHIVE_JOB:
                     block = self.archive_route(match.group(0), False).split("\n", 1)[1]
+                if (".forgejo/workflows/" + path.name, name) == self.STORE_JOB:
+                    block = self.store_route(match.group(0), False).split("\n", 1)[1]
                 header = block.split("    steps:\n", 1)[0]
                 if "ci-nonvoter-compile-amd64" not in header:
                     continue

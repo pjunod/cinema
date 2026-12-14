@@ -57,6 +57,15 @@ ARCHIVE_RUNS_ON = re.compile(
     r" && '(\[[^'\n]*\])' \|\| '(\[[^'\n]*\])'\) \}\}$"
 )
 
+# A job CI Fleet's Firecracker scheduler may run, routed by its roster
+# `switch_variable`: the switch value selects the job's one ephemeral label
+# (`[[ephemeral_jobs]]`), anything else its rostered persistent route. The
+# groups are the variable, the value, the ephemeral label and the fallback.
+EPHEMERAL_SWITCH_RUNS_ON = re.compile(
+    r"(?m)^ +runs-on: \$\{\{ fromJSON\(vars\.([A-Z][A-Z0-9_]*) == '([a-z0-9-]+)'"
+    r" && '\[\"(ci-fleet-[a-z0-9-]+)\"\]' \|\| '(\[[^'\n]*\])'\) \}\}$"
+)
+
 
 def load_roster(source: str | Path) -> dict:
     """Parse runner-fleet.toml from a path or from its text."""
@@ -101,7 +110,9 @@ def workflow_label_sets(block: str) -> list[tuple[str, ...]]:
     routed = [tuple(json.loads(literal))
               for pattern in (RUST_PARTITION_RUNS_ON, ARCHIVE_RUNS_ON)
               for branches in pattern.findall(block) for literal in branches]
-    return direct + matrix + routed
+    switched = [labels for _, _, label, fallback in EPHEMERAL_SWITCH_RUNS_ON.findall(block)
+                for labels in ((label,), tuple(json.loads(fallback)))]
+    return direct + matrix + routed + switched
 
 
 def scaler_pools(roster: dict) -> tuple[dict, ...]:
