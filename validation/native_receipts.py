@@ -146,7 +146,10 @@ BUILD_SPECS = {
     # Playback info adds its page-model Node test to web-unit-check and the
     # separate playback-info-browser-check target, whose fixture lives in a
     # private mktemp directory; no native recipe changes.
-    'Makefile': 'c0fb59cb69019767f81c50da70ac71f4491ee9ac77c1dacfa2eb437e9938e358',
+    # Playback info also runs android-test's Kotlin compiler out of process
+    # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
+    # changes.
+    'Makefile': '30f710a7a65a328768103cb5b5f1f0d5b1fd5b06bc8d1b45043f4ecfe252a5ce',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

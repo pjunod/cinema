@@ -2132,11 +2132,18 @@ android-image: # Build the pinned Android build-env image (JDK 25 + SDK)
 	  docker build --platform $(ANDROID_PLATFORM) -t $(ANDROID_IMAGE) clients/android; \
 	fi
 
+# The Kotlin compiler runs out of process here, so it exits when compilation
+# does. Left as a daemon it stays resident, about 2.2 GiB, through the whole
+# test task of this one-shot build, and with the native-graphics tests in the
+# test worker the job no longer fitted its runner: the Gradle daemon was
+# killed 40 s into testDebugUnitTest on both runs that tried (15390, 15535).
+# The gradlew line stays as it is: validation reads it from the job log.
 .PHONY: android-test
 android-test: android-image ## Run Android JVM unit tests + lint in the pinned image
 	docker run --rm --platform $(ANDROID_PLATFORM) \
 	  -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	  -e GRADLE_USER_HOME=/workspace/clients/android/.gradle-validation \
+	  -e GRADLE_OPTS=-Dorg.gradle.project.kotlin.compiler.execution.strategy=out-of-process \
 	  -v "$(CURDIR)":/workspace -w /workspace/clients/android \
 	  $(ANDROID_IMAGE) ./gradlew --no-daemon testDebugUnitTest lintDebug
 

@@ -59,7 +59,9 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # Playback info adds its page-model Node test to web-unit-check and the
 # separate playback-info-browser-check target, whose fixture lives in a
 # private mktemp directory.
-MAKEFILE_SHA256 = 'c0fb59cb69019767f81c50da70ac71f4491ee9ac77c1dacfa2eb437e9938e358'
+# Playback info also runs android-test's Kotlin compiler out of process (one
+# GRADLE_OPTS line); no web command changes.
+MAKEFILE_SHA256 = '30f710a7a65a328768103cb5b5f1f0d5b1fd5b06bc8d1b45043f4ecfe252a5ce'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
