@@ -40,6 +40,9 @@ CONTAINER_ENV = {
     "RUST_TEST_THREADS": "2",
     "RUST_MIN_STACK": "8388608",
     "PLURX_SHARING_FIXTURE_IP": FIXTURE_IP,
+    # Custody fixtures refuse the container's overlay /tmp; keep test temp
+    # directories on the bind-mounted job volume, as the other CI jobs do.
+    "TMPDIR": "/opt/coverage-output/tmp",
 }
 PACKAGES = (
     "build-essential ca-certificates clang cmake curl git iproute2 jq libssl-dev "
@@ -229,6 +232,9 @@ def campaign_script(commit, digest, epoch, native, qualification=False):
     flags = ' --qualification' if qualification else ' --native' if native else ''
     # Inputs below are generated hex/integer identities, never shell text from callers.
     return f"""set -euo pipefail
+# Match the Linux allowlist in resource_custody/storage.rs before any work.
+install -d -m 700 "$TMPDIR"
+case "$(stat -f -c %t "$TMPDIR")" in ef53|58465342|9123683e|2fc12fc1) ;; *) echo "TMPDIR $TMPDIR is not a supported local durable filesystem: $(stat -f -c '%t %T' "$TMPDIR")" >&2; exit 1;; esac
 . /etc/os-release
 test "$ID" = {distribution} && test "$VERSION_ID" = {version}
 apt-get -o Acquire::Retries=3 update
