@@ -86,6 +86,15 @@ class AppleTVNavigationGateTests(unittest.TestCase):
         from validation import native_receipts
 
         block = native_receipts.native_block(mirror_guard.read_file(ROOT / ".forgejo/workflows/main-fast-lane.yml"))
+        # Undo the structural gate first: the producer that waited on preflight.
+        gate = (("needs: [scope, structure]", "needs: [scope, preflight]"),
+                ("# Requested lane only, once the structural gate passed.",
+                 "# Requested lane only: its preflight ran and passed."),
+                ("needs.structure.result == 'success'", "needs.preflight.result == 'success'"))
+        for now, earlier in gate:
+            self.assertEqual(block.count(now), 1)
+            block = block.replace(now, earlier)
+        self.assertEqual(hashlib.sha256(block.encode()).hexdigest(), native_receipts.PREFLIGHT_GATED_JOB_SHA256)
         start = block.index("          # About 300 MB per run.")
         comment = block[start:block.index("          retention-days: 14\n", start)]
         before = block.replace(comment + "          retention-days: 14\n", "          retention-days: 90\n")

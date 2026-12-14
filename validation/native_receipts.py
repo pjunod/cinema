@@ -52,6 +52,9 @@ LEGACY_JOB_SHA256 = 'c6b5c40ac94f5505d0afd1f9d724a9fec8ca4f5a077fff01a6e738933bd
 # The same producer before its TV evidence went from 90 to 14 days' retention
 # (plurx#1932): the job is unchanged, only how long its artifact is kept.
 RETENTION90_JOB_SHA256 = '7edf7a8e71d8096ce3f51b11afcab6184b6d91b51148d1668f055b12b2ade5bf'
+# The same producer before it waited on the structural gate instead of
+# preflight: only its `needs`, condition and that condition's comment differ.
+PREFLIGHT_GATED_JOB_SHA256 = 'f5b2b114ccc2a74deee85edc19907ce76a0fc8209eb335e07a14c8084b9a38a9'
 MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_EXPANDED = 2 * 1024 * 1024 * 1024
 MAX_MEMBERS = 50000
@@ -184,7 +187,8 @@ def producer(commit, current):
     old = native_block(mirror_guard.strip(read_workflow(commit, WORKFLOW, git)))
     now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
     require(hashlib.sha256(old.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
-                                                         RETENTION90_JOB_SHA256) or old == now,
+                                                         RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256)
+            or old == now,
             'Unknown native workflow producer')
     # The adapter's own adoption records are deliberately never accepted as
     # native origin evidence; producer output must still be an original pass.

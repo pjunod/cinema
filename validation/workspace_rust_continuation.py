@@ -395,6 +395,12 @@ COVERAGE_WORKFLOW_BASES = {
     ),
     RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),    # Only scheduling changes: a `structure` job (scripts/ci-structure-check) gates the
+    # jobs that waited on preflight and the final gates require it; the vod_web and
+    # transport voter/learner comments name their capacity and cost edges. Preflight and every
+    # compile and test step, image and bound are the previous workflow's.
+    'daf73c7000869b6ae48d39721b694acdab2777488db21290007aa464b7a76f8a': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }
 

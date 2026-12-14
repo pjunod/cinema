@@ -191,12 +191,16 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # shard, verdict and merge-base commands and the continuation schema are unchanged.
 # #2509 extends archive retention to two days to cover Forgejo rounding.
 # The archive command, selected tests, runner bounds and verdict are unchanged.
+# main-fast-lane.yml re-reviewed for the structural gate: a `structure` job
+# (scripts/ci-structure-check) replaces preflight as what the compile and test jobs wait
+# on, and the promotion gate requires it too; preflight still gates promotion. Every
+# compile and test command, filter, image and bound is unchanged.
 # rust_units.py re-reviewed for the shared evidence ledger: its evidence frames, JUnit reading,
 # nextest event stream and nextest runner move unchanged into validation/evidence.py, which
 # joins this harness and the manifest's; the frame prefixes, error class and every select,
 # shard, verdict, merge-base and archive command, filter, image and bound are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
- '.github/workflows/main-fast-lane.yml': 'b39a8163214e67ce31157f8cf483919bf2914b824488392f214c4ef8590e2285',
+ '.github/workflows/main-fast-lane.yml': '73b9a3bbcc2aad573541cf6477c7942d29322f540bf791e114b3f0b4a7307e48',
  '.github/workflows/rust-units.yml': 'd3f86a4a885fb4a074aca2b7e86afe07220f882f7e8d9aef555b8e06f5e0b5d1',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
