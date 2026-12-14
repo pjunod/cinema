@@ -8,9 +8,10 @@ publish.workspace = true
 repository.workspace = true
 
 [features]
-# The harness includes the production serving fence and always exercises Raft.
+# The harness checks the production serving fence and always exercises Raft,
+# so it turns on plurxd-cluster's replicated fence.
 default = ["cluster"]
-cluster = []
+cluster = ["plurxd-cluster/cluster"]
 
 [dependencies]
 anyhow = { workspace = true }
