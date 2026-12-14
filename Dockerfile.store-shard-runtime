@@ -2,13 +2,16 @@
 
 # The runtime of a replicated Store shard: the job container a shard's
 # one-job CI Fleet VM pulls before it runs the build-once `store_contract`
-# binary. A shard only checks out the tree, fetches that binary, runs
+# binary. Outside coverage runs a shard only checks out `validation/`,
+# fetches and unpacks that binary (Python's lzma), runs
 # `python3 -m validation.store_shard` (standard library only) and uploads its
 # receipt, so it needs Node (the checkout and artifact actions), Python 3,
-# git and the binary's shared libraries, about 80 MB instead of the
-# 1.65 GB `plurx-ci` image. The binary is built on rust:1.97.1-bookworm, so
-# this image stays on Bookworm for the same glibc.
-FROM node:22-bookworm-slim AS store-shard-runtime
+# git and the binary's shared libraries (libssl3; SQLite is bundled), about
+# 80 MB instead of the 1.65 GB `plurx-ci` image. Coverage runs need the Rust
+# toolchain's LLVM tools and keep `plurx-ci`. The binary is built on
+# rust:1.97.1-bookworm, so this image stays on Bookworm for the same glibc,
+# and on the same pinned Node as `plurx-ci` (Dockerfile).
+FROM node:22.23.4-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS store-shard-runtime
 ARG PLURX_STORE_RUNTIME_SOURCE_SHA=""
 LABEL org.opencontainers.image.revision=${PLURX_STORE_RUNTIME_SOURCE_SHA}
 RUN apt-get update \

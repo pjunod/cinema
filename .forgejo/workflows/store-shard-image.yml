@@ -47,9 +47,13 @@ jobs:
             -f Dockerfile.store-shard-runtime -t "$tag" .
           docker run --rm -v "$PWD:/src:ro" -w /src "$tag" sh -ec '
             node --version | grep -E "^v22\."
-            python3 --version
+            command -v bash
+            python3 -c "import hashlib, json, lzma, shutil, subprocess"
             git --version
+            git config --global --add safe.directory /src
+            git -C /src rev-parse --verify "HEAD^{tree}" >/dev/null
             test -e /usr/lib/x86_64-linux-gnu/libssl.so.3
+            test -e /usr/lib/x86_64-linux-gnu/libcrypto.so.3
             python3 -m validation.store_shard --help >/dev/null'
           test "$(docker image inspect "$tag" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
           docker push "$tag"
@@ -59,5 +63,5 @@ jobs:
           echo "store-shard-image digest: $image"
           {
             echo "### Store shard image"
-            echo "source \`$GITHUB_SHA\`, published \`$image\`; pin \`${image#*@}\` in store-shards.yml's shard job"
+            echo "source \`$GITHUB_SHA\`, published \`$image\`. Pin \`${image#*@}\` in store-shards.yml's shard job only after one shard runs green in it (checkout, artifact round trip and the binary's loader are not exercised here)."
           } >> "$GITHUB_STEP_SUMMARY"
