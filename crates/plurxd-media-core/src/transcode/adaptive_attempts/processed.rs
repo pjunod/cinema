@@ -352,7 +352,7 @@ impl TranscodeManager {
                 serde_json::from_str(&previous.recipe_json).map_err(|error| error.to_string())?;
             if !deferred_fel_incumbent_unchanged(
                 &previous,
-                &envelope,
+                envelope,
                 catalog.candidate.id,
                 query.copy_contract,
             ) {
