@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Publish and pin the daemon build's Rust toolchain image (Dockerfile, stage `build-toolchain`).
+
+    scripts/rust-toolchain-image input       # sha256 of the stage's instructions and rust-toolchain.toml
+    scripts/rust-toolchain-image publish [--ref BRANCH]
+                                             # dispatch rust-toolchain-image.yml on BRANCH (default: the
+                                             # current branch, which must be pushed), wait, print digest
+    scripts/rust-toolchain-image publish --run N
+                                             # the digest of finished publish run N (every job green)
+    scripts/rust-toolchain-image pin sha256:<64 hex>
+                                             # record that digest, and this tree's recipe, in Dockerfile
+    scripts/rust-toolchain-image check       # the pin was made for this tree's recipe
+    scripts/rust-toolchain-image reference REGISTRY
+                                             # REGISTRY/noirr/plurx-rust-toolchain@sha256:… for a build context
+    docker buildx imagetools inspect IMAGE --format '{{json .Image}}' \
+        | scripts/rust-toolchain-image require-published
+                                             # IMAGE records this tree's recipe on every platform
+
+Bumping the image is: change the stage or rust-toolchain.toml, push the branch,
+`scripts/rust-toolchain-image publish`, then `scripts/rust-toolchain-image pin
+<digest>` and commit. `publish` needs the git-ignored
+`scripts/ci-failures.fleet.json` (forge_url, repo, token_file), shaped like the
+committed `scripts/ci-failures.fleet.example.json`.
+docs/ci/RUST-TOOLCHAIN-IMAGE.md is the reference.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+STAGE = "build-toolchain"
+REPOSITORY = "noirr/plurx-rust-toolchain"
+WORKFLOW = "rust-toolchain-image.yml"
+PUBLISH_JOB = "publish the toolchain image index"
+DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+UNPINNED = "sha256:" + "0" * 64
+RECIPE_LINE = re.compile(r"(?m)^(# build-toolchain-recipe-sha256: )([0-9a-f]{64})$")
+LABEL = "tv.plurx.rust-toolchain-input"
+IMAGE_LINE = re.compile(rf"(?m)^(# build-toolchain-image: {REPOSITORY}@)(sha256:[0-9a-f]{{64}})$")
+PUBLISHED = re.compile(
+    rf"rust-toolchain-image digest: \S+/{REPOSITORY}@(sha256:[0-9a-f]{{64}}) input ([0-9a-f]{{64}})"
+)
+REGISTRY = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?$")
+_FROM = re.compile(r"(?im)^[ \t]*FROM[ \t]+\S+(?:[ \t]+AS[ \t]+(\S+))?[ \t]*$")
+
+
+def stage_instructions(dockerfile: str) -> str:
+    """The stage's instructions, without its comments and blank lines."""
+    stages = list(_FROM.finditer(dockerfile))
+    found = [index for index, match in enumerate(stages) if match.group(1) == STAGE]
+    if len(found) != 1:
+        raise SystemExit(f"rust-toolchain-image: Dockerfile must define exactly one stage named {STAGE}")
+    end = stages[found[0] + 1].start() if found[0] + 1 < len(stages) else len(dockerfile)
+    lines = dockerfile[stages[found[0]].start():end].splitlines()
+    return "\n".join(line.rstrip() for line in lines if line.strip() and not line.lstrip().startswith("#"))
+
+
+def image_input() -> str:
+    """The identity of the image: what the stage runs and the toolchain file it copies."""
+    recipe = stage_instructions((ROOT / "Dockerfile").read_text(encoding="utf-8")).encode()
+    return hashlib.sha256(recipe + b"\0" + (ROOT / "rust-toolchain.toml").read_bytes()).hexdigest()
+
+
+def pinned() -> tuple[str, str]:
+    """The recorded (recipe, digest) pair; exactly one of each line."""
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    recipes, images = RECIPE_LINE.findall(dockerfile), IMAGE_LINE.findall(dockerfile)
+    if len(recipes) != 1 or len(images) != 1:
+        raise SystemExit("rust-toolchain-image: Dockerfile must carry one build-toolchain-recipe-sha256 "
+                         f"line and one build-toolchain-image: {REPOSITORY}@sha256 line")
+    return recipes[0][1], images[0][1]
+
+
+def check() -> list[str]:
+    recipe, digest = pinned()
+    problems = []
+    if digest == UNPINNED:
+        problems.append("Dockerfile pins no published toolchain image")
+    if recipe != image_input():
+        problems.append(
+            f"the pinned toolchain image was published for recipe {recipe}, but this tree's is "
+            f"{image_input()}: run `scripts/rust-toolchain-image publish` and pin the digest it prints"
+        )
+    return problems
+
+
+def pin(digest: str) -> bool:
+    if not DIGEST.fullmatch(digest) or digest == UNPINNED:
+        raise SystemExit(f"rust-toolchain-image: not a sha256 manifest digest: {digest!r}")
+    pinned()
+    path = ROOT / "Dockerfile"
+    text = path.read_text(encoding="utf-8")
+    updated = IMAGE_LINE.sub(lambda m: m.group(1) + digest, text)
+    # The recipe hash leaves comments out, so writing the pin does not change it.
+    updated = RECIPE_LINE.sub(lambda m: m.group(1) + image_input(), updated)
+    path.write_text(updated, encoding="utf-8")
+    return updated != text
+
+
+def reference(registry: str) -> str:
+    if not REGISTRY.fullmatch(registry):
+        raise SystemExit(f"rust-toolchain-image: registry must be a hostname with optional port: {registry!r}")
+    problems = check()
+    if problems:
+        raise SystemExit("\n".join(f"rust-toolchain-image: {problem}" for problem in problems))
+    return f"{registry}/{REPOSITORY}@{pinned()[1]}"
+
+
+def recorded_inputs(image: object) -> list[str]:
+    """Every recipe label in an `imagetools inspect --format '{{json .Image}}'` document.
+
+    One image prints its configuration; an index prints one per platform, keyed
+    by platform. Each configuration found counts, labelled or not.
+    """
+    found = []
+    if isinstance(image, dict):
+        config = image.get("config")
+        if isinstance(config, dict) and ("Labels" in config or "Env" in config):
+            found.append((config.get("Labels") or {}).get(LABEL, ""))
+        else:
+            for value in image.values():
+                found.extend(recorded_inputs(value))
+    return found
+
+
+def require_published(document: str) -> list[str]:
+    """Problems with a pulled image's own record of the recipe it was built from."""
+    try:
+        inputs = recorded_inputs(json.loads(document))
+    except json.JSONDecodeError:
+        inputs = []
+    if not inputs:
+        return ["the registry returned no image configuration to read the recipe from"]
+    stale = sorted({value or "none" for value in inputs if value != image_input()})
+    if stale:
+        return [f"the pinned toolchain image was built from recipe {', '.join(stale)}, but this tree's is "
+                f"{image_input()}: run `scripts/rust-toolchain-image publish` and pin the digest it prints"]
+    return []
+
+
+def forge():
+    """The forge client of scripts/rust-gate-image: one config file and one API helper for both."""
+    path = ROOT / "scripts" / "rust-gate-image"
+    loader = importlib.machinery.SourceFileLoader("rust_gate_image", str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def published_digest(client, config: dict, run: dict) -> str:
+    """The digest a finished, fully green publish run printed for this tree's recipe."""
+    if run.get("status") != "success":
+        raise SystemExit(f"rust-toolchain-image: run {run.get('id')} ended {run.get('status')}; pin nothing from it")
+    jobs = json.loads(client.api(config, "GET", f"actions/runs/{run['id']}/jobs?page=1&limit=20"))
+    for job in jobs:
+        if job["name"] == PUBLISH_JOB:
+            log = client.api(config, "GET", f"actions/jobs/{job['id']}/logs").decode("utf-8", "replace")
+            found = set(PUBLISHED.findall(log))
+            if len(found) == 1:
+                digest, built_from = found.pop()
+                if built_from != image_input():
+                    raise SystemExit(f"rust-toolchain-image: run {run['id']} published recipe {built_from}, "
+                                     f"but this tree's is {image_input()}; publish from this tree")
+                return digest
+    raise SystemExit(f"rust-toolchain-image: run {run['id']} printed no unique digest")
+
+
+def publish(ref: str | None, wait_seconds: int) -> str:
+    client = forge()
+    config = client.forge_config()
+    if ref is None:
+        ref = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=ROOT, check=True,
+                             capture_output=True, text=True).stdout.strip()
+    listing = f"actions/runs?page=1&limit=20&workflow_id={WORKFLOW}"
+    before = {run["id"] for run in json.loads(client.api(config, "GET", listing)).get("workflow_runs", [])}
+    client.api(config, "POST", f"actions/workflows/{WORKFLOW}/dispatches", {"ref": ref})
+    print(f"dispatched {WORKFLOW} on {ref}; waiting (up to {wait_seconds}s)", file=sys.stderr)
+    finished = ("success", "failure", "cancelled", "skipped")
+    deadline = time.monotonic() + wait_seconds
+    run = None
+    while time.monotonic() < deadline:
+        time.sleep(15)
+        runs = json.loads(client.api(config, "GET", listing)).get("workflow_runs", [])
+        fresh = [r for r in runs if r["id"] not in before and r.get("workflow_id") == WORKFLOW]
+        if not fresh:
+            continue
+        run = fresh[0]
+        if run["status"] in finished:
+            break
+    if run is None:
+        raise SystemExit(f"rust-toolchain-image: no publish run appeared within {wait_seconds}s")
+    if run["status"] not in finished:
+        raise SystemExit(f"rust-toolchain-image: run {run['id']} still {run['status']}; "
+                         f"later: scripts/rust-toolchain-image publish --run {run['id']}")
+    return published_digest(client, config, run)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("input")
+    sub.add_parser("check")
+    p = sub.add_parser("pin")
+    p.add_argument("digest")
+    p = sub.add_parser("reference")
+    p.add_argument("registry")
+    sub.add_parser("require-published")
+    p = sub.add_parser("publish")
+    p.add_argument("--ref")
+    p.add_argument("--run", type=int, help="read the digest of an already finished publish run instead")
+    p.add_argument("--wait", type=int, default=3600)
+    args = parser.parse_args(argv)
+    if args.command == "input":
+        print(image_input())
+    elif args.command in ("check", "require-published"):
+        problems = check() if args.command == "check" else require_published(sys.stdin.read())
+        for problem in problems:
+            print(f"rust-toolchain-image: {problem}", file=sys.stderr)
+        return 1 if problems else 0
+    elif args.command == "pin":
+        print("pinned in Dockerfile" if pin(args.digest) else "nothing to change (already pinned)")
+    elif args.command == "reference":
+        print(reference(args.registry))
+    else:
+        if args.run:
+            client = forge()
+            config = client.forge_config()
+            digest = published_digest(client, config, json.loads(client.api(config, "GET", f"actions/runs/{args.run}")))
+        else:
+            digest = publish(args.ref, args.wait)
+        print(digest)
+        print(f"next: scripts/rust-toolchain-image pin {digest}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2058,6 +2058,7 @@ paths = [
   "scripts/ci-cargo-cache-prepare",
   "scripts/ci-cargo-jobs",
   "scripts/rust-gate-image",
+  "scripts/rust-toolchain-image",
   "Dockerfile.rust-gate",
   "scripts/ci-image-probe",
   "scripts/ci-toolchain-check",

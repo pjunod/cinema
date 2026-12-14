@@ -129,6 +129,89 @@ class RustGateTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     image.pin("latest")
 
+    def test_the_daemon_build_pins_a_toolchain_image_published_for_this_tree(self):
+        image = load_script("rust-toolchain-image")
+        # The recipe recorded beside the pin is this tree's: a change to the
+        # stage or to rust-toolchain.toml without a publication fails here,
+        # in the cheap gate, not in a qualification run.
+        self.assertEqual(image.check(), [])
+        recipe, digest = image.pinned()
+        self.assertEqual(recipe, image.image_input())
+        self.assertEqual(image.reference("forge.lan:3000"), "forge.lan:3000/noirr/plurx-rust-toolchain@" + digest)
+        with self.assertRaises(SystemExit):
+            image.reference("forge.lan:3000/extra")
+        workflow = (ROOT / ".forgejo/workflows/rust-toolchain-image.yml").read_text()
+        self.assertEqual(re.findall(r"(?m)^on:\n  (\w+):$", workflow), ["workflow_dispatch"])
+        self.assertIn("--target " + image.STAGE + " \\\n", workflow)
+        self.assertIn('--label "' + image.LABEL + '=$input"', workflow)
+        self.assertIn("name: " + image.PUBLISH_JOB + "\n", workflow)
+        self.assertRegex('rust-toolchain-image digest: r/noirr/plurx-rust-toolchain@sha256:' + "a" * 64
+                         + " input " + "b" * 64, image.PUBLISHED)
+        self.assertIn('echo "rust-toolchain-image digest: $repository@$digest input $input"', workflow)
+        # The probe makes the consumer's own checks with the registry's copy:
+        # the recipe record, then the export head with networking off.
+        probe = workflow.split("\n  probe:\n", 1)[1]
+        self.assertIn("| scripts/rust-toolchain-image require-published", probe)
+        self.assertIn("--network none", probe)
+        self.assertIn('--build-context "' + image.STAGE + '=docker-image://$IMAGE"', probe)
+
+    def test_a_toolchain_pin_follows_the_recipe_and_not_its_comments(self):
+        image = load_script("rust-toolchain-image")
+        dockerfile = (
+            "# build-toolchain-recipe-sha256: " + "0" * 64 + "\n"
+            "# build-toolchain-image: noirr/plurx-rust-toolchain@sha256:" + "0" * 64 + "\n"
+            "FROM rust:1@sha256:" + "1" * 64 + " AS build-toolchain\n"
+            "# why\nCOPY rust-toolchain.toml ./\nRUN rustup toolchain install\n\n"
+            "FROM build-toolchain AS build\nCOPY . .\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "Dockerfile").write_text(dockerfile)
+            (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.97.1"\n')
+            with mock.patch.object(image, "ROOT", root):
+                self.assertEqual(len(image.check()), 2)
+                with self.assertRaises(SystemExit):
+                    image.reference("forge.lan:3000")
+                for refused in ("latest", "sha256:" + "0" * 64):
+                    with self.assertRaises(SystemExit):
+                        image.pin(refused)
+                self.assertTrue(image.pin("sha256:" + "c" * 64))
+                self.assertEqual(image.check(), [])
+                self.assertFalse(image.pin("sha256:" + "c" * 64))
+                first = image.image_input()
+                # A comment, and the later stages, are not the recipe.
+                text = (root / "Dockerfile").read_text()
+                (root / "Dockerfile").write_text(text.replace("# why\n", "# because\n").replace("COPY . .", "COPY src ."))
+                self.assertEqual(image.image_input(), first)
+                self.assertEqual(image.check(), [])
+                # The base, an instruction, and the toolchain file each are.
+                for old, new in (("1" * 64, "2" * 64), ("toolchain install", "toolchain install --profile minimal")):
+                    (root / "Dockerfile").write_text(text.replace(old, new))
+                    self.assertNotEqual(image.image_input(), first)
+                    self.assertEqual(len(image.check()), 1)
+                (root / "Dockerfile").write_text(text)
+                (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.0"\n')
+                self.assertEqual(len(image.check()), 1)
+
+    def test_a_pulled_toolchain_image_must_record_this_trees_recipe(self):
+        image = load_script("rust-toolchain-image")
+        want = image.image_input()
+        def config(value):
+            labels = {} if value is None else {image.LABEL: value}
+            return {"architecture": "arm64", "config": {"Env": ["PATH=/usr/local/cargo/bin"], "Labels": labels}}
+        index = {"linux/amd64": config(want), "linux/arm64": config(want)}
+        self.assertEqual(image.require_published(json.dumps(config(want))), [])
+        self.assertEqual(image.require_published(json.dumps(index)), [])
+        for stale in (config("f" * 64), config(None), {**index, "linux/arm64": config("f" * 64)},
+                      {**index, "linux/arm64": config(None)}):
+            with self.subTest(stale=stale):
+                problems = image.require_published(json.dumps(stale))
+                self.assertEqual(len(problems), 1)
+                self.assertIn("scripts/rust-toolchain-image publish", problems[0])
+        for unreadable in ("", "null", "{}", "not json"):
+            with self.subTest(unreadable=unreadable):
+                self.assertEqual(len(image.require_published(unreadable)), 1)
+
     def test_cargo_jobs_follow_the_container_limits(self):
         jobs = load_script("ci-cargo-jobs")
         gib = 1024**3
