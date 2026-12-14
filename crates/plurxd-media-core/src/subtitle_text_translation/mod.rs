@@ -260,7 +260,7 @@ mod tests {
 
     #[tokio::test]
     async fn text_artifact_input_holds_verified_bounded_bytes_without_media() {
-        let directory = tempfile::tempdir().expect("artifact fixture");
+        let directory = crate::test_tempdir().expect("artifact fixture");
         let path = directory.path().join("absent-media.mkv");
         let mut file = MediaFile {
             downloaded_subtitles: Vec::new(),
