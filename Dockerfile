@@ -27,8 +27,8 @@ ARG PLURX_MEDIA_RUNTIME_REPOSITORY=ghcr.io/pjunod/cinema-media-runtime
 # `scripts/rust-toolchain-image pin` takes that sha256 from the publish run
 # and refuses any other. The image records it too, and the job compares the
 # pulled image's record with this tree before it compiles.
-# build-toolchain-recipe-sha256: 0000000000000000000000000000000000000000000000000000000000000000
-# build-toolchain-image: noirr/plurx-rust-toolchain@sha256:0000000000000000000000000000000000000000000000000000000000000000
+# build-toolchain-recipe-sha256: 97d92d63413179e968a5a4c4bd4d85e3ec0753125404707454b147dd05f8f9ee
+# build-toolchain-image: noirr/plurx-rust-toolchain@sha256:9a21aba629df31b047e725d034c7df5acf0b0c330f5b079d2c7fd7e1712c29ed
 FROM rust:1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build-toolchain
 WORKDIR /src
 COPY rust-toolchain.toml ./
