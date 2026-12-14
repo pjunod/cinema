@@ -2,8 +2,8 @@
 # series tests failed under macOS's bash 3.2 and BSD find.
 [[fixes]]
 id = "linux-player.apply-series-bash-3-2"
-commits = ["795cb7a61"]
+commits = ["795cb7a6158ade190afb1292389690849c63f129", "eb707a3bb55010a716c2cad7418cdc604ceda5e9"]
 source = "clients/linux-player/packaging/apply-series.sh"
-source_anchor = "while IFS= read -r name; do"
+source_anchor = 'while IFS= read -r name || [ -n "$name" ]; do'
 test = "clients/linux-player/tests/test_packaging.py"
-test_anchor = "def test_patches_apply_in_series_order_not_name_order(self):"
+test_anchor = "def test_the_script_runs_on_bash_3_2_and_bsd_find(self):"
