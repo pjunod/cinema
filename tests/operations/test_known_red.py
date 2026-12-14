@@ -289,7 +289,7 @@ class KnownRedContractTest(unittest.TestCase):
         )
         # These tests run normally on Linux. A blanket ignore, a renamed
         # test or a different platform condition must fail the inventory.
-        source = "crates/plurxd/src/copyrange/local_tests.rs"
+        source = "crates/plurxd-media-core/src/copyrange/local_tests.rs"
         prefix = f"{source}::copyrange::local::tests::engine::"
         linux_ranges = {prefix + name for name in (
             "a_local_range_charges_the_source_as_a_rolling_local_session_does",

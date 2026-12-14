@@ -132,7 +132,7 @@ pub(crate) struct Serving {
 }
 
 impl Serving {
-    pub fn start(
+    pub(crate) fn start(
         prepared: Option<Prepared>,
         app: axum::Router,
         listener_stop: CancellationToken,

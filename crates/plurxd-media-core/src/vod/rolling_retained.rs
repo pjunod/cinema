@@ -269,7 +269,7 @@ impl RollingCollection {
 
     /// Whether this collection was abandoned before publication.
     #[cfg(test)]
-    pub fn abandoned(&self) -> bool {
+    pub(crate) fn abandoned(&self) -> bool {
         self.artifact.abandoned.load(Acquire)
     }
 

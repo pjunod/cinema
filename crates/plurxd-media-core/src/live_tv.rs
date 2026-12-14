@@ -1320,7 +1320,7 @@ pub struct LiveTvActivated {
     pub(crate) output: LiveTvOutput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) delivery: Option<LiveDeliveryPlan>,
-    pub live: bool,
+    pub(crate) live: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

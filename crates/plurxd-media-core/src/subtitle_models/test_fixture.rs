@@ -20,7 +20,7 @@ use super::{ModelWorker, Runtime};
 
 #[derive(Clone)]
 pub(crate) struct SubtitleWorkerFixture {
-    pub store: Arc<dyn Store>,
+    pub(crate) store: Arc<dyn Store>,
     pub(crate) node_id: String,
     pub(crate) runtime_cache_dir: PathBuf,
     pub(crate) shutdown: CancellationToken,

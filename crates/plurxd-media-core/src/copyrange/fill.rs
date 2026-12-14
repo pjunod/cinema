@@ -37,9 +37,9 @@ pub(crate) struct CopyGapFill<'a> {
     pub(crate) timescale: u32,
     pub(crate) gap: RangeGap,
     pub(crate) max_rows: usize,
-    pub runtime_cache: &'a Path,
+    pub(crate) runtime_cache: &'a Path,
     /// The phase's loss token. There is no deadline: a paused budget waits.
-    pub stop: &'a CancellationToken,
+    pub(crate) stop: &'a CancellationToken,
     /// The node's copy memory pool; a gap fill is a copy, and counts.
     pub(crate) copy_memory: &'a Arc<crate::admission::CopyMemoryPool>,
 }

@@ -37,7 +37,7 @@ pub(crate) struct RunLaunch {
     /// The graph family reservation the run's helper keeps admitted.
     pub(crate) reservation: crate::vodencode::EncodePermit,
     /// Bound on the helper process itself; each window has its own deadline.
-    pub deadline: Instant,
+    pub(crate) deadline: Instant,
     /// The helper invocation every later window must match ([`helper_key`]).
     pub(crate) key: Vec<String>,
 }

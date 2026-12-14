@@ -230,7 +230,7 @@ async fn run_pass(
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PageReport {
     /// The page was empty: the pass reached the end of the library.
-    pub complete: bool,
+    pub(crate) complete: bool,
     pub(crate) written: usize,
     pub(crate) provider_requests: usize,
 }

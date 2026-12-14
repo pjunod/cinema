@@ -31,7 +31,7 @@ use tokio::sync::RwLock;
 pub struct InstallDeps<'a> {
     pub(crate) store: &'a dyn plurx_core::store::Store,
     pub(crate) subtitle_models: &'a Runtime,
-    pub node_id: &'a str,
+    pub(crate) node_id: &'a str,
     pub(crate) authority:
         std::sync::Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
 }

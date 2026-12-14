@@ -15,12 +15,12 @@ pub(crate) struct TrueHdDemux<'a> {
     pub(crate) fence: &'a JobFence,
     pub(crate) source_object_version: &'a str,
     pub(crate) source_path: &'a Path,
-    pub runtime_cache: &'a Path,
+    pub(crate) runtime_cache: &'a Path,
     pub(crate) audio_index: u32,
     /// Video ordinal among video streams, following the video copy map.
     pub(crate) video_stream_index: u32,
     pub(crate) max_spool_bytes: u64,
-    pub stop: &'a CancellationToken,
+    pub(crate) stop: &'a CancellationToken,
 }
 
 pub(crate) struct TrueHdSpoolReceipt {

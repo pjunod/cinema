@@ -248,7 +248,7 @@ pub(crate) struct Sample<'a> {
     pub(crate) renderer: &'a Path,
     pub(crate) renderer_env: Vec<(String, std::ffi::OsString)>,
     pub(crate) ffmpeg: String,
-    pub runtime_cache: &'a Path,
+    pub(crate) runtime_cache: &'a Path,
     /// Where the renderer was admitted to decode; a window whose helper
     /// decoded in software under a GPU admission is refused (it ran threads
     /// nobody was debited), as in the streaming route.

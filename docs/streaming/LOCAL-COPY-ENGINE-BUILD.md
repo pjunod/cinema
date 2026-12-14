@@ -13,9 +13,9 @@ under the [A1/B1 build contract](PLAYBACK-START-A1-B1-BUILD.md) ·
 
 Any agent may work a step. Claim it by adding a row to the Execution log at
 the end, with your exact model identifier and session, before you start.
-Work the steps in the order of §2a unless a step says it is independent. Every path is
-under `crates/plurxd/src/` unless it starts with `plurx-core`; re-verify
-names by function, not by line. Unit tests are written with each step and
+Work the steps in the order of §2a unless a step says it is independent. Pre-split paths
+(`crates/plurxd/src/`) now live in `plurxd-media-core`, or for the job
+manager `plurxd-app`. Re-verify names by function, not by line. Unit tests are written with each step and
 run once, in the fast lane, when its PR is together; a step's log row says
 whether that run has happened.
 
@@ -209,7 +209,7 @@ code (`copy_ride_along.rs`, `fragindex.rs`) hold the detail.
 
 - **Owner surfaces:** `fragindex.rs`, `copy_ride_along.rs`,
   `copy_analysis.rs`, `copy_analysis/work.rs`, `copyrange/observed.rs`,
-  `census.rs`, `copy_normalization.rs`, `state.rs` (`pass_may_ride`,
+  `census.rs`, `copy_normalization.rs`, `plurxd-app/src/job_manager.rs` (`pass_may_ride`,
   `settle_copy_ride`).
 - **Authority, no second claim service:** the pass's own claimed
   `fragment_index` build job, its custody and `SourceReadBudget`. The ride
