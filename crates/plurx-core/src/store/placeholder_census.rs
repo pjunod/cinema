@@ -2312,7 +2312,9 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // following query_map call, the same shape as its files_missing_* siblings.
 // 108 -> 107: home_preview_pages now uses the shared query builder. The
 // preview plan regression prepares both backend spellings with one parameter.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 107;
+// 107 -> 106: with_recording_page now keeps each DVR page query beside its
+// bindings, including the default partial-index path.
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 106;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {
