@@ -127,20 +127,20 @@ it cannot be qualified beside its candidate. For that one change, the owner
 approved this gate on 2026-12-10 (effort E-1AD4A8E48B, A-91D71ECD):
 
 - **When the gate applies.** It applies when the candidate is first
-  deployed, not when it lands. The candidate is deployed to m6 alone, in a
+  deployed, not when it lands. The candidate is deployed to lab6 alone, in a
   quiet window the fleet coordinator grants. The other nodes stay on the
   base.
 - **Base answers** come from three sources:
   - **B1:** the six zero-position Safari and Chrome Air replays (6751,
-    7020, 7018) and one 1421 start, run on the deployed base just before m6
-    moves. The stage and reason for each start are read from the m6 logs.
+    7020, 7018) and one 1421 start, run on the deployed base just before lab6
+    moves. The stage and reason for each start are read from the lab6 logs.
   - **B2:** the known answers in the table below.
   - **B3:** earlier isolated base-and-candidate rows, used only when their
     candidate identity matches the landed tree.
-- **Candidate run.** On m6, run the four titles at zero for all five
+- **Candidate run.** On lab6, run the four titles at zero for all five
   clients, then each shared library's HDR scope, then the same six
   replays.
-- **Roll m6 back** to the previous `sha-` tag when any of these happens:
+- **Roll lab6 back** to the previous `sha-` tag when any of these happens:
   - 1421 is not `pass` for every client.
   - A line differs from its base answer. A change from refused to pass is
     the exception: it is the claimed fix, quoted in the pull request.
