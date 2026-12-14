@@ -737,14 +737,34 @@ impl NodeResourceRuntime {
                 super::copy_vod::CopyStartFixtureStage::NeverRootProofReadyToMint,
             )
             .await;
-            let proof = graph
+            let proof = match graph
                 .try_finite_vod_never_root_closure(
                     copy.root_member,
                     copy.task_member,
                     copy.acquisition_id,
                 )
-                .await?;
+                .await
+            {
+                Ok(proof) => proof,
+                Err(error) => {
+                    // A root cloned and retained before its role entry failed
+                    // stays in the graph: no absence proof can ever succeed.
+                    // Once cleanup has fully reaped it, record the hold
+                    // instead of retrying forever; until then keep retrying
+                    // so the kill, wait and native close can finish.
+                    if graph.retains_reaped_process_root().await {
+                        super::copy_vod::set_copy_hold(
+                            copy,
+                            CopyCleanupHoldReason::UncertainLaunch,
+                        );
+                    }
+                    return Err(error.into());
+                }
+            };
             if !copy.accepts_never_root_proof(&proof, role.armed.contains(&copy.root_member)) {
+                // The mint already closed the graph's process inventory, so
+                // no retry can mint another proof: hold the reservation.
+                super::copy_vod::set_copy_hold(copy, CopyCleanupHoldReason::UncertainLaunch);
                 return Err(OperationError::State);
             }
             copy.never_root_closure = Some(proof);

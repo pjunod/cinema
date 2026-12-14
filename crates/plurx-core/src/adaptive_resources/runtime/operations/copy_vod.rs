@@ -643,6 +643,19 @@ impl NodeResourceRuntime {
                 &descriptors,
                 None,
             );
+            // Native entry checks kernel task capacity against an observation
+            // at most FRESH_FOR old. Source opens, ELF hashing and scratch
+            // bootstrap can outlast that since preparation, so refresh here
+            // exactly as start_finite_vod does.
+            if role
+                .copy_vod
+                .as_ref()
+                .ok_or(OperationError::State)?
+                .native_plan
+                .is_some()
+            {
+                self.refresh_admission_capacity(deadline).await?;
+            }
             let root = self
                 .launch_root_role(
                     bundle_id,

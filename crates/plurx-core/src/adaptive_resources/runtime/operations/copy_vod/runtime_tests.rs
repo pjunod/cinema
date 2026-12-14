@@ -204,6 +204,19 @@ async fn native_copy_trial(trial: NativeCopyTrial) {
         );
     } else {
         if publish {
+            // Create the native factory first (that refreshes capacity), then
+            // let the observation go stale. start() reuses the factory, so
+            // only its own refresh before native entry can pass the
+            // freshness check, as for every copy after the first.
+            owner
+                .prepare_inputs(deadline())
+                .await
+                .expect("original copy inputs and native factory");
+            tokio::time::sleep(
+                crate::adaptive_resources::finalization_support::FRESH_FOR
+                    + std::time::Duration::from_millis(250),
+            )
+            .await;
             owner.start(deadline()).await.expect("sealed copy starts");
         } else {
             cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::RootRegistered).await;
