@@ -79,7 +79,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The terminal history sweep checks its shape and marker: two more.
     // Command family dispatch checks its committed shape and marker: two more.
     // Watch signals (binge phase 1) check their columns, objects and object-set
-    // version: three more.
+    // version: three more, in the shared versioned-object-set install that
+    // binge plans (phase 2) reuse without adding a site.
     ("hiqlite.rs", 116),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
@@ -598,6 +599,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("analysis_history_sweep_schema_version", STARTUP),
     ("background_job_dispatch_installed", STARTUP),
     ("watch_signal_schema_installed", STARTUP),
+    ("binge_schema_installed", STARTUP),
     ("apply_indexes_schema_version", STARTUP),
     ("later_run_index_count", STARTUP),
     ("delegation_schema_version", STARTUP),

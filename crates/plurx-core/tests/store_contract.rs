@@ -113,6 +113,8 @@ mod access_tokens;
 mod applied_view;
 #[path = "store_contract/background_jobs.rs"]
 mod background_jobs;
+#[path = "store_contract/binge.rs"]
+mod binge;
 #[path = "store_contract/claim_selection.rs"]
 mod claim_selection;
 #[path = "store_contract/delegation.rs"]
@@ -21258,6 +21260,9 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "background_storage_domain_pending",
             "background_storage_domains",
             "background_transcode_artifacts",
+            "binge_invitation",
+            "binge_member",
+            "binge_skip",
             "cache_consumer_pins",
             "cache_storage_members",
             "candidate_recovery",

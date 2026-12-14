@@ -893,8 +893,9 @@ async fn v6_rebuild_preserves_everything() {
     // v159 indexes the Activity view's later-run lookups.
     // v160 expands command-family dispatch.
     // v161 decides Curator watch signals in the watch write (binge phase 1).
+    // v162 adds the replicated binge-plan tables (binge phase 2).
     assert_eq!(
-        version, 161,
+        version, 162,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

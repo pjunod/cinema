@@ -187,9 +187,12 @@ fn v14_outbox_projection_supplies_unleased_claim_deadline() {
         .expect("watched_outbox plan");
     let v14 = value_projection(table, 14, false);
     let current = value_projection(table, SQLITE_SCHEMA_VERSION, false);
-    // v14 has no claim deadline and nothing from the v161 watch signals.
-    assert!(v14.ends_with("updated_at, 0, 'watched', NULL, NULL, NULL, 0"));
-    assert!(current.ends_with("updated_at, claim_until, event, user_ref, show_ref, seq, plan_show"));
+    // v14 has no claim deadline and nothing from the v161 watch signals or
+    // the v162 binge plans.
+    assert!(v14.ends_with("updated_at, 0, 'watched', NULL, NULL, NULL, 0, NULL, 'setting'"));
+    assert!(current.ends_with(
+        "updated_at, claim_until, event, user_ref, show_ref, seq, plan_show, plan_ref, consent"
+    ));
 }
 
 #[test]
@@ -587,10 +590,24 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // stored tracks, server finish demand and revision exclusions arrived in v147.
     // 130 with personal access tokens and API-key end dates (SQLite v152).
     // 131 with the per-(user, show) watch signal counter (SQLite v161).
-    assert_eq!(names.len(), 131, "review every imported durable table");
+    // 134 with binge members, invitations and skips (SQLite v162).
+    assert_eq!(names.len(), 134, "review every imported durable table");
     assert!(names.contains(&"watched_seq"));
     // The watch-signal object-set marker is installed by the target itself.
     assert!(!names.contains(&"watch_signal_schema"));
+    // People's binge choices are imported; the plan-show mirror, holder refs
+    // and holder sends are rebuilt by the poller, and the marker by the target.
+    for imported in ["binge_member", "binge_invitation", "binge_skip"] {
+        assert!(names.contains(&imported), "{imported}");
+    }
+    for rebuilt in [
+        "binge_plan_show",
+        "binge_holder_ref",
+        "binge_holder_sent",
+        "binge_schema",
+    ] {
+        assert!(!names.contains(&rebuilt), "{rebuilt}");
+    }
     assert!(names.contains(&"subtitle_translation_stored_tracks"));
     assert!(!names.contains(&"subtitle_translation_source_bindings"));
     assert!(!names.contains(&"subtitle_translation_read_leases"));

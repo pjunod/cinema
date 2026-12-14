@@ -1,6 +1,6 @@
 # Pipeline contract: Binge plans (cinema side)
 
-**Status:** phase 1 (signals) built; plans, `holder`, `binge_sync`, `binge_status` and the screens proposed · **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
+**Status:** phase 1 (signals) built; phase 2 (plans) being built: replicated plan tables and store built; `holder`, `binge_sync`, `binge_status` and the screens proposed · **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
 **Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
 contract §4.8 and its ADR 0033 (binge plans)
 
@@ -123,10 +123,36 @@ nothing. `unwatched` comes only from a manual unmark.
   the setting is on, their named events are also sent, as today.
 - The join dialog says this in one line.
 
-Cinema learns which shows have open plans, and who their members are, from
-`binge_status` (below). It refreshes that at least every 5 minutes. Holds
-last 21 days and the snapshot backs everything, so a stale list costs at
-worst a late `holder`, never a deletion.
+Cinema learns which shows have open plans from `binge_status` (below), and
+refreshes that at least every 5 minutes. Consent comes from cinema's own
+member record, never from Curator: a person counts as a member only once a
+per-user read shows them active, so a pending join request or an accepted
+invitation is not consent yet, and `binge_join` itself is the only named
+event sent for them until then. Holds last 21 days and the snapshot backs
+everything, so a stale list costs at worst a late `holder`, never a deletion.
+
+**Built (phase 2, store).** `crates/plurx-core/src/store/binge.rs`, the same
+SQL on SQLite (v162) and Hiqlite, versioned as one object set
+(`binge_schema`) like the watch signals:
+
+- `binge_plan_show` mirrors `plan_shows`, replaced whole in one transaction
+  from a successful read. Plans that left lose their members (those recorded
+  before the read), holder refs and holder sends, and their pending
+  invitations expire.
+- `binge_member` is `requested` until Curator shows the person active, then
+  `active`; only `active` is consent.
+- `binge_invitation` keeps who was invited. An accept joins the invitation's
+  plan, or the open plan for the show by its ids, and records a `requested`
+  member; an invitation with no plan expires after 7 days.
+- `binge_skip`, `binge_holder_ref` (precomputed HMACs) and
+  `binge_holder_sent` complete the set. Deleting a user deletes every binge
+  row that names them. An import copies members, invitations and skips; the
+  mirror and holder rows are rebuilt by the poller.
+- Plan events go on the outbox in one transaction with the phase-1 `seq`
+  formula and counter catch-up, so they are ordered with the person's watch
+  events. The outbox row gains `plan_ref` and `consent` (`setting`, the
+  default, `member`, `anonymous` or `action`; plan events are `action`).
+  Triggers, routes and the poller come in the next phase-2 steps.
 
 ## What cinema reads (`binge_status`)
 

@@ -1420,6 +1420,7 @@ pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
 /// The columns' values are derived markers and outbox bookkeeping; a counter
 /// row would be Curator ordering state, so the counter must be empty.
 pub(super) fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
+    rewind_binge_to_v161(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("watch signal ordinal");
@@ -1451,6 +1452,45 @@ pub(super) fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
          PRAGMA user_version=160;",
     )
     .expect("remove watch signals");
+}
+
+/// Remove the v162 binge-plan tables (binge phase 2): six tables, the
+/// invitee index, the user-delete trigger, the object-set marker and the two
+/// additive outbox columns. Every table must be empty: members, invitations
+/// and skips are people's choices, and the mirror and holder rows are
+/// rebuilt only by a running server.
+fn rewind_binge_to_v161(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("binge ordinal");
+    if version != 162 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM binge_plan_show) + (SELECT count(*) FROM binge_member) \
+             + (SELECT count(*) FROM binge_invitation) + (SELECT count(*) FROM binge_skip) \
+             + (SELECT count(*) FROM binge_holder_ref) + (SELECT count(*) FROM binge_holder_sent)",
+            [],
+            |r| r.get(0),
+        )
+        .expect("binge inventory");
+    assert_eq!(rows, 0, "binge plan rows cannot be discarded");
+    conn.execute_batch(
+        "DROP TRIGGER binge_user_delete; \
+         DROP INDEX binge_invitation_invitee; \
+         DROP TABLE binge_plan_show; \
+         DROP TABLE binge_member; \
+         DROP TABLE binge_invitation; \
+         DROP TABLE binge_skip; \
+         DROP TABLE binge_holder_ref; \
+         DROP TABLE binge_holder_sent; \
+         DROP TABLE binge_schema; \
+         ALTER TABLE watched_outbox DROP COLUMN plan_ref; \
+         ALTER TABLE watched_outbox DROP COLUMN consent; \
+         PRAGMA user_version=161;",
+    )
+    .expect("remove binge plans");
 }
 
 /// Remove the v159 Activity later-run indexes: two indexes over tables that
