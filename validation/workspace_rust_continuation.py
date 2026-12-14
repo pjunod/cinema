@@ -496,6 +496,12 @@ COVERAGE_WORKFLOW_BASES = {
     PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # The SQLite promotion on main's Playback info workflow: main's recipe plus
+    # only the promotion's VOD acceptance server build (--features cluster)
+    # and its explicit --server path.
+    'a957b673579c04e0ed3469d024fdae756bd4e2800b3361e0f5c1ed0ae6b1ed4a': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 
