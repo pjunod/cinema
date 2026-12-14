@@ -339,6 +339,7 @@ pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;
 mod subtitle_translation_schema;
 mod subtitle_translation_tracks;
+pub(crate) mod watch_signal;
 pub mod watched_drain;
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -4913,6 +4914,13 @@ pub struct OutboxEntry {
     /// Lease deadline for the worker that fetched this row. A stale worker's
     /// settlement is ignored after another voter reclaims the delivery.
     pub claim_until: i64,
+    /// The local user a watch signal is about (`None` for a row written
+    /// before signals carried one). The drain adds the user's wire id from
+    /// it when the body has none yet.
+    pub user_ref: Option<i64>,
+    /// A row about a show with an open binge plan: a transport error or a
+    /// 5xx never fails it (docs/features/PIPELINE-CONTRACT-BINGE.md).
+    pub plan_show: bool,
 }
 
 /// The outbox for watched notifications (master plan §11.1).

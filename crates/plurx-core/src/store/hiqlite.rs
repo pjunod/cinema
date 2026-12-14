@@ -2578,6 +2578,7 @@ impl HiqliteAuthStore {
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
         store.install_background_job_dispatch(None).await?;
+        store.install_watch_signal_schema(None).await?;
         Ok(store)
     }
 
@@ -2818,7 +2819,8 @@ impl HiqliteAuthStore {
                         .await?;
                     self.install_later_run_indexes(admission).await?;
                     self.install_source_leases_schema(admission, false).await?;
-                    return self.install_background_job_dispatch(admission).await;
+                    self.install_background_job_dispatch(admission).await?;
+                    return self.install_watch_signal_schema(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -6180,6 +6182,85 @@ impl HiqliteAuthStore {
     /// first; a racing node's duplicate `ADD COLUMN` fails and is settled by
     /// reading again. Older nodes name the columns they select and never see
     /// it.
+    /// Watch signals (`watch_signal.rs`): the marker and outbox columns, the
+    /// per-user, per-show counter, the claim indexes and the triggers that
+    /// decide each event in the watch write. Idempotent: a node that lost the
+    /// race for the columns installs the objects on its own.
+    async fn install_watch_signal_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        async fn present(store: &HiqliteAuthStore) -> Result<Vec<String>, StoreError> {
+            Ok(store
+                .client()
+                // authority: the committed shape decides which columns are added.
+                .query_consistent_map::<super::jellyfin_watch::ColumnRow, _>(
+                    "watch_signal_schema_installed",
+                    super::watch_signal::COLUMN_PRESENT_SQL,
+                    params!(),
+                )
+                .await?
+                .into_iter()
+                .map(|row| row.name)
+                .collect())
+        }
+        let objects = || {
+            super::watch_signal::OBJECTS
+                .into_iter()
+                .map(|sql| (sql, params!()))
+                .collect::<Vec<_>>()
+        };
+        admit_schema_migration(admission)?;
+        let columns = present(self).await?;
+        let objects_present = self
+            .client()
+            // authority: the committed shape decides whether anything is installed.
+            .query_consistent_map::<super::jellyfin_watch::ColumnRow, _>(
+                "watch_signal_schema_installed",
+                super::watch_signal::OBJECT_PRESENT_SQL,
+                params!(),
+            )
+            .await?
+            .len();
+        if columns.len() == super::watch_signal::COLUMNS.len()
+            && objects_present == super::watch_signal::OBJECTS.len()
+        {
+            return Ok(());
+        }
+        let missing = super::watch_signal::COLUMNS
+            .into_iter()
+            .filter(|(table, column, _)| !columns.contains(&format!("{table}.{column}")))
+            .collect::<Vec<_>>();
+        let mut statements: Vec<(&'static str, hiqlite::Params)> = missing
+            .iter()
+            .map(|(_, _, sql)| (*sql, params!()))
+            .collect();
+        if missing
+            .iter()
+            .any(|(_, column, _)| *column == "signal_phase")
+        {
+            statements.push((super::watch_signal::MARKER_BACKFILL, params!()));
+        }
+        statements.extend(objects());
+        admit_schema_migration(admission)?;
+        let settle = |result: Result<Vec<Result<usize, hiqlite::Error>>, StoreError>| {
+            result.and_then(|rows| {
+                rows.into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|_| ())
+                    .map_err(database_error)
+            })
+        };
+        let result = settle(self.schema_migration_transaction(statements).await);
+        if result.is_ok() {
+            return Ok(());
+        }
+        if present(self).await?.len() == super::watch_signal::COLUMNS.len() {
+            return settle(self.schema_migration_transaction(objects()).await);
+        }
+        result
+    }
+
     async fn install_offloaded_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
@@ -7948,6 +8029,7 @@ impl HiqliteAuthStore {
             ),
             ("DELETE FROM transcode_cache_recipes".to_owned(), params!()),
             ("DELETE FROM watched_outbox".to_owned(), params!()),
+            ("DELETE FROM watched_seq".to_owned(), params!()),
             ("DELETE FROM trakt_auth".to_owned(), params!()),
             ("DELETE FROM watch_state".to_owned(), params!()),
             ("DELETE FROM reading_state".to_owned(), params!()),

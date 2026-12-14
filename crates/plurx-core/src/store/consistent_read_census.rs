@@ -78,7 +78,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Apply-path indexes check their shape and marker: two more.
     // The terminal history sweep checks its shape and marker: two more.
     // Command family dispatch checks its committed shape and marker: two more.
-    ("hiqlite.rs", 113),
+    // Watch signals (binge phase 1) check their columns and objects: two more.
+    ("hiqlite.rs", 115),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -595,6 +596,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("access_tokens_schema_version", STARTUP),
     ("analysis_history_sweep_schema_version", STARTUP),
     ("background_job_dispatch_installed", STARTUP),
+    ("watch_signal_schema_installed", STARTUP),
     ("apply_indexes_schema_version", STARTUP),
     ("later_run_index_count", STARTUP),
     ("delegation_schema_version", STARTUP),

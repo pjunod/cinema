@@ -892,8 +892,9 @@ async fn v6_rebuild_preserves_everything() {
     // v158 carries the whole terminal-history retention rule in the sweep.
     // v159 indexes the Activity view's later-run lookups.
     // v160 expands command-family dispatch.
+    // v161 decides Curator watch signals in the watch write (binge phase 1).
     assert_eq!(
-        version, 160,
+        version, 161,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

@@ -463,7 +463,8 @@ pub(super) async fn local_durable_digest(client: &TimedClient) -> Result<String,
         watched_outbox: rows("local_durable_digest", 
             client,
             "SELECT json_array(id, payload, attempts, last_error, status, next_at, \
-                    created_at, updated_at, claim_until) AS value \
+                    created_at, updated_at, claim_until, event, user_ref, show_ref, seq, \
+                    plan_show) AS value \
              FROM watched_outbox ORDER BY id",
         )
         .await?,
@@ -854,6 +855,8 @@ struct OutboxRow {
     status: String,
     next_at: i64,
     claim_until: i64,
+    user_ref: Option<i64>,
+    plan_show: bool,
 }
 
 impl From<&mut Row<'_>> for OutboxRow {
@@ -866,6 +869,8 @@ impl From<&mut Row<'_>> for OutboxRow {
             status: row.get("status"),
             next_at: row.get("next_at"),
             claim_until: row.get("claim_until"),
+            user_ref: row.get("user_ref"),
+            plan_show: row.get::<i64>("plan_show") != 0,
         }
     }
 }
@@ -880,6 +885,8 @@ impl From<OutboxRow> for OutboxEntry {
             status: row.status,
             next_at: row.next_at,
             claim_until: row.claim_until,
+            user_ref: row.user_ref,
+            plan_show: row.plan_show,
         }
     }
 }
@@ -908,11 +915,7 @@ impl WatchedOutboxStore for HiqliteAuthStore {
     async fn due_watched(&self, limit: i64) -> Result<Vec<OutboxEntry>, StoreError> {
         let now = self.now()?;
         let claim_until = now.saturating_add(60);
-        let sql = "UPDATE watched_outbox SET claim_until = $1 \
-                 WHERE id IN (SELECT id FROM watched_outbox \
-                   WHERE status = 'pending' AND next_at <= $2 AND claim_until <= $2 \
-                   ORDER BY next_at, id LIMIT $3) \
-                 RETURNING id, payload, attempts, last_error, status, next_at, claim_until";
+        let sql = super::watch_signal::CLAIM_SQL;
         validate_sql(sql)?;
         Ok(self
             .client()
@@ -977,8 +980,7 @@ impl WatchedOutboxStore for HiqliteAuthStore {
             .client()
             .query_map::<IdRow, _>(
                 "watched_outbox_hint",
-                "SELECT id FROM watched_outbox \
-                 WHERE status = 'pending' AND next_at <= $1 AND claim_until <= $1 LIMIT 1",
+                super::watch_signal::HINT_SQL,
                 params!(now),
             )
             .await?;

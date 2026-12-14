@@ -1,6 +1,6 @@
 # Pipeline contract: Binge plans (cinema side)
 
-**Status:** proposed, not built · **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
+**Status:** phase 1 (signals) built; plans, `holder`, `binge_sync`, `binge_status` and the screens proposed · **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
 **Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
 contract §4.8 and its ADR 0033 (binge plans)
 
@@ -36,19 +36,31 @@ the outbox changes in four ways:
 
 Events for other shows keep today's rules.
 
+**Built (phase 1).** Rules 1, 3 and 4 hold for every event. Triggers on
+`watch_state` (`crates/plurx-core/src/store/watch_signal.rs`) write the
+outbox row in the statement that writes the progress or the mark, on SQLite
+and Hiqlite, so Plex marks and coalesced Jellyfin finals are sent too. A
+Trakt or sharing import updates the markers and sends nothing. The claim
+skips a row while an earlier row for the same `(user_id, show)` is pending.
+`seq` comes from `watched_seq`. Each new value is above all of that user's
+counters, so it also rises per user, and a show whose item id changes cannot
+restart below what Curator applied. Rule 2 is the `plan_show` column and
+its retry rule. Nothing sets the column until phase 2 reads `plan_shows`.
+Curator's `200 {"matched":true,"applied":false}` counts as delivered.
+
 ## What cinema sends
 
-- **Identity on every event.** `issuer` (this server's issuer UUID) and
+- **Identity on every event** (built). `issuer` (this server's issuer UUID) and
   `user_id` (the user's permanent wire UUID). `user` stays, for display.
-- **`started`** is sent once per user, episode and watch-through, when
+- **`started`** (built) is sent once per user, episode and watch-through, when
   playback first passes 2 minutes or 5% of the runtime, whichever is earlier.
   It is decided where progress is saved, so every client counts the same. A
   watch-through ends at `watched`, and a rewatch sends `started` again.
-- **`unwatched`** is sent when a user marks an episode unwatched.
+- **`unwatched`** (built) is sent when a user marks an episode unwatched.
 - **`skipped`** is sent when a member chooses *Skip this episode* (the show
   page and Up next offer it). Without it, an episode a member passed over
   stops waiting for them 7 days later.
-- **`watched`** gains `source`: `playback` or `mark`. Curator waits an hour
+- **`watched`** gains `source` (built): `playback` or `mark`. Curator waits an hour
   after a mark-watched before offloading, so a mistaken *mark season watched*
   can be undone.
 - **`holder`** is for anyone not in the plan, on a show with an open plan.

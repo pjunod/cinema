@@ -14,18 +14,24 @@
 //! copies it into an application with no other reason to hold it — so
 //! nothing is enqueued unless an admin turned `monarr.watched_sync` on, and
 //! the settings page says in as many words what it sends.
+//!
+//! **Decided in the watch write.** The events themselves (`started`,
+//! `watched` with its `source`, `unwatched`, each with `issuer`, `user_id`,
+//! `at` and `seq`) are written to the outbox by the same statement that
+//! writes the progress or the mark, on both backends
+//! (`plurx_core::store::watch_signal`). This module only delivers them, in
+//! order per user and show, and adds a user's wire id at delivery when none
+//! had been allocated when the event was written.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use plurx_core::cluster::coordination::{ClusterJobAuthority, StoreCoordinator};
-use plurx_core::domain::ItemKind;
 use plurx_core::store::watched_drain::{TickOutcome, WatchedDrain, BASE_TICK};
-use plurx_core::store::{keys, OutboxEntry, Store};
+use plurx_core::store::{JellyfinEntityKind, OutboxEntry, Store};
 use plurxd_base::job_lease::{self, acquire_cluster_job_with_policy, ActiveJobLease};
 use plurxd_playback::playback_control::unix_ms;
-use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 /// The drain's cluster-wide singleton lease (K-03 M2). One node drains a
@@ -44,35 +50,20 @@ const BACKOFF: [Duration; 3] = [
     Duration::from_secs(120),
 ];
 
+/// A row about a show with an open binge plan keeps retrying a transport
+/// error or a 5xx at the last step of [`BACKOFF`] for as long as it takes:
+/// Curator offloads on what these rows say, so giving up on one would leave
+/// it acting on a stale picture (docs/features/PIPELINE-CONTRACT-BINGE.md).
+/// A 4xx is still terminal.
+fn retry_delay(attempts: i64) -> Duration {
+    let step = usize::try_from(attempts.max(1) - 1).unwrap_or(usize::MAX);
+    BACKOFF[step.min(BACKOFF.len() - 1)]
+}
+
 /// How many to drain per tick. A backlog clears over several passes rather
 /// than opening fifty connections to a Curator that has just come back up and
 /// is, by definition, least able to take them.
 const BATCH: i64 = 20;
-
-/// What Curator receives. Field names are the contract (master plan §11.1).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct WatchedEvent {
-    /// Always `"watched"` today; present so Curator's webhook can grow other
-    /// events without a second route.
-    pub event: String,
-    /// `movie` | `episode`.
-    pub kind: String,
-    /// For an episode this is the SHOW's id — an episode's own id is not
-    /// what identifies the series it belongs to.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tmdb: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub imdb: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub season: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub episode: Option<i32>,
-    /// Unix seconds.
-    pub watched_at: i64,
-    /// Who watched it. Per the §11.1 decision; the reason this whole feature
-    /// is opt-in.
-    pub user: String,
-}
 
 /// How the drain holds its singleton lease. Production uses the ordinary
 /// cluster-job TTL and heartbeat; tests shorten them to exercise failover.
@@ -164,111 +155,13 @@ impl WatchedNotifier {
         self.settings.notify_one();
     }
 
-    /// Queue a watched notification for one item, if the feature is on.
-    ///
-    /// Deliberately swallowing its own errors: this is called from the
-    /// playback path, and a Curator that is unreachable — or a settings read
-    /// that failed — must never make marking something watched fail. The
-    /// worst outcome here is a notification that does not happen.
-    pub async fn on_watched(self: &Arc<Self>, user_id: i64, item_id: i64) {
-        let me = Arc::clone(self);
-        tokio::spawn(async move {
-            if let Err(e) = me.enqueue(user_id, item_id).await {
-                tracing::warn!(
-                    target: "plurxd::integrate",
-                    item = item_id, error = %e,
-                    "could not queue a watched notification"
-                );
-            }
-        });
-    }
-
-    async fn enqueue(&self, user_id: i64, item_id: i64) -> Result<(), String> {
-        if !self.enabled().await {
-            return Ok(());
-        }
-        let Some(event) = self.build(user_id, item_id).await? else {
-            return Ok(());
-        };
-        let payload = serde_json::to_string(&event).map_err(|e| e.to_string())?;
-        self.store
-            .enqueue_watched(&payload)
-            .await
-            .map_err(|e| e.to_string())?;
+    /// A watch write on this node may have queued a signal: claim on the
+    /// next pass instead of waiting for the local hint. The row itself was
+    /// written by the store in the same statement as the watch write; this
+    /// only makes its delivery prompt, so a missed call costs at most the
+    /// drain's idle tick.
+    pub fn wake(&self) {
         self.wake.notify_one();
-        tracing::info!(
-            target: "plurxd::integrate",
-            item = item_id, kind = %event.kind, user = %event.user,
-            "queued a watched notification for monarr"
-        );
-        Ok(())
-    }
-
-    async fn enabled(&self) -> bool {
-        let on = self
-            .store
-            .get_setting(keys::MONARR_WATCHED_SYNC)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        on == "1"
-    }
-
-    /// Assemble the event, or `None` when there is nothing Curator could act
-    /// on.
-    ///
-    /// An item with no TMDB id is skipped rather than sent: Curator matches on
-    /// ids, and a title alone would make it guess — which is the mistake this
-    /// whole integration exists to stop, just pointed the other way.
-    async fn build(&self, user_id: i64, item_id: i64) -> Result<Option<WatchedEvent>, String> {
-        let store = self.store.as_ref();
-        let Some(item) = store.get_item(item_id).await.map_err(|e| e.to_string())? else {
-            return Ok(None);
-        };
-        let Some(user) = store.get_user(user_id).await.map_err(|e| e.to_string())? else {
-            return Ok(None);
-        };
-
-        let (kind, tmdb, imdb, season, episode) = match item.kind {
-            ItemKind::Movie => ("movie", item.tmdb_id, item.imdb_id.clone(), None, None),
-            ItemKind::Episode => {
-                // Walk to the show: the ids that identify a series live on
-                // the show row, never on the episode.
-                let show = show_of(store, &item).await.map_err(|e| e.to_string())?;
-                let (tmdb, imdb) = match show {
-                    Some(s) => (s.tmdb_id, s.imdb_id.clone()),
-                    None => (None, None),
-                };
-                (
-                    "episode",
-                    tmdb,
-                    imdb,
-                    item.season_number,
-                    item.episode_number,
-                )
-            }
-            // Shows, seasons, folders, photos: nothing Curator tracks.
-            _ => return Ok(None),
-        };
-        if tmdb.is_none() && imdb.is_none() {
-            tracing::debug!(
-                target: "plurxd::integrate",
-                item = item_id,
-                "not notifying: the item has no ids, and Curator matches on ids"
-            );
-            return Ok(None);
-        }
-        Ok(Some(WatchedEvent {
-            event: "watched".to_owned(),
-            kind: kind.to_owned(),
-            tmdb,
-            imdb,
-            season,
-            episode,
-            watched_at: now(),
-            user: user.username,
-        }))
     }
 
     /// Drain the replicated watched outbox (K-03 M1–M2).
@@ -389,7 +282,10 @@ impl WatchedNotifier {
         let due = self.store.due_watched(BATCH).await.expect("claim due rows");
         let (url, key) = self
             .store
-            .get_setting_pair(keys::MONARR_URL, keys::MONARR_API_KEY)
+            .get_setting_pair(
+                plurx_core::store::keys::MONARR_URL,
+                plurx_core::store::keys::MONARR_API_KEY,
+            )
             .await
             .expect("curator settings");
         let (url, key) = (url.unwrap_or_default(), key.unwrap_or_default());
@@ -405,20 +301,28 @@ impl WatchedNotifier {
             // pending forever would make the outbox look busy.
             Some(("monarr is not configured".to_owned(), true))
         } else {
-            match post(url, key, &entry.payload).await {
-                Ok(()) => None,
-                Err((msg, permanent)) => Some((msg, permanent)),
+            match self.with_identity(&entry).await {
+                // A store read that failed is worth another try, never a
+                // reason to fail the row.
+                Err(msg) => Some((msg, false)),
+                Ok(payload) => match post(url, key, &payload).await {
+                    // Curator answers a `seq` it has already applied with
+                    // `200 {"matched":true,"applied":false}`: delivered.
+                    Ok(()) => None,
+                    Err((msg, permanent)) => Some((msg, permanent)),
+                },
             }
         };
 
         entry.attempts += 1;
+        let exhausted = !entry.plan_show && entry.attempts as usize > BACKOFF.len();
         match err {
             None => {
                 entry.status = "ok".to_owned();
                 entry.last_error.clear();
                 entry.next_at = 0;
             }
-            Some((msg, permanent)) if permanent || entry.attempts as usize > BACKOFF.len() => {
+            Some((msg, permanent)) if permanent || exhausted => {
                 entry.status = "failed".to_owned();
                 entry.last_error = msg.clone();
                 entry.next_at = 0;
@@ -431,12 +335,44 @@ impl WatchedNotifier {
             Some((msg, _)) => {
                 entry.status = "pending".to_owned();
                 entry.last_error = msg;
-                entry.next_at = now() + BACKOFF[entry.attempts as usize - 1].as_secs() as i64;
+                entry.next_at = now() + retry_delay(entry.attempts).as_secs() as i64;
             }
         }
         if let Err(e) = self.store.settle_watched(&entry).await {
             tracing::warn!(target: "plurxd::integrate", error = %e, "recording a delivery outcome");
         }
+    }
+
+    /// The body to send: as written, plus the user's wire id when the row
+    /// names a user and the body has none yet. The id is permanent once
+    /// allocated, so adding it here says the same as writing it at enqueue
+    /// would have; allocation is a random id, which replicated SQL cannot
+    /// make. A user deleted since is sent without one, as an old cinema's
+    /// event would be.
+    async fn with_identity(&self, entry: &OutboxEntry) -> Result<String, String> {
+        let Some(user_ref) = entry.user_ref else {
+            return Ok(entry.payload.clone());
+        };
+        let Ok(serde_json::Value::Object(mut body)) =
+            serde_json::from_str::<serde_json::Value>(&entry.payload)
+        else {
+            return Ok(entry.payload.clone());
+        };
+        if body.contains_key("user_id") {
+            return Ok(entry.payload.clone());
+        }
+        let wire = self
+            .store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[user_ref])
+            .await
+            .map_err(|e| format!("reading the user's wire id: {e}"))?;
+        if let Some(wire) = wire.into_iter().next() {
+            body.insert(
+                "user_id".to_owned(),
+                serde_json::Value::String(wire.wire_id),
+            );
+        }
+        serde_json::to_string(&body).map_err(|e| e.to_string())
     }
 }
 
@@ -558,26 +494,6 @@ async fn post(url: &str, key: &str, payload: &str) -> Result<(), (String, bool)>
     Err((format!("monarr returned {status}"), permanent))
 }
 
-async fn show_of(
-    store: &dyn Store,
-    episode: &plurx_core::domain::Item,
-) -> Result<Option<plurx_core::domain::Item>, plurx_core::error::StoreError> {
-    let mut current = episode.clone();
-    for _ in 0..4 {
-        let Some(parent) = current.parent_id else {
-            break;
-        };
-        match store.get_item(parent).await? {
-            Some(p) => current = p,
-            None => break,
-        }
-        if current.kind == ItemKind::Show {
-            return Ok(Some(current));
-        }
-    }
-    Ok(None)
-}
-
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -590,7 +506,8 @@ mod tests {
     use super::*;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::post as post_route;
-    use plurx_core::domain::{LibraryKind, MetadataPatch, NewItem, NewLibrary};
+    use plurx_core::domain::{ItemKind, LibraryKind, MetadataPatch, NewItem, NewLibrary};
+    use plurx_core::store::keys;
     use plurx_core::store::SqliteStore;
     use tokio::sync::Mutex;
 
@@ -679,138 +596,198 @@ mod tests {
         (store, notifier, user.id, movie)
     }
 
-    #[tokio::test]
-    async fn events_use_movie_ids_and_the_parent_shows_episode_ids() {
-        let (store, notifier, user_id, movie) = seeded_notifier().await;
-
-        assert!(notifier
-            .build(user_id, i64::MAX)
-            .await
-            .expect("missing item")
-            .is_none());
-        assert!(notifier
-            .build(i64::MAX, movie)
-            .await
-            .expect("missing user")
-            .is_none());
-
-        let movie_event = notifier
-            .build(user_id, movie)
-            .await
-            .expect("movie event")
-            .expect("identified movie");
-        assert_eq!(movie_event.kind, "movie");
-        assert_eq!(movie_event.imdb.as_deref(), Some("tt0113277"));
-        assert_eq!(movie_event.tmdb, None);
-        assert_eq!(movie_event.user, "viewer");
-        assert!(movie_event.watched_at > 0);
-
-        let library = store
-            .create_library(&NewLibrary {
-                name: "Shows".into(),
-                kind: LibraryKind::Shows,
-                paths: vec![],
-                anime: false,
-            })
-            .await
-            .expect("shows library");
-        let show = store
-            .insert_item(&NewItem {
-                library_id: library.id,
-                kind: ItemKind::Show,
-                parent_id: None,
-                title: "Severance".into(),
-                year: Some(2022),
-                season_number: None,
-                episode_number: None,
-            })
-            .await
-            .expect("show");
-        store
-            .apply_metadata(
-                show,
-                &MetadataPatch {
-                    tmdb_id: Some(95_457),
-                    imdb_id: Some("tt11280740".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("show ids");
-        let season = store
-            .insert_item(&NewItem {
-                library_id: library.id,
-                kind: ItemKind::Season,
-                parent_id: Some(show),
-                title: "Season 1".into(),
-                year: None,
-                season_number: Some(1),
-                episode_number: None,
-            })
-            .await
-            .expect("season");
-        let episode = store
-            .insert_item(&NewItem {
-                library_id: library.id,
-                kind: ItemKind::Episode,
-                parent_id: Some(season),
-                title: "Good News About Hell".into(),
-                year: None,
-                season_number: Some(1),
-                episode_number: Some(1),
-            })
-            .await
-            .expect("episode");
-
-        let event = notifier
-            .build(user_id, episode)
-            .await
-            .expect("episode event")
-            .expect("identified episode");
-        assert_eq!(
-            event,
-            WatchedEvent {
-                event: "watched".into(),
-                kind: "episode".into(),
-                tmdb: Some(95_457),
-                imdb: Some("tt11280740".into()),
-                season: Some(1),
-                episode: Some(1),
-                watched_at: event.watched_at,
-                user: "viewer".into(),
-            }
+    /// A webhook fake that answers every call with `status` and `body`.
+    async fn serve_answer(
+        status: StatusCode,
+        body: &'static str,
+        received: Arc<Mutex<Vec<String>>>,
+    ) -> String {
+        let app = axum::Router::new().route(
+            "/api/v1/webhooks/plurx",
+            post_route(move |sent: String| {
+                let received = Arc::clone(&received);
+                async move {
+                    received.lock().await.push(sent);
+                    (status, body)
+                }
+            }),
         );
-        assert!(
-            notifier
-                .build(user_id, show)
-                .await
-                .expect("show is not a notification")
-                .is_none(),
-            "container rows are never sent to monarr"
-        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind webhook fake");
+        let addr = listener.local_addr().expect("webhook address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
     }
 
+    /// The store writes the event in the mark itself; delivery sends it with
+    /// the identity fields, adding the user's wire id the first time it is
+    /// needed, and treats Curator's stale-`seq` answer as delivered.
     #[tokio::test]
-    async fn enqueue_is_opt_in_and_serializes_an_actionable_event() {
+    async fn a_store_written_signal_is_delivered_with_the_users_wire_id() {
         let (store, notifier, user_id, movie) = seeded_notifier().await;
-        notifier
-            .enqueue(user_id, movie)
+        store
+            .set_watched_tree(user_id, movie, true)
             .await
-            .expect("disabled no-op");
+            .expect("mark without consent");
         assert_eq!(
             store.watched_outbox_counts().await.expect("counts"),
-            (0, 0, 0)
+            (0, 0, 0),
+            "nothing leaves plurx unless an admin turned it on"
         );
-
         store
             .put_setting(keys::MONARR_WATCHED_SYNC, "1")
             .await
-            .expect("enable watched sync");
-        notifier.enqueue(user_id, movie).await.expect("enqueue");
-        let due = store.due_watched(1).await.expect("due row");
-        let event: WatchedEvent = serde_json::from_str(&due[0].payload).expect("event json");
-        assert_eq!(event.event, "watched");
-        assert_eq!(event.imdb.as_deref(), Some("tt0113277"));
+            .expect("consent");
+        store
+            .set_watched_tree(user_id, movie, false)
+            .await
+            .expect("unmark");
+        store
+            .set_watched_tree(user_id, movie, true)
+            .await
+            .expect("mark");
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let base = serve_answer(
+            StatusCode::OK,
+            r#"{"matched":true,"applied":false}"#,
+            Arc::clone(&received),
+        )
+        .await;
+        store
+            .put_setting(keys::MONARR_URL, &base)
+            .await
+            .expect("url");
+        store
+            .put_setting(keys::MONARR_API_KEY, "secret")
+            .await
+            .expect("key");
+        // Head-of-line: the mark waits until the unmark before it is settled.
+        notifier.deliver_due().await;
+        notifier.deliver_due().await;
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("delivered"),
+            (0, 2, 0),
+            "a stale-seq answer is a delivery, not a failure"
+        );
+        let wire = store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[user_id])
+            .await
+            .expect("wire id")
+            .pop()
+            .expect("allocated at delivery")
+            .wire_id;
+        let issuer = store.instance_id().await.expect("issuer");
+        let sent = received
+            .lock()
+            .await
+            .iter()
+            .map(|body| serde_json::from_str::<serde_json::Value>(body).expect("json body"))
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["event"], "unwatched");
+        assert_eq!(sent[1]["event"], "watched");
+        assert_eq!(sent[1]["source"], "mark");
+        assert_eq!(sent[1]["kind"], "movie");
+        assert_eq!(sent[1]["imdb"], "tt0113277");
+        assert_eq!(sent[1]["user"], "viewer");
+        for body in &sent {
+            assert_eq!(body["user_id"], wire.as_str(), "{body}");
+            assert_eq!(body["issuer"], issuer.as_str(), "{body}");
+        }
+        assert!(sent[0]["seq"].as_i64() < sent[1]["seq"].as_i64());
+    }
+
+    /// The plan-show rule (phase 1 builds it; phase 2 sets the column): a
+    /// transport error or a 5xx is retried at the capped backoff however many
+    /// attempts it has taken, and a 4xx is still terminal.
+    #[tokio::test]
+    async fn plan_show_rows_retry_transport_errors_and_5xx_forever_but_4xx_is_terminal() {
+        assert_eq!(retry_delay(1), Duration::from_secs(5));
+        assert_eq!(retry_delay(3), Duration::from_secs(120));
+        assert_eq!(retry_delay(400), Duration::from_secs(120));
+
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let notifier = WatchedNotifier::new(Arc::clone(&store));
+        let claim = |store: Arc<dyn Store>| async move {
+            let mut entry = store
+                .due_watched(1)
+                .await
+                .expect("claim")
+                .pop()
+                .expect("row");
+            entry.plan_show = true;
+            entry.attempts = 40;
+            entry
+        };
+        let unavailable = serve_answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "",
+            Arc::new(Mutex::new(vec![])),
+        )
+        .await;
+        store.enqueue_watched("{}").await.expect("enqueue 5xx");
+        let before = now();
+        notifier
+            .attempt(claim(Arc::clone(&store)).await, &unavailable, "key")
+            .await;
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("5xx counts"),
+            (1, 0, 0),
+            "a plan-show row is never failed for a 5xx"
+        );
+        assert!(
+            store.due_watched(1).await.expect("backing off").is_empty(),
+            "the retry waits out the capped backoff"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve refused address");
+        let refused = format!("http://{}", listener.local_addr().expect("refused address"));
+        drop(listener);
+        let retry_store: Arc<dyn Store> =
+            Arc::new(SqliteStore::open_in_memory().expect("retry store"));
+        let retry_notifier = WatchedNotifier::new(Arc::clone(&retry_store));
+        retry_store
+            .enqueue_watched("{}")
+            .await
+            .expect("enqueue transport");
+        retry_notifier
+            .attempt(claim(Arc::clone(&retry_store)).await, &refused, "key")
+            .await;
+        assert_eq!(
+            retry_store
+                .watched_outbox_counts()
+                .await
+                .expect("transport counts"),
+            (1, 0, 0),
+            "a plan-show row is never failed for a transport error"
+        );
+
+        let rejected = serve_answer(StatusCode::FORBIDDEN, "", Arc::new(Mutex::new(vec![]))).await;
+        let terminal_store: Arc<dyn Store> =
+            Arc::new(SqliteStore::open_in_memory().expect("terminal store"));
+        let terminal_notifier = WatchedNotifier::new(Arc::clone(&terminal_store));
+        terminal_store
+            .enqueue_watched("{}")
+            .await
+            .expect("enqueue 4xx");
+        let mut entry = claim(Arc::clone(&terminal_store)).await;
+        entry.attempts = 0;
+        terminal_notifier.attempt(entry, &rejected, "key").await;
+        assert_eq!(
+            terminal_store
+                .watched_outbox_counts()
+                .await
+                .expect("4xx counts"),
+            (0, 0, 1),
+            "a 4xx stays terminal for a plan show"
+        );
+        assert!(now() - before < 120, "the test outran its own backoff");
     }
 
     #[tokio::test]
@@ -1070,6 +1047,8 @@ mod tests {
                     status: "pending".to_owned(),
                     next_at: 0,
                     claim_until: 60,
+                    user_ref: None,
+                    plan_show: false,
                 })
                 .collect())
         }
@@ -1298,7 +1277,11 @@ mod tests {
         assert!(notifier.outcome_count(TickOutcome::SkippedHint) > 0);
 
         let queued_at = std::time::Instant::now();
-        notifier.on_watched(user, movie).await;
+        store
+            .set_watched_tree(user, movie, true)
+            .await
+            .expect("mark queues a signal");
+        notifier.wake();
         let delivered = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if !received.lock().await.is_empty() {
