@@ -191,12 +191,17 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # shard, verdict and merge-base commands and the continuation schema are unchanged.
 # #2509 extends archive retention to two days to cover Forgejo rounding.
 # The archive command, selected tests, runner bounds and verdict are unchanged.
+# rust_units.py and rust-units.yml re-reviewed for the symlinked test temp root: a shard and
+# the merge-base check now name their checkout-backed temp directory through a same-disk
+# symlink alias (rust_units.py test-tmp), so Linux runs see a symlinked TMPDIR as macOS does
+# and fixtures that skip the canonical temp root fail here instead of on a developer's Mac.
+# The nextest commands, filters, image, bounds and continuation schema are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'b39a8163214e67ce31157f8cf483919bf2914b824488392f214c4ef8590e2285',
- '.github/workflows/rust-units.yml': 'd3f86a4a885fb4a074aca2b7e86afe07220f882f7e8d9aef555b8e06f5e0b5d1',
+ '.github/workflows/rust-units.yml': '19e80065c00a6fa89623943b20c08315bfa64d514bc364902fd72629cc998593',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
- 'validation/rust_units.py': '795359f5031f4cf967a5e43549a3cbe93d3cdb5f601e35bcde197ebbde8764dd'}
+ 'validation/rust_units.py': '5ad2a6c4941887ad742d4742f95dacc9223e4f475ba80997ed4a8d2221b5f00d'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
