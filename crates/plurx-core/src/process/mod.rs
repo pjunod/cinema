@@ -439,7 +439,10 @@ fn spawn_on_owner<C: Send, T: Send>(
 /// result. Every fork that installs a parent-death signal goes through here:
 /// Command spawns and contained native roots alike, so no child's lifetime
 /// is tied to a thread that may retire. `work` must stay short, since the
-/// owner thread is shared by every launch. A panic in `work` is caught on the
+/// owner thread is shared by every launch: a contained root queues behind any
+/// Command spawn in progress, including fixed-probe `pre_exec` handshakes that
+/// are bounded by their own launch deadlines. `work` must never call
+/// `run_on_owner` itself; the rendezvous would deadlock the owner thread. A panic in `work` is caught on the
 /// owner thread and resumed in the caller: the owner thread never unwinds,
 /// because its exit would SIGKILL every child forked from it.
 ///
@@ -473,7 +476,9 @@ pub(crate) fn run_on_owner<'work, R: Send + 'work>(
     // SAFETY: only the lifetime is erased. The request owns the only result
     // sender, so `recv` below returns only after the owner thread has run or
     // dropped the request (a refused `send` drops it here first). Nothing it
-    // borrows can therefore outlive this call.
+    // borrows can therefore outlive this call. After `work` returns, the owner
+    // thread still drops the result sender and frees the box, but neither
+    // touches borrowed data.
     let request =
         unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'work>, Request>(request) };
     owner

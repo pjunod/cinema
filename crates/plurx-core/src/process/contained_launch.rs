@@ -1210,16 +1210,23 @@ mod tests {
         // PDEATHSIG follows the forking thread. A root launched from a thread
         // that then exits (as an idle Tokio blocking worker does) must live on.
         // Background is a production class: the root installs PDEATHSIG.
-        let mut child = std::thread::spawn(|| {
-            delegated_child_as(
-                "linger",
-                64 * 1024 * 1024,
-                8,
-                Some(crate::process::priority::ChildClass::Background),
-            )
-        })
-        .join()
-        .expect("launching thread");
+        // The launching thread stays alive until the root has printed after
+        // exec, so PDEATHSIG is installed before that thread exits; otherwise
+        // the thread could exit first and the test would pass without the fix.
+        let (child_sender, child_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel::<()>();
+        let launcher = std::thread::spawn(move || {
+            child_sender
+                .send(delegated_child_as(
+                    "linger",
+                    64 * 1024 * 1024,
+                    8,
+                    Some(crate::process::priority::ChildClass::Background),
+                ))
+                .expect("hand the root to the test thread");
+            let _ = release_receiver.recv();
+        });
+        let mut child = child_receiver.recv().expect("launching thread");
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut output = String::new();
         while !output.contains("contained-lingering") {
@@ -1231,6 +1238,8 @@ mod tests {
             assert!(Instant::now() < deadline, "lingering root start deadline");
             std::thread::sleep(Duration::from_millis(5));
         }
+        drop(release_sender);
+        launcher.join().expect("launching thread");
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
             child.try_wait().unwrap(),
