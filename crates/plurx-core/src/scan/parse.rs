@@ -316,7 +316,7 @@ pub fn parse_movie(path: &Path) -> ParsedMovie {
             Some((year, file_at)) => (title_before_cruft(&stem[..file_at]), Some(year)),
             None => (title_before_cruft(stem), None),
         };
-        let title_agrees = file_title.is_empty() || file_title.eq_ignore_ascii_case(&parent_title);
+        let title_agrees = file_title.is_empty() || same_title_words(&file_title, &parent_title);
         let year_agrees = file_year.is_none() || file_year == Some(parent_year);
         (title_agrees && year_agrees)
             .then(|| path.parent().map(Path::to_path_buf))
@@ -335,6 +335,25 @@ pub fn parse_movie(path: &Path) -> ParsedMovie {
             source_directory: parent_identity,
         },
     }
+}
+
+/// Whether a file stem's title and its folder's title name the same thing.
+///
+/// Folder and file names are spellings of one display title that cannot hold
+/// every character it does: `Title: Subtitle` is written `Title - Subtitle`,
+/// `Title Subtitle` or `Title.Subtitle`, and a manager may pick a different
+/// spelling for the folder than for a later file in it. Only letters and
+/// digits are compared, case-insensitively, so punctuation and spacing never
+/// split one title's files across items; different words still disagree.
+fn same_title_words(a: &str, b: &str) -> bool {
+    let words = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let (a, b) = (words(a), words(b));
+    !a.is_empty() && a == b
 }
 
 fn show_source_directory(path: &Path) -> Option<std::path::PathBuf> {
@@ -1126,5 +1145,26 @@ mod tests {
         // Spaces present → dots are NOT separators ("Mr. Robot" preserved).
         let e = ep("/tv/Mr. Robot (2015)/Season 01/Mr. Robot - S01E01.mkv").expect("parsed");
         assert_eq!(e.show_title, "Mr. Robot");
+    }
+
+    #[test]
+    fn movie_folder_identity_ignores_punctuation_but_not_words() {
+        let dir = |p: &str| parse_movie(Path::new(p)).source_directory;
+        assert_eq!(
+            dir("/m/Rook Lane Backroom (2022)/Rook Lane - Backroom (2022) [WEB-DL 2160p].mkv"),
+            Some(PathBuf::from("/m/Rook Lane Backroom (2022)"))
+        );
+        assert_eq!(
+            dir("/m/Rook Lane Backroom (2022)/Rook.Lane.Backroom.2022.1080p.WEB-DL.mkv"),
+            Some(PathBuf::from("/m/Rook Lane Backroom (2022)"))
+        );
+        assert_eq!(
+            dir("/m/Rook Lane Backroom (2022)/Rook Lane Frontroom (2022).mkv"),
+            None
+        );
+        assert_eq!(
+            dir("/m/Rook Lane Backroom (2022)/Rook Lane Backroom (2021).mkv"),
+            None
+        );
     }
 }
