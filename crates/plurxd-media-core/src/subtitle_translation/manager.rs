@@ -1130,10 +1130,13 @@ pub async fn worker_pass(
     Ok(finish_on_heavy_turn(state, shutdown, &authority, candidate).await? || demanded)
 }
 
-/// How often a waiting finish looks for viewer demand that no local
-/// translation mutation announced (a peer's), matching the idle loop's
-/// cadence before the wait existed.
-const FINISH_VIEWER_RECHECK: Duration = Duration::from_secs(15);
+/// The longest one pass waits in the heavy queue for a requested finish.
+/// The shared daemon loop also runs text translation, model passes and
+/// job retirement, so the wait yields back to it at this cadence (the idle
+/// loop's) and the next pass, a second later, queues again. Viewer demand
+/// from a peer is picked up by that pass. A finish then loses a release only
+/// if one lands in that short gap: at worst one more producer title.
+const FINISH_TURN_SLICE: Duration = Duration::from_secs(15);
 
 /// What ended a requested finish's wait for the node's heavy turn.
 enum FinishTurn {
@@ -1142,7 +1145,8 @@ enum FinishTurn {
     /// Live or offline demand, or too little CPU, declined the admission
     /// (before queueing or when the turn arrived); no permit is held.
     Declined,
-    /// Shutdown, a translation wake or viewer demand ended the wait first.
+    /// Shutdown, a translation wake or the end of this pass's wait slice
+    /// came first.
     /// The queue position is given up; the next pass queues again.
     Interrupted,
 }
@@ -1155,7 +1159,7 @@ async fn wait_for_finish_turn(
     transcode: &dyn crate::fragment_admission::SubtitleCapacity,
     shutdown: &CancellationToken,
     wake: &tokio::sync::Notify,
-    viewer_arrived: impl std::future::Future<Output = ()>,
+    slice_ended: impl std::future::Future<Output = ()>,
 ) -> FinishTurn {
     tokio::select! {
         biased;
@@ -1167,43 +1171,7 @@ async fn wait_for_finish_turn(
             }
         }
         () = wake.notified() => FinishTurn::Interrupted,
-        () = viewer_arrived => FinishTurn::Interrupted,
-    }
-}
-
-/// Resolves once any queued translation candidate has viewer demand.
-async fn viewer_demand_arrives(state: &Manager<'_>) {
-    loop {
-        tokio::time::sleep(FINISH_VIEWER_RECHECK).await;
-        let Ok(page) = state
-            .worker
-            .store
-            .job_candidates(CandidateQuery {
-                node_id: state.worker.node_id.to_owned(),
-                kinds: vec![
-                    JobKind::SubtitleTranslationPrepare,
-                    JobKind::SubtitleTranslationRange,
-                ],
-                after: None,
-                now_ms: crate::clock::clock_ms(),
-                limit: 32,
-                admissible_only: false,
-            })
-            .await
-        else {
-            continue;
-        };
-        for job in &page.jobs {
-            let Ok(source) = job.supported_payload() else {
-                continue;
-            };
-            if matches!(
-                speech_demand(state.worker.store.as_ref(), &source).await,
-                Ok(Some(SpeechDemand::Viewer))
-            ) {
-                return;
-            }
-        }
+        () = slice_ended => FinishTurn::Interrupted,
     }
 }
 
@@ -1224,7 +1192,7 @@ async fn finish_on_heavy_turn(
         state.worker.transcode,
         shutdown,
         &state.worker.models.translation.wake,
-        viewer_demand_arrives(state),
+        tokio::time::sleep(FINISH_TURN_SLICE),
     )
     .await;
     let admission = match turn {
