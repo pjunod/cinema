@@ -1,0 +1,10 @@
+# Live TV Playback info drew the status encoder for a copied channel and
+# while the encoder was still pending. It is now drawn only when the sent
+# description, or else the plan, says the video is encoded.
+[[fixes]]
+id = "web.live-tv-playback-info-encoder"
+commits = ["38ec0b7ab9216c7c89e48c4e2621500ec39aec7f"]
+source = "crates/plurxd/src/web/pages/live-tv.js"
+source_anchor = "if(action===\"encode\"&&typeof status?.encoder===\"string\"&&status.encoder&&status.encoder!==\"pending\") values.encoder=status.encoder;"
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "Live TV draws the Encoder only while the stream is encoded and the encoder is known"
