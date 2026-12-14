@@ -9,15 +9,6 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::AsRawFd;
 
-/// Test fixtures that exercise capability-style path walks must start below a
-/// canonical root. Darwin exposes its per-user temporary directory through
-/// `/var`, a system symlink to `/private/var`, which the production no-follow
-/// walker intentionally refuses.
-fn test_tempdir() -> std::io::Result<tempfile::TempDir> {
-    let root = std::fs::canonicalize(std::env::temp_dir())?;
-    tempfile::tempdir_in(root)
-}
-
 fn request_for(directory: &std::path::Path, name: &str) -> SyncRequest {
     let file = File::open(directory.join(name)).unwrap();
     let identity = local_file_identity(&file).unwrap();
@@ -30,7 +21,7 @@ fn request_for(directory: &std::path::Path, name: &str) -> SyncRequest {
 
 #[test]
 fn held_directory_survives_path_replacement_and_returns_same_descriptor() {
-    let root = test_tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let original = root.path().join("rendition");
     let moved = root.path().join("moved");
     fs::create_dir(&original).unwrap();
@@ -52,7 +43,7 @@ fn held_directory_survives_path_replacement_and_returns_same_descriptor() {
 
 #[test]
 fn mismatched_open_file_is_retained_and_cannot_be_replayed() {
-    let root = test_tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let directory = root.path();
     fs::write(directory.join("init.mp4"), b"actual").unwrap();
     fs::write(directory.join("seg00001.m4s"), b"different").unwrap();
@@ -74,7 +65,7 @@ fn mismatched_open_file_is_retained_and_cannot_be_replayed() {
 
 #[test]
 fn missing_file_fails_without_releasing_directory_or_allowing_reentry() {
-    let root = test_tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     fs::write(root.path().join("init.mp4"), b"exists").unwrap();
     let request = request_for(root.path(), "init.mp4");
     fs::remove_file(root.path().join("init.mp4")).unwrap();

@@ -22,7 +22,7 @@ async fn write_fake_video(dir: &Path, rel: &str) -> PathBuf {
 
 #[tokio::test]
 async fn walker_pages_are_bounded_and_ordered() {
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let mut expected = Vec::new();
     for index in (0..1_100).rev() {
         let path = dir.path().join(format!("Movie {index:04} (2020).mkv"));
@@ -55,7 +55,7 @@ async fn walker_pages_are_bounded_and_ordered() {
 
 #[tokio::test]
 async fn dropping_the_scan_stops_the_walker() {
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     for index in 0..5_000 {
         std::fs::write(dir.path().join(format!("Document {index:04}.txt")), b"")
             .expect("write non-media entry");
@@ -92,7 +92,7 @@ async fn dropping_the_scan_stops_the_walker() {
 
 #[tokio::test]
 async fn cooperative_scan_cancellation_joins_a_sparse_walker() {
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     for index in 0..100 {
         std::fs::write(dir.path().join(format!("sidecar-{index}.txt")), b"").expect("sidecar");
     }
@@ -180,7 +180,7 @@ async fn only_episode(store: &SqliteStore, show_id: i64) -> Item {
 #[tokio::test]
 async fn transient_probe_is_left_unprobed_and_retried_on_the_next_scan() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let directory = tempfile::tempdir().expect("media fixture");
+    let directory = crate::test_tempdir().expect("media fixture");
     let path = write_fake_video(directory.path(), "Heat (1995).mkv").await;
     let library = movie_library(&store, directory.path()).await;
     let fixture = probe::tests::install_fixture(
@@ -242,7 +242,7 @@ fn probe_outcome_metrics_have_only_the_fixed_result_labels() {
 #[tokio::test]
 async fn books_library_keeps_text_and_multi_file_audio_as_first_class_items() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "Ursula K. Le Guin/The Dispossessed (1974).epub").await;
     write_fake_video(dir.path(), "Andy Weir/Project Hail Mary/01.mp3").await;
     write_fake_video(
@@ -466,7 +466,7 @@ async fn audiobook_runtime_stays_unknown_when_no_part_was_timed() {
 #[tokio::test]
 async fn a_targeted_scan_never_prunes_what_it_did_not_look_at() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "Heat (1995)/Heat (1995).mkv").await;
     write_fake_video(dir.path(), "The Matrix (1999)/The Matrix (1999).mkv").await;
     let lib = movie_library(&store, dir.path()).await;
@@ -510,7 +510,7 @@ async fn a_targeted_scan_never_prunes_what_it_did_not_look_at() {
 #[tokio::test]
 async fn a_targeted_scan_reports_what_it_placed() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let file = write_fake_video(dir.path(), "Heat (1995)/Heat (1995).mkv").await;
     let lib = movie_library(&store, dir.path()).await;
 
@@ -533,7 +533,7 @@ async fn a_targeted_scan_reports_what_it_placed() {
 #[tokio::test]
 async fn a_single_file_is_a_valid_target() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let file = write_fake_video(dir.path(), "Heat (1995)/Heat (1995).mkv").await;
     let lib = movie_library(&store, dir.path()).await;
 
@@ -548,8 +548,8 @@ async fn a_single_file_is_a_valid_target() {
 #[tokio::test]
 async fn a_path_outside_the_roots_is_refused_and_says_which_roots() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
-    let outside = tempfile::tempdir().expect("tmp2");
+    let dir = crate::test_tempdir().expect("tmp");
+    let outside = crate::test_tempdir().expect("tmp2");
     write_fake_video(outside.path(), "Elsewhere (2020)/Elsewhere (2020).mkv").await;
     let lib = movie_library(&store, dir.path()).await;
 
@@ -576,8 +576,8 @@ async fn a_path_outside_the_roots_is_refused_and_says_which_roots() {
 #[tokio::test]
 async fn a_symlink_escaping_the_root_is_refused() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
-    let outside = tempfile::tempdir().expect("tmp2");
+    let dir = crate::test_tempdir().expect("tmp");
+    let outside = crate::test_tempdir().expect("tmp2");
     write_fake_video(outside.path(), "Secret (2020)/Secret (2020).mkv").await;
     let lib = movie_library(&store, dir.path()).await;
 
@@ -600,7 +600,7 @@ async fn a_symlink_escaping_the_root_is_refused() {
 #[tokio::test]
 async fn a_missing_path_is_refused() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let lib = movie_library(&store, dir.path()).await;
     assert!(matches!(
         scan_path(&store, &lib, &dir.path().join("nope")).await,
@@ -613,7 +613,7 @@ async fn a_missing_path_is_refused() {
 #[tokio::test]
 async fn re_scanning_the_same_path_changes_nothing() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "Heat (1995)/Heat (1995).mkv").await;
     let lib = movie_library(&store, dir.path()).await;
     let target = dir.path().join("Heat (1995)");
@@ -638,7 +638,7 @@ async fn re_scanning_the_same_path_changes_nothing() {
 #[tokio::test]
 async fn scans_movies_incrementally_and_reconciles() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "The Matrix (1999)/The Matrix (1999).mkv").await;
     write_fake_video(dir.path(), "Heat (1995).mkv").await;
 
@@ -683,7 +683,7 @@ async fn scans_movies_incrementally_and_reconciles() {
 #[tokio::test]
 async fn root_that_is_not_a_directory_is_reported_by_the_consumer() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let root_file = write_fake_video(dir.path(), "Not A Root (2020).mkv").await;
     let mut lib = movie_library(&store, dir.path()).await;
     lib.paths = vec![root_file.clone()];
@@ -706,7 +706,7 @@ async fn root_that_is_not_a_directory_is_reported_by_the_consumer() {
 #[tokio::test]
 async fn default_prune_percent_removes_one_missing_file_from_a_small_library() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let mut paths = Vec::new();
     for index in 0..5 {
         paths.push(write_fake_video(dir.path(), &format!("Small Movie {index} (2020).mkv")).await);
@@ -738,7 +738,7 @@ async fn default_prune_percent_removes_one_missing_file_from_a_small_library() {
 #[tokio::test]
 async fn zero_prune_percent_still_refuses_automatic_removal() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let path = write_fake_video(dir.path(), "Tiny Library (2020).mkv").await;
     let lib = movie_library(&store, dir.path()).await;
     scan_library(&store, &lib).await.expect("initial scan");
@@ -767,7 +767,7 @@ async fn zero_prune_percent_still_refuses_automatic_removal() {
 #[tokio::test]
 async fn a_scan_above_its_prune_bound_commits_no_delete() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let path = write_fake_video(dir.path(), "Heat (1995).mkv").await;
     let lib = movie_library(&store, dir.path()).await;
     scan_library(&store, &lib).await.expect("initial scan");
@@ -809,8 +809,8 @@ async fn set_paths(store: &SqliteStore, lib: &Library, paths: Vec<PathBuf>) -> L
 #[tokio::test]
 async fn replacing_a_library_path_removes_the_old_paths_entries() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let original = tempfile::tempdir().expect("original root");
-    let replacement = tempfile::tempdir().expect("replacement root");
+    let original = crate::test_tempdir().expect("original root");
+    let replacement = crate::test_tempdir().expect("replacement root");
     write_fake_video(original.path(), "Heat (1995).mkv").await;
     let lib = movie_library(&store, original.path()).await;
     scan_library(&store, &lib).await.expect("initial scan");
@@ -839,8 +839,8 @@ async fn replacing_a_library_path_removes_the_old_paths_entries() {
 #[tokio::test]
 async fn removing_a_library_path_removes_its_items_whatever_the_prune_bound() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let kept = tempfile::tempdir().expect("kept root");
-    let removed = tempfile::tempdir().expect("removed root");
+    let kept = crate::test_tempdir().expect("kept root");
+    let removed = crate::test_tempdir().expect("removed root");
     let kept_file = write_fake_video(kept.path(), "Heat (1995).mkv").await;
     for index in 0..5 {
         write_fake_video(removed.path(), &format!("Removed {index} (2001).mkv")).await;
@@ -902,8 +902,8 @@ async fn removing_a_library_path_removes_its_items_whatever_the_prune_bound() {
 #[tokio::test]
 async fn the_store_removal_applies_only_to_the_current_paths() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let kept = tempfile::tempdir().expect("kept root");
-    let removed = tempfile::tempdir().expect("removed root");
+    let kept = crate::test_tempdir().expect("kept root");
+    let removed = crate::test_tempdir().expect("removed root");
     write_fake_video(kept.path(), "Heat (1995).mkv").await;
     write_fake_video(removed.path(), "Ronin (1998).mkv").await;
     let both = store
@@ -961,7 +961,7 @@ async fn the_store_removal_applies_only_to_the_current_paths() {
 #[tokio::test]
 async fn an_unreadable_new_path_keeps_the_old_paths_entries() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let old = tempfile::tempdir().expect("old root");
+    let old = crate::test_tempdir().expect("old root");
     write_fake_video(old.path(), "Heat (1995).mkv").await;
     let lib = movie_library(&store, old.path()).await;
     scan_library(&store, &lib).await.expect("initial scan");
@@ -992,7 +992,7 @@ async fn an_unreadable_new_path_keeps_the_old_paths_entries() {
 #[tokio::test]
 async fn a_respelled_library_path_keeps_its_items_and_drops_the_old_rows() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("root");
+    let dir = crate::test_tempdir().expect("root");
     for index in 0..12 {
         write_fake_video(dir.path(), &format!("Respelled {index} (2002).mkv")).await;
     }
@@ -1053,7 +1053,7 @@ async fn a_respelled_library_path_keeps_its_items_and_drops_the_old_rows() {
 #[tokio::test]
 async fn a_mismatched_root_identity_keeps_entries_outside_the_paths() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("root");
+    let dir = crate::test_tempdir().expect("root");
     write_fake_video(dir.path(), "Heat (1995).mkv").await;
     let lib = movie_library(&store, dir.path()).await;
     scan_library(&store, &lib).await.expect("initial scan");
@@ -1104,8 +1104,8 @@ async fn a_mismatched_root_identity_keeps_entries_outside_the_paths() {
 #[tokio::test]
 async fn moving_media_to_a_new_library_path_keeps_its_item() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let old = tempfile::tempdir().expect("old root");
-    let new = tempfile::tempdir().expect("new root");
+    let old = crate::test_tempdir().expect("old root");
+    let new = crate::test_tempdir().expect("new root");
     write_fake_video(old.path(), "Heat (1995).mkv").await;
     let lib = movie_library(&store, old.path()).await;
     scan_library(&store, &lib).await.expect("initial scan");
@@ -1142,8 +1142,8 @@ async fn moving_media_to_a_new_library_path_keeps_its_item() {
 #[tokio::test]
 async fn a_scan_of_outdated_paths_neither_removes_nor_establishes() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let first = tempfile::tempdir().expect("first root");
-    let added = tempfile::tempdir().expect("added root");
+    let first = crate::test_tempdir().expect("first root");
+    let added = crate::test_tempdir().expect("added root");
     write_fake_video(first.path(), "Heat (1995).mkv").await;
     write_fake_video(added.path(), "Ronin (1998).mkv").await;
     let stale = movie_library(&store, first.path()).await;
@@ -1206,7 +1206,7 @@ async fn a_scan_of_outdated_paths_neither_removes_nor_establishes() {
 
 #[test]
 fn superseded_paths_compare_components_in_every_recorded_spelling() {
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let real = dir.path().join("real-tv");
     std::fs::create_dir(&real).expect("real root");
     #[cfg(unix)]
@@ -1251,7 +1251,7 @@ fn superseded_paths_compare_components_in_every_recorded_spelling() {
 #[tokio::test]
 async fn missing_root_is_reported_and_preserves_files() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "Heat (1995).mkv").await;
 
     let lib = store
@@ -1287,7 +1287,7 @@ async fn missing_root_is_reported_and_preserves_files() {
 #[tokio::test]
 async fn empty_root_reports_no_videos_found() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let lib = store
         .create_library(&NewLibrary {
             name: "Movies".into(),
@@ -1316,7 +1316,7 @@ async fn empty_root_reports_no_videos_found() {
 #[tokio::test]
 async fn empty_recordings_library_is_normal_but_unexpected_losses_stay_protected() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let lib = store
         .create_library(&NewLibrary {
             name: "Recordings".into(),
@@ -1367,7 +1367,7 @@ async fn empty_recordings_library_is_normal_but_unexpected_losses_stay_protected
 #[tokio::test]
 async fn scans_home_tree_with_folders_dates_and_nfos() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "2019/Beach Trip/Christmas 2019.mp4").await;
     write_fake_video(dir.path(), "2019/Beach Trip/2019-06-14 - Sandcastle.mp4").await;
     write_fake_video(dir.path(), "Loose clip.mov").await;
@@ -1571,7 +1571,7 @@ fn write_exif_jpeg(path: &Path, taken: &str) {
 #[tokio::test]
 async fn photos_take_their_date_from_exif() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_exif_jpeg(&dir.path().join("IMG_4021.jpg"), "2019:06:14 12:34:56");
     // No EXIF: the ladder falls through to the filename.
     std::fs::write(dir.path().join("2011-08-09 Picnic.jpg"), b"not a jpeg").expect("write");
@@ -1610,7 +1610,7 @@ async fn photos_take_their_date_from_exif() {
 #[tokio::test]
 async fn photos_stay_out_of_recently_added() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "Trip/clip.mp4").await;
     for n in 0..5 {
         std::fs::write(dir.path().join(format!("Trip/IMG_{n}.jpg")), b"x").expect("photo");
@@ -1641,7 +1641,7 @@ async fn photos_stay_out_of_recently_added() {
 #[tokio::test]
 async fn empty_home_root_names_photos_too() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let lib = store
         .create_library(&NewLibrary {
             name: "Home".into(),
@@ -1664,7 +1664,7 @@ async fn empty_home_root_names_photos_too() {
 #[tokio::test]
 async fn photos_are_invisible_outside_home_libraries() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "Heat (1995).mkv").await;
     std::fs::write(dir.path().join("poster.jpg"), b"jpeg-ish").expect("poster");
 
@@ -1684,7 +1684,7 @@ async fn photos_are_invisible_outside_home_libraries() {
 #[tokio::test]
 async fn deleted_home_files_prune_their_folder_chain() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "2019/Summer/Beach Trip/clip.mp4").await;
     let lib = store
         .create_library(&NewLibrary {
@@ -1716,7 +1716,7 @@ async fn deleted_home_files_prune_their_folder_chain() {
 #[tokio::test]
 async fn scans_show_hierarchy() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(
         dir.path(),
         "Severance (2022)/Season 01/Severance - S01E01 - Good News.mkv",
@@ -1787,7 +1787,7 @@ async fn scans_show_hierarchy() {
 #[tokio::test]
 async fn scan_identity_new_season_keeps_directory_owner_after_show_rename() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(
         dir.path(),
         "Harbor Lights/Season 1/Harbor Lights S01E01.mkv",
@@ -1833,7 +1833,7 @@ async fn scan_identity_new_season_keeps_directory_owner_after_show_rename() {
 #[tokio::test]
 async fn scan_identity_second_version_keeps_episode_after_punctuation_rename() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(
         dir.path(),
         "City Watch/Season 2/City Watch S02E03 source.mkv",
@@ -1872,7 +1872,7 @@ async fn scan_identity_second_version_keeps_episode_after_punctuation_rename() {
 #[tokio::test]
 async fn scan_identity_changed_file_preserves_ids_and_complete_watch_state() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let path = write_fake_video(dir.path(), "Night Shift/Season 1/Night Shift S01E04.mkv").await;
     let library = show_library(&store, dir.path()).await;
     scan_library(&store, &library).await.expect("initial scan");
@@ -1944,7 +1944,7 @@ async fn scan_identity_changed_file_preserves_ids_and_complete_watch_state() {
 #[tokio::test]
 async fn scan_identity_changed_file_control_keeps_ids_without_metadata_rename() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let path = write_fake_video(dir.path(), "Quiet Harbor/Season 1/Quiet Harbor S01E01.mkv").await;
     let library = show_library(&store, dir.path()).await;
     scan_library(&store, &library).await.expect("initial scan");
@@ -1975,7 +1975,7 @@ async fn scan_identity_changed_file_control_keeps_ids_without_metadata_rename() 
 #[tokio::test]
 async fn scan_identity_mtime_only_change_keeps_movie_and_failed_probe_owner() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let path = write_fake_video(dir.path(), "Copper Road (2024)/Copper Road (2024).mkv").await;
     let library = movie_library(&store, dir.path()).await;
     scan_library(&store, &library).await.expect("initial scan");
@@ -2027,7 +2027,7 @@ async fn scan_identity_mtime_only_change_keeps_movie_and_failed_probe_owner() {
 #[tokio::test]
 async fn scan_identity_movie_version_uses_directory_after_display_rename() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "Copper Road (2024)/Copper.Road.2024.source.mkv").await;
     let library = movie_library(&store, dir.path()).await;
     scan_library(&store, &library).await.expect("initial scan");
@@ -2078,7 +2078,7 @@ async fn scan_identity_movie_version_uses_directory_after_display_rename() {
 #[tokio::test]
 async fn scan_identity_library_root_is_not_a_show_directory_identity() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let library = show_library(&store, dir.path()).await;
     assert_eq!(
         usable_source_directory(&library, Some(dir.path())).await,
@@ -2107,7 +2107,7 @@ async fn scan_identity_library_root_is_not_a_show_directory_identity() {
 #[tokio::test]
 async fn scan_identity_anime_uses_directory_when_layout_is_recognized() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(
         dir.path(),
         "Lantern Archive/Season 1/Lantern Archive S01E01.mkv",
@@ -2163,7 +2163,7 @@ async fn scan_identity_anime_uses_directory_when_layout_is_recognized() {
 #[tokio::test]
 async fn skips_are_grouped_by_show_not_listed_per_file() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     // A show with no S/E marker anywhere reachable: not in the filename,
     // and not in the parent either — the parent is a "Season NN" folder,
     // which names a season and so refuses to lend an episode number.
@@ -2222,7 +2222,7 @@ async fn skips_are_grouped_by_show_not_listed_per_file() {
 #[tokio::test]
 async fn every_counted_error_names_its_file() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     // Not real video → ffprobe exits nonzero → the probe-failure branch.
     write_fake_video(dir.path(), "Heat (1995).mkv").await;
     write_fake_video(dir.path(), "The Matrix (1999).mkv").await;
@@ -2269,7 +2269,7 @@ async fn unstattable_file_is_reported_and_record_kept() {
     use std::os::unix::fs::symlink;
 
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let real = write_fake_video(dir.path(), "Heat (1995).mkv").await;
 
     let lib = store
@@ -2305,7 +2305,7 @@ async fn unstattable_file_is_reported_and_record_kept() {
 #[tokio::test]
 async fn record_buckets_partition_the_files_found() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     // 2 unprobeable movies + 1 file the movie parser still places.
     write_fake_video(dir.path(), "Heat (1995).mkv").await;
     write_fake_video(dir.path(), "The Matrix (1999).mkv").await;
@@ -2358,7 +2358,7 @@ async fn record_buckets_partition_the_files_found() {
 #[tokio::test]
 async fn failed_probes_are_retryable_without_a_rescan() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "Movie (2024).mkv").await;
     let lib = store
         .create_library(&NewLibrary {
@@ -2397,7 +2397,7 @@ async fn failed_probes_are_retryable_without_a_rescan() {
 #[tokio::test]
 async fn problem_list_is_capped_with_a_trailing_count() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let n = MAX_PROBLEMS + 7;
     for i in 0..n {
         write_fake_video(dir.path(), &format!("Movie {i} (2024).mkv")).await;
@@ -2433,7 +2433,7 @@ async fn problem_list_is_capped_with_a_trailing_count() {
 #[tokio::test]
 async fn a_probe_only_targeted_scan_records_exactly_the_named_files() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(dir.path(), "Heat (1995)/Heat (1995).mkv").await;
     let lib = movie_library(&store, dir.path()).await;
     scan_library(&store, &lib).await.expect("full scan");
@@ -2493,7 +2493,7 @@ async fn a_probe_only_targeted_scan_records_exactly_the_named_files() {
 async fn removed_paths_forget_their_records_and_the_items_left_without_files() {
     use crate::store::scan_request_v2::{PlacedReport, RetainedCode};
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let dune = write_fake_video(dir.path(), "Dune (1984)/Dune (1984).mkv").await;
     let ran = write_fake_video(dir.path(), "Ran (1985)/Ran (1985).mkv").await;
     let heat = write_fake_video(dir.path(), "Heat (1995)/Heat (1995).mkv").await;
@@ -2564,7 +2564,7 @@ async fn removed_paths_forget_their_records_and_the_items_left_without_files() {
 
     // A library only ever scanned by targeted passes has no recorded root
     // identity: nothing is removed, and the report says why.
-    let other = tempfile::tempdir().expect("tmp2");
+    let other = crate::test_tempdir().expect("tmp2");
     let alien = write_fake_video(other.path(), "Alien (1979)/Alien (1979).mkv").await;
     let unscanned = store
         .create_library(&NewLibrary {
@@ -2606,7 +2606,7 @@ async fn removed_paths_forget_their_records_and_the_items_left_without_files() {
 /// recorded), returning the store, the library and the root.
 async fn removal_fixture(files: &[&str]) -> (SqliteStore, Library, tempfile::TempDir) {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     for file in files {
         write_fake_video(dir.path(), file).await;
     }
@@ -3105,7 +3105,7 @@ async fn an_offload_that_empties_the_root_is_retained_with_its_item() {
 async fn a_returning_episode_is_placed_on_the_offloaded_episode_by_ids() {
     use crate::domain::MetadataPatch;
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let first = write_fake_video(dir.path(), "Severance/Season 1/Severance - S01E01.mkv").await;
     write_fake_video(dir.path(), "Severance/Season 1/Severance - S01E02.mkv").await;
     let lib = show_library(&store, dir.path()).await;
@@ -3282,7 +3282,7 @@ async fn a_hint_covers_only_the_files_its_request_named_and_every_part_of_them()
 async fn scan_identity_curator_copy_imports_keep_show_files_and_watch_history() {
     for first in ["City Watch", "City Watch (Manual copy 012345abcd)"] {
         let store = SqliteStore::open_in_memory().expect("store");
-        let dir = tempfile::tempdir().expect("tmp");
+        let dir = crate::test_tempdir().expect("tmp");
         let initial = write_fake_video(
             dir.path(),
             &format!("{first}/Season 1/City Watch S01E01 source.mkv"),
@@ -3377,7 +3377,7 @@ async fn scan_identity_curator_copy_imports_keep_show_files_and_watch_history() 
 #[tokio::test]
 async fn scan_identity_curator_copy_family_never_uses_a_configured_root_as_owner() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     let initial = write_fake_video(dir.path(), "City Watch/Season 1/City Watch S01E01.mkv").await;
     let mut library = show_library(&store, dir.path()).await;
     library.paths.push(dir.path().join("City Watch"));
