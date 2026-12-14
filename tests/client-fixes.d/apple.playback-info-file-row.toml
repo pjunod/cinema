@@ -1,0 +1,10 @@
+# Playback info drew the decision's playback URL under the label File. No
+# playback response carries a file name, so the row is Android's alone and
+# Apple no longer offers it.
+[[fixes]]
+id = "apple.playback-info-file-row"
+commits = ["18fa7f18b23a158239557bb108a37d173a9c0b7a"]
+source = "clients/apple/Sources/PlaybackInfoFields.swift"
+source_anchor = ".init(\"source_file\", \"File\", .diagnostics, .session, kinds: \"DRTC\", measuredHere: false),"
+test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
+test_anchor = "func testFileRowIsNotOfferedOnApple()"

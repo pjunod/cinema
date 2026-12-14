@@ -281,7 +281,10 @@ jobs:
 
   lineage:
     name: replicated Store schema lineage
-    needs: shard
+    # Independent of the shards: lineage builds and runs its own binary and reads
+    # no shard output, result or artifact, so it starts with them. Only
+    # `aggregate` needs both. The Store label is host-exclusive, so the scheduler
+    # still queues lineage on a slot; an edge here only added a serial hop.
     if: github.server_url != 'https://github.com' && (inputs.execution-mode == 'official-image' || inputs.execution-mode == 'promotion')
     runs-on: [ci-nonvoter-store]
     timeout-minutes: 90

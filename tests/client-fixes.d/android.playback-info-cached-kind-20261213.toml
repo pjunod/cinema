@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.playback-info-cached-kind-20261213"
+commits = ["b9e4cd6459a408d4ed24b779edc85fbb273ec677"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "else -> if (sessionIsVod && status.finishedAtFirstAnswer(sessionId)) SessionKind.CachedTranscode else SessionKind.Transcode"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/ServerStatusSampleTest.kt"
+test_anchor = "fun aTranscodeThatFinishesWhileItPlaysIsNotReLabelledAsACachedOne()"

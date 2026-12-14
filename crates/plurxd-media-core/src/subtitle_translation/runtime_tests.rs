@@ -13,7 +13,7 @@ use plurx_core::{
         background_jobs::{
             CandidateQuery, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload, JobRequest,
         },
-        subtitle_translation::TranslationProfile,
+        subtitle_translation::{SourceProofKind, TranslationProfile},
         subtitle_translation_mutation::{TranslationAction, TranslationMutation},
         subtitle_translation_settings::{TranslationSettings, SETTINGS_KEY},
     },
@@ -36,6 +36,8 @@ struct Fixture {
     prepare_payload: JobPayload,
     active: Option<ActiveBackgroundJob>,
     root: tempfile::TempDir,
+    /// The admin viewer whose live demand keeps the operation wanted.
+    user: i64,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -109,6 +111,14 @@ async fn begin(state: &SubtitleWorkerFixture, job_id: &str, kind: JobKind) -> Ac
     .expect("active claim")
 }
 async fn fixture(media: bool) -> Fixture {
+    fixture_with(media, true).await
+}
+/// A fixture whose operation uses the registered profile unchanged, so the
+/// manager's executor admits its preparation. Ranges need `fixture`.
+async fn registered_fixture() -> Fixture {
+    fixture_with(false, false).await
+}
+async fn fixture_with(media: bool, synthetic_model: bool) -> Fixture {
     let root = crate::test_tempdir().expect("owned runtime fixture");
     let directory = root.path().canonicalize().expect("canonical owned root");
     let state = SubtitleWorkerFixture::new(
@@ -258,7 +268,9 @@ async fn fixture(media: bool) -> Fixture {
     let mut profile = super::super::profile::selected_profile();
     // The runtime accepts a typed recipe; production's registry check remains
     // in the manager. Bind this synthetic recipe to the actual tiny test model.
-    profile.model_sha256 = hex::encode(Sha256::digest(MODEL));
+    if synthetic_model {
+        profile.model_sha256 = hex::encode(Sha256::digest(MODEL));
+    }
     let now = crate::clock::clock_ms();
     let receipt = state
         .store
@@ -310,6 +322,7 @@ async fn fixture(media: bool) -> Fixture {
         prepare_payload,
         active: Some(active),
         root,
+        user: user.id,
     }
 }
 async fn verified(f: &Fixture) -> VerifiedSource {
@@ -335,7 +348,9 @@ async fn range(f: &mut Fixture, source: &VerifiedSource) -> RangeRecipe {
         .fence()
         .bind_translation_source(
             f.prepare_payload.clone(),
-            source.sha256().into(),
+            source.content_sha256().expect("complete digest").into(),
+            plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+            None,
             crate::subtitle_models::artifacts::identity_key(source.identity()),
             None,
         )
@@ -347,7 +362,7 @@ async fn range(f: &mut Fixture, source: &VerifiedSource) -> RangeRecipe {
         operation_id: f.operation.clone(),
         operation_epoch: 1,
         source: f.revision.clone(),
-        source_sha256: source.sha256().into(),
+        source_sha256: source.content_sha256().expect("complete digest").into(),
         source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
         profile: f.profile.clone(),
         audio_index: 0,
@@ -549,7 +564,7 @@ async fn full_source_verification_hashes_every_chunk_and_rechecks_catalogue_and_
     let mut f = fixture(false).await;
     let source = verified(&f).await;
     assert_eq!(
-        source.sha256(),
+        source.content_sha256().expect("complete digest"),
         hex::encode(Sha256::digest(
             std::fs::read(&f.file.path).expect("source bytes")
         ))
@@ -715,7 +730,10 @@ async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_reha
     let mut expected = Sha256::new();
     expected.update(b"parked prefix");
     expected.update(vec![b'x'; f.file.size as usize - prefix as usize]);
-    assert_eq!(resumed.sha256(), hex::encode(expected.finalize()));
+    assert_eq!(
+        resumed.content_sha256().expect("complete digest"),
+        hex::encode(expected.finalize())
+    );
     assert!(translation.resume_verification(&f.revision).is_none());
 
     // A hash parked at the end of the source (its recheck was interrupted)
@@ -739,7 +757,7 @@ async fn interrupted_source_verification_resumes_its_held_prefix_instead_of_reha
     )
     .await
     .expect("finished hash resumes");
-    assert_eq!(finished.sha256(), digest);
+    assert_eq!(finished.content_sha256().expect("complete digest"), digest);
     assert!(translation.resume_verification(&f.revision).is_none());
 
     // A concurrent attempt's shorter prefix never displaces a longer one.
@@ -922,7 +940,10 @@ async fn translate_range_uses_real_source_clock_and_decoder_then_removes_private
         .expect("typed cue publication contract");
     assert_eq!(draft.cues[0].text, "Synthetic recognized speech");
     assert_eq!((draft.start_ms, draft.end_ms), (0, 1000));
-    assert_eq!(draft.provenance.source_sha256, source.sha256());
+    assert_eq!(
+        draft.provenance.source_sha256,
+        source.content_sha256().expect("complete digest")
+    );
     assert_no_attempts(&f);
     drop(admission);
     f.finish().await;
@@ -1100,4 +1121,688 @@ async fn media_program_resolves_path_defaults_and_explicit_aliases_without_silen
         media_program("ffprobe", &cancel).await,
         "worker_interrupted",
     );
+}
+
+async fn operation_row(f: &Fixture) -> serde_json::Value {
+    f.state
+        .store
+        .read_subtitle_translation(
+            plurx_core::store::subtitle_translation_read::TranslationRead {
+                user_id: 0,
+                now_ms: crate::clock::clock_ms(),
+                query: plurx_core::store::subtitle_translation_read::TranslationQuery::Operation {
+                    operation_id: f.operation.clone(),
+                },
+            },
+        )
+        .await
+        .expect("operation read")
+        .pop()
+        .expect("operation")
+}
+
+/// Run the operation's preparation through the manager's executor: it binds
+/// this boot's provisional proof and queues its promotion. Returns the held
+/// source and its asset.
+async fn provisional(f: &mut Fixture) -> (Arc<VerifiedSource>, String) {
+    assert!(prepare(f).await, "the preparation bound its source");
+    let held = f
+        .state
+        .subtitle_models
+        .translation
+        .cached(&f.file)
+        .await
+        .expect("held source");
+    // Nothing was hashed: the binding rests on this boot's attestation.
+    assert!(held.content_sha256().is_none());
+    assert_eq!(
+        held.local_key(),
+        local_revision_key(
+            &f.state.node_id,
+            &f.state.subtitle_models.boot_id,
+            held.identity(),
+            &f.revision,
+        )
+        .expect("local key")
+    );
+    let op = operation_row(f).await;
+    assert_eq!(op["source_proof_kind"], "local");
+    assert_eq!(op["content_revision"], held.local_key());
+    assert!(op["content_sha256"].is_null());
+    let asset = op["asset_id"].as_str().expect("bound asset").to_owned();
+    assert!(
+        super::super::manager::this_boot_binding(
+            f.state.store.as_ref(),
+            f.state.local_worker().boot(),
+            &asset,
+            &f.operation,
+            1,
+        )
+        .await
+        .expect("binding read")
+        .is_some_and(|(key, kind)| kind == SourceProofKind::Local && key == held.local_key()),
+        "ranges can run before any content is hashed"
+    );
+    assert_eq!(
+        super::super::promotion::queued(&f.state.subtitle_models.translation),
+        vec![asset.clone()],
+        "the executor queued the asset's background promotion"
+    );
+    (held, asset)
+}
+
+/// Execute the fixture's current preparation job on its own state and
+/// settle it. Returns whether it bound the source.
+async fn prepare(f: &mut Fixture) -> bool {
+    let admission = f
+        .state
+        .transcode
+        .admit_speech()
+        .await
+        .expect("idle speech admission");
+    let bound = super::super::manager::execute(
+        &f.state.local_worker(),
+        &f.prepare_payload.clone(),
+        &f.fence(),
+        &CancellationToken::new(),
+        &admission,
+    )
+    .await
+    .expect("preparation");
+    drop(admission);
+    f.finish().await;
+    bound
+}
+
+/// Re-prepare the operation in the same epoch, as reconciliation does after
+/// a producer stops: the viewer's live demand retargets it to `state`'s node,
+/// and `state`'s boot claims the replacement preparation.
+async fn retarget(f: &mut Fixture, state: &SubtitleWorkerFixture) {
+    f.finish().await;
+    let op = operation_row(f).await;
+    let counter = |key: &str| super::super::manager::number(&op[key]).expect("counter");
+    let now = crate::clock::clock_ms();
+    let receipt = f
+        .state
+        .store
+        .mutate_subtitle_translation(TranslationMutation {
+            user_id: f.user,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            request_digest: "e".repeat(64),
+            intent_expires_at_ms: now + 120_000,
+            now_ms: now,
+            action: TranslationAction::Retarget {
+                operation_id: f.operation.clone(),
+                expected_operation_epoch: counter("operation_epoch"),
+                expected_view_revision: counter("view_revision"),
+                expected_preparation_job_id: op["preparation_job_id"]
+                    .as_str()
+                    .expect("producer")
+                    .into(),
+                expected_target_node_id: op["target_node_id"].as_str().expect("target").into(),
+                target_node_id: state.node_id.clone(),
+            },
+        })
+        .await
+        .expect("retarget");
+    assert_eq!(receipt["outcome"], "accepted", "{receipt}");
+    f.prepare_id = receipt["job_id"]
+        .as_str()
+        .expect("replacement preparation")
+        .into();
+    f.active = Some(begin(state, &f.prepare_id, JobKind::SubtitleTranslationPrepare).await);
+    f.prepare_payload = f
+        .state
+        .store
+        .background_job(&f.prepare_id)
+        .await
+        .expect("prepare")
+        .expect("present")
+        .supported_payload()
+        .expect("typed prepare");
+}
+
+/// The same node after a restart: the same store and directories, a new boot.
+fn restarted(f: &Fixture) -> SubtitleWorkerFixture {
+    let directory = f.root.path().canonicalize().expect("canonical owned root");
+    SubtitleWorkerFixture::new(
+        &directory,
+        Arc::clone(&f.state.store),
+        &f.state.node_id,
+        "test",
+    )
+}
+
+async fn promoted_to(f: &Fixture, state: &SubtitleWorkerFixture, expected: &str) {
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        super::super::promotion::pass(&state.local_worker())
+            .await
+            .expect("promotion pass");
+        if operation_row(f).await["content_sha256"] == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "background promotion did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Wait for the running background promotion, if any, to settle and release
+/// its admission.
+async fn promotion_idle(state: &SubtitleWorkerFixture) {
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    while super::super::promotion::running(&state.subtitle_models.translation) {
+        assert!(
+            tokio::time::Instant::now() < until,
+            "background promotion did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn file_sha256(f: &Fixture) -> String {
+    hex::encode(Sha256::digest(
+        std::fs::read(&f.file.path).expect("source bytes"),
+    ))
+}
+
+fn promotion(
+    f: &Fixture,
+    held: &Arc<VerifiedSource>,
+    asset: &str,
+) -> super::super::promotion::Promotion {
+    super::super::promotion::Promotion {
+        asset_id: asset.into(),
+        operation_id: f.operation.clone(),
+        operation_epoch: 1,
+        revision_key: held.local_key().into(),
+        file: f.file.clone(),
+        source: Arc::clone(held),
+    }
+}
+
+#[tokio::test]
+async fn local_attestation_binds_before_hash_and_promotion_resumes_parked_prefix() {
+    let mut f = registered_fixture().await;
+    let (held, asset) = provisional(&mut f).await;
+    let translation = &f.state.subtitle_models.translation;
+
+    // Playback pressure parked a prefix of the same held object. Mark its
+    // digest state: only a resumed hash can produce the expected digest.
+    let fence = open_source_playback_fence(&f.file, None)
+        .await
+        .expect("held source");
+    let identity = plurx_core::media_io::identity(&fence.handle)
+        .await
+        .expect("held identity");
+    let mut hash =
+        SourceHash::new(fence.handle.try_clone().expect("held"), identity).expect("source hash");
+    assert!(hash
+        .step(&CancellationToken::new())
+        .expect("first chunk")
+        .is_none());
+    let prefix = hash.bytes;
+    assert!(prefix > 0 && prefix < f.file.size as u64);
+    hash.hash = Sha256::new();
+    hash.hash.update(b"parked prefix");
+    translation.park_verification(PausedVerification::new(
+        f.revision.clone(),
+        fence,
+        identity,
+        hash,
+    ));
+    let mut expected = Sha256::new();
+    expected.update(b"parked prefix");
+    expected.update(vec![b'x'; f.file.size as usize - prefix as usize]);
+    let expected = hex::encode(expected.finalize());
+
+    super::super::promotion::enqueue(
+        &f.state.subtitle_models.translation,
+        promotion(&f, &held, &asset),
+    );
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        super::super::promotion::pass(&f.state.local_worker())
+            .await
+            .expect("promotion pass");
+        if operation_row(&f).await["content_sha256"] == expected.as_str() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "background promotion did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The asset kept its revision key; the complete digest sits beside it.
+    let op = operation_row(&f).await;
+    assert_eq!(op["asset_id"], asset.as_str());
+    assert_eq!(op["content_revision"], held.local_key());
+    assert_eq!(held.content_sha256(), Some(expected.as_str()));
+    assert!(translation.resume_verification(&f.revision).is_none());
+    assert!(super::super::promotion::queued(&f.state.subtitle_models.translation).is_empty());
+}
+
+#[tokio::test]
+async fn promotion_retires_when_the_attested_inode_was_renamed_away() {
+    let mut f = registered_fixture().await;
+    let (held, asset) = provisional(&mut f).await;
+    // The background hash of the held object finished...
+    let bytes = std::fs::read(&f.file.path).expect("source bytes");
+    held.set_content_sha256(hex::encode(Sha256::digest(&bytes)));
+    // ...but the attested inode was renamed away (its ctime moved) and the
+    // path now names another inode with the same bytes and the same
+    // catalogue revision. The final recheck refuses the held object.
+    let previous = f.file.path.with_extension("old");
+    std::fs::rename(&f.file.path, &previous).expect("hold previous inode");
+    std::fs::write(&f.file.path, &bytes).expect("same bytes at a different inode");
+
+    super::super::promotion::enqueue(
+        &f.state.subtitle_models.translation,
+        promotion(&f, &held, &asset),
+    );
+    super::super::promotion::pass(&f.state.local_worker())
+        .await
+        .expect("promotion pass");
+    let op = operation_row(&f).await;
+    assert!(
+        op["asset_id"].is_null(),
+        "the replaced provisional asset retired"
+    );
+    assert_eq!(op["operation_epoch"], "2");
+    assert!(op["content_sha256"].is_null());
+    assert!(super::super::promotion::queued(&f.state.subtitle_models.translation).is_empty());
+    let retired: Vec<serde_json::Value> = f
+        .state
+        .store
+        .read_subtitle_translation(
+            plurx_core::store::subtitle_translation_read::TranslationRead {
+                user_id: 0,
+                now_ms: crate::clock::clock_ms(),
+                query: plurx_core::store::subtitle_translation_read::TranslationQuery::Asset {
+                    asset_id: asset.clone(),
+                },
+            },
+        )
+        .await
+        .expect("asset read");
+    assert!(retired.is_empty(), "no reader can reach the retired asset");
+}
+
+#[tokio::test]
+async fn retry_after_the_source_changed_identity_discards_this_boots_provisional_asset() {
+    let mut f = registered_fixture().await;
+    let (_held, asset) = provisional(&mut f).await;
+    // The producer stopped; reconciliation re-prepares in the same epoch.
+    // The retried preparation clears its readiness but keeps this boot's
+    // binding of the asset.
+    let state = f.state.clone();
+    retarget(&mut f, &state).await;
+    // The same bytes and catalogue revision, but not the attested object:
+    // chmod moves the inode's ctime.
+    let mode = std::fs::metadata(&f.file.path)
+        .expect("source metadata")
+        .permissions()
+        .mode();
+    std::fs::set_permissions(&f.file.path, std::fs::Permissions::from_mode(mode ^ 0o040))
+        .expect("move the source's ctime");
+
+    assert!(
+        !prepare(&mut f).await,
+        "the replaced provisional proof is discarded, not re-bound"
+    );
+    let op = operation_row(&f).await;
+    assert!(op["asset_id"].is_null(), "this boot's asset retired: {op}");
+    assert_eq!(
+        op["operation_epoch"], "2",
+        "the operation re-proves in a new epoch"
+    );
+    let retired = f
+        .state
+        .store
+        .read_subtitle_translation(
+            plurx_core::store::subtitle_translation_read::TranslationRead {
+                user_id: 0,
+                now_ms: crate::clock::clock_ms(),
+                query: plurx_core::store::subtitle_translation_read::TranslationQuery::Asset {
+                    asset_id: asset,
+                },
+            },
+        )
+        .await
+        .expect("asset read");
+    assert!(retired.is_empty(), "no reader can reach the retired asset");
+    super::super::promotion::pass(&f.state.local_worker())
+        .await
+        .expect("promotion pass");
+    assert!(super::super::promotion::queued(&f.state.subtitle_models.translation).is_empty());
+}
+
+#[tokio::test]
+async fn a_restarted_boot_rejoins_the_promoted_asset_and_vouches_for_its_key() {
+    let mut f = registered_fixture().await;
+    let (held, asset) = provisional(&mut f).await;
+    let key = held.local_key().to_owned();
+    let sha256 = file_sha256(&f);
+    let first = f.state.clone();
+    promoted_to(&f, &first, &sha256).await;
+
+    // The node restarted: a new boot re-prepares the operation, proves the
+    // promoted digest with a full hash and joins the asset under its key.
+    let next = restarted(&f);
+    assert_ne!(
+        next.subtitle_models.boot_id,
+        f.state.subtitle_models.boot_id
+    );
+    retarget(&mut f, &next).await;
+    let admission = next
+        .transcode
+        .admit_speech()
+        .await
+        .expect("idle speech admission");
+    let bound = super::super::manager::execute(
+        &next.local_worker(),
+        &f.prepare_payload.clone(),
+        &f.fence(),
+        &CancellationToken::new(),
+        &admission,
+    )
+    .await
+    .expect("rejoin the promoted asset");
+    drop(admission);
+    f.finish().await;
+    assert!(bound, "the new boot bound the promoted asset");
+    let op = operation_row(&f).await;
+    assert_eq!(
+        op["asset_id"],
+        asset.as_str(),
+        "the asset kept its identity"
+    );
+    assert_eq!(op["content_revision"], key.as_str());
+    assert_eq!(op["content_sha256"], sha256.as_str());
+
+    let translation = &next.subtitle_models.translation;
+    let rejoined = translation
+        .cached(&f.file)
+        .await
+        .expect("held on the new boot");
+    assert_eq!(rejoined.content_sha256(), Some(sha256.as_str()));
+    assert!(
+        !rejoined.vouches(SourceProofKind::Local, &key),
+        "the new boot's own local key differs"
+    );
+    assert!(
+        translation.vouches(&rejoined, SourceProofKind::Local, &key),
+        "the joined key vouches for this boot's ranges"
+    );
+    assert!(super::super::manager::this_boot_binding(
+        next.store.as_ref(),
+        next.local_worker().boot(),
+        &asset,
+        &f.operation,
+        1,
+    )
+    .await
+    .expect("binding read")
+    .is_some_and(|(bound, kind)| kind == SourceProofKind::Local && bound == key));
+    // The join is kept per file: a re-held source of the same object still
+    // vouches after the held cache lost it.
+    translation.forget_sources().await;
+    let again = hold_local_source(
+        next.store.as_ref(),
+        next.local_worker().boot(),
+        &f.file,
+        &f.revision,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("re-held source");
+    assert!(translation.vouches(&again, SourceProofKind::Local, &key));
+    next.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn the_attesting_boot_reads_its_unpromoted_asset_and_re_attests_after_eviction() {
+    let mut f = registered_fixture().await;
+    let (_held, asset) = provisional(&mut f).await;
+    let translation = &f.state.subtitle_models.translation;
+    assert!(
+        super::super::authorize_asset_source(&f.state.read_services(), &asset)
+            .await
+            .is_ok(),
+        "the attesting node and boot vouch for their unpromoted asset"
+    );
+    // The held cache lost the source: the same object re-attests in
+    // milliseconds to the same local key, reading no content.
+    translation.forget_sources().await;
+    assert!(
+        super::super::authorize_asset_source(&f.state.read_services(), &asset)
+            .await
+            .is_ok()
+    );
+    assert_eq!(translation.reads.entry_count(), 0, "nothing was hashed");
+    // Another object at the path is not the attested one.
+    translation.forget_sources().await;
+    let mode = std::fs::metadata(&f.file.path)
+        .expect("source metadata")
+        .permissions()
+        .mode();
+    std::fs::set_permissions(&f.file.path, std::fs::Permissions::from_mode(mode ^ 0o040))
+        .expect("move the source's ctime");
+    assert!(
+        super::super::authorize_asset_source(&f.state.read_services(), &asset)
+            .await
+            .is_err()
+    );
+    assert_eq!(translation.reads.entry_count(), 0);
+    // The attesting boot retired the asset: later reads find it gone rather
+    // than re-holding the source each time.
+    let op = operation_row(&f).await;
+    assert!(op["asset_id"].is_null(), "{op}");
+    assert_eq!(op["operation_epoch"], "2");
+}
+
+#[tokio::test]
+async fn promotion_survives_a_same_boot_retry_and_a_lost_queue() {
+    let mut f = registered_fixture().await;
+    let (held, asset) = provisional(&mut f).await;
+    let state = f.state.clone();
+    retarget(&mut f, &state).await;
+    // The retried preparation's binding is not ready, yet the asset is still
+    // this boot's to promote.
+    super::super::promotion::pass(&f.state.local_worker())
+        .await
+        .expect("promotion pass");
+    assert!(
+        super::super::promotion::queued(&f.state.subtitle_models.translation).contains(&asset)
+            || operation_row(&f).await["content_sha256"].is_string()
+    );
+    // The pass may have started this boot's background hash, which holds a
+    // read-attestation thread until it settles. `prepare` admits speech
+    // without waiting (a viewer's preparation queues for capacity instead),
+    // so let the hash release its thread first.
+    promotion_idle(&f.state).await;
+    assert!(
+        prepare(&mut f).await,
+        "the same boot re-binds its own proof"
+    );
+    assert_eq!(operation_row(&f).await["asset_id"], asset.as_str());
+    // The in-memory queue lost the entry: the store's promotable set
+    // refills it, and the asset is promoted.
+    super::super::promotion::clear(&f.state.subtitle_models.translation);
+    let sha256 = file_sha256(&f);
+    promoted_to(&f, &f.state, &sha256).await;
+    assert_eq!(held.content_sha256(), Some(sha256.as_str()));
+    let op = operation_row(&f).await;
+    assert_eq!(op["asset_id"], asset.as_str());
+    assert_eq!(op["content_revision"], held.local_key());
+}
+
+#[tokio::test]
+async fn a_waiting_reader_preempts_promotion_and_the_hash_parks_its_prefix() {
+    use super::super::read_attestation::{promotion_resource, HashScope, Hashed, Work};
+    let mut f = registered_fixture().await;
+    let (held, _asset) = provisional(&mut f).await;
+    let translation = &f.state.subtitle_models.translation;
+    // The node's one hash lane is busy.
+    let lane = translation.reads.hash_lane();
+    // A foreground read attestation finds it held and says it waits...
+    assert!(translation
+        .reads
+        .authorize(&f.state.read_services(), &f.file, &file_sha256(&f))
+        .await
+        .is_err());
+    let waiting = translation.reads.reader_waiting();
+    assert!(waiting.waiting());
+    // ...so no promotion starts while it waits...
+    super::super::promotion::pass(&f.state.local_worker())
+        .await
+        .expect("promotion pass");
+    assert!(!super::super::promotion::running(
+        &f.state.subtitle_models.translation
+    ));
+    // ...and a promotion hash already running yields the lane at its next
+    // chunk, keeping its prefix for a later pass to resume.
+    let limits = f.state.transcode.read_attestation_limits().await;
+    let permit = f
+        .state
+        .transcode
+        .admit_read_attestation(limits)
+        .expect("read admission");
+    let fence = open_source_playback_fence(&f.file, Some(held.object_version()))
+        .await
+        .expect("independent description");
+    let hash = SourceHash::new(fence.handle.try_clone().expect("held"), held.identity())
+        .expect("source hash");
+    let scope = HashScope {
+        store: Arc::clone(&f.state.store),
+        transcode: f.state.transcode.clone(),
+        node_id: f.state.node_id.clone(),
+        resource: promotion_resource(&f.state.node_id),
+        file_id: f.file.id,
+        source_size: f.revision.source_size,
+        source_mtime: f.revision.source_mtime,
+        limits,
+        cancel: CancellationToken::new(),
+        shutdown: f.state.shutdown.clone(),
+        yield_to: Some(Arc::clone(&waiting)),
+        yield_demand: None,
+    };
+    match super::super::read_attestation::custodied_hash(scope, Work { fence, hash }, lane, permit)
+        .await
+    {
+        Hashed::Paused(work) => assert!(work.hash.bytes < f.file.size as u64),
+        _ => panic!("the promotion hash must yield to the waiting reader"),
+    }
+}
+
+#[tokio::test]
+async fn promotion_parks_beyond_eight_sources_without_losing_the_long_prefix() {
+    let f = registered_fixture().await;
+    let held_prefix = |revision: SourceRevision, chunks: usize| {
+        let file = f.file.clone();
+        async move {
+            let fence = open_source_playback_fence(&file, None)
+                .await
+                .expect("held source");
+            let identity = plurx_core::media_io::identity(&fence.handle)
+                .await
+                .expect("held identity");
+            let mut hash = SourceHash::new(fence.handle.try_clone().expect("held"), identity)
+                .expect("source hash");
+            for _ in 0..chunks {
+                assert!(hash
+                    .step(&CancellationToken::new())
+                    .expect("chunk")
+                    .is_none());
+            }
+            PausedVerification::new(revision, fence, identity, hash)
+        }
+    };
+    let revision = |file_id| SourceRevision {
+        file_id,
+        ..f.revision.clone()
+    };
+    // A long-running promotion parked two chunks of a large source...
+    let long = held_prefix(revision(f.file.id), 2).await;
+    let long_bytes = long.hashed_bytes();
+    super::super::promotion::park(&f.state.subtitle_models.translation, long);
+    // ...then nine other sources each paused after a single chunk, as under
+    // sustained playback pressure. None of them evicts the long prefix.
+    let mut parked = Vec::new();
+    for other in 1..=9 {
+        parked = super::super::promotion::park(
+            &f.state.subtitle_models.translation,
+            held_prefix(revision(f.file.id + 1000 + other), 1).await,
+        );
+    }
+    assert_eq!(parked.len(), 8, "{parked:?}");
+    assert!(
+        parked.contains(&(f.file.id, long_bytes)),
+        "the long prefix survives: {parked:?}"
+    );
+    // A preparation parking its own prefixes never touches promotion's.
+    let translation = &f.state.subtitle_models.translation;
+    for other in 1..=9 {
+        translation.park_verification(held_prefix(revision(f.file.id + 2000 + other), 1).await);
+    }
+    let parked = super::super::promotion::park(
+        &f.state.subtitle_models.translation,
+        held_prefix(revision(f.file.id), 1).await,
+    );
+    assert!(
+        parked.contains(&(f.file.id, long_bytes)),
+        "a shorter prefix of the same object never replaces it: {parked:?}"
+    );
+}
+
+#[tokio::test]
+async fn settlement_respects_the_promotion_backoff() {
+    let mut f = registered_fixture().await;
+    let (held, _asset) = provisional(&mut f).await;
+    let sha256 = file_sha256(&f);
+    held.set_content_sha256(sha256.clone());
+    super::super::promotion::back_off(&f.state.subtitle_models.translation, true);
+    super::super::promotion::pass(&f.state.local_worker())
+        .await
+        .expect("promotion pass");
+    assert!(
+        operation_row(&f).await["content_sha256"].is_null(),
+        "a backed-off asset is not settled"
+    );
+    super::super::promotion::back_off(&f.state.subtitle_models.translation, false);
+    super::super::promotion::pass(&f.state.local_worker())
+        .await
+        .expect("promotion pass");
+    assert_eq!(operation_row(&f).await["content_sha256"], sha256.as_str());
+}
+
+#[tokio::test]
+async fn a_promotion_the_store_would_refuse_is_not_hashed_again() {
+    let mut f = registered_fixture().await;
+    let (held, _asset) = provisional(&mut f).await;
+    held.set_content_sha256(file_sha256(&f));
+    // The worker was removed from the cluster: the store refuses its
+    // promotions, and its promotable set says so up front.
+    f.state
+        .store
+        .put_setting(
+            &format!("internal.cluster_job_owner_removed.{}", f.state.node_id),
+            "1",
+        )
+        .await
+        .expect("removed owner");
+    for _ in 0..3 {
+        super::super::promotion::pass(&f.state.local_worker())
+            .await
+            .expect("promotion pass");
+        assert!(super::super::promotion::queued(&f.state.subtitle_models.translation).is_empty());
+        assert!(!super::super::promotion::running(
+            &f.state.subtitle_models.translation
+        ));
+        assert!(operation_row(&f).await["content_sha256"].is_null());
+    }
 }
