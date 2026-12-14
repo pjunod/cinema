@@ -273,6 +273,23 @@ pub enum PlexSessionWrite {
     Unsupported,
 }
 
+/// How long a settled (`ended`) Plex row is kept after its last write
+/// before the prune may delete it: a day, for diagnosis.
+pub const PLEX_ENDED_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+/// Settled Plex rows one prune transaction deletes at most.
+pub const PLEX_PRUNE_BATCH: usize = 256;
+
+/// Outcome of one bounded prune of settled Plex rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlexSessionPrune {
+    /// The rows deleted, at most [`PLEX_PRUNE_BATCH`].
+    Pruned(usize),
+    /// The clock read was stale or the floor no longer holds.
+    Refused,
+    /// A cluster write without the `plex_source_v1` member witness.
+    Unsupported,
+}
+
 /// A Plex session that still owes, or may owe, a Plex End.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnsettledPlexSession {

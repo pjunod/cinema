@@ -40170,6 +40170,56 @@ async fn plex_session_contract_runs_through_dyn_store() {
     .await;
 }
 
+/// The settled-row prune and its hint on every backend: a cluster without
+/// the `plex_source_v1` witness refuses the prune before any SQL, and the
+/// local hint reads the replicated table (hiqlite validates its SQL).
+#[tokio::test]
+async fn plex_session_prune_runs_through_dyn_store() {
+    for_each_backend(|store, backend| async move {
+        use plurx_core::sharing_plex_sessions::{PlexSessionPrune, PLEX_ENDED_RETENTION_MS};
+        let now = || {
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_millis(),
+            )
+            .expect("millis")
+        };
+        assert!(
+            !store
+                .local_prunable_plex_hint(now() - PLEX_ENDED_RETENTION_MS)
+                .await
+                .expect("hint"),
+            "backend {backend}"
+        );
+        let expected = if backend.starts_with("hiqlite") {
+            PlexSessionPrune::Unsupported
+        } else {
+            PlexSessionPrune::Pruned(0)
+        };
+        assert_eq!(
+            store
+                .prune_ended_plex_sessions(now(), None)
+                .await
+                .expect("prune"),
+            expected,
+            "backend {backend}"
+        );
+        if !backend.starts_with("hiqlite") {
+            assert_eq!(
+                store
+                    .prune_ended_plex_sessions(now() - 60_000, None)
+                    .await
+                    .expect("stale prune"),
+                PlexSessionPrune::Refused,
+                "backend {backend}"
+            );
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn trakt_contract_runs_through_dyn_store() {
     for_each_backend(|store, backend| async move {

@@ -22,8 +22,8 @@ use crate::{
     sharing::{invalid, is_hash},
     sharing_plex_sessions::{
         PlexDelivery, PlexEndSettled, PlexProgress, PlexSessionIntent, PlexSessionOwner,
-        PlexSessionRenewal, PlexSessionRow, PlexSessionState, PlexSessionWrite,
-        PlexSessionWriteAuthority, UnsettledPlexSession,
+        PlexSessionPrune, PlexSessionRenewal, PlexSessionRow, PlexSessionState, PlexSessionWrite,
+        PlexSessionWriteAuthority, UnsettledPlexSession, PLEX_ENDED_RETENTION_MS, PLEX_PRUNE_BATCH,
     },
     sharing_receiver_progress::ReceiverProgressOutcome,
 };
@@ -417,6 +417,22 @@ pub trait PlexSessionStore: Send + Sync {
         user_id: i64,
         player_key: &str,
     ) -> Result<Vec<UnsettledPlexSession>, StoreError>;
+    /// Delete up to [`PLEX_PRUNE_BATCH`] settled rows, oldest first, whose
+    /// last write is more than [`PLEX_ENDED_RETENTION_MS`] before `now_ms`
+    /// and whose route row is gone. The cutoff is bound here, from the
+    /// proposer's clock, so every replica deletes the same rows. Guarded
+    /// like a settlement: the clock read is fresh, and a cluster holds the
+    /// `plex_source_v1` floor (before it the table may not exist).
+    async fn prune_ended_plex_sessions(
+        &self,
+        now_ms: i64,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<PlexSessionPrune, StoreError>;
+    /// Whether this node's own replica holds a row
+    /// [`Self::prune_ended_plex_sessions`] would delete for `cutoff_ms`
+    /// (`now_ms - PLEX_ENDED_RETENTION_MS`), read without consensus, so an
+    /// idle cluster proposes nothing. A hint only; the prune decides.
+    async fn local_prunable_plex_hint(&self, cutoff_ms: i64) -> Result<bool, StoreError>;
 }
 
 #[async_trait]
@@ -821,6 +837,68 @@ impl<T: Backend> PlexSessionStore for T {
             .await?;
         unsettled_rows(&rows)
     }
+    async fn prune_ended_plex_sessions(
+        &self,
+        now_ms: i64,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<PlexSessionPrune, StoreError> {
+        if self.sharing_is_replicated() != members.is_some() {
+            return Ok(PlexSessionPrune::Unsupported);
+        }
+        let actual = super::sharing::wall_clock_ms()?;
+        if now_ms <= 0 || now_ms > actual || actual.saturating_sub(now_ms) > 5000 {
+            return Ok(PlexSessionPrune::Refused);
+        }
+        let mut values = Vec::new();
+        let Some(floor) = floor(members, actual, 1, &mut values) else {
+            return Ok(PlexSessionPrune::Unsupported);
+        };
+        let statements = vec![
+            assert_statement(&floor, values),
+            (
+                prune_sql(),
+                vec![
+                    now_ms.saturating_sub(PLEX_ENDED_RETENTION_MS).into(),
+                    i64::try_from(PLEX_PRUNE_BATCH)
+                        .map_err(|_| invalid())?
+                        .into(),
+                ],
+            ),
+        ];
+        match self.sharing_txn(statements).await {
+            Ok(counts) => match counts[..] {
+                [0, pruned] if pruned <= PLEX_PRUNE_BATCH => Ok(PlexSessionPrune::Pruned(pruned)),
+                _ => Err(invalid()),
+            },
+            Err(error) if plex_write_refused(&error) => Ok(PlexSessionPrune::Refused),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn local_prunable_plex_hint(&self, cutoff_ms: i64) -> Result<bool, StoreError> {
+        let rows = self
+            .sharing_local_read(&prunable_hint_sql(), vec![cutoff_ms.into()])
+            .await?;
+        match rows.first().map(String::as_str) {
+            Some("0") => Ok(false),
+            Some("1") => Ok(true),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+/// A settled row past the cutoff `$1` whose route row is gone: nothing
+/// reads it any more. The route keeps it while `media_sessions` does.
+const PRUNABLE: &str = "p.state='ended' AND p.updated_at_ms<$1 AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=p.incarnation_id)";
+
+/// `$1` the cutoff, `$2` the batch bound.
+fn prune_sql() -> String {
+    format!("DELETE FROM sharing_plex_sessions WHERE incarnation_id IN (SELECT p.incarnation_id FROM sharing_plex_sessions p WHERE {PRUNABLE} ORDER BY p.updated_at_ms,p.incarnation_id LIMIT $2)")
+}
+
+/// `$1` the cutoff.
+fn prunable_hint_sql() -> String {
+    format!("SELECT json_quote(EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE {PRUNABLE})) AS payload")
 }
 
 /// Unsettled rows with their route owner; callers add the filter.
@@ -2120,6 +2198,246 @@ mod tests {
             .expect("list")
             .is_empty());
         assert!(f.store.unsettled_plex_sessions(0).await.is_err());
+    }
+    /// A raw Plex row: `ended` rows are settled `stopped`.
+    fn plant(incarnation: &str, state: &str, updated_at_ms: i64) -> Statement {
+        (
+            "INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,connection,rating_key,part_key,delivery,state,end_settled,created_at_ms,updated_at_ms) VALUES($1,$2,$1,'admin:1','https://plex.example','42','/library/parts/7','transcode',$3,CASE WHEN $3='ended' THEN 'stopped' END,1,$4)".into(),
+            vec![
+                incarnation.to_owned().into(),
+                Uuid::new_v4().into(),
+                state.to_owned().into(),
+                updated_at_ms.into(),
+            ],
+        )
+    }
+
+    async fn plex_incarnations(store: &SqliteStore) -> Vec<String> {
+        let mut rows = store
+            .sharing_read(
+                "SELECT json_quote(incarnation_id) AS payload FROM sharing_plex_sessions ORDER BY incarnation_id",
+                vec![],
+            )
+            .await
+            .expect("rows");
+        for row in &mut rows {
+            *row = serde_json::from_str(row).expect("id");
+        }
+        rows
+    }
+
+    #[tokio::test]
+    async fn plex_session_prune_deletes_only_day_old_settled_rows_without_a_route() {
+        let _clock = super::super::sharing::LogicalClock::install();
+        let f = fixture().await;
+        let now = || super::super::sharing::wall_clock_ms().expect("clock");
+        let cutoff = || now() - PLEX_ENDED_RETENTION_MS;
+        // A settled row whose route row is still held.
+        let authority = f
+            .store
+            .prepare_plex_session_authority(intent(&f))
+            .await
+            .expect("prepare")
+            .expect("authorized");
+        let activation = activation(&f, &authority, "playback").await;
+        assert!(f
+            .store
+            .activate_plex_media_session(&authority, &activation, &row(), None)
+            .await
+            .expect("activation")
+            .is_some());
+        let routed = authority.intent.recipe.plex_session.to_string();
+        let old = Uuid::new_v4().to_string();
+        let young = Uuid::new_v4().to_string();
+        let unsettled = Uuid::new_v4().to_string();
+        let young_at = now() - PLEX_ENDED_RETENTION_MS + 60_000;
+        f.store
+            .sharing_txn(vec![
+                (
+                    "UPDATE sharing_plex_sessions SET state='ended',end_settled='stopped',updated_at_ms=1 WHERE incarnation_id=$1".into(),
+                    vec![routed.clone().into()],
+                ),
+                plant(&old, "ended", 1),
+                plant(&young, "ended", young_at),
+                plant(&unsettled, "ending", 1),
+            ])
+            .await
+            .expect("rows");
+        assert!(f
+            .store
+            .local_prunable_plex_hint(cutoff())
+            .await
+            .expect("hint"));
+        assert_eq!(
+            f.store
+                .prune_ended_plex_sessions(now() - 10_000, None)
+                .await
+                .expect("stale clock"),
+            PlexSessionPrune::Refused
+        );
+        assert_eq!(
+            f.store
+                .prune_ended_plex_sessions(now(), None)
+                .await
+                .expect("prune"),
+            PlexSessionPrune::Pruned(1)
+        );
+        let mut kept = vec![routed.clone(), young.clone(), unsettled.clone()];
+        kept.sort();
+        assert_eq!(
+            plex_incarnations(&f.store).await,
+            kept,
+            "only the old routeless settled row goes"
+        );
+        assert!(
+            !f.store
+                .local_prunable_plex_hint(cutoff())
+                .await
+                .expect("hint"),
+            "a held route, a young row and an unsettled row are not prunable"
+        );
+        // The route row goes: the settled row is prunable now.
+        f.store
+            .sharing_txn(vec![
+                ("DELETE FROM media_playback_pointers".into(), vec![]),
+                ("DELETE FROM media_session_requests".into(), vec![]),
+                ("DELETE FROM media_sessions".into(), vec![]),
+            ])
+            .await
+            .expect("route gone");
+        assert!(f
+            .store
+            .local_prunable_plex_hint(cutoff())
+            .await
+            .expect("hint"));
+        assert_eq!(
+            f.store
+                .prune_ended_plex_sessions(now(), None)
+                .await
+                .expect("prune"),
+            PlexSessionPrune::Pruned(1)
+        );
+        // The young row ages past the day.
+        super::super::sharing::LogicalClock::advance(60_001);
+        assert!(f
+            .store
+            .local_prunable_plex_hint(cutoff())
+            .await
+            .expect("hint"));
+        assert_eq!(
+            f.store
+                .prune_ended_plex_sessions(now(), None)
+                .await
+                .expect("prune"),
+            PlexSessionPrune::Pruned(1)
+        );
+        assert_eq!(plex_incarnations(&f.store).await, vec![unsettled]);
+        assert!(!f
+            .store
+            .local_prunable_plex_hint(cutoff())
+            .await
+            .expect("hint"));
+        assert_eq!(
+            f.store
+                .prune_ended_plex_sessions(now(), None)
+                .await
+                .expect("idle prune"),
+            PlexSessionPrune::Pruned(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn plex_session_prune_deletes_one_bounded_batch_oldest_first() {
+        let _clock = super::super::sharing::LogicalClock::install();
+        let f = fixture().await;
+        let now = || super::super::sharing::wall_clock_ms().expect("clock");
+        let total = PLEX_PRUNE_BATCH + 44;
+        f.store
+            .sharing_txn(
+                (0..total)
+                    .map(|i| {
+                        plant(
+                            &format!("00000000-0000-0000-0000-{i:012}"),
+                            "ended",
+                            1 + i64::try_from(i).expect("index"),
+                        )
+                    })
+                    .collect(),
+            )
+            .await
+            .expect("backlog");
+        assert_eq!(
+            f.store
+                .prune_ended_plex_sessions(now(), None)
+                .await
+                .expect("first batch"),
+            PlexSessionPrune::Pruned(PLEX_PRUNE_BATCH)
+        );
+        let left = plex_incarnations(&f.store).await;
+        assert_eq!(left.len(), 44);
+        assert_eq!(
+            left[0],
+            format!("00000000-0000-0000-0000-{PLEX_PRUNE_BATCH:012}"),
+            "the oldest rows went first"
+        );
+        assert!(f
+            .store
+            .local_prunable_plex_hint(now() - PLEX_ENDED_RETENTION_MS)
+            .await
+            .expect("hint"));
+        assert_eq!(
+            f.store
+                .prune_ended_plex_sessions(now(), None)
+                .await
+                .expect("second batch"),
+            PlexSessionPrune::Pruned(44)
+        );
+        assert!(!f
+            .store
+            .local_prunable_plex_hint(now() - PLEX_ENDED_RETENTION_MS)
+            .await
+            .expect("hint"));
+    }
+
+    /// A standalone store handed a cluster witness refuses as `Unsupported`
+    /// before any SQL, as every Plex writer does.
+    #[cfg(feature = "hiqlite-store")]
+    #[tokio::test]
+    async fn plex_session_prune_with_a_mismatched_witness_is_unsupported() {
+        let f = fixture().await;
+        let now = super::super::sharing::wall_clock_ms().expect("clock");
+        let members = crate::cluster::membership::PlexSourceMembers::for_unit_test(
+            crate::cluster::membership::source_admission_members_for_unit_test(
+                1,
+                &std::collections::BTreeSet::from([1]),
+                now,
+            )
+            .expect("observation"),
+        );
+        f.store
+            .sharing_txn(vec![plant(&Uuid::new_v4().to_string(), "ended", 1)])
+            .await
+            .expect("row");
+        assert_eq!(
+            f.store
+                .prune_ended_plex_sessions(now, Some(&members))
+                .await
+                .expect("mismatch"),
+            PlexSessionPrune::Unsupported
+        );
+        assert_eq!(plex_incarnations(&f.store).await.len(), 1);
+    }
+
+    #[cfg(feature = "hiqlite-store")]
+    #[test]
+    fn plex_session_prune_sql_is_valid_for_replicated_execution() {
+        for sql in [
+            prune_sql(),
+            prunable_hint_sql(),
+            assert_statement("1", vec![]).0,
+        ] {
+            super::super::hiqlite::validate_sql(&sql).expect("replicated SQL");
+        }
     }
 }
 

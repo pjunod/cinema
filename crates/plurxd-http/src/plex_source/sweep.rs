@@ -12,6 +12,10 @@
 //! with the row's own token (harmless, F39; Plex delists it at once, F37)
 //! and settles `absent`. Without a token, or while Plex fails, it settles
 //! `absent` once Plex has reaped it, its lease plus 4 minutes (F33).
+//!
+//! Every [`PRUNE_EVERY_PASSES`]th pass also prunes settled rows a day old
+//! whose route row is gone ([`prune_settled`]), so finished playbacks do
+//! not accumulate.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -19,7 +23,8 @@ use std::time::Duration;
 
 use plurx_core::error::StoreError;
 use plurx_core::sharing_plex_sessions::{
-    PlexDelivery, PlexSessionOwner, PlexSessionState, PlexSessionWrite, UnsettledPlexSession,
+    PlexDelivery, PlexSessionOwner, PlexSessionPrune, PlexSessionState, PlexSessionWrite,
+    UnsettledPlexSession, PLEX_ENDED_RETENTION_MS, PLEX_PRUNE_BATCH,
 };
 use plurx_plex::playback::SessionWire;
 use plurx_plex::{PlexToken, PmsError};
@@ -35,6 +40,11 @@ use super::reader::PlexReader;
 
 const SWEEP_EVERY: Duration = Duration::from_secs(30);
 const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Sweep passes between prunes of settled rows: about ten minutes.
+const PRUNE_EVERY_PASSES: u64 = 20;
+/// Prune batches one pass may run, so an upgrade backlog drains over a few
+/// passes without one pass holding the store.
+const PRUNE_BATCHES_PER_PASS: usize = 8;
 
 /// Attempts per incarnation, so failures back off toward `expired`.
 pub(crate) type Attempts = HashMap<Uuid, u32>;
@@ -42,13 +52,88 @@ pub(crate) type Attempts = HashMap<Uuid, u32>;
 /// Run the sweep until shutdown.
 pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
     let mut attempts = Attempts::new();
+    let mut passes = 0;
     loop {
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep(SWEEP_EVERY) => {}
         }
-        sweep_once(&state, &mut attempts).await;
+        pass(&state, &mut attempts, &mut passes).await;
     }
+}
+
+/// One sweep pass, and on every [`PRUNE_EVERY_PASSES`]th (the first
+/// included) a prune. The prune is its own step: [`sweep_once`] returns
+/// early when nothing is unsettled, which is exactly when settled rows
+/// are left to prune.
+async fn pass(state: &AppState, attempts: &mut Attempts, passes: &mut u64) {
+    sweep_once(state, attempts).await;
+    if passes.is_multiple_of(PRUNE_EVERY_PASSES) {
+        prune_once(state).await;
+    }
+    *passes = passes.wrapping_add(1);
+}
+
+/// Prune settled rows past their retention on this pass.
+async fn prune_once(state: &AppState) -> usize {
+    let store = &state.store;
+    prune_settled(
+        || store.local_prunable_plex_hint(clock_ms().saturating_sub(PLEX_ENDED_RETENTION_MS)),
+        || async {
+            let members = PlexReader::plex_members(state).await.ok().flatten();
+            store
+                .prune_ended_plex_sessions(clock_ms(), members.as_ref())
+                .await
+        },
+    )
+    .await
+}
+
+/// Up to [`PRUNE_BATCHES_PER_PASS`] prune batches while this node's own
+/// replica still holds a prunable row (no consensus when it holds none;
+/// the prune alone decides what is deleted). A short batch, a refusal or
+/// an error ends the pass; the next prune pass resumes. Returns the rows
+/// deleted.
+async fn prune_settled<H, HF, P, PF>(mut hint: H, mut prune: P) -> usize
+where
+    H: FnMut() -> HF,
+    HF: std::future::Future<Output = Result<bool, StoreError>>,
+    P: FnMut() -> PF,
+    PF: std::future::Future<Output = Result<PlexSessionPrune, StoreError>>,
+{
+    let mut pruned = 0;
+    for _ in 0..PRUNE_BATCHES_PER_PASS {
+        match hint().await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                tracing::debug!(target: "plurx::sharing", %error,
+                    "Plex session prune hint unavailable; pruning on a later pass");
+                break;
+            }
+        }
+        match prune().await {
+            Ok(PlexSessionPrune::Pruned(rows)) => {
+                pruned += rows;
+                if rows < PLEX_PRUNE_BATCH {
+                    break;
+                }
+            }
+            Ok(outcome) => {
+                tracing::debug!(target: "plurx::sharing", ?outcome,
+                    "Plex session prune not applied; pruning on a later pass");
+                break;
+            }
+            Err(error) => {
+                tracing::warn!(target: "plurx::sharing", %error, "Plex session prune failed");
+                break;
+            }
+        }
+    }
+    if pruned > 0 {
+        tracing::debug!(target: "plurx::sharing", pruned, "pruned settled Plex session rows");
+    }
+    pruned
 }
 
 /// One pass over the unsettled rows.
@@ -331,5 +416,92 @@ mod tests {
             2,
             "an unavailable hint is no answer"
         );
+    }
+    /// The prune drains in full batches while the hint holds, stops at a
+    /// short batch, a false hint or a refusal, and never exceeds its
+    /// per-pass bound; an idle replica proposes nothing.
+    #[tokio::test]
+    async fn plex_source_prune_drains_bounded_batches_while_the_hint_holds() {
+        let prunes = AtomicUsize::new(0);
+        let full = || async {
+            prunes.fetch_add(1, Ordering::SeqCst);
+            Ok(PlexSessionPrune::Pruned(PLEX_PRUNE_BATCH))
+        };
+        assert_eq!(prune_settled(|| async { Ok(false) }, full).await, 0);
+        assert_eq!(
+            prunes.load(Ordering::SeqCst),
+            0,
+            "an idle node proposes nothing"
+        );
+        assert_eq!(
+            prune_settled(|| async { Ok(true) }, full).await,
+            PRUNE_BATCHES_PER_PASS * PLEX_PRUNE_BATCH
+        );
+        assert_eq!(
+            prunes.load(Ordering::SeqCst),
+            PRUNE_BATCHES_PER_PASS,
+            "bounded per pass"
+        );
+        let mut left = 2 * PLEX_PRUNE_BATCH + 3;
+        let drained = prune_settled(
+            || async { Ok(true) },
+            || {
+                let rows = left.min(PLEX_PRUNE_BATCH);
+                left -= rows;
+                async move { Ok(PlexSessionPrune::Pruned(rows)) }
+            },
+        )
+        .await;
+        assert_eq!(
+            drained,
+            2 * PLEX_PRUNE_BATCH + 3,
+            "a short batch ends the pass"
+        );
+        assert_eq!(
+            prune_settled(
+                || async { Ok(true) },
+                || async { Ok(PlexSessionPrune::Unsupported) }
+            )
+            .await,
+            0
+        );
+    }
+
+    /// A pass prunes a day-old settled row although no row is unsettled
+    /// (when [`sweep_once`] has nothing to do), and keeps a younger one.
+    #[tokio::test]
+    async fn plex_source_sweep_prunes_settled_rows_when_nothing_is_unsettled() {
+        let receiver = crate::plex_source::test_support::receiver().await;
+        let state = &receiver.state;
+        let old = Uuid::new_v4().to_string();
+        let young = Uuid::new_v4().to_string();
+        let writer = rusqlite::Connection::open(receiver.path()).expect("writer");
+        for (incarnation, updated_at_ms) in [
+            (&old, clock_ms() - PLEX_ENDED_RETENTION_MS - 60_000),
+            (&young, clock_ms() - 60_000),
+        ] {
+            writer
+                .execute(
+                    "INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,connection,rating_key,part_key,delivery,state,end_settled,created_at_ms,updated_at_ms) VALUES(?1,?2,?1,'admin:1','https://plex.example','42','/library/parts/7','transcode','ended','stopped',1,?3)",
+                    rusqlite::params![incarnation, Uuid::new_v4().to_string(), updated_at_ms],
+                )
+                .expect("settled row");
+        }
+        assert!(!state
+            .store
+            .local_unsettled_plex_hint()
+            .await
+            .expect("unsettled hint"));
+        let mut passes = 0;
+        pass(state, &mut Attempts::new(), &mut passes).await;
+        assert_eq!(passes, 1);
+        let left: Vec<String> = writer
+            .prepare("SELECT incarnation_id FROM sharing_plex_sessions")
+            .expect("query")
+            .query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("ids");
+        assert_eq!(left, vec![young], "the day-old settled row is pruned");
     }
 }
