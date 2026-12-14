@@ -3384,6 +3384,11 @@ pub(crate) enum SourceFixtureMode {
 
 #[cfg(test)]
 impl SourceFixtureMode {
+    /// Direct play and encoded recipes run through resource custody.
+    fn needs_custody(self) -> bool {
+        matches!(self, Self::Direct) || self.encoded()
+    }
+
     /// The modes whose Start resolves an encoded recipe.
     fn encoded(self) -> bool {
         matches!(
@@ -3530,6 +3535,20 @@ pub(crate) fn real_source_start_fixture_with_budget(
     ))
 }
 #[cfg(test)]
+pub(crate) fn real_source_start_fixture_with_custody(
+    mode: SourceFixtureMode,
+    recipient_server_id: Option<Uuid>,
+    fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = RealSourceStartFixture> + Send>> {
+    Box::pin(build_real_source_start_fixture_with_custody(
+        mode,
+        recipient_server_id,
+        None,
+        fixture_body_budget,
+        true,
+    ))
+}
+#[cfg(test)]
 fn real_source_start_fixture_at(
     mode: SourceFixtureMode,
     listener: tokio::net::TcpListener,
@@ -3551,6 +3570,28 @@ async fn build_real_source_start_fixture(
     recipient_server_id: Option<Uuid>,
     advertised_http: Option<tokio::net::TcpListener>,
     fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
+) -> RealSourceStartFixture {
+    let custody = mode.needs_custody();
+    build_real_source_start_fixture_with_custody(
+        mode,
+        recipient_server_id,
+        advertised_http,
+        fixture_body_budget,
+        custody,
+    )
+    .await
+}
+
+/// `custody` opens authoritative resource custody before serving, as the
+/// daemon does. A fixture whose session later reopens into an encoded recipe
+/// needs it even when its first Start is a copy.
+#[cfg(test)]
+async fn build_real_source_start_fixture_with_custody(
+    mode: SourceFixtureMode,
+    recipient_server_id: Option<Uuid>,
+    advertised_http: Option<tokio::net::TcpListener>,
+    fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
+    custody: bool,
 ) -> RealSourceStartFixture {
     // Every refusal names its step in a warning; a fixture test that fails
     // must show them, or a refusal under load is a code with no cause.
@@ -3612,8 +3653,10 @@ async fn build_real_source_start_fixture(
     eprintln!("real Source HTTP fixture: original Source schema factory returned");
     // The daemon opens custody before it serves; on Linux a direct play and
     // an encoded Source recipe both run through it.
+    #[cfg(not(target_os = "linux"))]
+    let _ = custody;
     #[cfg(target_os = "linux")]
-    let direct_runtime = if matches!(mode, SourceFixtureMode::Direct) || mode.encoded() {
+    let direct_runtime = if custody {
         eprintln!("real Source HTTP fixture: before original custody startup");
         Some(
             crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)

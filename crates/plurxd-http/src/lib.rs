@@ -590,7 +590,8 @@ async fn bind_listener(bind: SocketAddr) -> anyhow::Result<tokio::net::TcpListen
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
-    tracing::info!(addr = %listener.local_addr()?, "listening");
+    // The listener contract (cluster_activation, operators) names the daemon target.
+    tracing::info!(target: "plurxd", addr = %listener.local_addr()?, "listening");
     Ok(listener)
 }
 
