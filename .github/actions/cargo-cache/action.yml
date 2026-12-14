@@ -19,6 +19,14 @@ inputs:
     description: Maximum Cargo bytes retained across every toolchain on this runner.
     required: false
     default: "30"
+  compiler-cache:
+    description: >-
+      "true" to share a bounded sccache directory across this runner's lanes,
+      whether or not the target fits on the runner cache. Lanes whose builds
+      become adoptable or qualification evidence leave it "false": their
+      checks refuse RUSTC_WRAPPER (docs/ci/RUST-UNIT-DEV-CHECKS.md).
+    required: false
+    default: "false"
 
 outputs:
   local:
@@ -28,8 +36,13 @@ outputs:
     description: Absolute Cargo target directory selected for this lane.
     value: ${{ steps.configure.outputs.target_dir }}
   compiler-cache-dir:
-    description: Bounded runner-local cache directory when Cargo's target must use the workspace.
+    description: >-
+      Runner-local sccache directory shared by this runner's opted-in lanes,
+      empty unless compiler-cache is "true" and the cache is persistent.
     value: ${{ steps.configure.outputs.compiler_cache_dir }}
+  compiler-cache-gb:
+    description: The sccache size bound, in GiB, when compiler-cache-dir is set.
+    value: ${{ steps.configure.outputs.compiler_cache_gb }}
   cache-root:
     description: Canonical persistent Cargo root, empty for hosted jobs.
     value: ${{ steps.configure.outputs.cache_root }}
@@ -50,6 +63,7 @@ runs:
         CACHE_BUDGET_GB: ${{ inputs.budget-gb }}
         DISK_GB: ${{ inputs.disk-gb }}
         CACHE_LANE: ${{ inputs.lane }}
+        COMPILER_CACHE: ${{ inputs.compiler-cache }}
       run: |
         set -euo pipefail
         # First, and before the cache mode is even chosen. A runner that
@@ -207,10 +221,9 @@ runs:
           echo "::error::Could not read available disk space for $target_dir"
           exit 1
         }
+        target_persistent=true
         if (( target_available_kib / 1024 / 1024 < required_disk_gb )); then
-          if [ "$durable_cache" = true ]; then
-            echo "compiler_cache_dir=$target_dir/sccache" >> "$GITHUB_OUTPUT"
-          fi
+          target_persistent=false
           echo "Cargo target cache: workspace (runner cache has $((target_available_kib / 1024 / 1024)) GiB free, needs ${required_disk_gb} GiB)"
           target_dir="$GITHUB_WORKSPACE/target"
           mkdir -p -- "$target_dir"
@@ -221,6 +234,38 @@ runs:
             echo "Cargo target cache: runner-local, empty"
           else
             echo "Cargo target cache: runner-local, populated"
+          fi
+        fi
+        # One sccache directory per runner root and toolchain, beside the lane
+        # targets, so a crate one lane compiled is a hit for every other lane
+        # with the same flags. It counts against the same budget, and the
+        # pruner removes it after the lane targets. Its bound is what the
+        # cache disk can spare, at most 10 GiB of the 30 GiB default budget
+        # so lane targets keep the rest: when the target is
+        # persistent the job's own growth (required_disk_gb) is kept free, so
+        # the compiler cache never causes the spill it exists to soften.
+        compiler_cache_max_gb=10
+        if [ "$durable_cache" = true ] && [ "${COMPILER_CACHE:-false}" = true ]; then
+          compiler_cache_dir="$cache_root/sccache"
+          [ ! -L "$compiler_cache_dir" ] || {
+            echo "::error::refusing symbolic-link compiler cache: $compiler_cache_dir"
+            exit 1
+          }
+          mkdir -p -- "$compiler_cache_dir"
+          compiler_used_gb=$(( $(du -sk "$compiler_cache_dir" | awk '{ print $1 }') / 1024 / 1024 ))
+          spare_gb=$(( target_available_kib / 1024 / 1024 ))
+          if [ "$target_persistent" = true ]; then
+            spare_gb=$(( spare_gb - required_disk_gb ))
+          fi
+          compiler_cache_gb=$(( compiler_used_gb + spare_gb ))
+          if (( compiler_cache_gb > compiler_cache_max_gb )); then
+            compiler_cache_gb=$compiler_cache_max_gb
+          fi
+          if (( compiler_cache_gb >= 1 )); then
+            echo "compiler_cache_dir=$compiler_cache_dir" >> "$GITHUB_OUTPUT"
+            echo "compiler_cache_gb=$compiler_cache_gb" >> "$GITHUB_OUTPUT"
+          else
+            echo "Cargo compiler cache: none (no room on the runner cache)"
           fi
         fi
         {

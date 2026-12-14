@@ -494,6 +494,53 @@ class CiCacheContractCase(unittest.TestCase):
             self.assertFalse(stale_target.exists())
             self.assertTrue(hot_target.is_dir())
 
+    def test_cache_pruner_drops_the_compiler_cache_after_lane_targets(self):
+        script = ROOT / "scripts/ci-cache-prune"
+        with tempfile.TemporaryDirectory() as raw_directory:
+            tool_cache = Path(raw_directory) / "tool"
+            fake_bin = tool_cache / "bin"
+            fake_bin.mkdir(parents=True)
+            (fake_bin / "df").write_text(
+                "#!/bin/sh\n"
+                "printf '%s\\n' "
+                "'Filesystem 1024-blocks Used Available Capacity Mounted' "
+                "'fixture 524288000 104857600 419430400 20% /fixture'\n",
+                encoding="utf-8",
+            )
+            # Over budget while either the lane target or sccache remains.
+            (fake_bin / "du").write_text(
+                "#!/bin/sh\n"
+                "if [ -d \"$LANE_TARGET\" ] || [ -d \"$SCCACHE\" ]; then\n"
+                "  printf '2097152 %s\\n' \"$2\"\n"
+                "else\n"
+                "  printf '1 %s\\n' \"$2\"\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            for tool in ("df", "du"):
+                (fake_bin / tool).chmod(0o755)
+            cache_root = tool_cache / "plurx-ci/cargo/runner-01/rust-1.97.1"
+            lane_target = cache_root / "compile/target"
+            sccache = cache_root / "sccache"
+            registry = cache_root / "cargo-home/registry/cache"
+            for path in (lane_target, sccache, registry):
+                path.mkdir(parents=True)
+            environment = os.environ.copy()
+            environment.update(
+                {
+                    "LANE_TARGET": str(lane_target),
+                    "SCCACHE": str(sccache),
+                    "PATH": f"{fake_bin}{os.pathsep}{environment['PATH']}",
+                    "RUNNER_TOOL_CACHE": str(tool_cache),
+                }
+            )
+
+            subprocess.run([str(script), str(cache_root), "1"], check=True, env=environment)
+
+            self.assertFalse(lane_target.exists())
+            self.assertFalse(sccache.exists())
+            self.assertTrue(registry.is_dir())
+
     def _shared_budget_fixture(self, directory, sizes_kb):
         """A runner whose job container (uid0) and host executor (uid1000) keep
         sibling roots; `du` reports each root's size from `sizes_kb` while its
@@ -1347,6 +1394,64 @@ class CiCacheContractCase(unittest.TestCase):
             self.assertIn(f"CARGO_HOME={outputs['cache_root']}/cargo-home", written)
             self.assertIn("CARGO_INCREMENTAL=0", written)
 
+    def _configure(self, fixture, environment):
+        block = self._composite_run_block(
+            ".github/actions/cargo-cache/action.yml", "Select and bound"
+        )
+        result = subprocess.run(
+            ["bash", "-c", block], env=environment, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = dict(
+            line.split("=", 1)
+            for line in (fixture / "output").read_text().splitlines()
+            if "=" in line
+        )
+        (fixture / "output").unlink()
+        return result, outputs
+
+    def test_the_compiler_cache_is_opt_in_and_shared_by_every_lane(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture, _, environment = self._runner_fixture(directory)
+            environment["COMPILER_CACHE"] = "false"
+            _, outputs = self._configure(fixture, environment)
+            self.assertNotIn("compiler_cache_dir", outputs)
+
+            environment["COMPILER_CACHE"] = "true"
+            seen = set()
+            for lane in ("compile", "rust-gate"):
+                environment["CACHE_LANE"] = lane
+                _, outputs = self._configure(fixture, environment)
+                self.assertEqual(
+                    Path(outputs["compiler_cache_dir"]),
+                    Path(outputs["cache_root"]) / "sccache",
+                )
+                self.assertTrue(Path(outputs["compiler_cache_dir"]).is_dir())
+                # 58 GiB free less the job's 25 GiB is more than the bound.
+                self.assertEqual(outputs["compiler_cache_gb"], "10")
+                seen.add(outputs["compiler_cache_dir"])
+            self.assertEqual(len(seen), 1)
+
+    def test_the_compiler_cache_never_takes_the_jobs_own_free_space(self):
+        for free_gib, expected in ((28, "3"), (25, None)):
+            with self.subTest(free_gib=free_gib):
+                with tempfile.TemporaryDirectory() as directory:
+                    fixture, _, environment = self._runner_fixture(directory)
+                    environment["COMPILER_CACHE"] = "true"
+                    (fixture / "bin" / "df").write_text(
+                        "#!/bin/sh\n"
+                        "printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted'\n"
+                        f"printf 'fixture 81788928 0 {free_gib * 1024 * 1024} 0%% /fixture\\n'\n",
+                        encoding="utf-8",
+                    )
+                    result, outputs = self._configure(fixture, environment)
+                    self.assertIn("Cargo target cache: runner-local", result.stdout)
+                    if expected is None:
+                        self.assertNotIn("compiler_cache_dir", outputs)
+                        self.assertIn("Cargo compiler cache: none", result.stdout)
+                    else:
+                        self.assertEqual(outputs["compiler_cache_gb"], expected)
+
     def test_cargo_cache_checks_workspace_target_when_persistent_target_is_too_small(self):
         block = self._composite_run_block(
             ".github/actions/cargo-cache/action.yml", "Select and bound"
@@ -1361,6 +1466,7 @@ class CiCacheContractCase(unittest.TestCase):
                         ROOT / "scripts", target_is_directory=True
                     )
                     environment["GITHUB_WORKSPACE"] = str(workspace)
+                    environment["COMPILER_CACHE"] = "true"
                     (fixture / "bin" / "df").write_text(
                         "#!/bin/sh\n"
                         'case "$2" in\n'
@@ -1396,10 +1502,13 @@ class CiCacheContractCase(unittest.TestCase):
                         self.assertIn(f"target_dir={target}\n", outputs)
                         self.assertIn("local=true\n", outputs)
                         values = dict(line.split("=", 1) for line in outputs.splitlines())
+                        # The compiler cache stays on the runner cache when
+                        # the target spills; there it may use what is free.
                         self.assertEqual(
                             Path(values["compiler_cache_dir"]),
-                            Path(values["cache_root"]) / environment["CACHE_LANE"] / "target" / "sccache",
+                            Path(values["cache_root"]) / "sccache",
                         )
+                        self.assertEqual(values["compiler_cache_gb"], "10")
 
     def test_the_buildkit_path_runs_without_a_RUNNER_NAME(self):
         block = self._composite_run_block(

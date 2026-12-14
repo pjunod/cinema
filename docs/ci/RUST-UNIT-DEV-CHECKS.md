@@ -46,10 +46,17 @@ unchanged) takes the `units` branch instead of running a command:
    `workspace` scope instead selects the whole unit workspace to match the
    lane's feature unification. Crate sources come from a fresh Cargo home and
    are checked against `Cargo.lock`. The build uses a runner-local Cargo
-   target when it has space. On a smaller persistent disk a targeted check uses
-   a 6 GiB `sccache` for reusable Rust compiler outputs and links on workspace
-   scratch. Workspace checks still build on scratch when the target cache lacks
-   space. Job logs show the cache mode and compiler hit statistics;
+   target when it has space, and builds on workspace scratch when it does not.
+   Every `compile.yml` job except a workspace-scope check also wraps rustc in
+   `sccache` (the `cargo-cache` action's `compiler-cache` input). Its directory
+   sits beside the lane targets in the runner's Cargo root, so one job's
+   compiled crates are hits for the next job with the same flags, whatever its
+   command, profile or target placement. It holds at most 10 GiB of the 30 GiB
+   budget, and only what the cache disk can spare beyond the job's own 25 GiB;
+   `scripts/ci-cache-prune` removes it after the lane targets. Workspace checks
+   publish adoptable receipts and keep the wrapper-free policy of the lanes
+   whose checks refuse `RUSTC_WRAPPER`. Job logs show the cache mode and
+   compiler hit statistics;
 2. lists the archive exactly as the lane's plan step does, and once more with
    the filterset; `devcheck-plan` is the lane's `make_plan` of those crates
    with nothing adopted, narrowed to the matching tests, in one shard;
