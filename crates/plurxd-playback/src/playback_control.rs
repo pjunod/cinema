@@ -5048,7 +5048,10 @@ impl ControlState {
     fn preparation_quality_current(&self) -> bool {
         self.preparation_capabilities.as_ref().is_none_or(|staged| {
             self.last_capabilities.as_ref().is_some_and(|latest| {
-                equivalent_decoder_caps(latest.decoder_caps.as_ref(), staged.decoder_caps.as_ref())
+                // Both snapshots come from this control stream, so revision
+                // order is meaningful here: any newer accepted snapshot
+                // revokes the plan, even if its constraints match.
+                latest.decoder_caps == staged.decoder_caps
                     && latest.presentation_target == staged.presentation_target
             })
         })
