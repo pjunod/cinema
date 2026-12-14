@@ -1,5 +1,6 @@
 package tv.plurx.app
 
+import tv.plurx.app.ui.navigatePrimary
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.ui.unit.dp
@@ -218,16 +219,17 @@ internal fun MainNav(
     // Both alternative layouts own primary destinations through selectPrimary;
     // Standard keeps its original Home navigation.
     val primaryShell = meridian || marquee
+    // A screen showing full-bleed video claims this; the chrome below hides
+    // while it is held (see ImmersiveChrome).
+    val immersive = remember { tv.plurx.app.ui.ImmersiveChrome() }
     var selectedPrimary by rememberSaveable { mutableStateOf("home") }
     var selectedSource by rememberSaveable { mutableStateOf<String?>(null) }
     var sourceNotice by rememberSaveable { mutableStateOf<String?>(null) }
+    val destinations = meridianDestinations(features, formFactor == FormFactor.Television)
+    // The back stack decides what a tab press does; selectedPrimary only
+    // mirrors it for the tab bar's highlight.
     fun selectPrimary(destination: MeridianDestination) {
-        if (selectedPrimary == destination.id) return
-        nav.navigate(destination.route) {
-            popUpTo(nav.graph.startDestinationId) { saveState = true }
-            launchSingleTop = true
-            restoreState = true
-        }
+        nav.navigatePrimary(destination.route, destinations.map { it.route })
         selectedPrimary = destination.id
     }
     fun selectSource(ids: String, name: String) {
@@ -244,7 +246,6 @@ internal fun MainNav(
         selectedSource = ids
         sourceNotice = null
     }
-    val destinations = meridianDestinations(features, formFactor == FormFactor.Television)
     LaunchedEffect(home.libraries, home.loading, selectedSource) {
         val source = selectedSource ?: return@LaunchedEffect
         if (!home.loading && source.split(',').any { id -> home.libraries.none { it.id.toString() == id } }) {
@@ -285,7 +286,8 @@ internal fun MainNav(
         }
     }
     LaunchedEffect(route) {
-        destinations.firstOrNull { it.route == route || (it.id == "live-tv" && route.startsWith("live-tv?")) || (it.id == "library-channels" && route.startsWith("library-channels?")) }?.let { selectedPrimary = it.id }
+        val primary = tv.plurx.app.ui.primaryOf(route, destinations.map { it.route })
+        destinations.firstOrNull { it.route == primary }?.let { selectedPrimary = it.id }
     }
     DisposableEffect(entryScope, category) {
         val entry = currentEntry
@@ -325,8 +327,8 @@ internal fun MainNav(
         onReminderChannelUsed()
     }
     Box(Modifier.fillMaxSize().onGloballyPositioned { remoteNavigation.viewport = it.boundsInWindow() }) {
-    CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope) {
-    val chromeVisible = primaryShell && !(route == "shared-libraries" && remoteNavigation.route in setOf("playback", "tracks")) && !route.startsWith("player/") && !route.startsWith("offline/") && !route.startsWith("reader/") && !route.startsWith("pdf-reader/") && !route.startsWith("offline-book/") && !route.startsWith("photo/")
+    CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope, tv.plurx.app.ui.LocalImmersiveChrome provides immersive) {
+    val chromeVisible = tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)
     val marqueeInsets = if (marquee && chromeVisible) marqueeContentInsets(formFactor) else MarqueeInsets()
     CompositionLocalProvider(tv.plurx.app.ui.components.LocalTvFocusStyle provides if (marquee) tv.plurx.app.ui.components.TvFocusStyle.Marquee else tv.plurx.app.ui.components.TvFocusStyle.Standard) {
     NavHost(navController = nav, startDestination = "viewer", modifier = if (marquee) Modifier.padding(

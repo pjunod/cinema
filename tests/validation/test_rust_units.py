@@ -476,6 +476,331 @@ def listing(**suites):
                             for binary, cases in suites.items()}}
 
 
+class DevelopmentCheckReceiptTests(unittest.TestCase):
+    """Receipts a development check (compile.yml `--units`) publishes, read by the lane's select."""
+
+    COMPILE_ID = "20261209T160734Z-bbbbbbb-e5b04f"
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.repo = workspace_repo(self.temporary.name)
+        self.repo.write(ru.COMPILE_PATH, "name: Compile\n")
+        self.repo.write("validation/rust-unit-inputs.toml", CONFIG.replace(
+            'harness = ["validation/rust-unit-inputs.toml"]',
+            f'harness = ["validation/rust-unit-inputs.toml", "{ru.COMPILE_PATH}"]'))
+        self.main = self.repo.commit("main")
+        # The agent's snapshot: its own change to an unrelated crate, the same app inputs.
+        self.repo.write("crates/leaf/src/lib.rs", "pub fn leaf() { /* work in progress */ }\n")
+        self.snapshot = self.repo.commit("snapshot")
+        self.config = ru.Config.load((self.repo.root / "validation/rust-unit-inputs.toml").read_text())
+        self.key = ru.Keys(ru.Tree(self.snapshot, self.repo.root), self.config).key("app")
+        self.passes = ["app aa::first", "app aa::second"]
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def forge(self, receipt=None, log=None, inputs=None, status="success", run_commit=None, event="workflow_dispatch",
+              prettyref="main", workflow=ru.COMPILE_WORKFLOW, job="compile", uploaded=True):
+        receipt = receipt or {
+            "schema": 1, "producer": "validation.rust_units", "crate": "app", "key": self.key,
+            "commit": self.snapshot, "run": 41, "publisher": ru.JOB_COMPILE, "evidence_jobs": [ru.JOB_COMPILE],
+            "listing": {"count": 2, "sha256": ru.digest_lines(sorted(self.passes))},
+            "passed": self.passes, "failed": []}
+        name = ru.receipt_name("app", receipt["key"])
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("receipt.json", json.dumps(receipt))
+        dispatched = {"id": self.COMPILE_ID, "source": "refs/compile/" + self.COMPILE_ID,
+                      "commit": self.snapshot, "units": "app leaf", "units_scope": "workspace", "units_filter": ""}
+        dispatched.update(inputs or {})
+        if log is None:
+            log = evidence_log(dict.fromkeys(self.passes, "PASS"), 0)
+        upload = f"Artifact {name} has been successfully uploaded! Final size is 300 bytes.\n" if uploaded else ""
+        responses = {
+            "/actions/artifacts": [{"id": 7, "name": name, "run_id": 41, "expired": False,
+                                    "size_in_bytes": len(buffer.getvalue())}],
+            "/actions/runs/41": {"id": 41, "commit_sha": run_commit or self.main, "workflow_id": workflow,
+                                 "trigger_event": event, "prettyref": prettyref,
+                                 "event_payload": json.dumps({"inputs": dispatched, "ref": "refs/heads/" + prettyref})},
+            "/actions/runs/41/jobs": [{"id": 601, "name": "compile", "status": status}],
+            "/actions/artifacts/7/zip": buffer.getvalue(),
+            "/actions/jobs/601/logs": (ReceiptAuthenticationTests.task(job, event) + log + upload).encode(),
+        }
+
+        class Forge:
+            budget = 100
+
+            def bytes(self, path, query=None, limit=0):
+                value = responses[path]
+                return value if isinstance(value, bytes) else json.dumps(value).encode()
+
+            def get(self, path, query=None):
+                return json.loads(self.bytes(path, query))
+
+        return Forge()
+
+    def workspace(self, commit=None):
+        return ru.Keys(ru.Tree(commit or self.snapshot, self.repo.root), self.config).workspace_key()
+
+    def history(self, forge, key=None, head=None):
+        authenticator = ru.Authenticator(forge, current_run=99, config=self.config, repository=str(self.repo.root),
+                                         workspace_key=self.workspace(head))
+        return ru.history(forge, authenticator, "app", key or self.key)
+
+    def adopted(self, forge):
+        return self.history(forge)["passed"]
+
+    def test_a_development_checks_passes_are_adopted_on_the_exact_key(self):
+        found = self.history(self.forge())
+        self.assertEqual(found["passed"], set(self.passes))
+        # Its listing is the whole crate's, so the lane can skip the crate outright.
+        self.assertTrue(ru.fully_passed(found["listings"], found["passed"]))
+
+    def test_adoption_prints_that_the_pass_came_from_a_development_check(self):
+        with mock.patch("builtins.print") as printed:
+            self.history(self.forge())
+        said = " ".join(str(call.args[0]) for call in printed.call_args_list)
+        self.assertIn("adopted 2 passes from development check (compile) run 41 at " + self.snapshot[:12], said)
+
+    def test_a_one_byte_input_change_makes_the_tests_run_again(self):
+        self.repo.write("crates/core/src/lib.rs", "pub fn core() {}\n\n")
+        changed = self.repo.commit("one byte")
+        head_key = ru.Keys(ru.Tree(changed, self.repo.root), self.config).key("app")
+        self.assertNotEqual(head_key, self.key)
+        # The lane looks the head key up, under which the check published
+        # nothing; a receipt that claims the new key for the checked snapshot
+        # is refused by the key recomputed from that snapshot.
+        forge = self.forge(receipt={
+            "schema": 1, "producer": "validation.rust_units", "crate": "app", "key": head_key,
+            "commit": self.snapshot, "run": 41, "publisher": ru.JOB_COMPILE, "evidence_jobs": [ru.JOB_COMPILE],
+            "listing": None, "passed": self.passes, "failed": []})
+        self.assertEqual(self.history(forge, key=head_key)["passed"], set())
+        authenticator = ru.Authenticator(forge, current_run=99, config=self.config, repository=str(self.repo.root),
+                                         workspace_key=self.workspace())
+        with self.assertRaisesRegex(ru.NotAdopted, "key recomputed"):
+            authenticator.authenticate(forge.get("/actions/artifacts")[0], "app", head_key)
+
+    def test_a_check_of_another_workspace_is_refused_even_with_the_crates_key(self):
+        # The snapshot differs from main only in leaf, which app does not depend
+        # on: app's key is equal, but leaf's build scripts and tests ran in the
+        # job that wrote app's evidence, so a head without that leaf cannot adopt it.
+        self.assertEqual(ru.Keys(ru.Tree(self.main, self.repo.root), self.config).key("app"), self.key)
+        self.assertNotEqual(self.workspace(self.main), self.workspace())
+        self.assertEqual(self.history(self.forge(), head=self.main)["passed"], set())
+        # Without a head workspace key (no head known) nothing from a check is adopted.
+        authenticator = ru.Authenticator(self.forge(), current_run=99, config=self.config,
+                                         repository=str(self.repo.root))
+        self.assertEqual(ru.history(self.forge(), authenticator, "app", self.key)["passed"], set())
+
+    def test_a_documentation_change_keeps_the_workspace_key(self):
+        self.repo.write("manual/guide.md", "edited after the check\n")
+        self.assertEqual(self.workspace(self.repo.commit("docs")), self.workspace())
+
+    def test_a_receipt_for_a_commit_the_check_was_not_dispatched_on_is_refused(self):
+        self.assertEqual(self.adopted(self.forge(inputs={"commit": self.main})), set())
+
+    def test_a_package_scoped_check_is_not_adopted_by_the_workspace_lane(self):
+        for scope in ("targeted", None):
+            with self.subTest(scope=scope):
+                self.assertEqual(self.adopted(self.forge(inputs={"units_scope": scope})), set())
+
+    def test_a_compile_request_that_ran_a_command_is_refused(self):
+        # A command could print any evidence line; only the trusted test steps may.
+        self.assertEqual(self.adopted(self.forge(inputs={"command": "echo forged"})), set())
+
+    def test_a_crate_the_check_did_not_name_is_refused(self):
+        self.assertEqual(self.adopted(self.forge(inputs={"units": "leaf"})), set())
+
+    def test_a_check_dispatched_from_another_branch_is_refused(self):
+        # A branch's own compile.yml is not main's reviewed one.
+        self.assertEqual(self.adopted(self.forge(prettyref="agent-branch")), set())
+        self.assertEqual(self.adopted(self.forge(event="push")), set())
+
+    def test_a_compile_workflow_other_than_the_snapshots_is_refused(self):
+        self.repo.git("checkout", "-q", self.main)
+        self.repo.write(ru.COMPILE_PATH, "name: Compile\n# changed on main after the snapshot\n")
+        later_main = self.repo.commit("main moved compile.yml")
+        self.assertEqual(self.adopted(self.forge(run_commit=later_main)), set())
+        # main moving elsewhere does not matter.
+        self.repo.write("manual/guide.md", "moved\n")
+        self.assertEqual(self.adopted(self.forge(run_commit=self.repo.commit("doc"))), set())
+        self.repo.git("checkout", "-q", self.main)
+        self.repo.write("manual/guide.md", "moved\n")
+        self.assertEqual(self.adopted(self.forge(run_commit=self.repo.commit("doc"))), set(self.passes))
+
+    def test_a_cancelled_check_is_not_adopted(self):
+        self.assertEqual(self.adopted(self.forge(status="cancelled")), set())
+        self.assertEqual(self.adopted(self.forge(status="failure")), set(self.passes))
+
+    def test_a_check_whose_log_shows_no_upload_or_whose_job_is_another_is_refused(self):
+        self.assertEqual(self.adopted(self.forge(uploaded=False)), set())
+        self.assertEqual(self.adopted(self.forge(job="impostor")), set())
+
+    def test_a_receipt_naming_lane_jobs_is_refused(self):
+        forged = {"schema": 1, "producer": "validation.rust_units", "crate": "app", "key": self.key,
+                  "commit": self.snapshot, "run": 41, "publisher": ru.JOB_VERDICT,
+                  "evidence_jobs": [ru.JOB_SHARD.format(index=1)], "listing": None,
+                  "passed": self.passes, "failed": []}
+        self.assertEqual(self.adopted(self.forge(receipt=forged)), set())
+
+    def test_only_complete_frames_count_not_an_unfinished_invocations_checkpoints(self):
+        checkpoint = "2026-11-12T10:00:00.2Z " + ru.EVIDENCE_PASS + json.dumps([self.passes[1]]) + "\n"
+        log = evidence_log({self.passes[0]: "PASS"}, 0) + checkpoint
+        self.assertEqual(self.adopted(self.forge(log=log)), {self.passes[0]})
+
+    def test_a_forged_log_line_cannot_authenticate(self):
+        forged = "nextest: " + json.dumps(evidence_log(dict.fromkeys(self.passes, "PASS"), 0)) + "\n"
+        self.assertEqual(self.adopted(self.forge(log=forged)), set())
+
+
+class DevelopmentCheckPlanTests(unittest.TestCase):
+    def setUp(self):
+        self.config = ru.Config.load(CONFIG + '\n[[serial_ignored]]\ncrate = "app"\ntests = ["slow::one"]\n')
+        self.listing = listing(**{"app": [("t::a", False), ("t::b", False), ("slow::one", True)],
+                                  "app::bin/app": [("m::c", False)]})
+        self.keys = mock.Mock(units=["app", "core"], key=lambda crate: crate[0] * 64)
+
+    def test_a_check_without_a_filter_runs_the_whole_crate_like_the_lane(self):
+        plan = ru.devcheck_plan("a" * 40, ["app"], self.keys, self.listing, self.config, run=9)
+        lane = ru.make_plan({"head": "a" * 40, "base": "a" * 40},
+                            {"crates": {"app": {"key": "a" * 64, "passed": []}}}, self.listing, self.config, run=9)
+        self.assertEqual(plan["crates"], lane["crates"])
+        self.assertEqual((plan["shards"], plan["executor"]), (1, "shards"))
+
+    def test_a_filtered_check_runs_only_what_it_named_and_keeps_the_crate_listing(self):
+        matching = ru.filter_matches({"rust-suites": {"app": {"testcases": {
+            "t::a": {"ignored": False, "filter-match": {"status": "matches"}},
+            "t::b": {"ignored": False, "filter-match": {"status": "mismatch", "reason": "expression"}},
+            "slow::one": {"ignored": True, "filter-match": {"status": "mismatch", "reason": "expression"}}}}}})
+        self.assertEqual(matching, {"app t::a"})
+        plan = ru.devcheck_plan("a" * 40, ["app"], self.keys, self.listing, self.config, run=9, matching=matching)
+        self.assertEqual(plan["crates"]["app"]["remaining"], ["app t::a"])
+        self.assertEqual(plan["crates"]["app"]["serial"], [])
+        self.assertEqual(plan["crates"]["app"]["listing"]["count"], 4)
+        receipt = {"schema": 1, "run": 9, "head": "a" * 40, "shards": 1, "index": 1,
+                   "results": {"app": {"passed": ["app t::a"], "failed": [], "skipped": []}}}
+        outcome, problems = ru.collect(plan, [receipt])
+        made = ru.crate_receipt(plan, "app", outcome, 9, ru.JOB_COMPILE, [ru.JOB_COMPILE])
+        self.assertEqual((made["passed"], made["publisher"], made["evidence_jobs"], problems),
+                         (["app t::a"], "compile", ["compile"], []))
+
+    def test_a_check_must_name_unit_crates_and_select_a_test(self):
+        for text in ("", "nope", "app app"):
+            with self.subTest(text=text), self.assertRaises(ru.UnitsError):
+                ru.devcheck_crates(text, self.keys)
+        with self.assertRaisesRegex(ru.UnitsError, "selects no test"):
+            ru.devcheck_plan("a" * 40, ["app"], self.keys, self.listing, self.config, run=9, matching=set())
+
+
+class CompileWorkflowContractTests(unittest.TestCase):
+    """compile.yml's development check runs the lane shard's harness and nothing the request supplies."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.compile = (ROOT / ru.COMPILE_PATH).read_text()
+        cls.lane = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
+        cls.config = ru.Config.load((ROOT / ru.CONFIG).read_text())
+        cls.keys = ru.Keys(ru.Tree("HEAD", ROOT), cls.config)
+
+    def test_the_compile_workflow_and_what_its_job_runs_before_the_tests_are_key_inputs(self):
+        for path in (ru.COMPILE_PATH, ".github/actions/cargo-cache/action.yml", "scripts/ci-cargo-jobs",
+                     ".github/actions/rust-native-deps/action.yml", ".github/actions/ffmpeg/action.yml"):
+            self.assertTrue(ru.matches(path, tuple(self.config.harness)), path)
+        cache = (ROOT / ".github/actions/cargo-cache/action.yml").read_text()
+        for script in set(re.findall(r"scripts/[A-Za-z0-9_.-]+", cache)):
+            self.assertTrue(ru.matches(script, tuple(self.config.harness)), script)
+
+    def test_every_module_the_tools_import_from_the_snapshot_is_a_key_input(self):
+        import ast
+        seen, queue = set(), ["validation/__init__.py", "validation/rust_units.py"]
+        while queue:
+            path = queue.pop()
+            if path in seen:
+                continue
+            seen.add(path)
+            for node in ast.walk(ast.parse((ROOT / path).read_text())):
+                names = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                         else [node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+                for name in names:
+                    if name.split(".")[0] == "validation":
+                        module = ROOT / (name.replace(".", "/") + ".py")
+                        queue.append(module.relative_to(ROOT).as_posix() if module.exists()
+                                     else name.replace(".", "/") + "/__init__.py")
+        for path in sorted(seen):
+            self.assertTrue(ru.matches(path, tuple(self.config.harness)), path)
+
+    def test_the_job_runs_its_steps_in_bash(self):
+        self.assertIn("    defaults:\n      run:\n        shell: bash\n", self.compile)
+
+    def test_a_check_reads_crate_sources_from_a_fresh_cargo_home(self):
+        step = self.compile.split("      - name: Use a fresh Cargo home for crate sources\n", 1)[1]
+        step = step.split("      - ", 1)[0]
+        self.assertIn('echo "CARGO_HOME=$home" >> "$GITHUB_ENV"', step)
+        # No Cargo configuration from outside the checkout, and no compiler wrapper.
+        self.assertIn('"$dir/.cargo/config.toml"', step)
+        self.assertIn('echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"', step)
+        # After the cache action, which would otherwise point Cargo at the shared cache disk.
+        self.assertLess(self.compile.index("uses: ./.github/actions/cargo-cache\n"),
+                        self.compile.index("Use a fresh Cargo home for crate sources"))
+
+    def test_the_job_policy_and_profile_still_match(self):
+        self.assertIn("\n  compile:\n    name: compile\n", self.compile)
+        self.assertIn("runs-on: [ci-fleet-plurx-compile-v1]", self.compile)
+        self.assertEqual(ru.JOB_COMPILE, "compile")
+
+    def test_the_check_uses_the_lane_shards_image_nextest_and_harness(self):
+        image = re.search(r"noirr/plurx-ci@sha256:[0-9a-f]{64}", self.lane).group(0)
+        self.assertIn(image, self.compile)
+        for pin in (f'NEXTEST_VERSION: "{ru.NEXTEST_VERSION}"',
+                    re.search(r"NEXTEST_SHA256: [0-9a-f]{64}", self.lane).group(0),
+                    'RUST_MIN_STACK: "8388608"', "PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe",
+                    "python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst "
+                    "--index 1 --threads 2",
+                    "--workspace-remap . --profile ci --run-ignored all --message-format json"):
+            self.assertIn(pin, self.compile)
+
+    def test_a_check_never_runs_the_requested_command(self):
+        command = self.compile.split("      - name: Run the command\n", 1)[1].split("      - ", 1)[0]
+        self.assertIn("if: ${{ inputs.command != '' }}", command)
+        self.assertIn('[ -z "$COMMAND" ]', self.compile)
+
+    def test_targeted_checks_limit_cargo_packages_before_nextest_filters_the_archive(self):
+        build = self.compile.split("      - name: Build the named crates' tests into one nextest archive", 1)[1]
+        build = build.split("      - name:", 1)[0]
+        self.assertIn('packages+=(--package "$crate")', build)
+        self.assertIn("workspace) packages=(--workspace --exclude plurx-cluster-check)", build)
+        self.assertIn('cargo nextest archive --locked "${packages[@]}"', build)
+        self.assertIn("-E \"$filter\"", build)
+
+    def test_workspace_receipts_do_not_use_the_fallback_compiler_cache(self):
+        step = self.compile.split("        id: compiler-cache\n", 1)[1].split("        run: |", 1)[0]
+        self.assertIn("inputs.units_scope != 'workspace' && steps.cargo-cache.outputs.compiler-cache-dir", step)
+
+    def test_the_check_publishes_a_receipt_for_every_unit_crate_under_the_lanes_name(self):
+        published = re.findall(r"name: rust-units-([a-z0-9-]+)-\$\{\{ steps\.units\.outputs\.key_", self.compile)
+        self.assertEqual(sorted(published), self.keys.units)
+        self.assertEqual(self.compile.count("inputs.units_scope == 'workspace' && steps.units.outputs.key_"),
+                         len(published))
+        # Upload only after the run step finished: a cancelled or killed check publishes nothing.
+        self.assertIn("steps.units-run.outcome == 'success'", self.compile)
+
+    def test_the_docs_describe_the_rules_the_code_enforces(self):
+        guide = (ROOT / "docs/ci/RUST-UNIT-DEV-CHECKS.md").read_text()
+        fanout = (ROOT / "docs/ci/RUST-UNIT-FANOUT.md").read_text()
+        self.assertIn("## 4a. Development checks count", fanout)
+        self.assertIn("RUST-UNIT-DEV-CHECKS.md", fanout)
+        self.assertIn("`compile.yml` (§4a)", fanout)
+        # The phrase a lane's select log prints, so a reader can find the evidence.
+        self.assertIn("adopted N passes from development check\n(compile) run R", guide)
+        self.assertIn('"development check (compile) run"', (ROOT / "validation/rust_units.py").read_text())
+        for script in ("ci-cargo-jobs", "ci-require-disk", "ci-runner-cache-audit", "ci-cache-prune",
+                       "ci-cargo-cache-prepare"):
+            self.assertIn(script, guide)
+            self.assertIn(f"scripts/{script}", self.config.harness)
+        self.assertIn("retention-days: 14", self.compile)
+        self.assertIn("14-day retention", guide)
+
+
 class PlanTests(unittest.TestCase):
     def setUp(self):
         self.config = ru.Config.load(CONFIG + '\n[[serial_ignored]]\ncrate = "app"\ntests = ["slow::one"]\n')
@@ -791,6 +1116,186 @@ class VerdictTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
+    def test_merge_base_filter_matches_a_renamed_binary_under_either_id(self):
+        # Split S0 renamed the daemon harness `plurxd::bin/plurxd` -> `plurxd`.
+        # nextest rejects a binary_id matching nothing, so an exact head id
+        # cannot run at a merge-base from before (or after) the rename.
+        self.assertEqual(ru.either_binary("plurxd"), r"binary_id(/^(?:plurxd|plurxd::bin\/plurxd)$/)")
+        self.assertEqual(ru.either_binary("plurx-core"), "binary_id(=plurx-core)")
+        pattern = re.compile(r"\^\(\?:(.*)\)\$").search(ru.either_binary("plurxd")).group(1).replace("\\/", "/")
+        for binary in ("plurxd", "plurxd::bin/plurxd"):
+            self.assertRegex(binary, "^(?:" + pattern + ")$")
+        for binary in ("plurxd::sharing_daemon_restart", "plurxd::bin/plurxd2", "xplurxd"):
+            self.assertNotRegex(binary, "^(?:" + pattern + ")$")
+        # Head-side planning stays exact.
+        self.assertEqual(ru.filter_expressions(["plurxd a::b"], {}), ["binary_id(=plurxd) & (test(=a::b))"])
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd": ["plurxd a::b"], "plurx-core": ["plurx-core c::d"]}}))
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures)]), 0)
+            self.assertEqual(out.getvalue().splitlines(), [
+                r"binary_id(=plurx-core) & (test(=c::d)) | "
+                r"binary_id(/^(?:plurxd|plurxd::bin\/plurxd)$/) & (test(=a::b))"])
+
+    def test_classification_reads_a_pre_rename_merge_base_under_the_head_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd": ["plurxd t::old", "plurxd t::new"]}}))
+            output = Path(directory, "merge-base.log")
+            output.write_text("        FAIL [   0.010s] plurxd::bin/plurxd t::old\n"
+                              "        PASS [   0.010s] plurxd::bin/plurxd t::new\n")
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                status = ru.main(["classify", "--failures", str(failures), "--log", str(output)])
+                result = json.loads(Path("target/rust-units/classification.json").read_text())
+            finally:
+                os.chdir(previous)
+            self.assertEqual(status, 1)
+            self.assertEqual(result["pre_existing"], {"plurxd": ["plurxd t::old"]})
+            self.assertEqual(result["new"], {"plurxd": ["plurxd t::new"]})
+
+    @staticmethod
+    def base_listing(directory, binaries):
+        path = Path(directory, "merge-base-listing.json")
+        path.write_text(json.dumps({"rust-suites": {b: {"testcases": {}} for b in binaries}}))
+        return path
+
+    def test_merge_base_filter_leaves_out_binaries_the_merge_base_does_not_build(self):
+        # A crate new at head (S1b's plurxd-base) has no merge-base binary;
+        # one such filter makes nextest reject the whole invocation (exit 94).
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd": ["plurxd a::b"], "plurx-core": ["plurx-core c::d"],
+                "plurxd-base": ["plurxd-base e::f"]}}))
+            listing = self.base_listing(directory, ["plurx-core", "plurxd::bin/plurxd", "plurxd::sharing"])
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                          "--base-listing", str(listing)]), 0)
+            self.assertEqual(out.getvalue().splitlines(), [
+                "binary_id(=plurx-core) & (test(=c::d)) | binary_id(=plurxd::bin/plurxd) & (test(=a::b))"])
+            # After the rename the merge-base has the new id itself.
+            listing = self.base_listing(directory, ["plurxd"])
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                ru.main(["baseline-filter", "--failures", str(failures), "--base-listing", str(listing)])
+            self.assertEqual(out.getvalue().splitlines(), ["binary_id(=plurxd) & (test(=a::b))"])
+            # Nothing the merge-base builds: no filter, so the step runs nothing.
+            listing = self.base_listing(directory, ["unrelated"])
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                          "--base-listing", str(listing)]), 0)
+            self.assertEqual(out.getvalue(), "")
+
+    def test_merge_base_listing_must_be_readable_and_name_binaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40,
+                                            "failures": {"plurxd": ["plurxd a::b"]}}))
+            listing = Path(directory, "merge-base-listing.json")
+            for content, message in (("{not json", "unreadable"),
+                                     (json.dumps({"rust-suites": {}}), "names no test binaries"),
+                                     (json.dumps({"suites": {}}), "rust-suites object")):
+                with self.subTest(content=content):
+                    listing.write_text(content)
+                    with mock.patch("sys.stderr", new_callable=io.StringIO) as err, \
+                            mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                        self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                                  "--base-listing", str(listing)]), 1)
+                    self.assertIn(message, err.getvalue())
+                    self.assertEqual(out.getvalue(), "")
+
+    def test_partial_http_move_resolves_each_failure_by_qualified_base_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            moved = "startup_tests::cold_start"
+            retained = "tests::runtime_owner"
+            unmapped = "http::tests::added"
+            existing = "http::tests::existing"
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd": [f"plurxd {retained}"],
+                "plurxd-http": [f"plurxd-http {case}" for case in (moved, unmapped, existing)],
+            }}))
+            listing = Path(directory, "merge-base-listing.json")
+            listing.write_text(json.dumps({"rust-suites": {
+                "plurxd": {"testcases": {case: {"ignored": False} for case in (moved, retained)}},
+                "plurxd-http": {"testcases": {existing: {"ignored": False}}},
+            }}))
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(ru.main(["baseline-filter", "--failures", str(failures),
+                                          "--base-listing", str(listing)]), 0)
+            self.assertEqual(out.getvalue().splitlines(), [
+                f"binary_id(=plurxd) & (test(={moved}) | test(={retained})) | "
+                f"binary_id(=plurxd-http) & (test(={existing}))",
+            ])
+            log = Path(directory, "merge-base.log")
+            log.write_text(f"        FAIL [   0.010s] plurxd {moved}\n"
+                           f"        PASS [   0.010s] plurxd {retained}\n"
+                           f"        FAIL [   0.010s] plurxd-http {existing}\n")
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                self.assertEqual(ru.main(["classify", "--failures", str(failures), "--log", str(log),
+                                          "--base-listing", str(listing)]), 1)
+                classified = json.loads(Path("target/rust-units/classification.json").read_text())
+            finally:
+                os.chdir(previous)
+            self.assertCountEqual(classified["pre_existing"]["plurxd-http"],
+                                  [f"plurxd-http {moved}", f"plurxd-http {existing}"])
+            self.assertEqual(classified["new"], {
+                "plurxd": [f"plurxd {retained}"], "plurxd-http": [f"plurxd-http {unmapped}"],
+            })
+
+    def test_the_merge_base_step_fails_when_the_filter_command_fails(self):
+        step = Path(".forgejo/workflows/rust-units.yml").read_text()
+        self.assertNotIn("mapfile -t filters < <(", step)
+        self.assertIn('> "$RUST_UNITS_TOOLS/merge-base-filters.txt"', step)
+        self.assertIn('if [ "${#args[@]}" -eq 0 ]; then', step)
+
+    def test_classification_names_a_binary_new_at_head(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {
+                "plurxd-base": ["plurxd-base e::f"], "plurxd": ["plurxd a::b"]}}))
+            output = Path(directory, "merge-base.log")
+            output.write_text("        FAIL [   0.010s] plurxd::bin/plurxd a::b\n")
+            listing = self.base_listing(directory, ["plurxd::bin/plurxd"])
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                with mock.patch.object(ru, "summarize") as summary:
+                    status = ru.main(["classify", "--failures", str(failures), "--log", str(output),
+                                      "--base-listing", str(listing)])
+                result = json.loads(Path("target/rust-units/classification.json").read_text())
+            finally:
+                os.chdir(previous)
+            self.assertEqual(status, 1)
+            self.assertEqual(result["pre_existing"], {"plurxd": ["plurxd a::b"]})
+            self.assertEqual(result["new"], {"plurxd-base": ["plurxd-base e::f"]})
+            self.assertIn("- NEW failure (`plurxd-base`, new at head: its test binary is absent at the merge-base):"
+                          " `plurxd-base e::f`", summary.call_args.args[0])
+
+    def test_classification_refuses_a_test_logged_under_both_binary_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40,
+                                            "failures": {"plurxd": ["plurxd a::b"]}}))
+            output = Path(directory, "merge-base.log")
+            output.write_text("        FAIL [   0.010s] plurxd::bin/plurxd a::b\n"
+                              "        PASS [   0.010s] plurxd a::b\n")
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(ru.main(["classify", "--failures", str(failures), "--log", str(output)]), 1)
+                self.assertIn("under both its old and new binary id", err.getvalue())
+                self.assertFalse(Path("target/rust-units/classification.json").exists())
+            finally:
+                os.chdir(previous)
+
     def test_log_status_lines_parse_with_timestamps_and_counters(self):
         log = ("2026-11-12T10:00:00.1234567Z         PASS [   0.012s] plurxd::bin/plurxd a::b\n"
                "2026-11-12T10:00:00.1234567Z         FAIL [   1.500s] (3/9) plurx-core c::d\n"
@@ -982,6 +1487,91 @@ class RepositoryContractTests(unittest.TestCase):
         cls.keys = ru.Keys(ru.Tree("HEAD", ROOT), cls.config)
         cls.workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
 
+    def test_daemon_edits_only_invalidate_dependents_and_source_guards(self):
+        keys = self.keys
+        baseline = {name: (keys.key(name, False), keys.key(name)) for name in keys.units}
+        for path, expected in [
+            ("crates/plurxd-app/src/watched.rs", {"plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-playback/src/playback_control.rs", {"plurxd-playback", "plurxd-app", "plurxd-media-core", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-telemetry/src/telemetry.rs", {"plurxd-telemetry", "plurxd-admission", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/decoder_health.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/media_tools.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-catalog-http/src/reading.rs", {"plurxd-catalog-http", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-catalog-http/src/items.rs", {"plurxd-catalog-http", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-catalog-http/src/libraries.rs", {"plurxd-catalog-http", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_models.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_ranges.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/playlist_text.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/hls_codecs.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/subtitle_names.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/pipeprobe.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media/src/pipeprobe/signal.rs", {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-admission/src/admission.rs", {"plurxd-admission", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-admission/src/background_jobs.rs", {"plurxd-admission", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd/src/resource_runtime.rs", {"plurxd"}),
+            ("crates/plurxd-http/src/background_jobs/daemon_tests.rs", {"plurxd-http", "plurxd"}),
+            ("crates/plurxd-http/src/http/mod.rs", {"plurxd-http", "plurxd"}),
+            ("crates/plurxd-media-core/src/media_sessions.rs", {"plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-media-core/src/dv_runtime.rs", {"plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"}),
+            ("crates/plurxd-http/src/http/hls/create.rs", {"plurxd-http", "plurxd"}),
+        ]:
+            with self.subTest(path=path):
+                entries = keys.tree.entries
+                mode, oid = entries[path]
+                try:
+                    entries[path] = mode, "0" * len(oid)
+                    full = {n for n in keys.units if keys.key(n, False) != baseline[n][0]}
+                    due = {n for n in keys.units if keys.key(n) != baseline[n][1]}
+                    self.assertEqual(full, expected)
+                    self.assertEqual(due - full, {"plurx-core", "plurxd-base", "plurxd-http", "plurxd-media-core"} - full)
+                finally:
+                    entries[path] = mode, oid
+
+    def test_media_source_guards_follow_cross_crate_edits_at_run_time(self):
+        keys = self.keys
+        self.assertIn("crates/plurxd-media-core/src/dv_runtime.rs", keys.dynamic_inputs("plurx-core"))
+        self.assertIn("transcode::dv_processing::display_target::tests::"
+                      "reconstructed_master_keeps_mastering_and_omits_base_layer_light_levels",
+                      keys.dynamic_tests("plurx-core"))
+        self.assertIn("crates/plurxd-http/src/http/mod.rs", keys.dynamic_inputs("plurxd-media-core"))
+        due = keys.dynamic_tests("plurxd-media-core")
+        # The HTTP package hosts the route census and depends on the media core.
+        http = keys.inputs("plurxd-http")
+        self.assertIn("tests/support/media_session_route_read_guard.rs", http)
+        self.assertIn("crates/plurxd-http/src/http/mod.rs", http)
+        self.assertIn("crates/plurxd-media-core/src/media_sessions.rs", http)
+        self.assertIn("transcode::tests::every_vod_refusal_code_is_classified", due)
+
+    def test_decoder_contract_is_compiled_into_media_http_and_the_daemon(self):
+        path = "tests/playback/decoder-health/diagnostic-contracts.toml"
+        keys = self.keys
+        self.assertIn(path, keys.tree.entries)
+        self.assertEqual({name for name in keys.units if path in keys.inputs(name, False)},
+                         {"plurxd-media", "plurxd-media-core", "plurxd-app", "plurxd-http", "plurxd"})
+        self.assertIn(path, keys.dynamic_inputs("plurx-core"))
+        self.assertIn("transcode::tests::shipped_ffmpeg_deinterlace_fixture_matrix",
+                      keys.dynamic_tests("plurx-core"))
+
+    def test_tray_edit_keeps_both_http_cluster_checks(self):
+        path = "crates/plurx-tray/src/core.rs"
+        self.assertNotIn(path, self.keys.inputs("plurxd-http", False))
+        self.assertIn(path, self.keys.dynamic_inputs("plurxd-http"))
+        due = self.keys.dynamic_tests("plurxd-http")
+        self.assertIn("cluster_census::reach_arounds_match_the_pinned_census", due)
+        self.assertIn("cluster_census::every_dependency_source_parses", due)
+
+    def test_sql_censuses_cover_each_source_root_and_both_tables(self):
+        site, = [s for s in self.config.dynamic if s["function"] == "sql_source_roots"]
+        self.assertEqual(site["crate"], "plurx-core")
+        source = (ROOT / site["file"]).read_text().split("fn sql_source_roots()", 1)[1].split(".into_iter()", 1)[0]
+        roots = re.findall(r'"(plurx[a-z-]+)"', source)
+        self.assertIn("plurxd-playback", roots)
+        self.assertEqual(sorted(site["reads"]), sorted(f"crates/{name}/src/**" for name in roots))
+        for table in ("settings", "files"):
+            for test in (f"{table}_trigger_tables_name_every_trigger_that_writes_{table}",
+                         f"every_{table}_writer_is_floored_or_writes_no_replicated_row"):
+                self.assertIn("store::applied_view::tests::" + test, site["tests"])
+
     def test_every_run_time_workspace_walk_is_declared(self):
         undeclared, stale = ru.dynamic_site_drift(self.keys)
         self.assertEqual(undeclared, [], "declare what these read in validation/rust-unit-inputs.toml")
@@ -993,8 +1583,8 @@ class RepositoryContractTests(unittest.TestCase):
 
     def test_serial_ignored_tests_are_the_ones_make_unit_runs(self):
         makefile = (ROOT / "Makefile").read_text()
-        recipe = makefile.split("vodencode-restart-check: ##", 1)[1].split("\n\n", 1)[0]
-        self.assertEqual(sorted(self.config.serial_ignored["plurxd"]),
+        recipe = makefile.split("\nvodencode-restart-check:", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(sorted(self.config.serial_ignored["plurxd-media-core"]),
                          sorted(re.findall(r"(vodserve::tests::\w+)", recipe)))
 
     def test_one_pinned_nextest_version(self):
@@ -1160,7 +1750,7 @@ class TestDiskTests(unittest.TestCase):
              0, 0, 0, 0, 255))
 
     def test_the_floor_is_the_playback_caches_own(self):
-        source = (ROOT / "crates/plurxd/src/playback_cache.rs").read_text()
+        source = (ROOT / "crates/plurxd-media/src/playback_cache.rs").read_text()
         self.assertIn("const GIB: u64 = 1024 * 1024 * 1024;", source)
         self.assertIn("GIB.max(self.total / 50)", source)
         self.assertEqual(ru.CACHE_FLOOR_MIN_BYTES, 1024 ** 3)

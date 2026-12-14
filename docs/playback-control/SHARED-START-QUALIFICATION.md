@@ -44,7 +44,7 @@ plurxd sharing qualify-start --token-file ~/.plurx-admin-token --library 3 --sco
   (HDR10, no Dolby Vision), `tvos`, `ios` and `android`. Each is the
   capability document that client's own builder emits for a current Dolby
   Vision device, kept in
-  [`http/shared_start_qualifier/clients/`](../../crates/plurxd/src/http/shared_start_qualifier/clients).
+  [`http/shared_start_qualifier/clients/`](../../crates/plurxd-http/src/http/shared_start_qualifier/clients).
 - `--position SECONDS` (repeatable) sets playback positions. The default is
   zero. Include both `--position 0` and the recorded resume position when
   qualifying a resume failure.

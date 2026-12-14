@@ -513,6 +513,51 @@ pub enum HevcSampleEntryLayout {
     Multiple { count: usize },
 }
 
+/// RFC 6381 identifier from the HEVCDecoderConfigurationRecord in `hvcC`.
+pub fn hevc_codec_from_init(init: &[u8], sample_entry: &str) -> Option<String> {
+    let type_at = init.windows(4).position(|window| window == b"hvcC")?;
+    let box_start = type_at.checked_sub(4)?;
+    let box_size = u32::from_be_bytes(init.get(box_start..type_at)?.try_into().ok()?) as usize;
+    let box_end = box_start.checked_add(box_size)?;
+    if box_size < 21 || box_end > init.len() {
+        return None;
+    }
+    let payload = init.get(type_at + 4..box_end)?;
+    if payload.len() < 13 || payload[0] != 1 {
+        return None;
+    }
+
+    let profile_byte = payload[1];
+    let profile_space = match profile_byte >> 6 {
+        0 => "",
+        1 => "A",
+        2 => "B",
+        3 => "C",
+        _ => return None,
+    };
+    let profile = profile_byte & 0x1f;
+    let tier = if profile_byte & 0x20 == 0 { 'L' } else { 'H' };
+    let compatibility = u32::from_be_bytes(payload.get(2..6)?.try_into().ok()?).reverse_bits();
+    let level = payload[12];
+    let constraints = payload.get(6..12)?;
+    let constraints_len = constraints
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |last| last + 1);
+    let constraints = constraints[..constraints_len]
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<String>();
+
+    let mut codec =
+        format!("{sample_entry}.{profile_space}{profile}.{compatibility:X}.{tier}{level}");
+    if !constraints.is_empty() {
+        codec.push('.');
+        codec.push_str(&constraints);
+    }
+    Some(codec)
+}
+
 /// Derive the exact RFC 6381 AVC identity from the selected video track.
 ///
 /// The decoder configuration is accepted only when every sample description
@@ -3452,6 +3497,8 @@ pub struct CopyVideoSampleEntryFacts {
     pub width: u16,
     pub height: u16,
     pub profile_idc: u8,
+    /// AVC constraint flags validated against all SPS declarations.
+    pub avc_profile_compatibility: Option<u8>,
     pub level_idc: u8,
     pub bit_depth: u8,
     pub chroma_format_idc: u8,
@@ -3476,6 +3523,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
         configuration,
         sample_entry,
         profile_idc,
+        avc_profile_compatibility,
         level_idc,
         bit_depth,
         chroma_format_idc,
@@ -3501,6 +3549,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
                 *b"avcC",
                 location.sample_entry,
                 profile,
+                Some(record[2]),
                 level,
                 depth,
                 chroma,
@@ -3578,6 +3627,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
                 *b"hvcC",
                 sample_entry,
                 profile,
+                None,
                 record[12],
                 depth,
                 record[16] & 3,
@@ -3645,6 +3695,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
         width,
         height,
         profile_idc,
+        avc_profile_compatibility,
         level_idc,
         bit_depth,
         chroma_format_idc,
@@ -7320,7 +7371,7 @@ pub struct Segmenter {
     video_timescale: u32,
     pending: Vec<Fragment>,
     finite_limits: Option<FiniteSegmenterLimits>,
-    copy_pending_limit: Option<(usize, usize)>,
+    copy_limits: Option<(usize, usize, usize)>,
     pending_bytes: usize,
     pending_ticks: u64,
     next_index: u64,
@@ -7340,7 +7391,7 @@ impl Segmenter {
             video_timescale,
             pending: Vec::new(),
             finite_limits: None,
-            copy_pending_limit: None,
+            copy_limits: None,
             pending_bytes: 0,
             pending_ticks: 0,
             next_index: 0,
@@ -7354,20 +7405,27 @@ impl Segmenter {
 
     /// Use the exact pending-fragment allocation reserved before the selected
     /// copy root entered. The parser cannot grow this vector or retain more
-    /// media bytes than the admitted copy graph declared.
+    /// media bytes than the admitted copy graph declared. The sink's physical
+    /// output capacity takes precedence over even the six-second cut floor.
+    /// The soft byte threshold in CutPolicy remains subject to that floor.
     pub fn new_copy_bounded(
         init: Init,
         policy: CutPolicy,
         pending: Vec<Fragment>,
         max_pending_bytes: usize,
+        max_output_bytes: usize,
     ) -> Result<Segmenter, Fmp4Error> {
-        if !pending.is_empty() || pending.capacity() == 0 || max_pending_bytes == 0 {
+        if !pending.is_empty()
+            || pending.capacity() == 0
+            || max_pending_bytes == 0
+            || max_output_bytes == 0
+        {
             return Err(Fmp4Error::Unsupported(
                 "invalid bounded copy pending reservation".into(),
             ));
         }
         let mut segmenter = Self::new(init, policy);
-        segmenter.copy_pending_limit = Some((pending.capacity(), max_pending_bytes));
+        segmenter.copy_limits = Some((pending.capacity(), max_pending_bytes, max_output_bytes));
         segmenter.pending = pending;
         Ok(segmenter)
     }
@@ -7521,20 +7579,39 @@ impl Segmenter {
     /// once you can see what comes after it.
     pub fn push(&mut self, fragment: Fragment) -> Result<Option<Published>, Fmp4Error> {
         let mut fragment = fragment;
-        if let Some((max_fragments, max_bytes)) = self.copy_pending_limit {
-            if self
-                .pending
-                .len()
-                .checked_add(1)
-                .is_none_or(|count| count > max_fragments)
-                || self
-                    .pending_bytes
-                    .checked_add(fragment.len())
-                    .is_none_or(|bytes| bytes > max_bytes)
-            {
-                return Err(Fmp4Error::Unsupported(
-                    "copy pending fragments exceed admitted reservation".into(),
-                ));
+        // The admitted copy reservation is a ceiling like the byte and time
+        // ceilings, not a property of the stream. `frag_keyframe` emits one
+        // fragment per GOP, so an open-GOP remux with ~1 s GOPs and no clean
+        // point reaches the reserved slots long before the 15 s time ceiling.
+        // Publish what is pending in front of the fragment that would not
+        // fit; refuse only a fragment that cannot fit even on its own.
+        let mut reservation_full = false;
+        if let Some((max_fragments, max_bytes, output_limit)) = self.copy_limits {
+            let exceeds = |count: usize, bytes: usize| {
+                count
+                    .checked_add(1)
+                    .is_none_or(|count| count > max_fragments)
+                    || bytes
+                        .checked_add(fragment.len())
+                        .is_none_or(|bytes| bytes > max_bytes)
+            };
+            // Pending memory includes one extra reader unit. The writer
+            // has a separate hard limit, even before the cut floor.
+            let output_full = |pending: &[Fragment]| {
+                merge_budget::copy_output_bytes(pending, &fragment, &self.init)
+                    .map(|bytes| bytes > output_limit)
+            };
+            if exceeds(self.pending.len(), self.pending_bytes) || output_full(&self.pending)? {
+                if self.pending.is_empty()
+                    || self.boundaries.is_some()
+                    || exceeds(0, 0)
+                    || output_full(&[])?
+                {
+                    return Err(Fmp4Error::Unsupported(
+                        "copy exceeds admitted pending or output reservation".into(),
+                    ));
+                }
+                reservation_full = true;
             }
         }
         if let Some(limits) = self.finite_limits {
@@ -7553,7 +7630,14 @@ impl Segmenter {
         if class == CutClass::Unparseable {
             self.counts.unparseable += 1;
         }
-        let published = match self.cut_before(&fragment, class)? {
+        let cut = self.cut_before(&fragment, class)?.or_else(|| {
+            reservation_full.then_some(if class.is_clean() {
+                CutReason::Clean
+            } else {
+                CutReason::ByteCeiling
+            })
+        });
+        let published = match cut {
             Some(reason) => {
                 if self.encoded_audio_boundaries {
                     let plan = self.boundaries.as_ref().expect("encoded plan");

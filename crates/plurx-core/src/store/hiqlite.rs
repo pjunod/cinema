@@ -313,6 +313,18 @@ const IDEMPOTENT_WRITE_RETRY_DELAY: Duration =
 const IDEMPOTENT_WRITE_MAX_ATTEMPTS: usize =
     crate::cluster::timing::store::IDEMPOTENT_WRITE_MAX_ATTEMPTS;
 pub(super) const REPLICATED_STORE_TIMEOUT: &str = "replicated store operation timed out";
+
+impl StoreError {
+    /// A replicated call answered [`REPLICATED_STORE_TIMEOUT`]: its bounded
+    /// per-attempt wait for consensus expired, and a write may still have
+    /// committed behind the answer. Callers holding an exact-identity,
+    /// replay-safe write resolve it by replaying under current authority;
+    /// nothing else is commit-unknown (refusals and real database faults stay
+    /// what they are).
+    pub fn is_commit_unknown(&self) -> bool {
+        matches!(self, Self::Database(message) if message == REPLICATED_STORE_TIMEOUT)
+    }
+}
 const AUTH_TOKEN_POLICY_WRITE_SQL: &str = "INSERT INTO settings (key, value, updated_at) \
      SELECT $1, $2, $3 WHERE EXISTS (\
        SELECT 1 FROM cluster_cache_admin_revocation_leases WHERE claim_id = $4) \
@@ -496,6 +508,7 @@ pub struct HiqliteAuthStore {
     watch_fences: Arc<super::watch_fence::WatchWriteFences>,
     pub(super) media_session_projection: Arc<std::sync::atomic::AtomicU8>,
     enhancement_admin_priority_schema: Arc<AtomicBool>,
+    source_service_dispatch: Arc<tokio::sync::OnceCell<bool>>,
     /// Set once this process has seen the committed adaptive attempt tables
     /// (`media_resource_requests`). They are installed by an append-only
     /// migration and never dropped, so a seen table stays installed and
@@ -2560,9 +2573,11 @@ impl HiqliteAuthStore {
         store.install_dv_m7_supersession_schema(None).await?;
         store.install_apply_indexes_schema(None).await?;
         store.install_analysis_history_sweep_schema(None).await?;
+        store.install_later_run_indexes(None).await?;
         // Last: the lease expand replaces the resource views the managed v7
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
+        store.install_background_job_dispatch(None).await?;
         Ok(store)
     }
 
@@ -2641,6 +2656,7 @@ impl HiqliteAuthStore {
         store
             .verify_compatibility(ClusterCompatibility::CURRENT)
             .await?;
+        store.require_background_job_dispatch().await?;
         Ok(store)
     }
 
@@ -2800,7 +2816,9 @@ impl HiqliteAuthStore {
                     self.install_apply_indexes_schema(admission).await?;
                     self.install_analysis_history_sweep_schema(admission)
                         .await?;
-                    return self.install_source_leases_schema(admission, false).await;
+                    self.install_later_run_indexes(admission).await?;
+                    self.install_source_leases_schema(admission, false).await?;
+                    return self.install_background_job_dispatch(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -5532,7 +5550,7 @@ impl HiqliteAuthStore {
             .map(|r| (r.name, r.sql))
             .collect::<Vec<_>>();
         let version = super::analysis_history_sweep::version(&shape)?;
-        if version == Some(1) {
+        if let Some(version) = version {
             let rows = self
                 .client()
                 // authority: admission must observe the committed marker and cursor paired with the shape.
@@ -5542,7 +5560,7 @@ impl HiqliteAuthStore {
                     params!(),
                 )
                 .await?;
-            if !matches!(rows.as_slice(), [row] if row.count == 1) {
+            if !matches!(rows.as_slice(), [row] if row.count == version) {
                 return Err(StoreError::Migration(
                     "terminal history sweep marker or cursor missing".into(),
                 ));
@@ -5553,28 +5571,94 @@ impl HiqliteAuthStore {
 
     /// Terminal analysis history swept behind a replicated cursor. It
     /// replaces the trigger the frozen ladder's v47 step published, under
-    /// the same name.
+    /// the same name; version 2 carries the whole retention rule.
     async fn install_analysis_history_sweep_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
-        if self.analysis_history_sweep_schema_version().await? == Some(1) {
+        let current = self.analysis_history_sweep_schema_version().await?;
+        if current == Some(super::analysis_history_sweep::VERSION) {
             return Ok(());
         }
-        let statements = super::analysis_history_sweep::statements()
+        let statements = super::analysis_history_sweep::migration_statements(current)
             .into_iter()
             .map(|sql| (sql, params!()))
             .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
         let result = self.schema_migration_transaction(statements).await;
-        if self.analysis_history_sweep_schema_version().await? == Some(1) {
+        if self.analysis_history_sweep_schema_version().await?
+            == Some(super::analysis_history_sweep::VERSION)
+        {
             return Ok(());
         }
         result?;
         Err(StoreError::Migration(
             "terminal history sweep schema install did not settle".into(),
         ))
+    }
+
+    async fn background_job_dispatch_installed(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed dispatch schema must be present before a new writer serves.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "background_job_dispatch_installed",
+                super::background_job_dispatch::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        if !super::background_job_dispatch::installed_hiqlite(&shape)? {
+            return Ok(false);
+        }
+        let rows = self
+            .client()
+            // authority: admission requires the committed migration marker.
+            .query_consistent_map::<CountRow, _>(
+                "background_job_dispatch_installed",
+                super::background_job_dispatch::MARKER_SQL,
+                params!(),
+            )
+            .await?;
+        if !matches!(rows.as_slice(), [row] if row.count == 1) {
+            return Err(StoreError::Migration(
+                "invalid command dispatch marker".into(),
+            ));
+        }
+        Ok(true)
+    }
+
+    async fn require_background_job_dispatch(&self) -> Result<(), StoreError> {
+        if self.background_job_dispatch_installed().await? {
+            return Ok(());
+        }
+        Err(StoreError::Migration(
+            "command dispatch migration has not been committed by a voter".into(),
+        ))
+    }
+
+    async fn install_background_job_dispatch(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.background_job_dispatch_installed().await? {
+            return Ok(());
+        }
+        let statements = super::background_job_dispatch::hiqlite_statements()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.background_job_dispatch_installed().await? {
+            return Ok(());
+        }
+        result?;
+        self.require_background_job_dispatch().await
     }
 
     async fn delegation_schema_version(&self) -> Result<Option<i64>, StoreError> {
@@ -5841,6 +5925,52 @@ impl HiqliteAuthStore {
             .map(|row| (row.name, row.sql))
             .collect::<Vec<_>>();
         super::dv_m7_attempts::has_schema(&shape)
+    }
+
+    /// How many of the Activity later-run indexes are installed.
+    async fn later_run_index_count(&self) -> Result<i64, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the install is owed.
+            .query_consistent_map::<CountRow, _>(
+                "later_run_index_count",
+                super::background_jobs_observation::LATER_RUN_INDEXES_SQL,
+                params!(),
+            )
+            .await?;
+        Ok(rows.first().map_or(0, |row| row.count))
+    }
+
+    /// Indexes only, all `IF NOT EXISTS`, for the Activity view's later-run
+    /// lookups (SQLite v157): one small Raft entry each voter applies by
+    /// building the indexes from its own tables.
+    async fn install_later_run_indexes(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        let statements = super::background_jobs_observation::later_run_index_statements();
+        admit_schema_migration(admission)?;
+        if self.later_run_index_count().await?
+            == super::background_jobs_observation::LATER_RUN_INDEX_COUNT
+        {
+            return Ok(());
+        }
+        let mut transaction = Vec::with_capacity(statements.len());
+        for sql in statements {
+            validate_sql(sql)?;
+            transaction.push((sql, params!()));
+        }
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(transaction).await;
+        if self.later_run_index_count().await?
+            == super::background_jobs_observation::LATER_RUN_INDEX_COUNT
+        {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "activity later-run index install did not settle".into(),
+        ))
     }
 
     async fn install_dv_m7_attempt_schema(
@@ -6192,6 +6322,21 @@ impl HiqliteAuthStore {
                 "source lease schema marker does not match catalogue".into(),
             )),
         }
+    }
+
+    pub(super) async fn source_service_uses_family_commands(&self) -> Result<bool, StoreError> {
+        // Expanded leases still use legacy custody refresh and offline
+        // readmission on the old bus. The contract can only move forward,
+        // and the legacy route remains valid if another voter contracts
+        // after this handle checks.
+        self.source_service_dispatch
+            .get_or_try_init(|| async {
+                self.source_leases_schema_version()
+                    .await
+                    .map(|generation| generation == Some(3))
+            })
+            .await
+            .copied()
     }
 
     async fn install_source_lease_ai_authority(
@@ -8080,6 +8225,7 @@ impl HiqliteAuthStore {
             watch_fences: Arc::new(super::watch_fence::WatchWriteFences::default()),
             media_session_projection: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             enhancement_admin_priority_schema: Arc::new(AtomicBool::new(false)),
+            source_service_dispatch: Arc::new(tokio::sync::OnceCell::new()),
             adaptive_attempt_tables_seen: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "hiqlite-contract-tests")]
             insertion_seam: Default::default(),

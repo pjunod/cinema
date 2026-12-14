@@ -23,7 +23,7 @@
   const PREPARE_ACTION_TAG = "prepare";
   // Bounds the server already enforces, restated here so a malformed
   // preparation is refused before it reaches a second decode pipeline rather
-  // than after. Sources: crates/plurxd/src/transcode.rs MAX_HEIGHT, and
+  // than after. Sources: crates/plurxd-media-core/src/transcode.rs MAX_HEIGHT, and
   // playback_control.rs MAX_MEDIA_MILLIS / EffectiveSelection / is_node_relative_playlist.
   const MAX_HEIGHT = 2160;
   const MAX_MEDIA_MS = 366 * 24 * 60 * 60 * 1_000;
