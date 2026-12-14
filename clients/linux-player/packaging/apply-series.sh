@@ -28,9 +28,10 @@ export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 [ -f "$dir/series" ] || fail "$dir/series is missing"
 # Portable to bash 3.2 (macOS): no mapfile, and an empty array is expanded
 # as ${listed[@]+"${listed[@]}"} because 3.2 calls "${listed[@]}" unbound
-# under set -u when it has no elements.
+# under set -u when it has no elements. The `|| [ -n ... ]` keeps a last line
+# that has no newline, which mapfile kept and a bare read drops.
 listed=()
-while IFS= read -r name; do
+while IFS= read -r name || [ -n "$name" ]; do
   listed+=("$name")
 done < <(sed -e 's/#.*//' -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//' -e '/^$/d' "$dir/series")
 for name in ${listed[@]+"${listed[@]}"}; do
