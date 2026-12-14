@@ -194,7 +194,7 @@ full-duration semantics (the cached path already models this — mirror it).
 **Where new server code lives** (plan §3): new modules —
 `crates/plurx-core/src/segplan.rs` (index + plan types, pure),
 `crates/plurxd/src/fragindex.rs` (indexer job),
-`crates/plurxd/src/titlestore.rs` (store + eviction),
+`crates/plurxd-base/src/titlestore.rs` (store + eviction),
 `crates/plurxd/src/vodserve.rs` or a clearly-bounded region of
 `http/hls.rs` for serving. Resist adding to `transcode.rs` (17.3k lines);
 integration points there should be calls out, not new subsystems in.
@@ -269,7 +269,7 @@ build from a persisted index.
 The big one. Two subsystems behind zero client-visible change:
 
 ```rust
-// crates/plurxd/src/titlestore.rs — sketch
+// crates/plurxd-base/src/titlestore.rs — sketch
 // Per-segment state, three facts (plan §2.4 / D12):
 enum SegState { Planned, Materialized { bytes: u64, at_ms: i64 } }
 struct Rendition { key: RenditionKey /* file identity + recipe + rung */,

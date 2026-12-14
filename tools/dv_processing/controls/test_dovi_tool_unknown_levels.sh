@@ -1,7 +1,7 @@
 #!/bin/sh
 # dovi_tool keeps the CM v4.0 extension blocks no parser has a type for,
 # byte for byte, through every command the disk conversion runs
-# (crates/plurxd/src/dv_disk.rs): extract-rpu, info, `-m 2 convert --discard`
+# (crates/plurxd-media-core/src/dv_disk.rs): extract-rpu, info, `-m 2 convert --discard`
 # and inject-rpu, then extract-rpu again for the read-back. The inputs are the
 # SYNTHETIC CM4+ vectors; check_unknown_levels.py, which shares no code with
 # dovi_tool, judges every RPU. extract-rpu writes RPUs in presentation order.

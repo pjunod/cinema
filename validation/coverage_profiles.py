@@ -115,8 +115,11 @@ def export(args: argparse.Namespace) -> None:
         rf"^{root}/(target[^/]*|crates/plurx-cluster-check)(/|$)",
         r"/\.(cargo|rustup)/", r"/cargo/registry/",
     ])
-    command = [llvm / "llvm-cov", "export", "-format=lcov", f"-instr-profile={profdata}",
-               "-ignore-filename-regex", ignore]
+    # The union reads line records only. Function records repeat once per
+    # monomorphized instantiation, so the crate split multiplied them past the
+    # profile bound without adding a single line identity.
+    command = [llvm / "llvm-cov", "export", "-format=lcov", "-skip-functions",
+               f"-instr-profile={profdata}", "-ignore-filename-regex", ignore]
     for path in sorted(objects):
         command.extend(["-object", path])
     exported = work / "export.lcov"

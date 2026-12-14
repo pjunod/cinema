@@ -19,8 +19,8 @@ from validation.rust_modules import module_source
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TRANSCODE = ROOT / "crates/plurxd/src/transcode.rs"
-CONTROL = ROOT / "crates/plurxd/src/playback_control.rs"
+TRANSCODE = ROOT / "crates/plurxd-media-core/src/transcode.rs"
+CONTROL = ROOT / "crates/plurxd-playback/src/playback_control.rs"
 FLOW_FN = "async fn apply_ahead_window("
 BACKING_FN = "async fn signal_backing_flow("
 DISPATCH = ".signal_backing_flow("

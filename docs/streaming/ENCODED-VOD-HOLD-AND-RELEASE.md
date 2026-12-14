@@ -52,7 +52,7 @@ Re-verify every line number at build time; they are from `88a3957a`.
 
 ### 2.1 The scheduler's ahead hold has no hysteresis
 
-[`prodsched.rs`](../../crates/plurxd/src/prodsched.rs). `AHEAD_HORIZON_SECONDS
+[`prodsched.rs`](../../crates/plurxd-base/src/prodsched.rs). `AHEAD_HORIZON_SECONDS
 = 180` (`:39`), `REPOSITION_GAP_SECONDS = 60` (`:44`). `Position` (`:154-195`)
 carries `produced_through`, `positioned_at`, `seconds_per_segment` and a
 `WorkingSet { used_bytes, budget_bytes, held }` — `held` is documented
@@ -81,7 +81,7 @@ at `budget`, release at `budget / 2`, keyed on `held`.
 
 ### 2.2 The executor turns the hold into a signal, and forgets nothing else
 
-[`prodexec.rs`](../../crates/plurxd/src/prodexec.rs). `Producer::{Absent,
+[`prodexec.rs`](../../crates/plurxd-base/src/prodexec.rs). `Producer::{Absent,
 Running, Stopped { produced_through, positioned_at, reason }}` (`:53-69`).
 `Step::{Nothing, Start, Resume, Stop, Terminate { why }, Restart, MakeRoom,
 Report}` (`:113-146`); `Termination::{Idle, IndefiniteHold}` (`:150-156`).

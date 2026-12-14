@@ -73,10 +73,19 @@ pub fn production_files(root: &Path, parents: &[&Path]) -> Vec<PathBuf> {
                         }
                     }
                 }
+                // A module may be compiled for test-support as well as tests.
+                // Only a direct #[cfg(test)] on the include itself makes that
+                // fragment test-only. Keep the rest of its owner in the audit.
+                let test_include = matches!(item, syn::Item::Macro(call)
+                    if call.mac.path.is_ident("include")
+                        && call.attrs.iter().any(|attr| {
+                            attr.path().is_ident("cfg")
+                                && attr.parse_args::<syn::Path>().is_ok_and(|p| p.is_ident("test"))
+                        }));
                 syn::visit::Visit::visit_item(
                     &mut Includes {
                         parent: source_parent,
-                        test: inherited_test,
+                        test: inherited_test || test_include,
                         output,
                         opaque,
                     },
@@ -318,6 +327,9 @@ mod tests {
         std::fs::write(
             root.join("lib.rs"),
             r##"
+#[cfg(any(test, feature = "test-support"))]
+#[path = "fixture.rs"]
+mod fixture;
 #[cfg(test)]
 #[path = "owned.rs"]
 mod actual_tests;
@@ -365,7 +377,13 @@ mod imaginary;
             "mod owned_child; include!(\"fragment.rs\");\n",
         )
         .expect("owned source fixture operation");
+        std::fs::write(
+            root.join("fixture.rs"),
+            r#"#[cfg(test)] include!("fixture_cases.rs");"#,
+        )
+        .expect("shared fixture with test-only cases");
         for name in [
+            "fixture_cases.rs",
             "shared.rs",
             "owned_child.rs",
             "fragment.rs",
@@ -391,6 +409,7 @@ mod imaginary;
             observed,
             [
                 "lib.rs",
+                "fixture.rs",
                 "shared.rs",
                 "renamed.rs",
                 "release.rs",
@@ -406,6 +425,7 @@ mod imaginary;
     #[test]
     fn opaque_or_mixed_production_ownership_refuses_to_hide_test_aliased_files() {
         for source in [
+            r#"#[cfg(any(test, feature = "test-support"))] include!("shared.rs");"#,
             "mod wrapper { include!(\"shared.rs\"); } #[cfg(test)] #[path=\"shared.rs\"] mod test_alias;",
             "fn f() { #[path=\"shared.rs\"] mod production; } #[cfg(test)] #[path=\"shared.rs\"] mod test_alias;",
             "fn f() { include!(concat!(\"shared\", \".rs\")); } #[cfg(test)] #[path=\"shared.rs\"] mod test_alias;",
