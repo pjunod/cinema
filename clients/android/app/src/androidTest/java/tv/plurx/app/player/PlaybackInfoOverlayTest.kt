@@ -48,7 +48,11 @@ class PlaybackInfoOverlayTest {
         var closed = false
         compose.setContent {
             PlurxTheme(ThemeId.Classic, Appearance.Light) {
-                PlaybackInfoHost(info = info, navigator = navigator, onClose = { closed = true })
+                // The phone layout on any test device. The qualification's emulator is a
+                // television, whose panel has no Back or Close control and is
+                // PlaybackInfoTvKeysTest's subject; left to the device, this test ran
+                // against that panel instead.
+                PlaybackInfoHost(info = info, navigator = navigator, onClose = { closed = true }, surface = InfoSurface.SideSheet)
             }
         }
 
