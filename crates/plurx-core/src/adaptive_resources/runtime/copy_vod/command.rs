@@ -1,12 +1,13 @@
 //! Immutable, source-derived command for one fixed ordinary rolling copy.
 //! It carries no native File, launch authority, or physical-close proof.
-use crate::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable;
+use crate::adaptive_resources::runtime::finite_vod::{FiniteEngineSnapshot, SoftwareAvcExecutable};
 use crate::domain::MediaFile;
 use crate::playback::audio::AudioDelivery;
 use crate::transcode::{self, CopyVideoOptions, Pacing};
 use std::io;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
@@ -20,6 +21,7 @@ pub struct CopyPipeCommand {
     executable: SoftwareAvcExecutable,
     args: Vec<String>,
     runtime_cache: PathBuf,
+    pub(in crate::adaptive_resources::runtime) native_engine: Option<Arc<FiniteEngineSnapshot>>,
 }
 
 impl CopyPipeCommand {
@@ -80,6 +82,7 @@ impl CopyPipeCommand {
             executable,
             args,
             runtime_cache,
+            native_engine: None,
         };
         command.resident_memory_bytes()?;
         Ok(command)
@@ -96,10 +99,10 @@ impl CopyPipeCommand {
     pub(in crate::adaptive_resources::runtime) fn executable(&self) -> &SoftwareAvcExecutable {
         &self.executable
     }
-    pub(in crate::adaptive_resources::runtime) fn program(&self) -> &Path {
+    pub(crate) fn program(&self) -> &Path {
         self.executable.path()
     }
-    pub(in crate::adaptive_resources::runtime) fn args(&self) -> &[String] {
+    pub(crate) fn args(&self) -> &[String] {
         &self.args
     }
     pub(in crate::adaptive_resources::runtime) fn runtime_cache(&self) -> &Path {
@@ -116,6 +119,13 @@ impl CopyPipeCommand {
                     .ok_or_else(|| invalid("source heap overflow"))?,
             )
             .and_then(|n| n.checked_add(self.executable.resident_memory_bytes().ok()?))
+            .and_then(|n| {
+                let native = self
+                    .native_engine
+                    .as_ref()
+                    .map_or(Ok(0), |snapshot| snapshot.resident_memory_bytes());
+                n.checked_add(native.ok()?)
+            })
             .and_then(|n| n.checked_add(self.runtime_cache.capacity()))
             .and_then(|n| n.checked_add(self.args.capacity().checked_mul(size_of::<String>())?))
             .ok_or_else(|| invalid("copy command memory overflow"))?;

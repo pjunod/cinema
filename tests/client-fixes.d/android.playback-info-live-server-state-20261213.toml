@@ -1,7 +1,0 @@
-[[fixes]]
-id = "android.playback-info-live-server-state-20261213"
-commits = ["47b75cc91a7d427a6daf90bccce08714b512c00e"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
-source_anchor = "\"provisional\" -> InfoStatus(\"Running\", InfoGlyph.Play, InfoTone.Ok, note = \"Plan not yet confirmed\")"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
-test_anchor = "fun liveTvServerStateReadsTheServersFourPhasesAndNothingElse()"
