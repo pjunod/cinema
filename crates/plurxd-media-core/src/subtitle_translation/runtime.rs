@@ -16,7 +16,9 @@ use plurx_core::{
     domain::MediaFile,
     error::StoreError,
     fs_secure::FileIdentity,
-    store::subtitle_translation::{RangeRecipe, SegmentDraft, SourceRevision, SpeechTask},
+    store::subtitle_translation::{
+        RangeRecipe, SegmentDraft, SourceProofKind, SourceRevision, SpeechTask,
+    },
 };
 #[cfg(unix)]
 use plurx_core::{
@@ -42,6 +44,8 @@ use tokio_util::sync::CancellationToken;
 pub struct Execution<'a> {
     pub(super) store: &'a dyn plurx_core::store::Store,
     pub(super) translation: &'a super::Runtime,
+    /// This node and boot: the attester of every source the attempt holds.
+    pub(super) boot: super::WorkerBoot<'a>,
     pub(super) worker: &'a dyn crate::fragment_admission::FragmentWorker,
     #[cfg(unix)]
     pub(super) model_root: &'a Path,
@@ -464,18 +468,79 @@ fn interrupted(cancel: &CancellationToken) -> Result<(), StoreError> {
     }
 }
 
-/// Source bytes, a complete held local identity, and the authoritative revision
-/// used for their hash. A scanner/sample attestation cannot construct this.
+/// The node-local revision key of a held source: who attested it (this node
+/// and boot), which object it held (the complete local identity) and which
+/// catalogue revision named it. It proves nothing beyond this boot.
+pub(crate) fn local_revision_key(
+    node_id: &str,
+    boot_id: &str,
+    identity: FileIdentity,
+    revision: &SourceRevision,
+) -> Result<String, StoreError> {
+    plurx_core::store::subtitle_translation::digest(&serde_json::json!({
+        "kind": "plurx-local-source-v1",
+        "node_id": node_id,
+        "boot_id": boot_id,
+        "identity": artifacts::identity_key(identity),
+        "source": revision,
+    }))
+}
+
+/// A held source, its complete local identity, and the authoritative revision
+/// that named it. A scanner/sample attestation cannot construct this.
+///
+/// Every held source carries this boot's local revision key. Its complete
+/// content digest is known once a full hash of the held object finished,
+/// either before binding (`verify_source`) or by background promotion.
 pub(crate) struct VerifiedSource {
     fence: SourceFence,
     identity: FileIdentity,
     revision: SourceRevision,
-    sha256: String,
+    local_key: String,
+    content: std::sync::OnceLock<String>,
 }
 
 impl VerifiedSource {
-    pub(crate) fn sha256(&self) -> &str {
-        &self.sha256
+    /// This boot's local revision key for the held object.
+    pub(crate) fn local_key(&self) -> &str {
+        &self.local_key
+    }
+
+    /// The complete content digest of the held object, once hashed.
+    pub(crate) fn content_sha256(&self) -> Option<&str> {
+        self.content.get().map(String::as_str)
+    }
+
+    /// Record the complete digest of the held object. The caller hashed
+    /// exactly this held identity to its end.
+    pub(crate) fn set_content_sha256(&self, sha256: String) {
+        let _ = self.content.set(sha256);
+    }
+
+    /// Whether this held source alone proves an asset keyed by `key` under
+    /// `proof`: a full-digest key needs the complete digest, a local key this
+    /// boot's own attestation. A promoted key this boot joined is the
+    /// runtime's record (`Runtime::vouches`), kept per file across re-holds.
+    pub(crate) fn vouches(&self, proof: SourceProofKind, key: &str) -> bool {
+        match proof {
+            SourceProofKind::Sha256 => self.content_sha256() == Some(key),
+            SourceProofKind::Local => self.local_key == key,
+        }
+    }
+
+    fn held(
+        boot: super::WorkerBoot<'_>,
+        fence: SourceFence,
+        identity: FileIdentity,
+        revision: SourceRevision,
+    ) -> Result<Self, StoreError> {
+        Ok(Self {
+            local_key: local_revision_key(boot.node_id, boot.boot_id, identity, &revision)?,
+            fence,
+            identity,
+            revision,
+            content: std::sync::OnceLock::new(),
+        })
     }
 
     pub(crate) fn identity(&self) -> FileIdentity {
@@ -500,7 +565,11 @@ impl VerifiedSource {
                 == Some(self.identity)
     }
 
-    async fn recheck(
+    /// Whether the held object is still the catalogued revision at its path.
+    /// The path is reopened without expecting the held object's version, so
+    /// another object now at the path reads as `source_changed`, not as an
+    /// unavailable source that a later pass would retry forever.
+    pub(crate) async fn recheck(
         &self,
         store: &dyn plurx_core::store::Store,
         file: &MediaFile,
@@ -514,12 +583,14 @@ impl VerifiedSource {
         let current = tokio::select! {
             () = cancel.cancelled() => return Err(failure("worker_interrupted")),
             opened = tokio::time::timeout(Duration::from_secs(2),
-                open_source_playback_fence(file, Some(self.fence.object_version()))) => {
+                open_source_playback_fence(file, None)) => {
                 opened.map_err(|_| failure("worker_source_unavailable"))?
                     .map_err(|_| failure("worker_source_unavailable"))?
             }
         };
-        if plurx_core::media_io::identity(&current.handle).await.ok() != Some(self.identity) {
+        if current.object_version() != self.fence.object_version()
+            || plurx_core::media_io::identity(&current.handle).await.ok() != Some(self.identity)
+        {
             return Err(failure("source_changed"));
         }
         interrupted(cancel)
@@ -673,6 +744,25 @@ pub(crate) struct PausedVerification {
 }
 
 impl PausedVerification {
+    pub(crate) fn new(
+        revision: SourceRevision,
+        fence: SourceFence,
+        identity: FileIdentity,
+        hash: SourceHash,
+    ) -> Self {
+        Self {
+            revision,
+            fence,
+            identity,
+            hash,
+        }
+    }
+    pub(crate) fn identity(&self) -> FileIdentity {
+        self.identity
+    }
+    pub(crate) fn into_parts(self) -> (SourceFence, SourceHash) {
+        (self.fence, self.hash)
+    }
     pub(crate) fn revision(&self) -> &SourceRevision {
         &self.revision
     }
@@ -770,12 +860,8 @@ pub(crate) async fn verify_source(
             (Ok(_), None) => return Err(failure("worker_source_unavailable")),
             (Err(error), _) => return Err(error),
         };
-        let verified = VerifiedSource {
-            fence: source,
-            identity,
-            revision: expected.clone(),
-            sha256,
-        };
+        let verified = VerifiedSource::held(execution.boot, source, identity, expected.clone())?;
+        verified.set_content_sha256(sha256);
         match verified.recheck(execution.store, file, &cancel).await {
             Ok(()) => Ok(verified),
             // A hash at the end of the source finalizes again on resume, so
@@ -815,6 +901,56 @@ pub(crate) async fn verify_source(
             }
         }
     }
+}
+
+/// Node-local attestation of the source in milliseconds: the held object,
+/// its complete local identity and the catalogue revision that names it. It
+/// reads no content. The complete digest follows in the background
+/// (`super::promotion`), and a full-digest asset still uses [`verify_source`].
+pub(crate) async fn attest_local_source(
+    execution: Execution<'_>,
+    file: &MediaFile,
+    expected: &SourceRevision,
+    fence: &JobFence,
+    cancel: &CancellationToken,
+) -> Result<VerifiedSource, StoreError> {
+    use plurx_core::store::background_jobs_transcription::SubtitlePhase;
+    expected.validate()?;
+    interrupted(cancel)?;
+    check_revision(execution.store, file, expected, cancel).await?;
+    phase(fence, SubtitlePhase::CheckingSource, cancel).await?;
+    hold_local_source(execution.store, execution.boot, file, expected, cancel).await
+}
+
+/// Hold the catalogued source and attest it for this node and boot, outside
+/// any job: the same held object, identity and revision checks as
+/// [`attest_local_source`], so the same object yields the same local key.
+pub(crate) async fn hold_local_source(
+    store: &dyn plurx_core::store::Store,
+    boot: super::WorkerBoot<'_>,
+    file: &MediaFile,
+    expected: &SourceRevision,
+    cancel: &CancellationToken,
+) -> Result<VerifiedSource, StoreError> {
+    expected.validate()?;
+    interrupted(cancel)?;
+    check_revision(store, file, expected, cancel).await?;
+    let source = tokio::select! {
+        () = cancel.cancelled() => return Err(failure("worker_interrupted")),
+        opened = tokio::time::timeout(Duration::from_secs(2), open_source_playback_fence(file, None)) => {
+            opened.map_err(|_| failure("worker_source_unavailable"))?
+                .map_err(|_| failure("worker_source_unavailable"))?
+        }
+    };
+    let identity = plurx_core::media_io::identity(&source.handle)
+        .await
+        .map_err(|_| failure("worker_source_unavailable"))?;
+    if u64::try_from(expected.source_size).ok() != Some(identity.size) {
+        return Err(failure("source_changed"));
+    }
+    let attested = VerifiedSource::held(boot, source, identity, expected.clone())?;
+    attested.recheck(store, file, cancel).await?;
+    Ok(attested)
 }
 
 #[cfg(unix)]
@@ -1650,7 +1786,9 @@ pub(crate) async fn translate_range(
         recipe.validate()?;
         interrupted(&cancel)?;
         if recipe.source != source.revision
-            || recipe.source_sha256 != source.sha256
+            || !execution
+                .translation
+                .vouches(source, recipe.source_proof, &recipe.source_sha256)
             || !file
                 .audio_streams
                 .iter()
@@ -1771,7 +1909,7 @@ pub(crate) async fn translate_range(
                 operation_epoch: recipe.operation_epoch,
                 platform: engine.platform.clone(),
                 profile_id: recipe.profile.id()?,
-                source_sha256: source.sha256.clone(),
+                source_sha256: recipe.source_sha256.clone(),
                 worker_fence: token.fence,
             },
         };
