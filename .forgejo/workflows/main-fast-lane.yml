@@ -601,7 +601,7 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   # The Rust unit tests this change can affect, each at most once per set of
-  # inputs, fanned out over idle runners: docs/ci/RUST-UNIT-FANOUT.md. Its own
+  # inputs, fanned out over one-job CI Fleet Firecracker VMs: docs/ci/RUST-UNIT-FANOUT.md. Its own
   # gate is the stage's one result. Every due case requires a positive pass.
   # The merge-base check classifies failures for diagnosis.
   rust_units:

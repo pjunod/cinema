@@ -259,6 +259,22 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                          "cpu.max": "1600000 100000", "cpuset.cpus.effective": "0-15",
                          "pids.max": "8192"}
 
+    UNITS_JOB = (".forgejo/workflows/rust-units.yml", "shard")
+    UNITS_VM_CAPS = {"--memory": "7168m", "--memory-swap": "7168m", "--cpus": "3",
+                     "--cpuset-cpus": "0-2", "--pids-limit": "4096"}
+    UNITS_VM_EFFECTIVE = {"memory.max": "7516192768", "memory.swap.max": "0",
+                          "cpu.max": "300000 100000", "cpuset.cpus.effective": "0-2",
+                          "pids.max": "4096"}
+
+    def test_the_rust_unit_shard_vm_checks_the_container_its_guest_sizes(self):
+        block = self.job(*self.UNITS_JOB)
+        self.assertIn("    runs-on: [ci-fleet-plurx-shards-v1]\n", block)
+        header = block.split("    steps:\n", 1)[0]
+        options = re.search(r"(?m)^      options: (.+)$", header)[1].split()
+        self.assertEqual(dict(zip(options[::2], options[1::2])), self.UNITS_VM_CAPS)
+        for name, value in self.UNITS_VM_EFFECTIVE.items():
+            self.assertIn(f"{name}={value}" if " " not in value else f"'{name}={value}'", block)
+
     def job(self, path, name, *, archive_vm=False):
         workflow = (ROOT / path).read_text()
         matches = re.findall(r"(?ms)^  " + name + r":\n.*?(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
