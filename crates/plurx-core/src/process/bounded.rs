@@ -858,7 +858,10 @@ mod tests {
         let slack = 1024;
 
         let wrapped = cancellable(CancellationToken::new(), large_work());
-        assert!(std::mem::size_of_val(&wrapped) < work + slack, "cancellable copies its work");
+        assert!(
+            std::mem::size_of_val(&wrapped) < work + slack,
+            "cancellable copies its work"
+        );
         assert_eq!(wrapped.await, 7 * 64 * 1024);
 
         let wrapped = with_original_work_keeper(Arc::new(Quiet), large_work());
@@ -868,8 +871,14 @@ mod tests {
         );
         assert_eq!(wrapped.await, 7 * 64 * 1024);
 
-        let wrapped = pausable(SourcePauseController::new(Duration::from_secs(1)), large_work());
-        assert!(std::mem::size_of_val(&wrapped) < work + slack, "pausable copies its work");
+        let wrapped = pausable(
+            SourcePauseController::new(Duration::from_secs(1)),
+            large_work(),
+        );
+        assert!(
+            std::mem::size_of_val(&wrapped) < work + slack,
+            "pausable copies its work"
+        );
         assert_eq!(wrapped.await, 7 * 64 * 1024);
 
         let nested = cancellable(
