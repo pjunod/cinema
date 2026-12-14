@@ -3127,6 +3127,10 @@ pattern = "purge_if_dormant"
 
 [[module_structures]]
 id = "namespaced-task-spawn"
+# Subtitle timing preview (#2496, moved to plurxd-media-core by the split):
+# one spawn_blocking per request holds a permit from a static two-slot
+# semaphore. The request awaits it; if the request is dropped, the bounded
+# analysis finishes and releases its permit, so at most two ever run.
 # The accepted-writer monitor spawn keeps the same owner when its type
 # moves from lib.rs to sharing_connection_custody.rs.
 # One node-owned VOD pressure sweep drains the pending request inbox under
@@ -3327,6 +3331,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/startup_tests.rs" = 24
 "crates/plurxd-http/src/subtitle_downloads.rs" = 1
 "crates/plurxd-http/src/subtitles/cluster_consumer_tests.rs" = 2
+"crates/plurxd-media-core/src/ai_subtitles/timing/external.rs" = 1
 "crates/plurxd-media-core/src/availability.rs" = 1
 "crates/plurxd-media-core/src/cachekeep.rs" = 4
 "crates/plurxd-media-core/src/copy_analysis/truehd_artifact.rs" = 2

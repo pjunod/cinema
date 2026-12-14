@@ -341,6 +341,10 @@ from = "crates/plurxd/src/ai_subtitles/timing.rs"
 to = "crates/plurxd-media-core/src/ai_subtitles/timing.rs"
 
 [[moves]]
+from = "crates/plurxd/src/ai_subtitles/timing/external.rs"
+to = "crates/plurxd-media-core/src/ai_subtitles/timing/external.rs"
+
+[[moves]]
 from = "crates/plurxd/src/availability.rs"
 to = "crates/plurxd-media-core/src/availability.rs"
 

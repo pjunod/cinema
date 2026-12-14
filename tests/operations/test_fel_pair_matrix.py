@@ -144,12 +144,16 @@ class FelPairMatrixTests(unittest.TestCase):
         for pinned in (
                 'need_pairing(bl->pts == el->pts && bl->duration == el->duration, '
                 '"unmatched or ambiguous BL/EL PTS/duration");',
-                'need_pairing(layer->count < PAIR_WINDOW, "pair window capacity");',
+                # A full window refuses after recording decoder evidence (#2513).
+                'if (layer->count >= PAIR_WINDOW) { av_frame_free(&frame); '
+                'finish_decoder_evidence("refused"); if (base_only) '
+                'need(0, "pair window capacity"); else '
+                'need_pairing(0, "pair window capacity"); }',
                 'CODED_NEED_CLASS(base_only || picture.el == 1, '
                 '"one enhancement-layer picture per coded AU", DV_EXIT_PAIRING);',
                 'need(last_pts == AV_NOPTS_VALUE || bl->pts > last_pts, '
                 '"duplicate/out-of-order paired frame");',
-                'need(out->pts != AV_NOPTS_VALUE && '
+                'need_decoder(out->pts != AV_NOPTS_VALUE && '
                 'avcodec_send_packet(layer->decoder, out) >= 0, '
                 '"actual split PTS and decoder send");',
                 'need(packet->pts != AV_NOPTS_VALUE && packet->duration > 0, '
@@ -165,7 +169,7 @@ class FelPairMatrixTests(unittest.TestCase):
                 "refit_mode && !hw_device ? refit_threads : 1;",
                 "out.decoder->thread_type = FF_THREAD_FRAME;",
                 "out.decoder->err_recognition = AV_EF_CAREFUL | AV_EF_EXPLODE;",
-                'need(window_done || result == AVERROR(EAGAIN) || result == AVERROR_EOF, '
+                'need_decoder(window_done || result == AVERROR(EAGAIN) || result == AVERROR_EOF, '
                 '"decoder receive");',
         ):
             self.assertTrue(pinned in helper, f"the helper no longer contains: {pinned}")
