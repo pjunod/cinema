@@ -1275,7 +1275,7 @@ async fn a_cold_window_recovers_cues_older_than_its_preroll() {
         eprintln!("skipping: ffmpeg/ffprobe not installed");
         return;
     }
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = crate::test_tempdir().expect("dir");
     // Keep the first subtitle beyond the header probe. The 130 s seek
     // prerolls to 70 s, after the starts of both still-visible cues.
     let fixture = || Fixture {

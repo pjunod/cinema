@@ -1,3 +1,7 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Timing fixture assertions deliberately fail the test when an estimate is missing; production paths return errors."
+)]
 use super::*;
 use SpeechSource::OriginalDialogue;
 
