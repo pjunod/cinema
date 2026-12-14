@@ -119,6 +119,16 @@ job = "shard"
 label = "ci-fleet-plurx-store-v1"
 trust = "same_repository"
 
+# The Rust unit test shards, each in a fresh one-job CI Fleet Firecracker VM.
+# Trusted as the persistent runners trust this repository's own pull requests
+# (never a fork); CI Fleet places them only on the non-voter slots its shards
+# policy lists in `hosts`.
+[[ephemeral_jobs]]
+workflow = ".forgejo/workflows/rust-units.yml"
+job = "shard"
+label = "ci-fleet-plurx-shards-v1"
+trust = "same_repository"
+
 # A targeted WAL workflow on main. CI Fleet checks reviewed workflow content
 # before offering this job to an ephemeral Firecracker runner.
 [[ephemeral_jobs]]
