@@ -50,11 +50,6 @@ RUST_PARTITION_RUNS_ON = re.compile(
     r" \|\| '(\[[^'\n]*\])'\) \}\}$"
 )
 
-REQUESTED_WEB_RUNS_ON = re.compile(
-    r"(?m)^ +runs-on: \$\{\{ fromJSON\(needs\.scope\.outputs\.lane_requested"
-    r" == 'true' && '(\[[^'\n]*\])' \|\| '(\[[^'\n]*\])'\) \}\}$"
-)
-
 
 # The Rust unit archive job: the AWS archive pool or the compile pool, as a repository variable says.
 ARCHIVE_RUNS_ON = re.compile(
@@ -94,7 +89,7 @@ def rostered_runners(roster: dict) -> tuple[tuple[str, frozenset[str]], ...]:
 
 
 def workflow_label_sets(block: str) -> list[tuple[str, ...]]:
-    """Read literal labels, matrix label arrays and the reviewed conditional selectors."""
+    """Read literal labels, matrix label arrays and the bounded Rust selector."""
     direct = [
         tuple(part.strip().strip("\"'") for part in literal.split(","))
         for literal in re.findall(r"(?m)^ +runs-on: \[([^]]+)\]$", block)
@@ -104,7 +99,7 @@ def workflow_label_sets(block: str) -> list[tuple[str, ...]]:
         for literal in re.findall(r"(?m)^ +runs_on: '(\[[^']*\])'$", block)
     ]
     routed = [tuple(json.loads(literal))
-              for pattern in (RUST_PARTITION_RUNS_ON, ARCHIVE_RUNS_ON, REQUESTED_WEB_RUNS_ON)
+              for pattern in (RUST_PARTITION_RUNS_ON, ARCHIVE_RUNS_ON)
               for branches in pattern.findall(block) for literal in branches]
     return direct + matrix + routed
 

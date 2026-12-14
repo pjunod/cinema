@@ -37,26 +37,6 @@ class WebUnitReceiptTests(unittest.TestCase):
                 self.assertRaises(ReceiptError):
             web.source_inputs('old')
 
-    def test_relocated_web_producer_is_checked_separately_from_source_inputs(self):
-        workflow = '.forgejo/workflows/main-fast-lane.yml'
-        other_workflow = '.forgejo/workflows/rust-units.yml'
-        wrapper = 'validation/web_unit_receipts.py'
-        def tree(producer, helper, other):
-            return (f'100644 blob {producer}\t{workflow}\0'
-                    f'100644 blob {helper}\t{wrapper}\0'
-                    f'100644 blob {other}\t{other_workflow}\0'
-                    '100644 blob same\ttests/web/example.test.js\0')
-
-        with patch.object(web.mirror_guard, 'has_forgejo_layout', return_value=True), \
-                patch.object(web, 'MAKEFILE_SHA256', hashlib.sha256(b'make').hexdigest()), \
-                patch.object(web.subprocess, 'check_output', return_value=b'make'):
-            with patch.object(web, 'git', side_effect=[tree('old', 'old', 'same'), tree('new', 'new', 'same')]):
-                result = web.unchanged_inputs('before', 'after')
-                self.assertEqual(result['original_input_digest'], result['current_input_digest'])
-            with patch.object(web, 'git', side_effect=[tree('old', 'old', 'same'), tree('new', 'new', 'changed')]), \
-                    self.assertRaisesRegex(ReceiptError, other_workflow):
-                web.unchanged_inputs('before', 'after')
-
     def test_original_success_job_and_own_execution_are_required(self):
         commit, scope = 'a' * 40, {'repository': 1, 'pr': 3}
         run = {'id': 1, 'repository': {'id': 1}, 'commit_sha': commit}
@@ -94,11 +74,6 @@ class WebUnitReceiptTests(unittest.TestCase):
             log = log.replace('🏁  Job succeeded', f'WEB-UNIT-ORIGINAL-PASS suite {commit}\n🏁  Job succeeded')
             with patch.object(web, 'original_report', return_value={}):
                 self.assertEqual(web.authenticate(API(), scope, 'current', 2, 1, 'suite', 'v22.23.4')['node'], 'v22.23.4')
-                producer.return_value = 'wrapped-high-cpu'
-                with self.assertRaises(ReceiptError):
-                    web.authenticate(API(), scope, 'current', 2, 1, 'suite', 'v22.23.4')
-                job['runs_on'] = web.REQUEST_RUNS_ON
-                self.assertEqual(web.authenticate(API(), scope, 'current', 2, 1, 'suite', 'v22.23.4')['node'], 'v22.23.4')
         with patch.object(web, 'git', return_value='  web_compile:\n    run: true\n'), self.assertRaises(ReceiptError):
             web.producer('old', 'current')
 
@@ -116,7 +91,7 @@ class WebUnitReceiptTests(unittest.TestCase):
 
     def test_committed_current_web_producer_and_inventory_are_self_compatible(self):
         current = web.git('rev-parse', 'HEAD')
-        self.assertEqual(web.producer(current, current), 'wrapped-high-cpu')
+        self.assertEqual(web.producer(current, current), 'wrapped')
         inputs = web.unchanged_inputs(current, current)
         self.assertEqual(inputs['original_input_digest'], inputs['current_input_digest'])
         self.assertEqual(inputs['reviewed_transitions'], [])
@@ -130,7 +105,6 @@ class WebUnitReceiptTests(unittest.TestCase):
         pins = patch.multiple(
             web,
             CURRENT_JOB_SHA256='fe2c06e2f7313d1bd2471420c201d051ccb1dba8ab9ffb3c3639c4ee539ee641',
-            GENERAL_JOB_SHA256='fe2c06e2f7313d1bd2471420c201d051ccb1dba8ab9ffb3c3639c4ee539ee641',
             MAKEFILE_SHA256='a7b767c0bc813c46c2fedd64fe465cc44748fb660f088c78a13e30d9a528440b',
         )
         self.addCleanup(pins.stop)
