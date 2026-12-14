@@ -1,0 +1,9 @@
+# apply-series.sh used bash 4 `mapfile` and GNU `find -printf`, so the patch
+# series tests failed under macOS's bash 3.2 and BSD find.
+[[fixes]]
+id = "linux-player.apply-series-bash-3-2"
+commits = ["795cb7a61"]
+source = "clients/linux-player/packaging/apply-series.sh"
+source_anchor = "while IFS= read -r name; do"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_patches_apply_in_series_order_not_name_order(self):"
