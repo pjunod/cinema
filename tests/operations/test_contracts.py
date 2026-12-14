@@ -5634,12 +5634,25 @@ assert.equal(context.ACT_TIMER, null);
                 profile = ephemeral.get((path, name))
                 if profile:
                     seen_ephemeral.add((path, name))
+                    main_only = "github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main'"
                     declaration = f"[{profile['label']}]"
                     self.assertEqual(re.findall(r"(?m)^ +runs-on: (.+)$", block),
                                      [declaration])
                     ephemeral_declarations.append(declaration)
-                    main_only = "github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main'"
-                    if profile.get("trust") == "same_repository":
+                    # A reusable workflow trusted as this repository's own branches runs
+                    # for pull requests through its callers; it needs no switch or pin.
+                    pull_request_job = (profile.get("trust") == "same_repository"
+                                        and re.search(r"(?m)^  workflow_call:", workflow) is not None)
+                    if pull_request_job:
+                        self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
+                        # Its runs come from pull requests and their callers, never from
+                        # a target-branch trigger that would run a fork's code as ours.
+                        callers = [other for other in all_workflow_paths()
+                                   if re.search(r"(?m)^ +uses: \./" + re.escape(path) + r"\s*$", other.read_text())]
+                        self.assertTrue(callers, f"{path} has no caller")
+                        for text in [workflow, *(other.read_text() for other in callers)]:
+                            self.assertNotRegex(text, r"(?m)^  pull_request_target:")
+                    elif profile.get("trust") == "same_repository":
                         # Trusted as this repository's own branches are: a dispatch on
                         # main that takes inputs, with no content pin or switch.
                         self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
