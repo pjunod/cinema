@@ -20,6 +20,7 @@ fn local_worker(state: &AppState) -> LocalWorker<'_> {
         server_name: &state.server_name,
         models: &state.subtitle_models,
         transcode: state.transcode.as_ref(),
+        reads: state.transcode.clone(),
         shutdown: &state.shutdown,
         authority: state.jobs.execution_authority(),
         cache_root: &state.runtime_cache_dir,

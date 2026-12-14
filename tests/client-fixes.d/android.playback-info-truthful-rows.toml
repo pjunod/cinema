@@ -1,0 +1,9 @@
+# Android playback info drew constants and one decoded size where it should
+# have drawn measurements; the player display size was never reported.
+[[fixes]]
+id = "android.playback-info-truthful-rows"
+commits = ["928e91bb724e9109ddb94b6aeaa07d85f6a0ffa0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "internal fun pictureReadings(size: VideoSize): PictureReadings {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoContractTest.kt"
+test_anchor = "fun theStreamFrameAndThePlayerSizeAreSeparateReadings()"
