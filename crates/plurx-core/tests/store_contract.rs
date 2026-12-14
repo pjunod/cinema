@@ -34045,10 +34045,14 @@ async fn clustered_promotion_requires_the_exact_claim_and_rolls_back_on_token_fa
     .await
     .expect("connect promotion contract client");
     let store = open_contract_hiqlite_store(&cluster).await;
-    store
-        .validation_reset_contract_state()
-        .await
-        .expect("reset promotion contract state");
+    assert!(
+        store
+            .list_users()
+            .await
+            .expect("read fresh promotion fixture users")
+            .is_empty(),
+        "the promotion contract needs fresh voters"
+    );
     client
         .execute(
             "CREATE TABLE cluster_cache_admin_revocation_leases (\
