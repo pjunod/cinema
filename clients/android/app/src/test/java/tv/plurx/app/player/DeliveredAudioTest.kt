@@ -62,23 +62,24 @@ class DeliveredAudioTest {
 
     @Test
     fun theRowsCarryTheReasonAsItsNote() {
-        val base = PlaybackInfoDetails(title = "t", fileId = 1, delivery = "d", position = "p", clientLoadedSeconds = 0.0)
+        val base = PlaybackInfoDetails(kind = SessionKind.Transcode, title = "t", phase = InfoPhase.Playing)
         val rows = playbackInfoRows(
             base.copy(
                 deviceAudio = "HDMI · 8 ch",
                 deliveredAudio = parse("""{"action":{"kind":"copy","codec":"eac3","channels":6},"reason":"Sink takes it"}"""),
             ),
-            emptyList(),
         )
         assertEquals("HDMI · 8 ch", rows.single { it.id == "device_audio" }.value)
         val delivered = rows.single { it.id == "delivered_audio" }
         assertEquals("Copy · EAC3 · 6 ch", delivered.value)
         assertEquals("Sink takes it", delivered.note)
-        assertEquals("notes", delivered.placement)
         val ids = rows.map { it.id }
         assertEquals(ids.indexOf("device_audio") + 1, ids.indexOf("delivered_audio"))
-        val bare = playbackInfoRows(base, emptyList())
-        assertEquals("Not reported", bare.single { it.id == "device_audio" }.value)
-        assertEquals("Unavailable", bare.single { it.id == "delivered_audio" }.value)
+        // Nothing reported: the rows carry no value, so nothing is drawn, and no placeholder stands in.
+        val bare = playbackInfoRows(base)
+        assertNull(bare.single { it.id == "device_audio" }.value)
+        assertNull(bare.single { it.id == "delivered_audio" }.value)
+        // Offline never had a delivery: its row does not exist at all.
+        assertNull(playbackInfoRows(base.copy(kind = SessionKind.Offline)).firstOrNull { it.id == "delivered_audio" })
     }
 }

@@ -904,6 +904,7 @@ async function play(fileId, title, resumeMs, knownDurMs, meta, reservedOpenAttem
   if(!decided) return;
   const prepared=preparePlayOutgoing(attempt,decided.decision,decided.selection);
   const openedPlayer=PLAYER=buildPlayer(attempt,decided,prepared);
+  if(typeof playbackInfoPlayerAttached==="function") playbackInfoPlayerAttached();
   const openIsAttached=()=>attempt.openIsCurrent()&&PLAYER===openedPlayer
     &&PLAYER.openToken===attempt.openAttempt.token;
   const initialAudio=presentPlayerChrome(attempt,decided,prepared,openIsAttached);
@@ -1247,6 +1248,9 @@ function buildPlayer(attempt,decided,prepared){
     refusedOriginal:false,
     aoffset:sessionAudioOffset, declared:decision.declared_offset_ms||0,
     reasons:(decision.reasons||[]), title, meta:meta||null, decodeRescued:false,
+    // What the server says it sends for a direct play (API §9.7); Playback
+    // info binds it to this file before reading it.
+    decisionSentStream:decision.sent_stream||null,
     // The one automatic session-open claim; see claimAutoFallback.
     autoFallbackInFlight:false,
     learnedLimit:learnedLimitView,

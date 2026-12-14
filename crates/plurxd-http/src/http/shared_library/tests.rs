@@ -3504,10 +3504,20 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
         peer_payload["reference"],
         serde_json::to_value(&target).expect("reference")
     );
-    assert_eq!(
-        peer_payload["decision"],
-        serde_json::to_value(prepared.decision_for_test()).expect("complete engine")
+    // The closed peer wire carries the complete engine decision except the
+    // sent-stream description, which the receiver writes under its own file
+    // identity (`source_decision_payload`, `project_decoded_decision`).
+    let mut expected_decision =
+        serde_json::to_value(prepared.decision_for_test()).expect("complete engine");
+    assert!(
+        expected_decision
+            .as_object_mut()
+            .expect("decision object")
+            .remove("sent_stream")
+            .is_some(),
+        "Source's own direct-play decision describes the sent stream"
     );
+    assert_eq!(peer_payload["decision"], expected_decision);
     let mut wrong = decision_input();
     wrong.reference.server_id = uuid::Uuid::new_v4();
     assert!(

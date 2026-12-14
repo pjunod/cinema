@@ -1852,6 +1852,7 @@ pattern = "hls_session_status_publication"
 "crates/plurxd-http/src/http/hls/tests/chunk_03.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/control.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_03.rs" = 1
+"crates/plurxd-media-core/src/transcode/tests/rolling_sent_stream.rs" = 1
 
 [[module_symbols]]
 id = "m4-exact-media-session-end"
@@ -7981,6 +7982,9 @@ id = "process-capable-launch-method"
 # is the same removed task counted by method-spawn, not an OS child.
 # Native shared refusals: +1 status() in sharing_client.rs reads the rendered
 # HTTP response of a hostile Source refusal in a test; it launches no process.
+# Playback info sent stream (#2503): +4 status() in vodencode_tests.rs call
+# the VOD serve's own status(session) to read the sent stream description;
+# they read a session's state and launch no process.
 pattern = "\\.(?:spawn|output|status)\\s*\\("
 # The merged source inventories 968 occurrences.
 # The Linux FEL evidence test runs one command site with /bin/true or
@@ -8245,7 +8249,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/source_store.rs" = 1
 "crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 11
-"crates/plurxd-media-core/src/vodencode_tests.rs" = 28
+"crates/plurxd-media-core/src/vodencode_tests.rs" = 32
 "crates/plurxd-media-core/src/vodgen.rs" = 3
 "crates/plurxd-media/src/decoder_health.rs" = 1
 "crates/plurxd-media/src/pipeprobe.rs" = 2

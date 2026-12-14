@@ -25,7 +25,7 @@ for(const change of [
     def test_info_and_surface_shape_refuse_missing_diagnostics_and_stop_contracts(self):
         self.node('''
 const info=require("./tests/playback/playback-info-fields.json");
-for(const change of [f=>f.fields=f.fields.filter(row=>row.id!=="http_wait"),f=>f.fields[0].label="Buffer ahead"]){
+for(const change of [f=>f.fields=f.fields.filter(row=>row.id!=="http_wait"),f=>f.fields[0].label="Buffer ahead",f=>delete f.fields[0].home,f=>f.fields[0].applies_to=["O","D"],f=>f.fields[0].group="Session",f=>f.fields[0].summary=["tab"],f=>f.fields.find(row=>row.id==="held").folds_into="hold_reason"]){
   const fixture=structuredClone(info);change(fixture);assert.throws(()=>shape.infoShape(fixture));
 }
 const surface=require("./tests/playback/playback-surface-contract.json");

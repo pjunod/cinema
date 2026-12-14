@@ -225,6 +225,13 @@ pub(super) fn project_decoded_decision(
                 .ok_or(SharingResourceUnsupported)?;
             payload["delivery"]["url"] =
                 json!(file_url(url, file, &base, SharingFileResourceKind::Direct)?);
+            // The original file, sent unchanged, keyed to the identity this
+            // receiver publishes as `file_id` below.
+            payload["sent_stream"] = json!(plurx_core::playback::sent_stream::SentStream::new(
+                plurx_core::playback::sent_stream::SentSessionKind::DirectFile,
+                reference.file_id.as_str(),
+                plurx_core::playback::sent_stream::Packaging::File,
+            ));
         }
         "remux" => {
             let url = payload["delivery"]["url"]
@@ -447,6 +454,7 @@ mod tests {
             quality_candidates: Some(vec![]),
             file_id,
             vod_indexed: true,
+            sent_stream: super::super::stream::direct_sent_stream(file_id, &delivery),
             decision: Decision {
                 method,
                 reasons: vec!["fixture reason".into()],
@@ -616,6 +624,36 @@ mod tests {
     }
 
     #[test]
+    fn receiver_writes_the_direct_play_sent_stream_under_its_own_file_identity() {
+        use super::super::sharing_decision_decode::DecodedDecision;
+        let mut engine = decision(PlaybackMethod::DirectPlay);
+        engine.prior_kbps = None;
+        assert!(
+            engine.sent_stream.is_some(),
+            "Source's public decision says it"
+        );
+        let payload = super::super::shared_playback::source_decision_payload(engine);
+        assert!(
+            payload.get("sent_stream").is_none(),
+            "the closed peer wire does not carry it"
+        );
+        let decoded = DecodedDecision::parse(payload, i64::MAX).expect("closed peer decision");
+        let reference = reference();
+        let projected = serde_json::to_value(
+            project_decoded_decision(decoded, &reference, &key()).expect("receiver projection"),
+        )
+        .expect("wire");
+        assert_eq!(
+            projected["sent_stream"],
+            json!({
+                "session": {"kind": "direct_file", "id": reference.file_id.as_str()},
+                "packaging": {"value": "file", "basis": "planned"},
+            })
+        );
+        assert_eq!(projected["file_id"], json!(reference.file_id));
+    }
+
+    #[test]
     fn sharing_source_decision_omits_public_output_advisories_before_peer_decode() {
         use super::super::sharing_decision_decode::DecodedDecision;
         use plurx_core::playback::candidate::{CandidateId, CandidateRoute};
@@ -655,7 +693,8 @@ mod tests {
         ] {
             let mut engine = decision(method);
             engine.prior_kbps = None;
-            let payload = serde_json::to_value(engine).expect("actual full engine payload");
+            // The Source sends what `source_decision_payload` writes.
+            let payload = super::super::shared_playback::source_decision_payload(engine);
             assert_eq!(
                 DecodedDecision::parse(payload.clone(), i64::MAX)
                     .expect("complete Source decision")
@@ -749,7 +788,7 @@ mod tests {
             let mut engine = decision_for_file(method, 0);
             engine.prior_kbps = None;
             let decoded = super::super::sharing_decision_decode::DecodedDecision::parse(
-                serde_json::to_value(engine).expect("whole engine"),
+                super::super::shared_playback::source_decision_payload(engine),
                 0,
             )
             .expect("decoded");
@@ -759,6 +798,11 @@ mod tests {
             .expect("payload");
             assert_eq!(actual["file_id"], json!("0"));
             assert_eq!(actual["reference"]["item"]["library_id"], json!("0"));
+            if method == PlaybackMethod::DirectPlay {
+                assert_eq!(actual["sent_stream"]["session"]["id"], json!("0"));
+            } else {
+                assert!(actual.get("sent_stream").is_none());
+            }
             assert!(actual["play_url"].as_str().expect("URL").starts_with(&base));
             assert!(!serde_json::to_string(&actual)
                 .expect("wire")
