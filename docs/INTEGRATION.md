@@ -667,35 +667,6 @@ did not match: Curator matches on TMDB/IMDb id and never on title, and answers
 `{"matched": false}` with a **200** for anything it does not manage. That is
 not an error, and plurx correctly does not retry it.
 
-### 5.1 Binge plans (proposed, not built)
-
-Curator's binge plans would use this outbox for more than `watched`:
-
-- `issuer`, `user_id`, `at` and a per-user `seq` on every event;
-- `started`, `unwatched`, and the anonymous `holder`;
-- the plan events (`binge_start`, `binge_join`, `binge_leave`, `binge_end`);
-- a `binge_sync` snapshot every 15 minutes per open plan.
-
-It also adds one direct read, `binge_status`.
-
-For shows with an open plan, the durability rules above tighten:
-
-- the event is enqueued in the same transaction as the watch write;
-- transport errors and 5xx never fail it;
-- delivery is ordered per user and show.
-
-Curator offloads on these events, so a lost one must not be able to delete
-anything.
-
-Joining a plan is consent for that person and show, so members' named events
-for it are sent whatever the opt-in. Everyone else is sent only as an
-anonymous `holder`, unless the opt-in is on. The rule above becomes "never
-names anyone who did not join or opt in".
-
-Detail: [PIPELINE-CONTRACT-BINGE.md](features/PIPELINE-CONTRACT-BINGE.md).
-This section and the "never sends watch state by default" line below change
-in the same commit as the code.
-
 ---
 
 ## Metrics

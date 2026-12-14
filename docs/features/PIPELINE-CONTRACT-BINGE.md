@@ -1,7 +1,7 @@
 # Pipeline contract: Binge plans (cinema side)
 
 **Status:** proposed, not built · **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
-**Wire:** [INTEGRATION.md](../INTEGRATION.md) §5 and §5.1 · Curator's
+**Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
 contract §4.8 and its ADR 0033 (binge plans)
 
 A **binge plan** keeps a few episodes of a show ready ahead of a named group
