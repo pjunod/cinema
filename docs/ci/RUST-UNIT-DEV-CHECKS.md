@@ -50,10 +50,14 @@ unchanged) takes the `units` branch instead of running a command:
    Every `compile.yml` job except a workspace-scope check also wraps rustc in
    `sccache` (the `cargo-cache` action's `compiler-cache` input). Its directory
    sits beside the lane targets in the runner's Cargo root, so one job's
-   compiled crates are hits for the next job with the same flags, whatever its
-   command, profile or target placement. It holds at most 10 GiB of the 30 GiB
-   budget, and only what the cache disk can spare beyond the job's own 25 GiB;
-   `scripts/ci-cache-prune` removes it after the lane targets. Workspace checks
+   compiled crates are hits for a later job with the same flags and Cargo home,
+   even when the lane target lacks them (another profile or package set) or
+   spilled to scratch. Targeted checks use their own fresh Cargo home, so they
+   share hits with each other rather than with command jobs. The cache is at
+   most 10 GiB and only what both of `scripts/ci-cache-prune`'s rules leave
+   over: the 30 GiB budget less the rest of the runner root and room for the
+   lane target's full 21 GiB, and free disk less the pruner's floor and the
+   job's own 25 GiB. The pruner removes it after the lane targets. Workspace checks
    publish adoptable receipts and keep the wrapper-free policy of the lanes
    whose checks refuse `RUSTC_WRAPPER`. Job logs show the cache mode and
    compiler hit statistics;

@@ -541,6 +541,16 @@ class CiCacheContractCase(unittest.TestCase):
             self.assertFalse(sccache.exists())
             self.assertTrue(registry.is_dir())
 
+            # Lane targets go first: when dropping the target is enough, the
+            # compiler cache stays.
+            lane_target.mkdir(parents=True)
+            sccache.mkdir()
+            environment["SCCACHE"] = str(cache_root / "absent")
+            subprocess.run([str(script), str(cache_root), "1"], check=True, env=environment)
+
+            self.assertFalse(lane_target.exists())
+            self.assertTrue(sccache.is_dir())
+
     def _shared_budget_fixture(self, directory, sizes_kb):
         """A runner whose job container (uid0) and host executor (uid1000) keep
         sibling roots; `du` reports each root's size from `sizes_kb` while its
@@ -1427,23 +1437,47 @@ class CiCacheContractCase(unittest.TestCase):
                     Path(outputs["cache_root"]) / "sccache",
                 )
                 self.assertTrue(Path(outputs["compiler_cache_dir"]).is_dir())
-                # 58 GiB free less the job's 25 GiB is more than the bound.
-                self.assertEqual(outputs["compiler_cache_gb"], "10")
+                # The 30 GiB budget less room for the empty lane target to
+                # grow into a full 21 GiB debug tree.
+                self.assertEqual(outputs["compiler_cache_gb"], "9")
                 seen.add(outputs["compiler_cache_dir"])
             self.assertEqual(len(seen), 1)
 
-    def test_the_compiler_cache_never_takes_the_jobs_own_free_space(self):
-        for free_gib, expected in ((28, "3"), (25, None)):
-            with self.subTest(free_gib=free_gib):
+    def test_the_compiler_cache_fits_inside_the_pruners_budget_and_floor(self):
+        gib = 1024 * 1024
+        # (free GiB, lane target KiB, runner root KiB, expected bound)
+        cases = (
+            (58, 0, 0, "9"),               # budget: 30 - 21 reserved for the target
+            (58, 21 * gib, 25 * gib, "5"),  # budget: 30 - 25 already used
+            (45, 0, 0, "4"),               # disk: 45 - 15 floor - 25 for the job
+            (40, 0, 0, None),              # disk: nothing left after floor and job
+        )
+        for free_gib, target_kib, root_kib, expected in cases:
+            with self.subTest(free_gib=free_gib, target_kib=target_kib, root_kib=root_kib):
                 with tempfile.TemporaryDirectory() as directory:
                     fixture, _, environment = self._runner_fixture(directory)
                     environment["COMPILER_CACHE"] = "true"
+                    environment["FAKE_TARGET_KIB"] = str(target_kib)
+                    environment["FAKE_ROOT_KIB"] = str(root_kib)
                     (fixture / "bin" / "df").write_text(
                         "#!/bin/sh\n"
                         "printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted'\n"
-                        f"printf 'fixture 81788928 0 {free_gib * 1024 * 1024} 0%% /fixture\\n'\n",
+                        f"printf 'fixture 81788928 0 {free_gib * gib} 0%% /fixture\\n'\n",
                         encoding="utf-8",
                     )
+                    du = fixture / "bin" / "du"
+                    du.write_text(
+                        "#!/bin/sh\n"
+                        'case "$2" in\n'
+                        '  */target) size=$FAKE_TARGET_KIB ;;\n'
+                        '  */sccache) size=0 ;;\n'
+                        '  */plurx-ci/cargo/*-uid[0-9]*) size=$FAKE_ROOT_KIB ;;\n'
+                        "  *) size=0 ;;\n"
+                        "esac\n"
+                        'printf "%s\\t%s\\n" "$size" "$2"\n',
+                        encoding="utf-8",
+                    )
+                    du.chmod(0o755)
                     result, outputs = self._configure(fixture, environment)
                     self.assertIn("Cargo target cache: runner-local", result.stdout)
                     if expected is None:
@@ -1451,6 +1485,19 @@ class CiCacheContractCase(unittest.TestCase):
                         self.assertIn("Cargo compiler cache: none", result.stdout)
                     else:
                         self.assertEqual(outputs["compiler_cache_gb"], expected)
+
+    def test_reserved_names_are_not_lanes(self):
+        for lane in ("sccache", "cargo-home"):
+            with self.subTest(lane=lane):
+                with tempfile.TemporaryDirectory() as directory:
+                    fixture, tool_cache, environment = self._runner_fixture(directory)
+                    result = subprocess.run(
+                        [str(ROOT / "scripts/ci-cargo-cache-prepare"), str(tool_cache),
+                         "runner-01", "1.97.1", lane],
+                        env=environment, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("reserved", result.stderr)
 
     def test_cargo_cache_checks_workspace_target_when_persistent_target_is_too_small(self):
         block = self._composite_run_block(
@@ -1508,7 +1555,8 @@ class CiCacheContractCase(unittest.TestCase):
                             Path(values["compiler_cache_dir"]),
                             Path(values["cache_root"]) / "sccache",
                         )
-                        self.assertEqual(values["compiler_cache_gb"], "10")
+                        # Free 15 GiB less the 24 GiB disk's 6 GiB floor.
+                        self.assertEqual(values["compiler_cache_gb"], "9")
 
     def test_the_buildkit_path_runs_without_a_RUNNER_NAME(self):
         block = self._composite_run_block(
