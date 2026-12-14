@@ -186,6 +186,7 @@ reads = [
     "crates/plurxd-version/src/**",
     "crates/plurx-pgs/src/**",
     "crates/plurx-compat-plex/src/**",
+    "crates/plurx-plex/src/**",
 ]
 tests = [
     "process::census::every_production_spawn_goes_through_the_launcher",

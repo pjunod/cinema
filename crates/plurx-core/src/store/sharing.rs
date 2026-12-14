@@ -1757,7 +1757,8 @@ pub(crate) fn fence_restored_sharing_within(tx: &rusqlite::Connection) -> Result
     }
     super::sharing_purpose_keys::archive_for_restore(tx)?;
     tx.execute("INSERT INTO settings(key,value,updated_at) VALUES('sharing_enabled','false',unixepoch()) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[])?;
-    // A restored cluster has Plex off too until an admin turns it back on.
+    // A restore leaves Plex disabled until a user links a Plex account or
+    // imports a Plex library.
     tx.execute("INSERT INTO settings(key,value,updated_at) VALUES('plex_source_enabled','false',unixepoch()) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[])?;
     tx.execute("UPDATE sharing_exports SET state='revoked',scope_generation=scope_generation+1,mutation_generation=mutation_generation+1 WHERE state!='revoked'",[])?;
     tx.execute(

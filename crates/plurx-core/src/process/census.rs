@@ -39,6 +39,7 @@ const DAEMON_CRATES: &[&str] = &[
     "plurxd-version",
     "plurx-pgs",
     "plurx-compat-plex",
+    "plurx-plex",
 ];
 
 /// Replace comments, string literals and character literals with spaces,
