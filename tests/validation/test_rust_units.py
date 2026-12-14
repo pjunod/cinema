@@ -59,7 +59,8 @@ def main_promotion_gate(**outputs):
         if line.strip() and not line.startswith("          "):
             break
         script_lines.append(line)
-    values = dict(PAPERWORK_RESULT="success", SCOPE_RESULT="success", PREFLIGHT_RESULT="success",
+    values = dict(PAPERWORK_RESULT="success", SCOPE_RESULT="success", STRUCTURE_RESULT="success",
+                  PREFLIGHT_RESULT="success",
                   WORKER_CONTROL_RESULT="success", RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
                   RUST_RESULT="skipped", WEB_RESULT="skipped", APPLE_RESULT="skipped", ANDROID_RESULT="skipped")
     values.update(outputs)
@@ -1739,8 +1740,8 @@ class MainPromotionGateTests(unittest.TestCase):
             with self.subTest(required=required):
                 self.assertNotEqual(main_promotion_gate(RUST_UNITS_REQUIRED=required).returncode, 0)
 
-    def test_scope_and_preflight_must_succeed(self):
-        for stage in ("SCOPE_RESULT", "PREFLIGHT_RESULT"):
+    def test_scope_structure_and_preflight_must_succeed(self):
+        for stage in ("SCOPE_RESULT", "STRUCTURE_RESULT", "PREFLIGHT_RESULT"):
             for result in ("skipped", "failure", "cancelled", "", None):
                 with self.subTest(stage=stage, result=result):
                     self.assertNotEqual(main_promotion_gate(**{stage: result}).returncode, 0)

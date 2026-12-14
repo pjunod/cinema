@@ -155,7 +155,7 @@ unchanged; no projected key is published as a standard crate receipt.
 
 | Trigger | What happens |
 |---|---|
-| Every ready main-bound PR | `main-fast-lane.yml` calls `rust-units.yml` after preflight; `Main promotion gate` requires its result. Drafts run none of it. |
+| Every ready main-bound PR | `main-fast-lane.yml` calls `rust-units.yml` once the structural gate passes; `Main promotion gate` requires its result. Drafts run none of it. |
 | `workflow_dispatch` of `rust-units.yml` on any branch | The same stage against `base` (default `origin/main`). Its receipts count for later PR runs. |
 | Docs-only or client-only PR | The content selector still runs: Rust tests may read those files. It builds nothing when every content key is unchanged. |
 

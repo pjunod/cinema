@@ -18,6 +18,48 @@ use crate::{
 };
 use std::{collections::BTreeSet, path::PathBuf};
 
+#[tokio::test]
+async fn sharing_source_authority_seeks_exact_catalogue_keys() {
+    let directory = tempfile::tempdir().expect("catalogue plan fixture");
+    let path = directory.path().join("source.db");
+    let store = SqliteStore::open(&path).expect("file-backed Source Store");
+    setup(&store).await;
+    let connection =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("read-only plan connection");
+    // The guard's schema witness differs between standalone and replicated
+    // authority; both shapes must seek the catalogue keys.
+    let local = SourceAuthority::Local(crate::sharing_source_sessions::LocalSourceAuthority {
+        node_id: "plan".into(),
+        boot_id: Uuid::nil(),
+        master_fingerprint: String::new(),
+        generation: String::new(),
+    });
+    for authority in [local, proof()] {
+        let mut statement = connection
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT 1 WHERE {}",
+                authority_guard(&authority, "1=1")
+            ))
+            .expect("full Source catalogue guard");
+        let plan = statement
+            .raw_query()
+            .mapped(|row| row.get::<_, String>(3))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan details")
+            .join("\n");
+        assert!(
+            plan.contains("SEARCH i USING INTEGER PRIMARY KEY (rowid=?)"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("SEARCH f USING INTEGER PRIMARY KEY (rowid=?)")
+                || plan.contains("SEARCH f USING INDEX idx_files_item (item_id=? AND rowid=?)"),
+            "{plan}"
+        );
+    }
+}
+
 async fn setup(store: &SqliteStore) -> (Uuid, CredentialKey) {
     setup_with_media_id(store, 1).await
 }
