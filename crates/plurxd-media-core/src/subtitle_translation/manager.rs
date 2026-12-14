@@ -1112,8 +1112,7 @@ pub async fn worker_pass(
                 else {
                     continue;
                 };
-                if run_admitted(state, shutdown, &authority, &candidate, &source, admission)
-                    .await?
+                if run_admitted(state, shutdown, &authority, &candidate, &source, admission).await?
                 {
                     return Ok(true);
                 }
