@@ -472,6 +472,12 @@ COVERAGE_WORKFLOW_BASES = {
     'daf73c7000869b6ae48d39721b694acdab2777488db21290007aa464b7a76f8a': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # The SQLite promotion on main's structural-gate workflow: daf73c70 plus only
+    # the promotion's VOD acceptance server build (--features cluster) and its
+    # explicit --server path.
+    '1687a6189b55cadf239c15f4750358042547ae703a94f21fdcc74742d61e441a': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     RELEASE_CARRIER_WITH_CLUSTER_RESOURCES_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
