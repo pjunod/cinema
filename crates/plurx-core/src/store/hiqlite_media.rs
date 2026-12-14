@@ -1012,16 +1012,16 @@ pub(super) fn root_removal_statements(
         (
             format!(
                 "DELETE FROM items WHERE library_id = $1 AND {GUARD} AND kind = 'season' \
-                 AND id NOT IN (SELECT parent_id FROM items \
-                                WHERE kind = 'episode' AND parent_id IS NOT NULL) {{LEASE}}"
+                 AND NOT EXISTS (SELECT 1 FROM items child \
+                                WHERE child.parent_id = items.id AND child.kind = 'episode') {{LEASE}}"
             ),
             params!(library_id),
         ),
         (
             format!(
                 "DELETE FROM items WHERE library_id = $1 AND {GUARD} AND kind = 'show' \
-                 AND id NOT IN (SELECT parent_id FROM items \
-                                WHERE kind = 'season' AND parent_id IS NOT NULL) {{LEASE}}"
+                 AND NOT EXISTS (SELECT 1 FROM items child \
+                                WHERE child.parent_id = items.id AND child.kind = 'season') {{LEASE}}"
             ),
             params!(library_id),
         ),
@@ -1292,27 +1292,7 @@ impl HiqliteAuthStore {
         limit_per_library: i64,
     ) -> Result<Vec<HomePreviewPage>, StoreError> {
         let limit_per_library = limit_per_library.clamp(1, 24);
-        let sql = format!(
-            "WITH ranked AS (
-                 SELECT id, library_id,
-                        COUNT(*) OVER (PARTITION BY library_id) AS library_total,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY library_id
-                            ORDER BY added_at DESC, id DESC
-                        ) AS preview_rank
-                   FROM items
-                  WHERE {TOP_LEVEL_ITEM_PREDICATE}
-             ), selected AS (
-                 SELECT id, library_id, library_total, preview_rank
-                   FROM ranked
-                  WHERE preview_rank <= $1
-             )
-             SELECT {}, selected.library_total
-               FROM selected
-               JOIN items i ON i.id = selected.id
-              ORDER BY selected.library_id, selected.preview_rank",
-            item_cols("i")
-        );
+        let sql = crate::store::home_preview_sql(&item_cols("i"), "$1");
         validate_sql(&sql)?;
         trace_statement("home_preview_pages", &sql);
         let rows = self
@@ -2652,27 +2632,7 @@ impl MediaStore for HiqliteAuthStore {
         limit_per_library: i64,
     ) -> Result<Vec<HomePreviewPage>, StoreError> {
         let limit_per_library = limit_per_library.clamp(1, 24);
-        let sql = format!(
-            "WITH ranked AS (
-                 SELECT id, library_id,
-                        COUNT(*) OVER (PARTITION BY library_id) AS library_total,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY library_id
-                            ORDER BY added_at DESC, id DESC
-                        ) AS preview_rank
-                   FROM items
-                  WHERE {TOP_LEVEL_ITEM_PREDICATE}
-             ), selected AS (
-                 SELECT id, library_id, library_total, preview_rank
-                   FROM ranked
-                  WHERE preview_rank <= $1
-             )
-             SELECT {}, selected.library_total
-               FROM selected
-               JOIN items i ON i.id = selected.id
-              ORDER BY selected.library_id, selected.preview_rank",
-            item_cols("i")
-        );
+        let sql = crate::store::home_preview_sql(&item_cols("i"), "$1");
         validate_sql(&sql)?;
         trace_statement("home_preview_pages", &sql);
         let rows = self
@@ -4760,16 +4720,16 @@ impl MediaStore for HiqliteAuthStore {
             (
                 "DELETE FROM items WHERE library_id = $1 \
                  AND EXISTS (SELECT 1 FROM scan_reconcile_guards WHERE library_id = $1) \
-                 AND kind = 'season' AND id NOT IN (SELECT parent_id FROM items \
-                     WHERE kind = 'episode' AND parent_id IS NOT NULL)"
+                 AND kind = 'season' AND NOT EXISTS (SELECT 1 FROM items child \
+                     WHERE child.parent_id = items.id AND child.kind = 'episode')"
                     .to_owned(),
                 params!(library_id),
             ),
             (
                 "DELETE FROM items WHERE library_id = $1 \
                  AND EXISTS (SELECT 1 FROM scan_reconcile_guards WHERE library_id = $1) \
-                 AND kind = 'show' AND id NOT IN (SELECT parent_id FROM items \
-                     WHERE kind = 'season' AND parent_id IS NOT NULL)"
+                 AND kind = 'show' AND NOT EXISTS (SELECT 1 FROM items child \
+                     WHERE child.parent_id = items.id AND child.kind = 'season')"
                     .to_owned(),
                 params!(library_id),
             ),
@@ -4975,11 +4935,11 @@ const PRUNE_EMPTY_ITEMS_SQL: [&str; 7] = [
         crate::store::offload::fileless_prunable_leaf!()
     ),
     "DELETE FROM items WHERE library_id = $1 AND kind = 'season' \
-     AND id NOT IN (SELECT parent_id FROM items \
-                    WHERE kind = 'episode' AND parent_id IS NOT NULL)",
+     AND NOT EXISTS (SELECT 1 FROM items child \
+                    WHERE child.parent_id = items.id AND child.kind = 'episode')",
     "DELETE FROM items WHERE library_id = $1 AND kind = 'show' \
-     AND id NOT IN (SELECT parent_id FROM items \
-                    WHERE kind = 'season' AND parent_id IS NOT NULL)",
+     AND NOT EXISTS (SELECT 1 FROM items child \
+                    WHERE child.parent_id = items.id AND child.kind = 'season')",
     "WITH RECURSIVE descendants(root_id, id, kind) AS ( \
          SELECT root.id, child.id, child.kind FROM items root \
          LEFT JOIN items child ON child.parent_id = root.id \

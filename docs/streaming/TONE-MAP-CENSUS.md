@@ -5,7 +5,7 @@
 §6.2) · fleet results pending · **Feeds:** Paul's ruling R2 (the house
 tone-map operator, and what a node does when its only fast graph is a driver
 curve) · **Code:** `crates/plurxd/src/pipeprobe/census.rs`,
-`crates/plurxd/src/pipeprobe/signal.rs`
+`crates/plurxd-media/src/pipeprobe/signal.rs`
 
 ## What it answers
 

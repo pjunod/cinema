@@ -57,7 +57,7 @@ finished.
    the unchanged FFmpeg command, input = the subset
 ```
 
-[`crates/plurxd/src/mkv_sparse.rs`](../../crates/plurxd/src/mkv_sparse.rs)
+[`crates/plurxd-base/src/mkv_sparse.rs`](../../crates/plurxd-base/src/mkv_sparse.rs)
 does the reading and writing;
 [`subtitles.rs`](../../crates/plurxd/src/subtitles.rs) `sparse_subtitle_input`
 wires it in. Used by: the whole-track flight (before the cluster wait), the

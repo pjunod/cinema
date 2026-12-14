@@ -78,9 +78,10 @@ Over 48 hours to 2026-12-09, 101 development checks on the compile service
 caught real errors on 57 commits at about 14 minutes each, and the requested
 lane then ran the same tests again: it failed 71% of the time, at about 3.3
 lane runs per landing. A check submitted as
-`ci-fleet compile submit --units 'crate …'` now publishes per-crate Rust unit
-receipts, and the lane's select step adopts every pass whose content key
-matches the head exactly, so only the tests no check covered run at merge.
+`ci-fleet compile submit --units 'crate …' --units-scope workspace` publishes
+per-crate Rust unit receipts. The lane's select step adopts passes whose
+content keys match the head. Omit `--units-scope workspace` to build the named
+packages and get a faster development check.
 A cancelled check publishes nothing, a command request never counts, and a
 one-byte change to a crate's inputs runs its tests again.
 [RUST-UNIT-DEV-CHECKS.md](RUST-UNIT-DEV-CHECKS.md) has the rules.

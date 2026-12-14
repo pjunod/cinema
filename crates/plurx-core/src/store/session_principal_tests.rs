@@ -17,6 +17,8 @@ fn current_database() -> Connection {
     let conn = Connection::open_in_memory().expect("open");
     SqliteStore::apply_migrations_for_test(&conn, SQLITE_SCHEMA_VERSION)
         .expect("current migrations");
+    super::encoded_output_publications::install_sqlite(&conn)
+        .expect("install encoded output publication ledger");
     conn.pragma_update(None, "foreign_keys", "ON")
         .expect("enforce deployed child foreign keys during the candidate transaction");
     conn.execute_batch(include_str!(

@@ -1337,22 +1337,13 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
     FROM classified_base
 )"#;
 
-/// Bounded, join-free projection for the frequently polled status cards.
-/// Operator requests already have a hard retained-history cap. Standalone
-/// terminal worker rows are restricted to the newest retained window while
-/// active and request-referenced jobs are always included.
-pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH request_ranked AS (
-  SELECT request.*, ROW_NUMBER() OVER (
-    PARTITION BY COALESCE(NULLIF(result_cache_key, ''), request_id), target_node_id
-    ORDER BY updated_at_ms DESC, request_id DESC) AS cache_rank
-    FROM analysis_requests request
-), summary_job_keys AS (
-  SELECT result_cache_key AS cache_key, target_node_id FROM analysis_requests
-   WHERE result_cache_key IS NOT NULL AND result_cache_key <> ''
-  UNION
+/// Compact projection for the frequently polled status cards.
+pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH summary_job_keys AS (
+  -- Active and terminal states are disjoint. Keep the global terminal cut
+  -- ahead of standalone deduplication so referenced jobs still count toward it.
   SELECT cache_key, target_node_id FROM cluster_fragment_index_jobs
    WHERE state IN ('queued', 'running')
-  UNION
+  UNION ALL
   SELECT cache_key, target_node_id FROM (
     SELECT cache_key, target_node_id, updated_at_ms FROM (
       SELECT cache_key, target_node_id, updated_at_ms FROM cluster_fragment_index_jobs
@@ -1373,27 +1364,63 @@ pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH request_ranked AS (
   SELECT job.* FROM cluster_fragment_index_jobs job
   JOIN summary_job_keys keys ON keys.cache_key = job.cache_key
    AND keys.target_node_id = job.target_node_id
-), summary_canonical AS (
-  SELECT 'request:' || request.request_id AS row_key,
-         request.file_id AS file_id,
+), summary_request_jobs AS MATERIALIZED (
+  SELECT request.request_id, request.file_id, request.target_node_id, request.component,
+         request.state AS request_state, request.last_error_code AS request_error_code,
+         request.updated_at_ms AS request_updated_at_ms,
+         job.cache_key, job.state AS job_state, job.last_error_code AS job_error_code,
+         job.updated_at_ms AS job_updated_at_ms,
+         -- A request without a job only needs its rank when the default job
+         -- timestamp (zero) would outrank its stored timestamp.
          CASE
-           WHEN request.cache_rank = 1 AND job.state = 'ready'
-             AND request.component = 'fragment_index'
-             AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_locations location
-                  WHERE location.cache_key = job.cache_key
-                    AND location.node_id = request.target_node_id)
-             THEN request.state
-           WHEN request.cache_rank = 1 THEN COALESCE(job.state, request.state)
-           ELSE request.state
-         END AS state,
-         COALESCE(request.last_error_code, '') AS request_error_code,
-         CASE WHEN request.cache_rank = 1 THEN COALESCE(job.last_error_code, '') ELSE '' END AS job_error_code,
-         CASE WHEN request.cache_rank = 1 AND COALESCE(job.updated_at_ms, 0) > request.updated_at_ms
-              THEN job.updated_at_ms ELSE request.updated_at_ms END AS updated_at_ms
-    FROM request_ranked request
-    LEFT JOIN summary_jobs job
-      ON request.cache_rank = 1 AND job.cache_key = request.result_cache_key
+           WHEN (job.cache_key IS NOT NULL OR request.updated_at_ms < 0)
+             AND NOT EXISTS (
+               SELECT 1 FROM analysis_requests newer
+                WHERE newer.result_cache_key =
+                        COALESCE(NULLIF(request.result_cache_key, ''), request.request_id)
+                  AND newer.result_cache_key <> ''
+                  AND newer.target_node_id = request.target_node_id
+                  AND (newer.updated_at_ms, newer.request_id) >
+                        (request.updated_at_ms, request.request_id)
+             )
+             -- An unlinked request's ID can also be another request's cache key.
+             AND NOT EXISTS (
+               SELECT 1 FROM analysis_requests fallback
+                WHERE fallback.request_id =
+                        COALESCE(NULLIF(request.result_cache_key, ''), request.request_id)
+                  AND NULLIF(fallback.result_cache_key, '') IS NULL
+                  AND fallback.target_node_id = request.target_node_id
+                  AND (fallback.updated_at_ms, fallback.request_id) >
+                        (request.updated_at_ms, request.request_id)
+             )
+           THEN 1 ELSE 0
+         END AS newest
+    FROM analysis_requests request
+    LEFT JOIN cluster_fragment_index_jobs job
+      ON job.cache_key = request.result_cache_key
      AND job.target_node_id = request.target_node_id
+     -- A nonempty reference can attach a job in any state or age. An empty
+     -- key can only attach if the job qualifies for the standalone window.
+     AND (request.result_cache_key <> '' OR EXISTS (
+           SELECT 1 FROM summary_job_keys candidate
+            WHERE candidate.cache_key = '' AND candidate.target_node_id = request.target_node_id
+         ))
+), summary_canonical AS (
+  SELECT 'request:' || request_id AS row_key, file_id,
+         CASE
+           WHEN newest = 1 AND job_state = 'ready' AND component = 'fragment_index'
+             AND NOT EXISTS (
+               SELECT 1 FROM cluster_fragment_index_locations location
+                WHERE location.cache_key = request.cache_key AND location.node_id = request.target_node_id
+             ) THEN request_state
+           WHEN newest = 1 THEN COALESCE(job_state, request_state)
+           ELSE request_state
+         END AS state,
+         COALESCE(request_error_code, '') AS request_error_code,
+         CASE WHEN newest = 1 THEN COALESCE(job_error_code, '') ELSE '' END AS job_error_code,
+         CASE WHEN newest = 1 AND COALESCE(job_updated_at_ms, 0) > request_updated_at_ms
+              THEN job_updated_at_ms ELSE request_updated_at_ms END AS updated_at_ms
+    FROM summary_request_jobs request
   UNION ALL
   SELECT 'job:' || job.cache_key || ':' || job.target_node_id AS row_key, job.file_id AS file_id,
          job.state AS state, '' AS request_error_code,
@@ -1419,6 +1446,34 @@ pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH request_ranked AS (
          END AS disposition
     FROM summary_canonical
 )"#;
+
+pub(super) fn analysis_status_summary_sql() -> String {
+    format!(
+        r#"{ANALYSIS_SUMMARY_CTE}, summary_totals AS (
+    SELECT COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN disposition IN ('working', 'automatic') THEN 1 ELSE 0 END), 0) AS working,
+           COALESCE(SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
+           COALESCE(SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END), 0) AS running,
+           COALESCE(SUM(CASE WHEN state = 'submitted' THEN 1 ELSE 0 END), 0) AS submitted,
+           COALESCE(SUM(CASE WHEN disposition = 'attention' THEN 1 ELSE 0 END), 0) AS attention,
+           COALESCE(SUM(CASE WHEN disposition IN ('expected', 'unsupported') THEN 1 ELSE 0 END), 0) AS expected,
+           COALESCE(SUM(CASE WHEN disposition = 'ready' THEN 1 ELSE 0 END), 0) AS ready
+      FROM summary_classified
+), latest_attention AS (
+    SELECT COALESCE(NULLIF(job_error_code, ''), request_error_code) AS error_code,
+           file_id, updated_at_ms
+      FROM summary_classified
+     WHERE disposition = 'attention'
+     ORDER BY updated_at_ms DESC, row_key LIMIT 1
+)
+SELECT summary_totals.*,
+       COALESCE(latest_attention.error_code, '') AS latest_error_code,
+       COALESCE(latest_attention.file_id, 0) AS latest_error_file_id,
+       COALESCE(latest_attention.updated_at_ms, 0) AS latest_error_updated_at_ms
+FROM summary_totals LEFT JOIN latest_attention ON TRUE"#
+    )
+}
+
 const BLOB_MAGIC: &[u8; 8] = b"PLRXIDX2";
 const BLOB_FORMAT_VERSION: u16 = 2;
 const ROW_BYTES: usize = 24;
