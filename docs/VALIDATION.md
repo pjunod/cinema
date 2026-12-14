@@ -350,16 +350,12 @@ Today that means three `ci-store` slots — `gha-lab1-general-01` on `lab1`,
 one `ci-topology` slot on `gha-lab5-general-01`.
 
 The Store shards no longer need a slot each: `store-shards.yml` builds the
-test binary once on a `ci-nonvoter-store` slot and runs its shards on the
-bounded nonvoter compile pool, which has one runner per host and none on a
-voter. With the repository variable `CI_FLEET_STORE_SHARDS` set
-to `firecracker`, each shard instead runs in a fresh one-job CI Fleet
-Firecracker VM (2 vCPU / 5 GiB, the container gets 2 CPUs and 3 GiB; two
-whole CPUs is the floor below which a three-voter startup times out) on a
-non-voter slot that the fleet's Store policy lists; the slot's budget is what
-keeps several shards on one machine from oversubscribing it.
-`make operations-check` rejects a shard selector that a voter, or two
-runners on one host, could answer. The worked example below is from when the
+test binary once on a `ci-nonvoter-store` slot and runs each shard in a fresh
+one-job CI Fleet Firecracker VM (2 vCPU / 5 GiB; the container gets 2 CPUs and
+3 GiB, and two whole CPUs is the floor below which a three-voter startup times
+out) on a non-voter slot that the fleet's Store policy lists. The slot's
+budget is what keeps several shards on one machine from oversubscribing it.
+The worked example below is from when the
 shard count was bounded by the slots.
 
 #### A runner is not a slot until the lane passes on it

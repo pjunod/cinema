@@ -4072,12 +4072,12 @@ assert.equal(context.ACT_TIMER, null);
             "github.event.inputs", shards.split("\njobs:\n", 1)[1]
         )
         # The binary is built once on the Store build carriers; the shards run
-        # on the bounded nonvoter compile pool, all selecting the same label set
+        # in one-job CI Fleet VMs, all selecting the same label
         # (a per-shard runner class is what once produced `ci-store-shard-1`, a
         # label no runner carried).
         build_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["build"]
         self.assertEqual([("ci-nonvoter-store",)], self_hosted_label_sets(build_job))
-        self.assertEqual([("ci-nonvoter-compile-amd64",)], self_hosted_label_sets(shard))
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", shard)
         self.assertIn("    needs: build\n", shard)
         self.assertIn("fail-fast: false", shard)
         # The count lives in one place and both invocations read it. The matrix
@@ -5406,8 +5406,7 @@ assert.equal(context.ACT_TIMER, null);
                     path == ".forgejo/workflows/store-shards.yml"
                     and name == "shard"
                 ):
-                    expected = ("    runs-on: ${{ fromJSON(vars.CI_FLEET_STORE_SHARDS == 'firecracker'"
-                                " && '[\"ci-fleet-plurx-store-v1\"]' || '[\"ci-nonvoter-compile-amd64\"]') }}")
+                    expected = "    runs-on: [ci-fleet-plurx-store-v1]"
                 elif (
                     path == ".forgejo/workflows/store-shards.yml"
                     and name in {"build", "lineage"}
@@ -5616,36 +5615,21 @@ assert.equal(context.ACT_TIMER, null);
                 if profile:
                     seen_ephemeral.add((path, name))
                     main_only = "github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main'"
-                    routed = profile.get("trust") == "same_repository" and "switch_variable" in profile
-                    if routed:
-                        # A pull-request job CI Fleet may run, trusted as the persistent
-                        # runners trust this repository's own branches. Its switch routes it
-                        # to the ephemeral label; otherwise it keeps a rostered route, which
-                        # the satisfiability check below holds like any other selector.
-                        self.assertNotIn("commit_variable", profile)
-                        declarations = re.findall(r"(?m)^ +runs-on: (.+)$", block)
-                        self.assertEqual(len(declarations), 1)
-                        switched = runner_fleet_module.EPHEMERAL_SWITCH_RUNS_ON.fullmatch(
-                            "    runs-on: " + declarations[0])
-                        self.assertIsNotNone(switched, f"{path}:{name} is not switch-routed")
-                        self.assertEqual(switched.groups()[:3], (profile["switch_variable"],
-                                                                 profile["switch_value"], profile["label"]))
-                        fallback = tuple(json.loads(switched.group(4)))
-                        # Not a subtest: with the switch off this is the job's only route.
-                        self.assertTrue([runner for runner, carried in runners if set(fallback) <= carried],
-                                        f"{path}:{name} falls back to {list(fallback)}, which no runner carries")
-                        ephemeral_declarations.append(declarations[0])
-                    else:
-                        declaration = f"[{profile['label']}]"
-                        self.assertEqual(re.findall(r"(?m)^ +runs-on: (.+)$", block),
-                                         [declaration])
-                        ephemeral_declarations.append(declaration)
-                    if routed:
+                    declaration = f"[{profile['label']}]"
+                    self.assertEqual(re.findall(r"(?m)^ +runs-on: (.+)$", block),
+                                     [declaration])
+                    ephemeral_declarations.append(declaration)
+                    # A reusable workflow trusted as this repository's own branches runs
+                    # for pull requests through its callers; it needs no switch or pin.
+                    pull_request_job = (profile.get("trust") == "same_repository"
+                                        and re.search(r"(?m)^  workflow_call:", workflow) is not None)
+                    if pull_request_job:
+                        self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
                         # Its runs come from pull requests and their callers, never from
                         # a target-branch trigger that would run a fork's code as ours.
-                        # A reusable workflow runs under its callers' triggers, so check those too.
                         callers = [other for other in all_workflow_paths()
                                    if re.search(r"(?m)^ +uses: \./" + re.escape(path) + r"\s*$", other.read_text())]
+                        self.assertTrue(callers, f"{path} has no caller")
                         for text in [workflow, *(other.read_text() for other in callers)]:
                             self.assertNotRegex(text, r"(?m)^  pull_request_target:")
                     elif profile.get("trust") == "same_repository":
@@ -5810,35 +5794,14 @@ assert.equal(context.ACT_TIMER, null);
                     f"{label} is assigned to a production plurx voter",
                 )
 
-        # Store shards run replicated hiqlite clusters: every runner that can
-        # take one must be off the production voters, and no host may have two
-        # such runners, or two shards could share a loaded host.
+        # Store shards run replicated hiqlite clusters, so no persistent runner may take
+        # one: they ask only for CI Fleet's ephemeral label, whose policy lists non-voter
+        # slots whose budgets keep co-located shards from oversubscribing a host.
         store_shard_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["shard"]
-        (selector,) = self_hosted_label_sets(store_shard_job)
-        carriers = [r for r in runners if set(selector) <= set(r["labels"])]
-        self.assertTrue(carriers)
-        self.assertEqual([], sorted({r["host"] for r in carriers} & voters),
-                         "a Store shard can land on a production voter")
-        hosts = [r["host"] for r in carriers]
-        self.assertEqual(len(hosts), len(set(hosts)), "two Store shard carriers share a host")
-
-    def test_only_a_declared_ephemeral_job_routes_by_a_switch(self):
-        # A switch routes a job to CI Fleet's ephemeral label. Only the job the
-        # roster declares may do so, with its own variable, value and label:
-        # anything else would take a label no trust rule covers.
-        declared = {(profile["workflow"], profile["job"]): (
-            profile["switch_variable"], profile["switch_value"], profile["label"])
-            for profile in runner_fleet().get("ephemeral_jobs", []) if "switch_variable" in profile}
-        found = set()
-        for path in all_workflow_paths():
-            relative = path.relative_to(ROOT).as_posix()
-            for name, block in workflow_job_blocks(relative).items():
-                for switched in runner_fleet_module.EPHEMERAL_SWITCH_RUNS_ON.finditer(block):
-                    with self.subTest(job=f"{relative}:{name}"):
-                        self.assertIn((relative, name), declared, "an undeclared job routes by a switch")
-                        self.assertEqual(declared[(relative, name)], switched.groups()[:3])
-                        found.add((relative, name))
-        self.assertIn((".forgejo/workflows/store-shards.yml", "shard"), found)
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", store_shard_job)
+        self.assertFalse([r["name"] for r in runners if "ci-fleet-plurx-store-v1" in r["labels"]])
+        self.assertIn("ci-fleet-plurx-store-v1",
+                      {profile["label"] for profile in fleet.get("ephemeral_jobs", [])})
 
     def test_root_job_containers_restore_persistent_workspace_ownership(self):
         # A CI Fleet job's VM is fresh, but its Cargo cache disk is not.
@@ -5924,8 +5887,7 @@ assert.equal(context.ACT_TIMER, null);
                 return [tuple(part.strip().strip("\"'") for part in value[1:-1].split(","))]
             if (value == "${{ fromJSON(matrix.runs_on) }}"
                     or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)
-                    or runner_fleet_module.ARCHIVE_RUNS_ON.fullmatch("    runs-on: " + value)
-                    or runner_fleet_module.EPHEMERAL_SWITCH_RUNS_ON.fullmatch("    runs-on: " + value)):
+                    or runner_fleet_module.ARCHIVE_RUNS_ON.fullmatch("    runs-on: " + value)):
                 found = runner_fleet_module.workflow_label_sets(block)
             elif value == "${{ matrix.runner }}":
                 found = [(name,) for name in re.findall(r"(?m)^ +runner: (\S+)$", block)]
