@@ -110,6 +110,11 @@ struct Members {
     // An incomplete launch may lack the actual child/job identity. Successful
     // observations of other roots must never conceal that acquisition window.
     uncertain_launch: bool,
+    // Refused-root cleanup has run to completion on a native root retained
+    // after clone: killed, waited, and its job and profile close attempted.
+    // Only ever yields a fail-closed hold, never close or refund authority.
+    #[cfg(target_os = "linux")]
+    refused_root_reaped: bool,
     // Set BEFORE any arbitrary factory can receive pipes (including a panic
     // before task registration), or copied source bytes escape. Never cleared.
     unaudited_handoff: bool,
@@ -286,6 +291,8 @@ impl ResourceReservation {
             members: Mutex::new(Members {
                 acquired: false,
                 uncertain_launch: false,
+                #[cfg(target_os = "linux")]
+                refused_root_reaped: false,
                 unaudited_handoff: false,
                 receipt_issued: false,
                 finite_process_closed: false,
