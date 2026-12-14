@@ -2861,3 +2861,39 @@ to = "crates/plurxd-http/src/transcoder_optimization/fixtures/prepare.sh"
 [[moves]]
 from = "crates/plurxd/src/vod/marker_dispatch.rs"
 to = "crates/plurxd-media-core/src/vod/marker_dispatch.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copy_ride_along.rs"
+to = "crates/plurxd-media-core/src/copy_ride_along.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copy_ride_along/tests.rs"
+to = "crates/plurxd-media-core/src/copy_ride_along/tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/local.rs"
+to = "crates/plurxd-media-core/src/copyrange/local.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/local_tests.rs"
+to = "crates/plurxd-media-core/src/copyrange/local_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/copyrange/storage_tests.rs"
+to = "crates/plurxd-media-core/src/copyrange/storage_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/fragindex/copy_ride_tests.rs"
+to = "crates/plurxd-media-core/src/fragindex/copy_ride_tests.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/manager/local_range_start.rs"
+to = "crates/plurxd-media-core/src/transcode/manager/local_range_start.rs"
+
+[[moves]]
+from = "crates/plurxd/src/vod/indexed_generation.rs"
+to = "crates/plurxd-media-core/src/vod/indexed_generation_tests.rs"
+
+[[moves]]
+from = "crates/plurxd-media-core/src/vod/indexed_generation.rs"
+to = "crates/plurxd-media-core/src/vod/indexed_generation_tests.rs"
