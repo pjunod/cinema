@@ -26,14 +26,21 @@ export GIT_AUTHOR_DATE="@$epoch +0000" GIT_COMMITTER_DATE="@$epoch +0000"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 
 [ -f "$dir/series" ] || fail "$dir/series is missing"
-mapfile -t listed < <(sed -e 's/#.*//' -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//' -e '/^$/d' "$dir/series")
-for name in "${listed[@]}"; do
+# Portable to bash 3.2 (macOS): no mapfile, and an empty array is expanded
+# as ${listed[@]+"${listed[@]}"} because 3.2 calls "${listed[@]}" unbound
+# under set -u when it has no elements.
+listed=()
+while IFS= read -r name; do
+  listed+=("$name")
+done < <(sed -e 's/#.*//' -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//' -e '/^$/d' "$dir/series")
+for name in ${listed[@]+"${listed[@]}"}; do
   case $name in */*|*[[:space:]]*) fail "series entry '$name' is not a plain file name" ;; *.patch) ;; *) fail "series entry '$name' is not a .patch" ;; esac
 done
-duplicates=$(printf '%s\n' "${listed[@]}" | sed '/^$/d' | LC_ALL=C sort | uniq -d)
+duplicates=$(printf '%s\n' ${listed[@]+"${listed[@]}"} | sed '/^$/d' | LC_ALL=C sort | uniq -d)
 [ -z "$duplicates" ] || fail "series lists twice: $duplicates"
-want=$(printf '%s\n' "${listed[@]}" | sed '/^$/d' | LC_ALL=C sort)
-have=$(find "$dir" -maxdepth 1 -type f -name '*.patch' -printf '%f\n' | LC_ALL=C sort)
+want=$(printf '%s\n' ${listed[@]+"${listed[@]}"} | sed '/^$/d' | LC_ALL=C sort)
+have=$(find "$dir" -maxdepth 1 -type f -name '*.patch' \
+  -exec sh -c 'for path; do printf "%s\n" "${path##*/}"; done' sh {} + | LC_ALL=C sort)
 if [ "$want" != "$have" ]; then
   echo "apply-series: $dir/series and the directory disagree" >&2
   diff <(echo "$want") <(echo "$have") | sed -n 's/^< /  listed, missing: /p; s/^> /  present, unlisted: /p' >&2
@@ -44,7 +51,7 @@ git -C "$tree" init -q
 git -C "$tree" add -A
 git -C "$tree" commit -q -m "upstream $version"
 git -C "$tree" tag -a -m "plurx-player private build of $version" "v$version-plurx"
-for name in "${listed[@]}"; do
+for name in ${listed[@]+"${listed[@]}"}; do
   patch=$dir/$name
   if head -n1 "$patch" | grep -q '^From '; then
     git -C "$tree" am -q "$patch" || fail "$name does not apply exactly"
