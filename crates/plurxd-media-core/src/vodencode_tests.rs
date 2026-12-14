@@ -1701,14 +1701,12 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             through_tick: 0,
         }),
     };
-    // Preparing either window runs FFmpeg on the test worker.
-    let media_prepare_budget = Duration::from_secs(30);
     let prepared = serve
         .quality_schedule_before(
             &parent,
             &owner_node,
             &schedule,
-            Instant::now() + media_prepare_budget,
+            Instant::now() + Duration::from_secs(12),
         )
         .await
         .expect("owner prepares actual family");
@@ -1776,7 +1774,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             &parent,
             &owner_node,
             &window,
-            Instant::now() + media_prepare_budget,
+            Instant::now() + Duration::from_secs(12),
         )
         .await
         .expect("next append window");
