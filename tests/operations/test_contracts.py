@@ -5643,7 +5643,11 @@ assert.equal(context.ACT_TIMER, null);
                     if routed:
                         # Its runs come from pull requests and their callers, never from
                         # a target-branch trigger that would run a fork's code as ours.
-                        self.assertNotRegex(workflow, r"(?m)^  pull_request_target:")
+                        # A reusable workflow runs under its callers' triggers, so check those too.
+                        callers = [other for other in all_workflow_paths()
+                                   if re.search(r"(?m)^ +uses: \./" + re.escape(path) + r"\s*$", other.read_text())]
+                        for text in [workflow, *(other.read_text() for other in callers)]:
+                            self.assertNotRegex(text, r"(?m)^  pull_request_target:")
                     elif profile.get("trust") == "same_repository":
                         # Trusted as this repository's own branches are: a dispatch on
                         # main that takes inputs, with no content pin or switch.
