@@ -484,7 +484,7 @@ fn a_local_range_owner_is_only_a_live_named_local_playback() {
     assert!(LocalPlaybackOwner::of(&shared).is_err());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 mod engine {
     //! A local owner on the real engine: the head census and the primary
     //! triple-output child both run as a local playback's generations, and

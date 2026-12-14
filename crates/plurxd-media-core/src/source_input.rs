@@ -671,9 +671,26 @@ impl SourceInput {
         )
         .await
     }
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) async fn qualification_fixture(bytes: &[u8]) -> (Self, std::fs::File) {
-        let (input, file, _) = tests::input(bytes, SOURCE_HTTP_CHUNK, None).await;
+    /// A held background Input over `bytes`, for tests in this crate and in
+    /// the crates that use its `test-support` feature.
+    #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+    pub async fn qualification_fixture(bytes: &[u8]) -> (Self, std::fs::File) {
+        use std::io::Write;
+        struct Unlimited;
+        #[async_trait::async_trait]
+        impl SourceBudget for Unlimited {
+            async fn allowance(&self, max: usize) -> Result<usize, String> {
+                Ok(max)
+            }
+        }
+        let mut file = tempfile::tempfile().expect("source file");
+        file.write_all(bytes).expect("source bytes");
+        file.sync_all().expect("source sync");
+        let source = SourceFence::clone_current_held(&file).expect("held source");
+        let input =
+            Self::open_background_held(source, "application/octet-stream", Arc::new(Unlimited))
+                .await
+                .expect("input bridge");
         (input, file)
     }
     pub async fn open_background_held(
