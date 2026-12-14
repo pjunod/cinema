@@ -309,6 +309,11 @@ pub struct DecisionResponse {
     pub play_url: String,
     /// What to actually do about the verdict — see [`DeliveryPlan`].
     pub delivery: DeliveryPlan,
+    /// What the server sends, present only when [`DeliveryPlan::Direct`]
+    /// sends the original file unchanged. A remux or transcode is described
+    /// by its session's status, because no session exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_stream: Option<plurx_core::playback::sent_stream::SentStream>,
     /// Source video/container facts for the stats overlay.
     pub source: SourceSummary,
     /// Selectable audio tracks (for the player's audio-language menu).

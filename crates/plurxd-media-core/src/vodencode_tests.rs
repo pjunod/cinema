@@ -750,6 +750,288 @@ async fn playback_info_stream_format_copy_does_not_relabel_source_hdr_as_output(
     assert!(json["tone_map_peak_nits"].is_null());
 }
 
+/// The shared sent-stream description (playback info §6 item 9) is keyed to
+/// the session and rendition, reports an encode's plan as planned values, and
+/// states a copy without repeating the source's size or range.
+#[tokio::test]
+async fn sent_stream_is_keyed_to_the_session_and_never_relabels_source_values() {
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let (file, encoding) = encoded_fixture(base.path()).await;
+    let mut encoded = synthetic_rendition(base.path()).await;
+    let live = Arc::get_mut(&mut encoded).expect("unshared rendition");
+    live.recipe.file = file;
+    live.recipe.encoding = Some(Arc::clone(&encoding));
+    insert_control_session(&serve, "sent-encode", encoded.clone(), Instant::now()).await;
+    let json = serde_json::to_value(serve.status("sent-encode").await.expect("status"))
+        .expect("status JSON");
+    let sent = &json["sent_stream"];
+    assert_eq!(
+        sent["session"],
+        serde_json::json!({"kind": "hls", "id": "sent-encode"})
+    );
+    assert_eq!(sent["rendition"], encoded.key);
+    assert_eq!(
+        sent["packaging"],
+        serde_json::json!({"value": "hls", "basis": "planned"})
+    );
+    assert_eq!(
+        sent["container"],
+        serde_json::json!({"value": "fmp4", "basis": "planned"})
+    );
+    let planned = |value: serde_json::Value| serde_json::json!({"value": value, "basis": "planned"});
+    assert_eq!(sent["video"]["action"], planned("encode".into()));
+    assert_eq!(sent["video"]["codec"], planned("h264".into()));
+    assert_eq!(sent["video"]["width"], planned(256.into()));
+    assert_eq!(sent["video"]["height"], planned(144.into()));
+    assert_eq!(sent["video"]["dynamic_range"], planned("sdr".into()));
+    assert_eq!(
+        sent["video"]["frame_rate"]["value"],
+        serde_json::json!({
+            "numerator": encoding.grid.numerator,
+            "denominator": encoding.grid.denominator,
+        })
+    );
+
+    // A Dolby Vision Profile 7 copy, once stripped for a client without
+    // Dolby Vision and once converted to 8.1 for one that takes only 8.
+    for (session, video, expected) in [
+        (
+            "sent-copy-strip",
+            plurx_core::transcode::CopyVideoOptions::new(true, false),
+            serde_json::json!({
+                "action": planned("copy".into()),
+                "dynamic_range": planned("hdr10".into()),
+            }),
+        ),
+        (
+            "sent-copy-convert",
+            plurx_core::transcode::CopyVideoOptions::new(true, true)
+                .with_dolby_vision_conversion(true),
+            serde_json::json!({
+                "action": planned("copy".into()),
+                "dynamic_range": planned("dolby_vision".into()),
+                "dolby_vision_profile": planned(8.into()),
+            }),
+        ),
+    ] {
+        let mut copied = synthetic_rendition(&base.path().join(session)).await;
+        let live = Arc::get_mut(&mut copied).expect("unshared rendition");
+        live.recipe.file.video_codec = Some("hevc".into());
+        live.recipe.file.width = Some(3840);
+        live.recipe.file.height = Some(2160);
+        live.recipe.file.hdr = Some("dolby_vision".into());
+        live.recipe.file.dolby_vision.profile = Some(7);
+        live.recipe.video = video;
+        insert_control_session(&serve, session, copied, Instant::now()).await;
+        let json = serde_json::to_value(serve.status(session).await.expect("status"))
+            .expect("status JSON");
+        assert_eq!(
+            json["sent_stream"]["session"],
+            serde_json::json!({"kind": "hls", "id": session})
+        );
+        // The copy's signalling is planned; the source's size, codec and
+        // profile 7 are not output values, so no key carries them.
+        assert_eq!(json["sent_stream"]["video"], expected, "{session}");
+    }
+}
+
+/// Two source tracks, French then English, on the file every fixture here
+/// carries.
+fn two_language_file(file: &mut plurx_core::domain::MediaFile) {
+    file.audio_streams = vec![
+        plurx_core::domain::AudioStream {
+            index: 0,
+            codec: "ac3".into(),
+            channels: Some(6),
+            language: Some("fre".into()),
+            ..Default::default()
+        },
+        plurx_core::domain::AudioStream {
+            index: 1,
+            codec: "ac3".into(),
+            channels: Some(6),
+            language: Some("eng".into()),
+            ..Default::default()
+        },
+    ];
+}
+
+#[tokio::test]
+async fn sent_stream_reports_the_soundtrack_a_muxed_rendition_plans() {
+    use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let planned = |value: serde_json::Value| serde_json::json!({"value": value, "basis": "planned"});
+    let typed = |action| AudioDelivery {
+        action,
+        downmix: None,
+        reason: "test".into(),
+        source_index: None,
+    };
+    for (session, aac, delivery, expected) in [
+        (
+            "audio-typed-encode",
+            true,
+            Some(typed(AudioAction::Encode {
+                codec: "aac".into(),
+                channels: 6,
+                layout: None,
+                bitrate_kbps: 384,
+                sample_rate: 48_000,
+            })),
+            serde_json::json!({
+                "action": planned("encode".into()),
+                "source_index": planned(1.into()),
+                "codec": planned("aac".into()),
+                "channels": planned(6.into()),
+                "bitrate_bps": planned(384_000.into()),
+                "language": planned("eng".into()),
+            }),
+        ),
+        (
+            "audio-typed-copy",
+            false,
+            Some(typed(AudioAction::Copy {
+                codec: "ac3".into(),
+                channels: 6,
+            })),
+            serde_json::json!({
+                "action": planned("copy".into()),
+                "source_index": planned(1.into()),
+                "language": planned("eng".into()),
+            }),
+        ),
+        (
+            // The legacy flag says AAC and nothing about its format.
+            "audio-legacy-aac",
+            true,
+            None,
+            serde_json::json!({
+                "action": planned("encode".into()),
+                "source_index": planned(1.into()),
+                "codec": planned("aac".into()),
+                "language": planned("eng".into()),
+            }),
+        ),
+        (
+            "audio-legacy-copy",
+            false,
+            None,
+            serde_json::json!({
+                "action": planned("copy".into()),
+                "source_index": planned(1.into()),
+                "language": planned("eng".into()),
+            }),
+        ),
+    ] {
+        let mut rendition = synthetic_rendition(&base.path().join(session)).await;
+        let live = Arc::get_mut(&mut rendition).expect("unshared rendition");
+        two_language_file(&mut live.recipe.file);
+        live.recipe.audio_index = Some(1);
+        live.recipe.aac = aac;
+        live.recipe.audio_delivery = delivery;
+        insert_control_session(&serve, session, rendition, Instant::now()).await;
+        let json = serde_json::to_value(serve.status(session).await.expect("status"))
+            .expect("status JSON");
+        assert_eq!(json["sent_stream"]["audio"], expected, "{session}");
+    }
+}
+
+#[tokio::test]
+async fn sent_stream_names_the_split_default_soundtrack_from_its_own_recipe() {
+    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let planned = |value: serde_json::Value| serde_json::json!({"value": value, "basis": "planned"});
+    let (_, mut encoded) = encoded_fixture(base.path()).await;
+    let aac = Arc::get_mut(&mut encoded).expect("fresh soundtrack recipe");
+    aac.shared_audio = plurx_core::transcode::VodSharedAudioRecipe::from_plan(&aac.plan);
+    let shared = aac.shared_audio.clone().expect("AAC soundtrack recipe");
+    let mut copied = aac.clone_with_admissions_for_test(aac.admissions.clone()).await;
+    Arc::get_mut(&mut copied)
+        .expect("fresh copy recipe")
+        .shared_audio
+        .as_mut()
+        .expect("soundtrack")
+        .select_source_copy(
+            plurx_core::transcode::VodSourceAudio::new("ac3", 6, 0, vec![([0; 32], 1536)])
+                .expect("source copy proof"),
+        )
+        .then_some(())
+        .expect("copy selected");
+
+    // A split copy: one soundtrack per source stream, attached in rendition
+    // order (English sorts first here), under the shared video.
+    let child = |name: &str, index: i64, encoding: &Arc<crate::vodencode::Encoding>| {
+        let path = base.path().join(name);
+        let encoding = Arc::clone(encoding);
+        async move {
+            let mut rendition = synthetic_rendition(&path).await;
+            let live = Arc::get_mut(&mut rendition).expect("unshared soundtrack");
+            two_language_file(&mut live.recipe.file);
+            live.recipe.audio_index = Some(index);
+            live.recipe.encoding = Some(encoding);
+            rendition
+        }
+    };
+    let english = child("soundtrack-eng", 1, &encoded).await;
+    let french = child("soundtrack-fre", 0, &copied).await;
+    for (session, requested, expected) in [
+        (
+            // Nothing requested: the master's default is the first soundtrack.
+            "split-default",
+            None,
+            serde_json::json!({
+                "action": planned("encode".into()),
+                "source_index": planned(1.into()),
+                "codec": planned("aac".into()),
+                "channels": planned(shared.audio_channels().into()),
+                "bitrate_bps": planned((u64::from(shared.audio_bitrate_kbps()) * 1000).into()),
+                "language": planned("eng".into()),
+            }),
+        ),
+        (
+            // French requested: its soundtrack is a prepared source copy, so
+            // the provisional AAC plan is not what it sends.
+            "split-requested",
+            Some(0),
+            serde_json::json!({
+                "action": planned("copy".into()),
+                "source_index": planned(0.into()),
+                "language": planned("fre".into()),
+            }),
+        ),
+    ] {
+        let mut video = synthetic_rendition(&base.path().join(session)).await;
+        let live = Arc::get_mut(&mut video).expect("unshared video");
+        two_language_file(&mut live.recipe.file);
+        live.recipe.audio_excluded = true;
+        insert_control_session(&serve, session, video, Instant::now()).await;
+        {
+            let mut sessions = serve.shared.sessions.lock().await;
+            let parent = sessions.get_mut(session).expect("parent fixture");
+            parent.requested_audio_index = requested;
+            for soundtrack in [&english, &french] {
+                parent.children.push(ParentMediaReader {
+                    versioned_family: true,
+                    companion_bootstrap: false,
+                    controlled: false,
+                    candidate_id: None,
+                    reader_id: uuid::Uuid::new_v4().to_string(),
+                    rendition: Arc::clone(soundtrack),
+                    _reservation: None,
+                });
+            }
+        }
+        let json = serde_json::to_value(serve.status(session).await.expect("status"))
+            .expect("status JSON");
+        assert_eq!(json["sent_stream"]["audio"], expected, "{session}");
+        // The shared video sends no soundtrack of its own.
+        assert_eq!(json["sent_stream"]["video"]["action"], planned("copy".into()));
+    }
+}
+
 async fn fetched_bytes(serve: &Arc<VodServe>, session: &str, name: &str) -> Vec<u8> {
     let mut ready = fetch(serve, session, name).await;
     let read = ready

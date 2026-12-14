@@ -3984,11 +3984,19 @@ async fn control_local_with_observation(
                 .expect("service node ID clone exceeded original source capacity");
         }
         let services = Arc::new(services);
+        // Settlement never serializes this copy, so it drops the rolling
+        // `sent_stream` before the context reservation below measures it.
         let preparation_status = state
             .transcode
             .hls_session_status_publication(&route.session_id)
             .await
-            .and_then(|publication| publication.result.ok());
+            .and_then(|publication| publication.result.ok())
+            .map(|mut status| {
+                if let crate::transcode::HlsSessionInfo::Live(live) = &mut status {
+                    live.sent_stream = None;
+                }
+                status
+            });
         // A missing ledger can mean maintenance already removed an Aborting
         // successor. Acknowledgements still need an owned executor to settle the
         // exact actor slot. Unknown reads must also reach frozen actor replay.

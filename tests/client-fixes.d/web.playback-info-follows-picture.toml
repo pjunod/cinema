@@ -1,0 +1,12 @@
+# The Live TV panel stayed outside the fullscreen picture, the side sheet
+# covered the fault notice, and the arrows went to the panel whenever it was
+# open. The same commit fixes the strip, stored mode, Copy report, scroll and
+# Marquee badge; their tests are named in its Regression-Test lines (one
+# anchor row per commit).
+[[fixes]]
+id = "web.playback-info-follows-picture"
+commits = ["2fc4e5e2a6522da2f25bdc3fa64f3d24725e535c"]
+source = "crates/plurxd/src/web/pages/live-tv.js"
+source_anchor = "function liveTvStatsMount(){"
+test = "tests/web/playback-info-panel.browser.cjs"
+test_anchor = "Live TV: the open panel follows the picture into fullscreen and back to the page"
