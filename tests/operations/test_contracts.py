@@ -1773,9 +1773,14 @@ assert.equal(context.ACT_TIMER, null);
             "            build-toolchain=docker-image://${{ steps.binary-build.outputs.toolchain_image }}\n",
             compile_step,
         )
+        derive = ci_package_steps["Derive the binary-only Bookworm build"]
+        # Assigned, not expanded inside `echo`: a refused pin fails this step
+        # with the script's message, not the next one on an empty reference.
+        self.assertIn("          set -euo pipefail\n", derive)
         self.assertIn(
-            'echo "toolchain_image=$(scripts/rust-toolchain-image reference "$REGISTRY")" >> "$GITHUB_OUTPUT"',
-            ci_package_steps["Derive the binary-only Bookworm build"],
+            '          toolchain_image="$(scripts/rust-toolchain-image reference "$REGISTRY")"\n'
+            '          echo "toolchain_image=$toolchain_image" >> "$GITHUB_OUTPUT"\n',
+            derive,
         )
         self.assertNotRegex(ci_package, r"plurx-rust-toolchain@sha256:")
         names = list(ci_package_steps)

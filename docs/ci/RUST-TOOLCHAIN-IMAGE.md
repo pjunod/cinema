@@ -64,7 +64,8 @@ against 0.8 s in the passes.
    hash, and pushes one index to `noirr/plurx-rust-toolchain` in the fleet
    registry. `Dockerfile` records the index digest and the recipe hash in two
    comment lines above the stage.
-3. **CI substitutes the image for the stage.** The compile step passes
+3. **`package and smoke` substitutes the image for the stage.** Its compile
+   step passes
    `build-contexts: build-toolchain=docker-image://<registry>/noirr/plurx-rust-toolchain@sha256:…`.
    BuildKit replaces a stage with a named context of the same name, so the
    stage's `RUN rustup toolchain install` is not executed and the base is
@@ -74,9 +75,12 @@ against 0.8 s in the passes.
 4. **A stale pin fails before the compile.** The recipe hash covers the
    stage's instructions and `rust-toolchain.toml`.
    `scripts/rust-toolchain-image check` (run by `tests/operations`) fails
-   when the recorded hash is not this tree's. The job then reads the pulled
-   image's label with `require-published` and refuses an image built from
-   another recipe. The `build` stage sets `RUSTUP_AUTO_INSTALL=0` and checks
+   when the recorded hash is not this tree's, and `pin` records only the
+   hash a publish run printed, when it is this tree's. That contract reads
+   the two comment lines, not the registry. What ties the digest to the
+   recipe is the job: it reads the pulled image's label with
+   `require-published` and refuses an image built from another recipe. The
+   `build` stage sets `RUSTUP_AUTO_INSTALL=0` and checks
    `rustc --version` against `rust-toolchain.toml` first, so a wrong
    toolchain stops the build instead of starting a download.
 
@@ -92,26 +96,32 @@ Change `rust-toolchain.toml` or the `build-toolchain` stage, commit and push
 the branch, then:
 
 ```sh
-scripts/rust-toolchain-image publish          # dispatches rust-toolchain-image.yml on this branch, waits, prints the digest
-scripts/rust-toolchain-image pin sha256:<it>  # records the digest and this tree's recipe hash in Dockerfile
+scripts/rust-toolchain-image publish                   # dispatches rust-toolchain-image.yml on this branch, waits, prints the digest and the pin command
+scripts/rust-toolchain-image pin sha256:<it> <recipe>  # records the digest and the recipe it was published for; refused unless that is this tree's
 git commit -am 'ci(package): pin the toolchain image built from <change>'
 ```
 
 `publish` needs the git-ignored `scripts/ci-failures.fleet.json` (forge URL,
-repository and token file; copy `scripts/ci-failures.fleet.example.json`), or
-`FORGEJO_TOKEN` in the environment. The workflow's `probe` jobs then run the
+repository and token file; copy `scripts/ci-failures.fleet.example.json`).
+`FORGEJO_TOKEN` in the environment stands in for the token file only. The
+workflow's `probe` jobs then run the
 consumer's checks against the registry's copy on both architectures: the
 recipe label, and the head of the real `Dockerfile.binaries` built with
 `--network none` against the published index. Pin only a digest whose probes
-passed. Each publication has its own tags, so a pinned digest never loses the
-tags that keep it from registry cleanup.
+passed. Every attempt of a publish run pushes its manifests and its index
+under tags that name the attempt and are never written again, so a re-run or
+a later publication does not take a pinned digest's tags away.
 
 The arm64 leg of `build` is the one place the compiler is still downloaded on
 that guest. It runs once per toolchain change, outside every qualification
 run. If it fails on the download, dispatch it again.
 
-To roll back, `pin` the previous digest from git history together with the
-recipe it was built from.
+To roll back, revert the change to the stage or `rust-toolchain.toml` and
+`pin` the previous digest with the recipe recorded beside it in git history.
+
+The release publisher (`publish-release.yml`) derives the same
+`Dockerfile.binaries` and passes no build context, so a release still runs
+the stage and downloads the compiler.
 
 ## The Apple-silicon concurrency group
 

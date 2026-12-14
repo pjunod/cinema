@@ -52,10 +52,13 @@ jobs:
         run: |
           set -euo pipefail
           input="$(scripts/rust-toolchain-image input)"
-          # One tag per publication and architecture: a pinned index must
-          # never lose the tags that keep its manifests from registry cleanup
-          # when a later publication lands.
-          tag="$REGISTRY/noirr/plurx-rust-toolchain:input-${input:0:16}-run$GITHUB_RUN_ID-$ARCH"
+          # Two tags. The first names this attempt and is never written
+          # again, so a manifest an index refers to keeps a tag through a
+          # re-run or a later publication and stays out of registry cleanup.
+          # The second is where the index job finds this run's latest build
+          # of the architecture, whichever attempt produced it.
+          run="$REGISTRY/noirr/plurx-rust-toolchain:input-${input:0:16}-run$GITHUB_RUN_ID"
+          kept="$run-attempt$GITHUB_RUN_ATTEMPT-$ARCH"
           # The stage copies one file, so that file is the whole context.
           context="$RUNNER_TEMP/rust-toolchain-context-$GITHUB_RUN_ID"
           mkdir -p "$context"
@@ -66,7 +69,7 @@ jobs:
           docker buildx build --file Dockerfile --target build-toolchain \
             --platform "linux/$ARCH" --provenance=false --sbom=false \
             --label "tv.plurx.rust-toolchain-input=$input" \
-            --tag "$tag" --push "$context"
+            --tag "$kept" --tag "$run-$ARCH" --push "$context"
 
   index:
     if: github.server_url != 'https://github.com'
@@ -98,8 +101,18 @@ jobs:
           set -euo pipefail
           input="$(scripts/rust-toolchain-image input)"
           repository="$REGISTRY/noirr/plurx-rust-toolchain"
-          tag="$repository:input-${input:0:16}-run$GITHUB_RUN_ID"
-          docker buildx imagetools create --tag "$tag" "$tag-amd64" "$tag-arm64"
+          run="$repository:input-${input:0:16}-run$GITHUB_RUN_ID"
+          # By digest, from each architecture's latest build in this run, under
+          # a tag of this attempt: a re-run never moves a published index.
+          sources=()
+          for arch in amd64 arm64; do
+            built=$(docker buildx imagetools inspect "$run-$arch" \
+              | sed -n 's/^Digest:[[:space:]]*//p' | head -1)
+            test -n "$built"
+            sources+=("$repository@$built")
+          done
+          tag="$run-attempt$GITHUB_RUN_ATTEMPT"
+          docker buildx imagetools create --tag "$tag" "${sources[@]}"
           digest=$(docker buildx imagetools inspect "$tag" \
             | sed -n 's/^Digest:[[:space:]]*//p' | head -1)
           test -n "$digest"
@@ -111,7 +124,7 @@ jobs:
           {
             echo "### rust toolchain image"
             echo "recipe \`$input\`, published \`$repository@$digest\`"
-            echo "pin it: \`scripts/rust-toolchain-image pin $digest\`"
+            echo "pin it: \`scripts/rust-toolchain-image pin $digest $input\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # The proof a pin rests on. ci.yml's `package and smoke` is the consumer and

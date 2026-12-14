@@ -11,20 +11,22 @@ ARG PLURX_MEDIA_RUNTIME_REPOSITORY=ghcr.io/pjunod/cinema-media-runtime
 # that digest beside the current upstream one and the weekly Rust dependency
 # audit runs it.
 #
-# CI does not execute this stage. `package and smoke` passes the published
-# copy as the named build context `build-toolchain`, which BuildKit
+# Full CI's `package and smoke` does not execute this stage. It passes the
+# published copy as the named build context `build-toolchain`, which BuildKit
 # substitutes for the stage, so that build downloads no compiler and pulls no
 # base from docker.io. A runner's BuildKit cache cannot be what keeps the
 # toolchain: the arm64 packaging guest prunes its builder to a budget smaller
 # than one build, and the prune evicted this layer after every job
-# (docs/ci/RUST-TOOLCHAIN-IMAGE.md). A build given no such context (`make
-# docker-up` on a node, the public mirror) runs the stage as written.
+# (docs/ci/RUST-TOOLCHAIN-IMAGE.md). A build given no such context (the
+# release publisher, `make docker-up` on a node, the public mirror) runs the
+# stage as written.
 #
 # The two lines below are the pin: the sha256 of this stage's instructions and
 # rust-toolchain.toml, and the index published from them. Change either input
-# and a contract fails until `scripts/rust-toolchain-image` has published and
-# pinned a new image; the image records the same sha256, and the job compares
-# it before it compiles.
+# and a contract fails until a pin made for the new sha256 is recorded;
+# `scripts/rust-toolchain-image pin` takes that sha256 from the publish run
+# and refuses any other. The image records it too, and the job compares the
+# pulled image's record with this tree before it compiles.
 # build-toolchain-recipe-sha256: 0000000000000000000000000000000000000000000000000000000000000000
 # build-toolchain-image: noirr/plurx-rust-toolchain@sha256:0000000000000000000000000000000000000000000000000000000000000000
 FROM rust:1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build-toolchain

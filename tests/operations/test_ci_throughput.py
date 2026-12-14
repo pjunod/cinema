@@ -148,6 +148,12 @@ class RustGateTests(unittest.TestCase):
         self.assertRegex('rust-toolchain-image digest: r/noirr/plurx-rust-toolchain@sha256:' + "a" * 64
                          + " input " + "b" * 64, image.PUBLISHED)
         self.assertIn('echo "rust-toolchain-image digest: $repository@$digest input $input"', workflow)
+        # A re-run pushes other bytes. Every attempt's manifests and index
+        # keep a tag of their own, and the index is joined by digest.
+        self.assertIn('kept="$run-attempt$GITHUB_RUN_ATTEMPT-$ARCH"', workflow)
+        self.assertIn('--tag "$kept" --tag "$run-$ARCH" --push', workflow)
+        self.assertIn('tag="$run-attempt$GITHUB_RUN_ATTEMPT"\n', workflow)
+        self.assertIn('docker buildx imagetools create --tag "$tag" "${sources[@]}"', workflow)
         # The probe makes the consumer's own checks with the registry's copy:
         # the recipe record, then the export head with networking off.
         probe = workflow.split("\n  probe:\n", 1)[1]
@@ -172,13 +178,19 @@ class RustGateTests(unittest.TestCase):
                 self.assertEqual(len(image.check()), 2)
                 with self.assertRaises(SystemExit):
                     image.reference("forge.lan:3000")
+                first = image.image_input()
                 for refused in ("latest", "sha256:" + "0" * 64):
                     with self.assertRaises(SystemExit):
-                        image.pin(refused)
-                self.assertTrue(image.pin("sha256:" + "c" * 64))
+                        image.pin(refused, first)
+                # A digest published for another recipe (an older toolchain,
+                # say) is refused, and the refusal writes nothing.
+                with self.assertRaises(SystemExit):
+                    image.pin("sha256:" + "c" * 64, "d" * 64)
+                self.assertEqual((root / "Dockerfile").read_text(), dockerfile)
+                self.assertTrue(image.pin("sha256:" + "c" * 64, first))
                 self.assertEqual(image.check(), [])
-                self.assertFalse(image.pin("sha256:" + "c" * 64))
-                first = image.image_input()
+                self.assertEqual(image.pinned(), (first, "sha256:" + "c" * 64))
+                self.assertFalse(image.pin("sha256:" + "c" * 64, first))
                 # A comment, and the later stages, are not the recipe.
                 text = (root / "Dockerfile").read_text()
                 (root / "Dockerfile").write_text(text.replace("# why\n", "# because\n").replace("COPY . .", "COPY src ."))
@@ -192,6 +204,13 @@ class RustGateTests(unittest.TestCase):
                 (root / "Dockerfile").write_text(text)
                 (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.0"\n')
                 self.assertEqual(len(image.check()), 1)
+                # The old digest cannot be pinned for the new toolchain.
+                with self.assertRaises(SystemExit):
+                    image.pin("sha256:" + "c" * 64, first)
+                # A base named through a variable is declared outside the stage.
+                (root / "Dockerfile").write_text(text.replace("FROM rust:1@", "FROM ${BASE}@"))
+                with self.assertRaises(SystemExit):
+                    image.image_input()
 
     def test_a_pulled_toolchain_image_must_record_this_trees_recipe(self):
         image = load_script("rust-toolchain-image")
@@ -203,7 +222,10 @@ class RustGateTests(unittest.TestCase):
         self.assertEqual(image.require_published(json.dumps(config(want))), [])
         self.assertEqual(image.require_published(json.dumps(index)), [])
         for stale in (config("f" * 64), config(None), {**index, "linux/arm64": config("f" * 64)},
-                      {**index, "linux/arm64": config(None)}):
+                      {**index, "linux/arm64": config(None)},
+                      # A platform with an empty or absent configuration is not skipped.
+                      {**index, "linux/arm64": {"config": {}}},
+                      {**index, "linux/arm64": {"architecture": "arm64"}}):
             with self.subTest(stale=stale):
                 problems = image.require_published(json.dumps(stale))
                 self.assertEqual(len(problems), 1)

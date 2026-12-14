@@ -2516,10 +2516,14 @@ jobs:
         env:
           REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
         run: |
+          set -euo pipefail
           python3 -m validation.release_dockerfile --binary-export \
             Dockerfile Dockerfile.binaries
           echo "source_date_epoch=$(git log -1 --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
-          echo "toolchain_image=$(scripts/rust-toolchain-image reference "$REGISTRY")" >> "$GITHUB_OUTPUT"
+          # Assigned first: a refusal (no pin, or a pin made for another
+          # recipe) fails this step, not the next one on an empty reference.
+          toolchain_image="$(scripts/rust-toolchain-image reference "$REGISTRY")"
+          echo "toolchain_image=$toolchain_image" >> "$GITHUB_OUTPUT"
       - name: Preflight package workspace space
         run: scripts/release-package-candidate --check-space .
       # Both builds below pull from the fleet registry: the compile takes its
