@@ -330,7 +330,8 @@ class NativeCaseReceiptTests(unittest.TestCase):
                     ('clients/apple/project.yml', b'\n  - path: "../../extra/F.swift"\n'),
                     ('clients/apple/project.yml', b'\npackages: {Extra: ../Extra}\n'),
                     ('clients/apple/project.yml', b'\npreBuildScripts: [{script: cat ../../extra/file}]\n'),
-                    ('Makefile', b'\napple-tv-navigation-test:\n\t@echo unreviewed\n')]:
+                    ('Makefile', b'\napple-tv-navigation-test:\n\t@echo unreviewed\n'),
+                    ('scripts/apple-tv-navigation-test', b'\nREQUIRED.append("Unreviewed/testJourney")\n')]:
                 with self.subTest(path=extended_path, extension=extension), self.assertRaisesRegex(
                         ReceiptError, '^Unreviewed native build specification: ' + extended_path.replace('.', '[.]') + '$'):
                     native.case_input_compatibility('original', 'current')

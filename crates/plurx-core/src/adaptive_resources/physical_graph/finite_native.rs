@@ -1,17 +1,16 @@
 //! The finite native backend uses the existing durable root and writer graph.
 use super::*;
 use crate::adaptive_resources::runtime::finite_native::NativeFactoryRef;
-use crate::adaptive_resources::runtime::finite_vod::SoftwareAvcCommand;
 use crate::cluster::clock::ContinuousDeadline;
 use crate::process::contained_launch::{
-    FiniteNativeAllowance, FiniteNativeProfile, LaunchFailure, LaunchRefusal,
+    FiniteNativeAllowance, FiniteNativeCommand, FiniteNativeProfile, LaunchFailure, LaunchRefusal,
 };
 use crate::process::containment::{NativeDomainCreateFailure, NativeDomainLimits};
 use std::os::fd::RawFd;
 
 pub(in crate::adaptive_resources) struct NativeRootEntry<'a> {
     pub factory: &'a NativeFactoryRef,
-    pub command: &'a SoftwareAvcCommand,
+    pub command: FiniteNativeCommand<'a>,
     pub descriptors: &'a [(RawFd, i32)],
     pub allowance: FiniteNativeAllowance,
     pub limits: NativeDomainLimits,
@@ -228,6 +227,9 @@ fn enter_original_root(
         .native_setup
         .as_mut()
         .expect("registered original native setup");
+    // Every failure before domain creation can close the original profile
+    // without inventing a process observation.
+    setup.refusal = Some(PrecloneRefusal::ProfileOnly);
     request.factory.verify_finite_limits()?;
     if let Err(error) = request.check_cutoff() {
         setup.refusal = Some(PrecloneRefusal::ProfileOnly);
@@ -245,7 +247,11 @@ fn enter_original_root(
         return Err(error);
     }
     request.factory.verify_finite_limits()?;
-    let domain = match request.factory.root()?.create_domain(request.limits) {
+    let factory_root = request.factory.root()?;
+    // From domain creation on, only an explicit refusal below may prove the
+    // setup closed; an unwind here must leave the reservation held.
+    setup.refusal = None;
+    let domain = match factory_root.create_domain(request.limits) {
         Ok(domain) => domain,
         Err(failure) => {
             setup.refusal = Some(PrecloneRefusal::Factory(failure));
@@ -288,6 +294,7 @@ fn enter_original_root(
             return Err(error);
         }
     };
+    setup.refusal = None;
     // The original domain/pidfd/pipes are in the graph before either the
     // registration duplication or a consuming Tokio conversion can fail.
     let mut root = retain_root(
@@ -311,6 +318,15 @@ fn enter_original_root(
 }
 
 impl SealedPhysicalGraph {
+    /// Whether the graph retains a root cloned before its role entry failed,
+    /// and refused-root cleanup has fully reaped it. Its absence can never be
+    /// proven, so the caller may stop retrying; before the reap completes it
+    /// must keep retrying so the kill, wait and object close finish.
+    pub(in crate::adaptive_resources) async fn retains_reaped_process_root(&self) -> bool {
+        let members = self.custody.members.lock().await;
+        !members.roots.is_empty() && members.refused_root_reaped
+    }
+
     pub(in crate::adaptive_resources) async fn reap_refused_finite_native_root(
         &self,
     ) -> io::Result<bool> {
@@ -359,6 +375,9 @@ fn cleanup_partial(members: &mut Members) -> io::Result<()> {
         }
     }
     setup.profile.close_original_objects()?;
+    if !members.roots.is_empty() {
+        members.refused_root_reaped = true;
+    }
     Ok(())
 }
 

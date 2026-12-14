@@ -19,9 +19,12 @@ job waits, registers it as a runner for that label, stops it taking more
 work once it has the job, and terminates it when the job ends (noirr/ci-fleet's
 AWS overflow guide, "The archive pool").
 
-Why: on the compile pool the build runs one Cargo job, by the 12 GiB-per-job
-rule in a 20 GiB container (a two-job attempt was OOM-killed there on
-2026-12-04, effort E-8982542C21). A build of the whole graph, which is what
+Why: on the compile pool the build used to run one Cargo job in a 20 GiB
+container (a two-job attempt was OOM-killed there on 2026-12-04, effort
+E-8982542C21, while plurxd was one crate). After the plurxd crate split the
+archive profile gives that container 4 jobs: three cold builds of the
+workspace tests in 20 GiB / 4 CPUs took 15m53s at 2 jobs, 12m45s at 3 and
+12m08s at 4 on 2026-12-13, with no OOM kill, against ~47 minutes at one job. A build of the whole graph, which is what
 every harness edit and every change to a low crate costs, then takes about 30
 minutes. On the VM the job's container has 56 GiB and 16 CPUs, and
 `scripts/ci-cargo-jobs --profile archive` gives Cargo 16 jobs. Two cold

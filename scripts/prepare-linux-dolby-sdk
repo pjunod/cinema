@@ -28,9 +28,9 @@ import tarfile
 import tempfile
 from urllib.parse import urlsplit
 
-SOURCE_SHA = "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140"
-SOURCE_COMMIT = "253db2a7b0a8045c54ce68ce33d7f601229b1822"
-OFFICIAL_SHA = "4829b34df16843ecf1aca8b1a600874b5c767396e1d1990c889c761fd143d928"
+SOURCE_SHA = "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078"
+SOURCE_COMMIT = "7250de8375a4959ac1c25c139ce9789fdac199fb"
+OFFICIAL_SHA = "75558a2282c6f6f3ce88dd10e87c4b4d3af4736a1a1c812a57c1c57f849b58f6"
 PATCH_SHA = "467cecbbf0e70a406cb6bc47130ad49cdda2d81adcdf4d6d4e2d960c5e3b9fe8"
 EXPECTED_CONFIGURE = ('--prefix=/usr/lib/jellyfin-ffmpeg', '--target-os=linux', '--extra-version=Jellyfin', '--disable-unstable', '--disable-doc', '--disable-ffplay', '--disable-static', '--disable-libxcb', '--disable-libxcb-shm', '--disable-libxcb-xfixes', '--disable-libxcb-shape', '--disable-xlib', '--disable-sdl2', '--enable-lto=auto', '--enable-gpl', '--enable-version3', '--enable-shared', '--enable-gmp', '--enable-gnutls', '--enable-chromaprint', '--enable-opencl', '--enable-libdrm', '--enable-libxml2', '--enable-libass', '--enable-libfreetype', '--enable-libfribidi', '--enable-libfontconfig', '--enable-libharfbuzz', '--enable-libbluray', '--enable-libmp3lame', '--enable-libopus', '--enable-libtheora', '--enable-libvorbis', '--enable-libopenmpt', '--enable-libdav1d', '--enable-libsvtav1', '--enable-libwebp', '--enable-libvpx', '--enable-libx264', '--enable-libx265', '--enable-libzvbi', '--enable-libzimg', '--enable-libfdk-aac', '--enable-libshaderc', '--enable-libplacebo', '--enable-vulkan', '--enable-vulkan-static', '--enable-vaapi', '--enable-ffnvcodec', '--enable-cuda', '--enable-cuda-llvm', '--enable-cuvid', '--enable-nvdec', '--enable-nvenc', '--arch=amd64', '--enable-libvpl', '--enable-amf')
 MAX_ARCHIVE = 256 * 1024 * 1024

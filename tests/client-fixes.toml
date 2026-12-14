@@ -741,8 +741,8 @@ test_anchor = "func testAHeldChannelKeyIsOneTunerStart()"
 [[fixes]]
 id = "dv-refit.apple-error-metric-explanation"
 commits = ["6360b17c6eadee4ad3a8b8118804fec073762436"]
-source = "clients/apple/Sources/PlaybackInfoPanel.swift"
-source_anchor = 'case "dv_refit": return "Held-out squared code error removed'
+source = "clients/apple/Sources/PlayerPlaybackInfo.swift"
+source_anchor = 'static let refitNote = "Held-out squared code error removed'
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "func testRefitPlaybackReportKeepsFittedGainAndIdentityReasonDistinct()"
 
@@ -1754,8 +1754,8 @@ test_anchor = "picture facts keep broadcast, planned frame and browser display d
 [[fixes]]
 id = "apple.playback-info-compact-field-parity"
 commits = ["8252fe99d"]
-source = "clients/apple/Sources/PlaybackInfoPanel.swift"
-source_anchor = "static let compactFields:"
+source = "clients/apple/Sources/PlaybackInfoFields.swift"
+source_anchor = "let applePlaybackInfoFields: [ApplePlaybackInfoField] = ["
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "testPlaybackInfoRowsMatchTheSharedFieldList"
 
@@ -2183,10 +2183,12 @@ test_anchor = "capabilityDiagnosticsExplainWhyDolbyVisionWasNotClaimed"
 [[fixes]]
 id = "android.playback-ledger-note-placement"
 commits = ["9cc4d912"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
-source_anchor = "private fun splitLedgerValue(value: String, facts: Int = 3)"
-test = "clients/android/app/src/androidTest/java/tv/plurx/app/player/PlaybackInfoOverlayTest.kt"
-test_anchor = "fun lightThemeStillShowsStructuredPlaybackDetails()"
+# The playback-info redesign replaced the ledger: a row's note is now its own
+# line under the value, whatever the value's length, and the model carries it.
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
+source_anchor = "private fun PairRow(line: InfoLine.Pair, tv: Boolean, colors: ViewerColors) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeliveredAudioTest.kt"
+test_anchor = "fun theRowsCarryTheReasonAsItsNote()"
 
 [[fixes]]
 id = "apple.stall-clock-regime-flap"
@@ -2429,10 +2431,10 @@ test_anchor = "savedSessionPaintsHomeBeforeAnUnreachableServerFinishesValidation
 [[fixes]]
 id = "apple.tv-playback-info-presentation"
 commits = ["05d276f5"]
-source = "clients/apple/Sources/PlayerView.swift"
-source_anchor = "enum TVPlaybackInfoPresentation"
+source = "clients/apple/Sources/PlaybackInfoHost.swift"
+source_anchor = "static let televisionShare: CGFloat = 0.4"
 test = "clients/apple/Tests/AppleClientTests.swift"
-test_anchor = "testTVPlaybackInfoFitsTheSafeCanvasAtCompactTenFootScale"
+test_anchor = "testTVPlaybackInfoFitsTheSafeCanvasAtTenFootScale"
 
 [[fixes]]
 id = "clients.native-reader-lossless-route-ids"
@@ -3794,15 +3796,17 @@ test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvInputPolicyT
 test_anchor = "tuning and layout changes do not force television fullscreen"
 
 [[fixes]]
-# This regression proves the reviewed presentation keeps unknown picture size
-# distinct from original metadata and retains every diagnostic field. Native
-# layout/focus evidence is compilation plus the fixture captures, not unit coverage.
+# This regression proves the page model keeps unknown picture size distinct
+# from original metadata: without the server's description the Sent column is
+# absent and no player value stands in for it, and every diagnostic field a
+# session offers stays reachable exactly once. Native layout/focus evidence is
+# compilation plus the fixture captures, not unit coverage.
 id = "clients.playback-info-picture-provenance"
 commits = ["104c8d0c", "daf9e789"]
 source = "crates/plurxd/src/web/player/stats.js"
-source_anchor = "function playbackInfoOverview("
-test = "tests/web/player-dom.test.js"
-test_anchor = "const missingPicture = info.playbackInfoOverview({"
+source_anchor = "function playbackInfoComparison("
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = "without a description the Sent column is absent: a player value never stands in for it"
 
 [[fixes]]
 # Documentation-only correction: native README claims must agree with release
@@ -4270,14 +4274,15 @@ test_anchor = "testLiveEnvelopeClaimsTheRouteChannelsForAac"
 # block, but the panel's height reserve was keyed on `controlsVisible`, which
 # stays true — so on Android TV it kept subtracting the transport's last
 # measured height from a panel that had the whole frame, leaving a sliver of
-# body under the header. The source anchor is the shared predicate the reserve
-# now reads; the test pins that every non-Mini info mode reports no transport.
+# body under the header. The playback-info redesign removed the reserve: an
+# open panel replaces the transport outright. The source anchor is that shared
+# predicate's call; the test pins that any open panel reports no transport.
 id = "android.playback-info-reserves-only-a-composed-transport"
 commits = ["f68095d9"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
-source_anchor = "playbackTransportOnScreen(isInPip, controlsVisible, panel, statsMode, blockingFault != null),"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackTransportReserveTest.kt"
-test_anchor = "infoPanelInAnyModeButMiniHidesTheTransport"
+source_anchor = "if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null)) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackTransportOnScreenTest.kt"
+test_anchor = "fun anOpenPanelReplacesTheTransport()"
 
 [[fixes]]
 # A remux can render its first video frame 282 ms before the requested seek
@@ -7613,10 +7618,13 @@ test_anchor = "testPreparedFailureDiagnosticExcludesResourceCredentials"
 [[fixes]]
 id = "android.measured-quality-after-switch"
 commits = ["20649359a0eafaca7e9116a0434d2f2d99db23b1"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
-source_anchor = "val method = playbackDeliverySummary("
-test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTest.kt"
-test_anchor = "switchedFrameOverridesTheInitialSessionTarget"
+# The redesign draws the player's measured frame (decode_resolution, read from
+# the player's video size) as the Player picture reading; the session's initial
+# target stays in the comparison under a "Planned" heading until sampled.
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = 'val reading = listOfNotNull(v("decode_resolution"), v("dynamic_range")).joinToString(" · ").ifEmpty { null }'
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun aSwitchedFrameOverridesTheInitialSessionTarget()"
 
 [[fixes]]
 id = "android.relogin-negotiated-capabilities"
@@ -8460,7 +8468,7 @@ commits = ["be22abfc847809fb017b1ce3744c3cee474f6d6a"]
 source = "crates/plurxd/src/web/player/stats.js"
 source_anchor = "const stream=statsStreamFormat(p);"
 test = "tests/playback/web-policy.test.js"
-test_anchor = "attached cached output reports its frozen frame and Metal renderer"
+test_anchor = "attached cached output reports its Metal renderer; the Sent column is the server's description only"
 
 [[fixes]]
 # Both mobile counters must exceed current main; the collision fixture also
