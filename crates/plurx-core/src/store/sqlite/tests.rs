@@ -2741,3 +2741,26 @@ fn v92_offline_audio_snapshot_upgrade_preserves_legacy_package() {
         SQLITE_SCHEMA_VERSION
     );
 }
+
+/// With memory statistics on, every SQLite allocation in the process takes
+/// one global mutex. Under the plurxd-app lib tests that convoy cost 8,300 s
+/// of system CPU in one run and starved library-worker tests past their
+/// waits. `.cargo/config.toml` turns the statistics off for the bundled
+/// SQLite; this fails a build that misses it, e.g. cargo run from outside
+/// the checkout or with a forced `LIBSQLITE3_FLAGS` of its own.
+#[test]
+fn sqlite_is_built_without_global_memory_statistics() {
+    let conn = Connection::open_in_memory().expect("probe connection");
+    let off: bool = conn
+        .query_row(
+            "SELECT sqlite_compileoption_used('DEFAULT_MEMSTATUS=0')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("compile option probe");
+    assert!(
+        off,
+        "bundled SQLite was built with memory statistics on; build from inside \
+         the checkout so .cargo/config.toml sets LIBSQLITE3_FLAGS"
+    );
+}
