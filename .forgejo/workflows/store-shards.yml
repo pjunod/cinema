@@ -82,7 +82,7 @@ jobs:
         with:
           name: store-contract-binary
           path: |
-            store-contract-export/store_contract
+            store-contract-export/store_contract.xz
             store-contract-export/rustc-vv.txt
           if-no-files-found: error
           overwrite: true
@@ -166,8 +166,12 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          # store_shard binds receipts to `git rev-parse HEAD` only.
+          # store_shard binds receipts to HEAD's commit and tree only, and the
+          # binary carries its fixtures, so a shard needs only `validation/`
+          # checked out, from a blobless, single-commit fetch.
           fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: validation
       - name: Fetch the shared Store test binary
         id: build_store_binary
         if: needs.build.result == 'success'
@@ -176,9 +180,16 @@ jobs:
         with:
           name: store-contract-binary
           path: store-contract-export
-      - name: Make the Store test binary executable
+      - name: Restore the executable Store test binary
         if: steps.build_store_binary.outcome == 'success'
-        run: chmod 0755 store-contract-export/store_contract
+        run: |
+          python3 - store-contract-export/store_contract.xz store-contract-export/store_contract <<'PYTHON'
+          import lzma, shutil, sys
+          with lzma.open(sys.argv[1]) as source, open(sys.argv[2], "xb") as target:
+              shutil.copyfileobj(source, target, 1 << 20)
+          PYTHON
+          rm store-contract-export/store_contract.xz
+          chmod 0755 store-contract-export/store_contract
       - name: Install matching LLVM report tools
         if: inputs.measure-coverage && steps.build_store_binary.outcome == 'success'
         uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1

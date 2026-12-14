@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1
 
-# Both Store shards independently build this target inside the same fixed
-# Bookworm path and then require byte-identical output. Keeping compilation in
-# a container makes the digest independent of each runner service's checkout
-# path and host distribution. The lane-local target mount stays warm without
-# moving the 100+ MB test binary through GitHub artifacts.
+# The Store build job builds this target once, inside the same fixed Bookworm
+# path, so the digest is independent of the runner's checkout path and host
+# distribution. Every shard fetches the result in a fresh VM, often over a slow
+# link: outside coverage runs (which keep the build unchanged) the binary loses
+# its debug info, and it always travels xz-compressed; a shard restores it with
+# Python's standard lzma module, which every shard image has.
 FROM rust:1.97.1-bookworm AS store-contract-build
 ARG PLURX_BUILD_REF=""
 ENV PLURX_BUILD_REF=${PLURX_BUILD_REF}
@@ -36,8 +37,10 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
         -type f -perm -0100 -name 'store_contract-*' -print) \
     && test "$#" -eq 1 \
     && cp "$1" /store_contract \
-    && rustc -Vv > /rustc-vv.txt
+    && rustc -Vv > /rustc-vv.txt \
+    && if [ "$PLURX_MEASURE_COVERAGE" != true ]; then objcopy --strip-debug /store_contract; fi \
+    && xz -T0 -6 /store_contract
 
 FROM scratch AS store-contract-binary
-COPY --from=store-contract-build /store_contract /store_contract
+COPY --from=store-contract-build /store_contract.xz /store_contract.xz
 COPY --from=store-contract-build /rustc-vv.txt /rustc-vv.txt
