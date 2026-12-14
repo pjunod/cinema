@@ -756,6 +756,19 @@ assert.equal(context.ACT_TIMER, null);
 
         self.assertRegex(profile, r"(?m)^debug = 0$")
 
+    def test_dev_and_test_builds_share_dependency_artifacts(self):
+        # Dependencies match the test profile's debug = 0 in development
+        # builds too, so the two profiles reuse one compiled copy of each.
+        import tomllib
+
+        profiles = tomllib.loads(read("Cargo.toml"))["profile"]
+        self.assertEqual(profiles["dev"]["package"]["*"], {"debug": 0})
+        self.assertEqual(profiles["test"], {"debug": 0})
+        self.assertNotIn("debug", profiles.get("dev", {}))
+        # The recovery harness keeps dependency line tables for diagnosis.
+        self.assertEqual(profiles["transport-recovery"]["package"]["*"], {"debug": 1})
+
+    def test_hiqlite_spike_omits_debug_information(self):
         spike = read("spikes/hiqlite-m0/Cargo.toml")
         for name in ("dev", "test"):
             with self.subTest(workspace="hiqlite-m0", profile=name):
