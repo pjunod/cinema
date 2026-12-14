@@ -1,0 +1,16 @@
+# syntax=docker/dockerfile:1
+
+# The runtime of a replicated Store shard: the job container a shard's
+# one-job CI Fleet VM pulls before it runs the build-once `store_contract`
+# binary. A shard only checks out the tree, fetches that binary, runs
+# `python3 -m validation.store_shard` (standard library only) and uploads its
+# receipt, so it needs Node (the checkout and artifact actions), Python 3,
+# git and the binary's shared libraries, about 80 MB instead of the
+# 1.65 GB `plurx-ci` image. The binary is built on rust:1.97.1-bookworm, so
+# this image stays on Bookworm for the same glibc.
+FROM node:22-bookworm-slim AS store-shard-runtime
+ARG PLURX_STORE_RUNTIME_SOURCE_SHA=""
+LABEL org.opencontainers.image.revision=${PLURX_STORE_RUNTIME_SOURCE_SHA}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git libssl3 python3 \
+    && rm -rf /var/lib/apt/lists/*
