@@ -8621,7 +8621,9 @@ impl JobManager {
         if may_produce {
             self.enqueue_artifact_deliveries().await;
         }
-        let built = self.drain_cluster_fragment_index_slot(transcode).await;
+        // Boxed: the drain future holds a whole fragment-index job, and laid
+        // out in this frame it overflowed a 2 MiB worker stack in debug builds.
+        let built = Box::pin(self.drain_cluster_fragment_index_slot(transcode)).await;
         if built > 0 {
             tracing::info!(built, "cluster fragment-index queue pass finished");
         }
@@ -10266,7 +10268,7 @@ impl JobManager {
                 admission.clone();
             if plurx_core::process::bounded::with_original_work_keeper(
                 keeper,
-                Arc::clone(self).run_cluster_fragment_index_job(
+                Arc::clone(self).cluster_fragment_index_job(
                     Arc::clone(&transcode),
                     job,
                     worker.clone(),
@@ -10576,6 +10578,26 @@ impl JobManager {
                 "recording a typed cluster fragment-index outcome locally"
             );
         }
+    }
+
+    /// One fragment-index job, constructed outside the drain's polling frame.
+    ///
+    /// The job carries the copy ride-along, source proof and artifact build.
+    /// Built inline, unoptimized builds laid its state out in the drain's and
+    /// the queue worker's stack frames (about 0.8 MiB each), and the cluster
+    /// daemon contracts overflowed a 2 MiB worker stack at startup. Boxing it
+    /// keeps the drain the size of its own loop, as `vod_resurrected_before`
+    /// does for the HLS segment path.
+    #[inline(never)]
+    fn cluster_fragment_index_job<'a>(
+        self: Arc<Self>,
+        transcode: Arc<TranscodeManager>,
+        job: plurx_core::store::ClusterFragmentIndexJob,
+        worker: ClusterFragmentIndexWorker,
+        fence: crate::background_jobs::JobFence,
+        admission: &'a Arc<crate::fragment_admission::FragmentAdmission>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(self.run_cluster_fragment_index_job(transcode, job, worker, fence, admission))
     }
 
     async fn run_cluster_fragment_index_job(
