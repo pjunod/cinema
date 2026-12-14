@@ -1333,18 +1333,53 @@ def require_test_disk(directory=None, statvfs=os.statvfs):
     print(f"test disk: {free / 2**30:.1f} GiB free at {directory} (need {needed / 2**30:.1f} GiB)")
 
 
+def make_test_tmp(parent):
+    """Create private test scratch under `parent` and name it through a symlink.
+
+    Returns `(scratch, alias)`. `scratch` is a real directory holding the
+    `real/` directory the tests write to and `tmp`, a relative symlink to
+    it; `alias` is that symlink, the path TMPDIR names. Removing `scratch`
+    removes both.
+
+    Darwin reaches its per-user temporary directory through `/var`, a
+    system symlink to `/private/var`, and the capability-style walker in
+    `plurx_core::fs_secure` refuses every symlink component by design. A
+    fixture that hands it a path under the uncanonicalised temporary root
+    (bare `tempfile::tempdir()` instead of the crate's `test_tempdir()`)
+    therefore fails on a developer Mac. Linux temporary directories have
+    no symlink, so without this alias the same fixture passes CI and the
+    breakage is found only on macOS.
+    """
+    parent = Path(parent).resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix="shard-tmp-", dir=parent))
+    (scratch / "real").mkdir()
+    alias = scratch / "tmp"
+    alias.symlink_to("real", target_is_directory=True)
+    require(os.path.realpath(alias) != str(alias),
+            f"test scratch alias {alias} does not go through a symlink")
+    return scratch, alias
+
+
 def use_checkout_test_tmp():
     """Create this shard's private scratch on the checkout filesystem.
 
     The runner's /tmp is an overlay. Custody fixtures need the local
-    disk behind the checkout.
+    disk behind the checkout. TMPDIR names the scratch through a symlink
+    on that same disk (`make_test_tmp`), so the shard sees the temporary
+    root the way a Mac does. Returns the real scratch directory, which the
+    caller removes.
     """
-    state = STATE.resolve()
-    state.mkdir(parents=True, exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix="shard-tmp-", dir=state))
-    os.environ["TMPDIR"] = str(directory)
+    scratch, alias = make_test_tmp(STATE)
+    os.environ["TMPDIR"] = str(alias)
     tempfile.tempdir = None
-    return directory
+    return scratch
+
+
+def command_test_tmp(args):
+    _scratch, alias = make_test_tmp(args.under)
+    print(alias)
+    return 0
 
 
 def run_shard(plan_path, archive, index, threads):
@@ -1938,6 +1973,9 @@ def main(argv=None):
     p.add_argument("--index", type=int, required=True)
     p.add_argument("--threads", type=int, default=2)
     p.set_defaults(func=command_shard)
+    p = sub.add_parser("test-tmp", help="make test scratch named through a symlink; print the TMPDIR path")
+    p.add_argument("--under", required=True, help="the directory to create the scratch in")
+    p.set_defaults(func=command_test_tmp)
     p = sub.add_parser("verdict", help="prove coverage, write per-crate receipts")
     p.add_argument("--plan", default=str(STATE / "plan.json"))
     p.add_argument("--receipts", required=True)

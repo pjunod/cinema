@@ -1822,9 +1822,46 @@ class TestDiskTests(unittest.TestCase):
         baseline = workflow.split("\n  rust_units_baseline:\n", 1)[1].split("\n  gate:\n", 1)[0]
         step = baseline.split("Run the failing tests at the merge-base and classify them", 1)[1]
         step = step.split("      - name:", 1)[0]
-        scratch = step.index('TMPDIR="$(mktemp -d "$PWD/target/rust-units/shard-tmp-XXXXXX")"')
-        self.assertLess(scratch, step.index("export TMPDIR"))
+        scratch = step.index('scratch_parent="$PWD/target/rust-units"')
+        alias = step.index('python3 -m validation.rust_units test-tmp --under "$scratch_parent"')
+        self.assertLess(scratch, alias)
+        self.assertLess(alias, step.index("export TMPDIR"))
         self.assertLess(step.index("export TMPDIR"), step.index("cargo nextest run"))
+        self.assertIn('rm -rf -- "$(dirname -- "$TMPDIR")"', step)
+
+    def test_test_scratch_is_named_through_a_symlink_on_the_same_disk(self):
+        # Darwin reaches its temporary directory through /var -> /private/var
+        # and fs_secure's no-follow walker refuses that component. The shard's
+        # TMPDIR goes through a symlink too, so a fixture that forgets the
+        # canonical temporary root fails in CI, not only on a developer Mac.
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "checkout" / "target" / "rust-units"
+            with mock.patch.object(ru, "STATE", state), mock.patch.dict(os.environ):
+                scratch = ru.use_checkout_test_tmp()
+                tmpdir = Path(os.environ["TMPDIR"])
+                self.assertEqual(tempfile.gettempdir(), str(tmpdir))
+            tempfile.tempdir = None
+            self.assertEqual(scratch.parent, state.resolve())
+            self.assertTrue(tmpdir.is_symlink())
+            self.assertNotEqual(os.path.realpath(tmpdir), str(tmpdir))
+            real = Path(os.path.realpath(tmpdir))
+            self.assertEqual(real, (scratch / "real").resolve())
+            self.assertEqual(real.stat().st_dev, scratch.stat().st_dev)
+            # A no-follow open of the alias is refused, as fs_secure refuses /var.
+            with self.assertRaises(OSError):
+                os.open(tmpdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            (real / "written").write_text("x")
+            ru.shutil.rmtree(scratch)
+            self.assertFalse(scratch.exists())
+            self.assertTrue(state.exists())
+
+    def test_the_test_tmp_command_prints_the_alias(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(ru.main(["test-tmp", "--under", directory]), 0)
+            alias = Path(out.getvalue().strip())
+            self.assertTrue(alias.is_symlink())
+            self.assertEqual(alias.parent.parent, Path(directory).resolve())
 
     def test_the_shard_checks_the_disk_before_it_runs_a_test(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1860,9 +1897,10 @@ class TestDiskTests(unittest.TestCase):
             seen = {}
 
             def disk(path):
+                seen["scratch"] = path
                 seen["tmpdir"] = os.environ["TMPDIR"]
                 seen["gettempdir"] = tempfile.gettempdir()
-                seen["entries"] = sorted(p.name for p in Path(path).iterdir())
+                seen["entries"] = sorted(p.name for p in Path(os.environ["TMPDIR"]).iterdir())
                 raise ru.UnitsError("stop after the temp directory is chosen")
 
             with mock.patch.object(ru, "STATE", state), \
@@ -1872,10 +1910,12 @@ class TestDiskTests(unittest.TestCase):
                     ru.run_shard(plan, "archive.tar.zst", 1, 2)
             tempfile.tempdir = None
             test_tmp = Path(seen["tmpdir"])
-            self.assertEqual(test_tmp.parent, state.resolve())
+            scratch = Path(seen["scratch"])
+            self.assertEqual(scratch.parent, state.resolve())
+            self.assertEqual(test_tmp.parent, scratch)
             self.assertEqual(seen["gettempdir"], str(test_tmp))
             self.assertEqual(seen["entries"], [])
-            self.assertFalse(test_tmp.exists())
+            self.assertFalse(scratch.exists())
             self.assertTrue(stale_link.is_symlink())
             self.assertEqual(sentinel.read_text(), "retain")
 

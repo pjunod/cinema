@@ -743,8 +743,11 @@ jobs:
           # durable filesystem; run on the checkout's disk as the shards do
           # (validation.rust_units.use_checkout_test_tmp), or every custody
           # test reads as failing at the merge-base.
-          mkdir -p target/rust-units
-          TMPDIR="$(mktemp -d "$PWD/target/rust-units/shard-tmp-XXXXXX")"
+          # Named through a symlink, as the shards name theirs
+          # (validation.rust_units.make_test_tmp), so a fixture that needs
+          # the canonical temporary root fails here the same way.
+          scratch_parent="$PWD/target/rust-units"
+          TMPDIR="$(cd "$RUST_UNITS_TOOLS" && python3 -m validation.rust_units test-tmp --under "$scratch_parent")"
           export TMPDIR
           args=()
           for expression in "${filters[@]}"; do args+=(-E "$expression"); done
@@ -760,7 +763,7 @@ jobs:
             echo "merge-base nextest exited ${PIPESTATUS[0]}"
             set -e
           fi
-          rm -rf -- "$TMPDIR"
+          rm -rf -- "$(dirname -- "$TMPDIR")"
           cd "$RUST_UNITS_TOOLS"
           python3 -m validation.rust_units classify \
             --failures "$RUST_UNITS_TOOLS/failures.json" --log "$output" "${base[@]}"
