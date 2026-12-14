@@ -31,11 +31,15 @@ tokio::task_local! {
 /// Give a directly awaited operation cooperative cancellation. The caller must
 /// signal this token and await the operation, not drop it: owned children reap
 /// before returning. Spawned tasks deliberately do not inherit this scope.
-pub async fn cancellable<T>(
+// A plain fn, not `async fn`: an `async fn` keeps its unstarted argument and
+// the running scope in separate coroutine slots, doubling every wrapped
+// future. Nested wrappers multiplied the post-split job futures past the
+// 2 MiB tokio worker stack (plurxd c0a57a44 stack overflow).
+pub fn cancellable<F: std::future::Future>(
     cancellation: CancellationToken,
-    operation: impl std::future::Future<Output = T>,
-) -> T {
-    WORK_CANCELLATION.scope(cancellation, operation).await
+    operation: F,
+) -> tokio::task::futures::TaskLocalFuture<CancellationToken, F> {
+    WORK_CANCELLATION.scope(cancellation, operation)
 }
 
 /// Diagnostic uncertainty only; none of these values grants native closure.
@@ -64,11 +68,13 @@ pub trait OriginalWorkKeeper: Send + Sync {
 /// Directly awaited bounded work inherits this original keeper. Spawned work
 /// does not inherit task locals; this module explicitly carries the keeper to
 /// its own reaper and pipe tasks. This scope grants no native absence proof.
-pub async fn with_original_work_keeper<T>(
+/// A plain fn for the same reason as [`cancellable`]: it adds no copy of
+/// `operation` to the caller's future.
+pub fn with_original_work_keeper<F: std::future::Future>(
     keeper: Arc<dyn OriginalWorkKeeper>,
-    operation: impl std::future::Future<Output = T>,
-) -> T {
-    ORIGINAL_WORK_KEEPER.scope(keeper, operation).await
+    operation: F,
+) -> tokio::task::futures::TaskLocalFuture<Arc<dyn OriginalWorkKeeper>, F> {
+    ORIGINAL_WORK_KEEPER.scope(keeper, operation)
 }
 
 /// Clone only the same opt-in original owner. Existing worker launchers must
@@ -828,6 +834,54 @@ mod tests {
     use super::*;
 
     const TEST_WORK: super::super::ChildWork = super::super::ChildWork::background("bounded test");
+
+    /// A future that keeps a 64 KiB local alive across a suspension point.
+    fn large_work() -> impl std::future::Future<Output = usize> {
+        async {
+            let held = std::hint::black_box([7_u8; 64 * 1024]);
+            tokio::task::yield_now().await;
+            held.iter().map(|byte| usize::from(*byte)).sum()
+        }
+    }
+
+    /// Regression for the plurxd c0a57a44 tokio-worker stack overflow: an
+    /// `async fn` scope wrapper kept a second full copy of the work it wraps,
+    /// and nested wrappers multiplied job futures past the 2 MiB worker stack.
+    #[tokio::test]
+    async fn scope_wrappers_hold_one_copy_of_the_wrapped_future() {
+        struct Quiet;
+        impl OriginalWorkKeeper for Quiet {
+            fn retain_uncertainty(&self, _reason: OriginalWorkUncertainty) {}
+        }
+        let work = std::mem::size_of_val(&large_work());
+        assert!(work >= 64 * 1024, "fixture must be large: {work}");
+        let slack = 1024;
+
+        let wrapped = cancellable(CancellationToken::new(), large_work());
+        assert!(std::mem::size_of_val(&wrapped) < work + slack, "cancellable copies its work");
+        assert_eq!(wrapped.await, 7 * 64 * 1024);
+
+        let wrapped = with_original_work_keeper(Arc::new(Quiet), large_work());
+        assert!(
+            std::mem::size_of_val(&wrapped) < work + slack,
+            "with_original_work_keeper copies its work"
+        );
+        assert_eq!(wrapped.await, 7 * 64 * 1024);
+
+        let wrapped = pausable(SourcePauseController::new(Duration::from_secs(1)), large_work());
+        assert!(std::mem::size_of_val(&wrapped) < work + slack, "pausable copies its work");
+        assert_eq!(wrapped.await, 7 * 64 * 1024);
+
+        let nested = cancellable(
+            CancellationToken::new(),
+            with_original_work_keeper(Arc::new(Quiet), large_work()),
+        );
+        assert!(
+            std::mem::size_of_val(&nested) < work + 2 * slack,
+            "nested scopes must not multiply the work"
+        );
+        assert_eq!(nested.await, 7 * 64 * 1024);
+    }
 
     #[test]
     fn unpolled_pipe_future_drops_reader_before_original_keeper() {

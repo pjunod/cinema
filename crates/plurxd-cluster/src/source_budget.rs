@@ -13,8 +13,15 @@ pub trait SourceBudget: Send + Sync {
 
 tokio::task_local! { static SOURCE_BUDGET: Arc<dyn SourceBudget>; }
 
-pub async fn scope<T>(budget: Arc<dyn SourceBudget>, work: impl Future<Output = T>) -> T {
-    SOURCE_BUDGET.scope(budget, work).await
+// A plain fn, not `async fn`: an `async fn` keeps its unstarted argument and
+// the running scope in separate coroutine slots, doubling every wrapped
+// future. Nested wrappers multiplied the post-split job futures past the
+// 2 MiB tokio worker stack (plurxd c0a57a44 stack overflow).
+pub fn scope<F: Future>(
+    budget: Arc<dyn SourceBudget>,
+    work: F,
+) -> tokio::task::futures::TaskLocalFuture<Arc<dyn SourceBudget>, F> {
+    SOURCE_BUDGET.scope(budget, work)
 }
 
 pub fn current() -> Option<Arc<dyn SourceBudget>> {
@@ -61,6 +68,24 @@ mod tests {
         async fn allowance(&self, want: usize) -> Result<usize, String> {
             Ok(want.min(self.0))
         }
+    }
+
+    /// Regression for the plurxd c0a57a44 tokio-worker stack overflow: the
+    /// scope must not keep a second copy of the work it wraps.
+    #[tokio::test]
+    async fn scope_holds_one_copy_of_its_work() {
+        fn large_work() -> impl Future<Output = u8> {
+            async {
+                let held = std::hint::black_box([5_u8; 64 * 1024]);
+                tokio::task::yield_now().await;
+                held[0]
+            }
+        }
+        let work = std::mem::size_of_val(&large_work());
+        assert!(work >= 64 * 1024, "fixture must be large: {work}");
+        let wrapped = scope(Arc::new(Limit(1)), large_work());
+        assert!(std::mem::size_of_val(&wrapped) < work + 1024);
+        assert_eq!(wrapped.await, 5);
     }
 
     #[tokio::test]
