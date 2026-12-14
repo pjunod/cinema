@@ -137,7 +137,14 @@ BUILD_SPECS = {
     # PR #2328 and the Plex source connector add their Node tests to
     # web-unit-check; no native recipe changes.
     # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
-    'Makefile': '5cda78e4e5654ffe8262d31feafb8f32e5445c4b4b60ae2b0ef1d9683128c5fc',
+    # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+    # library (`-p plurxd --lib`); no native recipe changes.
+    # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+    # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
+    # HTTP extraction changes only the package for 64 cluster-wal-check tests.
+    # Only build stamp comments changed in the Makefile.
+    # The Plex source connector adds one Node test line (plex-settings.test.js).
+    'Makefile': '858370b7c83e70f963d0bc765e940b32a34983cb75655ea310ee2cd25c190b64',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

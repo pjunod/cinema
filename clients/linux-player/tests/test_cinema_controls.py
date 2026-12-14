@@ -66,6 +66,13 @@ class CinemaModel(unittest.TestCase):
             refresh()
             player.publish_chrome()
             self.assertTrue(mpv.set.call_args.args[1]['tone_mapping'])
+        http.request.return_value = 200, {'id': 'current', 'tone_mapped': True}
+        refresh()
+        self.assertTrue(mpv.set.call_args.args[1]['tone_mapping'])
+        http.request.return_value = 200, {'id': 'current', 'tone_mapped': False,
+                                          'tone_map_peak_nits': 1000, 'tone_map_peak_source': 'cll'}
+        refresh()
+        self.assertFalse(mpv.set.call_args.args[1]['tone_mapping'])
         player.session = {'session_id': 'replacement'}
         player.publish_chrome()
         self.assertFalse(mpv.set.call_args.args[1]['tone_mapping'])

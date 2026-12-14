@@ -1190,7 +1190,7 @@ mod tests {
     }
 
     /// The replicated store provisions the session table from one exact
-    /// text; SQLite reaches it through v162 and v164–v166. Both must agree
+    /// text; SQLite reaches it through v163 and v165–v167. Both must agree
     /// byte for byte, or a cluster member would refuse the table.
     #[tokio::test]
     async fn the_migrated_session_table_is_the_replicated_definition() {
@@ -1433,7 +1433,7 @@ mod tests {
     /// T4b: a session that plays under a user's own link activates and
     /// renews only while that link is still the account it chose. An
     /// unlink, a re-link to another Plex account, or a legacy row that
-    /// names no account (written before v166) refuses the renewal, so the
+    /// names no account (written before v167) refuses the renewal, so the
     /// session ends on whichever node owns it. A successor keeps its
     /// predecessor's account: another account is not its budget slot.
     #[tokio::test]

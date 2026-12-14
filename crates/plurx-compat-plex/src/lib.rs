@@ -6,6 +6,8 @@
 //! Plex mapping, GDM discovery); plurxd mounts the HTTP routes and wires them
 //! to plurx-core services. It never contacts plex.tv (REQ-PLEX-3).
 
+use axum::http::{header::ACCEPT, HeaderMap};
+
 pub mod gdm;
 pub mod map;
 pub mod xml;
@@ -30,6 +32,18 @@ pub fn identity_container(machine_identifier: &str, version: &str) -> Element {
         .attr("claimed", "0")
         .attr("machineIdentifier", machine_identifier.to_owned())
         .attr("version", version.to_owned())
+}
+
+/// Whether a request to `/` came from a Plex client (vs a browser).
+pub fn looks_like_plex(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-plex-token")
+        || headers.contains_key("x-plex-client-identifier")
+        || headers.contains_key("x-plex-product")
+        || headers
+            .get(ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .map(|a| a.contains("xml") && !a.contains("html"))
+            .unwrap_or(false)
 }
 
 /// Build the root `/` capabilities container.
@@ -77,6 +91,26 @@ mod tests {
         let doc = identity_container("m-123", "0.0.2").to_document();
         assert!(doc.contains("machineIdentifier=\"m-123\""));
         assert!(doc.contains("<MediaContainer"));
+    }
+
+    #[test]
+    fn root_recognizes_plex_headers_and_xml_but_excludes_browser_accept() {
+        use axum::http::HeaderValue;
+
+        let mut headers = HeaderMap::new();
+        assert!(!looks_like_plex(&headers));
+        headers.insert(ACCEPT, HeaderValue::from_static("application/xml"));
+        assert!(looks_like_plex(&headers));
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static("text/html,application/xhtml+xml"),
+        );
+        assert!(!looks_like_plex(&headers));
+        for name in ["x-plex-token", "x-plex-client-identifier", "x-plex-product"] {
+            headers.insert(name, HeaderValue::from_static(""));
+            assert!(looks_like_plex(&headers), "{name}");
+            headers.remove(name);
+        }
     }
 
     #[test]

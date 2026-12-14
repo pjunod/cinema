@@ -1,0 +1,7 @@
+[[fixes]]
+id = "linux-player.eac3-carrier"
+commits = ["855e75830d7001c55622f4412a5bc81bbd335810"]
+source = "clients/linux-player/plurx_player/caps.py"
+source_anchor = '"eac3": 192000'
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_eac3_requires_its_own_192khz_carrier_for_48khz_source(self):"

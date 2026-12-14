@@ -814,6 +814,8 @@ class Authenticator:
     def development_check(self, meta, receipt, run, name, crate):
         """The compile job published this receipt for the snapshot the forge dispatched it on."""
         inputs, units = self.dispatched_inputs(meta)
+        require(inputs.get("units_scope") == "workspace",
+                "the development check did not use the lane's workspace feature selection", NotAdopted)
         require(receipt["commit"] == inputs["commit"], "receipt commit is not the dispatched snapshot", NotAdopted)
         require(crate in units, f"the development check did not name {crate}", NotAdopted)
         # The check built the whole workspace and ran every named crate's tests
@@ -1009,7 +1011,29 @@ def crate_tests(suites, crate, serial):
     return sorted(tests), sorted(serial_found)
 
 
-def filter_expressions(test_ids, suites):
+# Test binaries a target move renamed. The merge-base check runs a head
+# failure where the merge-base builds it: plurxd crate split S0 turned the
+# daemon's unit harness from the binary `plurxd::bin/plurxd` into the lib
+# `plurxd`, so a merge-base before S0 has only the old id and one after it
+# only the new one. nextest rejects a binary_id that matches nothing.
+RENAMED_BINARIES = {"plurxd": "plurxd::bin/plurxd"}
+HTTP_BINARY = "plurxd-http"
+
+
+def exact_binary(binary_id):
+    return f"binary_id(={binary_id})"
+
+
+def either_binary(binary_id):
+    """At the merge-base: the binary under its current id or its pre-move id."""
+    old = RENAMED_BINARIES.get(binary_id)
+    if old is None:
+        return exact_binary(binary_id)
+    names = "|".join(re.escape(name).replace("/", "\\/") for name in (binary_id, old))
+    return f"binary_id(/^(?:{names})$/)"
+
+
+def filter_expressions(test_ids, suites, binary=exact_binary):
     """nextest filtersets selecting exactly `test_ids`, each argument bounded.
 
     Exactness is load-bearing twice: the verdict's exactly-once check, and
@@ -1025,11 +1049,11 @@ def filter_expressions(test_ids, suites):
         names = sorted(by_binary[binary_id])
         runnable = sorted(n for n, ignored in suites.get(binary_id, {}).items() if not ignored)
         if names == runnable:
-            terms.append(f"binary_id(={binary_id})")
+            terms.append(binary(binary_id))
         else:
             for start in range(0, len(names), 200):
                 chunk = " | ".join(f"test(={n})" for n in names[start:start + 200])
-                terms.append(f"binary_id(={binary_id}) & ({chunk})")
+                terms.append(f"{binary(binary_id)} & ({chunk})")
     expressions, current = [], []
     for term in terms:
         if current and len(" | ".join(current + [term])) > MAX_FILTER_BYTES:
@@ -1274,7 +1298,7 @@ def bound_cpus(limit=SHARD_CPUS):
 
 
 # plurxd's playback cache keeps max(1 GiB, 2% of the filesystem) free and
-# refuses every write below that (crates/plurxd/src/playback_cache.rs
+# refuses every write below that (crates/plurxd-media/src/playback_cache.rs
 # `DiskSpace::floor`; tests/validation/test_rust_units.py holds these two
 # numbers to that source). The tests that play real media build that cache in
 # the temp directory, so on a runner whose disk is under the floor they fail
@@ -1623,12 +1647,60 @@ def command_verdict(args):
     return 0
 
 
+def base_suites(path):
+    """Test binary and qualified case inventory from merge-base nextest discovery."""
+    try:
+        listing = read_json(path, limit=256 * 1024 * 1024)
+    except (OSError, ValueError) as error:
+        raise UnitsError(f"merge-base nextest listing is unreadable: {error}") from error
+    require(isinstance(listing, dict) and isinstance(listing.get("rust-suites"), dict),
+            "merge-base nextest listing must contain a rust-suites object")
+    # An empty listing would label every failure "new at head".
+    require(listing["rust-suites"], "merge-base nextest listing names no test binaries")
+    return nextest_suites(listing)
+
+
+def merge_base_binary(test, suites):
+    """The id `test`'s binary has at the merge-base, or None when the merge-base does not build it.
+
+    A binary new at head (a crate or target added since the merge-base) has
+    no merge-base id. nextest rejects a binary_id matching nothing for the
+    whole invocation (exit 94), so such tests are left out of the filter.
+    """
+    binary, name = test.split(" ", 1)
+    if binary == HTTP_BINARY:
+        # The daemon keeps its own library and tests after this extraction.
+        # Resolve the requested name within each actual base binary.
+        for candidate in (HTTP_BINARY, "plurxd", RENAMED_BINARIES["plurxd"]):
+            if name in suites.get(candidate, {}):
+                return candidate
+        return None
+    for candidate in (binary, RENAMED_BINARIES.get(binary)):
+        if candidate is not None and candidate in suites:
+            return candidate
+    return None
+
+
 def command_baseline_filter(args):
     """Filtersets for the failing tests, to run at the merge-base."""
     failures = read_json(args.failures)["failures"]
     tests = sorted(t for tests in failures.values() for t in tests)
     require(tests, "no failures to check")
-    for expression in filter_expressions(tests, {}):
+    if args.base_listing is None:
+        require(not any(crate_of(test.split(" ", 1)[0]) == HTTP_BINARY for test in tests),
+                "HTTP failures require exact merge-base nextest discovery")
+        expressions = filter_expressions(tests, {}, binary=either_binary)
+    else:
+        # Exact merge-base ids, and only for binaries the merge-base builds;
+        # no output means there is nothing to run there.
+        suites = base_suites(args.base_listing)
+        runnable = []
+        for test in tests:
+            binary = merge_base_binary(test, suites)
+            if binary is not None:
+                runnable.append(binary + " " + test.split(" ", 1)[1])
+        expressions = filter_expressions(runnable, {}) if runnable else []
+    for expression in expressions:
         print(expression)
     return 0
 
@@ -1637,9 +1709,35 @@ def command_classify(args):
     """Classify failure provenance for diagnostics, never promotion authority."""
     failures = read_json(args.failures)
     head_failures = failures["failures"]
+    suites = base_suites(args.base_listing) if args.base_listing else None
+    relocated = {}
+    if suites is not None:
+        requested = {test for tests in head_failures.values() for test in tests}
+        for test in sorted(requested):
+            binary, name = test.split(" ", 1)
+            if binary != HTTP_BINARY:
+                continue
+            owner = merge_base_binary(test, suites)
+            if owner is not None and owner != binary:
+                base_key = f"{owner} {name}"
+                previous = RENAMED_BINARIES["plurxd"]
+                if owner == previous:
+                    require(f"plurxd {name}" not in requested,
+                            f"Merge-base case has multiple requested owners: {base_key}")
+                require(base_key not in requested,
+                        f"Merge-base case has multiple requested owners: {base_key}")
+                relocated[base_key] = test
     base_outcomes = {}
     if Path(args.log).exists():
-        base_outcomes = baseline_outcomes(Path(args.log).read_text(encoding="utf-8", errors="replace"))
+        logged = baseline_outcomes(Path(args.log).read_text(encoding="utf-8", errors="replace"))
+        # A merge-base before a rename reports the test under its old binary id.
+        renamed = {old: new for new, old in RENAMED_BINARIES.items()}
+        for key, status in logged.items():
+            binary, name = key.split(" ", 1)
+            head_key = relocated.get(key, renamed.get(binary, binary) + " " + name)
+            require(head_key not in base_outcomes,
+                    f"merge-base log reports {head_key} under both its old and new binary id")
+            base_outcomes[head_key] = status
     pre_existing, new = {}, {}
     for crate, tests in sorted(head_failures.items()):
         for test in tests:
@@ -1649,8 +1747,13 @@ def command_classify(args):
         lines += [f"- pre-existing on main (`{crate}`, diagnostic only): `{t}`" for t in tests]
     for crate, tests in sorted(new.items()):
         for test in tests:
-            state = ("passes at the merge-base" if base_outcomes.get(test) == "PASS"
-                     else "not run at the merge-base (absent there, or it did not build)")
+            if base_outcomes.get(test) == "PASS":
+                state = "passes at the merge-base"
+            elif suites is not None and merge_base_binary(test, suites) is None:
+                subject = "test case" if test.startswith(HTTP_BINARY + " ") else "test binary"
+                state = f"new at head: its {subject} is absent at the merge-base"
+            else:
+                state = "not run at the merge-base (absent there, or it did not build)"
             lines.append(f"- NEW failure (`{crate}`, {state}): `{test}`")
     summarize(lines)
     write_json(STATE / "classification.json", {"pre_existing": pre_existing, "new": new})
@@ -1763,7 +1866,9 @@ def command_devcheck_receipts(args):
     write_crate_receipts(args.output, out)
     failures = {r["crate"]: r["failed"] for r in out if r["failed"]}
     lines = [f"Rust units development check: {sum(len(r['passed']) for r in out)} passed, "
-             f"{sum(map(len, failures.values()))} failed. A lane on the same crate keys adopts the passes."]
+             f"{sum(map(len, failures.values()))} failed."]
+    if os.environ.get("UNITS_SCOPE") == "workspace":
+        lines.append("A lane on the same crate keys adopts the passes.")
     lines += [f"- `{crate}` failed: " + ", ".join(f"`{t}`" for t in tests[:20]) for crate, tests in failures.items()]
     lines += [f"- incomplete: {problem}" for problem in problems]
     summarize(lines)
@@ -1840,10 +1945,12 @@ def main(argv=None):
     p.set_defaults(func=command_verdict)
     p = sub.add_parser("baseline-filter", help="filtersets for the failures, for the merge-base run")
     p.add_argument("--failures", default=str(STATE / "failures.json"))
+    p.add_argument("--base-listing", help="the merge-base's `cargo nextest list --message-format json`")
     p.set_defaults(func=command_baseline_filter)
     p = sub.add_parser("classify", help="pre-existing versus new failures")
     p.add_argument("--failures", default=str(STATE / "failures.json"))
     p.add_argument("--log", required=True, help="the merge-base nextest output")
+    p.add_argument("--base-listing", help="the merge-base's `cargo nextest list --message-format json`")
     p.set_defaults(func=command_classify)
     p = sub.add_parser("devcheck-filter", help="nextest archive filterset for a development check's crates")
     p.add_argument("--crates", required=True)

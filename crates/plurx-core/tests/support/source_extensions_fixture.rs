@@ -75,8 +75,12 @@ pub(crate) const SOURCE_FIXTURE_SCHEMA: &str = concat!(
     include_str!("../../src/store/background_jobs_source_service.sql"),
 );
 
+// These two receipt triggers attach to a Source table but belong to the
+// command dispatch catalogue, which its own exact rewind checks separately.
 pub(crate) const SOURCE_TAIL_SHAPE: &str = "SELECT type,name,sql FROM sqlite_master
- WHERE sql IS NOT NULL AND (
+ WHERE sql IS NOT NULL AND name NOT IN (
+ 'job_dispatch_source_lease_receipt_insert', 'job_dispatch_source_lease_receipt_update'
+ ) AND (
  name GLOB 'foreground_source_*' OR name GLOB 'background_source_*'
  OR name GLOB 'playback_analysis_*' OR name='analysis_source_checkpoints'
  OR name='source_io_occupancy' OR name GLOB 'dispatch_turn_*'
@@ -1291,24 +1295,25 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
-/// Rewind the Plex source connector tables (v160 accounts, v161 imports, v162
-/// sessions, v163 server epochs, v164 the session player key, v165 the
-/// session predecessor and v166 its playing account, which go with their
+/// Rewind the Plex source connector tables (v161 accounts, v162 imports, v163
+/// sessions, v164 server epochs, v165 the session player key, v166 the
+/// session predecessor and v167 its playing account, which go with their
 /// table). They are newest and
-/// independent of every older extension, so the fixture drops them only when
+/// independent of every older extension (v160 dispatch is rewound after
+/// them), so the fixture drops them only when
 /// they are empty.
-fn rewind_empty_plex_to_v159(conn: &rusqlite::Connection) {
+pub(super) fn rewind_empty_plex_to_v160(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("Plex ordinal");
-    if !(160..=166).contains(&version) {
+    if !(161..=167).contains(&version) {
         return;
     }
     let tables = [
-        (163, "plex_server_epochs"),
-        (162, "sharing_plex_sessions"),
-        (161, "sharing_plex_imports"),
-        (160, "plex_accounts"),
+        (164, "plex_server_epochs"),
+        (163, "sharing_plex_sessions"),
+        (162, "sharing_plex_imports"),
+        (161, "plex_accounts"),
     ];
     within_fixture_savepoint(conn, || {
         for (introduced, table) in tables {
@@ -1322,9 +1327,127 @@ fn rewind_empty_plex_to_v159(conn: &rusqlite::Connection) {
             conn.execute_batch(&format!("DROP TABLE {table};"))
                 .expect("drop Plex table");
         }
-        conn.pragma_update(None, "user_version", 159)
+        conn.pragma_update(None, "user_version", 160)
             .expect("Plex rewind ordinal");
     });
+}
+
+pub(crate) const DISPATCH_FIXTURE_SHAPE_SQL: &str =
+    "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND ( \
+     name GLOB 'job_dispatch_*' OR name GLOB 'background_job_*_commands' \
+     OR name IN ('background_analysis_cancelled','background_prediction_retired', \
+                 'background_artifact_repair_stopped','background_transcode_producer_recorded')) ORDER BY name";
+
+fn dispatch_fixture_shape(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    conn.prepare(DISPATCH_FIXTURE_SHAPE_SQL)
+        .expect("command family fixture catalog")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("command family fixture query")
+        .collect::<Result<_, _>>()
+        .expect("command family fixture rows")
+}
+
+pub(crate) fn dispatch_fixture_empty_queries(shape: &[(String, String)]) -> Vec<String> {
+    shape
+        .iter()
+        .filter(|(_, ddl)| ddl.starts_with("CREATE TABLE"))
+        .map(|(name, _)| {
+            if name == "job_dispatch_schema" {
+                "SELECT 1 - count(*) AS value FROM job_dispatch_schema WHERE singleton=1 AND version=1"
+                    .to_owned()
+            } else {
+                assert!(name.starts_with("background_job_") && name.ends_with("_commands"));
+                assert!(name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_'));
+                format!("SELECT count(*) AS value FROM {name}")
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn dispatch_fixture_rewind(shape: &[(String, String)]) -> Vec<String> {
+    let witness = rusqlite::Connection::open_in_memory().expect("dispatch fixture");
+    witness
+        .execute_batch(
+            "CREATE TABLE analysis_requests(id);
+         CREATE TABLE background_predictions(id);
+         CREATE TABLE background_artifact_repairs(id);
+         CREATE TABLE background_job_waiters(id);
+         CREATE TABLE background_transcode_artifacts(id);
+         CREATE TABLE background_library_requests(id);
+         CREATE TABLE background_source_service_grants(id);",
+        )
+        .expect("dispatch dependencies");
+    let legacy = [
+        (
+            "background_analysis_cancelled",
+            "analysis_requests",
+            include_str!("../../src/store/background_jobs_schema.sql"),
+        ),
+        (
+            "background_prediction_retired",
+            "background_predictions",
+            include_str!("../../src/store/background_jobs_predictions.sql"),
+        ),
+        (
+            "background_artifact_repair_stopped",
+            "background_artifact_repairs",
+            include_str!("../../src/store/background_jobs_integrity.sql"),
+        ),
+        (
+            "background_transcode_producer_recorded",
+            "background_transcode_artifacts",
+            include_str!("../../src/store/background_jobs_integrity.sql"),
+        ),
+    ];
+    for (name, table, _) in legacy {
+        witness
+            .execute_batch(&format!(
+                "CREATE TRIGGER {name} AFTER UPDATE ON {table} BEGIN SELECT 1; END;"
+            ))
+            .expect("legacy trigger fixture");
+    }
+    witness
+        .execute_batch(include_str!(
+            "../../src/store/background_job_dispatch_expand.sql"
+        ))
+        .expect("expanded dispatch fixture");
+    assert_eq!(shape, dispatch_fixture_shape(&witness));
+    let mut statements = Vec::new();
+    for kind in ["TRIGGER", "VIEW", "TABLE"] {
+        let prefix = format!("CREATE {kind} ");
+        for (name, ddl) in shape {
+            if ddl.starts_with(&prefix) {
+                statements.push(format!("DROP {kind} {name};"));
+            }
+        }
+    }
+    for (name, _, sql) in legacy {
+        let create = format!("CREATE TRIGGER IF NOT EXISTS {name}");
+        let start = sql.find(&create).expect("published legacy trigger");
+        let end = sql[start..].find("\nEND;").expect("legacy trigger end") + "\nEND;".len();
+        statements.push(sql[start..start + end].to_owned());
+    }
+    statements
+}
+
+pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("dispatch ordinal");
+    if version != 160 {
+        return;
+    }
+    let shape = dispatch_fixture_shape(conn);
+    let mut plan = dispatch_fixture_rewind(&shape);
+    for query in dispatch_fixture_empty_queries(&shape) {
+        let count: i64 = conn
+            .query_row(&query, [], |row| row.get(0))
+            .expect("dispatch envelope inventory");
+        assert_eq!(count, 0, "dispatch family must be empty: {query}");
+    }
+    plan.push("PRAGMA user_version=159;".to_owned());
+    conn.execute_batch(&plan.join("\n"))
+        .expect("rewind empty dispatch fixture");
 }
 
 /// Remove the v159 Activity later-run indexes: two indexes over tables that
@@ -1809,7 +1932,8 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
     // Rewind appended extensions in reverse order: the Plex tables
-    // (v160-v166), then the Activity later-run indexes (v159), then terminal history sweep version 2
+    // (v161-v167), then dispatch (v160), then the Activity later-run
+    // indexes (v159), then terminal history sweep version 2
     // (v158), then provisional subtitle source proofs (v157), then F+
     // retention by key (v156), then the terminal history sweep (v155), then the
     // apply-path indexes (v154), then per-job required resources (v153), then
@@ -1818,7 +1942,8 @@ fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
-        rewind_empty_plex_to_v159(conn);
+        rewind_empty_plex_to_v160(conn);
+        rewind_dispatch_to_v159(conn);
         rewind_later_run_indexes_to_v158(conn);
         rewind_history_sweep_v2_to_v157(conn);
         rewind_empty_provisional_proof_to_v156(conn);

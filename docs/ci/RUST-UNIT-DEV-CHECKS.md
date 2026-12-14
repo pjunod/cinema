@@ -24,15 +24,17 @@ time, at about 3.3 lane runs per landing.
 
 ```bash
 ci-fleet compile submit --units 'plurxd plurx-core' --wait
-ci-fleet compile submit --units plurxd --units-filter 'test(/fel_requalification/)' --wait
+ci-fleet compile submit --units plurxd-media-core --units-filter 'test(/the_stale_fel_pass_is_due_once_per_interval/)' --wait
+ci-fleet compile submit --units plurxd --units-scope workspace --wait
 ```
 
 `--units` names unit crates. `--units-filter` takes a nextest filterset and
-runs only the tests of those crates it matches. Without it the check runs each
-crate's whole listing, as the lane would, and a lane with the same key then
-skips the crate outright. Snapshot the tree you will push: the receipt binds to
-that tree's content, not to a branch or a commit. A check runs no command and
-keeps no artifacts; use `--command` for anything else.
+runs only the tests of those crates it matches. Omitting the filter runs each
+selected package's whole test listing. Choose `--units-scope workspace` if you
+need the requested lane to adopt eligible passes. The Forgejo Compile workflow
+also exposes this as the `units_scope` input. The resulting receipts bind to
+the snapshot's content.
+A units check runs the CI test harness and reports its own test result.
 
 ## What the check runs
 
@@ -40,12 +42,14 @@ The same `compile` job (same runner label, container, 90-minute limit and
 job name, so the ci-fleet background policy and its catalog profile are
 unchanged) takes the `units` branch instead of running a command:
 
-1. builds `cargo nextest archive --workspace --exclude plurx-cluster-check` of
-   the named crates' test binaries, so feature unification is the lane's.
-   Crate sources come from a fresh Cargo home, downloaded and checked against
-   `Cargo.lock`, not from the cache disk other jobs write. Cargo
-   configuration from outside the checkout and compiler wrappers are refused.
-   The target directory stays warm (see the trust base below);
+1. builds a nextest archive with one `--package` per named crate. The
+   `workspace` scope instead selects the whole unit workspace to match the
+   lane's feature unification. Crate sources come from a fresh Cargo home and
+   are checked against `Cargo.lock`. The build uses a runner-local Cargo
+   target when it has space. On a smaller persistent disk a targeted check uses
+   a 6 GiB `sccache` for reusable Rust compiler outputs and links on workspace
+   scratch. Workspace checks still build on scratch when the target cache lacks
+   space. Job logs show the cache mode and compiler hit statistics;
 2. lists the archive exactly as the lane's plan step does, and once more with
    the filterset; `devcheck-plan` is the lane's `make_plan` of those crates
    with nothing adopted, narrowed to the matching tests, in one shard;
@@ -53,10 +57,10 @@ unchanged) takes the `units` branch instead of running a command:
    pinned nextest, `--profile ci`, two test threads on at most three CPUs, an
    8 MiB stack, D-Bus, the FFmpeg action and frames with checkpoints. The
    job's tokens and the Cargo target directory are withheld from the tests;
-4. `devcheck-receipts` writes one receipt per crate, named
+4. in workspace scope, `devcheck-receipts` publishes one receipt per crate, named
    `rust-units-<crate>-<key>` like the lane's, with the compile job as
-   publisher and evidence, and uploads them (14-day retention). The job then
-   fails if any named test failed or did not run. Its passes stay published.
+   publisher and evidence (14-day retention). In either scope, the job fails
+   if any named test failed or did not run.
 
 ## When the lane adopts a check's receipt
 
@@ -64,8 +68,8 @@ unchanged) takes the `units` branch instead of running a command:
 when the forge's own records show all of these:
 
 - the run is `compile.yml`, dispatched on `main`; the dispatch payload the forge
-  recorded names this snapshot commit, names the crate in `units`, and has no
-  command;
+  recorded names this snapshot commit, names the crate in `units`, selects
+  `units_scope: workspace`, and has no command;
 - the job named `compile` (by the runner's own first log line) is terminal and
   not cancelled, and its log shows this artifact being uploaded;
 - the key recomputed by the lane's code from the snapshot commit equals the
@@ -101,8 +105,8 @@ check, because its recorded dispatch has a command. A branch's own
 
 Still in the trust base, as for the lane's own receipts:
 
-- **The persistent target directory.** It is on the compile slot's cache
-  disk, which other jobs write: CI Rust jobs and `--command` requests. A job
+- **The persistent target directory.** It lives on the compile slot's cache
+  disk, which other jobs can write. A job
   that plants a stale-fingerprinted artifact there can change what a later
   check runs. The lane's compile-pool archive build has the same exposure.
   Fresh crate sources narrow it. A cache seeded only by `main` and read-only to

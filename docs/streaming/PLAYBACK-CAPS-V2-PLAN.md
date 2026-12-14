@@ -762,7 +762,7 @@ decode-order grid. Measured: ~410 display-order inversions in 819 frames on
 an ordinary three-B-frame encode, on every GOP, seek or no seek. The
 conversion runs on the **far side of the muxer** instead — one ffmpeg, one
 timeline, plurx rewriting the RPU NAL units inside the fragments it already
-parses. `crates/plurxd/src/dvpipe.rs` carries the full account.
+parses. `crates/plurxd-base/src/dvpipe.rs` carries the full account.
 
 **And MEL/FEL is not in `reasons`.** It cannot be: the distinction lives in
 the RPU, so it is not known until the stream is running, while `reasons` is

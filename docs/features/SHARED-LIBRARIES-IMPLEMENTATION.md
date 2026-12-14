@@ -2998,7 +2998,7 @@ fixture remains pending execution from this newly committed combined source.
 The candidate [relative HLS grammar](../../crates/plurx-core/src/sharing_resources.rs)
 is derived from the actual
 [router](../../crates/plurxd/src/http/mod.rs),
-[master/subtitle generator](../../crates/plurxd/src/http/hls/playlist_text.rs),
+[master/subtitle generator](../../crates/plurxd-media/src/playlist_text.rs),
 [rolling start/discontinuity projection](../../crates/plurxd/src/transcode/rolling/segment_index.rs),
 [init-object naming](../../crates/plurxd/src/transcode/session_request.rs), and
 [TS muxer arguments](../../crates/plurx-core/src/transcode/mod.rs).

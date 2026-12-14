@@ -54,7 +54,8 @@ class CallSequence(LauncherCase):
         first = s.requests[redeem]
         self.assertIsNone(bearer(first), "the code is redeemed without a bearer")
         self.assertEqual(first["body"], {"code": CODE, "device": "plurx Player (Linux)"})
-        self.assertEqual(s.requests[decision]["query"], {"force": ["auto"], "audio": ["1"]})
+        self.assertEqual(s.requests[decision]["query"],
+                         {"force": ["auto"], "transport": ["mpv"], "audio": ["1"]})
         for r in s.requests[1:]:
             capability = r["path"].startswith("/api/v1/hls/")
             self.assertEqual(bearer(r), None if capability else f"Bearer {TOKEN}", r["path"])
@@ -162,7 +163,7 @@ class Position(LauncherCase):
 class ControlContract(LauncherCase):
     def test_the_first_control_exchange_is_the_one_the_server_validates(self):
         # tests/fixtures/control-request-v1.json is also parsed and validated by
-        # the server's own ControlRequestV1 (crates/plurxd/src/playback_control/
+        # the server's own ControlRequestV1 (crates/plurxd-playback/src/playback_control/
         # tests.rs), so a body the server would refuse cannot pass here. The
         # first exchange must carry capabilities: without them the server
         # answers 400 and every later exchange 409 (the launcher shipped so).

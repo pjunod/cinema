@@ -914,6 +914,37 @@ async fn movie_placement_files_and_browse() {
 }
 
 #[tokio::test]
+async fn home_preview_uses_bounded_library_lists_and_item_keys() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    let plan = store
+        .with_conn(|conn| {
+            for limit_parameter in ["?1", "$1"] {
+                let sql = crate::store::home_preview_sql("i.id", limit_parameter);
+                let statement = conn.prepare(&sql)?;
+                assert_eq!(statement.parameter_count(), 1, "{limit_parameter}");
+            }
+            let sql = crate::store::home_preview_sql("i.id", "?1");
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let plan = stmt
+                .query_map([24], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(plan)
+        })
+        .await
+        .expect("Home preview plan");
+    assert!(
+        plan.iter()
+            .any(|entry| entry.contains("CORRELATED LIST SUBQUERY")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|entry| entry.contains("SEARCH i USING INTEGER PRIMARY KEY")),
+        "{plan:?}"
+    );
+}
+
+#[tokio::test]
 async fn show_hierarchy_and_prune() {
     let store = SqliteStore::open_in_memory().expect("open");
     let lib = store

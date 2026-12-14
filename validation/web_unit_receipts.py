@@ -52,7 +52,14 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # The Plex source connector adds only the Plex settings Node test to
 # web-unit-check.
 # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
-MAKEFILE_SHA256 = '5cda78e4e5654ffe8262d31feafb8f32e5445c4b4b60ae2b0ef1d9683128c5fc'
+# The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+# library (`-p plurxd --lib` for `-p plurxd --bin plurxd`); no web command changes.
+# The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+# cluster-wal-check at `-p plurxd-cluster --lib`; no web command changes.
+# HTTP extraction changes only the package for 64 cluster-wal-check tests.
+# Only build stamp comments changed in the Makefile.
+# The Plex source connector adds one Node test line (plex-settings.test.js).
+MAKEFILE_SHA256 = '858370b7c83e70f963d0bc765e940b32a34983cb75655ea310ee2cd25c190b64'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

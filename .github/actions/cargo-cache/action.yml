@@ -27,6 +27,9 @@ outputs:
   target-dir:
     description: Absolute Cargo target directory selected for this lane.
     value: ${{ steps.configure.outputs.target_dir }}
+  compiler-cache-dir:
+    description: Bounded runner-local cache directory when Cargo's target must use the workspace.
+    value: ${{ steps.configure.outputs.compiler_cache_dir }}
   cache-root:
     description: Canonical persistent Cargo root, empty for hosted jobs.
     value: ${{ steps.configure.outputs.cache_root }}
@@ -124,8 +127,10 @@ runs:
         # those self-hosted jobs on a bounded local cache by selecting a
         # job-scoped root inside the workspace. Propagate the effective value
         # so the post-job finalizer validates the same filesystem namespace.
+        durable_cache=true
         if [ -n "${RUNNER_TOOL_CACHE:-}" ] \
           && [ ! -d "$RUNNER_TOOL_CACHE" ]; then
+          durable_cache=false
           RUNNER_TOOL_CACHE="$GITHUB_WORKSPACE/.runner-tool-cache"
           mkdir -p "$RUNNER_TOOL_CACHE"
           export RUNNER_TOOL_CACHE
@@ -135,6 +140,7 @@ runs:
           || [ -z "${RUNNER_TOOL_CACHE:-}" ]; then
           target_dir="$GITHUB_WORKSPACE/target"
           echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
+          echo 'Cargo target cache: workspace (runner tool cache unavailable)'
           echo "local=false" >> "$GITHUB_OUTPUT"
           echo "target_dir=$target_dir" >> "$GITHUB_OUTPUT"
           echo "cache_root=" >> "$GITHUB_OUTPUT"
@@ -202,9 +208,20 @@ runs:
           exit 1
         }
         if (( target_available_kib / 1024 / 1024 < required_disk_gb )); then
+          if [ "$durable_cache" = true ]; then
+            echo "compiler_cache_dir=$target_dir/sccache" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Cargo target cache: workspace (runner cache has $((target_available_kib / 1024 / 1024)) GiB free, needs ${required_disk_gb} GiB)"
           target_dir="$GITHUB_WORKSPACE/target"
           mkdir -p -- "$target_dir"
           "$GITHUB_WORKSPACE/scripts/ci-require-disk" "$target_dir" "$required_disk_gb"
+        else
+          contents=$(find "$target_dir" -mindepth 1 -maxdepth 1 -name .rustc_info.json -print -quit)
+          if [ -z "$contents" ]; then
+            echo "Cargo target cache: runner-local, empty"
+          else
+            echo "Cargo target cache: runner-local, populated"
+          fi
         fi
         {
           echo "CARGO_HOME=$cargo_home"
