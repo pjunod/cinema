@@ -1214,10 +1214,22 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             "admin and household readers generated duplicate peer requests: {requests}"
         );
         if requests == 0 {
+            // No new physical request: a reader either joined a peer wave that
+            // was already in flight or still cached, which answered, or the
+            // peer deadline expired before the proxy saw a request. Each
+            // caller must report one of those truthfully. The loop retries
+            // until one wave makes exactly one request.
+            let truthful = |detail: &Value| {
+                let answered = detail["activity_nodes"]
+                    .as_array()
+                    .expect("activity nodes")
+                    .iter()
+                    .any(|node| node["node_id"] == remote_node && node["status"] == "answered");
+                answered || peer_activity_temporarily_unavailable(detail, &remote_node)
+            };
             assert!(
-                peer_activity_temporarily_unavailable(&admin_view, &remote_node)
-                    && peer_activity_temporarily_unavailable(&household_view, &remote_node),
-                "zero peer requests produced a non-transient privacy result:\nadmin: {admin_view}\nhousehold: {household_view}"
+                truthful(&admin_view) && truthful(&household_view),
+                "zero peer requests produced a non-truthful peer result:\nadmin: {admin_view}\nhousehold: {household_view}"
             );
         }
         assert!(
