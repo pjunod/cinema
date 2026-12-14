@@ -10586,8 +10586,8 @@ impl JobManager {
     /// Built inline, unoptimized builds laid its state out in the drain's and
     /// the queue worker's stack frames (about 0.8 MiB each), and the cluster
     /// daemon contracts overflowed a 2 MiB worker stack at startup. Boxing it
-    /// keeps the drain the size of its own loop, as `vod_resurrected_before`
-    /// does for the HLS segment path.
+    /// keeps the drain the size of its own loop, as the HLS segment path
+    /// does for its rare resurrection branch.
     #[inline(never)]
     fn cluster_fragment_index_job<'a>(
         self: Arc<Self>,
