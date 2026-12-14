@@ -422,20 +422,27 @@ test("the pinned strip keeps the complete picture and buffer beside both buttons
     await page.locator('#statsov [data-pi-action="pin"]').click();
     for(const width of [320,360,390,430,561,701,800,1024]){
       await page.setViewportSize({width,height:810});
-      const fit=await page.evaluate(()=>{
-        const strip=document.getElementById("pistrip");
-        strip.innerHTML=playbackInfoStripHtml({strip:[
-          {id:"method",strong:"Direct Stream",glyph:"swap",role:"info"},
-          {id:"picture",text:"3840×2160",range:"Dolby Vision 8.1"},
-          {id:"buffer",label:"Buffer",strong:"119.8 s"},
-          {id:"audio",text:"English · Dolby TrueHD 7.1",optional:true},
-          {id:"rate",text:"110.4 Mbps",optional:true}]});
-        const items=strip.querySelector(".pi-strip-items");
-        return {overflow:items.scrollWidth-items.clientWidth,
-          visible:[...items.children].slice(0,3).every(el=>el.offsetWidth>0),
-          targets:[...strip.querySelectorAll("button")].filter(el=>el.offsetWidth>=44&&el.offsetHeight>=44).length};
-      });
-      assert.deepEqual(fit,{overflow:0,visible:true,targets:2},`strip at ${width}px`);
+      // Wider letters stand in for a platform whose system font is wider
+      // than this host's: the fit must not depend on one font's metrics.
+      for(const spacing of ["","1.5px"]){
+        const fit=await page.evaluate(spacing=>{
+          const strip=document.getElementById("pistrip");
+          strip.style.letterSpacing=spacing;
+          strip.innerHTML=playbackInfoStripHtml({strip:[
+            {id:"method",strong:"Direct Stream",glyph:"swap",role:"info"},
+            {id:"picture",text:"3840×2160",range:"Dolby Vision 8.1"},
+            {id:"buffer",label:"Buffer",strong:"119.8 s"},
+            {id:"audio",text:"English · Dolby TrueHD 7.1",optional:true},
+            {id:"rate",text:"110.4 Mbps",optional:true}]});
+          const items=strip.querySelector(".pi-strip-items");
+          return {overflow:items.scrollWidth-items.clientWidth,
+            visible:[...items.children].slice(0,3).every(el=>el.offsetWidth>0),
+            complete:[...items.children].slice(1,3).every(el=>el.scrollWidth<=el.clientWidth),
+            targets:[...strip.querySelectorAll("button")].filter(el=>el.offsetWidth>=44&&el.offsetHeight>=44).length};
+        },spacing);
+        assert.deepEqual(fit,{overflow:0,visible:true,complete:true,targets:2},
+          `strip at ${width}px${spacing?` with letters ${spacing} wider`:""}`);
+      }
     }
   }finally{await browser.close();}
 });

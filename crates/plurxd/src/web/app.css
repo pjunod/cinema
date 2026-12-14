@@ -3555,7 +3555,12 @@
   font:400 14px/1.43 var(--font,system-ui,sans-serif);font-variant-numeric:tabular-nums;white-space:nowrap}
 .pi-strip[hidden]{display:none}
 .pi-strip-items{display:flex;align-items:center;gap:16px;min-width:0;overflow:hidden}
-.pi-strip-item{display:inline-flex;align-items:center;gap:4px}
+.pi-strip-item{display:inline-flex;align-items:center;gap:4px;flex:none}
+/* When the line runs out of room the method word gives way, behind its glyph:
+   the picture and the buffer are the readings the viewer pinned the strip for,
+   and how wide a font draws them is not this sheet's to know. */
+.pi-strip-item[data-pi-key="strip:method"]{flex:0 1 auto;min-width:0}
+.pi-strip-item[data-pi-key="strip:method"] b{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .pi-strip b{font-weight:600;color:var(--text)}
 .pi-sbtn{min-width:44px;min-height:44px;margin:-8px -4px;display:grid;place-items:center;border-radius:8px;
   background:none;border:0;color:var(--muted);cursor:pointer}
