@@ -5861,8 +5861,14 @@ assert.equal(context.ACT_TIMER, null);
             image,
             "^" + re.escape(FLEET_REGISTRY_EXPR) + r"/noirr/plurx-ci@sha256:[0-9a-f]{64}$",
         )
+        # The shards run in CI Fleet VMs sized to them; every general job
+        # keeps the general-job cap in the same image.
         self.assertEqual(
-            "--memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096", expected.group(2)
+            "--memory 7168m --memory-swap 7168m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096",
+            expected.group(2),
+        )
+        general_container = expected.group(0).replace(
+            expected.group(2), "--memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096"
         )
         # The only general-lane jobs outside the image, each with the reason
         # it is outside. A job leaves this table by entering the image;
@@ -5932,7 +5938,7 @@ assert.equal(context.ACT_TIMER, null);
                         seen.add((relative, name))
                         self.assertNotIn(image, header, "this job entered the image; drop its row")
                         continue
-                    self.assertIn(expected.group(0), header)
+                    self.assertIn(general_container, header)
                     self.assertEqual(1, len(re.findall(r"(?m)^    container:", block)))
                     # The image is the environment: nothing a job needs is
                     # downloaded into it per run.
@@ -5955,8 +5961,10 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(1, len(digests), "the workflows pin more than one plurx-ci digest")
         for job in ("paperwork", "scope", "preflight", "web_compile", "promotion_gate"):
             self.assertIn((".forgejo/workflows/main-fast-lane.yml", job), inside)
-        for job in ("select", "shard", "verdict", "gate"):
+        # The shard job, in its CI Fleet VM, is the source of `image` above.
+        for job in ("select", "verdict", "gate"):
             self.assertIn((".forgejo/workflows/rust-units.yml", job), inside)
+        self.assertNotIn((".forgejo/workflows/rust-units.yml", "shard"), inside)
 
         # The image has one definition and one publication path: the `ci`
         # stage, built and pushed by ci-image.yml, which then runs both
@@ -6041,7 +6049,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("        shell: bash\n", publish)
         probe = image_jobs["probe"]
         self.assertIn("      image: ${{ needs.publish.outputs.image }}\n", probe)
-        self.assertIn("      options: " + expected.group(2) + "\n", probe)
+        self.assertIn("      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096\n", probe)
         self.assertIn("    defaults:\n      run:\n        shell: bash\n", probe)
         self.assertIn("          fetch-depth: 0\n", probe)
         self.assertIn("python3 scripts/provision-hiqlite-upstream", probe)
