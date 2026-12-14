@@ -1,7 +1,8 @@
 //! Real selected-store fixtures for B-to-Source playback qualification.
 //! These helpers install only the production pre-serving factories.
 use super::shared_source_playback::{
-    real_source_start_fixture_with_budget, RealSourceStartFixture, SourceFixtureMode,
+    real_source_start_fixture_with_budget, real_source_start_fixture_with_custody,
+    RealSourceStartFixture, SourceFixtureMode,
 };
 use axum::{body::Body, http::Request, response::IntoResponse};
 use plurx_core::{
@@ -55,6 +56,19 @@ async fn build_receiver_fixture(
     mode: SourceFixtureMode,
     advertised_http: Option<tokio::net::TcpListener>,
     fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
+) -> RealReceiverFixture {
+    build_receiver_fixture_with_custody(address, mode, advertised_http, fixture_body_budget, false)
+        .await
+}
+
+/// `custody` opens Source resource custody even for a copy Start, for a pair
+/// whose session later reopens or hands off into an encoded recipe.
+async fn build_receiver_fixture_with_custody(
+    address: IpAddr,
+    mode: SourceFixtureMode,
+    advertised_http: Option<tokio::net::TcpListener>,
+    fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
+    custody: bool,
 ) -> RealReceiverFixture {
     let directory = crate::test_tempdir().expect("real B directory");
     // The startup socket owner serves on the caller's bound HTTP socket, so
@@ -112,9 +126,13 @@ async fn build_receiver_fixture(
         .sharing_identity(crate::state::clock_ms())
         .await
         .expect("actual B sharing identity");
-    let source =
+    let source = if custody {
+        real_source_start_fixture_with_custody(mode, Some(identity.server_id), fixture_body_budget)
+            .await
+    } else {
         real_source_start_fixture_with_budget(mode, Some(identity.server_id), fixture_body_budget)
-            .await;
+            .await
+    };
     let mut state = super::source_actor_test_state();
     state.store = Arc::clone(&selected.store);
     state.node_id = selected.identity.node_id.clone();
@@ -1942,9 +1960,15 @@ impl PinnedPair {
     ) -> Self {
         use axum::http::StatusCode;
         use plurx_core::sharing_tls::{LiveNodeTls, SharingTlsListener};
-        let fixture =
-            build_receiver_fixture(address, SourceFixtureMode::Copy, None, fixture_body_budget)
-                .await;
+        // Both pinned-pair tests reopen or hand off into a 144-row encode.
+        let fixture = build_receiver_fixture_with_custody(
+            address,
+            SourceFixtureMode::Copy,
+            None,
+            fixture_body_budget,
+            true,
+        )
+        .await;
         let tls = Arc::new(
             LiveNodeTls::open(
                 &fixture.directory().join("source-runtime-tls"),
