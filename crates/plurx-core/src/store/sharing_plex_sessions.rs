@@ -90,6 +90,9 @@ fn plex_budget() -> String {
 
 /// Activation guard. Parameters: $1-$5 authority, $6 incarnation, $7 recipe,
 /// $8 session, $9 row JSON; `floor` may use $10-$12.
+/// The Plex-row half of the id-reuse check covers only rows the day-old prune
+/// has not removed; ids are server-minted UUIDv4s, and a pruned row's route is
+/// already gone, so a reused id cannot meet a live predecessor.
 pub(super) fn plex_activation_predicate(floor: &str) -> String {
     let exact = exact_row("$9");
     format!("{} AND {} AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6 AND NOT (s.user_id=$2 AND s.recipe_json=$7 AND s.session_id=$8 AND s.state='active' AND s.publication_ready_at_ms=9223372036854775807 AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=s.incarnation_id AND {exact}))) AND NOT EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE (p.incarnation_id=$6 OR p.plex_session=$6) AND NOT (p.incarnation_id=$6 AND {exact} AND EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6))) AND ({}) AND ({floor})", plex_authority_predicate(), playing_link("json_extract($9,'$.playing_user_id')", "json_extract($9,'$.playing_account_uuid')"), plex_budget())
