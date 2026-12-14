@@ -607,11 +607,12 @@ fn a_closed_contained_producer_readmits_its_successor_with_canonical_claims() {
     let rebound = &state.entries[&rebound_id];
     assert!(state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
 
-    // Losing known capacity at the same epoch changes claim normalization;
-    // the old pair and the single original charge remain untouched.
+    // Losing known capacity at the same epoch would change a fresh
+    // normalization, but the paid grant keeps its admitted pair: refusing it
+    // would fail the seek after the predecessor closed, for no safety gain.
     state.cap.memory_bytes = Metric::Unknown(UnknownReason::InsufficientEvidence);
     let rebound = &state.entries[&rebound_id];
-    assert!(!state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
+    assert!(state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
     assert_eq!((rebound.memory_claim, rebound.task_claim), canonical);
     assert_eq!(state.entries.len(), 1);
     assert_eq!(state.used, vector(4, 8));
@@ -654,6 +655,12 @@ fn a_serialized_native_successor_keeps_the_original_launch_proposal() {
     for changed in [None, Some(contained(7, 4)), Some(contained(8, 3))] {
         assert!(!state.rebound_claim_matches(rebound, wanted, claim, Some(bound), changed));
     }
+    // The first known memory sample at the same epoch would make a fresh
+    // admission bounded, but the serialized grant stays consumable with the
+    // pair it was admitted with.
+    state.cap.memory_bytes = Metric::Known(100);
+    let rebound = &state.entries[&successor.custody_binding().reservation];
+    assert!(state.rebound_claim_matches(rebound, wanted, claim, Some(bound), Some(bound)));
     assert_eq!(state.entries.len(), 1);
     assert_eq!(state.used, vector(4, 8));
     drop(state);

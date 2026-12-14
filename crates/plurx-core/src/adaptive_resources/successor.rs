@@ -4,9 +4,12 @@
 //!
 //! The predecessor stays charged until its physical close receipt. The
 //! successor's reservation is then made in the same ledger critical section
-//! that releases the predecessor. A successor demand no larger than the
-//! predecessor's is a pure rebind and is never re-admitted. A larger demand
-//! is admitted with the predecessor removed, so only the difference must fit.
+//! that releases the predecessor. When neither generation is contained, a
+//! successor demand no larger than the predecessor's is a pure rebind and is
+//! never re-admitted. A larger demand, or either generation contained (its
+//! claims depend on current capacity), is admitted with the predecessor
+//! removed, so only the difference must fit; that admission can refuse even
+//! a same-size seek.
 //! A refusal changes nothing; the caller then closes the predecessor through
 //! its ordinary receipt, which refunds it whole.
 //!
@@ -126,6 +129,7 @@ pub(super) fn rebind_locked(
         return Err(AdmissionRefusal::InvalidTransition);
     }
     // A contained predecessor's task ceilings are re-derived by admission.
+    // Its successor may be uncontained: fresh admission then serializes it.
     let no_larger = !retained_predecessor
         && old.contained.is_none()
         && contained.is_none()
