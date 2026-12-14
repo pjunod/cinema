@@ -1551,6 +1551,10 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   p.hdr10plus=state.hdr10plus||null;
   p.sessionId=state.sessionId;
   p.deliveredAudio=state.deliveredAudio||null;
+  // Bound to this session and the track it was started for, as on a create.
+  const deliveredTrack=p.audio&&p.audio[p.curAudio];
+  p.deliveredAudioFor=p.deliveredAudio&&p.sessionId&&deliveredTrack&&Number.isSafeInteger(deliveredTrack.index)
+    ?{session:p.sessionId,track:deliveredTrack.index}:null;
   // The committed offer is the server's word on what this session delivers.
   // Control answers owner_transition until the predecessor drains, so its
   // last response still describes the session that was replaced.

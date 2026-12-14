@@ -431,6 +431,13 @@ final class PlayerController: ObservableObject {
     private var routeReopenTask: Task<Void, Never>?
     /// The server's `delivered_audio` for the installed session.
     @Published private(set) var deliveredAudio: DeliveredAudio?
+    /// The source track `deliveredAudio` describes: the one the session was
+    /// opened with. An in-master switch changes `selectedAudio` but not this.
+    private(set) var deliveredAudioIndex: Int?
+    /// `deliveredAudio` while it still describes the selected soundtrack.
+    var deliveredAudioForSelectedTrack: DeliveredAudio? {
+        DeliveredAudio.forSelection(deliveredAudio, openedWith: deliveredAudioIndex, selected: selectedAudio)
+    }
     private var presentationTarget: PresentationTarget?
     private var presentationRevision: UInt64 = 0
 
@@ -448,6 +455,11 @@ final class PlayerController: ObservableObject {
         presentationTarget = PresentationTarget(widthPx: widthPx, heightPx: heightPx, revision: presentationRevision)
     }
     @Published private(set) var sessionStatus: PlaybackSessionStatus?
+    /// The status poll as the Playback info panel sees it (design §2.7): the
+    /// last sample for this session and whether the latest poll failed.
+    /// Display only — playback's own decisions read `sessionStatus`, which a
+    /// failed poll still clears.
+    @Published private(set) var panelStatusPoll: PanelStatusPoll?
     /// Last successful status response for a stall report. The visible status
     /// is allowed to become unavailable when a poll fails, but that failure is
     /// precisely when diagnostics must retain the last server evidence and say
@@ -561,10 +573,12 @@ final class PlayerController: ObservableObject {
     @Published private(set) var selectedAudio: Int?
     private var pendingSplitAudio: Int?
     @Published private var confirmedSplitAudio: (item: ObjectIdentifier, index: Int)?
-    var selectedSplitAudioRendition: String? {
+    /// The source track index of the split soundtrack the player confirmed
+    /// for the current item.
+    var selectedSplitAudioIndex: Int? {
         guard let item = player.currentItem, let confirmedSplitAudio,
               confirmedSplitAudio.item == ObjectIdentifier(item) else { return nil }
-        return "a\(confirmedSplitAudio.index)"
+        return confirmedSplitAudio.index
     }
     @Published private(set) var selectedHeight: Int?
     /// `nil` height means either Auto or Original. Keep the viewer's explicit
@@ -674,6 +688,16 @@ final class PlayerController: ObservableObject {
     @Published private(set) var pgsOverlayWindow: PGSOverlayWindow?
     @Published private(set) var pgsOverlayStatus: PGSOverlayStatus = .off
     @Published private(set) var lastTTFFMs: Int?
+    /// This attachment has presented a frame (or, without a local picture,
+    /// progressed). Playback info's Starting phase reads this, not TTFF.
+    var hasPresentedFirstOutput: Bool { firstOutput.presented }
+    @Published private var firstOutput = PlaybackFirstOutputFact()
+    /// Which sessions' first status answer was a finished, admitted encode.
+    /// Recorded with the panel's poll, which publishes in the same change.
+    private var cachedTranscodes = CachedTranscodeDecisions()
+    /// The attached session replays a finished whole-file encode (not merely
+    /// a VOD one, which may still be encoding).
+    var isCachedTranscode: Bool { cachedTranscodes.isCached(session: sessionId, isVOD: isVOD) }
     @Published private(set) var playbackControlSummary: String?
 
     private var baseMs = 0
@@ -1390,6 +1414,21 @@ final class PlayerController: ObservableObject {
     }
     /// The viewer's pick is published before the overlay hears of it.
     func publishSelectedSubtitleForTesting(_ index: Int?) { selectedSubtitle = index }
+    #if DEBUG
+    func observeFirstOutputForTesting(positionMs: Int, playing: Bool, frameReady: Bool, localFrameExpected: Bool) {
+        firstOutput.observe(positionMs: positionMs, playing: playing, frameReady: frameReady,
+                            localFrameExpected: localFrameExpected)
+    }
+    /// A session attached, through the same reset a real change runs.
+    func attachSessionForTesting(_ id: String?) {
+        stopStatusPolling()
+        sessionId = id
+    }
+    /// One status poll's outcome, through the poll loop's own publisher.
+    func publishStatusPollForTesting(_ status: PlaybackSessionStatus?, session: String, now: Date) {
+        publishPanelTelemetry(status, session: session, now: now)
+    }
+    #endif
     var pgsOverlayLoadingRangeForTesting: Range<Int>? { pgsOverlayLoadingRange }
     /// Every explicit viewer command invalidates recovery work that crossed an
     /// await. Session generation alone cannot see pause/resume or native seek.
@@ -1631,7 +1670,7 @@ final class PlayerController: ObservableObject {
         return Self.onlinePlaybackMethodLabel(selectedHeight: selectedHeight,
             subtitleBurned: activeBurnedSubtitle != nil,
             fallbackMode: decision.map(Self.playbackMode) ?? "transcode",
-            isVOD: isVOD, pgsOverlay: pgsOverlayIsActive,
+            cachedTranscode: isCachedTranscode, pgsOverlay: pgsOverlayIsActive,
             activeCandidateId: autoActiveCandidateId,
             candidates: autoRouteProtocol == "route-v1" ? decision?.qualityCandidates : nil,
             sessionHeight: sessionHeight, isDirectPlayback: isDirectPlayback)
@@ -1642,7 +1681,7 @@ final class PlayerController: ObservableObject {
     /// decision, which may still describe its original remux incumbent.
     nonisolated static func onlinePlaybackMethodLabel(
         selectedHeight: Int?, subtitleBurned: Bool, fallbackMode: String,
-        isVOD: Bool, pgsOverlay: Bool, activeCandidateId: String?,
+        cachedTranscode: Bool, pgsOverlay: Bool, activeCandidateId: String?,
         candidates: [QualityCandidate]?, sessionHeight: Int?, isDirectPlayback: Bool
     ) -> String {
         if subtitleBurned { return "Transcode · subtitle burn-in" }
@@ -1662,7 +1701,7 @@ final class PlayerController: ObservableObject {
         switch mode {
         case "direct": return "Direct play\(overlay)"
         case "remux": return "Remux · HLS\(overlay)"
-        default: return (isVOD ? "Transcode · cached" : "Transcode") + overlay
+        default: return (cachedTranscode ? "Transcode · cached" : "Transcode") + overlay
         }
     }
 
@@ -1885,6 +1924,8 @@ final class PlayerController: ObservableObject {
         forceCompatibilityTranscode = false
         ttffReason = currentMs > 0 ? "resume" : "cold-start"
         lastTTFFMs = nil
+        firstOutput = PlaybackFirstOutputFact()
+        cachedTranscodes = CachedTranscodeDecisions()
         playbackControlSummary = nil
         ttffMeasurement.opened(at: currentMs)
         attachmentRecovery.opened(at: startMs)
@@ -3720,6 +3761,7 @@ final class PlayerController: ObservableObject {
         routeReopen.reset()
         sessionAudioClaim = nil
         deliveredAudio = nil
+        deliveredAudioIndex = nil
     }
 
     /// A system hold is over and the transport is still paused: make the
@@ -3886,6 +3928,7 @@ final class PlayerController: ObservableObject {
         isChangingStream = false
         finished = false
         sessionStatus = nil
+        panelStatusPoll = nil
         diagnosticSessionStatus = nil
         diagnosticSessionStatusObservedAt = nil
         preparationSample = nil
@@ -4471,6 +4514,7 @@ final class PlayerController: ObservableObject {
             sessionHeight = nil
             sessionAudioClaim = nil
             deliveredAudio = nil
+            deliveredAudioIndex = nil
             nextBaseMs = 0
             usesDirectTimeline = true
             isVOD = true
@@ -4640,6 +4684,7 @@ final class PlayerController: ObservableObject {
             sessionId = hls.sessionId
             sessionAudioClaim = body.caps?.audioSinks
             deliveredAudio = hls.deliveredAudio
+            deliveredAudioIndex = body.audio ?? selectedAudio
             beginPlaybackControl(hls, origin: model.origin)
             activeMediaPath = clusterRelativeMediaPath(hls.playlistUrl)
             activeMediaAuthenticated = false
@@ -4921,6 +4966,7 @@ final class PlayerController: ObservableObject {
         statusTask?.cancel()
         statusTask = nil
         sessionStatus = nil
+        panelStatusPoll = nil
         diagnosticSessionStatus = nil
         diagnosticSessionStatusObservedAt = nil
         preparationSample = nil
@@ -5519,11 +5565,11 @@ final class PlayerController: ObservableObject {
                     self.preparationSample = PlayerItemReadiness.Sample(
                         status: status, requestedAtMs: requestedAtMs, observedAtMs: observedAtMs
                     )
-                    self.publishPanelTelemetry(status)
+                    self.publishPanelTelemetry(status, session: polledSessionId)
                     if recovered { return }
                 } else {
                     self.preparationSample = nil
-                    self.publishPanelTelemetry(nil)
+                    self.publishPanelTelemetry(nil, session: polledSessionId)
                 }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
@@ -5532,8 +5578,13 @@ final class PlayerController: ObservableObject {
 
     /// Presentation state from the same response used by recovery; no second
     /// request and no influence on the recovery clock.
-    private func publishPanelTelemetry(_ status: PlaybackSessionStatus?) {
+    private func publishPanelTelemetry(_ status: PlaybackSessionStatus?, session: String, now: Date = Date()) {
         sessionStatus = status
+        // The panel takes only answers for the attached session.
+        if session == sessionId {
+            if let status { cachedTranscodes.answered(session: session, status: status) }
+            panelStatusPoll = PanelStatusPoll.next(panelStatusPoll, session: session, status: status, now: now)
+        }
         if let status {
             diagnosticSessionStatus = status
             diagnosticSessionStatusObservedAt = Date()
@@ -8262,14 +8313,19 @@ final class PlayerController: ObservableObject {
     }
 
     private func reportPlaybackTTFFIfNeeded(at positionMs: Int, playing: Bool, evidence: LocalVideoEvidence) {
+        if !firstOutput.presented {
+            let localFrame = decision?.source?.videoCodec != nil && localVideoTargetExpected(evidence)
+            firstOutput.observe(positionMs: positionMs, playing: playing, frameReady: evidence.frameReady,
+                                localFrameExpected: localFrame)
+        }
         #if os(iOS)
         if offlineId != nil { return }
         #endif
-        let firstOutput = PlaybackFirstOutputEvidence.observed(
+        let outputEvidence = PlaybackFirstOutputEvidence.observed(
             hasVideoSource: decision?.source.map { $0.videoCodec != nil },
             localTargetExpected: localVideoTargetExpected(evidence), evidence: evidence)
         guard let ms = ttffMeasurement.observe(positionMs: positionMs, playing: playing,
-            evidence: firstOutput, seekPending: seekState.pendingMs != nil) else {
+            evidence: outputEvidence, seekPending: seekState.pendingMs != nil) else {
             return
         }
         lastTTFFMs = ms
@@ -8288,7 +8344,7 @@ final class PlayerController: ObservableObject {
             sessionId: sessionId,
             attempt: playbackAttemptId,
             reason: ttffReason,
-            evidence: firstOutput.label
+            evidence: outputEvidence.label
         ))
     }
 
@@ -11724,6 +11780,9 @@ extension PlayerController: PreparedSuccessorHost {
                 sessionStatus = incumbentState.status
                 diagnosticSessionStatus = incumbentState.diagnostic
                 diagnosticSessionStatusObservedAt = incumbentState.observedAt
+                panelStatusPoll = PanelStatusPoll.restored(
+                    session: incumbentState.sessionId, latest: incumbentState.status,
+                    lastSample: incumbentState.diagnostic, sampledAt: incumbentState.observedAt)
                 hdr10PlusRows = incumbentState.hdr10PlusRows
                 installSeekVideoOutput(on: incumbent)
                 installItemObserver(for: incumbent)
