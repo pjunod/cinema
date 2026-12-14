@@ -3,6 +3,7 @@
 import io
 import json
 import subprocess
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -91,6 +92,79 @@ class RouteReading(unittest.TestCase):
         failed = lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "no daemon")  # noqa: E731
         self.assertIs(read_route(run=failed), NO_ROUTE)
 
+    def test_stream_metadata_does_not_clear_the_default_sink(self):
+        nodes = [sink(5, "speakers", [RAW_2]), sink(6, "hdmi", [RAW_8, IEC])]
+        initial = [metadata("hdmi"), *nodes]
+        stream = {"subject": 124, "key": "target.object", "value": 35491}
+        other = {"subject": 124, "key": "default.audio.sink", "value": {"name": "speakers"}}
+        changed = metadata("speakers")
+        cleared = dict(changed, metadata=[])
+        frames = [initial, dict(changed, metadata=[stream, other]), cleared, changed,
+                  cleared, metadata("hdmi"), {"id": 6, "info": None}, nodes[1],
+                  {"id": 1, "info": None}]
+        # The empty list can mean either stream cleanup or a real default deletion.
+        snapshots = [[dict(initial[0], metadata=[other, *initial[0]["metadata"]])], initial, [cleared]]
+        read = Mock(side_effect=[subprocess.CompletedProcess([], 0, json.dumps(v), "") for v in snapshots])
+        seen = []
+        monitor = RouteMonitor(seen.append, run=read)
+        monitor._proc = Mock(stdout=io.StringIO("".join(json.dumps(frame) for frame in frames)))
+        monitor._run()
+        self.assertEqual(seen, [RECEIVER, SPEAKERS, NO_ROUTE, RECEIVER, NO_ROUTE, RECEIVER, NO_ROUTE])
+        self.assertEqual(read.call_count, len(snapshots))
+
+    def test_monitor_recovers_after_an_ambiguous_update_times_out(self):
+        start = [metadata("hdmi"), sink(6, "hdmi", [RAW_8, IEC])]
+        frames = [start, {"id": 1, "metadata": []}, metadata("hdmi")]
+        read = Mock(side_effect=subprocess.TimeoutExpired("pw-dump", 2))
+        seen = []
+        monitor = RouteMonitor(seen.append, run=read)
+        monitor._proc = Mock(stdout=io.StringIO("".join(json.dumps(frame) for frame in frames)))
+        monitor._run()
+        self.assertEqual(seen, [RECEIVER, NO_ROUTE, RECEIVER, NO_ROUTE])
+
+    def test_monitor_decodes_each_complete_frame_once(self):
+        node = sink(6, "hdmi", [RAW_8, IEC])
+        node["info"]["props"]["node.description"] = 'brackets }] "[ \\'
+        frames = [[metadata("hdmi"), node], {"id": 6, "info": None}]
+        stream = io.StringIO("\n".join(json.dumps(frame, indent=2) for frame in frames))
+        seen = []
+        monitor = RouteMonitor(seen.append)
+        monitor._proc = Mock(stdout=stream)
+        with patch("plurx_player.audio_route.json.loads", wraps=json.loads) as decode:
+            monitor._run()
+        self.assertEqual(decode.call_count, len(frames))
+        self.assertEqual(seen, [RECEIVER, NO_ROUTE])
+
+    def test_monitor_stop_discards_inflight_snapshot_and_queued_updates(self):
+        initial = [metadata("hdmi"), sink(6, "hdmi", [RAW_8, IEC]), sink(5, "speakers", [RAW_2])]
+        delta = {"id": 1, "metadata": []}
+        frames = [initial, [delta, delta], delta]
+        proc = Mock(stdout=io.StringIO("".join(json.dumps(frame) for frame in frames)))
+        proc.poll.return_value = None
+        reading = threading.Event()
+        released = threading.Event()
+        proc.terminate.side_effect = released.set
+
+        def snapshot(*args, **kwargs):
+            reading.set()
+            if not released.wait(3):
+                raise subprocess.TimeoutExpired("pw-dump", 3)
+            return subprocess.CompletedProcess([], 0, json.dumps([metadata("speakers")]), "")
+
+        seen = []
+        read = Mock(side_effect=snapshot)
+        monitor = RouteMonitor(seen.append, run=read)
+        monitor._proc = proc
+        monitor._thread = threading.Thread(target=monitor._run)
+        monitor._thread.start()
+        try:
+            self.assertTrue(reading.wait(3))
+        finally:
+            monitor.stop()
+        self.assertFalse(monitor._thread.is_alive())
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(seen, [RECEIVER, NO_ROUTE])
+
     def test_monitor_reports_each_change_once(self):
         frames = [[metadata("speakers"), sink(5, "speakers", [RAW_2]), sink(6, "hdmi", [RAW_8, IEC])],
                   [{"id": 5, "type": "PipeWire:Interface:Node", "info": {"params": {"EnumFormat": [RAW_2]}}}],
@@ -107,6 +181,7 @@ class RouteReading(unittest.TestCase):
         once = lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "")  # noqa: E731
         monitor = RouteMonitor(seen.append, popen=lambda *a, **k: Proc(), run=once)
         self.assertTrue(monitor.start())
+        monitor._thread.join(timeout=3)
         monitor.stop()
         self.assertEqual(seen, [SPEAKERS, RECEIVER, NO_ROUTE])
         self.assertIs(monitor.current, NO_ROUTE)

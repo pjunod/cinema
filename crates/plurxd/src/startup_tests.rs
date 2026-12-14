@@ -1417,6 +1417,8 @@ fn split_children_log_under_their_parent_target() {
                     let dedicated = [
                         ("plurxd::retained_reuse", "transcode/manager/create.rs"),
                         ("plurxd::retained_reuse", "vod/retained.rs"),
+                        // Startup custody moved from the daemon's resource_runtime module.
+                        ("plurxd::resource_runtime", "vod/resource_startup.rs"),
                         ("plurxd::dv", "transcode/manager/create.rs"),
                         ("plurxd::dv", "transcode/manager/native_fel.rs"),
                         ("plurxd::enhanced_hdr10_peak", "transcode/manager/create.rs"),

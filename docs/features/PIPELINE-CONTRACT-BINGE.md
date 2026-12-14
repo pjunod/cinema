@@ -1,0 +1,147 @@
+# Pipeline contract: Binge plans (cinema side)
+
+**Status:** proposed, not built · **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
+**Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
+contract §4.8 and its ADR 0033 (binge plans)
+
+A **binge plan** keeps a few episodes of a show ready ahead of a named group
+of cinema users, and offloads behind them the episodes they have all watched.
+
+- **Curator** owns the plan and every acquisition and offload decision.
+- **Cinema** owns the people: it starts, invites, joins and leaves plans for
+  its users, and it is the only source of watch signals.
+- **Cinema never writes media storage and never talks to Runner.** Offloaded
+  episodes arrive as ordinary `offloaded_paths`
+  ([PIPELINE-CONTRACT-OFFLOAD.md](PIPELINE-CONTRACT-OFFLOAD.md)).
+
+## The outbox, hardened for plan shows
+
+Everything goes on the existing watched outbox (§5 of INTEGRATION): the same
+endpoint, key and cluster lease. The outbox row gains an `event` column and a
+JSON body; existing `watched` rows keep their shape.
+
+Curator offloads on what these events say, so for any show with an open plan
+the outbox changes in four ways:
+
+1. **Same transaction.** An event is enqueued in the same transaction as the
+   progress or watched write that caused it. Today the enqueue is a
+   best-effort spawned task.
+2. **Never failed for a transport error or a 5xx.** Today a row is failed
+   after 4 attempts. A plan-show event is retried with capped backoff until it
+   lands. A 4xx is still terminal and shows on the Curator card.
+3. **Head-of-line per `(user_id, show)`.** Today the claim orders by
+   `next_at, id`, so a retried row can be overtaken.
+4. **`at` and a `seq` per `(user_id, show)` on every event,** so Curator can
+   drop a stale or repeated one.
+
+Events for other shows keep today's rules.
+
+## What cinema sends
+
+- **Identity on every event.** `issuer` (this server's issuer UUID) and
+  `user_id` (the user's permanent wire UUID). `user` stays, for display.
+- **`started`** is sent once per user, episode and watch-through, when
+  playback first passes 2 minutes or 5% of the runtime, whichever is earlier.
+  It is decided where progress is saved, so every client counts the same. A
+  watch-through ends at `watched`, and a rewatch sends `started` again.
+- **`unwatched`** is sent when a user marks an episode unwatched.
+- **`skipped`** is sent when a member chooses *Skip this episode* (the show
+  page and Up next offer it). Without it, an episode a member passed over
+  stops waiting for them 7 days later.
+- **`watched`** gains `source`: `playback` or `mark`. Curator waits an hour
+  after a mark-watched before offloading, so a mistaken *mark season watched*
+  can be undone.
+- **`holder`** is for anyone not in the plan, on a show with an open plan.
+  - It carries show ids, season, episode, `at`, `holder_ref` and `finished`.
+  - It is sent at `started`, then at most every 24 h while their progress
+    moves, and with `finished: true` at the end.
+  - `holder_ref` is an HMAC of the plan id and the user, under a key cinema
+    generates and keeps. It is stable per person and plan, and Curator cannot
+    reverse it. In a small household it is still guessable, and the
+    *Just watch* dialog says so.
+- **Plan events:**
+  - **`binge_start`** carries the show's ids, the requester's `from` and the
+    number of invitations. Who was invited stays in cinema until they accept.
+  - **`binge_join`** carries `from`, plus the invitation id when accepting.
+    It is also how a paused member picks up again, and how a non-member asks
+    to join.
+  - **`binge_leave`** is sent when a member leaves, and when a cinema user is
+    deleted.
+  - **`binge_end`** comes from the requester or a cinema admin.
+- **`binge_sync`**, every 15 minutes per open plan: each member's watched
+  and skipped episodes, their watch-through in progress, their `from`, and
+  their `seq` for the show when the snapshot was built.
+  - Curator offloads an episode only when a snapshot under 1 hour old and the
+    events agree.
+  - An entry older than an applied event is ignored.
+  - So a lost, late or stale message cannot delete anything.
+
+**Consent.**
+
+- `Send watch state to Curator` stays off by default, and still governs named
+  events in general.
+- **Joining a plan is consent** for that person and that show. A member's
+  named events for the plan's show are sent whatever the setting.
+- **Everyone else,** on a show with an open plan, is sent only as `holder`. If
+  the setting is on, their named events are also sent, as today.
+- The join dialog says this in one line.
+
+Cinema learns which shows have open plans, and who their members are, from
+`binge_status` (below). It refreshes that at least every 5 minutes. Holds
+last 21 days and the snapshot backs everything, so a stale list costs at
+worst a late `holder`, never a deletion.
+
+## What cinema reads (`binge_status`)
+
+`binge_status` is a direct call to curator's webhook, not on the outbox. It
+changes nothing.
+
+- **With a show's ids,** it answers that show's plan:
+  - state and waiting reason;
+  - lead and trail;
+  - each episode's state;
+  - each member's state, next episode and pause date, but only if the asker
+    is a member, the requester or a cinema admin.
+- **Without ids,** it answers the asker's open plans, plus `plan_shows`.
+- **Without a plan,** it answers `state: none` with the defaults, for the
+  start dialog.
+- **Bytes are never included.** A `held` episode never names the holder;
+  cinema shows the holder their own hold from its own data.
+
+Cinema polls it while a show page, the end-of-episode card or Home is on
+screen, at most every 30 s. It caches the last answer and never blocks
+playback on it. A curator without binge support answers `200 {"matched":
+false}` with no `state`, and cinema then shows no binge UI.
+
+## Screens
+
+These are the frames of the UI proposal:
+
+1. **Start dialog.** Pick members, who are invited until they accept, and
+   where you start from. It shows the pause rule (21 days, counted only while
+   an episode is ready for you) and the defaults, then asks the approver.
+2. **Show page.** A member strip, then each episode as offloaded, kept (with
+   the reason), ready, downloading, searching or not aired yet. *Get them
+   back* stays admin-only, as today.
+3. **Up next.** Ready (countdown), almost ready (countdown held), not
+   available yet, or waiting on the group.
+4. **Home rail, "Binging".** The signed-in user's plans only.
+5. **Join, invite, paused and end dialogs.** A non-member can *Ask to join*,
+   which shows what comes back, or *Just watch, don't join*, which shows the
+   21-day hold and that the hold is anonymous.
+
+All of it renders from `binge_status`; cinema computes no window.
+
+## Capability
+
+The connection test's `features` gains `"binge"` once this server sends the
+identity fields, `started` and `unwatched` under the outbox rules above, and
+`holder` and `binge_sync`. Curator offers binge controls for a connection
+only then, as advice, never a gate. Rollout: every cinema node first, then
+curator.
+
+## Not in this contract
+
+- Cinema decides nothing about acquisition or offload, and keeps no window.
+- There is no group concept on cinema users: a plan's members are its group.
+- Movies are not part of it, and neither is season 0.
