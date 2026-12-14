@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# The structural gate (ci.yml and main-fast-lane.yml `structure`): seconds of
+# checks that every expensive job would otherwise fail on late. The CI image
+# has its pinned toolchain, and every `runs-on` label names a rostered runner.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+bash scripts/ci-toolchain-check
+exec python3 -m unittest \
+  tests.operations.test_contracts.OperationsContractCase.test_every_self_hosted_runs_on_is_satisfiable_by_a_rostered_runner \
+  tests.operations.test_contracts.OperationsContractCase.test_a_scaler_pool_label_serves_only_the_job_its_pool_names \
+  tests.operations.test_contracts.OperationsContractCase.test_the_runner_roster_keeps_heavy_cluster_lanes_off_shared_hosts
