@@ -2,7 +2,7 @@
 
 # The Store build job builds this target once, inside the same fixed Bookworm
 # path, so the digest is independent of the runner's checkout path and host
-# distribution. Every shard fetches the result in a fresh VM, often over a slow
+# distribution. Every shard fetches the result as an artifact, possibly over a slow
 # link: outside coverage runs (which keep the build unchanged) the binary loses
 # its debug info, and it always travels xz-compressed; a shard restores it with
 # Python's standard lzma module, which every shard image has.
