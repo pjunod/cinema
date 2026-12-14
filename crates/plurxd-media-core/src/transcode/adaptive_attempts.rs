@@ -6107,14 +6107,42 @@ mod tests {
         );
         let mut previous: crate::media_sessions::RemoteStartRequest =
             serde_json::from_str(&route.recipe_json).expect("durable fixture");
-        let candidate = CandidateId::for_recipe_digest([7; 32]);
+        previous.request.presentation = crate::transcode::Presentation::Vod;
+        previous.request.kind = crate::transcode::SessionKind::Transcode { height: 720 };
+        let digest = [7; 32];
+        let candidate = CandidateId::for_recipe_digest(digest);
         previous.candidate_id = Some(candidate);
-        let caps = serde_json::from_value(serde_json::json!({"v":2,"video":[{"codec":"hevc","present":["sdr","pq"],"dv_profiles":[8]}],"audio":["aac"],"containers":["mp4"],"transports":["hls"]})).expect("caps");
+        let caps: plurx_core::playback::DeviceCaps = serde_json::from_value(serde_json::json!({"v":2,"video":[{"codec":"hevc","present":["sdr","pq"],"dv_profiles":[8]}],"audio":["aac"],"containers":["mp4"],"transports":["hls"]})).expect("caps");
         // The incumbent's snapshot came from create with the target revision.
         previous.decoder_caps = Some(
             crate::playback_control::DecoderCapsSnapshot::from_device_caps(&caps, 5)
                 .expect("create snapshot"),
         );
+        previous.candidate_catalog = Some(crate::media_sessions::CandidateCatalogContext {
+            caps,
+            candidate: plurx_core::playback::candidate::QualityCandidate {
+                processed_dv: false,
+                id: candidate,
+                recipe_digest: digest,
+                route: plurx_core::playback::candidate::CandidateRoute::Encode,
+                normalized_geometry: false,
+                width: 1280,
+                height: 720,
+                target_height: 720,
+                planned_codec: None,
+                average_bps: None,
+                peak_bps: None,
+                grade: plurx_core::transcode::OutputGrade::Sdr,
+                decoder_compatible: true,
+                complete_cache: false,
+                sustainable: true,
+            },
+            binding: crate::media_pool::PlanningBinding {
+                generation: 1,
+                source_digest: "0".repeat(64),
+            },
+            catalog_query: None,
+        });
         assert!(previous.is_valid(), "fixture incumbent is valid");
         let contract = previous.request.kind.copy_contract();
         let mut envelope = previous.clone();
