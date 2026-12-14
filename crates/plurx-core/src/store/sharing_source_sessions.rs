@@ -399,6 +399,8 @@ fn coherent_bindings() -> &'static str {
 }
 
 fn authority_guard(member_guard: &str) -> String {
+    // The integer equalities seek candidates. The text comparisons remain
+    // the identity witness, including their treatment of noncanonical values.
     format!("({member_guard}) AND ({}) AND ({})
  AND EXISTS(SELECT 1 FROM settings WHERE key='sharing_enabled' AND CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=64 THEN lower(trim(value)) IN('1','true','yes','on') ELSE 0 END)
  AND $4='share:'||$5||':'||$6 AND length($7) BETWEEN 1 AND 128
@@ -410,6 +412,7 @@ fn authority_guard(member_guard: &str) -> String {
  JOIN sharing_catalogue_keys k ON k.singleton=1 AND k.server_id=s.server_id AND k.catalogue_epoch=s.catalogue_epoch
  WHERE e.id=$5 AND e.token_hash=$17 AND e.state='active' AND s.server_id=$11 AND s.catalogue_epoch=$12
  AND CAST(i.library_id AS TEXT)=$13 AND CAST(i.id AS TEXT)=$14 AND CAST(f.id AS TEXT)=$15
+ AND i.library_id=CAST($13 AS INTEGER) AND i.id=CAST($14 AS INTEGER) AND f.id=CAST($15 AS INTEGER)
  AND i.kind IN('movie','episode') AND l.kind IN('movies','shows')
  AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND importing=0)
  AND ({})=$18 AND k.revision_envelope=$20)",schema_guard(),coherent_bindings(),file_revision_guarded_projection_sql())

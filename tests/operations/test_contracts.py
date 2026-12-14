@@ -4071,16 +4071,14 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn(
             "github.event.inputs", shards.split("\njobs:\n", 1)[1]
         )
-        # One shard per `ci-store` slot, every one selecting the same label set
-        # that already schedules the legacy lane and the weekly backstop. A
-        # shard with a runner class of its own is what produced
-        # `ci-store-shard-1`, a label the fleet has never carried and which
-        # would have queued every pull request forever the moment this path
-        # became required.
-        self.assertEqual(
-            [("ci-nonvoter-store",)],
-            self_hosted_label_sets(shard),
-        )
+        # The binary is built once on the Store build carriers; the shards run
+        # on the bounded nonvoter compile pool, all selecting the same label set
+        # (a per-shard runner class is what once produced `ci-store-shard-1`, a
+        # label no runner carried).
+        build_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["build"]
+        self.assertEqual([("ci-nonvoter-store",)], self_hosted_label_sets(build_job))
+        self.assertEqual([("ci-nonvoter-compile-amd64",)], self_hosted_label_sets(shard))
+        self.assertIn("    needs: build\n", shard)
         self.assertIn("fail-fast: false", shard)
         # The count lives in one place and both invocations read it. The matrix
         # is the only unavoidable second mention — a matrix cannot be built
@@ -4114,8 +4112,7 @@ assert.equal(context.ACT_TIMER, null);
         # No step may carry a literal count beside the one `env` declaration.
         self.assertNotRegex(shard, r"--shard-count \d")
 
-        build = workflow_step_blocks(shard)["Build the exact Store test binary"]
-        self.assertEqual(workflow_step_scalar(build, "continue-on-error"), "true")
+        build = workflow_step_blocks(build_job)["Build the exact Store test binary"]
         self.assertIn(
             "uses: https://github.com/docker/build-push-action@"
             "10e90e3645eae34f1e60eeb005ba3a3d33f178e8",
@@ -4125,9 +4122,15 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("target: store-contract-binary", build)
         self.assertIn("platforms: linux/amd64", build)
         self.assertIn("outputs: type=local,dest=store-contract-export", build)
-        self.assertIn("type=gha,scope=cluster-store-shard-{0}", build)
-        self.assertIn("type=gha,mode=max,scope=cluster-store-shard-{0}", build)
-
+        self.assertIn("type=gha,scope=cluster-store-build", build)
+        self.assertIn("type=gha,mode=max,scope=cluster-store-build", build)
+        share = workflow_step_blocks(build_job)["Share the Store test binary with the shards"]
+        self.assertIn("name: store-contract-binary", share)
+        # The aggregate collects `cluster-store-shard-*`; the binary must not match.
+        self.assertFalse("store-contract-binary".startswith("cluster-store-shard-"))
+        fetch = workflow_step_blocks(shard)["Fetch the shared Store test binary"]
+        self.assertEqual(workflow_step_scalar(fetch, "continue-on-error"), "true")
+        self.assertIn("name: store-contract-binary", fetch)
         shard_steps = workflow_step_blocks(shard)
         run = shard_steps["Run the assigned Store tests once"]
         self.assertEqual(workflow_step_scalar(run, "continue-on-error"), "true")
@@ -5401,7 +5404,12 @@ assert.equal(context.ACT_TIMER, null);
                     expected = ci_store
                 elif (
                     path == ".forgejo/workflows/store-shards.yml"
-                    and name in {"shard", "lineage"}
+                    and name == "shard"
+                ):
+                    expected = "    runs-on: [ci-nonvoter-compile-amd64]"
+                elif (
+                    path == ".forgejo/workflows/store-shards.yml"
+                    and name in {"build", "lineage"}
                 ):
                     # Every shard selects the one label set, inline, exactly as
                     # the legacy lane and the weekly backstop do. Reading it
@@ -5773,17 +5781,17 @@ assert.equal(context.ACT_TIMER, null);
                     f"{label} is assigned to a production plurx voter",
                 )
 
-        # The Store fan-out is only as parallel as the fleet. One host holds at
-        # most one slot, so a surplus shard cannot be given a runner of its
-        # own: it serialises behind a busy one and buys a more complicated
-        # failure and no wall time. This is the check that caught a three-shard
-        # matrix on 2026-09-02 after `gha-lab2-android-01` lost `ci-store` for
-        # failing the lane on an unwritable Cargo home.
-        self.assertGreaterEqual(
-            len([r for r in runners if "ci-nonvoter-store" in r["labels"]]),
-            store_shard_count(),
-            "the Store shard count exceeds the number of ci-nonvoter-store slots",
-        )
+        # Store shards run replicated hiqlite clusters: every runner that can
+        # take one must be off the production voters, and no host may have two
+        # such runners, or two shards could share a loaded host.
+        store_shard_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["shard"]
+        (selector,) = self_hosted_label_sets(store_shard_job)
+        carriers = [r for r in runners if set(selector) <= set(r["labels"])]
+        self.assertTrue(carriers)
+        self.assertEqual([], sorted({r["host"] for r in carriers} & voters),
+                         "a Store shard can land on a production voter")
+        hosts = [r["host"] for r in carriers]
+        self.assertEqual(len(hosts), len(set(hosts)), "two Store shard carriers share a host")
 
     def test_root_job_containers_restore_persistent_workspace_ownership(self):
         # A CI Fleet job's VM is fresh, but its Cargo cache disk is not.
