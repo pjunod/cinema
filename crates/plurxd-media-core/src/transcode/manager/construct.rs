@@ -55,8 +55,11 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
         TranscodeManager::admit_progressive_speech(self, cancel).await
     }
 
-    async fn admit_background_progressive_speech(&self) -> Option<FragmentAdmission> {
-        TranscodeManager::admit_background_progressive_speech(self).await
+    async fn admit_background_progressive_speech_queued(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_background_progressive_speech_queued(self, cancel).await
     }
 
     async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
@@ -1513,10 +1516,6 @@ impl TranscodeManager {
         self.admit_background_speech_with_limit(2).await
     }
 
-    pub(crate) async fn admit_background_progressive_speech(&self) -> Option<FragmentAdmission> {
-        self.admit_background_speech_with_limit(4).await
-    }
-
     async fn admit_background_speech_with_limit(&self, limit: usize) -> Option<FragmentAdmission> {
         if self.admissions.background_paused()
             || self.admissions.live_is_waiting()
@@ -1620,6 +1619,34 @@ impl TranscodeManager {
             return None;
         }
         self.admit_speech_with_heavy(heavy, 2).await
+    }
+
+    /// A requested finish has no viewer, so it never asks running background
+    /// work to yield. A single try at the lone heavy slot loses every time to
+    /// a producer that re-takes the slot at each title boundary, so the finish
+    /// queues for the next safe heavy turn as other queued maintenance does.
+    /// Awaiting the turn holds no CPU reservation; live and offline demand
+    /// still win, both before queueing and when the turn is granted.
+    pub(crate) async fn admit_background_progressive_speech_queued(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<FragmentAdmission> {
+        if self.admissions.live_is_waiting()
+            || self
+                .offline_waiting
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        let heavy = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            permit = self.queued_maintenance_turn() => permit?,
+        };
+        if cancel.is_cancelled() {
+            return None;
+        }
+        self.admit_speech_with_heavy(heavy, 4).await
     }
 
     async fn admit_speech_with_heavy(
