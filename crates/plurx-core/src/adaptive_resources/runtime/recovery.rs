@@ -631,6 +631,7 @@ impl NodeResourceRuntime {
     /// The caller must own checked retained shutdown before opting in.
     /// Normal startup leaves these candidates untouched and still refuses
     /// unresolved custody. The import never constructs an adoption proof.
+    #[cfg(test)]
     pub(super) fn begin_indexed_retained_s_quarantine(&self) -> Result<(), RuntimeOpenError> {
         for (claim, exit) in self.journal.take_recovery_candidates(true) {
             if !claim.is_indexed_quarantine() {
@@ -644,6 +645,7 @@ impl NodeResourceRuntime {
     /// The eventual caller must own the blocking operation through checked
     /// shutdown. This synchronous primitive cannot be cancelled in a kernel
     /// read. It returns no adoption, serving, or cleanup authority.
+    #[cfg(test)]
     pub(super) fn verify_quarantined_indexed_s(
         &self,
         rendition_id: &str,

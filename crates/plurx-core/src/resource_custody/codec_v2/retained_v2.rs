@@ -47,6 +47,7 @@ impl IndexedOutputEvidence {
     }
 
     #[cfg(target_os = "linux")]
+    #[cfg(test)]
     pub(crate) fn matches_payload(&self, binding: [u8; 32], output_sha256: [u8; 32]) -> bool {
         self.matches_binding(binding) && self.output_sha256 == output_sha256
     }
