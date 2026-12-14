@@ -6,6 +6,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -51,14 +52,18 @@ class PlaybackInfoOverlayTest {
             }
         }
 
-        compose.onNodeWithText("Example feature film").assertIsDisplayed()
-        compose.onNodeWithText("Transcode", substring = true).assertIsDisplayed()
-        compose.onNodeWithText("Player picture", substring = true).assertHasClickAction().performClick()
+        compose.onNodeWithText("Example feature film", substring = true).assertIsDisplayed()
+        // The method, topic and comparison rows expose a single spoken description.
+        compose.onNodeWithContentDescription("Transcode", substring = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Player picture", substring = true)
+            .performScrollTo().assertIsDisplayed().assertHasClickAction().performClick()
         compose.waitForIdle()
         assertEquals(InfoPage.Picture, navigator.page)
-        compose.onNodeWithText("Resolution", substring = true).assertIsDisplayed()
-        navigator.backToOverview()
+        compose.onNodeWithContentDescription("Resolution", substring = true, useUnmergedTree = true)
+            .performScrollTo().assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back to Overview").performClick()
         compose.waitForIdle()
+        assertEquals(InfoPage.Overview, navigator.page)
         assertEquals(InfoPage.Picture, navigator.returnTopic)
         compose.onNodeWithContentDescription("Close playback info").performClick()
         assertTrue(closed)
