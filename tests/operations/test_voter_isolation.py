@@ -228,7 +228,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # compile pool; host-mode jobs stay on the heavy test pool.
     COMPILE_ROUTE = "[ci-nonvoter-compile-amd64]"
     COMPILE_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_archive",
-                              "rust_units_baseline"})
+                              "rust_units_baseline", "shard"})
     PARTITION_ROUTES = [("ci-nonvoter-heavy-amd64",),
                         ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64")]
     # Jobs that size Cargo from their verified container instead of pinning
@@ -531,7 +531,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
 
-    def test_store_routes_exclude_legacy_voter_labels_and_fan_shards_out_on_general(self):
+    def test_store_routes_exclude_legacy_voter_labels_and_fan_shards_out_on_nonvoters(self):
         from validation.runner_fleet import eligible, self_hosted_label_sets
         jobs = ((".forgejo/workflows/ci.yml", "cluster_store_legacy"),
                 (".forgejo/workflows/store-shards.yml", "build"),
@@ -551,8 +551,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                 self.assertFalse(eligible(legacy, selectors[0]))
                 self.assertEqual(selectors[0], ("ci-nonvoter-store",))
         shards = self.job(".forgejo/workflows/store-shards.yml", "shard")
-        # The shards run the shared binary on the general pool, never on a voter label.
-        self.assertEqual(self_hosted_label_sets(shards), [("self-hosted", "Linux", "X64", "lab", "general")])
+        # The shards run the shared binary on the bounded nonvoter compile pool.
+        self.assertEqual(self_hosted_label_sets(shards), [("ci-nonvoter-compile-amd64",)])
         count = int(re.findall(r'(?m)^      SHARD_COUNT: "(\d+)"$', shards)[0])
         self.assertGreater(count, 2)
         self.assertEqual(re.findall(r"(?m)^        shard_index: \[(.+)\]$", shards),

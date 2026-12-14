@@ -4071,16 +4071,13 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn(
             "github.event.inputs", shards.split("\njobs:\n", 1)[1]
         )
-        # The binary is built once on the Store build carriers; the shards are
-        # many small general-pool jobs, all selecting the same label set (a
-        # per-shard runner class is what once produced `ci-store-shard-1`, a
+        # The binary is built once on the Store build carriers; the shards run
+        # on the bounded nonvoter compile pool, all selecting the same label set
+        # (a per-shard runner class is what once produced `ci-store-shard-1`, a
         # label no runner carried).
         build_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["build"]
         self.assertEqual([("ci-nonvoter-store",)], self_hosted_label_sets(build_job))
-        self.assertEqual(
-            [("self-hosted", "Linux", "X64", "lab", "general")],
-            self_hosted_label_sets(shard),
-        )
+        self.assertEqual([("ci-nonvoter-compile-amd64",)], self_hosted_label_sets(shard))
         self.assertIn("    needs: build\n", shard)
         self.assertIn("fail-fast: false", shard)
         # The count lives in one place and both invocations read it. The matrix
@@ -5407,6 +5404,11 @@ assert.equal(context.ACT_TIMER, null);
                     expected = ci_store
                 elif (
                     path == ".forgejo/workflows/store-shards.yml"
+                    and name == "shard"
+                ):
+                    expected = "    runs-on: [ci-nonvoter-compile-amd64]"
+                elif (
+                    path == ".forgejo/workflows/store-shards.yml"
                     and name in {"build", "lineage"}
                 ):
                     # Every shard selects the one label set, inline, exactly as
@@ -5779,13 +5781,17 @@ assert.equal(context.ACT_TIMER, null);
                     f"{label} is assigned to a production plurx voter",
                 )
 
-        # The Store shards are small general-pool jobs. A count above the
-        # general runners the roster records only queues: it buys no wall time.
-        self.assertGreaterEqual(
-            len([r for r in runners if "general" in r["labels"]]),
-            store_shard_count(),
-            "the Store shard count exceeds the number of general runners",
-        )
+        # Store shards run replicated hiqlite clusters: every runner that can
+        # take one must be off the production voters, and no host may have two
+        # such runners, or two shards could share a loaded host.
+        store_shard_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["shard"]
+        (selector,) = self_hosted_label_sets(store_shard_job)
+        carriers = [r for r in runners if set(selector) <= set(r["labels"])]
+        self.assertTrue(carriers)
+        self.assertEqual([], sorted({r["host"] for r in carriers} & voters),
+                         "a Store shard can land on a production voter")
+        hosts = [r["host"] for r in carriers]
+        self.assertEqual(len(hosts), len(set(hosts)), "two Store shard carriers share a host")
 
     def test_root_job_containers_restore_persistent_workspace_ownership(self):
         # A CI Fleet job's VM is fresh, but its Cargo cache disk is not.

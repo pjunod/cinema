@@ -85,6 +85,7 @@ jobs:
             store-contract-export/store_contract
             store-contract-export/rustc-vv.txt
           if-no-files-found: error
+          overwrite: true
           retention-days: 1
       - name: Bound persistent BuildKit state
         if: always() && steps.buildx-cache.outputs.local == 'true'
@@ -96,14 +97,17 @@ jobs:
     needs: build
     if: github.server_url != 'https://github.com' && (always())
     name: replicated Store shard ${{ matrix.shard_index }}
-    # Many small shards on the general pool, not two whole-host ones. Each
-    # runs about 1/SHARD_COUNT of the inventory, one test at a time, in the
-    # standard 3 CPU / 7 GiB container, so a failed or lost shard costs a few
-    # minutes to rerun instead of two hours.
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    # Small shards instead of two whole-host ones: each runs about
+    # 1/SHARD_COUNT of the inventory, one test at a time, so a failed or lost
+    # shard reruns in minutes instead of two hours. They run on the bounded
+    # nonvoter compile pool: no production voter carries the label, and each
+    # host has one such runner, so two replicated-cluster runs never share a
+    # host (validation/runner-fleet.toml). The pool is about three wide today,
+    # so shards queue; small dedicated nonvoter executors are the next step.
+    runs-on: [ci-nonvoter-compile-amd64]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -126,6 +130,33 @@ jobs:
       matrix:
         shard_index: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
