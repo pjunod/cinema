@@ -6098,6 +6098,44 @@ pub async fn assert_causal_grant_endpoint_refuses_full_reply_pool<Host>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn deferred_fel_incumbent_compares_decoder_constraints_not_revisions() {
+        use plurx_core::playback::candidate::CandidateId;
+        let route = crate::media_sessions::takeover_eligible_route(
+            "deferred",
+            "00000000-0000-4000-8000-0000000000d1",
+        );
+        let mut previous: crate::media_sessions::RemoteStartRequest =
+            serde_json::from_str(&route.recipe_json).expect("durable fixture");
+        let candidate = CandidateId::for_recipe_digest([7; 32]);
+        previous.candidate_id = Some(candidate);
+        let caps = serde_json::from_value(serde_json::json!({"v":2,"video":[{"codec":"hevc","present":["sdr","pq"],"dv_profiles":[8]}],"audio":["aac"],"containers":["mp4"],"transports":["hls"]})).expect("caps");
+        // The incumbent's snapshot came from create with the target revision.
+        previous.decoder_caps = Some(
+            crate::playback_control::DecoderCapsSnapshot::from_device_caps(&caps, 5)
+                .expect("create snapshot"),
+        );
+        assert!(previous.is_valid(), "fixture incumbent is valid");
+        let contract = previous.request.kind.copy_contract();
+        let mut envelope = previous.clone();
+        envelope.decoder_caps.as_mut().expect("decoder").revision = 1;
+        assert!(
+            processed::deferred_fel_incumbent_unchanged(&previous, &envelope, candidate, contract),
+            "a control revision for the same decoder keeps the incumbent"
+        );
+        envelope
+            .decoder_caps
+            .as_mut()
+            .expect("decoder")
+            .video
+            .iter_mut()
+            .for_each(|entry| entry.dv_profiles.clear());
+        assert!(
+            !processed::deferred_fel_incumbent_unchanged(&previous, &envelope, candidate, contract),
+            "a decoder that lost Dolby Vision is a different incumbent"
+        );
+    }
+
     #[tokio::test]
     async fn original_attempt_retains_trial_refusal_without_asserting_cleanup_or_growing_payload() {
         use plurx_core::resource_policy::TrialRefusal;

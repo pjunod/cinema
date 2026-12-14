@@ -1724,12 +1724,14 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
         ..predecessor.clone()
     };
     let mut changed_decoder = predecessor.clone();
+    // Same target, but the decoder no longer offers Dolby Vision.
     changed_decoder
         .decoder_caps
         .as_mut()
         .expect("decoder")
         .video
-        .clear();
+        .iter_mut()
+        .for_each(|entry| entry.dv_profiles.clear());
     for (predecessor, expected) in [
         (
             stale_predecessor,

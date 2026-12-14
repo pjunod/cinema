@@ -3,6 +3,28 @@ use super::*;
 use crate::transcode::{SessionRequest, TranscodeManager, VodCopyLayout};
 use sha2::{Digest, Sha256};
 
+/// Whether the cold deferred FEL envelope still describes its incumbent.
+/// Decoder snapshots compare by constraints: the incumbent's came from create
+/// and the envelope's may carry a control revision.
+pub(super) fn deferred_fel_incumbent_unchanged(
+    previous: &crate::media_sessions::RemoteStartRequest,
+    envelope: &crate::media_sessions::RemoteStartRequest,
+    candidate_id: plurx_core::playback::candidate::CandidateId,
+    copy_contract: Option<(bool, bool, bool)>,
+) -> bool {
+    previous.is_valid()
+        && previous.candidate_id == Some(candidate_id)
+        && previous.source_size == envelope.source_size
+        && previous.source_mtime == envelope.source_mtime
+        && previous.request.file_id == envelope.request.file_id
+        && previous.request.kind.copy_contract() == copy_contract
+        && previous.presentation_target == envelope.presentation_target
+        && crate::playback_control::equivalent_decoder_caps(
+            previous.decoder_caps.as_ref(),
+            envelope.decoder_caps.as_ref(),
+        )
+}
+
 fn muxed_vod_layout(request: &SessionRequest) -> Result<Option<VodCopyLayout>, String> {
     match (&request.vod_copy_layout, &request.rolling_hls_layout) {
         (None, None) => Ok(None),
@@ -328,18 +350,12 @@ impl TranscodeManager {
             .ok_or("the cold deferred FEL original incumbent is no longer active")?;
             let previous: crate::media_sessions::RemoteStartRequest =
                 serde_json::from_str(&previous.recipe_json).map_err(|error| error.to_string())?;
-            if !previous.is_valid()
-                || previous.candidate_id != Some(catalog.candidate.id)
-                || previous.source_size != envelope.source_size
-                || previous.source_mtime != envelope.source_mtime
-                || previous.request.file_id != envelope.request.file_id
-                || previous.request.kind.copy_contract() != query.copy_contract
-                || previous.presentation_target != envelope.presentation_target
-                || !crate::playback_control::equivalent_decoder_caps(
-                    previous.decoder_caps.as_ref(),
-                    envelope.decoder_caps.as_ref(),
-                )
-            {
+            if !deferred_fel_incumbent_unchanged(
+                &previous,
+                &envelope,
+                catalog.candidate.id,
+                query.copy_contract,
+            ) {
                 return Err("the cold deferred FEL intent changed its current incumbent".into());
             }
         }
