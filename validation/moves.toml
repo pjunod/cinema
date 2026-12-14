@@ -947,6 +947,10 @@ from = "crates/plurxd/src/subtitle_translation/manager.rs"
 to = "crates/plurxd-media-core/src/subtitle_translation/manager.rs"
 
 [[moves]]
+from = "crates/plurxd/src/subtitle_translation/promotion.rs"
+to = "crates/plurxd-media-core/src/subtitle_translation/promotion.rs"
+
+[[moves]]
 from = "crates/plurxd/src/subtitle_translation/mod.rs"
 to = "crates/plurxd-media-core/src/subtitle_translation/mod.rs"
 

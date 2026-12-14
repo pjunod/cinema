@@ -47,7 +47,7 @@ pub struct PromoteTranslationSource {
     pub now_ms: i64,
 }
 /// Retire this node's unpromoted provisional assets that an earlier boot
-/// attested, optionally only one asset.
+/// attested, or the one named asset this node attested on any boot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscardProvisionalSources {
@@ -458,6 +458,10 @@ pub(super) const RETIRE_IMPORTED_PROVISIONAL: &[&str] = &[
 /// Retire this node's unpromoted provisional assets that another boot
 /// attested. Read leases do not protect them: no current boot can vouch for
 /// their source. Their operations restart the source check in a new epoch.
+///
+/// A named asset is retired when this node attested it on any boot, the
+/// current one included: its caller observed that the attested object no
+/// longer is the catalogued source, so not even this boot can vouch for it.
 pub(super) async fn discard_provisional<T: QueueSql>(
     store: &T,
     input: DiscardProvisionalSources,
@@ -486,11 +490,11 @@ pub(super) async fn discard_provisional<T: QueueSql>(
  AND a.manifest_revision<9223372036854775807
  AND (json_extract($1,'$.asset_id') IS NULL OR a.id=json_extract($1,'$.asset_id'))
  AND EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=a.operation_id
-  AND b.node_id=json_extract($1,'$.node_id') AND b.boot_id!=json_extract($1,'$.boot_id')
+  AND b.node_id=json_extract($1,'$.node_id') AND (json_extract($1,'$.asset_id') IS NOT NULL OR b.boot_id!=json_extract($1,'$.boot_id'))
   AND b.source_proof_kind='local' AND b.source_sha256=a.source_sha256)"#.into(), body.clone()),
         (suspend_retired_provisional!(r#"AND a.retired_at_ms=json_extract($1,'$.now_ms')
   AND EXISTS(SELECT 1 FROM subtitle_translation_source_bindings b WHERE b.operation_id=a.operation_id
-  AND b.node_id=json_extract($1,'$.node_id') AND b.boot_id!=json_extract($1,'$.boot_id')
+  AND b.node_id=json_extract($1,'$.node_id') AND (json_extract($1,'$.asset_id') IS NOT NULL OR b.boot_id!=json_extract($1,'$.boot_id'))
   AND b.source_proof_kind='local' AND b.source_sha256=a.source_sha256)"#).into(), body),
     ]).await
 }
