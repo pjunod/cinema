@@ -357,13 +357,9 @@ impl WatchedNotifier {
                     // A store read that failed is worth another try, never
                     // a reason to fail the row.
                     Err(msg) => Some(Failure::new(msg, false)),
-                    Ok(payload) => match post(url, key, &payload).await {
-                        // Curator answers a `seq` it has already applied
-                        // with `200 {"matched":true,"applied":false}`:
-                        // delivered.
-                        Ok(()) => None,
-                        Err(failure) => Some(failure),
-                    },
+                    // Curator answers a `seq` it has already applied with
+                    // `200 {"matched":true,"applied":false}`: delivered.
+                    Ok(payload) => post(url, key, &payload).await.err(),
                 },
             }
         };

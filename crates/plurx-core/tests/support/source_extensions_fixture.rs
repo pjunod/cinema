@@ -1418,7 +1418,7 @@ pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
 /// indexes, the empty per-(user, show) counter and eight additive columns.
 /// The columns' values are derived markers and outbox bookkeeping; a counter
 /// row would be Curator ordering state, so the counter must be empty.
-fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
+pub(super) fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("watch signal ordinal");

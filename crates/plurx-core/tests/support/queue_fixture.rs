@@ -21,6 +21,9 @@ pub(crate) use self::source_extensions_fixture::TRANSLATION_FIXTURE_SHAPE_SQL;
 pub(crate) fn remove_jellyfin_compatibility_schema(connection: &rusqlite::Connection) {
     // Every caller rewinds below v98, so remove the later v104–v105 sharing
     // tables too. Leaving them behind impersonates an ambiguous private lineage.
+    // The v161 watch-signal triggers read jellyfin_entity_ids and watch_state,
+    // so they go first, or dropping either fails the trigger's schema check.
+    source_extensions_fixture::rewind_watch_signals_to_v160(connection);
     remove_cinema_schema(connection);
     remove_sharing_schema(connection);
     connection
