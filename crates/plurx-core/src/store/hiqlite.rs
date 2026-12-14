@@ -6177,15 +6177,12 @@ impl HiqliteAuthStore {
         ))
     }
 
-    /// `items.offloaded_at` and the triggers that clear it when a file
-    /// attaches. A column cannot be `IF NOT EXISTS`, so presence is read
-    /// first; a racing node's duplicate `ADD COLUMN` fails and is settled by
-    /// reading again. Older nodes name the columns they select and never see
-    /// it.
     /// Watch signals (`watch_signal.rs`): the marker and outbox columns, the
-    /// per-user, per-show counter, the claim indexes and the triggers that
-    /// decide each event in the watch write. Idempotent: a node that lost the
-    /// race for the columns installs the objects on its own.
+    /// per-user, per-show counter, the claim and purge indexes and the
+    /// triggers. The columns are added when missing; each object is compared
+    /// with its current text and created, or dropped and created again, so a
+    /// later release can change a trigger body. Idempotent: a node that lost
+    /// the race reads the committed shape again and installs what is left.
     async fn install_watch_signal_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
@@ -6204,63 +6201,77 @@ impl HiqliteAuthStore {
                 .map(|row| row.name)
                 .collect())
         }
-        let objects = || {
-            super::watch_signal::OBJECTS
+        async fn object_plan(store: &HiqliteAuthStore) -> Result<Vec<String>, StoreError> {
+            let shapes = store
+                .client()
+                // authority: the committed object text decides what is created or replaced.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "watch_signal_schema_installed",
+                    super::watch_signal::SHAPE_SQL,
+                    params!(),
+                )
+                .await?
                 .into_iter()
-                .map(|sql| (sql, params!()))
-                .collect::<Vec<_>>()
-        };
-        admit_schema_migration(admission)?;
-        let columns = present(self).await?;
-        let objects_present = self
-            .client()
-            // authority: the committed shape decides whether anything is installed.
-            .query_consistent_map::<super::jellyfin_watch::ColumnRow, _>(
-                "watch_signal_schema_installed",
-                super::watch_signal::OBJECT_PRESENT_SQL,
-                params!(),
-            )
-            .await?
-            .len();
-        if columns.len() == super::watch_signal::COLUMNS.len()
-            && objects_present == super::watch_signal::OBJECTS.len()
-        {
-            return Ok(());
+                .map(|row| (row.name, row.sql))
+                .collect::<Vec<_>>();
+            super::watch_signal::object_plan(&shapes)
         }
-        let missing = super::watch_signal::COLUMNS
-            .into_iter()
-            .filter(|(table, column, _)| !columns.contains(&format!("{table}.{column}")))
-            .collect::<Vec<_>>();
-        let mut statements: Vec<(&'static str, hiqlite::Params)> = missing
-            .iter()
-            .map(|(_, _, sql)| (*sql, params!()))
-            .collect();
-        if missing
-            .iter()
-            .any(|(_, column, _)| *column == "signal_phase")
-        {
-            statements.push((super::watch_signal::MARKER_BACKFILL, params!()));
-        }
-        statements.extend(objects());
-        admit_schema_migration(admission)?;
-        let settle = |result: Result<Vec<Result<usize, hiqlite::Error>>, StoreError>| {
+        fn settle(
+            result: Result<Vec<Result<usize, hiqlite::Error>>, StoreError>,
+        ) -> Result<(), StoreError> {
             result.and_then(|rows| {
                 rows.into_iter()
                     .collect::<Result<Vec<_>, _>>()
                     .map(|_| ())
                     .map_err(database_error)
             })
-        };
-        let result = settle(self.schema_migration_transaction(statements).await);
-        if result.is_ok() {
+        }
+        admit_schema_migration(admission)?;
+        let columns = present(self).await?;
+        let missing = super::watch_signal::COLUMNS
+            .into_iter()
+            .filter(|(table, column, _)| !columns.contains(&format!("{table}.{column}")))
+            .collect::<Vec<_>>();
+        let plan = object_plan(self).await?;
+        if missing.is_empty() && plan.is_empty() {
             return Ok(());
         }
-        if present(self).await?.len() == super::watch_signal::COLUMNS.len() {
-            return settle(self.schema_migration_transaction(objects()).await);
+        let mut statements: Vec<(Cow<'static, str>, hiqlite::Params)> = missing
+            .iter()
+            .map(|(_, _, sql)| (Cow::Borrowed(*sql), params!()))
+            .collect();
+        if missing
+            .iter()
+            .any(|(_, column, _)| *column == "signal_phase")
+        {
+            statements.push((
+                Cow::Borrowed(super::watch_signal::MARKER_BACKFILL),
+                params!(),
+            ));
         }
-        result
+        statements.extend(plan.into_iter().map(|sql| (Cow::Owned(sql), params!())));
+        admit_schema_migration(admission)?;
+        let result = settle(self.schema_migration_transaction(statements).await);
+        if result.is_ok() || present(self).await?.len() != super::watch_signal::COLUMNS.len() {
+            return result;
+        }
+        // Another node won the race for the columns; finish the objects.
+        let plan = object_plan(self).await?;
+        if plan.is_empty() {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        settle(
+            self.schema_migration_transaction(plan.into_iter().map(|sql| (sql, params!())))
+                .await,
+        )
     }
 
+    /// `items.offloaded_at` and the triggers that clear it when a file
+    /// attaches. A column cannot be `IF NOT EXISTS`, so presence is read
+    /// first; a racing node's duplicate `ADD COLUMN` fails and is settled by
+    /// reading again. Older nodes name the columns they select and never see
+    /// it.
     async fn install_offloaded_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,

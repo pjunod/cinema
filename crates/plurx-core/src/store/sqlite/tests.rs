@@ -2742,3 +2742,237 @@ fn v92_offline_audio_snapshot_upgrade_preserves_legacy_package() {
         SQLITE_SCHEMA_VERSION
     );
 }
+
+/// One show with one episode (TMDB id set) and one user, with "Send watch
+/// state to Curator" on: the smallest library a watch signal can name.
+async fn watch_signal_fixture() -> (Arc<SqliteStore>, i64, i64) {
+    use crate::domain::{ItemKind, LibraryKind, MetadataPatch, NewItem, NewLibrary};
+    use crate::store::{LibraryStore, MediaStore, UserStore};
+
+    let store = Arc::new(SqliteStore::open_in_memory().expect("open"));
+    let user = store
+        .create_user("viewer", "hash", false)
+        .await
+        .expect("user");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Shows".into(),
+            kind: LibraryKind::Shows,
+            paths: vec![],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = |kind, parent_id, title: &str, season, episode| NewItem {
+        library_id: library.id,
+        kind,
+        parent_id,
+        title: title.to_owned(),
+        year: None,
+        season_number: season,
+        episode_number: episode,
+    };
+    let show = store
+        .insert_item(&item(ItemKind::Show, None, "Harbor Lights", None, None))
+        .await
+        .expect("show");
+    store
+        .apply_metadata(
+            show,
+            &MetadataPatch {
+                tmdb_id: Some(95_396),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("show ids");
+    let season = store
+        .insert_item(&item(ItemKind::Season, Some(show), "S1", Some(1), None))
+        .await
+        .expect("season");
+    let episode = store
+        .insert_item(&item(
+            ItemKind::Episode,
+            Some(season),
+            "Pilot",
+            Some(1),
+            Some(1),
+        ))
+        .await
+        .expect("episode");
+    store
+        .put_setting(keys::MONARR_WATCHED_SYNC, "1")
+        .await
+        .expect("consent");
+    (store, user.id, episode)
+}
+
+async fn pending_seqs(store: &SqliteStore) -> Vec<i64> {
+    store
+        .with_conn(|conn| {
+            Ok(conn
+                .prepare("SELECT seq FROM watched_outbox WHERE status = 'pending' ORDER BY id")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?)
+        })
+        .await
+        .expect("pending seqs")
+}
+
+/// Restoring or importing an older backup rewinds `watched_seq`. The next
+/// event still takes a `seq` above anything issued since, because the clock
+/// floor (`updated_at` in milliseconds) is past every number handed out
+/// before the backup's newer events; Curator would otherwise answer
+/// `applied:false` and the event would be lost.
+#[tokio::test]
+async fn watch_signal_seq_survives_a_rewound_counter() {
+    use crate::store::WatchStore;
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    let then = store
+        .with_conn(|conn| Ok(conn.query_row("SELECT unixepoch() - 600", [], |r| r.get(0))?))
+        .await
+        .expect("clock");
+    store
+        .put_progress_at(user, episode, 99_000, Some(100_000), Some(then))
+        .await
+        .expect("dated finish");
+    // A jump straight to the end is `started` then `watched`.
+    let issued = pending_seqs(&store).await;
+    assert_eq!(
+        issued,
+        vec![then * 1000, then * 1000 + 1],
+        "the first seq is the clock floor, the next one steps"
+    );
+
+    // The restore: the counter and the queue as they were before the event.
+    store
+        .with_conn(|conn| {
+            conn.execute_batch("DELETE FROM watched_outbox; DELETE FROM watched_seq;")?;
+            Ok(())
+        })
+        .await
+        .expect("restore an older backup");
+    store
+        .set_watched_tree(user, episode, false)
+        .await
+        .expect("unmark after restore");
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark again");
+    let after = pending_seqs(&store).await;
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert!(after[0] > issued[1], "{after:?} after {issued:?}");
+    assert!(after[1] > after[0], "{after:?}");
+}
+
+/// A playback beat in the middle of a watch-through decides nothing, so the
+/// triggers' `WHEN` keeps their body from running: the beat changes its one
+/// row and nothing else (no marker step, no second write of the row).
+#[tokio::test]
+async fn a_mid_watch_beat_does_not_run_the_signal_body() {
+    use crate::store::WatchStore;
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    for position in [1_000, 10_000] {
+        store
+            .put_progress(user, episode, position, Some(100_000))
+            .await
+            .expect("start");
+    }
+    assert_eq!(pending_seqs(&store).await.len(), 1, "started");
+    let changes = store
+        .with_conn(move |conn| {
+            let before = conn.total_changes();
+            conn.execute(
+                "UPDATE watch_state SET position_ms = 50000, signal_source = 'playback'
+                  WHERE user_id = ?1 AND item_id = ?2",
+                params![user, episode],
+            )?;
+            Ok(conn.total_changes() - before)
+        })
+        .await
+        .expect("mid beat");
+    assert_eq!(
+        changes, 1,
+        "the trigger body ran for a beat that decides nothing"
+    );
+    assert_eq!(
+        pending_seqs(&store).await.len(),
+        1,
+        "nothing new was queued"
+    );
+}
+
+/// Deleting a user deletes their queued events and counters, and a settled
+/// row is purged 30 days after it settled by the settle of a later row.
+#[tokio::test]
+async fn watch_signal_rows_go_with_their_user_and_age_out() {
+    use crate::store::{UserStore, WatchStore, WatchedOutboxStore};
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark");
+    store
+        .set_watched_tree(user, episode, false)
+        .await
+        .expect("unmark");
+    let mut due = store.due_watched(10).await.expect("claim");
+    assert_eq!(due.len(), 1, "head of line: one row per show");
+    let mut settled = due.pop().expect("head");
+    settled.status = "ok".into();
+    settled.attempts = 1;
+    store.settle_watched(&settled).await.expect("settle head");
+    // Age the settled row past 30 days, then settle another one.
+    store
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE watched_outbox SET updated_at = updated_at - 2592001 WHERE id = ?1",
+                params![settled.id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("age");
+    let mut next = store
+        .due_watched(10)
+        .await
+        .expect("claim next")
+        .pop()
+        .expect("next");
+    next.status = "failed".into();
+    next.attempts = 1;
+    store.settle_watched(&next).await.expect("settle next");
+    assert_eq!(
+        store.watched_outbox_counts().await.expect("counts"),
+        (0, 0, 1),
+        "the aged delivered row was purged, the fresh failure kept"
+    );
+
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark again");
+    assert_eq!(pending_seqs(&store).await.len(), 1);
+    assert!(store.delete_user(user).await.expect("delete"));
+    let left = store
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT count(*) FROM watched_outbox WHERE status = 'pending')
+                      + (SELECT count(*) FROM watched_seq)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .expect("left");
+    assert_eq!(left, 0, "a deleted user's queue and counters stay behind");
+    assert_eq!(
+        store.watched_outbox_counts().await.expect("counts"),
+        (0, 0, 1),
+        "settled history is not the user's queue"
+    );
+}

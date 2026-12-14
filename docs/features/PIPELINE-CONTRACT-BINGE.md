@@ -39,14 +39,30 @@ Events for other shows keep today's rules.
 **Built (phase 1).** Rules 1, 3 and 4 hold for every event. Triggers on
 `watch_state` (`crates/plurx-core/src/store/watch_signal.rs`) write the
 outbox row in the statement that writes the progress or the mark, on SQLite
-and Hiqlite, so Plex marks and coalesced Jellyfin finals are sent too. A
-Trakt or sharing import updates the markers and sends nothing. The claim
-skips a row while an earlier row for the same `(user_id, show)` is pending.
-`seq` comes from `watched_seq`. Each new value is above all of that user's
-counters, so it also rises per user, and a show whose item id changes cannot
-restart below what Curator applied. Rule 2 is the `plan_show` column and
-its retry rule. Nothing sets the column until phase 2 reads `plan_shows`.
-Curator's `200 {"matched":true,"applied":false}` counts as delivered.
+and Hiqlite, so Plex marks and coalesced Jellyfin finals are sent too. A Plex
+`/:/scrobble` or `/:/unscrobble` is a manual mark, so it is sent with
+`source: mark`. A Trakt or sharing import only raises the markers and sends
+nothing. `unwatched` comes only from a manual unmark.
+
+- **Order.** The claim skips a row while an earlier row for the same
+  `(user_id, show)` is pending. So a bulk mark of a show drains one row per
+  `(user_id, show)` per pass (the drain's base tick is 1 second), and
+  different shows and users drain side by side.
+- **`seq`.** Each value comes from `watched_seq`. It is the larger of one
+  above all of that user's counters and the write's `updated_at` in
+  milliseconds. So it rises per user, a show whose item id changes cannot
+  restart below what Curator applied, and neither can a counter rewound by
+  restoring or importing an older backup.
+- **Delivery.** Consent is checked again at delivery. A row queued while
+  "Send watch state to Curator" was on is marked failed, not sent, once it is
+  off. A 408 or 429 is retried after its `Retry-After` in seconds (at most
+  10 minutes). Other 4xx answers are terminal. Rule 2 is the `plan_show`
+  column and its retry rule. Nothing sets the column until phase 2 reads
+  `plan_shows`. Curator's `200 {"matched":true,"applied":false}` counts as
+  delivered.
+- **Housekeeping.** Deleting a user deletes that user's pending rows and
+  counters. Delivered and failed rows are deleted 30 days after they
+  settled.
 
 ## What cinema sends
 

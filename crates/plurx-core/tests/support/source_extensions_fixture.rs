@@ -1414,7 +1414,7 @@ pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
         .expect("rewind empty dispatch fixture");
 }
 
-/// Remove the v161 watch signals (binge phase 1): two triggers, two outbox
+/// Remove the v161 watch signals (binge phase 1): four triggers, three outbox
 /// indexes, the empty per-(user, show) counter and eight additive columns.
 /// The columns' values are derived markers and outbox bookkeeping; a counter
 /// row would be Curator ordering state, so the counter must be empty.
@@ -1432,8 +1432,11 @@ fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
     conn.execute_batch(
         "DROP TRIGGER watch_signal_insert; \
          DROP TRIGGER watch_signal_update; \
+         DROP TRIGGER watch_signal_user_delete; \
+         DROP TRIGGER watched_outbox_purge; \
          DROP INDEX watched_outbox_head; \
          DROP INDEX watched_outbox_seq; \
+         DROP INDEX watched_outbox_done; \
          DROP TABLE watched_seq; \
          ALTER TABLE watch_state DROP COLUMN signal_phase; \
          ALTER TABLE watch_state DROP COLUMN signal_watched; \

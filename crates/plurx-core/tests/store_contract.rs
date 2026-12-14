@@ -21357,6 +21357,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "users",
             "watch_state",
             "watched_outbox",
+            "watched_seq",
         ],
         "complete current import-plan names, including empty later families"
     );
@@ -39347,7 +39348,18 @@ async fn watch_signals_are_decided_in_the_watch_write_on_every_backend() {
         assert_eq!(watched["user"], "viewer", "backend {backend}");
         assert_eq!(watched["user_id"], wire.as_str(), "backend {backend}");
         assert_eq!(watched["issuer"], issuer.as_str(), "backend {backend}");
-        assert_eq!(watched["seq"], 1, "backend {backend}");
+        // `seq` starts at the write's own time in milliseconds, so a counter
+        // rewound by a restore cannot reissue a number Curator applied.
+        let mut last_seq = watched["seq"].as_i64().expect("seq");
+        assert!(
+            last_seq >= watched["at"].as_i64().expect("at") * 1000,
+            "backend {backend}: {watched}"
+        );
+        let mut rises = |event: &serde_json::Value| {
+            let seq = event["seq"].as_i64().expect("seq");
+            assert!(seq > last_seq, "backend {backend}: {seq} after {last_seq}");
+            last_seq = seq;
+        };
         assert_eq!(watched["at"], watched["watched_at"], "backend {backend}");
         assert!(
             watched.get("imdb").is_none(),
@@ -39371,7 +39383,7 @@ async fn watch_signals_are_decided_in_the_watch_write_on_every_backend() {
         assert_eq!(sent.len(), 1, "backend {backend}: {sent:?}");
         assert_eq!(sent[0]["event"], "started", "backend {backend}");
         assert_eq!(sent[0]["episode"], 2, "backend {backend}");
-        assert_eq!(sent[0]["seq"], 2, "backend {backend}");
+        rises(&sent[0]);
         assert!(sent[0].get("source").is_none(), "backend {backend}");
         assert!(sent[0].get("watched_at").is_none(), "backend {backend}");
 
@@ -39392,7 +39404,6 @@ async fn watch_signals_are_decided_in_the_watch_write_on_every_backend() {
                 (
                     event["event"].as_str().unwrap_or_default().to_owned(),
                     event["episode"].as_i64().unwrap_or_default(),
-                    event["seq"].as_i64().unwrap_or_default(),
                     event["source"].as_str().map(str::to_owned),
                 )
             })
@@ -39400,11 +39411,12 @@ async fn watch_signals_are_decided_in_the_watch_write_on_every_backend() {
         assert_eq!(
             events,
             vec![
-                ("unwatched".to_owned(), 2, 3, None),
-                ("watched".to_owned(), 2, 4, Some("mark".to_owned())),
+                ("unwatched".to_owned(), 2, None),
+                ("watched".to_owned(), 2, Some("mark".to_owned())),
             ],
             "backend {backend}"
         );
+        sent.iter().for_each(&mut rises);
 
         // A Trakt or sharing import is told to no one, and leaves nothing
         // for a later local write to replay.
@@ -39432,16 +39444,14 @@ async fn watch_signals_are_decided_in_the_watch_write_on_every_backend() {
         let sent = deliver_watch_signals(store.as_ref()).await;
         let events = sent
             .iter()
-            .map(|event| (event["event"].clone(), event["seq"].clone()))
+            .map(|event| event["event"].clone())
             .collect::<Vec<_>>();
         assert_eq!(
             events,
-            vec![
-                (serde_json::json!("started"), serde_json::json!(5)),
-                (serde_json::json!("watched"), serde_json::json!(6)),
-            ],
+            vec![serde_json::json!("started"), serde_json::json!("watched")],
             "backend {backend}"
         );
+        sent.iter().for_each(&mut rises);
 
         // Head-of-line per (user, show): with two rows for the show and
         // one for the movie waiting, a claim hands out one per key, and a
@@ -39505,6 +39515,18 @@ async fn watch_signals_are_decided_in_the_watch_write_on_every_backend() {
         assert_eq!(
             store.watched_outbox_counts().await.expect("counts"),
             (2, 7, 0),
+            "backend {backend}"
+        );
+
+        // Deleting the user deletes the events still queued for them (the
+        // id can be reused); what was delivered stays until it ages out.
+        assert!(store.delete_user(user.id).await.expect("delete user"));
+        assert_eq!(
+            store
+                .watched_outbox_counts()
+                .await
+                .expect("counts after delete"),
+            (0, 7, 0),
             "backend {backend}"
         );
     })
