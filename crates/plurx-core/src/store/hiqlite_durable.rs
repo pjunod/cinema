@@ -858,6 +858,7 @@ struct OutboxRow {
     user_ref: Option<i64>,
     plan_show: bool,
     created_at: i64,
+    consent: String,
 }
 
 impl From<&mut Row<'_>> for OutboxRow {
@@ -873,6 +874,7 @@ impl From<&mut Row<'_>> for OutboxRow {
             user_ref: row.get("user_ref"),
             plan_show: row.get::<i64>("plan_show") != 0,
             created_at: row.get("created_at"),
+            consent: row.get("consent"),
         }
     }
 }
@@ -890,6 +892,7 @@ impl From<OutboxRow> for OutboxEntry {
             user_ref: row.user_ref,
             plan_show: row.plan_show,
             created_at: row.created_at,
+            consent: row.consent,
         }
     }
 }

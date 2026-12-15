@@ -137,6 +137,13 @@ const _: () = assert!(
 );
 const _: () = assert!(
     migration_is(
+        super::watch_signal::SQLITE_V2_SCHEMA,
+        super::watch_signal::SQLITE_V2_MIGRATION
+    ),
+    "watch_signal::SQLITE_V2_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
         super::background_jobs::ENCODED_OUTPUT_SQLITE_SCHEMA,
         super::background_jobs::ENCODED_OUTPUT_SCHEMA
     ),
@@ -1457,6 +1464,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v162: binge plans (phase 2): the replicated plan-show mirror, members,
     // invitations, skips and holder refs, and the outbox's plan and consent.
     super::binge::SQLITE_MIGRATION,
+    // v163: watch-signal object set version 2: binge-plan consent from
+    // active membership, the anonymous `holder`, and the user-delete leave.
+    super::watch_signal::SQLITE_V2_MIGRATION,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

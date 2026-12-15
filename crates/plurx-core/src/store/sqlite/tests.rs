@@ -894,8 +894,9 @@ async fn v6_rebuild_preserves_everything() {
     // v160 expands command-family dispatch.
     // v161 decides Curator watch signals in the watch write (binge phase 1).
     // v162 adds the replicated binge-plan tables (binge phase 2).
+    // v163 installs watch-signal object set version 2 (binge consent).
     assert_eq!(
-        version, 162,
+        version, 163,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2868,14 +2869,60 @@ async fn watch_signal_seq_survives_a_rewound_counter() {
     assert!(after[1] > after[0], "{after:?}");
 }
 
+/// Make `user` an active member of plan 41 on the fixture's show, or a
+/// requested one with a holder ref.
+async fn plan_41(store: &SqliteStore, user: i64, active: bool) {
+    use crate::store::binge::{BingeEpisode, BingeHolderRef, BingePlanShow};
+    use crate::store::BingeStore;
+
+    let from = BingeEpisode {
+        season: 1,
+        episode: 1,
+    };
+    store
+        .replace_plan_shows(
+            &[BingePlanShow {
+                plan_id: 41,
+                tmdb: Some(95_396),
+                imdb: None,
+                requested_by: None,
+            }],
+            10,
+        )
+        .await
+        .expect("plan");
+    if active {
+        store
+            .binge_member_activate(41, user, from, 20)
+            .await
+            .expect("active");
+    } else {
+        store
+            .binge_member_request(41, user, from, 20)
+            .await
+            .expect("requested");
+        store
+            .replace_holder_refs(&[BingeHolderRef {
+                plan_id: 41,
+                user_id: user,
+                holder_ref: "h_viewer".into(),
+            }])
+            .await
+            .expect("holder ref");
+    }
+}
+
 /// A playback beat in the middle of a watch-through decides nothing, so the
 /// triggers' `WHEN` keeps their body from running: the beat changes its one
-/// row and nothing else (no marker step, no second write of the row).
+/// row and nothing else (no marker step, no second write of the row). The
+/// version-2 plan rules live in the body, so a plan member's beat is just as
+/// cheap.
 #[tokio::test]
 async fn a_mid_watch_beat_does_not_run_the_signal_body() {
     use crate::store::WatchStore;
 
     let (store, user, episode) = watch_signal_fixture().await;
+    plan_41(&store, user, true).await;
     for position in [1_000, 10_000] {
         store
             .put_progress(user, episode, position, Some(100_000))
@@ -2904,6 +2951,85 @@ async fn a_mid_watch_beat_does_not_run_the_signal_body() {
         1,
         "nothing new was queued"
     );
+}
+
+/// A `holder` row names its plan, is sent as anonymous, and has no `seq`
+/// (nothing on the wire ties it to the person); its time is recorded for the
+/// 24-hour refresh. Once the person is active, their rows are named, carry
+/// the plan, and are sent as the member's own consent with the setting off.
+#[tokio::test]
+async fn plan_show_rows_carry_their_plan_and_their_consent() {
+    use crate::store::WatchStore;
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    store
+        .put_setting(keys::MONARR_WATCHED_SYNC, "0")
+        .await
+        .expect("setting off");
+    plan_41(&store, user, false).await;
+    store
+        .put_progress(user, episode, 60_000, Some(100_000))
+        .await
+        .expect("started");
+    type Row = (String, String, i64, Option<i64>, Option<i64>, Option<i64>);
+    let rows = |store: Arc<SqliteStore>| async move {
+        store
+            .with_conn(|conn| {
+                Ok(conn
+                    .prepare(
+                        "SELECT event, consent, plan_show, plan_ref, seq, user_ref \
+                         FROM watched_outbox ORDER BY id",
+                    )?
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<Row>>>()?)
+            })
+            .await
+            .expect("outbox rows")
+    };
+    assert_eq!(
+        rows(Arc::clone(&store)).await,
+        vec![(
+            "holder".to_owned(),
+            "anonymous".to_owned(),
+            1,
+            Some(41),
+            None,
+            Some(user)
+        )]
+    );
+    let sent: (i64, i64, i64) = store
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT plan_id, user_id, item_id FROM binge_holder_sent",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .await
+        .expect("holder sent");
+    assert_eq!(sent, (41, user, episode));
+
+    plan_41(&store, user, true).await;
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark");
+    let rows = rows(Arc::clone(&store)).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (&rows[1].0[..], &rows[1].1[..], rows[1].2, rows[1].3),
+        ("watched", "member", 1, Some(41))
+    );
+    assert!(rows[1].4.is_some(), "a named row has a seq");
 }
 
 /// Deleting a user deletes their queued events and counters, and a settled

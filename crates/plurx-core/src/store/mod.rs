@@ -4927,6 +4927,11 @@ pub struct OutboxEntry {
     /// When the row was queued (Unix seconds). A normal row that Curator
     /// keeps answering busy is failed a day after this.
     pub created_at: i64,
+    /// Why the row may be sent: `setting` ("Send watch state to Curator",
+    /// re-checked at delivery), `member` (an active plan member's own show),
+    /// `anonymous` (a `holder`, which names no one; the drain never adds a
+    /// user id to it) or `action` (the person's own plan action).
+    pub consent: String,
 }
 
 /// The outbox for watched notifications (master plan §11.1).

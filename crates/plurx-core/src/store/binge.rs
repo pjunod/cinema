@@ -35,11 +35,14 @@
 //! Deleting a user deletes every row that names them: `users.id` can be
 //! reused. The trigger reads and writes only binge tables, which no other
 //! `AFTER DELETE ON users` trigger touches, so it does not depend on the
-//! order SQLite fires those triggers in. PR2 queues `binge_leave` for a
-//! member who is deleted from a `BEFORE DELETE ON users` trigger, or inside
-//! this trigger's own body, reading the wire id before
-//! `jellyfin_retire_user` retires it; it must not rely on firing order
-//! either.
+//! order SQLite fires those triggers in. The `binge_leave` a deleted member
+//! sends is queued before the delete, by the watch-signal set's
+//! `watch_signal_user_leave` (`watch_signal.rs`), which reads these rows and
+//! the wire id while both still exist.
+//!
+//! The watch-signal triggers (object-set version 2) read `binge_plan_show`,
+//! `binge_member` and `binge_holder_ref` to decide consent and `holder`
+//! events, so both install paths install this set before them.
 //!
 //! All times are Unix seconds. Times and ids are always parameters; nothing
 //! here calls a clock or a random generator in SQL, so every voter writes

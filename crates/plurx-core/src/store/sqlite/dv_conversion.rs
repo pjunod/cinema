@@ -1850,6 +1850,9 @@ mod tests {
             // v162 adds the binge-plan tables. The shared watch-signal rewind
             // removes them, their trigger and the outbox columns first.
             "CREATE TABLE IF NOT EXISTS binge_plan_show",
+            // v163 replaces three watch-signal triggers and adds the
+            // user-delete leave. The shared binge rewind steps it back first.
+            "CREATE TRIGGER IF NOT EXISTS watch_signal_user_leave",
         ];
 
         assert!(
