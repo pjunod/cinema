@@ -276,7 +276,7 @@ async fn lost_ticket_still_uses_original_maintenance(
 #[tokio::test]
 async fn accepted_copy_cleanup_ignores_new_admission_epoch_and_survives_lost_ticket_until_app_drop()
 {
-    let root = tempfile::tempdir().expect("durable real copy fixture");
+    let root = crate::test_tempdir().expect("durable real copy fixture");
     let (runtime, owner) = actual_owner(root.path(), false).await;
     runtime
         .update_capacity(2, Metric::Known(ResourceVector::default()))
@@ -286,7 +286,7 @@ async fn accepted_copy_cleanup_ignores_new_admission_epoch_and_survives_lost_tic
 
 #[tokio::test]
 async fn known_unaccepted_copy_uses_its_original_absence_receipt_and_never_refunds_live_app() {
-    let root = tempfile::tempdir().expect("durable real copy fixture");
+    let root = crate::test_tempdir().expect("durable real copy fixture");
     let (runtime, owner) = actual_owner(root.path(), true).await;
     assert!(
         matches!(runtime.resolve_preparation(&owner.preparation, deadline()).await,
@@ -305,7 +305,7 @@ async fn known_unaccepted_copy_uses_its_original_absence_receipt_and_never_refun
 
 #[tokio::test]
 async fn invalid_copy_profile_has_exact_before_reservation_provenance_and_no_family() {
-    let root = tempfile::tempdir().expect("actual copy invalid-profile fixture");
+    let root = crate::test_tempdir().expect("actual copy invalid-profile fixture");
     let (runtime, mut request) = actual_request(root.path(), false).await;
     let before = runtime.accounting().expect("actual baseline accounting");
     let family_counter = runtime
@@ -339,7 +339,7 @@ async fn invalid_copy_profile_has_exact_before_reservation_provenance_and_no_fam
 
 #[tokio::test]
 async fn copy_constructor_error_after_r_never_becomes_before_reservation_provenance() {
-    let root = tempfile::tempdir().expect("actual copy post-R fixture");
+    let root = crate::test_tempdir().expect("actual copy post-R fixture");
     let (runtime, mut request) = actual_request(root.path(), false).await;
     let family_counter = runtime
         .ledger
@@ -372,7 +372,7 @@ async fn copy_constructor_error_after_r_never_becomes_before_reservation_provena
 
 #[tokio::test]
 async fn selected_copy_named_arm_starts_same_root_replays_release_and_fully_joins_originals() {
-    let root = tempfile::tempdir().expect("actual selected-copy launch fixture");
+    let root = crate::test_tempdir().expect("actual selected-copy launch fixture");
     let (runtime, mut owner) = actual_owner(root.path(), false).await;
     let charged = runtime
         .accounting()
@@ -493,7 +493,7 @@ async fn selected_copy_named_arm_starts_same_root_replays_release_and_fully_join
 
 #[tokio::test]
 async fn zero_typed_copy_generation_refuses_before_any_reservation() {
-    let root = tempfile::tempdir().expect("actual copy generation fixture");
+    let root = crate::test_tempdir().expect("actual copy generation fixture");
     let (runtime, mut request) = actual_request(root.path(), false).await;
     request.generation_epoch = 0;
     let Err(error) = runtime.prepare_copy_vod(request, deadline()).await else {
