@@ -218,21 +218,17 @@ pub(crate) fn spawn_job_custodied(
         }
     };
     #[allow(clippy::disallowed_methods)] // the launcher itself
-    let spawned = spawn_on_owner(
-        command,
-        || tokio::process::Command::new(""),
-        move |command| {
-            #[cfg(all(target_os = "linux", any(test, feature = "fixtures")))]
-            if let Some(fault) = spawn_fault.filter(|fault| fault.after_std_spawn()) {
-                // SAME command, on spawn_on_owner's existing thread. A genuine
-                // std child is retained only by fixture teardown before any
-                // Tokio registration; runtime receives the generic no-handle
-                // error below and must keep its original obligation Unknown.
-                return fault.fail_after_std_spawn(command.as_std_mut());
-            }
-            command.spawn()
-        },
-    );
+    let spawned = spawn_on_owner(command, move |command| {
+        #[cfg(all(target_os = "linux", any(test, feature = "fixtures")))]
+        if let Some(fault) = spawn_fault.filter(|fault| fault.after_std_spawn()) {
+            // SAME command, on spawn_on_owner's existing thread. A genuine
+            // std child is retained only by fixture teardown before any
+            // Tokio registration; runtime receives the generic no-handle
+            // error below and must keep its original obligation Unknown.
+            return fault.fail_after_std_spawn(command.as_std_mut());
+        }
+        command.spawn()
+    });
     if descriptor_handoff {
         source_lifetime::restore_descriptor_handoff(command.as_std_mut());
     }
@@ -403,11 +399,7 @@ pub fn output_job_owned_blocking(
         }
     };
     #[allow(clippy::disallowed_methods)] // the blocking launcher itself
-    let spawned = spawn_on_owner(
-        command,
-        || std::process::Command::new(""),
-        |command| command.spawn(),
-    );
+    let spawned = spawn_on_owner(command, |command| command.spawn());
     if descriptor_handoff {
         source_lifetime::restore_descriptor_handoff(command);
     }
@@ -432,55 +424,78 @@ pub fn output_job_owned_blocking(
 /// blocking worker cannot own a long-lived child. Keep one spawn thread for
 /// the process lifetime; enter the caller's runtime only for its spawn so the
 /// returned Tokio child remains bound to the caller's I/O reactor.
-fn spawn_on_owner<C, T>(
+fn spawn_on_owner<C: Send, T: Send>(
     command: &mut C,
-    replacement: impl FnOnce() -> C,
-    spawn: impl FnOnce(&mut C) -> io::Result<T> + Send + 'static,
-) -> io::Result<T>
-where
-    C: Send + 'static,
-    T: Send + 'static,
-{
-    #[cfg(target_os = "linux")]
-    {
-        use std::sync::{mpsc, LazyLock};
-        type Request = Box<dyn FnOnce() + Send>;
-        static OWNER: LazyLock<Result<mpsc::SyncSender<Request>, String>> = LazyLock::new(|| {
-            let (sender, receiver) = mpsc::sync_channel::<Request>(0);
-            std::thread::Builder::new()
-                .name("plurx-child-owner".into())
-                .spawn(move || {
-                    while let Ok(request) = receiver.recv() {
-                        request();
-                    }
-                })
-                .map(|_| sender)
-                .map_err(|error| error.to_string())
-        });
-        let owner = OWNER
-            .as_ref()
-            .map_err(|error| io::Error::other(error.clone()))?;
-        let runtime = tokio::runtime::Handle::try_current().ok();
-        let mut owned = std::mem::replace(command, replacement());
-        let (sender, receiver) = mpsc::sync_channel(1);
-        owner
-            .send(Box::new(move || {
-                let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
-                let result = spawn(&mut owned);
-                let _ = sender.send((owned, result));
-            }))
-            .map_err(|_| io::Error::other("child owner thread stopped"))?;
-        let (owned, result) = receiver
-            .recv()
-            .map_err(|_| io::Error::other("child owner thread lost spawn result"))?;
-        *command = owned;
-        result
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = replacement;
+    spawn: impl FnOnce(&mut C) -> io::Result<T> + Send,
+) -> io::Result<T> {
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    run_on_owner(move || {
+        let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
         spawn(command)
+    })?
+}
+
+/// Runs `work` on the process-lifetime child-owner thread and returns its
+/// result. Every fork that installs a parent-death signal goes through here:
+/// Command spawns and contained native roots alike, so no child's lifetime
+/// is tied to a thread that may retire. `work` must stay short, since the
+/// owner thread is shared by every launch: a contained root queues behind any
+/// Command spawn in progress, including fixed-probe `pre_exec` handshakes that
+/// are bounded by their own launch deadlines. `work` must never call
+/// `run_on_owner` itself; the rendezvous would deadlock the owner thread. A panic in `work` is caught on the
+/// owner thread and resumed in the caller: the owner thread never unwinds,
+/// because its exit would SIGKILL every child forked from it.
+///
+/// The caller blocks until the owner thread has run or dropped `work`, so
+/// `work` may borrow from the caller's stack.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_on_owner<'work, R: Send + 'work>(
+    work: impl FnOnce() -> R + Send + 'work,
+) -> io::Result<R> {
+    use std::sync::{mpsc, LazyLock};
+    type Request = Box<dyn FnOnce() + Send>;
+    static OWNER: LazyLock<Result<mpsc::SyncSender<Request>, String>> = LazyLock::new(|| {
+        let (sender, receiver) = mpsc::sync_channel::<Request>(0);
+        std::thread::Builder::new()
+            .name("plurx-child-owner".into())
+            .spawn(move || {
+                while let Ok(request) = receiver.recv() {
+                    request();
+                }
+            })
+            .map(|_| sender)
+            .map_err(|error| error.to_string())
+    });
+    let owner = OWNER
+        .as_ref()
+        .map_err(|error| io::Error::other(error.clone()))?;
+    let (sender, receiver) = mpsc::sync_channel::<std::thread::Result<R>>(1);
+    let request: Box<dyn FnOnce() + Send + 'work> = Box::new(move || {
+        let _ = sender.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
+    });
+    // SAFETY: only the lifetime is erased. The request owns the only result
+    // sender, so `recv` below returns only after the owner thread has run or
+    // dropped the request (a refused `send` drops it here first). Nothing it
+    // borrows can therefore outlive this call. After `work` returns, the owner
+    // thread still drops the result sender and frees the box, but neither
+    // touches borrowed data.
+    let request =
+        unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'work>, Request>(request) };
+    owner
+        .send(request)
+        .map_err(|_| io::Error::other("child owner thread stopped"))?;
+    match receiver.recv() {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => Err(io::Error::other("child owner thread lost spawn result")),
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn run_on_owner<'work, R: Send + 'work>(
+    work: impl FnOnce() -> R + Send + 'work,
+) -> io::Result<R> {
+    Ok(work())
 }
 
 #[cfg(unix)]
@@ -571,6 +586,34 @@ mod tests {
     use std::time::Duration;
 
     const TEST_WORK: ChildWork = ChildWork::background("process test");
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_work_runs_on_the_process_lifetime_thread_from_any_caller() {
+        // Contained native roots fork through run_on_owner, so their
+        // parent-death signal follows the owner thread, never a caller that
+        // retires. Borrowed caller data is usable for the call's duration.
+        let marker = String::from("borrowed");
+        let ran_on = std::thread::spawn(|| {
+            run_on_owner(|| std::thread::current().name().map(str::to_owned)).expect("owner thread")
+        })
+        .join()
+        .expect("caller thread");
+        assert_eq!(ran_on.as_deref(), Some("plurx-child-owner"));
+        let again =
+            run_on_owner(|| (marker.len(), std::thread::current().id())).expect("owner thread");
+        let first = run_on_owner(|| std::thread::current().id()).expect("owner thread");
+        assert_eq!(again, (8, first), "one owner thread serves every caller");
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = run_on_owner(|| -> u8 { panic!("owner work panic") });
+        });
+        assert!(panicked.is_err(), "the caller sees the work's panic");
+        assert_eq!(
+            run_on_owner(|| std::thread::current().id()).expect("owner survives a panic"),
+            first,
+            "a panicking request must not end the owner thread"
+        );
+    }
 
     #[tokio::test]
     async fn source_snapshot_counts_failed_startup_attempts() {
