@@ -3126,6 +3126,23 @@ async fn two_plans_on_one_show_name_the_plan_the_watcher_is_in() {
 async fn expired_join_outcomes_and_reused_user_ids_do_not_invent_consent() {
     use crate::store::{JellyfinEntityKind, JellyfinIdentityStore, UserStore};
 
+    // Detached leaves carry the sequence only in their wire payload.
+    async fn leave_users(store: &SqliteStore) -> Vec<String> {
+        store
+            .with_conn(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT json_extract(payload,'$.user') FROM watched_outbox
+                 WHERE event='binge_leave' AND status='pending' ORDER BY id",
+                )?;
+                let users = query
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(users)
+            })
+            .await
+            .expect("pending leaves")
+    }
+
     for (status, expire) in [("failed", true), ("ok", true), ("ok", false)] {
         let (store, user, _) = watch_signal_fixture().await;
         plan_41(&store, user, false).await;
@@ -3165,8 +3182,12 @@ async fn expired_join_outcomes_and_reused_user_ids_do_not_invent_consent() {
             .await
             .expect("settle join");
         assert!(store.delete_user(user).await.expect("delete"));
-        let expected = usize::from(status == "ok");
-        assert_eq!(pending_seqs(&store).await.len(), expected);
+        let expected = if status == "ok" {
+            vec!["viewer"]
+        } else {
+            vec![]
+        };
+        assert_eq!(leave_users(&store).await, expected);
         let next = store
             .create_user("replacement", "hash", false)
             .await
@@ -3190,7 +3211,7 @@ async fn expired_join_outcomes_and_reused_user_ids_do_not_invent_consent() {
             .await
             .expect("unclaimed join");
         assert!(store.delete_user(next).await.expect("delete replacement"));
-        assert_eq!(pending_seqs(&store).await.len(), expected);
+        assert_eq!(leave_users(&store).await, expected);
     }
 }
 
