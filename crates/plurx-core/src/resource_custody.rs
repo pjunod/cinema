@@ -17,6 +17,7 @@ mod codec;
 pub(crate) mod codec_v2;
 #[cfg(target_os = "linux")]
 mod direct_exit;
+mod planning_exit;
 #[cfg(target_os = "linux")]
 pub(crate) mod recovery;
 mod schema;
@@ -659,6 +660,11 @@ enum Command {
     ClosePreviousDirect {
         claim: direct_exit::Claim,
         exit: recovery::PositivePreviousOwnerExit,
+    },
+    #[cfg(target_os = "linux")]
+    ClosePreviousPlanning {
+        claim: planning_exit::Claim,
+        proof: recovery::PositivePreviousNamespaceExtinction,
     },
     #[cfg(target_os = "linux")]
     RecoverRetainedS {

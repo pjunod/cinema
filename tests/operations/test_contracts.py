@@ -4105,12 +4105,12 @@ assert.equal(context.ACT_TIMER, null);
             "github.event.inputs", shards.split("\njobs:\n", 1)[1]
         )
         # The binary is built once on the Store build carriers; the shards run
-        # on the bounded nonvoter compile pool, all selecting the same label set
+        # in one-job CI Fleet VMs, all selecting the same label
         # (a per-shard runner class is what once produced `ci-store-shard-1`, a
         # label no runner carried).
         build_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["build"]
         self.assertEqual([("ci-nonvoter-store",)], self_hosted_label_sets(build_job))
-        self.assertEqual([("ci-nonvoter-compile-amd64",)], self_hosted_label_sets(shard))
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", shard)
         self.assertIn("    needs: build\n", shard)
         self.assertIn("fail-fast: false", shard)
         # The count lives in one place and both invocations read it. The matrix
@@ -5439,7 +5439,7 @@ assert.equal(context.ACT_TIMER, null);
                     path == ".forgejo/workflows/store-shards.yml"
                     and name == "shard"
                 ):
-                    expected = "    runs-on: [ci-nonvoter-compile-amd64]"
+                    expected = "    runs-on: [ci-fleet-plurx-store-v1]"
                 elif (
                     path == ".forgejo/workflows/store-shards.yml"
                     and name in {"build", "lineage"}
@@ -5647,12 +5647,25 @@ assert.equal(context.ACT_TIMER, null);
                 profile = ephemeral.get((path, name))
                 if profile:
                     seen_ephemeral.add((path, name))
+                    main_only = "github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main'"
                     declaration = f"[{profile['label']}]"
                     self.assertEqual(re.findall(r"(?m)^ +runs-on: (.+)$", block),
                                      [declaration])
                     ephemeral_declarations.append(declaration)
-                    main_only = "github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main'"
-                    if profile.get("trust") == "same_repository":
+                    # A reusable workflow trusted as this repository's own branches runs
+                    # for pull requests through its callers; it needs no switch or pin.
+                    pull_request_job = (profile.get("trust") == "same_repository"
+                                        and re.search(r"(?m)^  workflow_call:", workflow) is not None)
+                    if pull_request_job:
+                        self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
+                        # Its runs come from pull requests and their callers, never from
+                        # a target-branch trigger that would run a fork's code as ours.
+                        callers = [other for other in all_workflow_paths()
+                                   if re.search(r"(?m)^ +uses: \./" + re.escape(path) + r"\s*$", other.read_text())]
+                        self.assertTrue(callers, f"{path} has no caller")
+                        for text in [workflow, *(other.read_text() for other in callers)]:
+                            self.assertNotRegex(text, r"(?m)^  pull_request_target:")
+                    elif profile.get("trust") == "same_repository":
                         # Trusted as this repository's own branches are: a dispatch on
                         # main that takes inputs, with no content pin or switch.
                         self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
@@ -5814,17 +5827,14 @@ assert.equal(context.ACT_TIMER, null);
                     f"{label} is assigned to a production plurx voter",
                 )
 
-        # Store shards run replicated hiqlite clusters: every runner that can
-        # take one must be off the production voters, and no host may have two
-        # such runners, or two shards could share a loaded host.
+        # Store shards run replicated hiqlite clusters, so no persistent runner may take
+        # one: they ask only for CI Fleet's ephemeral label, whose policy lists non-voter
+        # slots whose budgets keep co-located shards from oversubscribing a host.
         store_shard_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["shard"]
-        (selector,) = self_hosted_label_sets(store_shard_job)
-        carriers = [r for r in runners if set(selector) <= set(r["labels"])]
-        self.assertTrue(carriers)
-        self.assertEqual([], sorted({r["host"] for r in carriers} & voters),
-                         "a Store shard can land on a production voter")
-        hosts = [r["host"] for r in carriers]
-        self.assertEqual(len(hosts), len(set(hosts)), "two Store shard carriers share a host")
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", store_shard_job)
+        self.assertFalse([r["name"] for r in runners if "ci-fleet-plurx-store-v1" in r["labels"]])
+        self.assertIn("ci-fleet-plurx-store-v1",
+                      {profile["label"] for profile in fleet.get("ephemeral_jobs", [])})
 
     def test_root_job_containers_restore_persistent_workspace_ownership(self):
         # A CI Fleet job's VM is fresh, but its Cargo cache disk is not.

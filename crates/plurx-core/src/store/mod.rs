@@ -1621,9 +1621,10 @@ pub(crate) fn normalized_directory(directory: &str) -> Result<&str, StoreError> 
 }
 
 /// Curator keeps additional physical copies in generated sibling folders.
-/// Their exact reserved suffix identifies one logical series directory; it
-/// does not change file paths or make arbitrary editions equivalent.
-pub(crate) fn show_directory_identity(directory: &str) -> String {
+/// Their exact reserved suffix identifies one logical show or movie
+/// directory; it does not change file paths or make arbitrary editions
+/// equivalent.
+pub(crate) fn directory_family_identity(directory: &str) -> String {
     static COPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^(.+) \(Manual copy [0-9a-f]{10}\)(?: \(([2-9]|[1-9][0-9]+)\))?$")
             .expect("valid manual copy suffix")
@@ -1646,8 +1647,10 @@ pub(crate) fn show_directory_identity(directory: &str) -> String {
 /// generated siblings. Callers must validate exact family membership in Rust.
 /// Repair also snapshots every owner in this range for its atomic SQL guard:
 /// a new neighboring owner can refuse a repair, never silently join it.
-pub(crate) fn show_directory_path_bounds(directory: &str) -> Result<(String, String), StoreError> {
-    let directory = show_directory_identity(normalized_directory(directory)?);
+pub(crate) fn directory_family_path_bounds(
+    directory: &str,
+) -> Result<(String, String), StoreError> {
+    let directory = directory_family_identity(normalized_directory(directory)?);
     let (_, upper) = directory_path_bounds(&directory)?;
     Ok((format!("{directory} "), upper))
 }
@@ -1659,15 +1662,18 @@ pub(crate) fn directory_matches_show_path(path: &str, directory: &str) -> bool {
         .ok()
         .and_then(|parsed| parsed.source_directory)
         .is_some_and(|candidate| {
-            show_directory_identity(&candidate.to_string_lossy())
-                == show_directory_identity(directory)
+            directory_family_identity(&candidate.to_string_lossy())
+                == directory_family_identity(directory)
         })
 }
 
 pub(crate) fn directory_matches_movie_path(path: &str, directory: &str) -> bool {
     crate::scan::parse::parse_movie(std::path::Path::new(path))
         .source_directory
-        .is_some_and(|candidate| candidate.to_string_lossy() == directory)
+        .is_some_and(|candidate| {
+            directory_family_identity(&candidate.to_string_lossy())
+                == directory_family_identity(directory)
+        })
 }
 
 #[cfg(test)]
