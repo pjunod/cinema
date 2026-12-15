@@ -2399,6 +2399,17 @@ async fn the_gdm_responder_binds_its_port_and_joins_the_search_group() {
         taken.is_err(),
         "two responders on one port would answer each other's searches"
     );
+
+    // Leaving a group that was never joined must fail on Linux.
+    #[cfg(target_os = "linux")]
+    socket
+        .leave_multicast_v4(
+            plurx_compat_plex::gdm::GDM_MULTICAST_ADDR
+                .parse()
+                .expect("valid GDM multicast address"),
+            std::net::Ipv4Addr::LOCALHOST,
+        )
+        .expect("the responder joined the search group on loopback");
 }
 
 /// A free UDP port, released before it is handed back. Racy in principle

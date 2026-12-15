@@ -29,6 +29,7 @@ pub fn media_file_at(path: PathBuf, duration_ms: i64) -> MediaFile {
         .map(|t| t.as_secs() as i64)
         .unwrap_or(1);
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,

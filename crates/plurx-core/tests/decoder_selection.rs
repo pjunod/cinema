@@ -1101,6 +1101,7 @@ fn resolve_with_options(
 
 fn execution_file(path: &str) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 7,
         item_id: 11,

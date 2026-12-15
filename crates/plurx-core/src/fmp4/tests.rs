@@ -336,7 +336,7 @@ fn dolby_soundtrack_facts_verify_actual_ac3_and_ec3_configuration() {
             DolbyAudioSampleEntryFacts {
                 codec,
                 channels,
-                joc: false,
+                joc_complexity: None,
             }
         );
         init.tracks.push(init.tracks[0].clone());
@@ -350,9 +350,22 @@ fn ec3_soundtrack_facts_include_dependent_channels_and_joc() {
     let mut config = vec![0, 0, 0x20, 0x0f, 0x02, 0x02];
     let facts = ec3_config_facts(&config).expect("dependent-channel configuration");
     assert_eq!(facts.channels, 8);
-    assert!(!facts.joc);
+    assert_eq!(facts.joc_complexity, None);
     config.extend([1, 16]);
-    assert!(ec3_config_facts(&config).expect("JOC configuration").joc);
+    assert_eq!(
+        ec3_config_facts(&config)
+            .expect("JOC configuration")
+            .joc_complexity,
+        Some(16)
+    );
+    for outside in [0, 17, 255] {
+        config[7] = outside;
+        assert!(
+            ec3_config_facts(&config).is_err(),
+            "complexity index {outside} is outside 1 to 16"
+        );
+    }
+    config[7] = 16;
     assert!(ec3_config_facts(&config[..5]).is_err());
     assert!(ec3_config_facts(&config[..7]).is_err());
     config[1] = 1;
@@ -4736,6 +4749,7 @@ fn the_pipe_declares_the_same_tracks_as_the_hls_muxer() {
     );
 
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -4844,6 +4858,7 @@ fn encoded_vod_restarts_keep_init_identity_across_chapters() {
     );
 
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
