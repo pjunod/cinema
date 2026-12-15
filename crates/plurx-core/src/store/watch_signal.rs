@@ -62,9 +62,10 @@
 //! decided per row, from Cinema's own `binge_member` (never from Curator):
 //!
 //! - A named event is written when the setting is on, or when the watcher is
-//!   an `active` member of the open plan (`binge_plan_show`, matched by the
+//!   an `active` member of an open plan (`binge_plan_show`, matched by the
 //!   show's TMDB or IMDb id) for this show. A `requested` member has not
-//!   consented yet (Fable D3). The row's `consent` is `member` or `setting`;
+//!   consented yet (Fable D3). With several matching plans, `plan_ref` is the
+//!   lowest the watcher is active in, else the lowest. The row's `consent` is `member` or `setting`;
 //!   delivery re-checks the setting only for `setting`. A row about a plan's
 //!   show carries `plan_show` and `plan_ref`.
 //! - Anyone else on a plan's show also gets a `holder` at `started`
@@ -73,15 +74,23 @@
 //!   setting. The body has no `user`, `user_id` or `seq` (Curator
 //!   `PIPELINE_CONTRACT.md` §4.8 gives `holder` none), so nothing on the wire
 //!   ties it to the person's named events; with no `holder_ref` yet, nothing
-//!   is sent. `binge_holder_sent` records when it was queued.
-//! - Deleting a user queues a `binge_leave` for every plan they joined or
-//!   asked to join, from a `BEFORE DELETE` trigger (see
-//!   `user_leave_trigger!`).
+//!   is sent. `binge_holder_sent` records when it was queued. A holder who
+//!   starts and then unmarks sends nothing more; the hold lasts until
+//!   Curator's 21-day lapse.
+//! - A holder row's `user_ref` is `NULL` and the person is in `anon_user`
+//!   (v163), which only version 2 reads: the claim's lane is
+//!   `COALESCE(user_ref, anon_user)` and show, and the user-delete cleanup
+//!   deletes by either. After a rollback a version-1 drain, which adds a wire
+//!   id to any row with a `user_ref`, cannot name a holder; it may send one
+//!   out of lane order.
+//! - Deleting a user queues a `binge_leave` for every plan Curator has seen
+//!   them in (`active`, or a queued `binge_join` that is no longer pending),
+//!   from a `BEFORE DELETE` trigger (see `user_leave_trigger!`).
 //!
 //! The `WHEN` clauses are unchanged, so the hot path is as cheap as in v1.
 //!
-//! **Housekeeping.** Deleting a user deletes that user's pending outbox rows
-//! and counters (`users.id` can be reused), except a `binge_leave` that names
+//! **Housekeeping.** Deleting a user deletes that user's pending outbox rows,
+//! holders included, and counters (`users.id` can be reused), except a `binge_leave` that names
 //! them by id. A delivered or failed row is deleted 30 days after it
 //! settled, by the settle of a later row.
 //!
@@ -391,13 +400,17 @@ macro_rules! show_rows {
 }
 /// The open plan `p` for the show, matched by TMDB or IMDb id (a movie never
 /// matches: TMDB numbers movies and shows apart), and `m`, the watcher's
-/// active membership of it. A `requested` member is not consent yet
-/// (Fable D3), so it does not join.
+/// active membership of it. When more than one mirror row matches, `p` is
+/// the lowest plan the watcher is an active member of, else the lowest
+/// plan, so `m` is found whenever the watcher is active in any of them. A
+/// `requested` member is not consent yet (Fable D3), so it does not join.
 macro_rules! plan_rows {
     () => {
         concat!(
-            "LEFT JOIN binge_plan_show p ON s.kind='show' AND p.plan_id=",
-            "(SELECT MIN(x.plan_id) FROM binge_plan_show x WHERE x.tmdb=s.tmdb_id OR x.imdb=s.imdb_id) ",
+            "LEFT JOIN binge_plan_show p ON s.kind='show' AND p.plan_id=COALESCE(",
+            "(SELECT MIN(x.plan_id) FROM binge_plan_show x JOIN binge_member y ON y.plan_id=x.plan_id ",
+            "AND y.user_id=w.user_id AND y.state='active' WHERE x.tmdb=s.tmdb_id OR x.imdb=s.imdb_id),",
+            "(SELECT MIN(x.plan_id) FROM binge_plan_show x WHERE x.tmdb=s.tmdb_id OR x.imdb=s.imdb_id)) ",
             "LEFT JOIN binge_member m ON m.plan_id=p.plan_id AND m.user_id=w.user_id AND m.state='active' "
         )
     };
@@ -450,19 +463,23 @@ macro_rules! holder_rows {
 }
 /// A `holder` (v2), whatever the setting: it names no one. The body carries
 /// the `holder_ref` and no `user`, `user_id` or `seq`, so it cannot be tied
-/// to the person's named events; `user_ref` stays on the row, never in the
-/// body, so the row is ordered behind the person's earlier rows for the show
-/// and goes with them when the user is deleted. The time it was queued is
-/// recorded for the 24-hour refresh.
+/// to the person's named events. The row's `user_ref` is `NULL`, so no
+/// drain, not even a pre-v2 one after a rollback (it adds a wire id to any
+/// row with a `user_ref`), can name it; the person is kept in `anon_user`,
+/// which only v2 reads: the claim's lane key and the user-delete cleanup use
+/// `COALESCE(user_ref, anon_user)`, so a holder is ordered with the person's
+/// other rows for the show (`finished: true` never overtakes `false`) and
+/// goes with them. The time it was queued is recorded for the 24-hour
+/// refresh.
 macro_rules! holder {
     ($finished:literal, $due:expr) => {
         concat!(
-            outbox_columns!(),
+            "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,updated_at,claim_until,event,user_ref,show_ref,seq,plan_show,plan_ref,consent,anon_user) ",
             "SELECT json_patch('{}',json_object('event','holder','kind',i.kind,'tmdb',s.tmdb_id,'imdb',s.imdb_id,",
             "'season',i.season_number,'episode',i.episode_number,'at',w.updated_at,",
             "'holder_ref',r.ref,'finished',json('", $finished, "'),",
             "'issuer',(SELECT value FROM settings WHERE key='instance.id'))),",
-            "0,'','pending',w.updated_at,w.updated_at,w.updated_at,0,'holder',w.user_id,s.id,NULL,1,p.plan_id,'anonymous' ",
+            "0,'','pending',w.updated_at,w.updated_at,w.updated_at,0,'holder',NULL,s.id,NULL,1,p.plan_id,'anonymous',w.user_id ",
             holder_rows!(),
             $due,
             ";\n",
@@ -554,9 +571,13 @@ macro_rules! leave_at {
         )
     };
 }
-/// A deleted user leaves every plan they joined or asked to join (a
-/// `binge_member` row, `requested` or `active`); an invitee who never
-/// accepted and a holder are not members, so nothing is sent for them. It
+/// A deleted user leaves every plan Curator has seen them in: an `active`
+/// member, or a `requested` one whose `binge_join` was queued
+/// (`binge_join_queued`). A request whose `binge_join` is still pending is
+/// dropped with it (the cleanup deletes the join), so no lone leave goes; a
+/// request that never queued a join, an invitee who never accepted and a
+/// holder send nothing. An `active` member always leaves, even with a
+/// resume `binge_join` still pending: Curator already counts them. It
 /// runs before the delete, while the user's wire id is still live (the
 /// `jellyfin_retire_user` trigger retires it after), and only for a user who
 /// has one: Curator never knew anyone else by id. The row carries no
@@ -578,7 +599,10 @@ macro_rules! user_leave_trigger {
             "FROM binge_member m ",
             "JOIN jellyfin_entity_ids j ON j.entity_kind='user' AND j.native_id=m.user_id AND j.retired=0 ",
             "LEFT JOIN binge_plan_show p ON p.plan_id=m.plan_id ",
-            "WHERE m.user_id=OLD.id ORDER BY m.plan_id;\n",
+            "WHERE m.user_id=OLD.id AND (m.state='active' OR (",
+            "EXISTS(SELECT 1 FROM binge_join_queued q WHERE q.plan_id=m.plan_id AND q.user_id=m.user_id) ",
+            "AND NOT EXISTS(SELECT 1 FROM watched_outbox o WHERE o.user_ref=OLD.id AND o.event='binge_join' ",
+            "AND o.status='pending' AND o.plan_ref=m.plan_id))) ORDER BY m.plan_id;\n",
             "END"
         )
     };
@@ -591,9 +615,16 @@ macro_rules! counter_table {
          PRIMARY KEY(user_id, show_id)) STRICT"
     };
 }
-macro_rules! head_index {
+macro_rules! head_index_v1 {
     () => {
         "CREATE INDEX IF NOT EXISTS watched_outbox_head ON watched_outbox(user_ref, show_ref, id) \
+         WHERE status = 'pending'"
+    };
+}
+/// v2: the lane key is the named user or, for a `holder`, the anonymous one.
+macro_rules! head_index {
+    () => {
+        "CREATE INDEX IF NOT EXISTS watched_outbox_head ON watched_outbox(COALESCE(user_ref, anon_user), show_ref, id) \
          WHERE status = 'pending'"
     };
 }
@@ -628,7 +659,7 @@ macro_rules! user_delete_trigger {
         "CREATE TRIGGER IF NOT EXISTS watch_signal_user_delete AFTER DELETE ON users BEGIN\n\
          UPDATE watched_outbox SET user_ref=NULL,show_ref=NULL WHERE user_ref=OLD.id AND status='pending' \
          AND event='binge_leave' AND EXISTS(SELECT 1 FROM json_each(payload) WHERE key='user_id');\n\
-         DELETE FROM watched_outbox WHERE user_ref=OLD.id AND status='pending';\n\
+         DELETE FROM watched_outbox WHERE (user_ref=OLD.id OR anon_user=OLD.id) AND status='pending';\n\
          DELETE FROM watched_seq WHERE user_id=OLD.id;\n\
          END"
     };
@@ -655,7 +686,7 @@ macro_rules! marker_backfill {
 
 /// Columns, each with the name `pragma_table_info` reports for it, so the
 /// replicated install adds only what is missing.
-pub(crate) const COLUMNS: [(&str, &str, &str); 8] = [
+pub(crate) const COLUMNS: [(&str, &str, &str); 9] = [
     (
         "watch_state",
         "signal_phase",
@@ -696,13 +727,19 @@ pub(crate) const COLUMNS: [(&str, &str, &str); 8] = [
         "plan_show",
         "ALTER TABLE watched_outbox ADD COLUMN plan_show INTEGER NOT NULL DEFAULT 0 CHECK (plan_show IN (0, 1))",
     ),
+    // v2 (v163): the user a `holder` row is about, read only by v2.
+    (
+        "watched_outbox",
+        "anon_user",
+        "ALTER TABLE watched_outbox ADD COLUMN anon_user INTEGER",
+    ),
 ];
 
 /// Which of [`COLUMNS`] exist, by `table.column`.
 pub(crate) const COLUMN_PRESENT_SQL: &str = "SELECT 'watch_state.' || name AS name \
      FROM pragma_table_info('watch_state') WHERE name LIKE 'signal_%' \
      UNION ALL SELECT 'watched_outbox.' || name AS name FROM pragma_table_info('watched_outbox') \
-     WHERE name IN ('event', 'user_ref', 'show_ref', 'seq', 'plan_show')";
+     WHERE name IN ('event', 'user_ref', 'show_ref', 'seq', 'plan_show', 'anon_user')";
 
 /// The version of the object set below: the trigger bodies, indexes and
 /// counter as one unit. A release that changes any of them raises it (and,
@@ -832,7 +869,7 @@ pub(crate) const SQLITE_MIGRATION: &str = concat!(
     ";\n",
     counter_table!(),
     ";\n",
-    head_index!(),
+    head_index_v1!(),
     ";\n",
     seq_index!(),
     ";\n",
@@ -855,9 +892,14 @@ pub(crate) const SQLITE_MIGRATION: &str = concat!(
 /// The SQLite migration that installs object-set version 2 over version 1.
 pub(crate) const SQLITE_V2_SCHEMA: i64 = 163;
 
-/// The v163 step: the three changed triggers replaced, the user-delete
-/// `binge_leave` trigger added, the marker raised.
+/// The v163 step: `anon_user` added, the lane index and the three changed
+/// triggers replaced, the user-delete `binge_leave` trigger added, the
+/// marker raised.
 pub(crate) const SQLITE_V2_MIGRATION: &str = concat!(
+    "ALTER TABLE watched_outbox ADD COLUMN anon_user INTEGER;\n",
+    "DROP INDEX IF EXISTS watched_outbox_head;\n",
+    head_index!(),
+    ";\n",
     "DROP TRIGGER IF EXISTS watch_signal_insert;\n",
     "DROP TRIGGER IF EXISTS watch_signal_update;\n",
     "DROP TRIGGER IF EXISTS watch_signal_user_delete;\n",
@@ -880,8 +922,8 @@ pub(crate) const SQLITE_V2_MIGRATION: &str = concat!(
 macro_rules! head_of_line {
     () => {
         "NOT EXISTS (SELECT 1 FROM watched_outbox e \
-         WHERE e.user_ref = o.user_ref AND e.show_ref = o.show_ref \
-         AND e.status = 'pending' AND e.id < o.id)"
+         WHERE COALESCE(e.user_ref, e.anon_user) = COALESCE(o.user_ref, o.anon_user) \
+         AND e.show_ref = o.show_ref AND e.status = 'pending' AND e.id < o.id)"
     };
 }
 
@@ -918,6 +960,9 @@ pub(crate) fn import_projection(
     qualify: bool,
 ) -> Option<&'static str> {
     if (table, column) == ("watch_state", "signal_source") {
+        return Some("NULL");
+    }
+    if (table, column) == ("watched_outbox", "anon_user") && schema_version < SQLITE_V2_SCHEMA {
         return Some("NULL");
     }
     if schema_version >= SQLITE_INTRODUCED_SCHEMA {
@@ -957,8 +1002,13 @@ mod tests {
     /// version 2 changed or added, and v161 every other one.
     #[test]
     fn the_sqlite_migrations_carry_every_column_and_object() {
-        for (_, _, column) in super::COLUMNS {
-            assert!(super::SQLITE_MIGRATION.contains(column), "{column}");
+        for (_, name, column) in super::COLUMNS {
+            let migration = if name == "anon_user" {
+                super::SQLITE_V2_MIGRATION
+            } else {
+                super::SQLITE_MIGRATION
+            };
+            assert!(migration.contains(column), "{column}");
         }
         for (name, _, object) in super::OBJECTS {
             let changed = V1_OBJECTS
@@ -980,7 +1030,7 @@ mod tests {
     /// Version 1 as v161 published it, as an older binary plans it.
     const V1_OBJECTS: [(&str, &str, &str); 8] = [
         ("watched_seq", "TABLE", counter_table!()),
-        ("watched_outbox_head", "INDEX", head_index!()),
+        ("watched_outbox_head", "INDEX", head_index_v1!()),
         ("watched_outbox_seq", "INDEX", seq_index!()),
         ("watched_outbox_done", "INDEX", done_index!()),
         ("watch_signal_insert", "TRIGGER", insert_trigger_v1!()),
@@ -1034,6 +1084,8 @@ mod tests {
         assert_eq!(
             plan,
             vec![
+                "DROP INDEX watched_outbox_head".to_owned(),
+                super::OBJECTS[1].2.to_owned(),
                 "DROP TRIGGER watch_signal_insert".to_owned(),
                 super::OBJECTS[4].2.to_owned(),
                 "DROP TRIGGER watch_signal_update".to_owned(),
@@ -1044,7 +1096,10 @@ mod tests {
                 marker_set!().to_owned(),
             ]
         );
-        apply(&conn, &plan).expect("apply version 2");
+        // The install adds the missing column ahead of the plan.
+        let mut with_column = vec![super::COLUMNS[8].2.to_owned()];
+        with_column.extend(plan);
+        apply(&conn, &with_column).expect("apply version 2");
         assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
         let canonical = |rows: Vec<(String, String)>| {
             let mut rows = rows

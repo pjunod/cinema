@@ -4918,8 +4918,10 @@ pub struct OutboxEntry {
     /// settlement is ignored after another voter reclaims the delivery.
     pub claim_until: i64,
     /// The local user a watch signal is about (`None` for a row written
-    /// before signals carried one). The drain adds the user's wire id from
-    /// it when the body has none yet.
+    /// before signals carried one, a `holder`, which keeps its person in a
+    /// column only the claim and the user-delete cleanup read, or a
+    /// detached `binge_leave`). The drain adds the user's wire id from it
+    /// when the body has none yet.
     pub user_ref: Option<i64>,
     /// A row about a show with an open binge plan: a transport error or a
     /// 5xx never fails it (docs/features/PIPELINE-CONTRACT-BINGE.md).

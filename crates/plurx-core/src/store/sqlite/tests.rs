@@ -895,8 +895,9 @@ async fn v6_rebuild_preserves_everything() {
     // v161 decides Curator watch signals in the watch write (binge phase 1).
     // v162 adds the replicated binge-plan tables (binge phase 2).
     // v163 installs watch-signal object set version 2 (binge consent).
+    // v164 records queued plan joins (binge object set version 2).
     assert_eq!(
-        version, 163,
+        version, 164,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2971,13 +2972,21 @@ async fn plan_show_rows_carry_their_plan_and_their_consent() {
         .put_progress(user, episode, 60_000, Some(100_000))
         .await
         .expect("started");
-    type Row = (String, String, i64, Option<i64>, Option<i64>, Option<i64>);
+    type Row = (
+        String,
+        String,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    );
     let rows = |store: Arc<SqliteStore>| async move {
         store
             .with_conn(|conn| {
                 Ok(conn
                     .prepare(
-                        "SELECT event, consent, plan_show, plan_ref, seq, user_ref \
+                        "SELECT event, consent, plan_show, plan_ref, seq, user_ref, anon_user \
                          FROM watched_outbox ORDER BY id",
                     )?
                     .query_map([], |row| {
@@ -2988,6 +2997,7 @@ async fn plan_show_rows_carry_their_plan_and_their_consent() {
                             row.get(3)?,
                             row.get(4)?,
                             row.get(5)?,
+                            row.get(6)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<Row>>>()?)
@@ -3002,6 +3012,7 @@ async fn plan_show_rows_carry_their_plan_and_their_consent() {
             "anonymous".to_owned(),
             1,
             Some(41),
+            None,
             None,
             Some(user)
         )]
@@ -3030,6 +3041,85 @@ async fn plan_show_rows_carry_their_plan_and_their_consent() {
         ("watched", "member", 1, Some(41))
     );
     assert!(rows[1].4.is_some(), "a named row has a seq");
+}
+
+/// Two mirror rows for one show: an active member of the higher plan is a
+/// member, and the row names that plan; anyone else is held under the lowest.
+#[tokio::test]
+async fn two_plans_on_one_show_name_the_plan_the_watcher_is_in() {
+    use crate::store::binge::{BingeEpisode, BingeHolderRef, BingePlanShow};
+    use crate::store::{BingeStore, UserStore, WatchStore};
+
+    type Row = (String, String, i64, Option<i64>, Option<i64>);
+    let (store, member, episode) = watch_signal_fixture().await;
+    store
+        .put_setting(keys::MONARR_WATCHED_SYNC, "0")
+        .await
+        .expect("setting off");
+    let other = store
+        .create_user("other", "hash", false)
+        .await
+        .expect("other")
+        .id;
+    let plan = |plan_id| BingePlanShow {
+        plan_id,
+        tmdb: Some(95_396),
+        imdb: None,
+        requested_by: None,
+    };
+    store
+        .replace_plan_shows(&[plan(41), plan(44)], 10)
+        .await
+        .expect("plans");
+    let from = BingeEpisode {
+        season: 1,
+        episode: 1,
+    };
+    store
+        .binge_member_activate(44, member, from, 20)
+        .await
+        .expect("member of 44");
+    store
+        .replace_holder_refs(&[BingeHolderRef {
+            plan_id: 41,
+            user_id: other,
+            holder_ref: "h_other".into(),
+        }])
+        .await
+        .expect("holder ref");
+    for user in [member, other] {
+        store
+            .put_progress(user, episode, 60_000, Some(100_000))
+            .await
+            .expect("started");
+    }
+    let rows = store
+        .with_conn(|conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT event, consent, plan_ref, user_ref, anon_user \
+                     FROM watched_outbox ORDER BY id",
+                )?
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<Row>>>()?)
+        })
+        .await
+        .expect("rows");
+    assert_eq!(
+        rows,
+        vec![
+            ("started".into(), "member".into(), 44, Some(member), None),
+            ("holder".into(), "anonymous".into(), 41, None, Some(other)),
+        ]
+    );
 }
 
 /// Deleting a user deletes their queued events and counters, and a settled

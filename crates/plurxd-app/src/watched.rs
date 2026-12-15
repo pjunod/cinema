@@ -442,8 +442,10 @@ impl WatchedNotifier {
     /// make. A user deleted since is sent without one, as an old cinema's
     /// event would be.
     async fn with_identity(&self, entry: &OutboxEntry) -> Result<String, String> {
-        // A `holder` keeps `user_ref` for ordering and cleanup only: it is
-        // sent exactly as written, never with the person's id.
+        // A `holder` is sent exactly as written, never with the person's
+        // id. Its `user_ref` is `NULL` as well (the person is in
+        // `anon_user`), so an older drain that ignores `consent` cannot
+        // name it either.
         if entry.consent == "anonymous" {
             return Ok(entry.payload.clone());
         }
@@ -1206,6 +1208,47 @@ mod tests {
         assert_eq!(sent[1]["event"], "started");
         assert_eq!(sent[1]["user"], "viewer");
         assert_eq!(sent[1]["user_id"], wire.as_str());
+    }
+
+    /// A store-written `holder` has no `user_ref`, so even the version-1
+    /// identity rule (it ignored `consent` and added the wire id to any row
+    /// with a `user_ref`) leaves its body without a `user_id`: a rollback to
+    /// an older drain cannot name a holder.
+    #[tokio::test]
+    async fn a_holder_row_cannot_be_named_by_an_older_drain() {
+        let (store, notifier, member, _) = seeded_notifier().await;
+        let holder = store
+            .create_user("guest", "hash", false)
+            .await
+            .expect("guest")
+            .id;
+        let episode = plan_show(&store, member, holder).await;
+        store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[holder])
+            .await
+            .expect("the holder has a wire id");
+        store
+            .put_progress(holder, episode, 60_000, Some(100_000))
+            .await
+            .expect("started");
+        let entry = store
+            .due_watched(10)
+            .await
+            .expect("claim")
+            .into_iter()
+            .find(|entry| entry.consent == "anonymous")
+            .expect("holder row");
+        assert_eq!(entry.user_ref, None);
+        // The version-1 drain read every row as if it were `setting`.
+        let as_v1 = OutboxEntry {
+            consent: "setting".to_owned(),
+            ..entry
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&notifier.with_identity(&as_v1).await.expect("identity"))
+                .expect("json body");
+        assert_eq!(body["event"], "holder");
+        assert!(body.get("user_id").is_none(), "{body}");
     }
 
     /// A plan-show row the store wrote keeps retrying a 5xx past the attempt

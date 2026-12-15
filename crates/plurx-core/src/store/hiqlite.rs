@@ -8127,6 +8127,7 @@ impl HiqliteAuthStore {
             ("DELETE FROM watched_seq".to_owned(), params!()),
             ("DELETE FROM binge_plan_show".to_owned(), params!()),
             ("DELETE FROM binge_member".to_owned(), params!()),
+            ("DELETE FROM binge_join_queued".to_owned(), params!()),
             ("DELETE FROM binge_invitation".to_owned(), params!()),
             ("DELETE FROM binge_skip".to_owned(), params!()),
             ("DELETE FROM binge_holder_ref".to_owned(), params!()),
