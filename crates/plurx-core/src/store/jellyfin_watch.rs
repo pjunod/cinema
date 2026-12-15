@@ -113,7 +113,7 @@ pub(crate) fn manual_sql(tree: bool, watched: bool) -> String {
     } else {
         "$3"
     };
-    format!("{targets}, prior AS MATERIALIZED (SELECT t.id,CASE WHEN w.item_id IS NULL OR {changed} THEN 1 ELSE 0 END AS changed FROM targets t LEFT JOIN watch_state w ON w.user_id=$2 AND w.item_id=t.id) INSERT INTO watch_state(user_id,item_id,position_ms,watched,updated_at,manual_revision,manual_origin) SELECT $2,id,0,{value},$3,1,$4 FROM prior WHERE true ON CONFLICT(user_id,item_id) DO UPDATE SET watched={value},position_ms=CASE WHEN {value}=0 THEN 0 ELSE watch_state.position_ms END,updated_at={updated},manual_revision=watch_state.manual_revision+1,manual_origin=$4 RETURNING item_id AS id,(SELECT changed FROM prior WHERE id=watch_state.item_id) AS changed")
+    format!("{targets}, prior AS MATERIALIZED (SELECT t.id,CASE WHEN w.item_id IS NULL OR {changed} THEN 1 ELSE 0 END AS changed FROM targets t LEFT JOIN watch_state w ON w.user_id=$2 AND w.item_id=t.id) INSERT INTO watch_state(user_id,item_id,position_ms,watched,updated_at,manual_revision,manual_origin,signal_source) SELECT $2,id,0,{value},$3,1,$4,'mark' FROM prior WHERE true ON CONFLICT(user_id,item_id) DO UPDATE SET watched={value},position_ms=CASE WHEN {value}=0 THEN 0 ELSE watch_state.position_ms END,updated_at={updated},manual_revision=watch_state.manual_revision+1,manual_origin=$4,signal_source='mark' RETURNING item_id AS id,(SELECT changed FROM prior WHERE id=watch_state.item_id) AS changed")
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -197,10 +197,10 @@ WITH args AS (SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12), eligible AS (
 ), normalized(position_ms,duration_ms) AS (
  SELECT CASE WHEN duration_ms IS NULL THEN MAX($3,0) ELSE MIN(MAX($3,0),duration_ms) END,duration_ms FROM input
 )
-INSERT INTO watch_state(user_id,item_id,position_ms,duration_ms,watched,updated_at,manual_origin)
-SELECT $4,$1,position_ms,duration_ms,CASE WHEN duration_ms IS NOT NULL AND position_ms*1.0/duration_ms>=0.95 THEN 1 ELSE 0 END,$5,$12
+INSERT INTO watch_state(user_id,item_id,position_ms,duration_ms,watched,updated_at,manual_origin,signal_source)
+SELECT $4,$1,position_ms,duration_ms,CASE WHEN duration_ms IS NOT NULL AND position_ms*1.0/duration_ms>=0.95 THEN 1 ELSE 0 END,$5,$12,'playback'
 FROM normalized WHERE EXISTS(SELECT 1 FROM eligible)
-ON CONFLICT(user_id,item_id) DO UPDATE SET position_ms=excluded.position_ms,duration_ms=COALESCE(excluded.duration_ms,watch_state.duration_ms),watched=watch_state.watched OR excluded.watched,updated_at=excluded.updated_at,manual_origin=$12
+ON CONFLICT(user_id,item_id) DO UPDATE SET position_ms=excluded.position_ms,duration_ms=COALESCE(excluded.duration_ms,watch_state.duration_ms),watched=watch_state.watched OR excluded.watched,updated_at=excluded.updated_at,manual_origin=$12,signal_source='playback'
 RETURNING position_ms,duration_ms,watched,updated_at
 "#;
 

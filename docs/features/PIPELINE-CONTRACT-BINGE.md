@@ -1,6 +1,6 @@
 # Pipeline contract: Binge plans (cinema side)
 
-**Status:** proposed, not built · **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
+**Status:** phase 1 (signals) built; plans, `holder`, `binge_sync`, `binge_status` and the screens proposed · **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
 **Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
 contract §4.8 and its ADR 0033 (binge plans)
 
@@ -36,19 +36,56 @@ the outbox changes in four ways:
 
 Events for other shows keep today's rules.
 
+**Built (phase 1).** Rules 1, 3 and 4 hold for every event. Triggers on
+`watch_state` (`crates/plurx-core/src/store/watch_signal.rs`) write the
+outbox row in the statement that writes the progress or the mark, on SQLite
+and Hiqlite, so Plex marks and coalesced Jellyfin finals are sent too. A Plex
+`/:/scrobble` or `/:/unscrobble` is a manual mark, so it is sent with
+`source: mark`. A Trakt or sharing import only raises the markers and sends
+nothing. `unwatched` comes only from a manual unmark.
+
+- **Order.** The claim skips a row while an earlier row for the same
+  `(user_id, show)` is pending. So a bulk mark of a show drains one row per
+  `(user_id, show)` per pass (the drain's base tick is 1 second), and
+  different shows and users drain side by side.
+- **`seq`.** Each value comes from `watched_seq`. It is the larger of one
+  above all of that user's counters and the write's `updated_at` in
+  milliseconds. So it rises per user, a show whose item id changes cannot
+  restart below what Curator applied, and neither can a counter rewound by
+  restoring or importing an older backup.
+- **Delivery.** Consent is checked again at delivery. A row queued while
+  "Send watch state to Curator" was on is marked failed, not sent, once it is
+  off. A 408 or 429 is retried after its `Retry-After` in seconds (at most
+  10 minutes) and does not count toward the attempt limit, though a normal
+  row is failed once its attempts are spent and it was queued a day ago (a
+  binge-plan row keeps trying). Other 4xx answers are terminal. Rule 2 is the `plan_show`
+  column and its retry rule. Nothing sets the column until phase 2 reads
+  `plan_shows`. Curator's `200 {"matched":true,"applied":false}` counts as
+  delivered.
+- **Housekeeping.** Deleting a user deletes that user's pending rows and
+  counters. Delivered and failed rows are deleted 30 days after they
+  settled.
+- **Upgrades.** The triggers, indexes and counter are versioned as one set
+  (`watch_signal_schema`). A node replaces only an older set, so in a rolling
+  upgrade or rollback an older node leaves a newer set alone. The install
+  transaction starts with a guard that fails if a newer set was installed
+  after the plan was chosen, and the marker never goes down. A future
+  rebuild or copy of `watch_state` must write `signal_source` as `NULL`, as
+  imports do, or the insert trigger treats the copied row as a new watch.
+
 ## What cinema sends
 
-- **Identity on every event.** `issuer` (this server's issuer UUID) and
+- **Identity on every event** (built). `issuer` (this server's issuer UUID) and
   `user_id` (the user's permanent wire UUID). `user` stays, for display.
-- **`started`** is sent once per user, episode and watch-through, when
+- **`started`** (built) is sent once per user, episode and watch-through, when
   playback first passes 2 minutes or 5% of the runtime, whichever is earlier.
   It is decided where progress is saved, so every client counts the same. A
   watch-through ends at `watched`, and a rewatch sends `started` again.
-- **`unwatched`** is sent when a user marks an episode unwatched.
+- **`unwatched`** (built) is sent when a user marks an episode unwatched.
 - **`skipped`** is sent when a member chooses *Skip this episode* (the show
   page and Up next offer it). Without it, an episode a member passed over
   stops waiting for them 7 days later.
-- **`watched`** gains `source`: `playback` or `mark`. Curator waits an hour
+- **`watched`** gains `source` (built): `playback` or `mark`. Curator waits an hour
   after a mark-watched before offloading, so a mistaken *mark season watched*
   can be undone.
 - **`holder`** is for anyone not in the plan, on a show with an open plan.

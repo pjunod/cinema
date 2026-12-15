@@ -1119,6 +1119,9 @@ const TABLES: &[TablePlan] = &[
             "updated_at",
             "manual_revision",
             "manual_origin",
+            "signal_phase",
+            "signal_watched",
+            "signal_source",
         ],
         order_by: "user_id, item_id",
         minimum_schema: 2,
@@ -1175,9 +1178,23 @@ const TABLES: &[TablePlan] = &[
             "created_at",
             "updated_at",
             "claim_until",
+            "event",
+            "user_ref",
+            "show_ref",
+            "seq",
+            "plan_show",
         ],
         order_by: "id",
         minimum_schema: 10,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "watched_seq",
+        columns: &["user_id", "show_id", "seq"],
+        order_by: "user_id, show_id",
+        minimum_schema: super::watch_signal::SQLITE_INTRODUCED_SCHEMA,
         import_filter: None,
         sealed_columns: &[],
         parent_first: false,
@@ -4123,7 +4140,14 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
         .columns
         .iter()
         .map(|column| {
-            if table.name == "watch_state" && *column == "manual_origin" {
+            if let Some(projection) = super::watch_signal::import_projection(
+                table.name,
+                column,
+                schema_version,
+                qualify,
+            ) {
+                projection.to_owned()
+            } else if table.name == "watch_state" && *column == "manual_origin" {
                 // Origin is mutation context, never restored authority. Replaying
                 // it could advance an otherwise fenced binding during import.
                 "NULL".to_owned()

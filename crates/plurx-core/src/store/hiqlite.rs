@@ -2578,6 +2578,7 @@ impl HiqliteAuthStore {
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
         store.install_background_job_dispatch(None).await?;
+        store.install_watch_signal_schema(None).await?;
         Ok(store)
     }
 
@@ -2818,7 +2819,8 @@ impl HiqliteAuthStore {
                         .await?;
                     self.install_later_run_indexes(admission).await?;
                     self.install_source_leases_schema(admission, false).await?;
-                    return self.install_background_job_dispatch(admission).await;
+                    self.install_background_job_dispatch(admission).await?;
+                    return self.install_watch_signal_schema(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -6175,6 +6177,138 @@ impl HiqliteAuthStore {
         ))
     }
 
+    /// Watch signals (`watch_signal.rs`): the marker and outbox columns, the
+    /// per-user, per-show counter, the claim and purge indexes and the
+    /// triggers. The columns are added when missing; each object is compared
+    /// with its current text and created, or dropped and created again, so a
+    /// later release can change a trigger body. Idempotent: a node that lost
+    /// the race reads the committed shape again and installs what is left.
+    async fn install_watch_signal_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        /// A node that keeps meeting a newer set says so once.
+        static NEWER_WATCH_SIGNALS_LOGGED: AtomicBool = AtomicBool::new(false);
+        async fn present(store: &HiqliteAuthStore) -> Result<Vec<String>, StoreError> {
+            Ok(store
+                .client()
+                // authority: the committed shape decides which columns are added.
+                .query_consistent_map::<super::jellyfin_watch::ColumnRow, _>(
+                    "watch_signal_schema_installed",
+                    super::watch_signal::COLUMN_PRESENT_SQL,
+                    params!(),
+                )
+                .await?
+                .into_iter()
+                .map(|row| row.name)
+                .collect())
+        }
+        /// `None` when a newer release installed a newer object set.
+        async fn object_plan(store: &HiqliteAuthStore) -> Result<Option<Vec<String>>, StoreError> {
+            let shapes = store
+                .client()
+                // authority: the committed object text decides what is created or replaced.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "watch_signal_schema_installed",
+                    super::watch_signal::SHAPE_SQL,
+                    params!(),
+                )
+                .await?
+                .into_iter()
+                .map(|row| (row.name, row.sql))
+                .collect::<Vec<_>>();
+            let version = if shapes
+                .iter()
+                .any(|(name, _)| name == super::watch_signal::MARKER_NAME)
+            {
+                store
+                    .client()
+                    // authority: the committed object-set version decides whether this binary may replace it.
+                    .query_consistent_map::<CountRow, _>(
+                        "watch_signal_schema_installed",
+                        super::watch_signal::VERSION_SQL,
+                        params!(),
+                    )
+                    .await?
+                    .first()
+                    .map_or(0, |row| row.count)
+            } else {
+                0
+            };
+            let plan = super::watch_signal::object_plan(&shapes, version)?;
+            if plan.is_none() && !NEWER_WATCH_SIGNALS_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    installed = version,
+                    supported = super::watch_signal::OBJECT_SET_VERSION,
+                    "a newer release installed the watch-signal triggers; leaving them as they are"
+                );
+            }
+            Ok(plan)
+        }
+        fn settle(
+            result: Result<Vec<Result<usize, hiqlite::Error>>, StoreError>,
+        ) -> Result<(), StoreError> {
+            result.and_then(|rows| {
+                rows.into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|_| ())
+                    .map_err(database_error)
+            })
+        }
+        admit_schema_migration(admission)?;
+        let columns = present(self).await?;
+        let missing = super::watch_signal::COLUMNS
+            .into_iter()
+            .filter(|(table, column, _)| !columns.contains(&format!("{table}.{column}")))
+            .collect::<Vec<_>>();
+        let plan = object_plan(self).await?.unwrap_or_default();
+        if missing.is_empty() && plan.is_empty() {
+            return Ok(());
+        }
+        // The guard goes first: a newer set installed since the version was
+        // read fails the whole transaction, and the re-read below then finds
+        // it and leaves it alone.
+        let mut statements: Vec<(Cow<'static, str>, hiqlite::Params)> =
+            super::watch_signal::INSTALL_GUARD
+                .into_iter()
+                .chain(missing.iter().map(|(_, _, sql)| *sql))
+                .map(|sql| (Cow::Borrowed(sql), params!()))
+                .collect();
+        if missing
+            .iter()
+            .any(|(_, column, _)| *column == "signal_phase")
+        {
+            statements.push((
+                Cow::Borrowed(super::watch_signal::MARKER_BACKFILL),
+                params!(),
+            ));
+        }
+        statements.extend(plan.into_iter().map(|sql| (Cow::Owned(sql), params!())));
+        admit_schema_migration(admission)?;
+        let result = settle(self.schema_migration_transaction(statements).await);
+        if result.is_ok() || present(self).await?.len() != super::watch_signal::COLUMNS.len() {
+            return result;
+        }
+        // Another node won the race for the columns, or installed a newer
+        // set (the guard refused this plan; the re-read returns `None`, says
+        // so once and keeps running): finish the objects if any are left.
+        let plan = object_plan(self).await?.unwrap_or_default();
+        if plan.is_empty() {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        settle(
+            self.schema_migration_transaction(
+                super::watch_signal::INSTALL_GUARD
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain(plan)
+                    .map(|sql| (sql, params!())),
+            )
+            .await,
+        )
+    }
+
     /// `items.offloaded_at` and the triggers that clear it when a file
     /// attaches. A column cannot be `IF NOT EXISTS`, so presence is read
     /// first; a racing node's duplicate `ADD COLUMN` fails and is settled by
@@ -7948,6 +8082,7 @@ impl HiqliteAuthStore {
             ),
             ("DELETE FROM transcode_cache_recipes".to_owned(), params!()),
             ("DELETE FROM watched_outbox".to_owned(), params!()),
+            ("DELETE FROM watched_seq".to_owned(), params!()),
             ("DELETE FROM trakt_auth".to_owned(), params!()),
             ("DELETE FROM watch_state".to_owned(), params!()),
             ("DELETE FROM reading_state".to_owned(), params!()),

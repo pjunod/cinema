@@ -1,7 +1,7 @@
 //! The watched-notification outbox (master plan §11.1).
 
 use async_trait::async_trait;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use super::SqliteStore;
 use crate::error::StoreError;
@@ -35,17 +35,9 @@ impl WatchedOutboxStore for SqliteStore {
         self.with_conn(move |conn| {
             let claimed_at = now();
             let claim_until = claimed_at.saturating_add(CLAIM_SECS);
-            let mut stmt = conn.prepare(
-                "UPDATE watched_outbox SET claim_until = ?3
-                   WHERE id IN (
-                     SELECT id FROM watched_outbox
-                      WHERE status = 'pending' AND next_at <= ?1 AND claim_until <= ?1
-                      ORDER BY next_at, id LIMIT ?2
-                   )
-                   RETURNING id, payload, attempts, last_error, status, next_at, claim_until",
-            )?;
+            let mut stmt = conn.prepare(crate::store::watch_signal::CLAIM_SQL)?;
             let rows = stmt
-                .query_map(params![claimed_at, limit, claim_until], |row| {
+                .query_map(params![claim_until, claimed_at, limit], |row| {
                     Ok(OutboxEntry {
                         id: row.get(0)?,
                         payload: row.get(1)?,
@@ -54,6 +46,9 @@ impl WatchedOutboxStore for SqliteStore {
                         status: row.get(4)?,
                         next_at: row.get(5)?,
                         claim_until: row.get(6)?,
+                        user_ref: row.get(7)?,
+                        plan_show: row.get::<_, i64>(8)? != 0,
+                        created_at: row.get(9)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -101,13 +96,14 @@ impl WatchedOutboxStore for SqliteStore {
 
     async fn watched_outbox_hint(&self) -> Result<bool, StoreError> {
         self.with_read(move |conn| {
-            let due: i64 = conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM watched_outbox
-                  WHERE status = 'pending' AND next_at <= ?1 AND claim_until <= ?1)",
-                params![now()],
-                |row| row.get(0),
-            )?;
-            Ok(due != 0)
+            let due = conn
+                .query_row(
+                    crate::store::watch_signal::HINT_SQL,
+                    params![now()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            Ok(due.is_some())
         })
         .await
     }

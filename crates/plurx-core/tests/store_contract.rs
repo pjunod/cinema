@@ -21357,6 +21357,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "users",
             "watch_state",
             "watched_outbox",
+            "watched_seq",
         ],
         "complete current import-plan names, including empty later families"
     );
@@ -39176,6 +39177,358 @@ async fn trakt_contract_runs_through_dyn_store() {
         );
         store.delete_trakt_auth(user.id).await.expect("delete auth");
         assert!(store.get_trakt_auth(user.id).await.expect("get").is_none());
+    })
+    .await;
+}
+
+/// Settle every claimable signal as delivered, claim after claim, and return
+/// the bodies in the order the claims handed them out.
+async fn deliver_watch_signals(store: &dyn Store) -> Vec<serde_json::Value> {
+    let mut delivered = Vec::new();
+    loop {
+        let due = store.due_watched(50).await.expect("claim signals");
+        if due.is_empty() {
+            return delivered;
+        }
+        for entry in due {
+            delivered.push(serde_json::from_str(&entry.payload).expect("signal body"));
+            store
+                .settle_watched(&OutboxEntry {
+                    attempts: 1,
+                    status: "ok".into(),
+                    next_at: 0,
+                    ..entry
+                })
+                .await
+                .expect("settle signal");
+        }
+    }
+}
+
+/// Phase 1 of binge signals (docs/features/PIPELINE-CONTRACT-BINGE.md): every
+/// event is decided by the watch write itself, on both backends, so a Plex
+/// mark or a coalesced final is told like any other, and a remote import is
+/// told to no one.
+#[tokio::test]
+async fn watch_signals_are_decided_in_the_watch_write_on_every_backend() {
+    use plurx_core::domain::MetadataPatch;
+    use plurx_core::store::JellyfinEntityKind;
+    for_each_backend(|store, backend| async move {
+        let user = store
+            .create_user("viewer", "hash", false)
+            .await
+            .expect("user");
+        let shows = store
+            .create_library(&NewLibrary {
+                name: "Signal Shows".into(),
+                kind: LibraryKind::Shows,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("shows");
+        let item = |kind, parent, season, episode, title: &str| NewItem {
+            library_id: shows.id,
+            kind,
+            parent_id: parent,
+            title: title.into(),
+            year: None,
+            season_number: season,
+            episode_number: episode,
+        };
+        let show = store
+            .insert_item(&item(ItemKind::Show, None, None, None, "Show"))
+            .await
+            .expect("show");
+        store
+            .apply_metadata(
+                show,
+                &MetadataPatch {
+                    tmdb_id: Some(95_396),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("show ids");
+        let season = store
+            .insert_item(&item(ItemKind::Season, Some(show), Some(1), None, "S1"))
+            .await
+            .expect("season");
+        let first = store
+            .insert_item(&item(
+                ItemKind::Episode,
+                Some(season),
+                Some(1),
+                Some(1),
+                "E1",
+            ))
+            .await
+            .expect("first");
+        let second = store
+            .insert_item(&item(
+                ItemKind::Episode,
+                Some(season),
+                Some(1),
+                Some(2),
+                "E2",
+            ))
+            .await
+            .expect("second");
+        let movies = store
+            .create_library(&NewLibrary {
+                name: "Signal Movies".into(),
+                kind: LibraryKind::Movies,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("movies");
+        let movie = store
+            .insert_item(&NewItem {
+                library_id: movies.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Heat".into(),
+                year: Some(1995),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("movie");
+        store
+            .apply_metadata(
+                movie,
+                &MetadataPatch {
+                    imdb_id: Some("tt0113277".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("movie ids");
+        let issuer = store.instance_id().await.expect("issuer");
+        let wire = store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[user.id])
+            .await
+            .expect("user wire id")
+            .pop()
+            .expect("allocated")
+            .wire_id;
+        let runtime = Some(100_000);
+
+        // Consent off: the watch-through still starts, silently.
+        store
+            .put_progress(user.id, first, 60_000, runtime)
+            .await
+            .expect("first beat");
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (0, 0, 0),
+            "backend {backend}: nothing is sent without consent"
+        );
+
+        store
+            .put_setting("monarr.watched_sync", "1")
+            .await
+            .expect("consent");
+        // Finishing the open watch-through is a playback watch; the start
+        // decided while consent was off is not replayed.
+        store
+            .put_progress(user.id, first, 96_000, runtime)
+            .await
+            .expect("finish first");
+        let sent = deliver_watch_signals(store.as_ref()).await;
+        assert_eq!(sent.len(), 1, "backend {backend}: {sent:?}");
+        let watched = &sent[0];
+        assert_eq!(watched["event"], "watched", "backend {backend}");
+        assert_eq!(watched["source"], "playback", "backend {backend}");
+        assert_eq!(watched["kind"], "episode", "backend {backend}");
+        assert_eq!(watched["tmdb"], 95_396, "backend {backend}");
+        assert_eq!(watched["season"], 1, "backend {backend}");
+        assert_eq!(watched["episode"], 1, "backend {backend}");
+        assert_eq!(watched["user"], "viewer", "backend {backend}");
+        assert_eq!(watched["user_id"], wire.as_str(), "backend {backend}");
+        assert_eq!(watched["issuer"], issuer.as_str(), "backend {backend}");
+        // `seq` starts at the write's own time in milliseconds, so a counter
+        // rewound by a restore cannot reissue a number Curator applied.
+        let mut last_seq = watched["seq"].as_i64().expect("seq");
+        assert!(
+            last_seq >= watched["at"].as_i64().expect("at") * 1000,
+            "backend {backend}: {watched}"
+        );
+        let mut rises = |event: &serde_json::Value| {
+            let seq = event["seq"].as_i64().expect("seq");
+            assert!(seq > last_seq, "backend {backend}: {seq} after {last_seq}");
+            last_seq = seq;
+        };
+        assert_eq!(watched["at"], watched["watched_at"], "backend {backend}");
+        assert!(
+            watched.get("imdb").is_none(),
+            "backend {backend}: nulls are omitted"
+        );
+        // Beats after the end, and a replay of the same write, tell nothing.
+        store
+            .put_progress(user.id, first, 97_000, runtime)
+            .await
+            .expect("after the end");
+        assert!(deliver_watch_signals(store.as_ref()).await.is_empty());
+
+        // `started` at 5% of a 100 s runtime (earlier than 2 minutes), once.
+        for position in [1_000, 6_000, 7_000] {
+            store
+                .put_progress(user.id, second, position, runtime)
+                .await
+                .expect("second beat");
+        }
+        let sent = deliver_watch_signals(store.as_ref()).await;
+        assert_eq!(sent.len(), 1, "backend {backend}: {sent:?}");
+        assert_eq!(sent[0]["event"], "started", "backend {backend}");
+        assert_eq!(sent[0]["episode"], 2, "backend {backend}");
+        rises(&sent[0]);
+        assert!(sent[0].get("source").is_none(), "backend {backend}");
+        assert!(sent[0].get("watched_at").is_none(), "backend {backend}");
+
+        // Unmarking a started episode retracts it; marking the show watched
+        // tells only the episode that was not already watched.
+        store
+            .set_watched_tree(user.id, second, false)
+            .await
+            .expect("unmark");
+        store
+            .set_watched_tree(user.id, show, true)
+            .await
+            .expect("mark show");
+        let sent = deliver_watch_signals(store.as_ref()).await;
+        let events = sent
+            .iter()
+            .map(|event| {
+                (
+                    event["event"].as_str().unwrap_or_default().to_owned(),
+                    event["episode"].as_i64().unwrap_or_default(),
+                    event["source"].as_str().map(str::to_owned),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            vec![
+                ("unwatched".to_owned(), 2, None),
+                ("watched".to_owned(), 2, Some("mark".to_owned())),
+            ],
+            "backend {backend}"
+        );
+        sent.iter().for_each(&mut rises);
+
+        // A Trakt or sharing import is told to no one, and leaves nothing
+        // for a later local write to replay.
+        store
+            .apply_remote_watch(user.id, movie, true, 100_000, runtime, 1)
+            .await
+            .expect("remote watch");
+        store
+            .put_progress(user.id, movie, 99_000, runtime)
+            .await
+            .expect("beat after import");
+        assert!(
+            deliver_watch_signals(store.as_ref()).await.is_empty(),
+            "backend {backend}: an import or its aftermath was announced"
+        );
+
+        // A rewatch starts again once the position is back under the start
+        // threshold, and its end is a playback watch.
+        for position in [1_000, 10_000, 99_000] {
+            store
+                .put_progress(user.id, first, position, runtime)
+                .await
+                .expect("rewatch beat");
+        }
+        let sent = deliver_watch_signals(store.as_ref()).await;
+        let events = sent
+            .iter()
+            .map(|event| event["event"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            vec![serde_json::json!("started"), serde_json::json!("watched")],
+            "backend {backend}"
+        );
+        sent.iter().for_each(&mut rises);
+
+        // Head-of-line per (user, show): with two rows for the show and
+        // one for the movie waiting, a claim hands out one per key, and a
+        // row that is claimed or backing off holds back the ones behind it.
+        store
+            .set_watched_tree(user.id, show, false)
+            .await
+            .expect("unmark show");
+        store
+            .set_watched_tree(user.id, movie, false)
+            .await
+            .expect("unmark movie");
+        let mut claimed = store.due_watched(50).await.expect("claim heads");
+        assert_eq!(claimed.len(), 2, "backend {backend}: {claimed:?}");
+        claimed.sort_by_key(|entry| entry.id);
+        let head = claimed.remove(0);
+        let head_body: serde_json::Value = serde_json::from_str(&head.payload).expect("head");
+        assert_eq!(head_body["event"], "unwatched", "backend {backend}");
+        assert_eq!(head_body["kind"], "episode", "backend {backend}");
+        assert_eq!(head.user_ref, Some(user.id), "backend {backend}");
+        assert!(!head.plan_show, "backend {backend}");
+        assert!(
+            store
+                .due_watched(50)
+                .await
+                .expect("claim behind")
+                .is_empty(),
+            "backend {backend}: a row overtook its claimed head"
+        );
+        store
+            .settle_watched(&OutboxEntry {
+                attempts: 1,
+                status: "pending".into(),
+                last_error: "monarr returned 503".into(),
+                next_at: i64::MAX,
+                ..head
+            })
+            .await
+            .expect("head backs off");
+        assert!(
+            store
+                .due_watched(50)
+                .await
+                .expect("claim behind backoff")
+                .is_empty(),
+            "backend {backend}: a row overtook a head that is backing off"
+        );
+        let movie_row = claimed.remove(0);
+        store
+            .settle_watched(&OutboxEntry {
+                attempts: 1,
+                status: "ok".into(),
+                ..movie_row
+            })
+            .await
+            .expect("movie delivered");
+        assert!(
+            !store.watched_outbox_hint().await.expect("hint"),
+            "backend {backend}: the hint offered a row stuck behind its head"
+        );
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (2, 7, 0),
+            "backend {backend}"
+        );
+
+        // Deleting the user deletes the events still queued for them (the
+        // id can be reused); what was delivered stays until it ages out.
+        assert!(store.delete_user(user.id).await.expect("delete user"));
+        assert_eq!(
+            store
+                .watched_outbox_counts()
+                .await
+                .expect("counts after delete"),
+            (0, 7, 0),
+            "backend {backend}"
+        );
     })
     .await;
 }

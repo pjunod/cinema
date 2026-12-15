@@ -123,6 +123,13 @@ const _: () = assert!(
 );
 const _: () = assert!(
     migration_is(
+        super::watch_signal::SQLITE_INTRODUCED_SCHEMA,
+        super::watch_signal::SQLITE_MIGRATION
+    ),
+    "watch_signal::SQLITE_INTRODUCED_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
         super::background_jobs::ENCODED_OUTPUT_SQLITE_SCHEMA,
         super::background_jobs::ENCODED_OUTPUT_SCHEMA
     ),
@@ -1437,6 +1444,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
     // v160: dispatch background commands to their own family tables.
     super::background_job_dispatch::SCHEMA,
+    // v161: watch signals for Curator are decided in the watch write itself,
+    // sequenced per user and show, and claimed head-of-line.
+    super::watch_signal::SQLITE_MIGRATION,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

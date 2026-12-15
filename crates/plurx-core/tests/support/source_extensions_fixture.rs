@@ -1394,6 +1394,7 @@ pub(crate) fn dispatch_fixture_rewind(shape: &[(String, String)]) -> Vec<String>
 }
 
 pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
+    rewind_watch_signals_to_v160(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("dispatch ordinal");
@@ -1411,6 +1412,45 @@ pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
     plan.push("PRAGMA user_version=159;".to_owned());
     conn.execute_batch(&plan.join("\n"))
         .expect("rewind empty dispatch fixture");
+}
+
+/// Remove the v161 watch signals (binge phase 1): four triggers, three outbox
+/// indexes, the empty per-(user, show) counter, the object-set marker and
+/// eight additive columns.
+/// The columns' values are derived markers and outbox bookkeeping; a counter
+/// row would be Curator ordering state, so the counter must be empty.
+pub(super) fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("watch signal ordinal");
+    if version != 161 {
+        return;
+    }
+    let counters: i64 = conn
+        .query_row("SELECT count(*) FROM watched_seq", [], |r| r.get(0))
+        .expect("watch signal counter inventory");
+    assert_eq!(counters, 0, "watch signal counters cannot be discarded");
+    conn.execute_batch(
+        "DROP TRIGGER watch_signal_insert; \
+         DROP TRIGGER watch_signal_update; \
+         DROP TRIGGER watch_signal_user_delete; \
+         DROP TRIGGER watched_outbox_purge; \
+         DROP INDEX watched_outbox_head; \
+         DROP INDEX watched_outbox_seq; \
+         DROP INDEX watched_outbox_done; \
+         DROP TABLE watched_seq; \
+         DROP TABLE watch_signal_schema; \
+         ALTER TABLE watch_state DROP COLUMN signal_phase; \
+         ALTER TABLE watch_state DROP COLUMN signal_watched; \
+         ALTER TABLE watch_state DROP COLUMN signal_source; \
+         ALTER TABLE watched_outbox DROP COLUMN event; \
+         ALTER TABLE watched_outbox DROP COLUMN user_ref; \
+         ALTER TABLE watched_outbox DROP COLUMN show_ref; \
+         ALTER TABLE watched_outbox DROP COLUMN seq; \
+         ALTER TABLE watched_outbox DROP COLUMN plan_show; \
+         PRAGMA user_version=160;",
+    )
+    .expect("remove watch signals");
 }
 
 /// Remove the v159 Activity later-run indexes: two indexes over tables that
@@ -1894,7 +1934,8 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: dispatch (v160), the
+    // Rewind appended extensions in reverse order: watch signals (v161, inside
+    // the dispatch step), dispatch (v160), the
     // Activity later-run indexes (v159), then terminal history sweep version 2
     // (v158), then provisional subtitle source proofs (v157), then F+
     // retention by key (v156), then the terminal history sweep (v155), then the

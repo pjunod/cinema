@@ -1,0 +1,863 @@
+//! Watch signals for Curator, decided at the durable watch write
+//! (docs/features/PIPELINE-CONTRACT-BINGE.md, phase 1).
+//!
+//! The watched outbox used to be filled by a spawned task after the write had
+//! returned, from three of the five places that write watch state. A crash in
+//! between lost the event, and Plex marks and coalesced Jellyfin finals never
+//! sent one. Now the event is written by the same statement that writes the
+//! progress or the mark, on both backends, through one pair of triggers on
+//! `watch_state`:
+//!
+//! - A writer that should signal names itself in `watch_state.signal_source`
+//!   in the same statement: `playback` for progress, `mark` for a manual
+//!   mark (Plex `/:/scrobble` included), `absorb` for a remote import (Trakt,
+//!   sharing) that may only raise the markers below and tells Curator
+//!   nothing. The column keeps the last writer's name; only a statement that
+//!   sets it fires the update trigger, so a writer that does not name a source
+//!   (a repair copy, an import of rows, a restore) never fires it, and an
+//!   import writes it as `NULL`.
+//! - Two markers record what Curator has been told about the row.
+//!   `signal_watched` is the last watched value signalled. `signal_phase` is
+//!   the watch-through: `0` idle, `1` started (a `started` was decided), `2`
+//!   finished and waiting for the position to fall back under the start
+//!   threshold before a rewatch can start again. The trigger reconciles the
+//!   row against them, so running it twice on the same row decides nothing
+//!   new.
+//! - **Hot path.** Both triggers carry, in their `WHEN`, the union of every
+//!   step's condition on the row as written. A playback beat in the middle of
+//!   a watch-through (started, not yet at 95%) matches none of them, so the
+//!   trigger body does not run at all: the beat costs the `WHEN` comparisons
+//!   on the new row and nothing else, with no second write of the row.
+//! - The markers advance whether or not `Send watch state to Curator` is on;
+//!   only the outbox row is conditional on it. Turning the setting on later
+//!   does not replay history.
+//!
+//! **`started`** is decided when a playback write first puts the position at
+//! or past 2 minutes or 5% of the runtime, whichever is earlier, in an idle
+//! watch-through. **`watched`** carries `source`: `playback` when a playback
+//! write reaches 95% in an open watch-through (or an item never signalled
+//! watched), `mark` for a manual mark. **`unwatched`** is a manual unmark
+//! (`source` `mark` only; playback never un-watches) of an item that was
+//! signalled watched or started.
+//!
+//! **`seq`.** Each outbox row takes the next value of a durable counter,
+//! `watched_seq`, kept per `(user_id, show)` in the same statement. The next
+//! value is the larger of one above every counter the user already has and
+//! the write's own `updated_at` in milliseconds (`updated_at * 1000`), so it
+//! increases per user as well as per show: a show whose item id changes (a
+//! library merge) can never restart below what Curator has applied for it,
+//! and neither can a counter rewound by restoring or importing an older
+//! backup, because the clock floor is past anything issued before the
+//! backup's newer events. Both terms are values in the database, so every
+//! voter computes the same number.
+//!
+//! **Versioned objects.** The triggers, indexes and counter are one set with
+//! a version in `watch_signal_schema`. The replicated install replaces only
+//! an older set, so an older node restarting during a rolling upgrade or a
+//! rollback leaves a newer set alone. A rebuild or copy of `watch_state`
+//! must write `signal_source` as `NULL`, as the import does, or the insert
+//! trigger takes the copied row for a new watch.
+//!
+//! **Housekeeping.** Deleting a user deletes that user's pending outbox rows
+//! and counters (`users.id` can be reused). A delivered or failed row is
+//! deleted 30 days after it settled, by the settle of a later row.
+//!
+//! The JSON body is built here, in SQL, with the user's wire id when one has
+//! been allocated; the drain adds it at delivery for a user that has none yet
+//! (an allocation is a random id, which replicated SQL cannot make).
+
+/// The SQLite migration that introduces the signal schema.
+pub(crate) const SQLITE_INTRODUCED_SCHEMA: i64 = 161;
+
+/// The start threshold for the row named by the prefix: 2 minutes, or 5% of a
+/// known runtime when that is earlier.
+macro_rules! start_threshold {
+    ($p:literal) => {
+        concat!(
+            "(CASE WHEN ",
+            $p,
+            "duration_ms>0 AND ",
+            $p,
+            "duration_ms/20<120000 THEN ",
+            $p,
+            "duration_ms/20 ELSE 120000 END)"
+        )
+    };
+}
+
+/// The watched threshold, the same comparison the progress writers use.
+macro_rules! reached_end {
+    ($p:literal) => {
+        concat!(
+            "(",
+            $p,
+            "duration_ms>0 AND ",
+            $p,
+            "position_ms*1.0/",
+            $p,
+            "duration_ms>=0.95)"
+        )
+    };
+}
+
+/// Each event's condition on the current row. They run in this order, each
+/// after the previous step's marker update.
+macro_rules! unwatched_due {
+    ($p:literal) => {
+        concat!(
+            "(NEW.signal_source='mark' AND ",
+            $p,
+            "watched=0 AND (",
+            $p,
+            "signal_watched=1 OR ",
+            $p,
+            "signal_phase=1))"
+        )
+    };
+}
+macro_rules! rearm_due {
+    ($p:literal) => {
+        concat!(
+            "(NEW.signal_source='playback' AND ",
+            $p,
+            "signal_phase=2 AND ",
+            $p,
+            "position_ms<",
+            start_threshold!($p),
+            ")"
+        )
+    };
+}
+macro_rules! started_due {
+    ($p:literal) => {
+        concat!(
+            "(NEW.signal_source='playback' AND ",
+            $p,
+            "signal_phase=0 AND ",
+            $p,
+            "position_ms>=",
+            start_threshold!($p),
+            ")"
+        )
+    };
+}
+macro_rules! watched_due {
+    ($p:literal) => {
+        concat!(
+            "((NEW.signal_source='playback' AND ",
+            reached_end!($p),
+            " AND (",
+            $p,
+            "signal_phase=1 OR ",
+            $p,
+            "signal_watched=0)) OR (NEW.signal_source='mark' AND ",
+            $p,
+            "watched=1 AND (",
+            $p,
+            "signal_watched=0 OR ",
+            $p,
+            "signal_phase=1)))"
+        )
+    };
+}
+
+/// The markers a remote import leaves: it is what the row now says, told to
+/// no one.
+macro_rules! absorbed_phase {
+    ($p:literal) => {
+        concat!(
+            "(CASE WHEN ",
+            $p,
+            "watched=1 OR ",
+            reached_end!($p),
+            " THEN 2 WHEN ",
+            $p,
+            "position_ms>=",
+            start_threshold!($p),
+            " THEN 1 ELSE 0 END)"
+        )
+    };
+}
+/// A remote import only raises the markers: what was already told stays
+/// told.
+macro_rules! absorb_raises {
+    ($p:literal) => {
+        concat!(
+            "(NEW.signal_source='absorb' AND (",
+            $p,
+            "signal_watched<",
+            $p,
+            "watched OR ",
+            $p,
+            "signal_phase<",
+            absorbed_phase!($p),
+            "))"
+        )
+    };
+}
+/// Whether any step of the body can do anything for the row as written: the
+/// triggers' `WHEN`. Each step's condition on the row before any marker moves
+/// is listed, and a later step can only become due after an earlier one moved
+/// a marker, so a row that matches none of them is left untouched.
+macro_rules! any_due {
+    () => {
+        concat!(
+            "(",
+            unwatched_due!("NEW."),
+            " OR ",
+            rearm_due!("NEW."),
+            " OR ",
+            started_due!("NEW."),
+            " OR ",
+            watched_due!("NEW."),
+            " OR ",
+            absorb_raises!("NEW."),
+            ")"
+        )
+    };
+}
+/// The next `seq` for the outbox row's user: above every counter the user
+/// has, and never below the write's own time in milliseconds.
+macro_rules! next_seq {
+    () => {
+        "MAX((SELECT COALESCE(MAX(q.seq),0)+1 FROM watched_seq q WHERE q.user_id=w.user_id),w.updated_at*1000)"
+    };
+}
+
+/// One event: the outbox row (only with consent and an id Curator can match),
+/// then the counter catch-up, then the marker step. `$event` is the wire name,
+/// `$source` an SQL expression for `source` (or `NULL`), `$due` the condition
+/// with the `w.` prefix and `$due_bare` the same without it.
+macro_rules! emit {
+    ($event:literal, $source:literal, $due:expr, $due_bare:expr, $marker:literal) => {
+        concat!(
+            "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,updated_at,claim_until,event,user_ref,show_ref,seq,plan_show) ",
+            "SELECT json_patch('{}',json_object('event','", $event, "','kind',i.kind,'tmdb',s.tmdb_id,'imdb',s.imdb_id,",
+            "'season',CASE WHEN i.kind='episode' THEN i.season_number END,'episode',CASE WHEN i.kind='episode' THEN i.episode_number END,",
+            "'watched_at',CASE WHEN '", $event, "'='watched' THEN w.updated_at END,'at',w.updated_at,",
+            "'seq',", next_seq!(), ",",
+            "'source',", $source, ",'user',u.username,'user_id',j.wire_id,",
+            "'issuer',(SELECT value FROM settings WHERE key='instance.id'))),",
+            "0,'','pending',w.updated_at,w.updated_at,w.updated_at,0,'", $event, "',w.user_id,s.id,",
+            next_seq!(), ",0 ",
+            "FROM watch_state w JOIN items i ON i.id=w.item_id AND i.kind IN ('movie','episode') ",
+            "JOIN items s ON s.id=CASE WHEN i.kind='movie' THEN i.id ELSE COALESCE(",
+            "(SELECT a.id FROM items a WHERE a.id=i.parent_id AND a.kind='show'),",
+            "(SELECT b.id FROM items a JOIN items b ON b.id=a.parent_id WHERE a.id=i.parent_id AND b.kind='show'),",
+            "(SELECT c.id FROM items a JOIN items b ON b.id=a.parent_id JOIN items c ON c.id=b.parent_id WHERE a.id=i.parent_id AND c.kind='show')) END ",
+            "JOIN users u ON u.id=w.user_id ",
+            "LEFT JOIN jellyfin_entity_ids j ON j.entity_kind='user' AND j.native_id=w.user_id AND j.retired=0 ",
+            "WHERE w.user_id=NEW.user_id AND w.item_id=NEW.item_id AND (s.tmdb_id IS NOT NULL OR s.imdb_id IS NOT NULL) ",
+            "AND EXISTS(SELECT 1 FROM settings WHERE key='monarr.watched_sync' AND value='1') AND ", $due, ";\n",
+            "INSERT INTO watched_seq(user_id,show_id,seq) SELECT o.user_ref,o.show_ref,MAX(o.seq) FROM watched_outbox o ",
+            "WHERE o.user_ref=NEW.user_id AND o.seq>(SELECT COALESCE(MAX(q.seq),0) FROM watched_seq q WHERE q.user_id=NEW.user_id) ",
+            "GROUP BY o.user_ref,o.show_ref ON CONFLICT(user_id,show_id) DO UPDATE SET seq=excluded.seq;\n",
+            "UPDATE watch_state SET ", $marker, " WHERE user_id=NEW.user_id AND item_id=NEW.item_id AND ", $due_bare, ";\n"
+        )
+    };
+}
+
+/// The trigger body shared by the insert and update triggers.
+macro_rules! signal_body {
+    () => {
+        concat!(
+            emit!(
+                "unwatched",
+                "NULL",
+                unwatched_due!("w."),
+                unwatched_due!(""),
+                "signal_watched=0,signal_phase=0"
+            ),
+            "UPDATE watch_state SET signal_phase=0 WHERE user_id=NEW.user_id AND item_id=NEW.item_id AND ",
+            rearm_due!(""),
+            ";\n",
+            emit!(
+                "started",
+                "NULL",
+                started_due!("w."),
+                started_due!(""),
+                "signal_phase=1"
+            ),
+            emit!(
+                "watched",
+                "NEW.signal_source",
+                watched_due!("w."),
+                watched_due!(""),
+                "signal_phase=2,signal_watched=1"
+            ),
+            "UPDATE watch_state SET signal_watched=MAX(signal_watched,watched),",
+            "signal_phase=MAX(signal_phase,",
+            absorbed_phase!(""),
+            ") WHERE user_id=NEW.user_id AND item_id=NEW.item_id AND ",
+            absorb_raises!(""),
+            ";\n"
+        )
+    };
+}
+
+macro_rules! insert_trigger {
+    () => {
+        concat!(
+            "CREATE TRIGGER IF NOT EXISTS watch_signal_insert AFTER INSERT ON watch_state ",
+            "WHEN NEW.signal_source IS NOT NULL AND ",
+            any_due!(),
+            " BEGIN\n",
+            signal_body!(),
+            "END"
+        )
+    };
+}
+macro_rules! update_trigger {
+    () => {
+        concat!(
+            "CREATE TRIGGER IF NOT EXISTS watch_signal_update AFTER UPDATE OF signal_source ON watch_state ",
+            "WHEN NEW.signal_source IS NOT NULL AND ",
+            any_due!(),
+            " BEGIN\n",
+            signal_body!(),
+            "END"
+        )
+    };
+}
+
+macro_rules! counter_table {
+    () => {
+        "CREATE TABLE IF NOT EXISTS watched_seq (\
+         user_id INTEGER NOT NULL, show_id INTEGER NOT NULL, seq INTEGER NOT NULL, \
+         PRIMARY KEY(user_id, show_id)) STRICT"
+    };
+}
+macro_rules! head_index {
+    () => {
+        "CREATE INDEX IF NOT EXISTS watched_outbox_head ON watched_outbox(user_ref, show_ref, id) \
+         WHERE status = 'pending'"
+    };
+}
+macro_rules! seq_index {
+    () => {
+        "CREATE INDEX IF NOT EXISTS watched_outbox_seq ON watched_outbox(user_ref, seq)"
+    };
+}
+macro_rules! done_index {
+    () => {
+        "CREATE INDEX IF NOT EXISTS watched_outbox_done ON watched_outbox(updated_at) \
+         WHERE status IN ('ok', 'failed')"
+    };
+}
+/// A deleted user's queued events and counters go with the user: the id can
+/// be reused, and the events name someone who is no longer there.
+macro_rules! user_delete_trigger {
+    () => {
+        "CREATE TRIGGER IF NOT EXISTS watch_signal_user_delete AFTER DELETE ON users BEGIN\n\
+         DELETE FROM watched_outbox WHERE user_ref=OLD.id AND status='pending';\n\
+         DELETE FROM watched_seq WHERE user_id=OLD.id;\n\
+         END"
+    };
+}
+/// Settled rows are kept 30 days for the settings page and support, then
+/// deleted by the settle of a later row. `NEW.updated_at` is the settle's own
+/// time, so every voter deletes the same rows.
+macro_rules! purge_trigger {
+    () => {
+        "CREATE TRIGGER IF NOT EXISTS watched_outbox_purge AFTER UPDATE OF status ON watched_outbox \
+         WHEN NEW.status IN ('ok', 'failed') BEGIN\n\
+         DELETE FROM watched_outbox WHERE status IN ('ok', 'failed') AND updated_at<NEW.updated_at-2592000;\n\
+         END"
+    };
+}
+macro_rules! marker_backfill {
+    () => {
+        concat!(
+            "UPDATE watch_state SET signal_watched=watched, signal_phase=",
+            absorbed_phase!("")
+        )
+    };
+}
+
+/// Columns, each with the name `pragma_table_info` reports for it, so the
+/// replicated install adds only what is missing.
+pub(crate) const COLUMNS: [(&str, &str, &str); 8] = [
+    (
+        "watch_state",
+        "signal_phase",
+        "ALTER TABLE watch_state ADD COLUMN signal_phase INTEGER NOT NULL DEFAULT 0 CHECK (signal_phase IN (0, 1, 2))",
+    ),
+    (
+        "watch_state",
+        "signal_watched",
+        "ALTER TABLE watch_state ADD COLUMN signal_watched INTEGER NOT NULL DEFAULT 0 CHECK (signal_watched IN (0, 1))",
+    ),
+    (
+        "watch_state",
+        "signal_source",
+        "ALTER TABLE watch_state ADD COLUMN signal_source TEXT CHECK (signal_source IS NULL OR signal_source IN ('playback', 'mark', 'absorb'))",
+    ),
+    (
+        "watched_outbox",
+        "event",
+        "ALTER TABLE watched_outbox ADD COLUMN event TEXT NOT NULL DEFAULT 'watched'",
+    ),
+    (
+        "watched_outbox",
+        "user_ref",
+        "ALTER TABLE watched_outbox ADD COLUMN user_ref INTEGER",
+    ),
+    (
+        "watched_outbox",
+        "show_ref",
+        "ALTER TABLE watched_outbox ADD COLUMN show_ref INTEGER",
+    ),
+    (
+        "watched_outbox",
+        "seq",
+        "ALTER TABLE watched_outbox ADD COLUMN seq INTEGER",
+    ),
+    (
+        "watched_outbox",
+        "plan_show",
+        "ALTER TABLE watched_outbox ADD COLUMN plan_show INTEGER NOT NULL DEFAULT 0 CHECK (plan_show IN (0, 1))",
+    ),
+];
+
+/// Which of [`COLUMNS`] exist, by `table.column`.
+pub(crate) const COLUMN_PRESENT_SQL: &str = "SELECT 'watch_state.' || name AS name \
+     FROM pragma_table_info('watch_state') WHERE name LIKE 'signal_%' \
+     UNION ALL SELECT 'watched_outbox.' || name AS name FROM pragma_table_info('watched_outbox') \
+     WHERE name IN ('event', 'user_ref', 'show_ref', 'seq', 'plan_show')";
+
+/// The version of the object set below: the trigger bodies, indexes and
+/// counter as one unit. A release that changes any of them raises it (and,
+/// for SQLite, ships a migration that installs the new set).
+pub(crate) const OBJECT_SET_VERSION: i64 = 1;
+macro_rules! object_set_version {
+    () => {
+        "1"
+    };
+}
+
+macro_rules! marker_table {
+    () => {
+        "CREATE TABLE IF NOT EXISTS watch_signal_schema (\
+         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL) STRICT"
+    };
+}
+macro_rules! marker_set {
+    () => {
+        concat!(
+            "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, ",
+            object_set_version!(),
+            ") ON CONFLICT(singleton) DO UPDATE SET version = excluded.version \
+             WHERE watch_signal_schema.version < excluded.version"
+        )
+    };
+}
+/// Fails, by the marker's own `CHECK (singleton = 1)`, when the stored
+/// version is higher than this binary's; otherwise leaves it as it is (and
+/// writes version 0 when there is no row yet, raised later in the same
+/// transaction).
+macro_rules! version_guard {
+    () => {
+        concat!(
+            "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 0) \
+             ON CONFLICT(singleton) DO UPDATE SET singleton = \
+             CASE WHEN watch_signal_schema.version > ",
+            object_set_version!(),
+            " THEN 0 ELSE 1 END"
+        )
+    };
+}
+
+/// The statements every install transaction starts with. The version read
+/// that chose the plan happened outside the transaction, so another node may
+/// have installed a newer set since; the guard then fails and the whole
+/// transaction rolls back, leaving the newer set and its marker alone.
+pub(crate) const INSTALL_GUARD: [&str; 2] = [marker_table!(), version_guard!()];
+
+/// The installed object-set version, as `count` (read only when the marker
+/// table exists).
+pub(crate) const VERSION_SQL: &str =
+    "SELECT version AS count FROM watch_signal_schema WHERE singleton = 1";
+
+/// The installed text of every object in [`OBJECTS`] and of the version
+/// marker, by name.
+pub(crate) const SHAPE_SQL: &str = "SELECT name, sql FROM sqlite_master WHERE name IN \
+     ('watched_seq', 'watched_outbox_head', 'watched_outbox_seq', 'watched_outbox_done', \
+      'watch_signal_insert', 'watch_signal_update', 'watch_signal_user_delete', \
+      'watched_outbox_purge', 'watch_signal_schema')";
+
+/// The version marker's table name in [`SHAPE_SQL`].
+pub(crate) const MARKER_NAME: &str = "watch_signal_schema";
+
+/// The objects, in install order, after the columns, each with its name and
+/// kind. Each statement is idempotent.
+pub(crate) const OBJECTS: [(&str, &str, &str); 8] = [
+    ("watched_seq", "TABLE", counter_table!()),
+    ("watched_outbox_head", "INDEX", head_index!()),
+    ("watched_outbox_seq", "INDEX", seq_index!()),
+    ("watched_outbox_done", "INDEX", done_index!()),
+    ("watch_signal_insert", "TRIGGER", insert_trigger!()),
+    ("watch_signal_update", "TRIGGER", update_trigger!()),
+    (
+        "watch_signal_user_delete",
+        "TRIGGER",
+        user_delete_trigger!(),
+    ),
+    ("watched_outbox_purge", "TRIGGER", purge_trigger!()),
+];
+
+/// An object's text as `sqlite_master` keeps it: SQLite drops `IF NOT EXISTS`
+/// and the spacing is not significant.
+fn canonical(sql: &str) -> String {
+    sql.trim()
+        .trim_end_matches(';')
+        .replacen(" IF NOT EXISTS ", " ", 1)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What brings the installed objects to [`OBJECTS`], given `(name, sql)` for
+/// those present and the installed object-set version (`0` without a
+/// marker), or `None` when a newer release installed a newer set.
+///
+/// - Installed version lower than [`OBJECT_SET_VERSION`]: a missing object is
+///   created, and an index or trigger whose text differs is dropped and
+///   created again in the same transaction (the fragment-publication
+///   precedent), then the marker is raised.
+/// - The same version: only a missing object is created.
+/// - Higher: nothing. In a rolling upgrade or a rollback an older node that
+///   restarts must not reinstall its older bodies over the newer ones for the
+///   whole cluster, so it leaves them alone and keeps running.
+///
+/// A non-empty plan runs after [`INSTALL_GUARD`] in one transaction, which
+/// refuses it if a newer set was installed after the version was read.
+///
+/// The counter table holds state and is never replaced; a table of another
+/// shape is refused.
+pub(crate) fn object_plan(
+    present: &[(String, String)],
+    installed_version: i64,
+) -> Result<Option<Vec<String>>, crate::error::StoreError> {
+    if installed_version > OBJECT_SET_VERSION {
+        return Ok(None);
+    }
+    let replace = installed_version < OBJECT_SET_VERSION;
+    let mut plan = Vec::new();
+    for (name, kind, sql) in OBJECTS {
+        match present.iter().find(|(found, _)| found == name) {
+            Some((_, installed)) if canonical(installed) == canonical(sql) => {}
+            Some(_) if kind == "TABLE" => {
+                return Err(crate::error::StoreError::Migration(format!(
+                    "watch signal table {name} has an unexpected shape"
+                )));
+            }
+            Some(_) if replace => {
+                plan.push(format!("DROP {kind} {name}"));
+                plan.push(sql.to_owned());
+            }
+            Some(_) => {}
+            None => plan.push(sql.to_owned()),
+        }
+    }
+    if replace {
+        plan.push(marker_set!().to_owned());
+    }
+    Ok(Some(plan))
+}
+
+/// Run once, in the transaction that adds the marker columns: what each
+/// existing row says now counts as already told.
+pub(crate) const MARKER_BACKFILL: &str = marker_backfill!();
+
+/// The SQLite migration step.
+pub(crate) const SQLITE_MIGRATION: &str = concat!(
+    "ALTER TABLE watch_state ADD COLUMN signal_phase INTEGER NOT NULL DEFAULT 0 CHECK (signal_phase IN (0, 1, 2));\n",
+    "ALTER TABLE watch_state ADD COLUMN signal_watched INTEGER NOT NULL DEFAULT 0 CHECK (signal_watched IN (0, 1));\n",
+    "ALTER TABLE watch_state ADD COLUMN signal_source TEXT CHECK (signal_source IS NULL OR signal_source IN ('playback', 'mark', 'absorb'));\n",
+    "ALTER TABLE watched_outbox ADD COLUMN event TEXT NOT NULL DEFAULT 'watched';\n",
+    "ALTER TABLE watched_outbox ADD COLUMN user_ref INTEGER;\n",
+    "ALTER TABLE watched_outbox ADD COLUMN show_ref INTEGER;\n",
+    "ALTER TABLE watched_outbox ADD COLUMN seq INTEGER;\n",
+    "ALTER TABLE watched_outbox ADD COLUMN plan_show INTEGER NOT NULL DEFAULT 0 CHECK (plan_show IN (0, 1));\n",
+    marker_backfill!(),
+    ";\n",
+    counter_table!(),
+    ";\n",
+    head_index!(),
+    ";\n",
+    seq_index!(),
+    ";\n",
+    done_index!(),
+    ";\n",
+    insert_trigger!(),
+    ";\n",
+    update_trigger!(),
+    ";\n",
+    user_delete_trigger!(),
+    ";\n",
+    purge_trigger!(),
+    ";\n",
+    marker_table!(),
+    ";\n",
+    marker_set!(),
+    ";\n",
+);
+
+/// The claim's head-of-line rule, for an outbox row aliased `o`: no earlier
+/// row for the same `(user_ref, show_ref)` is still pending, whether it is
+/// waiting out a backoff or claimed by a worker right now. Rows without a key
+/// (written before signals had one) are not ordered, as before.
+macro_rules! head_of_line {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM watched_outbox e \
+         WHERE e.user_ref = o.user_ref AND e.show_ref = o.show_ref \
+         AND e.status = 'pending' AND e.id < o.id)"
+    };
+}
+
+/// The replicated claim, on both backends. `$1` the claim deadline, `$2` now,
+/// `$3` the batch size.
+pub(crate) const CLAIM_SQL: &str = concat!(
+    "UPDATE watched_outbox SET claim_until = $1 \
+     WHERE id IN (SELECT o.id FROM watched_outbox o \
+       WHERE o.status = 'pending' AND o.next_at <= $2 AND o.claim_until <= $2 AND ",
+    head_of_line!(),
+    " ORDER BY o.next_at, o.id LIMIT $3) \
+     RETURNING id, payload, attempts, last_error, status, next_at, claim_until, user_ref, plan_show, \
+     created_at"
+);
+
+/// The local hint, with the claim's own head-of-line rule: a row queued
+/// behind one that is backing off is not worth a Raft proposal. `$1` now.
+pub(crate) const HINT_SQL: &str = concat!(
+    "SELECT o.id AS id FROM watched_outbox o \
+     WHERE o.status = 'pending' AND o.next_at <= $1 AND o.claim_until <= $1 AND ",
+    head_of_line!(),
+    " LIMIT 1"
+);
+
+/// The SQL expression an import uses for a signal column. `signal_source` is
+/// never restored: it is the intent of one write, and a restored one would
+/// fire the trigger for a row nobody just wrote. A source older than
+/// [`SQLITE_INTRODUCED_SCHEMA`] has none of the columns, so its markers say
+/// that what each row holds was already told, as the migration does.
+pub(crate) fn import_projection(
+    table: &str,
+    column: &str,
+    schema_version: i64,
+    qualify: bool,
+) -> Option<&'static str> {
+    if (table, column) == ("watch_state", "signal_source") {
+        return Some("NULL");
+    }
+    if schema_version >= SQLITE_INTRODUCED_SCHEMA {
+        return None;
+    }
+    match (table, column) {
+        ("watch_state", "signal_watched") => {
+            Some(if qualify { "source.watched" } else { "watched" })
+        }
+        ("watch_state", "signal_phase") => Some(if qualify {
+            absorbed_phase!("source.")
+        } else {
+            absorbed_phase!("")
+        }),
+        ("watched_outbox", "event") => Some("'watched'"),
+        ("watched_outbox", "user_ref" | "show_ref" | "seq") => Some("NULL"),
+        ("watched_outbox", "plan_show") => Some("0"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn signal_sql_has_no_leader_only_values_and_no_bound_parameters() {
+        for sql in super::OBJECTS
+            .iter()
+            .map(|(_, _, sql)| *sql)
+            .chain([super::SQLITE_MIGRATION, super::MARKER_BACKFILL])
+        {
+            crate::store::replicated::ReplicatedSql::new(sql).expect("replayable on every voter");
+            assert!(!sql.contains('$') && !sql.contains('?'), "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_sqlite_migration_carries_every_column_and_object() {
+        for (_, _, column) in super::COLUMNS {
+            assert!(super::SQLITE_MIGRATION.contains(column), "{column}");
+        }
+        for (name, _, object) in super::OBJECTS {
+            assert!(super::SQLITE_MIGRATION.contains(object), "{object}");
+            assert!(super::SHAPE_SQL.contains(&format!("'{name}'")), "{name}");
+        }
+    }
+
+    fn installed(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+        conn.prepare(super::SHAPE_SQL)
+            .expect("shape read")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("shape rows")
+            .collect::<Result<_, _>>()
+            .expect("shape")
+    }
+
+    /// One install transaction: the guard, then the plan.
+    fn apply(conn: &rusqlite::Connection, plan: &[String]) -> rusqlite::Result<()> {
+        let mut batch = String::from("BEGIN;\n");
+        for statement in super::INSTALL_GUARD
+            .iter()
+            .copied()
+            .chain(plan.iter().map(String::as_str))
+        {
+            batch.push_str(statement);
+            batch.push_str(";\n");
+        }
+        batch.push_str("COMMIT;");
+        conn.execute_batch(&batch).inspect_err(|_| {
+            let _ = conn.execute_batch("ROLLBACK;");
+        })
+    }
+
+    fn update_body(conn: &rusqlite::Connection) -> String {
+        conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'watch_signal_update'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("update trigger")
+    }
+
+    /// Two nodes read version 0 at startup; the newer one commits first. The
+    /// older one's plan, chosen at version 0, is refused whole: the newer
+    /// bodies and marker stay.
+    #[test]
+    fn a_plan_chosen_before_a_newer_install_is_refused_whole() {
+        let conn = rusqlite::Connection::open_in_memory().expect("catalogue");
+        crate::store::sqlite::SqliteStore::migrate(&conn).expect("current schema");
+        conn.execute_batch("UPDATE watch_signal_schema SET version = 0;")
+            .expect("older set");
+        let stale = super::object_plan(&installed(&conn), version(&conn))
+            .expect("plan")
+            .expect("older sets are replaced");
+
+        conn.execute_batch(&format!(
+            "DROP TRIGGER watch_signal_update;
+             CREATE TRIGGER watch_signal_update AFTER UPDATE OF signal_source ON watch_state
+             WHEN NEW.signal_source IS NOT NULL BEGIN SELECT 2; END;
+             DROP INDEX watched_outbox_done;
+             UPDATE watch_signal_schema SET version = {};",
+            super::OBJECT_SET_VERSION + 1
+        ))
+        .expect("the newer node commits first");
+        let newer = update_body(&conn);
+
+        let refused = apply(&conn, &stale).expect_err("a newer set was installed");
+        assert!(refused.to_string().contains("CHECK"), "{refused}");
+        assert_eq!(update_body(&conn), newer, "the newer body was replaced");
+        assert_eq!(version(&conn), super::OBJECT_SET_VERSION + 1);
+        assert!(
+            !installed(&conn)
+                .iter()
+                .any(|(name, _)| name == "watched_outbox_done"),
+            "part of the refused plan was applied"
+        );
+
+        // The marker never goes down, even without the guard.
+        conn.execute_batch(marker_set!()).expect("upsert");
+        assert_eq!(version(&conn), super::OBJECT_SET_VERSION + 1);
+    }
+
+    fn version(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row(super::VERSION_SQL, [], |row| row.get(0))
+            .expect("object-set version")
+    }
+
+    /// The current migration's own text is recognised as current. A newer
+    /// installed set is left alone by this (older) binary, whatever its
+    /// bodies say. An older set has a stale body replaced and a missing
+    /// object created, and its marker raised.
+    #[test]
+    fn only_an_older_object_set_is_replaced() {
+        let conn = rusqlite::Connection::open_in_memory().expect("catalogue");
+        crate::store::sqlite::SqliteStore::migrate(&conn).expect("current schema");
+        assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
+        assert_eq!(
+            super::object_plan(&installed(&conn), version(&conn)).expect("plan"),
+            Some(vec![]),
+            "the migrated objects are the current ones"
+        );
+
+        let other_body = "DROP TRIGGER watch_signal_update;
+             CREATE TRIGGER watch_signal_update AFTER UPDATE OF signal_source ON watch_state
+             WHEN NEW.signal_source IS NOT NULL BEGIN SELECT 1; END;";
+        // A newer release's set: an older binary restarting changes nothing.
+        conn.execute_batch(other_body).expect("newer body");
+        conn.execute_batch(&format!(
+            "UPDATE watch_signal_schema SET version = {}",
+            super::OBJECT_SET_VERSION + 1
+        ))
+        .expect("newer set");
+        assert_eq!(
+            super::object_plan(&installed(&conn), version(&conn)).expect("newer plan"),
+            None,
+            "an older binary reinstalled its bodies over a newer set"
+        );
+
+        // An older release's set: this binary replaces it.
+        conn.execute_batch(
+            "DROP INDEX watched_outbox_done; UPDATE watch_signal_schema SET version = 0;",
+        )
+        .expect("older set");
+        let plan = super::object_plan(&installed(&conn), version(&conn))
+            .expect("upgrade plan")
+            .expect("older sets are replaced");
+        assert_eq!(
+            plan,
+            vec![
+                super::OBJECTS[3].2.to_owned(),
+                "DROP TRIGGER watch_signal_update".to_owned(),
+                super::OBJECTS[5].2.to_owned(),
+                marker_set!().to_owned(),
+            ]
+        );
+        apply(&conn, &plan).expect("apply upgrade");
+        assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
+        assert_eq!(
+            super::object_plan(&installed(&conn), version(&conn)).expect("settled"),
+            Some(vec![])
+        );
+        let body: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'watch_signal_update'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("replaced trigger");
+        assert!(body.contains("watched_outbox"), "{body}");
+
+        // A tree with no marker at all (a fresh replicated install) gets the
+        // whole set and the marker.
+        conn.execute_batch("DROP TABLE watch_signal_schema;")
+            .expect("no marker");
+        let fresh = super::object_plan(&installed(&conn), 0)
+            .expect("fresh plan")
+            .expect("unversioned sets are replaced");
+        assert_eq!(fresh, vec![marker_set!().to_owned()]);
+        apply(&conn, &fresh).expect("guard creates the marker");
+        assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
+
+        conn.execute_batch("DROP TABLE watched_seq; CREATE TABLE watched_seq (x INTEGER);")
+            .expect("foreign counter");
+        assert!(super::object_plan(&installed(&conn), 0).is_err());
+    }
+
+    #[test]
+    fn the_object_set_version_literal_matches_the_constant() {
+        assert_eq!(
+            object_set_version!().parse::<i64>().expect("literal"),
+            super::OBJECT_SET_VERSION
+        );
+    }
+}

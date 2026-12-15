@@ -14,18 +14,24 @@
 //! copies it into an application with no other reason to hold it — so
 //! nothing is enqueued unless an admin turned `monarr.watched_sync` on, and
 //! the settings page says in as many words what it sends.
+//!
+//! **Decided in the watch write.** The events themselves (`started`,
+//! `watched` with its `source`, `unwatched`, each with `issuer`, `user_id`,
+//! `at` and `seq`) are written to the outbox by the same statement that
+//! writes the progress or the mark, on both backends
+//! (`plurx_core::store::watch_signal`). This module only delivers them, in
+//! order per user and show, and adds a user's wire id at delivery when none
+//! had been allocated when the event was written.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use plurx_core::cluster::coordination::{ClusterJobAuthority, StoreCoordinator};
-use plurx_core::domain::ItemKind;
 use plurx_core::store::watched_drain::{TickOutcome, WatchedDrain, BASE_TICK};
-use plurx_core::store::{keys, OutboxEntry, Store};
+use plurx_core::store::{JellyfinEntityKind, OutboxEntry, Store};
 use plurxd_base::job_lease::{self, acquire_cluster_job_with_policy, ActiveJobLease};
 use plurxd_playback::playback_control::unix_ms;
-use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 /// The drain's cluster-wide singleton lease (K-03 M2). One node drains a
@@ -44,35 +50,71 @@ const BACKOFF: [Duration; 3] = [
     Duration::from_secs(120),
 ];
 
+/// A row about a show with an open binge plan keeps retrying a transport
+/// error or a 5xx at the last step of [`BACKOFF`] for as long as it takes:
+/// Curator offloads on what these rows say, so giving up on one would leave
+/// it acting on a stale picture (docs/features/PIPELINE-CONTRACT-BINGE.md).
+/// A 4xx is still terminal.
+fn retry_delay(attempts: i64) -> Duration {
+    let step = usize::try_from(attempts.max(1) - 1).unwrap_or(usize::MAX);
+    BACKOFF[step.min(BACKOFF.len() - 1)]
+}
+
+/// The most a `Retry-After` from Curator can push a retry out.
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(600);
+
+/// How long a normal row may keep meeting busy answers (408/429) once its
+/// attempts are spent, counted from when it was queued. A binge-plan row
+/// keeps trying.
+const BUSY_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// When to try a retryable failure again: the backoff step, or Curator's
+/// `Retry-After` when it asked for longer, capped at [`RETRY_AFTER_CAP`].
+fn retry_wait(attempts: i64, retry_after: Option<Duration>) -> Duration {
+    retry_delay(attempts).max(retry_after.unwrap_or_default().min(RETRY_AFTER_CAP))
+}
+
+/// Why a delivery did not land.
+#[derive(Debug)]
+struct Failure {
+    message: String,
+    /// Trying again cannot help.
+    permanent: bool,
+    /// Curator's `Retry-After`, in seconds, on a 408 or 429.
+    retry_after: Option<Duration>,
+    /// A 408 or 429: Curator is up and asked for time. It does not count
+    /// toward the attempt limit.
+    busy: bool,
+}
+
+impl Failure {
+    fn new(message: impl Into<String>, permanent: bool) -> Self {
+        Self {
+            message: message.into(),
+            permanent,
+            retry_after: None,
+            busy: false,
+        }
+    }
+}
+
+/// `Retry-After` as delay-seconds. The HTTP-date form is not honoured: the
+/// backoff applies instead.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
 /// How many to drain per tick. A backlog clears over several passes rather
 /// than opening fifty connections to a Curator that has just come back up and
 /// is, by definition, least able to take them.
 const BATCH: i64 = 20;
-
-/// What Curator receives. Field names are the contract (master plan §11.1).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct WatchedEvent {
-    /// Always `"watched"` today; present so Curator's webhook can grow other
-    /// events without a second route.
-    pub event: String,
-    /// `movie` | `episode`.
-    pub kind: String,
-    /// For an episode this is the SHOW's id — an episode's own id is not
-    /// what identifies the series it belongs to.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tmdb: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub imdb: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub season: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub episode: Option<i32>,
-    /// Unix seconds.
-    pub watched_at: i64,
-    /// Who watched it. Per the §11.1 decision; the reason this whole feature
-    /// is opt-in.
-    pub user: String,
-}
 
 /// How the drain holds its singleton lease. Production uses the ordinary
 /// cluster-job TTL and heartbeat; tests shorten them to exercise failover.
@@ -164,111 +206,13 @@ impl WatchedNotifier {
         self.settings.notify_one();
     }
 
-    /// Queue a watched notification for one item, if the feature is on.
-    ///
-    /// Deliberately swallowing its own errors: this is called from the
-    /// playback path, and a Curator that is unreachable — or a settings read
-    /// that failed — must never make marking something watched fail. The
-    /// worst outcome here is a notification that does not happen.
-    pub async fn on_watched(self: &Arc<Self>, user_id: i64, item_id: i64) {
-        let me = Arc::clone(self);
-        tokio::spawn(async move {
-            if let Err(e) = me.enqueue(user_id, item_id).await {
-                tracing::warn!(
-                    target: "plurxd::integrate",
-                    item = item_id, error = %e,
-                    "could not queue a watched notification"
-                );
-            }
-        });
-    }
-
-    async fn enqueue(&self, user_id: i64, item_id: i64) -> Result<(), String> {
-        if !self.enabled().await {
-            return Ok(());
-        }
-        let Some(event) = self.build(user_id, item_id).await? else {
-            return Ok(());
-        };
-        let payload = serde_json::to_string(&event).map_err(|e| e.to_string())?;
-        self.store
-            .enqueue_watched(&payload)
-            .await
-            .map_err(|e| e.to_string())?;
+    /// A watch write on this node may have queued a signal: claim on the
+    /// next pass instead of waiting for the local hint. The row itself was
+    /// written by the store in the same statement as the watch write; this
+    /// only makes its delivery prompt, so a missed call costs at most the
+    /// drain's idle tick.
+    pub fn wake(&self) {
         self.wake.notify_one();
-        tracing::info!(
-            target: "plurxd::integrate",
-            item = item_id, kind = %event.kind, user = %event.user,
-            "queued a watched notification for monarr"
-        );
-        Ok(())
-    }
-
-    async fn enabled(&self) -> bool {
-        let on = self
-            .store
-            .get_setting(keys::MONARR_WATCHED_SYNC)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        on == "1"
-    }
-
-    /// Assemble the event, or `None` when there is nothing Curator could act
-    /// on.
-    ///
-    /// An item with no TMDB id is skipped rather than sent: Curator matches on
-    /// ids, and a title alone would make it guess — which is the mistake this
-    /// whole integration exists to stop, just pointed the other way.
-    async fn build(&self, user_id: i64, item_id: i64) -> Result<Option<WatchedEvent>, String> {
-        let store = self.store.as_ref();
-        let Some(item) = store.get_item(item_id).await.map_err(|e| e.to_string())? else {
-            return Ok(None);
-        };
-        let Some(user) = store.get_user(user_id).await.map_err(|e| e.to_string())? else {
-            return Ok(None);
-        };
-
-        let (kind, tmdb, imdb, season, episode) = match item.kind {
-            ItemKind::Movie => ("movie", item.tmdb_id, item.imdb_id.clone(), None, None),
-            ItemKind::Episode => {
-                // Walk to the show: the ids that identify a series live on
-                // the show row, never on the episode.
-                let show = show_of(store, &item).await.map_err(|e| e.to_string())?;
-                let (tmdb, imdb) = match show {
-                    Some(s) => (s.tmdb_id, s.imdb_id.clone()),
-                    None => (None, None),
-                };
-                (
-                    "episode",
-                    tmdb,
-                    imdb,
-                    item.season_number,
-                    item.episode_number,
-                )
-            }
-            // Shows, seasons, folders, photos: nothing Curator tracks.
-            _ => return Ok(None),
-        };
-        if tmdb.is_none() && imdb.is_none() {
-            tracing::debug!(
-                target: "plurxd::integrate",
-                item = item_id,
-                "not notifying: the item has no ids, and Curator matches on ids"
-            );
-            return Ok(None);
-        }
-        Ok(Some(WatchedEvent {
-            event: "watched".to_owned(),
-            kind: kind.to_owned(),
-            tmdb,
-            imdb,
-            season,
-            episode,
-            watched_at: now(),
-            user: user.username,
-        }))
     }
 
     /// Drain the replicated watched outbox (K-03 M1–M2).
@@ -389,7 +333,10 @@ impl WatchedNotifier {
         let due = self.store.due_watched(BATCH).await.expect("claim due rows");
         let (url, key) = self
             .store
-            .get_setting_pair(keys::MONARR_URL, keys::MONARR_API_KEY)
+            .get_setting_pair(
+                plurx_core::store::keys::MONARR_URL,
+                plurx_core::store::keys::MONARR_API_KEY,
+            )
             .await
             .expect("curator settings");
         let (url, key) = (url.unwrap_or_default(), key.unwrap_or_default());
@@ -403,22 +350,47 @@ impl WatchedNotifier {
             // Unpaired while rows are waiting. Permanent: nothing about
             // trying again fixes a URL that was never set, and leaving rows
             // pending forever would make the outbox look busy.
-            Some(("monarr is not configured".to_owned(), true))
+            Some(Failure::new("monarr is not configured", true))
         } else {
-            match post(url, key, &entry.payload).await {
-                Ok(()) => None,
-                Err((msg, permanent)) => Some((msg, permanent)),
+            match self.consented().await {
+                // A store read that failed is worth another try.
+                Err(msg) => Some(Failure::new(msg, false)),
+                // An admin turned "Send watch state to Curator" off after
+                // this row was queued. The consent covered sending, not just
+                // queueing, so the row is not sent.
+                Ok(false) => Some(Failure::new(
+                    "not sent: \"Send watch state to Curator\" was turned off",
+                    true,
+                )),
+                Ok(true) => match self.with_identity(&entry).await {
+                    // A store read that failed is worth another try, never
+                    // a reason to fail the row.
+                    Err(msg) => Some(Failure::new(msg, false)),
+                    // Curator answers a `seq` it has already applied with
+                    // `200 {"matched":true,"applied":false}`: delivered.
+                    Ok(payload) => post(url, key, &payload).await.err(),
+                },
             }
         };
 
         entry.attempts += 1;
+        let exhausted = !entry.plan_show && entry.attempts as usize > BACKOFF.len();
+        // Busy answers do not spend attempts, but a normal row does not wait
+        // on them for more than a day.
+        let busy_too_long =
+            exhausted && now().saturating_sub(entry.created_at) >= BUSY_LIMIT.as_secs() as i64;
         match err {
             None => {
                 entry.status = "ok".to_owned();
                 entry.last_error.clear();
                 entry.next_at = 0;
             }
-            Some((msg, permanent)) if permanent || entry.attempts as usize > BACKOFF.len() => {
+            Some(Failure {
+                message: msg,
+                permanent,
+                busy,
+                ..
+            }) if permanent || (exhausted && (!busy || busy_too_long)) => {
                 entry.status = "failed".to_owned();
                 entry.last_error = msg.clone();
                 entry.next_at = 0;
@@ -428,15 +400,60 @@ impl WatchedNotifier {
                     "giving up on a watched notification"
                 );
             }
-            Some((msg, _)) => {
+            Some(Failure {
+                message: msg,
+                retry_after,
+                ..
+            }) => {
                 entry.status = "pending".to_owned();
                 entry.last_error = msg;
-                entry.next_at = now() + BACKOFF[entry.attempts as usize - 1].as_secs() as i64;
+                entry.next_at = now() + retry_wait(entry.attempts, retry_after).as_secs() as i64;
             }
         }
         if let Err(e) = self.store.settle_watched(&entry).await {
             tracing::warn!(target: "plurxd::integrate", error = %e, "recording a delivery outcome");
         }
+    }
+
+    /// Whether "Send watch state to Curator" is still on, read at delivery.
+    async fn consented(&self) -> Result<bool, String> {
+        self.store
+            .get_setting(plurx_core::store::keys::MONARR_WATCHED_SYNC)
+            .await
+            .map(|value| value.as_deref() == Some("1"))
+            .map_err(|e| format!("reading the watch-state consent: {e}"))
+    }
+
+    /// The body to send: as written, plus the user's wire id when the row
+    /// names a user and the body has none yet. The id is permanent once
+    /// allocated, so adding it here says the same as writing it at enqueue
+    /// would have; allocation is a random id, which replicated SQL cannot
+    /// make. A user deleted since is sent without one, as an old cinema's
+    /// event would be.
+    async fn with_identity(&self, entry: &OutboxEntry) -> Result<String, String> {
+        let Some(user_ref) = entry.user_ref else {
+            return Ok(entry.payload.clone());
+        };
+        let Ok(serde_json::Value::Object(mut body)) =
+            serde_json::from_str::<serde_json::Value>(&entry.payload)
+        else {
+            return Ok(entry.payload.clone());
+        };
+        if body.contains_key("user_id") {
+            return Ok(entry.payload.clone());
+        }
+        let wire = self
+            .store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[user_ref])
+            .await
+            .map_err(|e| format!("reading the user's wire id: {e}"))?;
+        if let Some(wire) = wire.into_iter().next() {
+            body.insert(
+                "user_id".to_owned(),
+                serde_json::Value::String(wire.wire_id),
+            );
+        }
+        serde_json::to_string(&body).map_err(|e| e.to_string())
     }
 }
 
@@ -523,14 +540,14 @@ fn is_scheme(s: &str) -> bool {
 
 /// POST one event. `Err((message, permanent))` — permanent means retrying
 /// cannot help, so the queue should stop rather than spend its schedule.
-async fn post(url: &str, key: &str, payload: &str) -> Result<(), (String, bool)> {
+async fn post(url: &str, key: &str, payload: &str) -> Result<(), Failure> {
     let url = normalize_monarr_url(url);
     let target = format!("{url}/api/v1/webhooks/plurx");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .user_agent(concat!("plurx/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| (e.to_string(), true))?;
+        .map_err(|e| Failure::new(e.to_string(), true))?;
     let resp = client
         .post(&target)
         .header("X-Api-Key", key)
@@ -545,7 +562,7 @@ async fn post(url: &str, key: &str, payload: &str) -> Result<(), (String, bool)>
                 deepest = next.to_string();
                 cause = next;
             }
-            (format!("cannot reach Curator at {url}: {deepest}"), false)
+            Failure::new(format!("cannot reach Curator at {url}: {deepest}"), false)
         })?;
     let status = resp.status();
     if status.is_success() {
@@ -553,29 +570,19 @@ async fn post(url: &str, key: &str, payload: &str) -> Result<(), (String, bool)>
     }
     // 401/403 is a key that will not grow rights; 404 is a Curator too old to
     // have the route; 400/422 is a payload it will reject just as firmly the
-    // fourth time. 5xx is Curator having a moment.
-    let permanent = status.is_client_error();
-    Err((format!("monarr returned {status}"), permanent))
-}
-
-async fn show_of(
-    store: &dyn Store,
-    episode: &plurx_core::domain::Item,
-) -> Result<Option<plurx_core::domain::Item>, plurx_core::error::StoreError> {
-    let mut current = episode.clone();
-    for _ in 0..4 {
-        let Some(parent) = current.parent_id else {
-            break;
-        };
-        match store.get_item(parent).await? {
-            Some(p) => current = p,
-            None => break,
-        }
-        if current.kind == ItemKind::Show {
-            return Ok(Some(current));
-        }
-    }
-    Ok(None)
+    // fourth time. 5xx is Curator having a moment, and so are 408 (it timed
+    // the request out) and 429 (it asked us to slow down, perhaps saying for
+    // how long).
+    let busy = matches!(
+        status,
+        reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+    );
+    Err(Failure {
+        message: format!("monarr returned {status}"),
+        permanent: status.is_client_error() && !busy,
+        retry_after: busy.then(|| retry_after(resp.headers())).flatten(),
+        busy,
+    })
 }
 
 fn now() -> i64 {
@@ -590,7 +597,8 @@ mod tests {
     use super::*;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::post as post_route;
-    use plurx_core::domain::{LibraryKind, MetadataPatch, NewItem, NewLibrary};
+    use plurx_core::domain::{ItemKind, LibraryKind, MetadataPatch, NewItem, NewLibrary};
+    use plurx_core::store::keys;
     use plurx_core::store::SqliteStore;
     use tokio::sync::Mutex;
 
@@ -679,143 +687,381 @@ mod tests {
         (store, notifier, user.id, movie)
     }
 
-    #[tokio::test]
-    async fn events_use_movie_ids_and_the_parent_shows_episode_ids() {
-        let (store, notifier, user_id, movie) = seeded_notifier().await;
-
-        assert!(notifier
-            .build(user_id, i64::MAX)
-            .await
-            .expect("missing item")
-            .is_none());
-        assert!(notifier
-            .build(i64::MAX, movie)
-            .await
-            .expect("missing user")
-            .is_none());
-
-        let movie_event = notifier
-            .build(user_id, movie)
-            .await
-            .expect("movie event")
-            .expect("identified movie");
-        assert_eq!(movie_event.kind, "movie");
-        assert_eq!(movie_event.imdb.as_deref(), Some("tt0113277"));
-        assert_eq!(movie_event.tmdb, None);
-        assert_eq!(movie_event.user, "viewer");
-        assert!(movie_event.watched_at > 0);
-
-        let library = store
-            .create_library(&NewLibrary {
-                name: "Shows".into(),
-                kind: LibraryKind::Shows,
-                paths: vec![],
-                anime: false,
-            })
-            .await
-            .expect("shows library");
-        let show = store
-            .insert_item(&NewItem {
-                library_id: library.id,
-                kind: ItemKind::Show,
-                parent_id: None,
-                title: "Severance".into(),
-                year: Some(2022),
-                season_number: None,
-                episode_number: None,
-            })
-            .await
-            .expect("show");
-        store
-            .apply_metadata(
-                show,
-                &MetadataPatch {
-                    tmdb_id: Some(95_457),
-                    imdb_id: Some("tt11280740".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("show ids");
-        let season = store
-            .insert_item(&NewItem {
-                library_id: library.id,
-                kind: ItemKind::Season,
-                parent_id: Some(show),
-                title: "Season 1".into(),
-                year: None,
-                season_number: Some(1),
-                episode_number: None,
-            })
-            .await
-            .expect("season");
-        let episode = store
-            .insert_item(&NewItem {
-                library_id: library.id,
-                kind: ItemKind::Episode,
-                parent_id: Some(season),
-                title: "Good News About Hell".into(),
-                year: None,
-                season_number: Some(1),
-                episode_number: Some(1),
-            })
-            .await
-            .expect("episode");
-
-        let event = notifier
-            .build(user_id, episode)
-            .await
-            .expect("episode event")
-            .expect("identified episode");
-        assert_eq!(
-            event,
-            WatchedEvent {
-                event: "watched".into(),
-                kind: "episode".into(),
-                tmdb: Some(95_457),
-                imdb: Some("tt11280740".into()),
-                season: Some(1),
-                episode: Some(1),
-                watched_at: event.watched_at,
-                user: "viewer".into(),
-            }
-        );
-        assert!(
-            notifier
-                .build(user_id, show)
-                .await
-                .expect("show is not a notification")
-                .is_none(),
-            "container rows are never sent to monarr"
-        );
-    }
-
-    #[tokio::test]
-    async fn enqueue_is_opt_in_and_serializes_an_actionable_event() {
-        let (store, notifier, user_id, movie) = seeded_notifier().await;
-        notifier
-            .enqueue(user_id, movie)
-            .await
-            .expect("disabled no-op");
-        assert_eq!(
-            store.watched_outbox_counts().await.expect("counts"),
-            (0, 0, 0)
-        );
-
+    /// "Send watch state to Curator" on, as delivery re-checks it.
+    async fn consent(store: &Arc<dyn Store>) {
         store
             .put_setting(keys::MONARR_WATCHED_SYNC, "1")
             .await
-            .expect("enable watched sync");
-        notifier.enqueue(user_id, movie).await.expect("enqueue");
-        let due = store.due_watched(1).await.expect("due row");
-        let event: WatchedEvent = serde_json::from_str(&due[0].payload).expect("event json");
-        assert_eq!(event.event, "watched");
-        assert_eq!(event.imdb.as_deref(), Some("tt0113277"));
+            .expect("consent");
+    }
+
+    /// A webhook fake that answers every call with `status` and `body`.
+    async fn serve_answer(
+        status: StatusCode,
+        body: &'static str,
+        received: Arc<Mutex<Vec<String>>>,
+    ) -> String {
+        let app = axum::Router::new().route(
+            "/api/v1/webhooks/plurx",
+            post_route(move |sent: String| {
+                let received = Arc::clone(&received);
+                async move {
+                    received.lock().await.push(sent);
+                    (status, body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind webhook fake");
+        let addr = listener.local_addr().expect("webhook address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// The store writes the event in the mark itself; delivery sends it with
+    /// the identity fields, adding the user's wire id the first time it is
+    /// needed, and treats Curator's stale-`seq` answer as delivered.
+    #[tokio::test]
+    async fn a_store_written_signal_is_delivered_with_the_users_wire_id() {
+        let (store, notifier, user_id, movie) = seeded_notifier().await;
+        store
+            .set_watched_tree(user_id, movie, true)
+            .await
+            .expect("mark without consent");
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (0, 0, 0),
+            "nothing leaves plurx unless an admin turned it on"
+        );
+        store
+            .put_setting(keys::MONARR_WATCHED_SYNC, "1")
+            .await
+            .expect("consent");
+        store
+            .set_watched_tree(user_id, movie, false)
+            .await
+            .expect("unmark");
+        store
+            .set_watched_tree(user_id, movie, true)
+            .await
+            .expect("mark");
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let base = serve_answer(
+            StatusCode::OK,
+            r#"{"matched":true,"applied":false}"#,
+            Arc::clone(&received),
+        )
+        .await;
+        store
+            .put_setting(keys::MONARR_URL, &base)
+            .await
+            .expect("url");
+        store
+            .put_setting(keys::MONARR_API_KEY, "secret")
+            .await
+            .expect("key");
+        // Head-of-line: the mark waits until the unmark before it is settled.
+        notifier.deliver_due().await;
+        notifier.deliver_due().await;
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("delivered"),
+            (0, 2, 0),
+            "a stale-seq answer is a delivery, not a failure"
+        );
+        let wire = store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[user_id])
+            .await
+            .expect("wire id")
+            .pop()
+            .expect("allocated at delivery")
+            .wire_id;
+        let issuer = store.instance_id().await.expect("issuer");
+        let sent = received
+            .lock()
+            .await
+            .iter()
+            .map(|body| serde_json::from_str::<serde_json::Value>(body).expect("json body"))
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["event"], "unwatched");
+        assert_eq!(sent[1]["event"], "watched");
+        assert_eq!(sent[1]["source"], "mark");
+        assert_eq!(sent[1]["kind"], "movie");
+        assert_eq!(sent[1]["imdb"], "tt0113277");
+        assert_eq!(sent[1]["user"], "viewer");
+        for body in &sent {
+            assert_eq!(body["user_id"], wire.as_str(), "{body}");
+            assert_eq!(body["issuer"], issuer.as_str(), "{body}");
+        }
+        assert!(sent[0]["seq"].as_i64() < sent[1]["seq"].as_i64());
+    }
+
+    /// The plan-show rule (phase 1 builds it; phase 2 sets the column): a
+    /// transport error or a 5xx is retried at the capped backoff however many
+    /// attempts it has taken, and a 4xx is still terminal.
+    #[tokio::test]
+    async fn plan_show_rows_retry_transport_errors_and_5xx_forever_but_4xx_is_terminal() {
+        assert_eq!(retry_delay(1), Duration::from_secs(5));
+        assert_eq!(retry_delay(3), Duration::from_secs(120));
+        assert_eq!(retry_delay(400), Duration::from_secs(120));
+
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        consent(&store).await;
+        let notifier = WatchedNotifier::new(Arc::clone(&store));
+        let claim = |store: Arc<dyn Store>| async move {
+            let mut entry = store
+                .due_watched(1)
+                .await
+                .expect("claim")
+                .pop()
+                .expect("row");
+            entry.plan_show = true;
+            entry.attempts = 40;
+            entry
+        };
+        let unavailable = serve_answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "",
+            Arc::new(Mutex::new(vec![])),
+        )
+        .await;
+        store.enqueue_watched("{}").await.expect("enqueue 5xx");
+        let before = now();
+        notifier
+            .attempt(claim(Arc::clone(&store)).await, &unavailable, "key")
+            .await;
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("5xx counts"),
+            (1, 0, 0),
+            "a plan-show row is never failed for a 5xx"
+        );
+        assert!(
+            store.due_watched(1).await.expect("backing off").is_empty(),
+            "the retry waits out the capped backoff"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve refused address");
+        let refused = format!("http://{}", listener.local_addr().expect("refused address"));
+        drop(listener);
+        let retry_store: Arc<dyn Store> =
+            Arc::new(SqliteStore::open_in_memory().expect("retry store"));
+        consent(&retry_store).await;
+        let retry_notifier = WatchedNotifier::new(Arc::clone(&retry_store));
+        retry_store
+            .enqueue_watched("{}")
+            .await
+            .expect("enqueue transport");
+        retry_notifier
+            .attempt(claim(Arc::clone(&retry_store)).await, &refused, "key")
+            .await;
+        assert_eq!(
+            retry_store
+                .watched_outbox_counts()
+                .await
+                .expect("transport counts"),
+            (1, 0, 0),
+            "a plan-show row is never failed for a transport error"
+        );
+
+        let rejected = serve_answer(StatusCode::FORBIDDEN, "", Arc::new(Mutex::new(vec![]))).await;
+        let terminal_store: Arc<dyn Store> =
+            Arc::new(SqliteStore::open_in_memory().expect("terminal store"));
+        consent(&terminal_store).await;
+        let terminal_notifier = WatchedNotifier::new(Arc::clone(&terminal_store));
+        terminal_store
+            .enqueue_watched("{}")
+            .await
+            .expect("enqueue 4xx");
+        let mut entry = claim(Arc::clone(&terminal_store)).await;
+        entry.attempts = 0;
+        terminal_notifier.attempt(entry, &rejected, "key").await;
+        assert_eq!(
+            terminal_store
+                .watched_outbox_counts()
+                .await
+                .expect("4xx counts"),
+            (0, 0, 1),
+            "a 4xx stays terminal for a plan show"
+        );
+        assert!(now() - before < 120, "the test outran its own backoff");
+    }
+
+    /// A webhook fake that answers every call with `status` and a
+    /// `Retry-After` of `seconds`.
+    async fn serve_retry_after(status: StatusCode, seconds: &'static str) -> String {
+        let app = axum::Router::new().route(
+            "/api/v1/webhooks/plurx",
+            post_route(move || async move { (status, [("retry-after", seconds)], "") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind webhook fake");
+        let addr = listener.local_addr().expect("webhook address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// 408 and 429 are Curator asking for time, not refusing the event: the
+    /// row retries, after the `Retry-After` it gave (capped), while the other
+    /// client errors stay terminal.
+    #[tokio::test]
+    async fn busy_answers_retry_after_their_retry_after_and_other_4xx_are_terminal() {
+        assert_eq!(retry_wait(1, None), Duration::from_secs(5));
+        assert_eq!(
+            retry_wait(1, Some(Duration::from_secs(90))),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            retry_wait(1, Some(Duration::from_secs(86_400))),
+            RETRY_AFTER_CAP
+        );
+        assert_eq!(
+            retry_wait(3, Some(Duration::from_secs(1))),
+            Duration::from_secs(120),
+            "a short Retry-After never undercuts the backoff"
+        );
+
+        for (status, seconds) in [
+            (StatusCode::TOO_MANY_REQUESTS, "90"),
+            (StatusCode::REQUEST_TIMEOUT, "soon"),
+        ] {
+            let failure = post(&serve_retry_after(status, seconds).await, "key", "{}")
+                .await
+                .expect_err("busy");
+            assert!(!failure.permanent, "{status} is retried");
+            assert_eq!(
+                failure.retry_after,
+                seconds.parse().ok().map(Duration::from_secs),
+                "{status}"
+            );
+
+            let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+            consent(&store).await;
+            let notifier = WatchedNotifier::new(Arc::clone(&store));
+            store.enqueue_watched("{}").await.expect("enqueue");
+            let mut entry = store
+                .due_watched(1)
+                .await
+                .expect("claim")
+                .pop()
+                .expect("row");
+            // Past the attempt limit: a busy answer does not count toward it.
+            entry.attempts = BACKOFF.len() as i64;
+            notifier
+                .attempt(entry, &serve_retry_after(status, seconds).await, "key")
+                .await;
+            assert_eq!(
+                store.watched_outbox_counts().await.expect("counts"),
+                (1, 0, 0),
+                "{status} leaves the row pending"
+            );
+            assert!(
+                store.due_watched(1).await.expect("backing off").is_empty(),
+                "{status}: the retry waits"
+            );
+        }
+
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            let failure = post(&serve_retry_after(status, "5").await, "key", "{}")
+                .await
+                .expect_err("refused");
+            assert!(failure.permanent, "{status} is terminal");
+            assert_eq!(failure.retry_after, None, "{status}");
+        }
+    }
+
+    /// Busy answers do not spend a normal row's attempts, but a day after it
+    /// was queued the next one fails it. A binge-plan row keeps waiting.
+    #[tokio::test]
+    async fn busy_answers_give_up_on_a_normal_row_after_a_day_but_not_on_a_plan_row() {
+        for (plan_show, age, failed) in [
+            (false, BUSY_LIMIT.as_secs() as i64 - 60, false),
+            (false, BUSY_LIMIT.as_secs() as i64, true),
+            (true, 30 * BUSY_LIMIT.as_secs() as i64, false),
+        ] {
+            let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+            consent(&store).await;
+            let notifier = WatchedNotifier::new(Arc::clone(&store));
+            store.enqueue_watched("{}").await.expect("enqueue");
+            let mut entry = store
+                .due_watched(1)
+                .await
+                .expect("claim")
+                .pop()
+                .expect("row");
+            entry.attempts = BACKOFF.len() as i64;
+            entry.plan_show = plan_show;
+            entry.created_at = now() - age;
+            notifier
+                .attempt(
+                    entry,
+                    &serve_retry_after(StatusCode::TOO_MANY_REQUESTS, "1").await,
+                    "key",
+                )
+                .await;
+            assert_eq!(
+                store.watched_outbox_counts().await.expect("counts"),
+                if failed { (0, 0, 1) } else { (1, 0, 0) },
+                "plan_show={plan_show}, queued {age}s ago"
+            );
+        }
+    }
+
+    /// The consent covers sending: a row queued while "Send watch state to
+    /// Curator" was on is not sent once it is turned off.
+    #[tokio::test]
+    async fn rows_queued_with_consent_are_not_sent_after_it_is_withdrawn() {
+        let (store, notifier, user_id, movie) = seeded_notifier().await;
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let base = serve_webhook(StatusCode::NO_CONTENT, Arc::clone(&received)).await;
+        store
+            .put_setting(keys::MONARR_URL, &base)
+            .await
+            .expect("url");
+        store
+            .put_setting(keys::MONARR_API_KEY, "secret")
+            .await
+            .expect("key");
+        consent(&store).await;
+        store
+            .set_watched_tree(user_id, movie, true)
+            .await
+            .expect("mark with consent");
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("queued"),
+            (1, 0, 0)
+        );
+        store
+            .put_setting(keys::MONARR_WATCHED_SYNC, "0")
+            .await
+            .expect("withdraw consent");
+        notifier.deliver_due().await;
+        assert!(received.lock().await.is_empty(), "the row was sent anyway");
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("withdrawn"),
+            (0, 0, 1),
+            "the row is failed, not left to send when consent returns"
+        );
     }
 
     #[tokio::test]
     async fn delivery_marks_success_and_client_faults_terminal() {
         let (store, notifier, _, _) = seeded_notifier().await;
+        consent(&store).await;
         let received = Arc::new(Mutex::new(Vec::new()));
         let base = serve_webhook(StatusCode::NO_CONTENT, Arc::clone(&received)).await;
         store
@@ -879,6 +1125,7 @@ mod tests {
 
         let retry_store: Arc<dyn Store> =
             Arc::new(SqliteStore::open_in_memory().expect("retry store"));
+        consent(&retry_store).await;
         let retry_notifier = WatchedNotifier::new(Arc::clone(&retry_store));
         let unavailable = serve_webhook(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -931,11 +1178,11 @@ mod tests {
             .expect("reserve refused address");
         let refused = format!("http://{}", listener.local_addr().expect("refused address"));
         drop(listener);
-        let (message, permanent) = post(&refused, "key", "{}")
+        let failure = post(&refused, "key", "{}")
             .await
             .expect_err("connect fails");
-        assert!(!permanent);
-        assert!(message.contains("cannot reach Curator"));
+        assert!(!failure.permanent);
+        assert!(failure.message.contains("cannot reach Curator"));
 
         let runner = tokio::spawn(Arc::clone(&retry_notifier).run(drain_authority(
             &retry_store,
@@ -1070,6 +1317,9 @@ mod tests {
                     status: "pending".to_owned(),
                     next_at: 0,
                     claim_until: 60,
+                    user_ref: None,
+                    plan_show: false,
+                    created_at: 0,
                 })
                 .collect())
         }
@@ -1298,7 +1548,11 @@ mod tests {
         assert!(notifier.outcome_count(TickOutcome::SkippedHint) > 0);
 
         let queued_at = std::time::Instant::now();
-        notifier.on_watched(user, movie).await;
+        store
+            .set_watched_tree(user, movie, true)
+            .await
+            .expect("mark queues a signal");
+        notifier.wake();
         let delivered = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if !received.lock().await.is_empty() {
@@ -1324,6 +1578,7 @@ mod tests {
     #[tokio::test]
     async fn watched_singleton_one_node_drains_and_the_other_takes_over_after_the_owner_dies() {
         let (store, notifier_a, _, _) = seeded_notifier().await;
+        consent(&store).await;
         let notifier_b = WatchedNotifier::new(Arc::clone(&store));
         let received = Arc::new(Mutex::new(Vec::new()));
         let base = serve_webhook(StatusCode::NO_CONTENT, Arc::clone(&received)).await;

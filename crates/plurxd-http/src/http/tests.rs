@@ -5640,7 +5640,8 @@ async fn watch_state_goes_nowhere_until_someone_turns_it_on() {
         "a redundant mark announced itself anyway"
     );
 
-    // A real un-watch → watch round trip does announce, exactly once.
+    // A real un-watch → watch round trip announces each step once, in order:
+    // the mark is held behind the unmark for the same user and title.
     for action in ["unscrobble", "scrobble"] {
         let (status, _) = call(
             &app,
@@ -5657,12 +5658,70 @@ async fn watch_state_goes_nowhere_until_someone_turns_it_on() {
 
     let queued = state.store.due_watched(10).await.expect("due");
     assert_eq!(queued.len(), 1, "nothing queued once enabled");
+    let unmark: serde_json::Value = serde_json::from_str(&queued[0].payload).expect("payload json");
+    assert_eq!(unmark["event"], "unwatched");
+    let head = queued.into_iter().next().expect("head");
+    state
+        .store
+        .settle_watched(&plurx_core::store::OutboxEntry {
+            attempts: 1,
+            status: "ok".into(),
+            ..head
+        })
+        .await
+        .expect("deliver the unmark");
+    let queued = state.store.due_watched(10).await.expect("due");
+    assert_eq!(queued.len(), 1, "the mark follows its unmark");
     let ev: serde_json::Value = serde_json::from_str(&queued[0].payload).expect("payload json");
     assert_eq!(ev["event"], "watched");
+    assert_eq!(ev["source"], "mark");
     assert_eq!(ev["kind"], "movie");
     assert_eq!(ev["tmdb"], 949);
     assert_eq!(ev["user"], "paul", "per-user by decision: {ev}");
     assert!(ev["watched_at"].as_i64().unwrap_or(0) > 0);
+    assert!(
+        ev["seq"].as_i64() > unmark["seq"].as_i64(),
+        "{unmark} then {ev}"
+    );
+    assert!(ev["issuer"].is_string(), "{ev}");
+}
+
+/// A Plex client's mark is told to Curator like any other: the event is
+/// written by the store in the mark itself, so no protocol adapter can forget
+/// to send it.
+#[tokio::test]
+async fn a_plex_mark_is_announced_like_a_native_one() {
+    let (app, state, _runtime) = test_state_with_runtime().await;
+    let admin = setup_admin(&app).await;
+    let s = seed_content(&state).await;
+    state
+        .store
+        .apply_metadata(
+            s.movie,
+            &plurx_core::domain::MetadataPatch {
+                tmdb_id: Some(949),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("ids");
+    state
+        .store
+        .put_setting(plurx_core::store::keys::MONARR_WATCHED_SYNC, "1")
+        .await
+        .expect("consent");
+    let request = Request::builder()
+        .uri(format!("/:/scrobble?key={}", s.movie))
+        .header("x-plex-token", &admin)
+        .body(Body::empty())
+        .expect("req");
+    assert!(status_of(&app, request).await.is_success());
+    let queued = state.store.due_watched(10).await.expect("due");
+    assert_eq!(queued.len(), 1, "a Plex mark was not announced");
+    let ev: serde_json::Value = serde_json::from_str(&queued[0].payload).expect("payload json");
+    assert_eq!(ev["event"], "watched");
+    assert_eq!(ev["source"], "mark");
+    assert_eq!(ev["tmdb"], 949);
 }
 
 /// An item Curator could not match is not worth sending. Sending a title
@@ -5722,7 +5781,7 @@ async fn an_item_with_no_ids_is_not_announced() {
     );
 }
 
-/// `on_watched` spawns, so a test has to let the runtime get to it.
+/// Let spawned side effects of a request run before asserting on them.
 async fn settle() {
     for _ in 0..50 {
         tokio::task::yield_now().await;

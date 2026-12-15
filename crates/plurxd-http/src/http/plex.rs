@@ -381,6 +381,7 @@ pub async fn scrobble(
     if let Some(key) = q.key {
         if state.store.get_item(key).await?.is_some() {
             state.store.set_watched_tree(user.id, key, true).await?;
+            state.watched.wake();
         }
     }
     Ok(xml(plex::container(vec![])))
@@ -394,6 +395,7 @@ pub async fn unscrobble(
     if let Some(key) = q.key {
         if state.store.get_item(key).await?.is_some() {
             state.store.set_watched_tree(user.id, key, false).await?;
+            state.watched.wake();
         }
     }
     Ok(xml(plex::container(vec![])))

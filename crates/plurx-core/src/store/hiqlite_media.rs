@@ -5081,17 +5081,19 @@ impl WatchStore for HiqliteAuthStore {
                        FROM input \
                    ) \
                    INSERT INTO watch_state \
-                       (user_id, item_id, position_ms, duration_ms, watched, updated_at) \
+                       (user_id, item_id, position_ms, duration_ms, watched, updated_at, \
+                        signal_source) \
                    SELECT $4, $1, position_ms, duration_ms, \
                           CASE WHEN duration_ms IS NOT NULL \
                                     AND (position_ms * 1.0 / duration_ms) >= 0.95 \
-                               THEN 1 ELSE 0 END, $5 \
+                               THEN 1 ELSE 0 END, $5, 'playback' \
                    FROM normalized WHERE true \
                    ON CONFLICT(user_id, item_id) DO UPDATE SET \
                        position_ms = excluded.position_ms, \
                        duration_ms = COALESCE(excluded.duration_ms, watch_state.duration_ms), \
                        watched = watch_state.watched OR excluded.watched, \
-                       updated_at = excluded.updated_at \
+                       updated_at = excluded.updated_at, \
+                       signal_source = 'playback' \
                    WHERE $6 = 1 OR excluded.updated_at >= watch_state.updated_at \
                    RETURNING position_ms, duration_ms, watched, updated_at";
         validate_sql(sql)?;
@@ -5146,7 +5148,8 @@ impl WatchStore for HiqliteAuthStore {
                             AND ((SELECT position_ms FROM normalized) * 1.0 / \
                                  (SELECT duration_ms FROM normalized)) >= 0.95 \
                            THEN 1 ELSE 0 END, \
-                       updated_at = $4 \
+                       updated_at = $4, \
+                       signal_source = 'playback' \
                    WHERE user_id = $5 AND item_id = $1 \
                      AND position_ms = $6 AND duration_ms IS $7 \
                      AND watched = $8 AND updated_at = $9 \
@@ -5346,12 +5349,13 @@ impl WatchStore for HiqliteAuthStore {
             "apply_remote_watch",
             user_id,
             "INSERT INTO watch_state \
-                 (user_id, item_id, position_ms, duration_ms, watched, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
+                 (user_id, item_id, position_ms, duration_ms, watched, updated_at, signal_source) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'absorb') \
              ON CONFLICT(user_id, item_id) DO UPDATE SET \
                  position_ms = excluded.position_ms, \
                  duration_ms = COALESCE(excluded.duration_ms, watch_state.duration_ms), \
-                 watched = excluded.watched, updated_at = excluded.updated_at",
+                 watched = excluded.watched, updated_at = excluded.updated_at, \
+                 signal_source = 'absorb'",
             params!(user_id, item_id, position_ms, duration_ms, watched, at),
         )
         .await?;

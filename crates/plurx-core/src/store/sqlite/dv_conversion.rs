@@ -1844,6 +1844,9 @@ mod tests {
             // v160 installs command dispatch. Both historical fixtures use
             // the shared rewind to remove its exact empty catalogue first.
             "CREATE TABLE job_dispatch_schema",
+            // v161 installs the watch signals. The shared dispatch rewind
+            // removes their triggers, indexes, empty counter and columns first.
+            "CREATE TABLE IF NOT EXISTS watched_seq",
         ];
 
         assert!(

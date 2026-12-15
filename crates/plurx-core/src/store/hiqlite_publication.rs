@@ -692,8 +692,9 @@ impl FencedPublicationStore for HiqliteAuthStore {
             );
             statement_params[7] = Param::StmtOutputNamed(1, "id".into());
             statements.push((
-                "INSERT INTO watch_state(user_id,item_id,position_ms,duration_ms,watched,updated_at) \
-                 SELECT $1,$2,$3,$4,$5,$6 WHERE NOT EXISTS (SELECT 1 FROM watch_state WHERE user_id=$1 AND item_id=$2) \
+                "INSERT INTO watch_state(user_id,item_id,position_ms,duration_ms,watched,updated_at,signal_phase,signal_watched) \
+                 SELECT $1,$2,$3,$4,$5,$6,source.signal_phase,source.signal_watched \
+                 FROM watch_state source WHERE source.user_id=$1 AND source.item_id=$7 AND NOT EXISTS (SELECT 1 FROM watch_state WHERE user_id=$1 AND item_id=$2) \
                  AND EXISTS (SELECT 1 FROM watch_state WHERE user_id=$1 AND item_id=$7 AND position_ms=$3 \
                    AND duration_ms IS $4 AND watched=$5 AND updated_at=$6) AND $8=$9 \
                  AND EXISTS (SELECT 1 FROM job_leases WHERE resource=$10 AND owner_node_id=$11 \
