@@ -1750,6 +1750,7 @@ paths = [
   "crates/plurx-core/src/store/watched_drain.rs",
   "crates/plurx-core/src/trakt.rs",
   "crates/plurxd-app/src/watched.rs",
+  "crates/plurxd-app/src/{binge,binge_tests}.rs",
   "crates/plurxd-base/src/{progress,trakt}.rs",
   "crates/plurxd-http/src/http/mod.rs",
   "crates/plurxd-http/src/http/{trakt,watch}.rs",

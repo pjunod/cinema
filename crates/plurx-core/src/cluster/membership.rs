@@ -7913,6 +7913,18 @@ impl MembershipManager {
                 ),
             ),
             (
+                "INSERT INTO cluster_node_capabilities \
+                     (node_id, capability, last_seen_at) VALUES ($1, $2, $3) \
+                     ON CONFLICT(node_id, capability) DO UPDATE SET \
+                       last_seen_at = excluded.last_seen_at"
+                    .to_owned(),
+                params!(
+                    inner.identity.node_id.as_str(),
+                    crate::store::binge::BINGE_CAPABILITY,
+                    now
+                ),
+            ),
+            (
                 "INSERT INTO cluster_node_capabilities
                      (node_id, capability, last_seen_at) VALUES ($1, $2, $3)
                      ON CONFLICT(node_id, capability) DO UPDATE SET

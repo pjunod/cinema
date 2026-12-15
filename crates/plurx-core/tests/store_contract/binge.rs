@@ -1704,3 +1704,142 @@ async fn a_requested_members_leave_follows_what_became_of_their_join() {
     })
     .await;
 }
+
+/// "Send watch state to Curator" bumps the setting epoch and drops every
+/// holder ref only when its value changes, in the same write; refs computed
+/// under an older epoch are not written; the poller reads only requested
+/// members whose join Curator has; and with no node lacking the capability
+/// the cluster is ready for plans.
+#[tokio::test]
+async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_join() {
+    use plurx_core::store::keys::{BINGE_WATCH_SYNC_EPOCH, MONARR_WATCHED_SYNC};
+    for_each_backend(|store, backend| async move {
+        let (show_id, _) = show(store.as_ref(), "Epoch", Some(95_396)).await;
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("plan");
+        let refs = |holder_ref: &str| {
+            vec![BingeHolderRef {
+                plan_id: 41,
+                user_id: ada,
+                holder_ref: holder_ref.into(),
+            }]
+        };
+        let setting = |key: &'static str| {
+            let store = Arc::clone(&store);
+            async move { store.get_setting(key).await.expect("setting") }
+        };
+        assert!(store
+            .replace_holder_refs_for_epoch(&refs("h_0"), 0)
+            .await
+            .expect("epoch 0"));
+        assert!(
+            !store
+                .put_watch_sync_setting(false, 20)
+                .await
+                .expect("off to off"),
+            "{backend}: absent is off"
+        );
+        assert_eq!(setting(BINGE_WATCH_SYNC_EPOCH).await, None, "{backend}");
+        assert_eq!(
+            store.binge_holder_ref(41, ada).await.expect("ref").as_deref(),
+            Some("h_0"),
+            "{backend}: no change, no rotation"
+        );
+        assert!(store.put_watch_sync_setting(true, 21).await.expect("on"));
+        assert_eq!(setting(MONARR_WATCHED_SYNC).await.as_deref(), Some("1"));
+        assert_eq!(
+            setting(BINGE_WATCH_SYNC_EPOCH).await.as_deref(),
+            Some("1"),
+            "{backend}"
+        );
+        assert_eq!(
+            store.binge_holder_ref(41, ada).await.expect("ref"),
+            None,
+            "{backend}: the old refs go in the same write"
+        );
+        assert!(
+            !store
+                .replace_holder_refs_for_epoch(&refs("h_old"), 0)
+                .await
+                .expect("stale"),
+            "{backend}: refs from before the change are refused"
+        );
+        assert_eq!(store.binge_holder_ref(41, ada).await.expect("ref"), None);
+        assert!(store
+            .replace_holder_refs_for_epoch(&refs("h_1"), 1)
+            .await
+            .expect("epoch 1"));
+        assert!(!store.put_watch_sync_setting(true, 22).await.expect("on again"));
+        assert_eq!(
+            store.binge_holder_ref(41, ada).await.expect("ref").as_deref(),
+            Some("h_1"),
+            "{backend}"
+        );
+        assert!(store.put_watch_sync_setting(false, 23).await.expect("off"));
+        assert_eq!(
+            setting(BINGE_WATCH_SYNC_EPOCH).await.as_deref(),
+            Some("2"),
+            "{backend}"
+        );
+
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let cy = store.create_user("cy", "hash", false).await.expect("cy").id;
+        for user in [bo, cy] {
+            wire(store.as_ref(), user).await;
+            assert!(store
+                .binge_member_request(41, user, FROM, 30)
+                .await
+                .expect("asked"));
+        }
+        let join = BingePlanEvent::Join {
+            plan_id: 41,
+            from: FROM,
+            invitation: None,
+        };
+        assert!(store
+            .enqueue_plan_event(bo, show_id, &join, 31)
+            .await
+            .expect("join"));
+        assert_eq!(
+            store
+                .binge_members_awaiting_activation(41)
+                .await
+                .expect("awaiting"),
+            vec![],
+            "{backend}: Curator does not have bo's join yet, and cy queued none"
+        );
+        deliver_rows(store.as_ref()).await;
+        assert_eq!(
+            store
+                .binge_members_awaiting_activation(41)
+                .await
+                .expect("awaiting"),
+            vec![member(41, bo, FROM, 30, BingeMemberState::Requested)],
+            "{backend}"
+        );
+        assert!(store
+            .binge_member_activate(41, bo, FROM, 40)
+            .await
+            .expect("active"));
+        assert_eq!(
+            store
+                .binge_members_awaiting_activation(41)
+                .await
+                .expect("awaiting"),
+            vec![],
+            "{backend}"
+        );
+        assert!(
+            store.binge_cluster_ready().await.expect("ready"),
+            "{backend}: no node lacks the binge capability"
+        );
+    })
+    .await;
+}
