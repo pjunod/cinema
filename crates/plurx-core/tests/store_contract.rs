@@ -113,6 +113,8 @@ mod access_tokens;
 mod applied_view;
 #[path = "store_contract/background_jobs.rs"]
 mod background_jobs;
+#[path = "store_contract/channel_subject_prune.rs"]
+mod channel_subject_prune;
 #[path = "store_contract/claim_selection.rs"]
 mod claim_selection;
 #[path = "store_contract/delegation.rs"]
