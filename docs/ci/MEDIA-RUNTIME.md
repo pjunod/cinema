@@ -3,11 +3,9 @@
 Companion to [DEVELOPMENT_PIPELINE.md](../DEVELOPMENT_PIPELINE.md) (how changes
 reach main) and [RUNNER-DISK.md](RUNNER-DISK.md) (builder storage limits).
 
-**Status:** built; the runtime pin is the `runtime-assets` base in
-`Dockerfile`. The DV helper bundle moved back to the application build on
-2026-11-11; its dependency image is the `dv-processing-dependencies` pin
-beside it. Both were republished as the audited amd64 release base on
-2026-12-04, with dovi_tool and libdovi built from the patched parser.
+**Status:** built. Cinema pins the published Jellyfin FFmpeg 8.1.3-2 runtime in the
+`runtime-assets` stage of `Dockerfile`. The application builds the DV helper
+bundle against the separate `dv-processing-dependencies` image from December 4.
 
 ## Application builds consume the committed digest
 
@@ -36,7 +34,7 @@ vendored parser crates needs both images republished.
 
 The bundle at `/usr/lib/plurx/dv-processing` is application source.
 `plurxd` compiles the identity of `tools/dv_processing` into itself
-(`renderer_source_identity` in `crates/plurxd/src/dv_runtime.rs`) and refuses a
+(`renderer_source_identity` in `crates/plurxd-media-core/src/dv_runtime.rs`) and refuses a
 bundle whose `build-identity.json` names any other sources, so a bundle and the
 daemon that loads it must come from one tree. The `dv-processing-helpers` stage
 of `Dockerfile` therefore compiles the bundle from the build context against
@@ -128,6 +126,42 @@ public repository before updating source. Publish publicly first, then commit
 the source update. A missing base fails at image resolution; application builds
 never fall back to rebuilding it.
 
+## Jellyfin FFmpeg 8.1.3-2 with Dolby feature flags — 2026-12-13
+
+Forgejo run 14816 built `fd54708cd50c1b39f8d45eec66f9ba5952bcb109` after
+the remux change in #2458. Both platform checks passed. The installed amd64
+muxer preserved the Dolby feature flags in direct and Matroska round trips
+and removed the configuration when stripping Dolby Vision. The remux test
+covers amd64 only. Anonymous pulls verified the index and both manifests
+after the digest-preserving copy to GHCR. The DV dependency pin stayed fixed.
+
+| Platform | Digest |
+|---|---|
+| Public runtime index | `sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2` |
+| linux/amd64 | `sha256:758bc597a6a0f7b8ce430bd184d8b3a3c1716f45ca55228abea1032454f386e5` |
+| linux/arm64 | `sha256:03c7a9c429368e303fe101ff48397131cda244483e457ff6e364a05c1ffec748` |
+
+The December 11 build remains available for rollback. It predates #2458,
+so check the source revision and digest even when the package versions match.
+
+## Jellyfin FFmpeg 8.1.3-2 — 2026-12-11
+
+Forgejo run 14335 built commit `4aa0c7b98b9d04c67e4efab59b1a52a8c2a8689b` with the
+amd64 Dolby audit enabled. Both platform smoke checks passed. The operator
+copied only the runtime index to GHCR with `--all --preserve-digests`.
+The pin command verified the index and both manifests anonymously.
+
+| Platform | Digest |
+|---|---|
+| Public runtime index | `sha256:4754e7769676f1285a2c8021e3037d0b928cbbef7fb2f3e368c40ecd80d042e6` |
+| linux/amd64 | `sha256:a0d52b4d025541df9e7941e5280aec1b7b2738313cad25e766e3017f9042f59e` |
+| linux/arm64 | `sha256:b249e9e55791601ce1152b9ba2c36a788f0390bd44740a81742ae5fba07bfdbd` |
+
+The version banner remains `8.1.3-Jellyfin`. Check the package revision
+`8.1.3-2-bookworm` in `/usr/share/doc/plurx/media-runtime-packages.txt`
+to distinguish this build. For rollback, revert the runtime pin and its
+matching application provenance checks together.
+
 ## Patched-parser republication — 2026-12-04
 
 The runtime's dovi_tool and the dependency image's libdovi now build from the
@@ -137,7 +171,7 @@ levels no parser has a type for). Forgejo run 11741 built both images from
 parser inputs in `/usr/share/doc/dovi_tool/build-inputs.sha256`, and the
 application build compares them with its own tree.
 
-| Image | Index (pinned) | linux/amd64 | linux/arm64 |
+| Image | Index on December 4 | linux/amd64 | linux/arm64 |
 |---|---|---|---|
 | Media runtime | `sha256:ec7e3c8f2b6e9da419687f51ece77f99915ed84a677e4c80667eb33c5b1ed15a` | `sha256:f3b9c46608e6ab0408291d29b50dddb316d457fab51beab55fe13782db914160` | `sha256:f97626481c21310980312df4e0c12fcf3757647e5324cf8b634c831e36784d77` |
 | DV build dependencies | `sha256:d7fb5c7db1cb66ada62f23406a9c270c4bef52c92f606dd10eddf73b50e67a41` | `sha256:1e941b9d8695f0d71b38fbfc59486316fe7c8f40083ae487321b64486bbfbe38` | `sha256:ecf5b031aaf5fc4b01933e6a42d385a237fbe4f7b32f9d0cca1d26072ce23e19` |

@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
-import hashlib
 import io
 import json
 import math
@@ -40,15 +39,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 import zipfile
 
+from validation import evidence
 from validation.runner import matches
 
 
@@ -58,16 +56,14 @@ WORKSPACE_KEY_VERSION = "rust-units-workspace-key-v1"
 CONFIG = Path("validation/rust-unit-inputs.toml")
 STATE = Path("target/rust-units")
 JUNIT_REPORT = Path("target/nextest/ci/rust-units.xml")
-JUNIT_MAX_BYTES = 32 * 1024 * 1024
-EVIDENCE_CASE = "rust-units case "
-EVIDENCE_END = "rust-units invocation "
-# One line per test the moment nextest reports it passed: what a shard that
-# dies before its report still leaves in the job log (RUST-UNIT-FANOUT.md §5a).
-EVIDENCE_PASS = "rust-units pass "
-# nextest's per-test event stream. Experimental upstream, so the format
-# version is pinned and every completed shard checks it against the report.
-STREAM_ARGUMENTS = ("--message-format", "libtest-json-plus", "--message-format-version", "0.1")
-STREAM_ENVIRONMENT = {"NEXTEST_EXPERIMENTAL_LIBTEST_JSON": "1"}
+# A shard's log is its evidence (validation/evidence.py): a checkpoint per test
+# the moment nextest reports it passed, which a shard that dies before its
+# report still leaves behind (RUST-UNIT-FANOUT.md §5a), then its report's frame.
+FRAMES = evidence.Frames("rust-units")
+EVIDENCE_CASE = FRAMES.case
+EVIDENCE_END = FRAMES.end
+EVIDENCE_PASS = FRAMES.passed
+STREAM_ARGUMENTS = evidence.STREAM_ARGUMENTS
 NEXTEST_VERSION = "0.9.151"
 # Partitioning: one shard until a selection is worth splitting, then about this
 # many tests per shard. A shard is the unit a timeout, a lost runner or a spot
@@ -116,8 +112,9 @@ STATUS_LINE = re.compile(
     r" \[\s*[0-9.]+s\](?: \(\s*[0-9]+/\s*[0-9]+\))? (\S+) (\S.*?)\s*$")
 
 
-class UnitsError(RuntimeError):
-    """The current run cannot proceed; this fails the job."""
+# The current run cannot proceed; this fails the job. Malformed or
+# self-contradicting evidence is one such case, so the two are one class.
+UnitsError = evidence.EvidenceError
 
 
 class NotAdopted(RuntimeError):
@@ -154,12 +151,7 @@ def read_json(path, limit=MAX_RECEIPT_BYTES):
     return json.loads(data)
 
 
-def digest_lines(lines):
-    hasher = hashlib.sha256()
-    for line in lines:
-        hasher.update(line.encode("utf-8"))
-        hasher.update(b"\n")
-    return hasher.hexdigest()
+digest_lines = evidence.digest_lines
 
 
 # --------------------------------------------------------------------------
@@ -595,78 +587,14 @@ def baseline_outcomes(log):
     return outcomes
 
 
-def merge_outcomes(outcomes, incoming):
-    repeated = outcomes.keys() & incoming.keys()
-    require(not repeated, f"duplicate Rust unit outcomes: {sorted(repeated)[:5]}")
-    outcomes.update(incoming)
-
-
-def verify_exit(returncode, outcomes):
-    """Require nextest's documented exit to agree with the completed cases."""
-    if "FAIL" in outcomes.values():
-        expected = 100
-    elif "PASS" in outcomes.values():
-        expected = 0
-    else:
-        expected = 4
-    require(type(returncode) is int and returncode == expected,
-            f"nextest exit {returncode} disagrees with its case outcomes (expected {expected})")
-
-
-def evidence_digest(outcomes):
-    return digest_lines(f"{status} {test}" for test, status in sorted(outcomes.items()))
+merge_outcomes = evidence.merge_outcomes
+verify_exit = evidence.verify_exit
+evidence_digest = evidence.digest
 
 
 def logged_outcomes(log, standalone=True):
-    """Outcomes a shard job's log proves: complete report frames, then checkpoints.
-
-    A frame is authoritative for its invocation: its count, digest and exit
-    agreement bind every case, and each checkpoint printed before it must be
-    one of its passes, or the log is rejected (a checkpoint the report does
-    not confirm means the stream and the report disagree). Checkpoints after
-    the last complete frame belong to an invocation that never finished: each
-    is a pass on its own. Case records that no summary closes prove nothing.
-    With ``standalone`` false those trailing checkpoints are not passes:
-    only complete frames count (a development check's evidence).
-    """
-    outcomes, invocation, checkpoints = {}, {}, set()
-    for line in log.split("\n"):
-        line = re.sub(r"^\d{4}-\d\d-\d\dT[0-9:.]+Z ", "", line)
-        if line.startswith(EVIDENCE_PASS):
-            try:
-                record = json.loads(line[len(EVIDENCE_PASS):])
-            except ValueError:
-                continue  # cut off while being written: it proves nothing
-            require(isinstance(record, list) and len(record) == 1 and isinstance(record[0], str)
-                    and record[0].isprintable() and " " in record[0], "malformed Rust unit checkpoint")
-            require(record[0] not in checkpoints, f"duplicate Rust unit checkpoint: {record[0]}")
-            checkpoints.add(record[0])
-        elif line.startswith(EVIDENCE_CASE):
-            record = json.loads(line[len(EVIDENCE_CASE):])
-            require(isinstance(record, list) and len(record) == 2, "malformed Rust unit case record")
-            test, status = record
-            require(isinstance(test, str) and test.isprintable() and " " in test
-                    and status in ("PASS", "FAIL", "SKIP"), "malformed Rust unit case evidence")
-            merge_outcomes(invocation, {test: status})
-        elif line.startswith(EVIDENCE_END):
-            record = json.loads(line[len(EVIDENCE_END):])
-            require(isinstance(record, list) and len(record) == 3, "malformed Rust unit invocation summary")
-            returncode, count, sha256 = record
-            require(type(count) is int and count == len(invocation) and sha256 == evidence_digest(invocation),
-                    "incomplete or corrupt Rust unit invocation evidence")
-            verify_exit(returncode, invocation)
-            unconfirmed = sorted(test for test in checkpoints if invocation.get(test) != "PASS")
-            require(not unconfirmed, f"Rust unit checkpoints the report does not confirm: {unconfirmed[:5]}")
-            merge_outcomes(outcomes, invocation)
-            invocation, checkpoints = {}, set()
-    # Whatever follows the last summary is an invocation that did not finish.
-    # Its case records are not a frame, but one that denies a checkpoint
-    # still means the report and the stream disagreed.
-    denied = sorted(test for test in checkpoints if invocation.get(test, "PASS") != "PASS")
-    require(not denied, f"Rust unit checkpoints the report does not confirm: {denied[:5]}")
-    if standalone:
-        merge_outcomes(outcomes, dict.fromkeys(checkpoints, "PASS"))
-    return outcomes
+    """Outcomes a shard job's log proves (`evidence.Frames.outcomes`)."""
+    return FRAMES.outcomes(log, standalone)
 
 
 class Forge:
@@ -1112,149 +1040,14 @@ def make_plan(selection_doc, pending, listing, config, run, fanout=False):
 # Running a shard
 
 
-def require_junit_totals(element, tests, failures, errors):
-    for name, count in (("tests", tests), ("failures", failures), ("errors", errors)):
-        require(element.get(name) == str(count), f"nextest JUnit {element.tag} {name} count disagrees with cases")
-
-
-def junit_outcomes(report):
-    """Read final cases from pinned nextest's JUnit report, never case output."""
-    with report.open("rb") as stream:
-        data = stream.read(JUNIT_MAX_BYTES + 1)
-    require(len(data) <= JUNIT_MAX_BYTES, "nextest JUnit report exceeds its bound")
-    require(b"<!DOCTYPE" not in data, "unexpected nextest JUnit document type")
-    try:
-        root = ET.fromstring(data)
-    except ET.ParseError as error:
-        raise UnitsError(f"invalid nextest JUnit report: {error}") from error
-    require(root.tag == "testsuites", "invalid nextest JUnit report root")
-    outcomes = {}
-    failures = errors = 0
-    seen_suites = set()
-    for suite in root:
-        binary = suite.get("name", "")
-        require(suite.tag == "testsuite" and binary and binary.isprintable() and " " not in binary
-                and binary not in seen_suites, "invalid or duplicate nextest JUnit suite")
-        seen_suites.add(binary)
-        cases = {}
-        suite_failures = suite_errors = 0
-        for case in suite:
-            name = case.get("name", "")
-            require(case.tag == "testcase" and case.get("classname") == binary and name and name.isprintable(),
-                    f"{binary}: invalid nextest JUnit case")
-            tags = [child.tag for child in case if child.tag not in ("system-out", "system-err")]
-            require(not tags or tags in (["failure"], ["error"], ["skipped"]),
-                    f"{binary} {name}: invalid or repeated nextest JUnit outcome")
-            tag = tags[0] if tags else None
-            suite_failures += tag == "failure"
-            suite_errors += tag == "error"
-            status = {None: "PASS", "failure": "FAIL", "error": "FAIL", "skipped": "SKIP"}[tag]
-            merge_outcomes(cases, {f"{binary} {name}": status})
-        require_junit_totals(suite, len(cases), suite_failures, suite_errors)
-        failures += suite_failures
-        errors += suite_errors
-        merge_outcomes(outcomes, cases)
-    require_junit_totals(root, len(outcomes), failures, errors)
-    return outcomes
-
-
-def stream_index(planned):
-    """{(crate, target, test name): planned test id} for nextest's event names.
-
-    The stream names a test `<crate>::<target>$<test>`; a binary id is
-    `<crate>` for a lib, whose target is the crate's own name, and
-    `<crate>::<target>`, `<crate>::bin/<target>` and so on for the others,
-    with `-` and `_` not told apart here. A name that fits two planned tests
-    (a lib and a binary of the crate's name with the same test) maps to
-    neither.
-    """
-    index = {}
-    for test_id in planned:
-        binary_id, name = test_id.split(" ", 1)
-        crate, _, target = binary_id.partition("::")
-        crate = crate.replace("-", "_")
-        key = (crate, target.rsplit("/", 1)[-1].replace("-", "_") if target else crate, name)
-        index[key] = None if key in index else test_id
-    return index
-
-
-def stream_pass(line, index):
-    """The planned test one stream line reports as passed, or None.
-
-    Only nextest's own `ok` event for exactly one planned test counts. A
-    `failed` event is never evidence: nextest reports the tests its own
-    cancellation killed as failed.
-    """
-    try:
-        event = json.loads(line)
-    except ValueError:
-        return None
-    if not (isinstance(event, dict) and event.get("type") == "test" and event.get("event") == "ok"
-            and isinstance(event.get("name"), str) and "$" in event["name"]):
-        return None
-    prefix, name = event["name"].split("$", 1)
-    crate, _, target = prefix.partition("::")
-    return index.get((crate.replace("-", "_"), target.rsplit("/", 1)[-1].replace("-", "_"), name))
+junit_outcomes = evidence.junit_outcomes
+stream_index = evidence.stream_index
+stream_pass = evidence.stream_pass
 
 
 def run_nextest(command, planned=()):
-    """Checkpoint each pass as nextest reports it, then validate its fresh report.
-
-    stdout is nextest's event stream and stderr its console. A stream line
-    becomes a checkpoint only through `stream_pass`; every other line of
-    either pipe is diagnostic and printed in an escaped field, so captured
-    test text cannot inject a case, a summary or a checkpoint.
-    """
-    JUNIT_REPORT.unlink(missing_ok=True)
-    index, checkpointed, output = stream_index(planned), set(), threading.Lock()
-
-    def console(stream):
-        for line in stream:
-            with output:
-                print("nextest: " + json.dumps(line.rstrip("\n")), flush=True)
-
-    # The stream's arguments and the variable that enables it belong together:
-    # nextest refuses the format without the variable.
-    with subprocess.Popen([*command, *STREAM_ARGUMENTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, errors="replace", bufsize=1,
-                          env={**os.environ, **STREAM_ENVIRONMENT}) as process:
-        reader = threading.Thread(target=console, args=(process.stderr,), daemon=True)
-        reader.start()
-        for line in process.stdout:
-            test = stream_pass(line, index)
-            with output:
-                if test is None:
-                    if not line.lstrip().startswith("{"):
-                        print("nextest: " + json.dumps(line.rstrip("\n")), flush=True)
-                elif test not in checkpointed:
-                    checkpointed.add(test)
-                    # Flushed: the line must leave this process before the next test ends.
-                    print(EVIDENCE_PASS + json.dumps([test], separators=(",", ":")), flush=True)
-        returncode = process.wait()
-        reader.join()
-    try:
-        require(returncode in (0, 4, 100), f"nextest could not run (exit {returncode})")
-        # Nextest can exit before its reporter starts for an empty partition.
-        require(JUNIT_REPORT.is_file() or returncode == 4, "nextest did not publish its JUnit report")
-        outcomes = junit_outcomes(JUNIT_REPORT) if JUNIT_REPORT.is_file() else {}
-        verify_exit(returncode, outcomes)
-    except UnitsError:
-        # This invocation ended and its report cannot be trusted. Close it with
-        # a summary no reader accepts, so its checkpoints are not taken for
-        # those of an invocation that was killed.
-        print(EVIDENCE_END + json.dumps([returncode, -1, ""], separators=(",", ":")), flush=True)
-        raise
-    for test, status in sorted(outcomes.items()):
-        print(EVIDENCE_CASE + json.dumps([test, status], separators=(",", ":")))
-    print(EVIDENCE_END + json.dumps([returncode, len(outcomes), evidence_digest(outcomes)], separators=(",", ":")),
-          flush=True)
-    # After the frame, so a reader of this log rejects it for the same reason.
-    unconfirmed = sorted(test for test in checkpointed if outcomes.get(test) != "PASS")
-    require(not unconfirmed, f"nextest's event stream passed tests its report does not: {unconfirmed[:5]}")
-    silent = sum(status == "PASS" for status in outcomes.values()) - len(checkpointed)
-    if silent:
-        print(f"::warning::{silent} passed tests had no checkpoint: a shard killed here would repeat them")
-    return returncode, outcomes
+    """Run a shard's nextest, printing its checkpoints and frame (`evidence.run_nextest`)."""
+    return evidence.run_nextest(command, FRAMES, JUNIT_REPORT, planned)
 
 
 EXTRACT = STATE / "extract"

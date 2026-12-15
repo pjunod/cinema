@@ -373,22 +373,24 @@ struct LiveTvDelivery: Decodable, Sendable {
 
 /// Pure formatting of one attached delivery. Presentation size is supplied
 /// separately because AVPlayerItem does not report encoded frame dimensions.
+/// A value it has nothing to work from is nil: no row is drawn for it, and
+/// there is no placeholder word.
 struct LiveTvPictureInfo {
-    let sourceFrame: String
-    let sourceNote: String
-    let streamFrame: String
-    let streamNote: String
-    let sourcePixelAspect: String
-    let sourceDisplayAspect: String
-    let frameComparison: String
-    let reason: String
+    let sourceFrame: String?
+    let sourceNote: String?
+    let streamFrame: String?
+    let sourcePixelAspect: String?
+    let sourceDisplayAspect: String?
+    let frameComparison: String?
+    /// The server's conversion reasons, when it gave any.
+    let reason: String?
 
-    static func frame(_ width: Int?, _ height: Int?) -> String {
+    static func frame(_ width: Int?, _ height: Int?) -> String? {
         let w = width.flatMap { (1...16_384).contains($0) ? $0 : nil }
         let h = height.flatMap { (1...16_384).contains($0) ? $0 : nil }
         if let w, let h { return "\(w)×\(h)" }
         if let h { return "Height \(h)" }
-        return "Unavailable"
+        return nil
     }
 
     static func ratio(_ text: String?) -> (Int, Int)? {
@@ -405,23 +407,23 @@ struct LiveTvPictureInfo {
         return a
     }
 
-    init(delivery: LiveTvDelivery?, channel: LiveTvChannel?) {
+    init(delivery: LiveTvDelivery?, channel: LiveTvChannel?, now: Date = Date()) {
         let source = delivery?.source
-        if source != nil {
-            sourceFrame = Self.frame(source?.width, source?.height)
+        if source != nil, let frame = Self.frame(source?.width, source?.height) {
+            sourceFrame = frame
             sourceNote = "Source probe"
         } else if let observation = channel?.sourceFormat,
-                  observation.observedAt + 1_200 > Int64(Date().timeIntervalSince1970) {
-            sourceFrame = Self.frame(observation.videoWidth, observation.videoHeight)
+                  observation.observedAt + 1_200 > Int64(now.timeIntervalSince1970),
+                  let frame = Self.frame(observation.videoWidth, observation.videoHeight) {
+            sourceFrame = frame
             sourceNote = "Last observed broadcast"
         } else {
-            sourceFrame = "Unavailable"
-            sourceNote = "Unavailable"
+            sourceFrame = nil
+            sourceNote = nil
         }
-        streamFrame = Self.frame(delivery?.output.width, delivery?.output.height)
-        streamNote = delivery == nil ? "Unavailable" : "Planned output"
+        streamFrame = delivery.flatMap { Self.frame($0.output.width, $0.output.height) }
         let sar = Self.ratio(source?.sampleAspectRatio)
-        sourcePixelAspect = sar.map { "\($0.0):\($0.1)" } ?? "Unavailable"
+        sourcePixelAspect = sar.map { "\($0.0):\($0.1)" }
         if let source, let sar, let width = source.width, let height = source.height,
            (1...16_384).contains(width), (1...16_384).contains(height) {
             let (n, overflowN) = width.multipliedReportingOverflow(by: sar.0)
@@ -429,8 +431,8 @@ struct LiveTvPictureInfo {
             if !overflowN && !overflowD {
                 let divisor = Self.gcd(n, d)
                 sourceDisplayAspect = "\(n / divisor):\(d / divisor)"
-            } else { sourceDisplayAspect = "Unavailable" }
-        } else { sourceDisplayAspect = "Unavailable" }
+            } else { sourceDisplayAspect = nil }
+        } else { sourceDisplayAspect = nil }
         if let source, let delivery, let sw = source.width, let sh = source.height,
            (1...16_384).contains(sw), (1...16_384).contains(sh),
            (1...16_384).contains(delivery.output.width), (1...16_384).contains(delivery.output.height) {
@@ -439,14 +441,14 @@ struct LiveTvPictureInfo {
             else if dw <= 0 && dh <= 0 { frameComparison = "Resolution reduction planned" }
             else if dw >= 0 && dh >= 0 { frameComparison = "Larger frame dimensions planned" }
             else { frameComparison = "Frame dimensions change planned" }
-        } else { frameComparison = "Unavailable" }
+        } else { frameComparison = nil }
         var seen = Set<String>()
         let explanations = (delivery?.reasons ?? []).compactMap { item -> String? in
             guard let value = item.explanation?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
             let key = "\(item.code ?? "")\u{0}\(value)"
             return seen.insert(key).inserted ? value : nil
         }
-        reason = explanations.isEmpty ? "The server did not provide a conversion reason." : explanations.joined(separator: " · ")
+        reason = explanations.isEmpty ? nil : explanations.joined(separator: " · ")
     }
 }
 
@@ -466,6 +468,8 @@ struct LiveTvStatus: Decodable, Sendable {
     let outputHeight: Int
     let signal: LiveTvSignal?
     var delivery: LiveTvDelivery? = nil
+    /// What this Live TV session sends (docs/API.md §9.7), keyed `live_tv`.
+    var sentStream: SentStream? = nil
 }
 
 struct LiveTvSignal: Decodable, Equatable, Sendable {

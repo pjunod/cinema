@@ -366,7 +366,29 @@ impl JobWrite {
                 sql.push(format!("UPDATE library_channel_subject_jobs SET payload={},state={},claim_id=NULL,claim_expires_ms=0,updated_ms={now},available_ms={},expires_ms={} WHERE {fence}",payload(j),text(&j.state),now+delay_ms,if j.channel_id.is_some(){now+FINISHED_TTL_MS}else{j.created_ms+PREVIEW_TTL_MS}));sql
             },
             Self::Cancel{id,owner,admin,now}=>vec![format!("UPDATE library_channel_subject_jobs SET state='cancelled',claim_id=NULL,claim_expires_ms=0,updated_ms={now},expires_ms=MIN(expires_ms,{now}+60000) WHERE id={} AND channel_id IS NULL AND (owner_user_id={owner} OR {})",text(id),i32::from(*admin))],
-            Self::Prune{now}=>vec![format!("DELETE FROM library_channel_subject_jobs WHERE id IN (SELECT id FROM library_channel_subject_jobs WHERE expires_ms<={now} AND claim_expires_ms<={now} LIMIT 200)"),format!("DELETE FROM library_channel_subject_decisions WHERE (owner_user_id,subject_digest,item_id,metadata_digest,classifier_profile) IN (SELECT d.owner_user_id,d.subject_digest,d.item_id,d.metadata_digest,d.classifier_profile FROM library_channel_subject_decisions d WHERE last_used_ms<{} AND NOT EXISTS(SELECT 1 FROM library_channel_subject_jobs j WHERE j.owner_user_id=d.owner_user_id AND j.state IN ('queued','running','waiting_for_provider') AND j.expires_ms>{now}) LIMIT 200)",now-CACHE_TTL_MS)],
+            Self::Prune { now } => {
+                let cutoff = now - CACHE_TTL_MS;
+                // Owners are non-null on both sides. Compute the active set once.
+                // Stable keys break expiry ties, and rowids address the chosen rows locally.
+                vec![
+                    format!(
+                        "DELETE FROM library_channel_subject_jobs WHERE id IN ( \
+                         SELECT id FROM library_channel_subject_jobs \
+                         WHERE expires_ms<={now} AND claim_expires_ms<={now} \
+                         ORDER BY expires_ms,id LIMIT 200)"
+                    ),
+                    format!(
+                        "DELETE FROM library_channel_subject_decisions WHERE rowid IN ( \
+                         SELECT d.rowid \
+                         FROM library_channel_subject_decisions d WHERE d.last_used_ms<{cutoff} \
+                         AND d.owner_user_id NOT IN ( \
+                             SELECT j.owner_user_id FROM library_channel_subject_jobs j \
+                             WHERE j.state IN ('queued','running','waiting_for_provider') AND j.expires_ms>{now}) \
+                         ORDER BY d.last_used_ms,d.owner_user_id,d.subject_digest,d.item_id,d.metadata_digest,d.classifier_profile \
+                         LIMIT 200)"
+                    ),
+                ]
+            }
         }
     }
 }
@@ -384,6 +406,42 @@ pub fn decision_query(owner: i64, subject: &str, profile: &str, keys: &[(i64, St
 mod tests {
     use super::*;
     use crate::library_channels::{evaluate_recipe, evaluate_subject_recipe, subject_candidates};
+
+    #[test]
+    fn retention_prune_plans_active_owners_without_a_correlated_scan() {
+        let conn = rusqlite::Connection::open_in_memory().expect("SQLite fixture");
+        conn.execute_batch(
+            "CREATE TABLE users(id INTEGER PRIMARY KEY);
+             CREATE TABLE library_channels(id TEXT PRIMARY KEY);",
+        )
+        .expect("referenced fixture tables");
+        conn.execute_batch(SCHEMA).expect("subject schema");
+        let statements = JobWrite::Prune { now: CACHE_TTL_MS }.sql();
+        let mut plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", statements[1]))
+            .expect("plan decision prune");
+        let details = plan
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("query plan")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan details");
+        assert!(
+            details.iter().all(|detail| !detail.contains("CORRELATED")),
+            "{details:#?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("channel_subject_decision_expiry")),
+            "{details:#?}"
+        );
+        assert!(
+            details.iter().any(|detail| detail
+                .starts_with("SEARCH library_channel_subject_decisions USING INTEGER PRIMARY KEY")),
+            "{details:#?}"
+        );
+    }
+
     fn candidate() -> ChannelCandidate {
         serde_json::from_value(serde_json::json!({"item_id":6336326135859793011_i64,"file_id":2,"file_size":10,"file_mtime":0,"duration_ms":60000,"library_id":1,"kind":"movie","title":"Stage special","overview":"A filmed stand-up performance before a live audience.","genres":["Comedy"],"tags":[],"year":2020,"show_id":null,"show_title":null,"season_number":null,"episode_number":null,"special":false,"explicitly_included":false})).expect("candidate")
     }

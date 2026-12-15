@@ -31,7 +31,9 @@ async fn original(root: &Path) -> (Arc<NodeResourceRuntime>, CopyVodOwner, Owned
 // several FFmpeg fragments before the presentation cut. The shared negative
 // fixture deliberately keeps 64KiB units/two pending slots; retain those controls.
 // Change only this request before actual admission under the SAME 256MiB R.
-async fn positive_publication_request(root: &Path) -> (Arc<NodeResourceRuntime>, CopyVodRequest) {
+pub(super) async fn positive_publication_request(
+    root: &Path,
+) -> (Arc<NodeResourceRuntime>, CopyVodRequest) {
     let (runtime, mut request) =
         NodeResourceRuntime::fixture_actual_copy_request(root, false).await;
     request.parser_limits.max_bytes = 4 * 1024 * 1024;

@@ -302,6 +302,45 @@ test deliberately_skipped ... ignored
             with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
                 proof.selected_preflight_projection(changed)
 
+    def test_combined_structure_gate_and_playback_info_workflow_is_only_both_reviewed_changes(self):
+        import hashlib
+        path = '.forgejo/workflows/ci.yml'
+        structure_gate = proof.retention.git_bytes('6629fde4e941b0533441e1c8fdee798e4d8b3cb3', path)
+        combined = proof.retention.git_bytes('d5ba77b36bd052124b160daf77758ceb205ab0e9', path)
+        digest = lambda raw: hashlib.sha256(mirror_guard.historical_recipe(raw)).hexdigest()
+        self.assertEqual(digest(combined), proof.PLAYBACK_INFO_ON_STRUCTURE_GATE_WORKFLOW_SHA256)
+        self.assertIn(digest(structure_gate), proof.COVERAGE_WORKFLOW_BASES)
+        step = (b"      - name: Test Playback info's keyboard, strip and docking path over real playback\n"
+                b'        run: make playback-info-browser-check\n')
+        self.assertEqual(combined.count(step), 1)
+        # Removing Playback info's one step restores #2548's reviewed workflow byte for byte.
+        self.assertEqual(combined.replace(step, b'', 1), structure_gate)
+        self.assertEqual(proof.selected_preflight_projection(combined),
+                         proof.selected_preflight_projection(structure_gate))
+
+    def test_playback_info_browser_step_preserves_reviewed_preflight(self):
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        previous = proof.retention.git_bytes(
+            '3777c76db4e97f665e905c8fcd04012ae2b5056f', '.forgejo/workflows/ci.yml',
+        )
+        # The earlier reviewed workflow stays adoptable beside the new one.
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        web = proof.job_body(current, 'web_layout', 'vod_web')
+        step = (b"      - name: Test Playback info's keyboard, strip and docking path over real playback\n"
+                b'        run: make playback-info-browser-check\n')
+        self.assertEqual(current.count(step), 1)
+        self.assertIn(step, web)
+        for original, altered in (
+            (b'        run: make playback-info-browser-check\n',
+             b'        run: make playback-info-browser-check || true\n'),
+            (step, step + b'      - name: Unreviewed browser step\n        run: make web-unit-check\n'),
+        ):
+            self.assertEqual(web.count(original), 1)
+            changed = current.replace(web, web.replace(original, altered, 1), 1)
+            with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+                proof.selected_preflight_projection(changed)
+
     def test_promotion_partitions_preserve_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         previous = proof.retention.git_bytes(

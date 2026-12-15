@@ -2578,6 +2578,7 @@ impl HiqliteAuthStore {
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
         store.install_background_job_dispatch(None).await?;
+        store.install_dvr_recording_airing_index(None).await?;
         Ok(store)
     }
 
@@ -2818,7 +2819,8 @@ impl HiqliteAuthStore {
                         .await?;
                     self.install_later_run_indexes(admission).await?;
                     self.install_source_leases_schema(admission, false).await?;
-                    return self.install_background_job_dispatch(admission).await;
+                    self.install_background_job_dispatch(admission).await?;
+                    return self.install_dvr_recording_airing_index(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -5970,6 +5972,40 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "activity later-run index install did not settle".into(),
+        ))
+    }
+
+    async fn has_dvr_recording_airing_index(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the index must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_dvr_recording_airing_index",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND sql=$1",
+                params!(crate::dvr::DVR_RECORDING_AIRING_INDEX),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == 1))
+    }
+
+    async fn install_dvr_recording_airing_index(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_dvr_recording_airing_index().await? {
+            return Ok(());
+        }
+        let sql = crate::dvr::DVR_RECORDING_AIRING_INDEX;
+        validate_sql(sql)?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction([(sql, params!())]).await;
+        if self.has_dvr_recording_airing_index().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "DVR recording airing index install did not settle".into(),
         ))
     }
 

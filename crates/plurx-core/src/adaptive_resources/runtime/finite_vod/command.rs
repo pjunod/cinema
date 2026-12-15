@@ -135,7 +135,14 @@ impl FiniteEngineSnapshot {
         Some(true)
     }
 
-    fn resident_memory_bytes(&self) -> io::Result<usize> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn native_objects(&self) -> &[(PathBuf, String)] {
+        &self.objects
+    }
+
+    pub(in crate::adaptive_resources::runtime) fn resident_memory_bytes(
+        &self,
+    ) -> io::Result<usize> {
         let mut bytes = size_of::<Self>()
             .checked_add(2 * size_of::<usize>()) // Arc strong/weak counters.
             .and_then(|n| {
@@ -189,7 +196,7 @@ pub struct SoftwareAvcCommand {
 impl SoftwareAvcCommand {
     #[cfg(target_os = "linux")]
     pub(crate) fn native_engine_objects(&self) -> &[(PathBuf, String)] {
-        &self.engine_snapshot.objects
+        self.engine_snapshot.native_objects()
     }
 
     #[allow(clippy::too_many_arguments)]
