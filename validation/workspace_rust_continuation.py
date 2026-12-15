@@ -329,6 +329,9 @@ PLAYBACK_INFO_BROWSER_WORKFLOW_SHA256 = '1bcd5ef70ffc767a638b6d0c82ffbcf23332ecb
 # The same step on the crate split's workflow: removing it restores the
 # split's measured rust_coverage workflow byte for byte.
 PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256 = '934b96097613e522ac6b5b73ed057866cc6416d81e62727580888bdabff92f85'
+# The same step on #2548's structure-gated workflow (daf73c70): removing it
+# restores that reviewed workflow byte for byte.
+PLAYBACK_INFO_ON_STRUCTURE_GATE_WORKFLOW_SHA256 = '606a49bfefe3de8a5dcd8c9df82cf3d1776a0f47bd72fdab9171a6a3cf307e91'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
 COVERAGE_WORKFLOW_BASES = {
     # The fresh cluster daemon job uses the pinned static parser. These
@@ -417,12 +420,18 @@ COVERAGE_WORKFLOW_BASES = {
     PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
-    # The structure-gated workflow with Playback info's browser step, changed
-    # only in three jobs that continue no Rust or Python receipt: `apple`,
-    # `android_device` and `package_smoke` lose their unenforced job-level
-    # concurrency group, and `package_smoke` passes the pinned toolchain image
-    # to its compile as a named build context after logging in to the fleet
-    # registry. Preflight and the Rust check jobs are the previous workflow's.
+    # #2548 and #2540 landed together: the structure-gated workflow (daf73c70
+    # above) plus only Playback info's playback-info-browser-check step in
+    # web_layout, which 934b9609 reviewed on the crate split's workflow.
+    PLAYBACK_INFO_ON_STRUCTURE_GATE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # That workflow (606a49bf), changed only in three jobs that continue no
+    # Rust or Python receipt: `apple`, `android_device` and `package_smoke`
+    # lose their unenforced job-level concurrency group, and `package_smoke`
+    # passes the pinned toolchain image to its compile as a named build
+    # context after logging in to the fleet registry. Preflight and the Rust
+    # check jobs are the previous workflow's.
     '8f69132baecf34f77c9326655ad623a107287c612409496d439489fbc898e0bf': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),

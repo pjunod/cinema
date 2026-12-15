@@ -183,7 +183,7 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
 # pin whose dovi_tool came from others. A base published before 2026-11-12
 # still carries a DV helper bundle of its own. The runtime stage below
 # discards it and installs the one built from this context.
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:ec7e3c8f2b6e9da419687f51ece77f99915ed84a677e4c80667eb33c5b1ed15a AS runtime-assets
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2 AS runtime-assets
 
 # M5's CI image uses the shipped runtime's media assets, not a second ffmpeg
 # install on a persistent runner. These two tool images are pinned by index
@@ -290,7 +290,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
 # runtime assertions could report a result.
 FROM runtime-assets AS runtime
 ARG PLURX_BUILD_SHA=""
-ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:ec7e3c8f2b6e9da419687f51ece77f99915ed84a677e4c80667eb33c5b1ed15a"
+ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2"
 ENV PLURX_MEDIA_RUNTIME_DIGEST=${PLURX_MEDIA_RUNTIME_DIGEST}
 # The fleet rollout inspects this label on the pulled image ID before it trusts
 # checkout-owned deployment policy. Redeclare the build arg in this final stage:
