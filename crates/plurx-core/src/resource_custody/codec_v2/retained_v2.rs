@@ -41,7 +41,7 @@ pub(crate) struct IndexedOutputEvidence {
 }
 
 impl IndexedOutputEvidence {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", test))]
     pub(crate) fn matches_binding(&self, binding: [u8; 32]) -> bool {
         self.command_binding == binding
     }

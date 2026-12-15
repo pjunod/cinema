@@ -819,7 +819,7 @@ fn close_exact(file: File) -> io::Result<()> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 pub(in crate::adaptive_resources::runtime) enum RetainedFileDigestError {
     Refused,
     CloseUnknown,
@@ -827,7 +827,7 @@ pub(in crate::adaptive_resources::runtime) enum RetainedFileDigestError {
 
 /// Read one original file through the borrowed, verified quarantine
 /// directory. The caller owns the single prepaid handle and chunk.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 pub(in crate::adaptive_resources::runtime) fn digest_exact_retained_file(
     directory: &File,
     name: &std::ffi::CStr,

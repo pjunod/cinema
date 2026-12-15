@@ -23,6 +23,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 pub(crate) struct ImportedRetainedS {
     claim: RetainedSImportClaim,
     pub(super) directories: Mutex<Option<(File, File)>>,
+    #[cfg(test)]
     verification_close_unknown: std::sync::atomic::AtomicBool,
 }
 
@@ -1253,6 +1254,7 @@ impl NodeResourceRuntime {
         Ok(ImportedRetainedS {
             claim,
             directories: Mutex::new(Some((dir, child))),
+            #[cfg(test)]
             verification_close_unknown: std::sync::atomic::AtomicBool::new(false),
         })
     }

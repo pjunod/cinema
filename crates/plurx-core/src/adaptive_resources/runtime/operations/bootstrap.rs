@@ -7,7 +7,7 @@ use v2::scratch::bootstrap::*;
 use v2::scratch::{AssetEventV1, ScratchLifecycleV1};
 #[cfg(unix)]
 pub(super) mod native;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 pub(in crate::adaptive_resources::runtime) use native::readers::{
     digest_exact_retained_file, RetainedFileDigestError,
 };
