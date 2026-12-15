@@ -66,13 +66,15 @@ pub(super) async fn exercise(
         // panics the original task AFTER its actual collector returns; loss
         // of the real summary is a JoinError, not a kernel wait syscall error.
         // No native-close receipt is invented or substituted on that path.
-        tokio::time::timeout_at(deadline.into(), async {
+        // Keep the complete snapshot that witnessed UnknownHeld. A second
+        // advisory read can return None while the ownership book is busy.
+        let counts = tokio::time::timeout_at(deadline.into(), async {
             loop {
-                if runtime
+                if let Some(counts) = runtime
                     .planning_ownership_diagnostics()
-                    .is_some_and(|counts| counts.uncertain_native_owners == 1)
+                    .filter(|counts| counts.uncertain_native_owners == 1)
                 {
-                    break;
+                    break counts;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -83,9 +85,6 @@ pub(super) async fn exercise(
             .accounting()
             .expect("uncertain original charge")
             .used;
-        let counts = runtime
-            .planning_ownership_diagnostics()
-            .expect("complete held original inventory");
         assert_eq!(counts.metadata_owners, 1);
         assert_eq!(counts.native_roles_held, 1);
         assert_eq!(
