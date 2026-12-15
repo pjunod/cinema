@@ -1491,6 +1491,29 @@ class CiCacheContractCase(unittest.TestCase):
                     else:
                         self.assertEqual(outputs["compiler_cache_gb"], expected)
 
+    def test_compiler_cache_shares_the_runner_budget_across_uids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture, _, environment = self._runner_fixture(directory)
+            environment["COMPILER_CACHE"] = "false"
+            _, outputs = self._configure(fixture, environment)
+            root = Path(outputs["cache_root"]).parent
+            sibling = root.with_name(root.name.rsplit("-uid", 1)[0] + "-uid987654")
+            sibling.mkdir()
+            environment["COMPILER_CACHE"] = "true"
+            du = fixture / "bin" / "du"
+            du.write_text(
+                '#!/bin/sh\ncase "$2" in\n'
+                '  *-uid987654) echo 8388608 ;;\n'
+                '  *) echo 0 ;;\nesac\n',
+                encoding="utf-8",
+            )
+            du.chmod(0o755)
+            _, outputs = self._configure(fixture, environment)
+            self.assertEqual(outputs["compiler_cache_gb"], "1")  # 30 - 21 - 8
+            du.write_text('#!/bin/sh\ncase "$2" in *-uid987654) exit 1 ;; *) echo 0 ;; esac\n')
+            _, outputs = self._configure(fixture, environment)
+            self.assertNotIn("compiler_cache_dir", outputs)
+
     def test_reserved_names_are_not_lanes(self):
         for lane in ("sccache", "cargo-home"):
             with self.subTest(lane=lane):

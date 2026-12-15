@@ -269,7 +269,19 @@ runs:
           }
           gib_kib=$((1024 * 1024))
           compiler_used_kib=$(size_kib "$compiler_cache_dir")
-          other_kib=$(( $(size_kib "$(dirname -- "$cache_root")") - compiler_used_kib ))
+          runner_root=$(dirname -- "$cache_root")
+          other_kib=$(( $(size_kib "$runner_root") - compiler_used_kib ))
+          # Match ci-cache-prune's one budget across the runner's UIDs.
+          for sibling in "${runner_root%-uid*}"-uid*; do
+            [ -d "$sibling" ] && [ ! -L "$sibling" ] && [ "$sibling" != "$runner_root" ] || continue
+            [[ "${sibling##*-uid}" =~ ^[0-9]+$ ]] || continue
+            if ! used=$(du -sk "$sibling" 2>/dev/null | awk 'NR == 1 { print $1 }') ||
+                ! [[ "$used" =~ ^[0-9]+$ ]]; then
+              other_kib=$(( CACHE_BUDGET_GB * gib_kib ))
+              break
+            fi
+            other_kib=$(( other_kib + used ))
+          done
           lane_reserve_kib=0
           if [ "$target_persistent" = true ]; then
             lane_reserve_kib=$(( 21 * gib_kib - $(size_kib "$target_dir") ))
