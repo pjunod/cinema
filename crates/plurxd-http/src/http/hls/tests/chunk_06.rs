@@ -2464,6 +2464,7 @@ fn split_master_renders_verified_variants_with_one_common_subtitle_group() {
             language: Some("eng".into()),
             default: true,
             channels: Some(2),
+            joc_complexity: None,
             codec: "mp4a.40.2".into(),
             budget: budget(128_000),
         }],
@@ -2561,7 +2562,7 @@ fn native_split_master_is_written_from_proved_facts() {
         master,
         format!(
             "#EXTM3U\n#EXT-X-VERSION:10\n\
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Main 'Mix'\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"6\",STABLE-RENDITION-ID=\"a1\",URI=\"audio/{b}/index.m3u8\"\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English · Main 'Mix' · AAC 5.1\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"6\",STABLE-RENDITION-ID=\"a1\",URI=\"audio/{b}/index.m3u8\"\n\
 #EXT-X-STREAM-INF:BANDWIDTH=50000000,AVERAGE-BANDWIDTH=30000000,RESOLUTION=3840x2160,FRAME-RATE=23.976,CODECS=\"hev1.2.4.L153.B0,mp4a.40.2\",SUPPLEMENTAL-CODECS=\"dvhe.08.06/db1p\",VIDEO-RANGE=PQ,AUDIO=\"audio\"\n\
 video/{a}/index.m3u8\n",
             a = "a".repeat(64),
@@ -2574,7 +2575,7 @@ video/{a}/index.m3u8\n",
         .master_text()
         .expect("fallback master");
     assert!(master.contains("BANDWIDTH=40000000,AVERAGE-BANDWIDTH=40000000,"));
-    assert!(master.contains("NAME=\"fre\",LANGUAGE=\"fr\""));
+    assert!(master.contains("NAME=\"French · AAC 5.1\",LANGUAGE=\"fr\""));
     assert!(master.contains("STABLE-RENDITION-ID=\"a0\""));
     // A half-known raster is no RESOLUTION, never a refused master.
     file.height = None;

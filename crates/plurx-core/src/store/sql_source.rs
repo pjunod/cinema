@@ -231,21 +231,24 @@ pub(super) fn next_up(item_columns: &str) -> Stmt {
 }
 
 /// Everything after `next_up`'s select list: shared verbatim by
-/// [`progress_rails`] so the two can never pick different episodes.
+/// [`progress_rails`] so the two can never pick different episodes. The grouped watch
+/// query computes the furthest watched ordinal once per show rather than once
+/// per candidate episode.
 const NEXT_UP_FROM: &str = "FROM items e JOIN items season ON season.id = e.parent_id \
              JOIN items show ON show.id = season.parent_id \
+             JOIN ( \
+                 SELECT se.parent_id AS show_id, \
+                        MAX(se.season_number*100000 + ep.episode_number) AS watched_ordinal \
+                 FROM watch_state w JOIN items ep ON ep.id = w.item_id AND ep.kind = 'episode' \
+                 JOIN items se ON se.id = ep.parent_id \
+                 WHERE w.user_id = @user_id@ AND w.watched = 1 \
+                 GROUP BY se.parent_id \
+             ) progress ON progress.show_id = show.id \
              WHERE e.kind = 'episode' \
                AND e.id NOT IN (SELECT item_id FROM watch_state \
                                 WHERE user_id = @user_id@ AND (watched = 1 OR position_ms > 0)) \
-               AND (season.season_number*100000 + e.episode_number) > ( \
-                   SELECT COALESCE(MAX(se.season_number*100000 + ep.episode_number), -1) \
-                   FROM watch_state w JOIN items ep ON ep.id = w.item_id AND ep.kind = 'episode' \
-                   JOIN items se ON se.id = ep.parent_id \
-                   WHERE w.user_id = @user_id@ AND w.watched = 1 AND se.parent_id = show.id) \
-               AND show.id IN (SELECT sh.id FROM watch_state w \
-                   JOIN items ep ON ep.id = w.item_id AND ep.kind = 'episode' \
-                   JOIN items se ON se.id = ep.parent_id JOIN items sh ON sh.id = se.parent_id \
-                   WHERE w.user_id = @user_id@ AND w.watched = 1) \
+               AND (season.season_number*100000 + e.episode_number) \
+                   > COALESCE(progress.watched_ordinal, -1) \
                AND show.id NOT IN (SELECT sh.id FROM watch_state w \
                    JOIN items ep ON ep.id = w.item_id AND ep.kind = 'episode' \
                    JOIN items se ON se.id = ep.parent_id JOIN items sh ON sh.id = se.parent_id \
@@ -326,6 +329,68 @@ mod tests {
             .expect("the SQLite dialect has contiguous numeric placeholders");
         super::super::hiqlite::validate_sql(&hiqlite)
             .expect("the replicated dialect introduces placeholders in binding order");
+    }
+
+    #[test]
+    fn next_up_groups_watched_ordinals_once_and_preserves_user_isolation_and_nulls() {
+        let db = rusqlite::Connection::open_in_memory().expect("next up fixture");
+        db.execute_batch(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, kind TEXT, parent_id INTEGER,
+                                season_number INTEGER, episode_number INTEGER, title TEXT,
+                                sort_title TEXT, poster_path TEXT);
+             CREATE TABLE watch_state(user_id INTEGER, item_id INTEGER, watched INTEGER,
+                                      position_ms INTEGER, PRIMARY KEY(user_id, item_id));
+             INSERT INTO items(id, kind, parent_id, season_number, episode_number, sort_title) VALUES
+              (1, 'show', NULL, NULL, NULL, 'A'),
+              (2, 'show', NULL, NULL, NULL, 'B'),
+              (3, 'show', NULL, NULL, NULL, 'C'),
+              (10, 'season', 1, 1, NULL, ''),
+              (20, 'season', 2, 2, NULL, ''),
+              (30, 'season', 3, 3, NULL, ''),
+              (100, 'episode', 10, NULL, 1, ''),
+              (101, 'episode', 10, NULL, 2, ''),
+              (102, 'episode', 10, NULL, 2, ''),
+              (103, 'episode', 10, NULL, 3, ''),
+              (104, 'episode', 10, NULL, NULL, ''),
+              (200, 'episode', 20, NULL, NULL, ''),
+              (201, 'episode', 20, NULL, 1, ''),
+              (300, 'episode', 30, NULL, 1, ''),
+              (301, 'episode', 30, NULL, 2, '');
+             INSERT INTO watch_state VALUES
+              (1,100,1,0), (1,200,1,0), (2,300,1,0), (2,103,1,0);",
+        )
+        .expect("watched null, tied next and independent users");
+        let sql = next_up("e.id, e.title").sqlite();
+        let mut explain = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("next up plan");
+        let detail = explain
+            .query_map([1_i64, 20], |row| row.get::<_, String>(3))
+            .expect("plan rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan details")
+            .join("\n");
+        assert!(
+            (detail.contains("MATERIALIZE progress") || detail.contains("CO-ROUTINE progress"))
+                && !detail.contains("CORRELATED SCALAR SUBQUERY"),
+            "{detail}"
+        );
+        let mut statement = db.prepare(&sql).expect("next up statement");
+        let mut next = |user| {
+            statement
+                .query_map([user, 20], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(4)?))
+                })
+                .expect("next up rows")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("next up results")
+        };
+        let first = next(1);
+        assert_eq!(first.len(), 2);
+        assert!([101, 102].contains(&first[0].0));
+        assert_eq!(first[0].1, 100_002);
+        assert_eq!(first[1], (201, 200_001));
+        assert_eq!(next(2), [(301, 300_002)]);
     }
 
     #[test]

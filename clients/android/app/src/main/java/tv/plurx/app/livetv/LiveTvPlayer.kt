@@ -90,6 +90,10 @@ data class LiveTvPlayerState(
     val guide: LiveTvGuide? = null,
     val watching: LiveTvChannel? = null,
     val status: LiveTvStatus? = null,
+    /** The session [status] was read for; playback info checks `sent_stream` against it. */
+    val statusSession: String? = null,
+    /** When [status] was read (elapsed realtime), so playback info can draw its age. */
+    val statusObservedAtMs: Long? = null,
 )
 
 /** Dedicated live player: no VOD controller, watch progress, queue or timeline. */
@@ -404,6 +408,8 @@ class LiveTvPlayer private constructor(context: Context) {
                             val current = mutableState.value
                             mutableState.value = current.copy(
                                 status = status,
+                                statusSession = started.session_id,
+                                statusObservedAtMs = android.os.SystemClock.elapsedRealtime(),
                                 watching = observed?.takeIf { it.id == current.watching?.id }
                                     ?: current.watching,
                                 channels = if (observed == null) current.channels else current.channels.map {

@@ -1781,6 +1781,7 @@ async fn client_event_joins_and_persists_every_live_session_measurement() {
         suspended: true,
         suspend_count: 1,
         placement: Default::default(),
+        sent_stream: None,
     };
     emit_client_playback_event(Arc::clone(&store), event, Some(&info), None, None);
     let row = tokio::time::timeout(Duration::from_secs(2), async {

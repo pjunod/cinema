@@ -183,12 +183,27 @@ class KnownRedContractTest(unittest.TestCase):
         # private two-daemon lab; the two private_* entries are child processes
         # their parent test executes. Bind each identity to its exact reason.
         adaptive_environment_reasons = {
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/runtime_tests.rs::"
+            "adaptive_resources::runtime::operations::copy_vod::runtime_tests::bounded_native_copy_publishes_valid_media_and_refunds_after_leaf_close":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/runtime_tests.rs::"
+            "adaptive_resources::runtime::operations::copy_vod::runtime_tests::bounded_native_copy_preclone_refusal_closes_exact_original_arm_and_refunds":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/runtime_tests.rs::"
+            "adaptive_resources::runtime::operations::copy_vod::runtime_tests::bounded_native_copy_root_only_cancel_closes_enforced_leaf_and_refunds":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
             "crates/plurx-core/src/adaptive_resources/runtime/finite_vod/tests/retirement_readers.rs::"
             "adaptive_resources::runtime::operations::finite_retirement_reader_tests::bounded_native_software_preclone_refusal_settles_exact_original_arm":
                 "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
             "crates/plurx-core/src/adaptive_resources/runtime/finite_vod/tests/retirement_readers.rs::"
             "adaptive_resources::runtime::operations::finite_retirement_reader_tests::bounded_native_software_vod_retires_original_and_reuses_capacity":
                 "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/adaptive_resources/runtime/finite_vod/tests/retirement_readers.rs::"
+            "adaptive_resources::runtime::operations::finite_retirement_reader_tests::bounded_native_software_vod_consumes_same_paid_successor_grant":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/process/contained_launch.rs::"
+            "process::contained_launch::tests::delegated_root_outlives_the_thread_that_launched_it":
+                "requires explicit delegated cgroup2 root and clone3; proves the root outlives its launching thread",
             "crates/plurx-core/src/process/contained_launch.rs::"
             "process::contained_launch::tests::private_contained_child_entry":
                 "private child executable entry; invoked only by delegated cgroup test",

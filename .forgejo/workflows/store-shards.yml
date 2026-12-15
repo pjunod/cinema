@@ -46,57 +46,24 @@ on:
         default: '40'
 
 jobs:
-  shard:
+  build:
     if: github.server_url != 'https://github.com'
-    name: replicated Store shard ${{ matrix.shard_index }}
-    # Every shard selects the same label set, so a shard cannot be pinned to a
-    # runner class of its own — which is precisely how shard 1 came to ask for
-    # `ci-store-shard-1`, a label no runner has ever carried, and would have
-    # queued every pull request forever the moment this path became required.
-    # `validation/runner-fleet.toml` now says what the fleet carries and
-    # `make operations-check` rejects a label no rostered runner answers to.
+    name: replicated Store test binary
+    # Built once, hermetically (Dockerfile.store-shard), and shared by every
+    # shard. Building it per shard cost each shard a full debug build of
+    # plurx-core and capped the shard count at the Store build hosts.
     runs-on: [ci-nonvoter-store]
-    # Each full partition gets a cold-build budget below the runner's 3h cap.
-    timeout-minutes: ${{ inputs.shard-timeout-minutes }}
+    timeout-minutes: 90
     continue-on-error: ${{ inputs.execution-mode == 'shadow' }}
-    env:
-      # The shard count lives here once and both `validation.store_shard`
-      # invocations read it. The matrix below is the only other place the
-      # number appears, because a matrix cannot be built from `env` — and a
-      # mismatch between the two still fails closed rather than silently
-      # dropping tests: `validation/store_shard.py` rejects a receipt set whose
-      # size or index set disagrees with the count the receipts declare.
-      #
-      # Two, because the qualified Store alias has two physical nonvoter slots.
-      # One physical
-      # host may hold only one — so this number is bounded by eligible hosts
-      # rather than chosen, and `make operations-check` fails when it exceeds
-      # the slots `validation/runner-fleet.toml` records. The floor is two,
-      # enforced by `validation/store_shard.py` in `assigned_tests` and again
-      # in the aggregate validator, so the count can track the fleet up and
-      # down without ever collapsing into a single unsharded job wearing the
-      # sharded lane's name.
-      SHARD_COUNT: "2"
-    strategy:
-      fail-fast: false
-      matrix:
-        # One shard per `ci-nonvoter-store` slot: `lab1` and `lab2`, one per
-        # physical non-voter host. Keep this list and SHARD_COUNT in step —
-        # `make operations-check` fails when they disagree, and when the count
-        # exceeds the number of slots the fleet actually carries.
-        shard_index: [0, 1]
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          fetch-depth: 0
       - id: buildx-cache
         uses: ./.github/actions/buildx-cache
         with:
-          lane: cluster-store-shard-${{ matrix.shard_index }}
+          lane: cluster-store-build
       - name: Build the exact Store test binary
-        id: build_store_binary
-        continue-on-error: true
         uses: https://github.com/docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -108,8 +75,124 @@ jobs:
             PLURX_BUILD_REF=${{ github.sha }}
             PLURX_BUILD_SHA=${{ github.sha }}
             PLURX_MEASURE_COVERAGE=${{ inputs.measure-coverage }}
-          cache-from: ${{ steps.buildx-cache.outputs.local != 'true' && format('type=gha,scope=cluster-store-shard-{0}', matrix.shard_index) || '' }}
-          cache-to: ${{ steps.buildx-cache.outputs.local != 'true' && format('type=gha,mode=max,scope=cluster-store-shard-{0}', matrix.shard_index) || '' }}
+          cache-from: ${{ steps.buildx-cache.outputs.local != 'true' && 'type=gha,scope=cluster-store-build' || '' }}
+          cache-to: ${{ steps.buildx-cache.outputs.local != 'true' && 'type=gha,mode=max,scope=cluster-store-build' || '' }}
+      - name: Share the Store test binary with the shards
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: store-contract-binary
+          path: |
+            store-contract-export/store_contract.xz
+            store-contract-export/rustc-vv.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+      - name: Bound persistent BuildKit state
+        if: always() && steps.buildx-cache.outputs.local == 'true'
+        env:
+          BUILDER_NAME: ${{ steps.buildx-cache.outputs.builder-name }}
+        run: scripts/ci-buildkit-prune "$BUILDER_NAME" 50
+
+  shard:
+    needs: build
+    if: github.server_url != 'https://github.com' && (always())
+    name: replicated Store shard ${{ matrix.shard_index }}
+    # Small shards instead of two whole-host ones: each runs about
+    # 1/SHARD_COUNT of the inventory, one test at a time, so a failed or lost
+    # shard reruns in minutes instead of two hours.
+    #
+    # Every shard asks for CI Fleet's ephemeral label: its scheduler boots a
+    # fresh one-job Firecracker VM for the shard on a non-voter slot its Store
+    # policy lists, and deletes it after (validation/runner-fleet.toml
+    # `[[ephemeral_jobs]]`). The slot's budget keeps co-located shards from
+    # oversubscribing the host. The VM is
+    # 2 vCPU / 5 GiB; the guest gives the container 2 CPUs and 3 GiB. Two whole
+    # CPUs is the floor: at 1.5 a three-voter startup times out even alone,
+    # while ten 2-CPU shards on one host ran three clean passes, each shard
+    # peaking under 1 GiB (Billy measurement, 2026-12-13).
+    runs-on: [ci-fleet-plurx-store-v1]
+    container:
+      # Coverage runs need the Rust toolchain's LLVM tools from plurx-ci; every
+      # other run pulls the slim shard runtime (Dockerfile.store-shard-runtime,
+      # 126 MB compressed against plurx-ci's 1.65 GB).
+      image: ${{ format(inputs.measure-coverage && '{0}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d' || '{0}/noirr/plurx-store-shard@sha256:fe9d81be0d642915fb60c27b87f38798812cea5bbb45a2e9ac39e5cf6f99c4eb', vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid') }}
+      options: --memory 3072m --memory-swap 3072m --cpus 2 --cpuset-cpus 0-1 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: ${{ inputs.shard-timeout-minutes }}
+    continue-on-error: ${{ inputs.execution-mode == 'shadow' }}
+    env:
+      # The shard count lives here once and both `validation.store_shard`
+      # invocations read it. The matrix below is the only other place the
+      # number appears, because a matrix cannot be built from `env` — and a
+      # mismatch between the two still fails closed rather than silently
+      # dropping tests: `validation/store_shard.py` rejects a receipt set whose
+      # size or index set disagrees with the count the receipts declare. The
+      # floor is two, enforced in `assigned_tests` and the aggregate validator.
+      SHARD_COUNT: "12"
+    strategy:
+      fail-fast: false
+      matrix:
+        shard_index: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - name: Verify the container bounds the VM's guest set
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=3221225472 memory.swap.max=0 'cpu.max=200000 100000' cpuset.cpus.effective=0-1 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # store_shard binds receipts to HEAD's commit and tree only, and the
+          # binary carries its fixtures, so a shard needs only `validation/`
+          # checked out, from a blobless, single-commit fetch.
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: validation
+      - name: Fetch the shared Store test binary
+        id: build_store_binary
+        if: needs.build.result == 'success'
+        continue-on-error: true
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: store-contract-binary
+          path: store-contract-export
+      - name: Restore the executable Store test binary
+        if: steps.build_store_binary.outcome == 'success'
+        run: |
+          python3 - store-contract-export/store_contract.xz store-contract-export/store_contract <<'PYTHON'
+          import lzma, shutil, sys
+          with lzma.open(sys.argv[1]) as source, open(sys.argv[2], "xb") as target:
+              shutil.copyfileobj(source, target, 1 << 20)
+          PYTHON
+          rm store-contract-export/store_contract.xz
+          chmod 0755 store-contract-export/store_contract
       - name: Install matching LLVM report tools
         if: inputs.measure-coverage && steps.build_store_binary.outcome == 'success'
         uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
@@ -117,7 +200,6 @@ jobs:
           components: llvm-tools-preview
       - name: Prepare a fresh Store profile directory
         if: inputs.measure-coverage && steps.build_store_binary.outcome == 'success'
-        shell: bash
         run: |
           set -euo pipefail
           profile_dir="$(mktemp -d "$RUNNER_TEMP/store-coverage.XXXXXX")"
@@ -185,21 +267,24 @@ jobs:
       - name: Remove the Store shard profile scratch directory
         if: always() && inputs.measure-coverage && env.STORE_COVERAGE_WORK != ''
         run: rm -rf -- "$STORE_COVERAGE_WORK"
-      - name: Bound persistent BuildKit state
-        if: always() && steps.buildx-cache.outputs.local == 'true'
-        env:
-          BUILDER_NAME: ${{ steps.buildx-cache.outputs.builder-name }}
-        run: scripts/ci-buildkit-prune "$BUILDER_NAME" 50
       - name: Propagate the Store shard result
         if: >-
           always() &&
           (steps.build_store_binary.outcome != 'success' ||
           steps.store_shard.outcome != 'success')
         run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   lineage:
     name: replicated Store schema lineage
-    needs: shard
+    # Independent of the shards: lineage builds and runs its own binary and reads
+    # no shard output, result or artifact, so it starts with them. Only
+    # `aggregate` needs both. The Store label is host-exclusive, so the scheduler
+    # still queues lineage on a slot; an edge here only added a serial hop.
     if: github.server_url != 'https://github.com' && (inputs.execution-mode == 'official-image' || inputs.execution-mode == 'promotion')
     runs-on: [ci-nonvoter-store]
     timeout-minutes: 90
@@ -286,7 +371,7 @@ jobs:
           last-used: ${{ steps.cargo-cache.outputs.last-used }}
 
   aggregate:
-    name: replicated Store shard union
+    name: replicated Store union check
     needs: [shard, lineage]
     outputs:
       official_verified: ${{ steps.official.outputs.verified }}

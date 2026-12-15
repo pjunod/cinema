@@ -5,7 +5,7 @@ use plurx_core::store::{
     background_jobs::{
         CandidateQuery, ClaimJob, EnqueueJob, JobKind, JobPayload, JobRequest, JobSettlement,
     },
-    subtitle_translation::{RangeRecipe, SourceRevision, TranslationProfile},
+    subtitle_translation::{RangeRecipe, SourceProofKind, SourceRevision, TranslationProfile},
     subtitle_translation_mutation::{TranslationAction, TranslationMutation},
     Store,
 };
@@ -13,7 +13,10 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-async fn read(store: &dyn Store, query: TranslationQuery) -> Result<Vec<Value>, StoreError> {
+pub(super) async fn read(
+    store: &dyn Store,
+    query: TranslationQuery,
+) -> Result<Vec<Value>, StoreError> {
     tokio::time::timeout(
         Duration::from_secs(2),
         store.read_subtitle_translation(TranslationRead {
@@ -26,7 +29,7 @@ async fn read(store: &dyn Store, query: TranslationQuery) -> Result<Vec<Value>, 
     .map_err(|_| StoreError::Task("worker_observation_unavailable".into()))?
 }
 
-fn number(v: &Value) -> Option<i64> {
+pub(super) fn number(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_str()?.parse().ok())
 }
 fn demand_wants(d: &Value, core: i64, width: i64) -> bool {
@@ -111,14 +114,49 @@ async fn speech_demand(
     .then_some(SpeechDemand::Finish))
 }
 
-/// Whether this node's current boot holds the source binding the store
-/// requires before it accepts this operation's published cues.
-async fn bound_this_boot(
+/// The revision key and proof of the source binding this node's current boot
+/// holds for the operation's epoch, which the store requires before it
+/// accepts the operation's published cues.
+pub(super) async fn this_boot_binding(
     store: &dyn Store,
     boot: super::WorkerBoot<'_>,
     asset_id: &str,
     operation_id: &str,
     epoch: i64,
+) -> Result<Option<(String, SourceProofKind)>, StoreError> {
+    Ok(read(
+        store,
+        TranslationQuery::SourceBinding {
+            asset_id: asset_id.into(),
+            node_id: boot.node_id.to_owned(),
+        },
+    )
+    .await?
+    .iter()
+    .find(|b| {
+        b["operation_id"] == operation_id
+            && number(&b["operation_epoch"]) == Some(epoch)
+            && b["boot_id"] == boot.boot_id
+            && b["preparation_ready"] == true
+    })
+    .and_then(|b| {
+        Some((
+            b["source_sha256"].as_str()?.to_owned(),
+            serde_json::from_value(b["source_proof_kind"].clone()).ok()?,
+        ))
+    }))
+}
+
+/// Whether this boot bound the operation's current epoch to its own
+/// node-local proof keyed by `key`, ready or not. A retried preparation
+/// clears readiness but keeps the binding it is about to replace.
+async fn this_boot_bound(
+    store: &dyn Store,
+    boot: super::WorkerBoot<'_>,
+    asset_id: &str,
+    operation_id: &str,
+    epoch: i64,
+    key: &str,
 ) -> Result<bool, StoreError> {
     Ok(read(
         store,
@@ -133,8 +171,25 @@ async fn bound_this_boot(
         b["operation_id"] == operation_id
             && number(&b["operation_epoch"]) == Some(epoch)
             && b["boot_id"] == boot.boot_id
-            && b["preparation_ready"] == true
+            && b["source_sha256"] == key
+            && b["source_proof_kind"] == "local"
     }))
+}
+
+/// Whether this node's current boot holds the source binding the store
+/// requires before it accepts this operation's published cues.
+async fn bound_this_boot(
+    store: &dyn Store,
+    boot: super::WorkerBoot<'_>,
+    asset_id: &str,
+    operation_id: &str,
+    epoch: i64,
+) -> Result<bool, StoreError> {
+    Ok(
+        this_boot_binding(store, boot, asset_id, operation_id, epoch)
+            .await?
+            .is_some(),
+    )
 }
 
 /// Existing signed node observations decide availability; no new liveness timer.
@@ -434,22 +489,22 @@ async fn schedule(state: &Manager<'_>) -> Result<bool, StoreError> {
         else {
             continue;
         };
-        let binding = op["asset_id"]
-            .as_str()
-            .zip(state.worker.models.translation.cached(&file).await);
-        let (asset, held) = match binding {
-            Some((asset, held))
-                if bound_this_boot(
-                    state.worker.store.as_ref(),
-                    state.worker.boot(),
-                    asset,
-                    &operation_id,
-                    epoch,
-                )
-                .await? =>
-            {
-                (asset, held)
-            }
+        let translation = &state.worker.models.translation;
+        let binding = match op["asset_id"].as_str().zip(translation.cached(&file).await) {
+            Some((asset, held)) => this_boot_binding(
+                state.worker.store.as_ref(),
+                state.worker.boot(),
+                asset,
+                &operation_id,
+                epoch,
+            )
+            .await?
+            .filter(|(key, proof)| translation.vouches(&held, *proof, key))
+            .map(|(key, proof)| (asset, key, proof)),
+            None => None,
+        };
+        let (asset, key, proof) = match binding {
+            Some(bound) => bound,
             _ => {
                 if let Some(requested_by) = number(&op["finish_requested_by"]) {
                     // A restarted producer re-attests this operation through
@@ -466,8 +521,8 @@ async fn schedule(state: &Manager<'_>) -> Result<bool, StoreError> {
                 operation_id: operation_id.clone(),
                 operation_epoch: epoch,
                 source: source.clone(),
-                source_sha256: held.sha256().into(),
-                source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+                source_sha256: key.clone(),
+                source_proof: proof,
                 profile: profile.clone(),
                 audio_index: number(&op["audio_index"])
                     .ok_or_else(|| StoreError::Task("translation audio identity".into()))?,
@@ -557,7 +612,159 @@ async fn schedule(state: &Manager<'_>) -> Result<bool, StoreError> {
     Ok(demanded)
 }
 
-async fn execute(
+/// How a preparation proves its source.
+#[derive(Debug)]
+pub(super) enum PrepareProof {
+    /// The complete content digest: the operation's asset is keyed by it, or
+    /// this boot already hashed the held object completely.
+    Content,
+    /// This boot's node-local attestation; the complete digest follows in
+    /// the background and promotes the asset.
+    Local,
+    /// The operation's provisional asset, which an earlier boot promoted:
+    /// its revision key, joined with the complete digest this boot hashed.
+    Promoted { key: String },
+    /// The operation's provisional asset was attested for another object of
+    /// this node and has been discarded; its operation re-proves in a new epoch.
+    Discarded,
+}
+
+/// Prove the preparation's source. A new operation, or one on an unpromoted
+/// provisional asset, binds a node-local attestation in milliseconds. An
+/// operation whose asset already holds a complete digest keeps proving that
+/// digest with a full hash before it binds.
+pub(super) async fn prepare_source(
+    worker: &super::LocalWorker<'_>,
+    file: &plurx_core::domain::MediaFile,
+    revision: &SourceRevision,
+    operation_id: &str,
+    fence: &JobFence,
+    admission: &crate::fragment_admission::FragmentAdmission,
+    cancel: &CancellationToken,
+) -> Result<(Arc<runtime::VerifiedSource>, PrepareProof), StoreError> {
+    let store = worker.store.as_ref();
+    let op = read(
+        store,
+        TranslationQuery::Operation {
+            operation_id: operation_id.into(),
+        },
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| StoreError::Task("translation operation identity".into()))?;
+    let asset = op["asset_id"].as_str();
+    let kind = asset.and_then(|_| {
+        serde_json::from_value::<SourceProofKind>(op["source_proof_kind"].clone()).ok()
+    });
+    let key = op["content_revision"].as_str();
+    let promoted = op["content_sha256"].as_str().is_some();
+    let needs_content = match kind {
+        Some(SourceProofKind::Sha256) => true,
+        Some(SourceProofKind::Local) => promoted,
+        None => false,
+    };
+    let translation = &worker.models.translation;
+    let held = match translation.cached(file).await {
+        Some(held) if !needs_content || held.content_sha256().is_some() => held,
+        _ => {
+            let proved = Arc::new(if needs_content {
+                runtime::verify_source(worker.execution(), file, revision, fence, admission, cancel)
+                    .await?
+            } else {
+                runtime::attest_local_source(worker.execution(), file, revision, fence, cancel)
+                    .await?
+            });
+            translation.remember(proved.clone()).await;
+            proved
+        }
+    };
+    // This boot bound the operation's provisional asset to another held
+    // object: the source changed under it. A binding of another node or boot
+    // is the store's to replace when this preparation binds.
+    let replaced_here = match (kind, key, asset) {
+        (Some(SourceProofKind::Local), Some(key), Some(asset))
+            if !promoted && !translation.vouches(&held, SourceProofKind::Local, key) =>
+        {
+            let epoch = number(&op["operation_epoch"])
+                .ok_or_else(|| StoreError::Task("translation epoch".into()))?;
+            this_boot_bound(store, worker.boot(), asset, operation_id, epoch, key).await?
+        }
+        _ => false,
+    };
+    let proof = match (kind, key, asset) {
+        (Some(SourceProofKind::Sha256), ..) => PrepareProof::Content,
+        (Some(SourceProofKind::Local), Some(key), _) if promoted => PrepareProof::Promoted {
+            key: key.to_owned(),
+        },
+        (Some(SourceProofKind::Local), _, Some(asset)) if replaced_here => {
+            discard_provisional(store, worker.boot(), asset).await?;
+            PrepareProof::Discarded
+        }
+        (Some(SourceProofKind::Local), ..) => PrepareProof::Local,
+        _ if held.content_sha256().is_some() => PrepareProof::Content,
+        _ => PrepareProof::Local,
+    };
+    Ok((held, proof))
+}
+
+/// Retire this node's provisional asset whose attested object no longer
+/// holds, and suspend its operation into a new epoch.
+pub(super) async fn discard_provisional(
+    store: &dyn Store,
+    boot: super::WorkerBoot<'_>,
+    asset_id: &str,
+) -> Result<(), StoreError> {
+    store
+        .discard_provisional_translation_sources(
+            plurx_core::store::subtitle_translation_publication::DiscardProvisionalSources {
+                node_id: boot.node_id.to_owned(),
+                boot_id: boot.boot_id.to_owned(),
+                asset_id: Some(asset_id.into()),
+                now_ms: crate::clock::clock_ms(),
+            },
+        )
+        .await
+}
+
+/// Queue background promotion of the provisional asset this preparation
+/// just bound under this boot's local key.
+async fn enqueue_promotion(
+    worker: &super::LocalWorker<'_>,
+    file: &plurx_core::domain::MediaFile,
+    operation_id: &str,
+    key: &str,
+    held: &Arc<runtime::VerifiedSource>,
+) -> Result<(), StoreError> {
+    let Some(op) = read(
+        worker.store.as_ref(),
+        TranslationQuery::Operation {
+            operation_id: operation_id.into(),
+        },
+    )
+    .await?
+    .pop() else {
+        return Ok(());
+    };
+    if let (Some(asset_id), Some(epoch)) = (op["asset_id"].as_str(), number(&op["operation_epoch"]))
+    {
+        if op["content_revision"] == key && op["content_sha256"].is_null() {
+            super::promotion::enqueue(
+                &worker.models.translation,
+                super::promotion::Promotion {
+                    asset_id: asset_id.into(),
+                    operation_id: operation_id.into(),
+                    operation_epoch: epoch,
+                    revision_key: key.into(),
+                    file: file.clone(),
+                    source: held.clone(),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn execute(
     worker: &super::LocalWorker<'_>,
     source: &JobPayload,
     fence: &JobFence,
@@ -603,30 +810,34 @@ async fn execute(
     super::selected_file_capability(worker.store.as_ref(), &file, audio_index)
         .await
         .map_err(|e| StoreError::Task(e.into()))?;
-    let held = match worker.models.translation.cached(&file).await {
-        Some(held) => held,
-        // Preparation alone verifies the source and records this boot's
-        // binding. A range never re-verifies on its own: its publication
+    let (held, proof) = match source {
+        // Preparation alone proves the source and records this boot's
+        // binding. A range never re-proves on its own: its publication
         // would be refused without that binding.
-        None if matches!(source, JobPayload::SubtitleTranslationRange { .. }) => {
-            return Err(StoreError::Task("source_unverified".into()));
+        JobPayload::SubtitleTranslationRange { .. } => {
+            match worker.models.translation.cached(&file).await {
+                Some(held) => (held, None),
+                None => return Err(StoreError::Task("source_unverified".into())),
+            }
         }
-        None => {
-            let verified = Arc::new(
-                runtime::verify_source(
-                    worker.execution(),
-                    &file,
-                    &revision,
-                    fence,
-                    admission,
-                    cancel,
-                )
-                .await?,
-            );
-            worker.models.translation.remember(verified.clone()).await;
-            verified
+        JobPayload::SubtitleTranslationPrepare { operation_id, .. } => {
+            let (held, proof) = prepare_source(
+                worker,
+                &file,
+                &revision,
+                operation_id,
+                fence,
+                admission,
+                cancel,
+            )
+            .await?;
+            (held, Some(proof))
         }
+        _ => return Ok(false),
     };
+    if matches!(proof, Some(PrepareProof::Discarded)) {
+        return Ok(false);
+    }
     if !interested(
         worker.store.as_ref(),
         source,
@@ -683,17 +894,49 @@ async fn execute(
             } else {
                 None
             };
-            fence
+            let content = || {
+                held.content_sha256()
+                    .map(str::to_owned)
+                    .ok_or_else(|| StoreError::Task("source_unverified".into()))
+            };
+            let Some(proof) = proof else {
+                return Ok(false);
+            };
+            let (key, kind, content_sha256) = match &proof {
+                PrepareProof::Content => (content()?, SourceProofKind::Sha256, None),
+                PrepareProof::Local => (held.local_key().to_owned(), SourceProofKind::Local, None),
+                PrepareProof::Promoted { key } => {
+                    (key.clone(), SourceProofKind::Local, Some(content()?))
+                }
+                PrepareProof::Discarded => return Ok(false),
+            };
+            let bound = fence
                 .bind_translation_source(
                     source.clone(),
-                    held.sha256().into(),
+                    key.clone(),
+                    kind,
+                    content_sha256,
                     artifacts::identity_key(held.identity()),
                     resolved_language,
                 )
-                .await
+                .await?;
+            if bound {
+                match proof {
+                    PrepareProof::Promoted { key } => worker.models.translation.adopt(&held, &key),
+                    PrepareProof::Local => {
+                        enqueue_promotion(worker, &file, operation_id, &key, &held).await?
+                    }
+                    PrepareProof::Content | PrepareProof::Discarded => {}
+                }
+            }
+            Ok(bound)
         }
         JobPayload::SubtitleTranslationRange { recipe, .. } => {
-            if recipe.source_sha256 != held.sha256() {
+            if !worker
+                .models
+                .translation
+                .vouches(&held, recipe.source_proof, &recipe.source_sha256)
+            {
                 return Err(StoreError::Task("source_changed".into()));
             }
             if !bound_this_boot(
@@ -777,16 +1020,44 @@ pub async fn worker_pass(
         .translation
         .maintenance_at
         .load(std::sync::atomic::Ordering::Relaxed);
+    // The first pass of each boot runs this, so provisional assets an
+    // earlier boot of this node attested retire before any new binding.
+    // Each step runs on its own: a failed one is retried next pass and
+    // never holds back the others.
     if now.saturating_sub(previous) >= 60000 {
-        state.worker.store.maintain_translation_cache(now).await?;
-        state
+        let maintained = state.worker.store.maintain_translation_cache(now).await;
+        if let Err(error) = &maintained {
+            tracing::warn!(%error, "translation cache maintenance deferred");
+        }
+        let discarded = state
             .worker
-            .models
-            .translation
-            .maintenance_at
-            .store(now, std::sync::atomic::Ordering::Relaxed);
+            .store
+            .discard_provisional_translation_sources(
+                plurx_core::store::subtitle_translation_publication::DiscardProvisionalSources {
+                    node_id: state.worker.node_id.to_owned(),
+                    boot_id: state.worker.models.boot_id.clone(),
+                    asset_id: None,
+                    now_ms: now,
+                },
+            )
+            .await;
+        if let Err(error) = &discarded {
+            tracing::warn!(%error, "earlier-boot provisional translation sources not yet retired");
+        }
+        if maintained.is_ok() && discarded.is_ok() {
+            state
+                .worker
+                .models
+                .translation
+                .maintenance_at
+                .store(now, std::sync::atomic::Ordering::Relaxed);
+        }
     }
-    let demanded = schedule(state).await?;
+    let scheduled = schedule(state).await;
+    if let Err(error) = super::promotion::pass(&state.worker).await {
+        tracing::warn!(%error, "provisional translation source promotion deferred");
+    }
+    let demanded = scheduled?;
     let authority = Arc::clone(&state.worker.authority);
     let after = state
         .worker

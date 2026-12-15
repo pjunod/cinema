@@ -136,7 +136,7 @@ failure outputs, and no unrelated edits in the implementation checkout.
 | Decision | Contract |
 |---|---|
 | Show directory | Recognized `Show/Season N/file`, using the parser's existing season-directory grammar, strictly below a library root. |
-| Movie directory | Direct parent `Title (YYYY)` below a library root; the directory/filename title-year consistency rule in §4.2 prevents collection-folder capture. Undated parents are deferred. |
+| Movie directory | Direct parent `Title (YYYY)` below a library root; the directory/filename title-year consistency rule in §4.2 prevents collection-folder capture. Undated parents are deferred. Since 2026-12-13 Curator's generated `(Manual copy <hex>)` siblings belong to the same family, as for shows. |
 | Path representation | Use the canonical strings already written to `files.path`; no database path rewrite. Derive separator-aware bounds as in §4.3. |
 | Duplicate placement | Existing incoming-season owner first, then oldest `(added_at, id)`; report, continue indexing. |
 | Provider hint | After placement, series ID only for episodeish requests; atomically absent-or-equal. |
@@ -203,8 +203,11 @@ Movie recognition accepts a direct parent ending in a parenthesized four-digit
 year parsed by the existing year rule. Parse the filename's title/year as
 well as the parent's. If the filename supplies a nonempty title or year that
 contradicts the cleaned parent title or explicit parent year, return no
-directory identity. Ignore only release cruft and the existing case policy;
-do not erase region qualifiers or punctuation to force agreement. This
+directory identity. Ignore release cruft, case, and (since 2026-12-13)
+punctuation and spacing: titles agree when their letters and digits match,
+because `Title: Subtitle` reaches disk as `Title - Subtitle` or
+`Title Subtitle` (RCA, 2026-12-13). Do not erase region qualifiers or other
+words to force agreement. This
 bounded rule covers normal `Title (Year)/Title.Year.quality.mkv` variants,
 including filenames that themselves carry a year, while preventing a broad
 collection parent from grouping differently named films. Root-level movies,
@@ -253,7 +256,8 @@ WHERE f.path >= :lower AND f.path < :upper
 Expand the projection/order using the existing item row decoder. This query
 is a range prefilter, not proof that every deeper descendant belongs to the
 exact recognized directory. Reject evidence under a nested second show or
-movie directory: its parser-derived directory must equal the requested one.
+movie directory: its parser-derived directory must equal the requested one,
+or belong to the same generated-copy family (`directory_family_identity`).
 Implement that exact-directory filter in SQL or in a shared parser helper
 on the range's evidence rows; keep it identical across backends. Do not use
 one arbitrary `MIN(path)` as proof that all required evidence was considered.

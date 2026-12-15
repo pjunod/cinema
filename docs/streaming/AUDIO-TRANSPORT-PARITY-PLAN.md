@@ -29,7 +29,7 @@ E-13ACC64C38 evidence, not re-measured.
 | --- | --- |
 | Progressive, muxed fMP4 copy | aac, ac3, eac3, mp3, flac, alac |
 | Muxed fMP4 copy with `MuxedFmp4CopyClaim` | plus TrueHD (decoder or passthrough sink) and DTS (decoder only) |
-| Split HLS (`split_soundtrack_should_copy`) | aac, ac3, eac3 after a packet proof; TrueHD through a prepared artifact; E-AC-3 JOC refused (`transcode/vod.rs`, "copied E-AC-3 JOC requires HLS channel signaling") |
+| Split HLS (`split_soundtrack_should_copy`) | aac, ac3, eac3 after a packet proof; TrueHD through a prepared artifact; E-AC-3 JOC was refused ("copied E-AC-3 JOC requires HLS channel signaling"), copied since slice 6a (3.4) |
 | Rolling HLS | aac, ac3, eac3, mp3 |
 | Encoded VOD | nothing; always AAC on the film-global lattice |
 
@@ -244,6 +244,14 @@ AC-3/E-AC-3 encoders stop at 5.1.
   master `CHANNELS` value). `preparation.rs` admits a successor across a
   splice only when that matches; otherwise the master is reissued. Rendering
   evidence (what the TV did) stays out of byte keys.
+- **Built (F-8, object contract).** Whether a delivery carries objects is
+  derived, not stored, like `object_audio()`: `AudioDelivery::carries_objects`
+  reads the delivered stream's probe facts (a copy keeps its stream's
+  objects, an encode has none, an unknown profile counts as none). The
+  prepared-successor check compares `presentation_identity_in` (codec,
+  channels, objects), so an Atmos copy no longer splices to a plain encode
+  with the same codec and bed. No wire or byte-identity change: the source
+  and action already determine the bytes.
 - **Diagnostics:** `delivered_audio` and each client's info panel show the
   delivered essence, the reason, and the device output; badges come from the
   probe.
@@ -274,6 +282,18 @@ recorded); and a plain E-AC-3 control under the same settings. Delivered-JOC
 evidence and device-rendering evidence are recorded separately. If an
 encoder or renderer receipt cannot be obtained, the effort records the
 concrete blocker (AC-7).
+
+**Built (slice 6a, signalling).** The `dec3` extension's complexity index is
+a proved init fact (`DolbyAudioSampleEntryFacts.joc_complexity`; a JOC flag
+without an index is malformed). A copied E-AC-3 JOC soundtrack on split HLS
+is admitted with it, and the split master writes `CHANNELS="{n}/JOC"` (Apple
+HLS Authoring Specification) instead of the bed channel count; before this a
+selected Atmos E-AC-3 track failed the split generation outright. Rolling
+native split still refuses a JOC init at projection (its one rendition is an
+encode), and encoded VOD stays AAC. Not yet: `AudioDelivery` does not record
+that objects survive (3.3, F-8), so `presentation_identity` cannot refuse a
+prepared successor that drops JOC at a splice; and rank 2 still waits for the
+equivalence fact.
 
 ### 3.5 Clients and route changes [F-10]
 
