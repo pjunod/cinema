@@ -8,7 +8,7 @@ See [Publishing](../PUBLISHING.md) for runner labels and release steps.
 | Log line | Cause and repair |
 |---|---|
 | `unauthenticated: unregistered runner` | Forgejo dropped the registration. Get a registration token from `GET /api/v1/repos/noirr/plurx/actions/runners/registration-token` (the web UI's runner-creation token is a different kind and is rejected). Run `forgejo-runner register` into a scratch directory with the four labels. Write the new `uuid` into the connection in `config.yaml` and the new token into the file its `token_url` names. Never add an inline `token` beside `token_url`: the runner refuses that config. |
-| `connect: no route to host` to the forge | macOS Local Network privacy is blocking the runner, which runs in the owner's login session. The approval is per binary and per user, and it appears in Settings only after macOS prompts. It cannot be added by hand. |
+| `connect: no route to host` to the forge | Check network connectivity first. macOS Local Network privacy can also block the runner in the owner’s login session. The approval is per binary and per user, and it appears in Settings only after macOS prompts. It cannot be added by hand. |
 
 Do not restart the signing runner while a job runs. `launchctl kickstart -k`
 ended an in-flight archive despite the runner's three-hour shutdown timeout.
