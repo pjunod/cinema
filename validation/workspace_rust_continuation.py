@@ -511,6 +511,20 @@ COVERAGE_WORKFLOW_BASES = {
     PLAYBACK_INFO_ON_STRUCTURE_GATE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # That workflow (606a49bf), changed only in three jobs that continue no
+    # Rust or Python receipt: `apple`, `android_device` and `package_smoke`
+    # lose their unenforced job-level concurrency group, and `package_smoke`
+    # passes the pinned toolchain image to its compile as a named build
+    # context after logging in to the fleet registry. Preflight and the Rust
+    # check jobs are the previous workflow's.
+    '8f69132baecf34f77c9326655ad623a107287c612409496d439489fbc898e0bf': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # Main's reviewed carrier workflow (8f69132b above) plus the standalone
+    # promotion's clustered VOD acceptance build and explicit server path.
+    'd27393ed212aee7f238aa697c45ed7aeb4c5af41ddf23670f95fb32dae2c3297': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 

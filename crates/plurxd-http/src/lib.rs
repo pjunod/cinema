@@ -1928,10 +1928,17 @@ async fn gdm_socket(gdm_port: u16) -> anyhow::Result<tokio::net::UdpSocket> {
     let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, gdm_port))
         .await
         .context("binding GDM port")?;
+    // Linux test guests can have only loopback and no default multicast
+    // route. Join on the same interface as the test client in that build.
+    let interface = if cfg!(all(test, target_os = "linux")) {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
     socket
         .join_multicast_v4(
             plurx_compat_plex::gdm::GDM_MULTICAST_ADDR.parse()?,
-            Ipv4Addr::UNSPECIFIED,
+            interface,
         )
         .context("joining GDM multicast group")?;
     tracing::info!(port = gdm_port, "GDM discovery responder listening");

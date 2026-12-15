@@ -457,10 +457,12 @@ qualification evidence, and `Main promotion gate` depends directly on the
 complete matrix.
 
 At least one `ci-arm64` VM must therefore remain online for self-hosted
-qualification. The ARM package row shares the `plurx-apple-silicon-heavy`
-concurrency group with Apple tests so laptop capacity is not oversubscribed;
-`queue: max` preserves every pending required job instead of replacing an
-older pending candidate.
+qualification. The ARM package row and the Apple tests run on the same laptop
+and are not serialized: Forgejo enforces a concurrency group on a run, not on
+a job, so the job-level group they used to name never held one back
+([RUST-TOOLCHAIN-IMAGE.md](ci/RUST-TOOLCHAIN-IMAGE.md)). The package build
+takes its Rust toolchain from a digest-pinned image in the fleet registry
+and downloads no compiler.
 
 Persistent lab runners verify their pinned ffmpeg, Playwright, XcodeGen, KVM,
 and cross-compiler dependencies but do not mutate themselves; Ansible remains
