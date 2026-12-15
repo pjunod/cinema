@@ -609,19 +609,20 @@ impl crate::source_budget::SourceBudget for SourceReadBudget {
 }
 
 tokio::task_local! { static SOURCE_BUDGET: Arc<SourceReadBudget>; }
-/// A plain fn, not `async fn`: each `async fn` layer here kept another full
-/// copy of `work`, and the two nested scopes tripled the analysis and
-/// fragment-index futures (plurxd c0a57a44 stack overflow).
-pub fn budgeted<F: std::future::Future>(
-    budget: Arc<SourceReadBudget>,
-    work: F,
-) -> tokio::task::futures::TaskLocalFuture<
+
+/// The read-only and concrete budget scopes around one boxed operation.
+pub type BudgetedWork<F> = tokio::task::futures::TaskLocalFuture<
     Arc<SourceReadBudget>,
     tokio::task::futures::TaskLocalFuture<
         Arc<dyn crate::source_budget::SourceBudget>,
         std::pin::Pin<Box<F>>,
     >,
-> {
+>;
+
+/// A plain fn, not `async fn`: each `async fn` layer here kept another full
+/// copy of `work`, and the two nested scopes tripled the analysis and
+/// fragment-index futures (plurxd c0a57a44 stack overflow).
+pub fn budgeted<F: std::future::Future>(budget: Arc<SourceReadBudget>, work: F) -> BudgetedWork<F> {
     // The read-only view and concrete handle share one spend ledger.
     let read_budget = Arc::clone(&budget);
     // Keep large probe futures off the daemon worker stack.
