@@ -569,7 +569,10 @@ final class PlayerSurfaceView: UIView {
     func layoutCaptions(videoRect: CGRect) {
         // Unlike authored objects, generated text may use the display margins.
         captionLayer?.frame = bounds
-        let safeArea = captionLayer?.bounds.inset(by: safeAreaInsets) ?? .zero
+        // Oversized cues may widen into the margins, but never behind Playback Info.
+        let display = captionLayer?.bounds ?? .zero
+        let safeArea = CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),
+                                               bounds: display, clearance: captionClearance)
         let picture = videoRect.insetBy(dx: 0, dy: videoRect.height * captionInset)
         for node in captionNodes {
             CaptionPlacement.layout(node.layer, text: node.text, video: picture, safeArea: safeArea,

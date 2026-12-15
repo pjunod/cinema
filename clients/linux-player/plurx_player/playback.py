@@ -832,14 +832,15 @@ class Playback:
             return
         self.replace_session(quality=choice, updates={"quality": choice})
 
-    def replace_session(self, *, quality=None, caps=None, route_key=None, tracks=None, updates=None):
+    def replace_session(self, *, quality=None, caps=None, route_key=None, tracks=None, updates=None,
+                        reset_tracks=False):
         """Admit a replacement at the current position while mpv keeps the incumbent.
 
         A quality change passes ``quality``; a route change passes the new
         ``caps`` and its refusal key. A refusal restores the incumbent.
         """
-        if self.title.unmapped and not route_key:
-            self.chrome_error = "Choose a library track before changing quality"
+        if self.title.unmapped and not route_key and not reset_tracks:
+            self.chrome_error = "Choose a library track or reset title choices before changing quality"
             self.publish_chrome()
             return
         requested_position = self.position_ms() or 0
@@ -954,6 +955,9 @@ class Playback:
             self.chrome_error = error
         else:
             self.delete_session(pending["saved"]["session"])
+            # A committed replacement has detached the old local tracks.
+            # A refusal must keep protecting those selections on the incumbent.
+            self.title.unmapped.clear()
             self.stream_error = None
             self.chrome_error = None
             if self.preferences and pending.get("updates"):

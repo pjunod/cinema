@@ -213,7 +213,15 @@ class TitleControls:
 
     def track(self, kind, value):
         p = self.player
-        selected = source_index(kind, int(value), p.mpv.get("track-list", []), p.decision,
+        tracks = p.mpv.get("track-list", [])
+        if kind == "audio" and p.mode != "direct" and not p.split_audio_group:
+            # A muxed HLS playlist can expose only its current programme.
+            # Reselecting it neither changes the audio nor identifies a source index.
+            audio = [t for t in tracks if t.get("type") == "audio"]
+            if (len(audio) == 1 and audio[0].get("id") == int(value)
+                    and audio[0].get("selected") and not audio[0].get("external")):
+                return
+        selected = source_index(kind, int(value), tracks, p.decision,
                                 p.mode == "direct", p.split_audio_group, self.attachments)
         rows = p.decision.get("audio" if kind == "audio" else "subtitles") or []
         track = next((t for t in rows if t.get("index") == selected), None)
@@ -275,9 +283,11 @@ class TitleControls:
                 if p.audio is None:
                     p.mpv.set("aid", "auto")
                 p.select_tracks()
-            elif p.quality != "auto" or "audio" in clear or "subtitle" in clear:
+                if not p.chrome_error:
+                    self.unmapped.clear()
+            elif self.unmapped or p.quality != "auto" or "audio" in clear or "subtitle" in clear:
                 p.replace_session(quality="auto", tracks={"audio": self.handoff_audio,
-                                  "subtitle": self.handoff_sub}, updates=clear)
+                                  "subtitle": self.handoff_sub}, updates=clear, reset_tracks=True)
                 return
             self.save(**clear)
             self.apply_local()

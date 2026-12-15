@@ -501,6 +501,32 @@ class CinemaControls(LauncherCase):
         self.assertEqual(creates[-1]["body"]["height"], 1080)
         self.assertEqual(self.saved_choices().values, {})
 
+    def test_title_sole_muxed_audio_pick_preserves_quality_control(self):
+        self.advertise_quality()
+        self.mpv.props(track_list=[{"type": "audio", "id": 7, "selected": True}])
+        self.intent_at(4, "cinema-title", "audio:7")
+        self.intent_at(5, "cinema-quality", "1080")
+        self.close_at(11)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.saved_choices().values, {"quality": "1080"})
+        self.assertEqual(len(self.playback_commands("loadfile")), 2)
+
+    def test_title_reset_discards_unmapped_track_only_when_replacement_succeeds(self):
+        self.advertise_quality()
+        self.mpv.props(track_list=[{"type": "audio", "id": 7, "selected": True, "external": True}])
+        self.server.create_status = [200, 422, 200, 200]
+        self.intent_at(4, "cinema-title", "audio:7")
+        self.intent_at(5, "cinema-title", "reset:all")
+        self.intent_at(7, "cinema-quality", "1080")
+        self.clock.at(9, lambda: self.assertIn("library track", self.chrome()[-1]["error"]))
+        self.intent_at(10, "cinema-title", "reset:all")
+        self.intent_at(15, "cinema-quality", "1080")
+        self.close_at(21)
+        self.assertEqual(self.run_launcher(), 0)
+        creates = self.server.calls("POST", pattern=r"/hls/sessions$")
+        self.assertEqual([r["body"].get("height") for r in creates], [None, None, None, 1080])
+        self.assertEqual(self.saved_choices().values, {"quality": "1080"})
+
     def test_title_burned_off_and_reset_commit_only_after_restart(self):
         self.advertise_quality()
         self.server.redeem_body.update(subtitle=3)
