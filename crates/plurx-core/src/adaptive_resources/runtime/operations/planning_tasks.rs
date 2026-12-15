@@ -1064,7 +1064,7 @@ impl NodeResourceRuntime {
                         "original planning probe native failure: {:?}",
                         failure.error
                     );
-                    tracing::warn!(reason = ?failure.error.fallback_reason(), error = %failure.error, "original planning probe failed; retaining native owners for cleanup");
+                    tracing::warn!(reason = ?failure.error.fallback_reason(), "original planning probe failed; retaining native owners for cleanup");
                     task.probe_failure = Some(failure);
                     task.unknown = true;
                     hold_error = self
