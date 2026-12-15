@@ -27,6 +27,9 @@
 //!   `requested` member and, if asked, queues the `binge_join` in the same
 //!   transaction.
 //! - **`binge_skip`** is a member's *Skip this episode*.
+//! - **`binge_join_queued`** (version 2) records each `(plan, user)` whose
+//!   `binge_join` settled successfully, in the settle transaction, so a user delete sends
+//!   `binge_leave` only for a plan Curator may have seen them in.
 //! - **`binge_holder_ref`** holds each person's precomputed `holder_ref` per
 //!   open plan (an HMAC computed outside SQL), and **`binge_holder_sent`**
 //!   when a `holder` event was last queued for an episode. Both are derived
@@ -35,11 +38,14 @@
 //! Deleting a user deletes every row that names them: `users.id` can be
 //! reused. The trigger reads and writes only binge tables, which no other
 //! `AFTER DELETE ON users` trigger touches, so it does not depend on the
-//! order SQLite fires those triggers in. PR2 queues `binge_leave` for a
-//! member who is deleted from a `BEFORE DELETE ON users` trigger, or inside
-//! this trigger's own body, reading the wire id before
-//! `jellyfin_retire_user` retires it; it must not rely on firing order
-//! either.
+//! order SQLite fires those triggers in. The `binge_leave` a deleted member
+//! sends is queued before the delete, by the watch-signal set's
+//! `watch_signal_user_leave` (`watch_signal.rs`), which reads these rows and
+//! the wire id while both still exist.
+//!
+//! The watch-signal triggers (object-set version 2) read `binge_plan_show`,
+//! `binge_member` and `binge_holder_ref` to decide consent and `holder`
+//! events, so both install paths install this set before them.
 //!
 //! All times are Unix seconds. Times and ids are always parameters; nothing
 //! here calls a clock or a random generator in SQL, so every voter writes
@@ -120,14 +126,47 @@ macro_rules! holder_sent_table {
          PRIMARY KEY (plan_id, user_id, item_id)) STRICT"
     };
 }
+/// A successful join stays known after outbox expiry. The marker belongs
+/// to this membership and is deleted with it. Missing outbox rows alone
+/// cannot distinguish a delivered join from a rejected one.
+macro_rules! join_delivered_trigger {
+    () => {
+        "CREATE TRIGGER IF NOT EXISTS binge_join_delivered AFTER UPDATE OF status ON watched_outbox \
+         WHEN NEW.event='binge_join' AND OLD.status='pending' AND NEW.status='ok' BEGIN\n\
+         INSERT OR IGNORE INTO binge_join_queued(plan_id,user_id) \
+         SELECT plan_id,user_id FROM binge_member WHERE plan_id=NEW.plan_ref \
+         AND user_id=NEW.user_ref AND joined_at<=NEW.created_at;\n\
+         END"
+    };
+}
+macro_rules! join_queued_table {
+    () => {
+        "CREATE TABLE IF NOT EXISTS binge_join_queued (\
+         plan_id INTEGER NOT NULL, user_id INTEGER NOT NULL, \
+         PRIMARY KEY (plan_id, user_id)) STRICT"
+    };
+}
 /// A deleted user's binge rows go with the user: the id can be reused, and
 /// the rows name someone who is no longer there. It touches only binge
 /// tables, so the firing order of the other user-delete triggers does not
-/// matter.
+/// matter. Version 1, as v162 published it.
+macro_rules! user_delete_trigger_v1 {
+    () => {
+        "CREATE TRIGGER IF NOT EXISTS binge_user_delete AFTER DELETE ON users BEGIN\n\
+         DELETE FROM binge_member WHERE user_id=OLD.id;\n\
+         DELETE FROM binge_invitation WHERE invitee=OLD.id OR inviter=OLD.id;\n\
+         DELETE FROM binge_skip WHERE user_id=OLD.id;\n\
+         DELETE FROM binge_holder_ref WHERE user_id=OLD.id;\n\
+         DELETE FROM binge_holder_sent WHERE user_id=OLD.id;\n\
+         END"
+    };
+}
+/// Version 2: also the user's queued-join records.
 macro_rules! user_delete_trigger {
     () => {
         "CREATE TRIGGER IF NOT EXISTS binge_user_delete AFTER DELETE ON users BEGIN\n\
          DELETE FROM binge_member WHERE user_id=OLD.id;\n\
+         DELETE FROM binge_join_queued WHERE user_id=OLD.id;\n\
          DELETE FROM binge_invitation WHERE invitee=OLD.id OR inviter=OLD.id;\n\
          DELETE FROM binge_skip WHERE user_id=OLD.id;\n\
          DELETE FROM binge_holder_ref WHERE user_id=OLD.id;\n\
@@ -161,10 +200,11 @@ pub(crate) const COLUMN_PRESENT_SQL: &str = "SELECT 'watched_outbox.' || name AS
 
 /// The version of the object set below. A release that changes any object
 /// raises it (and, for SQLite, ships a migration that installs the new set).
-pub(crate) const OBJECT_SET_VERSION: i64 = 1;
+/// Version 2 adds `binge_join_queued` (SQLite v164).
+pub(crate) const OBJECT_SET_VERSION: i64 = 2;
 macro_rules! object_set_version {
     () => {
-        "1"
+        "2"
     };
 }
 
@@ -176,9 +216,12 @@ macro_rules! marker_table {
 }
 macro_rules! marker_set {
     () => {
+        marker_set!(object_set_version!())
+    };
+    ($version:expr) => {
         concat!(
             "INSERT INTO binge_schema(singleton, version) VALUES (1, ",
-            object_set_version!(),
+            $version,
             ") ON CONFLICT(singleton) DO UPDATE SET version = excluded.version \
              WHERE binge_schema.version < excluded.version"
         )
@@ -208,13 +251,14 @@ pub(crate) const VERSION_SQL: &str =
 /// The installed text of every object in [`OBJECTS`] and of the marker.
 pub(crate) const SHAPE_SQL: &str = "SELECT name, sql FROM sqlite_master WHERE name IN \
      ('binge_plan_show', 'binge_member', 'binge_invitation', 'binge_invitation_invitee', \
-      'binge_skip', 'binge_holder_ref', 'binge_holder_sent', 'binge_user_delete', 'binge_schema')";
+      'binge_skip', 'binge_holder_ref', 'binge_holder_sent', 'binge_user_delete', \
+      'binge_join_queued', 'binge_join_delivered', 'binge_schema')";
 
 /// The marker's table name in [`SHAPE_SQL`].
 pub(crate) const MARKER_NAME: &str = "binge_schema";
 
 /// The objects, in install order, after the columns.
-pub(crate) const OBJECTS: [(&str, &str, &str); 8] = [
+pub(crate) const OBJECTS: [(&str, &str, &str); 10] = [
     ("binge_plan_show", "TABLE", plan_show_table!()),
     ("binge_member", "TABLE", member_table!()),
     ("binge_invitation", "TABLE", invitation_table!()),
@@ -223,6 +267,8 @@ pub(crate) const OBJECTS: [(&str, &str, &str); 8] = [
     ("binge_holder_ref", "TABLE", holder_ref_table!()),
     ("binge_holder_sent", "TABLE", holder_sent_table!()),
     ("binge_user_delete", "TRIGGER", user_delete_trigger!()),
+    ("binge_join_queued", "TABLE", join_queued_table!()),
+    ("binge_join_delivered", "TRIGGER", join_delivered_trigger!()),
 ];
 
 /// The binge object set, installed by the shared versioned-set rules.
@@ -240,7 +286,8 @@ pub(crate) const SET: super::object_set::ObjectSet = super::object_set::ObjectSe
     shape_sql: SHAPE_SQL,
 };
 
-/// The SQLite migration step.
+/// The SQLite migration step that introduced the set (v162, version 1).
+/// Published: its text never changes.
 pub(crate) const SQLITE_MIGRATION: &str = concat!(
     "ALTER TABLE watched_outbox ADD COLUMN plan_ref INTEGER;\n",
     "ALTER TABLE watched_outbox ADD COLUMN consent TEXT NOT NULL DEFAULT 'setting' CHECK (consent IN ('setting', 'member', 'anonymous', 'action'));\n",
@@ -258,9 +305,26 @@ pub(crate) const SQLITE_MIGRATION: &str = concat!(
     ";\n",
     holder_sent_table!(),
     ";\n",
-    user_delete_trigger!(),
+    user_delete_trigger_v1!(),
     ";\n",
     marker_table!(),
+    ";\n",
+    marker_set!("1"),
+    ";\n",
+);
+
+/// The SQLite migration that installs version 2 over version 1.
+pub(crate) const SQLITE_V2_SCHEMA: i64 = 164;
+
+/// The v164 step: the queued-join table, the user-delete trigger replaced,
+/// the marker raised.
+pub(crate) const SQLITE_V2_MIGRATION: &str = concat!(
+    join_queued_table!(),
+    ";\n",
+    join_delivered_trigger!(),
+    ";\n",
+    "DROP TRIGGER IF EXISTS binge_user_delete;\n",
+    user_delete_trigger!(),
     ";\n",
     marker_set!(),
     ";\n",
@@ -747,6 +811,13 @@ impl<T: Backend> BingeStore for T {
             ),
             (
                 format!(
+                    "DELETE FROM binge_join_queued WHERE {GONE} AND NOT EXISTS (SELECT 1 FROM binge_member m \
+                     WHERE m.plan_id=binge_join_queued.plan_id AND m.user_id=binge_join_queued.user_id)"
+                ),
+                vec![],
+            ),
+            (
+                format!(
                     "UPDATE binge_invitation SET state='expired' \
                      WHERE state='pending' AND plan_id IS NOT NULL AND {GONE} AND created_at<$1"
                 ),
@@ -843,10 +914,16 @@ impl<T: Backend> BingeStore for T {
 
     async fn binge_member_leave(&self, plan_id: i64, user_id: i64) -> Result<bool, StoreError> {
         let counts = self
-            .sharing_txn(vec![(
-                "DELETE FROM binge_member WHERE plan_id=$1 AND user_id=$2".into(),
-                vec![plan_id.into(), user_id.into()],
-            )])
+            .sharing_txn(vec![
+                (
+                    "DELETE FROM binge_member WHERE plan_id=$1 AND user_id=$2".into(),
+                    vec![plan_id.into(), user_id.into()],
+                ),
+                (
+                    "DELETE FROM binge_join_queued WHERE plan_id=$1 AND user_id=$2".into(),
+                    vec![plan_id.into(), user_id.into()],
+                ),
+            ])
             .await?;
         Ok(counts.first() == Some(&1))
     }
@@ -1061,28 +1138,27 @@ impl<T: Backend> BingeStore for T {
         event: &BingePlanEvent<'_>,
         at: i64,
     ) -> Result<bool, StoreError> {
-        let counts = self
-            .sharing_txn(vec![
-                (
-                    plan_event_insert(
-                        "json($3)",
-                        "json_extract($3,'$.plan_id')",
-                        &format!(
-                            "FROM items s JOIN users u ON u.id=$1 {USER_WIRE_JOIN} \
-                             WHERE s.id=$5 AND s.kind='show' AND (s.tmdb_id IS NOT NULL OR s.imdb_id IS NOT NULL)"
-                        ),
+        let statements = vec![
+            (
+                plan_event_insert(
+                    "json($3)",
+                    "json_extract($3,'$.plan_id')",
+                    &format!(
+                        "FROM items s JOIN users u ON u.id=$1 {USER_WIRE_JOIN} \
+                         WHERE s.id=$5 AND s.kind='show' AND (s.tmdb_id IS NOT NULL OR s.imdb_id IS NOT NULL)"
                     ),
-                    vec![
-                        user_id.into(),
-                        at.into(),
-                        event.body().to_string().into(),
-                        event.wire_name().to_owned().into(),
-                        show_id.into(),
-                    ],
                 ),
-                counter_catch_up(user_id),
-            ])
-            .await?;
+                vec![
+                    user_id.into(),
+                    at.into(),
+                    event.body().to_string().into(),
+                    event.wire_name().to_owned().into(),
+                    show_id.into(),
+                ],
+            ),
+            counter_catch_up(user_id),
+        ];
+        let counts = self.sharing_txn(statements).await?;
         Ok(counts.first() == Some(&1))
     }
 }
@@ -1095,7 +1171,7 @@ mod tests {
             .iter()
             .map(|(_, _, sql)| *sql)
             .chain(super::INSTALL_GUARD)
-            .chain([super::SQLITE_MIGRATION])
+            .chain([super::SQLITE_MIGRATION, super::SQLITE_V2_MIGRATION])
         {
             crate::store::replicated::ReplicatedSql::new(sql).expect("replayable on every voter");
             assert!(!sql.contains('$') && !sql.contains('?'), "{sql}");
@@ -1117,14 +1193,27 @@ mod tests {
     }
 
     #[test]
+    /// v162 carries the columns and every object version 2 kept; v164 the
+    /// ones it added or changed.
     fn the_sqlite_migration_carries_every_column_and_object() {
         for (_, _, column) in super::COLUMNS {
             assert!(super::SQLITE_MIGRATION.contains(column), "{column}");
         }
         for (name, _, object) in super::OBJECTS {
-            assert!(super::SQLITE_MIGRATION.contains(object), "{object}");
+            let migration = if matches!(
+                name,
+                "binge_join_queued" | "binge_user_delete" | "binge_join_delivered"
+            ) {
+                super::SQLITE_V2_MIGRATION
+            } else {
+                super::SQLITE_MIGRATION
+            };
+            assert!(migration.contains(object), "{object}");
             assert!(super::SHAPE_SQL.contains(&format!("'{name}'")), "{name}");
         }
+        assert!(super::SQLITE_MIGRATION.contains(user_delete_trigger_v1!()));
+        assert!(super::SQLITE_MIGRATION.contains(marker_set!("1")));
+        assert!(super::SQLITE_V2_MIGRATION.contains(marker_set!()));
     }
 
     #[test]

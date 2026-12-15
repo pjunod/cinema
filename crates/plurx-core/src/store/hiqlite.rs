@@ -2578,8 +2578,9 @@ impl HiqliteAuthStore {
         // step and the analysis source scope just installed.
         store.install_source_leases_schema(None, true).await?;
         store.install_background_job_dispatch(None).await?;
-        store.install_watch_signal_schema(None).await?;
+        // Binge first: the version-2 watch-signal triggers read its tables.
         store.install_binge_schema(None).await?;
+        store.install_watch_signal_schema(None).await?;
         Ok(store)
     }
 
@@ -2821,8 +2822,10 @@ impl HiqliteAuthStore {
                     self.install_later_run_indexes(admission).await?;
                     self.install_source_leases_schema(admission, false).await?;
                     self.install_background_job_dispatch(admission).await?;
-                    self.install_watch_signal_schema(admission).await?;
-                    return self.install_binge_schema(admission).await;
+                    // Binge first: the version-2 watch-signal triggers
+                    // read its tables.
+                    self.install_binge_schema(admission).await?;
+                    return self.install_watch_signal_schema(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -8124,6 +8127,7 @@ impl HiqliteAuthStore {
             ("DELETE FROM watched_seq".to_owned(), params!()),
             ("DELETE FROM binge_plan_show".to_owned(), params!()),
             ("DELETE FROM binge_member".to_owned(), params!()),
+            ("DELETE FROM binge_join_queued".to_owned(), params!()),
             ("DELETE FROM binge_invitation".to_owned(), params!()),
             ("DELETE FROM binge_skip".to_owned(), params!()),
             ("DELETE FROM binge_holder_ref".to_owned(), params!()),

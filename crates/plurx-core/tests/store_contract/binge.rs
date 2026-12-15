@@ -11,7 +11,7 @@ use plurx_core::store::binge::{
     BingeEpisode, BingeHolderRef, BingeMember, BingeMemberState, BingePlanEvent, BingePlanShow,
     InvitationAnswer, NewBingeInvitation, INVITATION_UNPLANNED_TTL_SECS,
 };
-use plurx_core::store::{BingeStore, JellyfinEntityKind, JellyfinIdentityStore};
+use plurx_core::store::{JellyfinEntityKind, JellyfinIdentityStore};
 
 const FROM: BingeEpisode = BingeEpisode {
     season: 1,
@@ -910,6 +910,7 @@ async fn skips_are_set_and_cleared_and_a_deleted_users_binge_rows_go_with_them()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
     use plurx_core::store::binge::BingeInvitationState;
+    use plurx_core::store::BingeStore;
     let _case = HIQLITE_CASE.lock().await;
     let cluster = ContractCluster::start().await;
     let store = open_contract_hiqlite_store(&cluster).await;
@@ -1031,4 +1032,675 @@ async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
         .expect("invitations")
         .is_empty());
     assert_eq!(store.binge_holder_ref(41, user).await.expect("ref"), None);
+}
+
+/// Settle every claimable row as delivered and return each body with the
+/// row it came from, in claim order.
+async fn deliver_rows(store: &dyn Store) -> Vec<(serde_json::Value, OutboxEntry)> {
+    let mut delivered = Vec::new();
+    loop {
+        let due = store.due_watched(50).await.expect("claim rows");
+        if due.is_empty() {
+            return delivered;
+        }
+        for entry in due {
+            store
+                .settle_watched(&OutboxEntry {
+                    attempts: 1,
+                    status: "ok".into(),
+                    next_at: 0,
+                    ..entry.clone()
+                })
+                .await
+                .expect("settle row");
+            delivered.push((
+                serde_json::from_str(&entry.payload).expect("row body"),
+                entry,
+            ));
+        }
+    }
+}
+
+/// `(event, user or holder_ref, consent, plan_show)` for each delivered row.
+fn shape(rows: &[(serde_json::Value, OutboxEntry)]) -> Vec<(String, String, String, bool)> {
+    let mut shapes = rows
+        .iter()
+        .map(|(body, entry)| {
+            let who = body
+                .get("user")
+                .or_else(|| body.get("holder_ref"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let event = match body.get("finished").and_then(serde_json::Value::as_bool) {
+                Some(finished) => format!("holder:{finished}"),
+                None => body["event"].as_str().unwrap_or_default().to_owned(),
+            };
+            (event, who, entry.consent.clone(), entry.plan_show)
+        })
+        .collect::<Vec<_>>();
+    shapes.sort();
+    shapes
+}
+
+fn row(event: &str, who: &str, consent: &str, plan_show: bool) -> (String, String, String, bool) {
+    (event.into(), who.into(), consent.into(), plan_show)
+}
+
+/// Curator `PIPELINE_CONTRACT.md` §4.8, "Which events cinema sends", decided
+/// in the watch write on both backends from Cinema's own `binge_member`: an
+/// active member of the open plan is named on its show whatever the
+/// setting; a requested member and anyone else get an anonymous `holder`,
+/// named events only with the setting on; any other show is as before. A
+/// beat in the middle of a watch-through still writes nothing.
+#[tokio::test]
+async fn the_consent_table_decides_who_is_named_on_a_plan_show() {
+    for_each_backend(|store, backend| async move {
+        let mut users = Vec::new();
+        for name in ["mia", "ash", "olu", "sto"] {
+            users.push(store.create_user(name, "hash", false).await.expect(name).id);
+        }
+        let [active, asked, other, stranger] = users[..] else {
+            unreachable!()
+        };
+        // Allocated before the writes, so the bodies carry it as written.
+        let active_wire = wire(store.as_ref(), active).await;
+        let (_, planned) = show(store.as_ref(), "Planned", Some(95_396)).await;
+        let (_, unplanned) = show(store.as_ref(), "Unplanned", Some(1_399)).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("plan");
+        assert!(store
+            .binge_member_activate(41, active, FROM, 20)
+            .await
+            .expect("active"));
+        assert!(store
+            .binge_member_request(41, asked, FROM, 20)
+            .await
+            .expect("asked"));
+        let holder_ref = |user_id, holder_ref: &str| BingeHolderRef {
+            plan_id: 41,
+            user_id,
+            holder_ref: holder_ref.into(),
+        };
+        store
+            .replace_holder_refs(&[
+                holder_ref(active, "h_active"),
+                holder_ref(asked, "h_asked"),
+                holder_ref(other, "h_other"),
+            ])
+            .await
+            .expect("holder refs");
+        let watch = |user, item, positions: &'static [i64]| {
+            let store = Arc::clone(&store);
+            async move {
+                for &position in positions {
+                    store
+                        .put_progress(user, item, position, Some(100_000))
+                        .await
+                        .expect("progress");
+                }
+            }
+        };
+
+        // Setting off. Each beat list starts a watch-through, beats in its
+        // middle, and finishes it.
+        for user in [active, asked, other, stranger] {
+            watch(user, planned, &[60_000]).await;
+        }
+        let pending = store.watched_outbox_counts().await.expect("counts").0;
+        for user in [active, asked, other, stranger] {
+            watch(user, planned, &[70_000, 80_000]).await;
+        }
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            pending,
+            "{backend}: a mid-watch beat queued a row"
+        );
+        for user in [active, asked, other, stranger] {
+            watch(user, planned, &[96_000]).await;
+        }
+        watch(active, unplanned, &[60_000, 96_000]).await;
+        let off = deliver_rows(store.as_ref()).await;
+        assert_eq!(
+            shape(&off),
+            vec![
+                row("holder:false", "h_asked", "anonymous", true),
+                row("holder:false", "h_other", "anonymous", true),
+                row("holder:true", "h_asked", "anonymous", true),
+                row("holder:true", "h_other", "anonymous", true),
+                row("started", "mia", "member", true),
+                row("watched", "mia", "member", true),
+            ],
+            "{backend}: setting off"
+        );
+        for (body, entry) in &off {
+            if body["event"] == "holder" {
+                for key in ["user", "user_id", "user_ref", "seq", "source"] {
+                    assert!(body.get(key).is_none(), "{backend}: {key} in {body}");
+                }
+                assert_eq!(body["kind"], "episode", "{backend}");
+                assert_eq!(body["tmdb"], 95_396, "{backend}");
+                assert_eq!(
+                    (body["season"].as_i64(), body["episode"].as_i64()),
+                    (Some(1), Some(1))
+                );
+                assert!(body["at"].as_i64().is_some(), "{backend}: {body}");
+                assert_eq!(body["issuer"], store.instance_id().await.expect("issuer"));
+                assert_eq!(entry.user_ref, None, "{backend}: no drain may name it");
+            } else {
+                assert_eq!(body["user_id"], active_wire.as_str(), "{backend}");
+            }
+        }
+
+        // Setting on: anyone else on the plan's show is named as well as
+        // held; any other show is as before, under the setting.
+        store
+            .put_setting("monarr.watched_sync", "1")
+            .await
+            .expect("setting on");
+        for user in [asked, other, stranger] {
+            watch(user, planned, &[1_000, 60_000]).await;
+        }
+        watch(stranger, unplanned, &[60_000]).await;
+        let on = deliver_rows(store.as_ref()).await;
+        assert_eq!(
+            shape(&on),
+            vec![
+                row("holder:false", "h_asked", "anonymous", true),
+                row("holder:false", "h_other", "anonymous", true),
+                row("started", "ash", "setting", true),
+                row("started", "olu", "setting", true),
+                row("started", "sto", "setting", false),
+                row("started", "sto", "setting", true),
+            ],
+            "{backend}: setting on"
+        );
+    })
+    .await;
+}
+
+/// A `holder` row has no `user_ref`, so no drain can add the person's id to
+/// it, yet it keeps the person's lane for the show (`anon_user`):
+/// `finished: true` never overtakes `finished: false`, a holder waits behind
+/// the person's named row, and deleting the person deletes it.
+#[tokio::test]
+async fn holder_rows_keep_their_lane_and_go_with_their_user() {
+    for_each_backend(|store, backend| async move {
+        let ash = store
+            .create_user("ash", "hash", false)
+            .await
+            .expect("ash")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let (_, episode) = show(store.as_ref(), "Lane", Some(95_396)).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("plan");
+        store
+            .replace_holder_refs(&[
+                BingeHolderRef {
+                    plan_id: 41,
+                    user_id: ash,
+                    holder_ref: "h_ash".into(),
+                },
+                BingeHolderRef {
+                    plan_id: 41,
+                    user_id: bo,
+                    holder_ref: "h_bo".into(),
+                },
+            ])
+            .await
+            .expect("holder refs");
+        for position in [60_000, 96_000] {
+            store
+                .put_progress(ash, episode, position, Some(100_000))
+                .await
+                .expect("progress");
+        }
+        for finished in [false, true] {
+            let mut due = store.due_watched(50).await.expect("claim");
+            assert_eq!(due.len(), 1, "{backend}: one per lane: {due:?}");
+            let entry = due.remove(0);
+            let body: serde_json::Value = serde_json::from_str(&entry.payload).expect("body");
+            assert_eq!(body["finished"], finished, "{backend}: {body}");
+            assert_eq!(entry.user_ref, None, "{backend}");
+            store
+                .settle_watched(&OutboxEntry {
+                    attempts: 1,
+                    status: "ok".into(),
+                    next_at: 0,
+                    ..entry
+                })
+                .await
+                .expect("settle");
+        }
+
+        store
+            .put_setting("monarr.watched_sync", "1")
+            .await
+            .expect("setting on");
+        store
+            .put_progress(bo, episode, 60_000, Some(100_000))
+            .await
+            .expect("started");
+        assert_eq!(store.watched_outbox_counts().await.expect("counts").0, 2);
+        let due = store.due_watched(50).await.expect("claim");
+        assert_eq!(due.len(), 1, "{backend}: the holder waits behind: {due:?}");
+        assert_eq!(due[0].consent, "setting", "{backend}");
+        assert!(store.delete_user(bo).await.expect("delete"));
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: the holder went with its user"
+        );
+    })
+    .await;
+}
+
+/// Which plan a watch belongs to: a show matched by IMDb id alone counts; a
+/// movie whose TMDB id equals a planned show's is not that show; and with two
+/// mirror rows for one show, an active member of either is a member.
+#[tokio::test]
+async fn plan_shows_match_by_either_id_never_a_movie_and_any_plan_the_member_is_in() {
+    for_each_backend(|store, backend| async move {
+        let mia = store
+            .create_user("mia", "hash", false)
+            .await
+            .expect("mia")
+            .id;
+        let ola = store
+            .create_user("ola", "hash", false)
+            .await
+            .expect("ola")
+            .id;
+        let (_, planned) = show(store.as_ref(), "Twice", Some(95_396)).await;
+        let (imdb_show, imdb_episode) = show(store.as_ref(), "Imdb only", None).await;
+        store
+            .apply_metadata(
+                imdb_show,
+                &MetadataPatch {
+                    imdb_id: Some("tt0903747".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("imdb id");
+        let movies = store
+            .create_library(&NewLibrary {
+                name: "Binge Movies".into(),
+                kind: LibraryKind::Movies,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("movies");
+        let movie = store
+            .insert_item(&NewItem {
+                library_id: movies.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Same number".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("movie");
+        store
+            .apply_metadata(
+                movie,
+                &MetadataPatch {
+                    tmdb_id: Some(95_396),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("movie ids");
+        store
+            .replace_plan_shows(
+                &[
+                    plan(41, Some(95_396), None),
+                    plan(43, None, Some("tt0903747")),
+                    plan(44, Some(95_396), None),
+                ],
+                10,
+            )
+            .await
+            .expect("plans");
+        for plan_id in [43, 44] {
+            assert!(store
+                .binge_member_activate(plan_id, mia, FROM, 20)
+                .await
+                .expect("active"));
+        }
+        store
+            .replace_holder_refs(&[
+                BingeHolderRef {
+                    plan_id: 41,
+                    user_id: mia,
+                    holder_ref: "h_mia".into(),
+                },
+                BingeHolderRef {
+                    plan_id: 41,
+                    user_id: ola,
+                    holder_ref: "h_ola".into(),
+                },
+            ])
+            .await
+            .expect("holder refs");
+        for (user, item) in [
+            (mia, planned),
+            (ola, planned),
+            (mia, imdb_episode),
+            (mia, movie),
+        ] {
+            store
+                .put_progress(user, item, 60_000, Some(100_000))
+                .await
+                .expect("started");
+        }
+        let rows = deliver_rows(store.as_ref()).await;
+        assert_eq!(
+            shape(&rows),
+            vec![
+                row("holder:false", "h_ola", "anonymous", true),
+                row("started", "mia", "member", true),
+                row("started", "mia", "member", true),
+            ],
+            "{backend}"
+        );
+        let mut ids = rows
+            .iter()
+            .filter(|(body, _)| body["event"] == "started")
+            .map(|(body, _)| {
+                (
+                    body["tmdb"].as_i64(),
+                    body["imdb"].as_str().map(str::to_owned),
+                )
+            })
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![(None, Some("tt0903747".into())), (Some(95_396), None)],
+            "{backend}: the movie with the show's TMDB number sent nothing"
+        );
+    })
+    .await;
+}
+
+/// Deleting a user queues a `binge_leave`, with their wire id, for every
+/// plan Curator has seen them in: active, or a request whose `binge_join`
+/// was queued (by an accept or a join) and is no longer pending. A request
+/// whose join is still pending is dropped with it; a request that never
+/// queued a join, an invitation never accepted, a holder and a user with no
+/// wire id send nothing. The user-delete cleanup, which deletes the user's
+/// other queued rows, keeps the leaves, and a leave the user queued.
+#[tokio::test]
+async fn deleting_a_user_leaves_the_plans_curator_has_seen_them_in() {
+    for_each_backend(|store, backend| async move {
+        let mut users = Vec::new();
+        for name in [
+            "jo", "acc", "pend", "silent", "inv", "hold", "quit", "nowire",
+        ] {
+            users.push(store.create_user(name, "hash", false).await.expect(name).id);
+        }
+        let [jo, acc, pend, silent, invited, held, quit, nowire] = users[..] else {
+            unreachable!()
+        };
+        let mut wires = std::collections::BTreeMap::new();
+        for user in [jo, acc, pend, silent, invited, held, quit] {
+            wires.insert(user, wire(store.as_ref(), user).await);
+        }
+        let (first_show, first) = show(store.as_ref(), "First", Some(95_396)).await;
+        let (second_show, _) = show(store.as_ref(), "Second", Some(1_399)).await;
+        store
+            .replace_plan_shows(
+                &[plan(41, Some(95_396), None), plan(42, Some(1_399), None)],
+                10,
+            )
+            .await
+            .expect("plans");
+        assert!(store
+            .binge_plan_set_requester(42, &wires[&jo], 10)
+            .await
+            .expect("requester"));
+        for (plan_id, user) in [(41, jo), (42, quit), (41, nowire)] {
+            assert!(store
+                .binge_member_activate(plan_id, user, FROM, 20)
+                .await
+                .expect("active"));
+        }
+        for (plan_id, user) in [(42, jo), (41, pend), (41, silent)] {
+            assert!(store
+                .binge_member_request(plan_id, user, FROM, 21)
+                .await
+                .expect("asked"));
+        }
+        let join = |plan_id| BingePlanEvent::Join {
+            plan_id,
+            from: FROM,
+            invitation: None,
+        };
+        assert!(store
+            .enqueue_plan_event(jo, second_show, &join(42), 22)
+            .await
+            .expect("jo asks"));
+        assert!(store
+            .binge_invitation_create(&NewBingeInvitation {
+                id: "inv_acc",
+                show_item: second_show,
+                inviter: jo,
+                invitee: acc,
+                plan_id: Some(42),
+                created_at: 30,
+            })
+            .await
+            .expect("invitation to accept"));
+        assert_eq!(
+            store
+                .binge_invitation_accept("inv_acc", acc, FROM, 31, true)
+                .await
+                .expect("accept"),
+            InvitationAnswer::Done { plan_id: Some(42) }
+        );
+        assert!(store
+            .binge_invitation_create(&NewBingeInvitation {
+                id: "inv_only",
+                show_item: first_show,
+                inviter: jo,
+                invitee: invited,
+                plan_id: None,
+                created_at: 30,
+            })
+            .await
+            .expect("invitation"));
+        store
+            .replace_holder_refs(&[BingeHolderRef {
+                plan_id: 41,
+                user_id: held,
+                holder_ref: "h_held".into(),
+            }])
+            .await
+            .expect("holder ref");
+        store
+            .put_setting("monarr.watched_sync", "1")
+            .await
+            .expect("setting on");
+        store
+            .put_progress(jo, first, 60_000, Some(100_000))
+            .await
+            .expect("started");
+        // Curator has the joins and the start; jo's start is the seq to beat.
+        let delivered = deliver_rows(store.as_ref()).await;
+        let counter_floor = delivered
+            .iter()
+            .filter(|(body, _)| body["user"] == "jo")
+            .filter_map(|(body, _)| body["seq"].as_i64())
+            .max()
+            .expect("jo's seq");
+
+        // Still queued at the delete: jo's watched, pend's join, quit's leave.
+        store
+            .put_progress(jo, first, 96_000, Some(100_000))
+            .await
+            .expect("watched");
+        assert!(store
+            .enqueue_plan_event(pend, first_show, &join(41), 40)
+            .await
+            .expect("pend asks"));
+        assert!(store
+            .enqueue_plan_event(
+                quit,
+                second_show,
+                &BingePlanEvent::Leave { plan_id: 42 },
+                40
+            )
+            .await
+            .expect("own leave"));
+        assert!(store.binge_member_leave(42, quit).await.expect("left"));
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            3,
+            "{backend}"
+        );
+
+        for user in [jo, acc, pend, silent, invited, held, quit, nowire] {
+            assert!(store.delete_user(user).await.expect("delete"), "{backend}");
+        }
+        let mut leaves = Vec::new();
+        for (body, entry) in deliver_rows(store.as_ref()).await {
+            assert_eq!(body["event"], "binge_leave", "{backend}: {body}");
+            assert!(entry.plan_show, "{backend}");
+            assert_eq!(entry.consent, "action", "{backend}");
+            assert_eq!(
+                entry.user_ref, None,
+                "{backend}: detached from the reusable id"
+            );
+            leaves.push((
+                body["user"].as_str().expect("user").to_owned(),
+                body["plan_id"].as_i64().expect("plan"),
+                body["user_id"].as_str().expect("user_id").to_owned(),
+                body,
+            ));
+        }
+        leaves.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        assert_eq!(
+            leaves
+                .iter()
+                .map(|(user, plan_id, user_id, _)| (user.as_str(), *plan_id, user_id.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("acc", 42, wires[&acc].clone()),
+                ("jo", 41, wires[&jo].clone()),
+                ("jo", 42, wires[&jo].clone()),
+                ("quit", 42, wires[&quit].clone()),
+            ],
+            "{backend}: only plans Curator has seen the person in"
+        );
+        let issuer = store.instance_id().await.expect("issuer");
+        for (user, plan_id, _, body) in &leaves {
+            assert_eq!(body["issuer"], issuer, "{backend}");
+            if user == "jo" {
+                assert_eq!(body["kind"], "show", "{backend}");
+                assert_eq!(body["tmdb"], if *plan_id == 41 { 95_396 } else { 1_399 });
+                let seq = body["seq"].as_i64().expect("seq");
+                assert!(
+                    seq > counter_floor,
+                    "{backend}: {seq} after {counter_floor}"
+                );
+                assert!(seq >= body["at"].as_i64().expect("at") * 1000, "{backend}");
+                assert!(body["at"].as_i64().expect("at") >= 21, "{backend}: {body}");
+            }
+        }
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: jo's watched and pend's unsent join went with them"
+        );
+    })
+    .await;
+}
+
+/// A requested member's leave depends on what became of their queued
+/// `binge_join`: delivered, claimed by a drain, or already tried (a timeout
+/// may have reached Curator) sends a leave; a join no drain claimed is
+/// dropped with the user, and one that failed terminally sends nothing.
+#[tokio::test]
+async fn a_requested_members_leave_follows_what_became_of_their_join() {
+    for_each_backend(|store, backend| async move {
+        let (show_id, _) = show(store.as_ref(), "Asked", Some(95_396)).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("plan");
+        let join = BingePlanEvent::Join {
+            plan_id: 41,
+            from: FROM,
+            invitation: None,
+        };
+        let mut users = Vec::new();
+        for name in ["sent", "failed", "tried", "claimed", "unclaimed"] {
+            let user = store.create_user(name, "hash", false).await.expect(name).id;
+            wire(store.as_ref(), user).await;
+            assert!(store
+                .binge_member_request(41, user, FROM, 20)
+                .await
+                .expect("asked"));
+            assert!(store
+                .enqueue_plan_event(user, show_id, &join, 30)
+                .await
+                .expect("join"));
+            if name == "sent" {
+                deliver_rows(store.as_ref()).await;
+            } else if name != "unclaimed" {
+                let mut due = store.due_watched(50).await.expect("claim");
+                assert_eq!(due.len(), 1, "{backend}: {name}");
+                let entry = due.remove(0);
+                let settled = match name {
+                    "failed" => Some(("failed", 0)),
+                    "tried" => Some(("pending", i64::MAX / 2)),
+                    _ => None,
+                };
+                if let Some((status, next_at)) = settled {
+                    store
+                        .settle_watched(&OutboxEntry {
+                            attempts: 1,
+                            status: status.into(),
+                            next_at,
+                            ..entry
+                        })
+                        .await
+                        .expect("settle");
+                }
+            }
+            users.push(user);
+        }
+        for user in users {
+            assert!(store.delete_user(user).await.expect("delete"), "{backend}");
+        }
+        let mut left = deliver_rows(store.as_ref())
+            .await
+            .into_iter()
+            .map(|(body, _)| {
+                assert_eq!(body["event"], "binge_leave", "{backend}: {body}");
+                body["user"].as_str().expect("user").to_owned()
+            })
+            .collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(
+            left,
+            vec!["claimed", "sent", "tried"],
+            "{backend}: only joins Curator may have seen"
+        );
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: the unsent joins went with their users"
+        );
+    })
+    .await;
 }

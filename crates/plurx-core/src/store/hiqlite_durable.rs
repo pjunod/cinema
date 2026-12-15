@@ -464,7 +464,7 @@ pub(super) async fn local_durable_digest(client: &TimedClient) -> Result<String,
             client,
             "SELECT json_array(id, payload, attempts, last_error, status, next_at, \
                     created_at, updated_at, claim_until, event, user_ref, show_ref, seq, \
-                    plan_show) AS value \
+                    plan_show, plan_ref, consent, anon_user) AS value \
              FROM watched_outbox ORDER BY id",
         )
         .await?,
@@ -858,6 +858,7 @@ struct OutboxRow {
     user_ref: Option<i64>,
     plan_show: bool,
     created_at: i64,
+    consent: String,
 }
 
 impl From<&mut Row<'_>> for OutboxRow {
@@ -873,6 +874,7 @@ impl From<&mut Row<'_>> for OutboxRow {
             user_ref: row.get("user_ref"),
             plan_show: row.get::<i64>("plan_show") != 0,
             created_at: row.get("created_at"),
+            consent: row.get("consent"),
         }
     }
 }
@@ -890,6 +892,7 @@ impl From<OutboxRow> for OutboxEntry {
             user_ref: row.user_ref,
             plan_show: row.plan_show,
             created_at: row.created_at,
+            consent: row.consent,
         }
     }
 }

@@ -1431,10 +1431,11 @@ pub(super) fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
         .query_row("SELECT count(*) FROM watched_seq", [], |r| r.get(0))
         .expect("watch signal counter inventory");
     assert_eq!(counters, 0, "watch signal counters cannot be discarded");
+    // `IF EXISTS`: the v163 step removed the three changed triggers.
     conn.execute_batch(
-        "DROP TRIGGER watch_signal_insert; \
-         DROP TRIGGER watch_signal_update; \
-         DROP TRIGGER watch_signal_user_delete; \
+        "DROP TRIGGER IF EXISTS watch_signal_insert; \
+         DROP TRIGGER IF EXISTS watch_signal_update; \
+         DROP TRIGGER IF EXISTS watch_signal_user_delete; \
          DROP TRIGGER watched_outbox_purge; \
          DROP INDEX watched_outbox_head; \
          DROP INDEX watched_outbox_seq; \
@@ -1454,12 +1455,72 @@ pub(super) fn rewind_watch_signals_to_v160(conn: &rusqlite::Connection) {
     .expect("remove watch signals");
 }
 
+/// Step the v164 binge object set (version 2) back to version 1: the
+/// queued-join table (which must be empty: it records what Curator was told)
+/// goes and the published user-delete trigger returns.
+fn rewind_binge_v2_to_v163(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("binge v2 ordinal");
+    if version != 164 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM binge_join_queued", [], |r| r.get(0))
+        .expect("queued join inventory");
+    assert_eq!(rows, 0, "queued plan joins cannot be discarded");
+    conn.execute_batch(
+        "DROP TRIGGER binge_user_delete; \
+         DROP TRIGGER binge_join_delivered; \
+         DROP TABLE binge_join_queued; \
+         CREATE TRIGGER binge_user_delete AFTER DELETE ON users BEGIN \
+         DELETE FROM binge_member WHERE user_id=OLD.id; \
+         DELETE FROM binge_invitation WHERE invitee=OLD.id OR inviter=OLD.id; \
+         DELETE FROM binge_skip WHERE user_id=OLD.id; \
+         DELETE FROM binge_holder_ref WHERE user_id=OLD.id; \
+         DELETE FROM binge_holder_sent WHERE user_id=OLD.id; \
+         END; \
+         UPDATE binge_schema SET version=1; \
+         PRAGMA user_version=163;",
+    )
+    .expect("remove binge version 2");
+}
+
+/// Step the v163 watch-signal object set (version 2) back: its four
+/// triggers and the `anon_user` lane key go, the published lane index
+/// returns, and the marker returns to version 1. The version-1 trigger
+/// bodies are not restored, because every caller continues past v161, whose
+/// rewind drops them; triggers hold no data.
+fn rewind_watch_signal_v2_to_v162(conn: &rusqlite::Connection) {
+    rewind_binge_v2_to_v163(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("watch signal v2 ordinal");
+    if version != 163 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP TRIGGER watch_signal_insert; \
+         DROP TRIGGER watch_signal_update; \
+         DROP TRIGGER watch_signal_user_delete; \
+         DROP TRIGGER watch_signal_user_leave; \
+         DROP INDEX watched_outbox_head; \
+         ALTER TABLE watched_outbox DROP COLUMN anon_user; \
+         CREATE INDEX watched_outbox_head ON watched_outbox(user_ref, show_ref, id) \
+         WHERE status = 'pending'; \
+         UPDATE watch_signal_schema SET version=1; \
+         PRAGMA user_version=162;",
+    )
+    .expect("remove watch signal version 2");
+}
+
 /// Remove the v162 binge-plan tables (binge phase 2): six tables, the
 /// invitee index, the user-delete trigger, the object-set marker and the two
 /// additive outbox columns. Every table must be empty: members, invitations
 /// and skips are people's choices, and the mirror and holder rows are
 /// rebuilt only by a running server.
 fn rewind_binge_to_v161(conn: &rusqlite::Connection) {
+    rewind_watch_signal_v2_to_v162(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("binge ordinal");

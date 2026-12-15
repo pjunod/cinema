@@ -13,7 +13,11 @@
 //! watched it". The cost is real — viewing history is personal, and this
 //! copies it into an application with no other reason to hold it — so
 //! nothing is enqueued unless an admin turned `monarr.watched_sync` on, and
-//! the settings page says in as many words what it sends.
+//! the settings page says in as many words what it sends. Binge plans add
+//! the exceptions each person chose (docs/features/PIPELINE-CONTRACT-BINGE.md):
+//! an active plan member's events on that plan's show, an anonymous `holder`,
+//! and the person's own plan actions are sent whatever the setting says, and
+//! each row's `consent` says which rule queued it.
 //!
 //! **Decided in the watch write.** The events themselves (`started`,
 //! `watched` with its `source`, `unwatched`, each with `issuer`, `user_id`,
@@ -352,7 +356,7 @@ impl WatchedNotifier {
             // pending forever would make the outbox look busy.
             Some(Failure::new("monarr is not configured", true))
         } else {
-            match self.consented().await {
+            match self.consented(&entry).await {
                 // A store read that failed is worth another try.
                 Err(msg) => Some(Failure::new(msg, false)),
                 // An admin turned "Send watch state to Curator" off after
@@ -415,8 +419,15 @@ impl WatchedNotifier {
         }
     }
 
-    /// Whether "Send watch state to Curator" is still on, read at delivery.
-    async fn consented(&self) -> Result<bool, String> {
+    /// Whether the row may still be sent. Only a row sent under "Send watch
+    /// state to Curator" (`consent = 'setting'`) depends on it, read again at
+    /// delivery. An active plan member's own show (`member`), a `holder`
+    /// (`anonymous`, which names no one) and the person's own plan action
+    /// (`action`) were consented to when they were queued.
+    async fn consented(&self, entry: &OutboxEntry) -> Result<bool, String> {
+        if entry.consent != "setting" {
+            return Ok(true);
+        }
         self.store
             .get_setting(plurx_core::store::keys::MONARR_WATCHED_SYNC)
             .await
@@ -431,6 +442,13 @@ impl WatchedNotifier {
     /// make. A user deleted since is sent without one, as an old cinema's
     /// event would be.
     async fn with_identity(&self, entry: &OutboxEntry) -> Result<String, String> {
+        // A `holder` is sent exactly as written, never with the person's
+        // id. Its `user_ref` is `NULL` as well (the person is in
+        // `anon_user`), so an older drain that ignores `consent` cannot
+        // name it either.
+        if entry.consent == "anonymous" {
+            return Ok(entry.payload.clone());
+        }
         let Some(user_ref) = entry.user_ref else {
             return Ok(entry.payload.clone());
         };
@@ -1058,6 +1076,214 @@ mod tests {
         );
     }
 
+    /// A show with an open plan (41, TMDB 95396) and one episode, with
+    /// `member` active in the plan and `holder` only holding a `holder_ref`.
+    async fn plan_show(store: &Arc<dyn Store>, member: i64, holder: i64) -> i64 {
+        use plurx_core::store::binge::{BingeEpisode, BingeHolderRef, BingePlanShow};
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Shows".into(),
+                kind: LibraryKind::Shows,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = |kind, parent_id, season, episode| NewItem {
+            library_id: library.id,
+            kind,
+            parent_id,
+            title: "Planned".into(),
+            year: None,
+            season_number: season,
+            episode_number: episode,
+        };
+        let show = store
+            .insert_item(&item(ItemKind::Show, None, None, None))
+            .await
+            .expect("show");
+        store
+            .apply_metadata(
+                show,
+                &MetadataPatch {
+                    tmdb_id: Some(95_396),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("show ids");
+        let season = store
+            .insert_item(&item(ItemKind::Season, Some(show), Some(1), None))
+            .await
+            .expect("season");
+        let episode = store
+            .insert_item(&item(ItemKind::Episode, Some(season), Some(1), Some(1)))
+            .await
+            .expect("episode");
+        store
+            .replace_plan_shows(
+                &[BingePlanShow {
+                    plan_id: 41,
+                    tmdb: Some(95_396),
+                    imdb: None,
+                    requested_by: None,
+                }],
+                10,
+            )
+            .await
+            .expect("plan");
+        let from = BingeEpisode {
+            season: 1,
+            episode: 1,
+        };
+        store
+            .binge_member_activate(41, member, from, 20)
+            .await
+            .expect("member");
+        store
+            .replace_holder_refs(&[BingeHolderRef {
+                plan_id: 41,
+                user_id: holder,
+                holder_ref: "h_holder".into(),
+            }])
+            .await
+            .expect("holder ref");
+        episode
+    }
+
+    /// With "Send watch state to Curator" off, an active member's events on
+    /// the plan's show are sent (joining was the consent), with the wire id
+    /// added at delivery, and a `holder` is sent exactly as written: the
+    /// drain never adds the person's id to it.
+    #[tokio::test]
+    async fn member_and_holder_rows_are_sent_with_the_setting_off() {
+        let (store, notifier, member, _) = seeded_notifier().await;
+        let holder = store
+            .create_user("guest", "hash", false)
+            .await
+            .expect("guest")
+            .id;
+        let episode = plan_show(&store, member, holder).await;
+        for user in [member, holder] {
+            store
+                .put_progress(user, episode, 60_000, Some(100_000))
+                .await
+                .expect("started");
+        }
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let base = serve_answer(StatusCode::OK, "{}", Arc::clone(&received)).await;
+        store
+            .put_setting(keys::MONARR_URL, &base)
+            .await
+            .expect("url");
+        store
+            .put_setting(keys::MONARR_API_KEY, "secret")
+            .await
+            .expect("key");
+        notifier.deliver_due().await;
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (0, 2, 0),
+            "the setting is off, and both rows were sent"
+        );
+        let wire = store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[member])
+            .await
+            .expect("wire id")
+            .pop()
+            .expect("allocated at delivery")
+            .wire_id;
+        let mut sent = received
+            .lock()
+            .await
+            .iter()
+            .map(|body| serde_json::from_str::<serde_json::Value>(body).expect("json body"))
+            .collect::<Vec<_>>();
+        sent.sort_by_key(|body| body["event"].as_str().map(str::to_owned));
+        assert_eq!(sent[0]["event"], "holder");
+        assert_eq!(sent[0]["holder_ref"], "h_holder");
+        for key in ["user", "user_id", "seq"] {
+            assert!(sent[0].get(key).is_none(), "{key} in {}", sent[0]);
+        }
+        assert_eq!(sent[1]["event"], "started");
+        assert_eq!(sent[1]["user"], "viewer");
+        assert_eq!(sent[1]["user_id"], wire.as_str());
+    }
+
+    /// A store-written `holder` has no `user_ref`, so even the version-1
+    /// identity rule (it ignored `consent` and added the wire id to any row
+    /// with a `user_ref`) leaves its body without a `user_id`: a rollback to
+    /// an older drain cannot name a holder.
+    #[tokio::test]
+    async fn a_holder_row_cannot_be_named_by_an_older_drain() {
+        let (store, notifier, member, _) = seeded_notifier().await;
+        let holder = store
+            .create_user("guest", "hash", false)
+            .await
+            .expect("guest")
+            .id;
+        let episode = plan_show(&store, member, holder).await;
+        store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[holder])
+            .await
+            .expect("the holder has a wire id");
+        store
+            .put_progress(holder, episode, 60_000, Some(100_000))
+            .await
+            .expect("started");
+        let entry = store
+            .due_watched(10)
+            .await
+            .expect("claim")
+            .into_iter()
+            .find(|entry| entry.consent == "anonymous")
+            .expect("holder row");
+        assert_eq!(entry.user_ref, None);
+        // The version-1 drain read every row as if it were `setting`.
+        let as_v1 = OutboxEntry {
+            consent: "setting".to_owned(),
+            ..entry
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&notifier.with_identity(&as_v1).await.expect("identity"))
+                .expect("json body");
+        assert_eq!(body["event"], "holder");
+        assert!(body.get("user_id").is_none(), "{body}");
+    }
+
+    /// A plan-show row the store wrote keeps retrying a 5xx past the attempt
+    /// limit that fails a normal row.
+    #[tokio::test]
+    async fn a_store_written_plan_show_row_stays_pending_through_5xx_past_four_attempts() {
+        let (store, notifier, member, _) = seeded_notifier().await;
+        let episode = plan_show(&store, member, member).await;
+        store
+            .put_progress(member, episode, 60_000, Some(100_000))
+            .await
+            .expect("started");
+        let mut entry = store
+            .due_watched(1)
+            .await
+            .expect("claim")
+            .pop()
+            .expect("row");
+        assert!(entry.plan_show, "the trigger marks a plan show's row");
+        assert_eq!(entry.consent, "member");
+        entry.attempts = 4;
+        let unavailable = serve_answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "",
+            Arc::new(Mutex::new(vec![])),
+        )
+        .await;
+        notifier.attempt(entry, &unavailable, "key").await;
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (1, 0, 0),
+            "a fifth 5xx left the plan-show row pending"
+        );
+    }
+
     #[tokio::test]
     async fn delivery_marks_success_and_client_faults_terminal() {
         let (store, notifier, _, _) = seeded_notifier().await;
@@ -1320,6 +1546,7 @@ mod tests {
                     user_ref: None,
                     plan_show: false,
                     created_at: 0,
+                    consent: "setting".to_owned(),
                 })
                 .collect())
         }

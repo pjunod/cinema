@@ -1,6 +1,9 @@
 # Pipeline contract: Binge plans (cinema side)
 
-**Status:** phase 1 (signals) built; phase 2 (plans) being built: replicated plan tables and store built; `holder`, `binge_sync`, `binge_status` and the screens proposed · **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
+**Status:** phase 1 (signals) built; phase 2 (plans) being built: replicated plan tables,
+store and the consent rules and `holder` in the watch triggers built; `binge_sync`,
+`binge_status` and the screens proposed ·
+**Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
 **Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
 contract §4.8 and its ADR 0033 (binge plans)
 
@@ -53,17 +56,18 @@ nothing. `unwatched` comes only from a manual unmark.
   milliseconds. So it rises per user, a show whose item id changes cannot
   restart below what Curator applied, and neither can a counter rewound by
   restoring or importing an older backup.
-- **Delivery.** Consent is checked again at delivery. A row queued while
-  "Send watch state to Curator" was on is marked failed, not sent, once it is
-  off. A 408 or 429 is retried after its `Retry-After` in seconds (at most
-  10 minutes) and does not count toward the attempt limit, though a normal
-  row is failed once its attempts are spent and it was queued a day ago (a
-  binge-plan row keeps trying). Other 4xx answers are terminal. Rule 2 is the `plan_show`
-  column and its retry rule. Nothing sets the column until phase 2 reads
-  `plan_shows`. Curator's `200 {"matched":true,"applied":false}` counts as
-  delivered.
-- **Housekeeping.** Deleting a user deletes that user's pending rows and
-  counters. Delivered and failed rows are deleted 30 days after they
+- **Delivery.** Consent is checked again at delivery for a row sent under
+  the setting (`consent = 'setting'`). Such a row queued while "Send watch
+  state to Curator" was on is marked failed, not sent, once it is off. A 408
+  or 429 is retried after its `Retry-After` in seconds (at most 10 minutes)
+  and does not count toward the attempt limit, though a normal row is failed
+  once its attempts are spent and it was queued a day ago (a binge-plan row
+  keeps trying). Other 4xx answers are terminal. Rule 2 is the `plan_show`
+  column and its retry rule; the phase-2 triggers set it. Curator's
+  `200 {"matched":true,"applied":false}` counts as delivered.
+- **Housekeeping.** Deleting a user deletes that user's pending rows
+  (including their `holder` rows) and counters, except a `binge_leave` that
+  names them by id. Delivered and failed rows are deleted 30 days after they
   settled.
 - **Upgrades.** The triggers, indexes and counter are versioned as one set
   (`watch_signal_schema`). A node replaces only an older set, so in a rolling
@@ -88,14 +92,17 @@ nothing. `unwatched` comes only from a manual unmark.
 - **`watched`** gains `source` (built): `playback` or `mark`. Curator waits an hour
   after a mark-watched before offloading, so a mistaken *mark season watched*
   can be undone.
-- **`holder`** is for anyone not in the plan, on a show with an open plan.
+- **`holder`** (built at `started` and `watched`) is for anyone not in the
+  plan, on a show with an open plan.
   - It carries show ids, season, episode, `at`, `holder_ref` and `finished`.
   - It is sent at `started`, then at most every 24 h while their progress
     moves, and with `finished: true` at the end.
   - `holder_ref` is an HMAC of the plan id and the user, under a key cinema
     generates and keeps. It is stable per person and plan, and Curator cannot
-    reverse it. In a small household it is still guessable, and the
-    *Just watch* dialog says so.
+    reverse it. From PR3 it is stable per person, plan and setting epoch: it
+    rotates when "Send watch state to Curator" changes, so a holder cannot be
+    tied to the same person's named events (not built yet). In a small
+    household it is still guessable, and the *Just watch* dialog says so.
 - **Plan events:**
   - **`binge_start`** carries the show's ids, the requester's `from` and the
     number of invitations. Who was invited stays in cinema until they accept.
@@ -103,7 +110,8 @@ nothing. `unwatched` comes only from a manual unmark.
     It is also how a paused member picks up again, and how a non-member asks
     to join.
   - **`binge_leave`** is sent when a member leaves, and when a cinema user is
-    deleted.
+    deleted (built). Like every plan event it carries the show's `kind`,
+    `tmdb` and `imdb` besides `plan_id`.
   - **`binge_end`** comes from the requester or a cinema admin.
 - **`binge_sync`**, every 15 minutes per open plan: each member's watched
   and skipped episodes, their watch-through in progress, their `from`, and
@@ -169,7 +177,49 @@ SQL on SQLite (v162) and Hiqlite, versioned as one object set
   formula and counter catch-up, so they are ordered with the person's watch
   events. The outbox row gains `plan_ref` and `consent` (`setting`, the
   default, `member`, `anonymous` or `action`; plan events are `action`).
-  Triggers, routes and the poller come in the next phase-2 steps.
+  Routes and the poller come in the next phase-2 steps.
+
+**Built (phase 2, triggers).** The watch-signal object set is at version 2
+(SQLite v163) and the binge set at version 2 (SQLite v164); Hiqlite installs
+the binge set first, then replaces an older watch-signal set. The `WHEN`
+clauses are unchanged, so a mid-watch beat still runs no trigger body.
+
+- A named event is written when the setting is on, or when the watcher is an
+  `active` member of an open plan for the show (matched by TMDB or IMDb id;
+  a movie never matches). Its `consent` is `member` or `setting`. A row about
+  a plan's show has `plan_show` and `plan_ref` set. When several mirror rows
+  match, `plan_ref` is the lowest plan the watcher is active in, else the
+  lowest plan.
+- Anyone else on a plan's show gets a `holder` at `started` (`finished:
+  false`) and `watched` (`finished: true`), whatever the setting, if a
+  `holder_ref` exists. Its body has no `user`, `user_id` or `seq`.
+  `binge_holder_sent` records each one queued. A holder who starts and then
+  unmarks the episode sends nothing more: the hold stays until Curator's
+  21-day lapse.
+- A holder row's `user_ref` is `NULL`; the person is in `anon_user` (SQLite
+  v163), which only version 2 reads. The claim orders rows by
+  `COALESCE(user_ref, anon_user)` and show, so `finished: true` never
+  overtakes `false` or the person's earlier rows, and the user-delete
+  cleanup deletes by either column. After a rollback, an older drain adds a
+  wire id only to rows with a `user_ref`, so it can never name a holder; it
+  may send a holder out of order, since it orders by `user_ref` alone.
+- Deleting a user queues a `binge_leave` (`consent = 'action'`) for every
+  plan Curator has seen them in, from a `BEFORE DELETE` trigger that reads
+  the live wire id first: an `active` member, or a `requested` one whose
+  `binge_join` settled successfully or is pending and claimed or tried.
+  Successful settlement writes a membership marker (`binge_join_queued`,
+  SQLite v164) that survives outbox expiry and disappears with membership.
+  Expired failures and earlier users' settled rows never prove delivery. A
+  join never claimed is dropped with the user and sends no leave; nor does a
+  join that failed terminally (a 4xx), a request that queued no join, an
+  invitee, a holder or a user with no wire id. The row has no `user_ref`, so the user-delete cleanup
+  leaves it whatever order the triggers run in. Its `at` is the newest time
+  the database holds for the person and plan (there is no clock in
+  replicated SQL).
+- Delivery re-checks the setting only for `setting` rows. In a rolling
+  upgrade an older drain re-checks every row and fails member and holder rows
+  while the setting is off, which is why plans wait until every node that can
+  hold the outbox lease reports the `binge` feature.
 
 ## What cinema reads (`binge_status`)
 
