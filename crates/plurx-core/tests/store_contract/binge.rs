@@ -1227,7 +1227,11 @@ async fn the_consent_table_decides_who_is_named_on_a_plan_show() {
 #[tokio::test]
 async fn holder_rows_keep_their_lane_and_go_with_their_user() {
     for_each_backend(|store, backend| async move {
-        let ash = store.create_user("ash", "hash", false).await.expect("ash").id;
+        let ash = store
+            .create_user("ash", "hash", false)
+            .await
+            .expect("ash")
+            .id;
         let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
         let (_, episode) = show(store.as_ref(), "Lane", Some(95_396)).await;
         store
@@ -1301,8 +1305,16 @@ async fn holder_rows_keep_their_lane_and_go_with_their_user() {
 #[tokio::test]
 async fn plan_shows_match_by_either_id_never_a_movie_and_any_plan_the_member_is_in() {
     for_each_backend(|store, backend| async move {
-        let mia = store.create_user("mia", "hash", false).await.expect("mia").id;
-        let ola = store.create_user("ola", "hash", false).await.expect("ola").id;
+        let mia = store
+            .create_user("mia", "hash", false)
+            .await
+            .expect("mia")
+            .id;
+        let ola = store
+            .create_user("ola", "hash", false)
+            .await
+            .expect("ola")
+            .id;
         let (_, planned) = show(store.as_ref(), "Twice", Some(95_396)).await;
         let (imdb_show, imdb_episode) = show(store.as_ref(), "Imdb only", None).await;
         store
@@ -1430,7 +1442,9 @@ async fn plan_shows_match_by_either_id_never_a_movie_and_any_plan_the_member_is_
 async fn deleting_a_user_leaves_the_plans_curator_has_seen_them_in() {
     for_each_backend(|store, backend| async move {
         let mut users = Vec::new();
-        for name in ["jo", "acc", "pend", "silent", "inv", "hold", "quit", "nowire"] {
+        for name in [
+            "jo", "acc", "pend", "silent", "inv", "hold", "quit", "nowire",
+        ] {
             users.push(store.create_user(name, "hash", false).await.expect(name).id);
         }
         let [jo, acc, pend, silent, invited, held, quit, nowire] = users[..] else {
