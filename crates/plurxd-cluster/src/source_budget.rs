@@ -74,12 +74,10 @@ mod tests {
     /// scope must not keep a second copy of the work it wraps.
     #[tokio::test]
     async fn scope_holds_one_copy_of_its_work() {
-        fn large_work() -> impl Future<Output = u8> {
-            async {
-                let held = std::hint::black_box([5_u8; 64 * 1024]);
-                tokio::task::yield_now().await;
-                held[0]
-            }
+        async fn large_work() -> u8 {
+            let held = std::hint::black_box([5_u8; 64 * 1024]);
+            tokio::task::yield_now().await;
+            held[0]
         }
         let work = std::mem::size_of_val(&large_work());
         assert!(work >= 64 * 1024, "fixture must be large: {work}");

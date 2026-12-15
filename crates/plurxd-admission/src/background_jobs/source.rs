@@ -670,12 +670,10 @@ mod tests {
     /// analysis and fragment-index futures that run under this budget.
     #[tokio::test]
     async fn budgeted_holds_one_copy_of_its_work() {
-        fn large_work() -> impl std::future::Future<Output = usize> {
-            async {
-                let held = std::hint::black_box([3_u8; 64 * 1024]);
-                tokio::task::yield_now().await;
-                held.iter().map(|byte| usize::from(*byte)).sum()
-            }
+        async fn large_work() -> usize {
+            let held = std::hint::black_box([3_u8; 64 * 1024]);
+            tokio::task::yield_now().await;
+            held.iter().map(|byte| usize::from(*byte)).sum()
         }
         let (_, _, active) = crate::background_jobs::tests::active().await;
         let work = std::mem::size_of_val(&large_work());

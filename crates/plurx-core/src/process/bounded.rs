@@ -836,12 +836,10 @@ mod tests {
     const TEST_WORK: super::super::ChildWork = super::super::ChildWork::background("bounded test");
 
     /// A future that keeps a 64 KiB local alive across a suspension point.
-    fn large_work() -> impl std::future::Future<Output = usize> {
-        async {
-            let held = std::hint::black_box([7_u8; 64 * 1024]);
-            tokio::task::yield_now().await;
-            held.iter().map(|byte| usize::from(*byte)).sum()
-        }
+    async fn large_work() -> usize {
+        let held = std::hint::black_box([7_u8; 64 * 1024]);
+        tokio::task::yield_now().await;
+        held.iter().map(|byte| usize::from(*byte)).sum()
     }
 
     /// Regression for the plurxd c0a57a44 tokio-worker stack overflow: an
