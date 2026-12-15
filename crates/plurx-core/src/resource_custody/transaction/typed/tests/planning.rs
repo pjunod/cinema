@@ -196,3 +196,388 @@ fn v7_typed_prepare_persists_complete_planning_adapter_inventory() {
         1
     );
 }
+
+/// Restart closure of the exact stuck shape: P is AcquisitionPossible with
+/// armed LiveOnly roots and tasks and an acquired discovered source; M is
+/// still Prepared. Every daemon was PID 1 of a private PID namespace on one
+/// boot; a later daemon recorded the SAME namespace token.
+#[cfg(target_os = "linux")]
+mod namespace_extinction {
+    use super::*;
+    use crate::adaptive_resources::MemoryClaim;
+    use crate::resource_custody::planning_exit::tests::init_owner;
+
+    const OLD_NAMESPACE: &str = "7:4026532757";
+    const OTHER_NAMESPACE: &str = "7:4026532774";
+
+    struct Stuck {
+        f: Fixture,
+        old: OwnerIdentity,
+        p: Uuid,
+        m: Uuid,
+        _metadata: crate::adaptive_resources::ResourceReservation,
+    }
+
+    fn row_sequence(f: &Fixture, obligation: Uuid) -> i64 {
+        f.storage
+            .connection
+            .query_row(
+                "SELECT sequence FROM obligations WHERE obligation_id=?1",
+                [obligation.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+    fn phase(f: &Fixture, obligation: Uuid) -> String {
+        f.storage
+            .connection
+            .query_row(
+                "SELECT phase FROM obligations WHERE obligation_id=?1",
+                [obligation.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The planning P+M family under `old`, driven through the real journal
+    /// transitions the original daemon committed before it aborted.
+    fn stuck_family(old: OwnerIdentity, earlier: &[OwnerIdentity]) -> Stuck {
+        let mut f = fixture_for(false, old, earlier);
+        let owner = f.owner;
+        let original = typed_manifest(&f);
+        let (manifest, envelopes, _) = v2::tests::planning::planning_fixture();
+        let rebind = |json: String| {
+            json.replace(
+                &manifest.owner_id.uuid().to_string(),
+                &original.owner_id.uuid().to_string(),
+            )
+            .replace(
+                &manifest.graph_id.uuid().to_string(),
+                &original.graph_id.uuid().to_string(),
+            )
+        };
+        let mut manifest: v2::Manifest =
+            codec::decode(&rebind(codec::encode(&manifest).unwrap())).unwrap();
+        for member in &mut manifest.members {
+            if let v2::MemberPlan::LegacyV1 { planned } = member {
+                planned.domain = "local_process_observation_v1".into();
+                planned.recovery = RecoveryMethod::LiveOnly {
+                    reason: v2::FIXED_PLANNING_ROOT_LIVE_ONLY_REASON.into(),
+                };
+            }
+        }
+        let source: v2::Envelope = codec::decode(&rebind(
+            codec::encode(
+                envelopes
+                    .iter()
+                    .find(|e| {
+                        matches!(e.planned, v2::MemberPlan::FixedProbeDiscoverSourceV1 { .. })
+                    })
+                    .unwrap(),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        let (metadata, metadata_reservation) = new_obligation(owner, vector(10));
+        let Command::PrepareTyped { batch, handles, .. } = &mut f.command.command else {
+            unreachable!()
+        };
+        batch.obligations[0].manifest = manifest.clone();
+        batch.obligations[0].memory_claim = MemoryClaim::UnknownProducerPeak;
+        let graph_id = v2::Id::new(Uuid::new_v4()).unwrap();
+        let member_id = v2::Id::new(Uuid::new_v4()).unwrap();
+        let mut handle = handles[0].clone();
+        handle.obligation_id = Uuid::new_v4();
+        handle.graph_id = graph_id.uuid();
+        handle.runtime_binding = metadata.runtime_binding;
+        handles.push(handle);
+        batch.obligations.push(TypedNewObligation {
+            runtime_binding: metadata.runtime_binding,
+            allocation_epoch: metadata.allocation_epoch,
+            resources: ResourceVector {
+                peak_memory_bytes: 10,
+                ..ResourceVector::default()
+            },
+            memory_claim: MemoryClaim::PlanningMetadata,
+            manifest: v2::Manifest {
+                version: 2,
+                owner_id: v2::Id::new(owner).unwrap(),
+                graph_id,
+                attempt_id: None,
+                members: vec![v2::MemberPlan::FixedProbeMetadataV1 {
+                    slot: v2::MemberSlot {
+                        member_id,
+                        owned_by: None,
+                        depends_on: vec![],
+                        protected_paths: vec![],
+                    },
+                    metadata: v2::FixedProbeMetadataV1 {
+                        version: 1,
+                        member_id,
+                        metadata_id: v2::Id::new(Uuid::new_v4()).unwrap(),
+                        retained_memory_bytes: 10,
+                    },
+                }],
+            },
+        });
+        batch.families[0]
+            .roles
+            .push((Role::Companion, RoleTarget::New(1)));
+        let prepared = prepare(&mut f);
+        let (p, m) = (&prepared.obligations[0], &prepared.obligations[1]);
+        let (p_id, m_id) = (p.obligation_id, m.obligation_id);
+        let armed = change_command(
+            p,
+            row_sequence(&f, p_id),
+            Mutation::Arm {
+                members: manifest.members.iter().map(|m| m.member_id()).collect(),
+            },
+        );
+        execute(&mut f.storage, &armed, owner).unwrap();
+        let acquired = change_command(
+            p,
+            row_sequence(&f, p_id),
+            Mutation::RecordTypedAcquired { envelope: source },
+        );
+        execute(&mut f.storage, &acquired, owner).unwrap();
+        assert_eq!(phase(&f, p_id), "acquisition_possible");
+        assert_eq!(phase(&f, m_id), "prepared");
+        let old = f
+            .storage
+            .connection
+            .query_row(
+                "SELECT os_boot_json,daemon_process_json,platform_domain_json FROM owners WHERE owner_id=?1",
+                [owner.as_bytes()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .map(|(boot, process, domain)| OwnerIdentity {
+                owner_id: owner,
+                node_id: "fixture-node".into(),
+                cluster_id: "fixture-cluster".into(),
+                os_boot: codec::decode(&boot).unwrap(),
+                daemon_process: codec::decode(&process).unwrap(),
+                platform_domain: codec::decode(&domain).unwrap(),
+            })
+            .unwrap();
+        Stuck {
+            f,
+            old,
+            p: p_id,
+            m: m_id,
+            _metadata: metadata_reservation,
+        }
+    }
+
+    /// Register later owners in order, the last as the restarting daemon,
+    /// then run the startup closure exactly as journal open does.
+    fn restart(
+        stuck: &mut Stuck,
+        later: &[OwnerIdentity],
+    ) -> Result<RecoverySnapshot, CustodyError> {
+        for owner in later {
+            register_owner(&mut stuck.f.storage.connection, owner).unwrap();
+        }
+        let current = later.last().unwrap().clone();
+        let before = snapshot(&stuck.f.storage.connection, &stuck.f.storage.witness).unwrap();
+        let options = options(stuck.f._root.path(), current, InstallationContext::Existing);
+        crate::resource_custody::planning_exit::close_previous(
+            &mut stuck.f.storage,
+            &options,
+            before,
+        )
+    }
+
+    fn audit(f: &Fixture, obligation: Uuid) -> v2::PlanningNamespaceExit {
+        let json: String = f
+            .storage
+            .connection
+            .query_row(
+                "SELECT settlement_json FROM obligations WHERE obligation_id=?1",
+                [obligation.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let v2::SettlementDocument::PlanningNamespaceExit(record) =
+            v2::decode_settlement(&json).unwrap()
+        else {
+            panic!("namespace extinction audit");
+        };
+        record
+    }
+
+    fn assert_held(stuck: &Stuck) {
+        assert_eq!(phase(&stuck.f, stuck.p), "acquisition_possible");
+        assert_eq!(phase(&stuck.f, stuck.m), "prepared");
+        let durable = snapshot(&stuck.f.storage.connection, &stuck.f.storage.witness).unwrap();
+        assert_eq!(durable.obligations.len(), 2);
+    }
+
+    #[test]
+    fn recycled_namespace_token_settles_the_stuck_planning_family_p_before_m() {
+        let mut stuck = stuck_family(init_owner(OLD_NAMESPACE, 89_914_803), &[]);
+        let witness = init_owner(OLD_NAMESPACE, 89_920_990);
+        let current = init_owner(OTHER_NAMESPACE, 92_690_680);
+        let closed = restart(&mut stuck, &[witness.clone(), current.clone()]).unwrap();
+        assert!(closed.obligations.is_empty());
+        assert_eq!(closed.total, ResourceVector::default());
+        for obligation in [stuck.p, stuck.m] {
+            assert_eq!(phase(&stuck.f, obligation), "settled");
+            let record = audit(&stuck.f, obligation);
+            assert_eq!(record.owner_id.uuid(), stuck.old.owner_id);
+            assert_eq!(record.witness_owner_id.uuid(), witness.owner_id);
+            assert_eq!(record.closing_owner_id.uuid(), current.owner_id);
+        }
+        assert_eq!(
+            audit(&stuck.f, stuck.p).prior_phase,
+            Phase::AcquisitionPossible
+        );
+        assert_eq!(audit(&stuck.f, stuck.m).prior_phase, Phase::Prepared);
+        assert!(row_sequence(&stuck.f, stuck.p) < row_sequence(&stuck.f, stuck.m));
+        let open_members: i64 = stuck
+            .f
+            .storage
+            .connection
+            .query_row(
+                "SELECT count(*) FROM members WHERE phase!='closed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(open_members, 0);
+        // Reconstruction re-derives the proof from the recorded owners.
+        snapshot(&stuck.f.storage.connection, &stuck.f.storage.witness).unwrap();
+        // A second startup finds nothing left to close.
+        let again = options(
+            stuck.f._root.path(),
+            current.clone(),
+            InstallationContext::Existing,
+        );
+        let durable = snapshot(&stuck.f.storage.connection, &stuck.f.storage.witness).unwrap();
+        let after = row_sequence(&stuck.f, stuck.m);
+        crate::resource_custody::planning_exit::close_previous(
+            &mut stuck.f.storage,
+            &again,
+            durable,
+        )
+        .unwrap();
+        assert_eq!(row_sequence(&stuck.f, stuck.m), after);
+    }
+
+    #[test]
+    fn edited_witness_in_the_audit_fails_reconstruction() {
+        let mut stuck = stuck_family(init_owner(OLD_NAMESPACE, 89_914_803), &[]);
+        let witness = init_owner(OLD_NAMESPACE, 89_920_990);
+        let current = init_owner(OTHER_NAMESPACE, 92_690_680);
+        restart(&mut stuck, &[witness.clone(), current.clone()]).unwrap();
+        let (from, to) = (witness.owner_id.to_string(), current.owner_id.to_string());
+        stuck
+            .f
+            .storage
+            .connection
+            .execute(
+                "UPDATE obligations SET settlement_json=replace(settlement_json,?1,?2) WHERE obligation_id=?3",
+                rusqlite::params![from, to, stuck.p.as_bytes()],
+            )
+            .unwrap();
+        stuck
+            .f
+            .storage
+            .connection
+            .execute(
+                "UPDATE members SET proof_json=replace(proof_json,?1,?2) WHERE obligation_id=?3",
+                rusqlite::params![from, to, stuck.p.as_bytes()],
+            )
+            .unwrap();
+        assert!(snapshot(&stuck.f.storage.connection, &stuck.f.storage.witness).is_err());
+    }
+
+    #[test]
+    fn a_different_namespace_token_without_a_witness_keeps_refusing() {
+        let mut stuck = stuck_family(init_owner(OLD_NAMESPACE, 89_914_803), &[]);
+        let current = init_owner(OTHER_NAMESPACE, 92_690_680);
+        restart(&mut stuck, &[current]).unwrap();
+        assert_held(&stuck);
+    }
+
+    #[test]
+    fn a_witness_registered_before_the_old_owner_proves_nothing() {
+        // Its namespace could have died before the old one was created.
+        let earlier = init_owner(OLD_NAMESPACE, 89_920_990);
+        let mut stuck = stuck_family(init_owner(OLD_NAMESPACE, 89_914_803), &[earlier]);
+        let current = init_owner(OTHER_NAMESPACE, 92_690_680);
+        restart(&mut stuck, &[current]).unwrap();
+        assert_held(&stuck);
+    }
+
+    #[test]
+    fn a_later_registered_witness_that_started_earlier_keeps_refusing() {
+        let mut stuck = stuck_family(init_owner(OLD_NAMESPACE, 89_914_803), &[]);
+        let witness = init_owner(OLD_NAMESPACE, 89_900_000);
+        let current = init_owner(OTHER_NAMESPACE, 92_690_680);
+        restart(&mut stuck, &[witness, current]).unwrap();
+        assert_held(&stuck);
+    }
+
+    #[test]
+    fn a_non_init_old_daemon_keeps_refusing_even_with_a_recycled_token() {
+        // Its children could have been reparented and survived it.
+        let mut old = init_owner(OLD_NAMESPACE, 89_914_803);
+        old.daemon_process.pid = 7;
+        let mut stuck = stuck_family(old, &[]);
+        let witness = init_owner(OLD_NAMESPACE, 89_920_990);
+        let current = init_owner(OTHER_NAMESPACE, 92_690_680);
+        restart(&mut stuck, &[witness, current]).unwrap();
+        assert_held(&stuck);
+    }
+
+    #[test]
+    fn unknown_old_namespace_or_boot_keeps_refusing() {
+        let mut old = init_owner(OLD_NAMESPACE, 89_914_803);
+        old.platform_domain.namespace = None;
+        old.platform_domain.continuity_provider = None;
+        let mut stuck = stuck_family(old, &[]);
+        let witness = init_owner(OLD_NAMESPACE, 89_920_990);
+        let current = init_owner(OTHER_NAMESPACE, 92_690_680);
+        restart(&mut stuck, &[witness.clone(), current.clone()]).unwrap();
+        assert_held(&stuck);
+
+        let mut old = init_owner(OLD_NAMESPACE, 89_914_803);
+        old.os_boot = BootIdentity::Unknown {
+            reason: "fixture".into(),
+        };
+        let mut stuck = stuck_family(old, &[]);
+        let witness = init_owner(OLD_NAMESPACE, 89_920_990);
+        let current = init_owner(OTHER_NAMESPACE, 92_690_680);
+        restart(&mut stuck, &[witness, current]).unwrap();
+        assert_held(&stuck);
+    }
+
+    #[test]
+    fn the_current_owner_is_a_witness_only_while_it_is_actually_pid_one() {
+        // It records PID 1 of the old token, but this test process is not the
+        // init of the namespace it observes, so the live check refuses.
+        assert_ne!(std::process::id(), 1);
+        let mut stuck = stuck_family(init_owner(OLD_NAMESPACE, 89_914_803), &[]);
+        let current = init_owner(OLD_NAMESPACE, 89_920_990);
+        restart(&mut stuck, &[current]).unwrap();
+        assert_held(&stuck);
+    }
+
+    #[test]
+    fn a_graph_with_external_custody_is_out_of_scope_even_when_the_namespace_died() {
+        // The ordinary typed fixture holds a source, a VOD task and scratch.
+        let mut f = fixture_for(false, init_owner(OLD_NAMESPACE, 89_914_803), &[]);
+        let prepared = prepare(&mut f);
+        let id = prepared.obligations[0].obligation_id;
+        let witness = init_owner(OLD_NAMESPACE, 89_920_990);
+        let current = init_owner(OTHER_NAMESPACE, 92_690_680);
+        for owner in [&witness, &current] {
+            register_owner(&mut f.storage.connection, owner).unwrap();
+        }
+        let before = snapshot(&f.storage.connection, &f.storage.witness).unwrap();
+        let options = options(f._root.path(), current, InstallationContext::Existing);
+        crate::resource_custody::planning_exit::close_previous(&mut f.storage, &options, before)
+            .unwrap();
+        assert_eq!(phase(&f, id), "prepared");
+    }
+}

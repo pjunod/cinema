@@ -1,5 +1,7 @@
 //! One owned future inside the existing source-probe scheduler. No new daemon.
 #[cfg(test)]
+mod future_size_tests;
+#[cfg(test)]
 #[expect(
     clippy::unwrap_used,
     reason = "expected title fixtures and serialized settlement checkpoints"

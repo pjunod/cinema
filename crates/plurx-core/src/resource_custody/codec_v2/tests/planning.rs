@@ -1263,3 +1263,103 @@ fn registered_unentered_planning_refuses_child_handoff_and_engine_plan_substitut
         .insert("native_digest".into(), "invented".into());
     assert!(codec::decode::<Settlement>(&unknown_field.to_string()).is_err());
 }
+
+fn restart_closable(mut manifest: Manifest) -> Manifest {
+    for member in &mut manifest.members {
+        if let MemberPlan::LegacyV1 { planned } = member {
+            planned.domain = "local_process_observation_v1".into();
+            planned.recovery = crate::resource_custody::RecoveryMethod::LiveOnly {
+                reason: FIXED_PLANNING_ROOT_LIVE_ONLY_REASON.into(),
+            };
+        }
+    }
+    manifest
+}
+
+#[test]
+fn namespace_extinction_scope_is_only_the_fixed_planning_p_and_m_shapes() {
+    let (manifest, _, _) = planning_fixture();
+    // Roots not minted by the planning constructor are not recognized.
+    assert!(planning_namespace_scope(&manifest).is_err());
+    let probe = restart_closable(manifest);
+    assert_eq!(
+        planning_namespace_scope(&probe).ok(),
+        Some(PlanningScope::Probe)
+    );
+    let metadata_member = id();
+    let metadata = Manifest {
+        version: 2,
+        owner_id: probe.owner_id,
+        graph_id: id(),
+        attempt_id: None,
+        members: vec![MemberPlan::FixedProbeMetadataV1 {
+            slot: slot(metadata_member, None, vec![]),
+            metadata: FixedProbeMetadataV1 {
+                version: 1,
+                member_id: metadata_member,
+                metadata_id: id(),
+                retained_memory_bytes: 10,
+            },
+        }],
+    };
+    assert_eq!(
+        planning_namespace_scope(&metadata).ok(),
+        Some(PlanningScope::Metadata)
+    );
+    // A graph with a VOD task and scratch can outlive its process graph.
+    assert!(planning_namespace_scope(&fixture()).is_err());
+    // A missing or extra member changes the recognized shape.
+    let mut short = probe.clone();
+    short
+        .members
+        .retain(|m| !matches!(m, MemberPlan::FixedPlanningEngineTaskV1 { .. }));
+    assert!(planning_namespace_scope(&short).is_err());
+    let mut other_root = probe.clone();
+    if let Some(MemberPlan::LegacyV1 { planned }) = other_root.members.first_mut() {
+        planned.recovery = crate::resource_custody::RecoveryMethod::LiveOnly {
+            reason: FINITE_NATIVE_LIVE_ONLY_REASON.into(),
+        };
+    }
+    assert!(planning_namespace_scope(&other_root).is_err());
+}
+
+#[test]
+fn namespace_extinction_audit_roundtrips_and_refuses_inconsistent_records() {
+    let (manifest, _, _) = planning_fixture();
+    let manifest = restart_closable(manifest);
+    let record = PlanningNamespaceExit {
+        version: 1,
+        kind: PlanningNamespaceExitKind::PlanningPidNamespaceExtinctV1,
+        owner_id: manifest.owner_id,
+        graph_id: manifest.graph_id,
+        operation_id: id(),
+        closing_owner_id: id(),
+        witness_owner_id: id(),
+        prior_operation_id: id(),
+        prior_sequence: 7,
+        prior_phase: crate::resource_custody::Phase::AcquisitionPossible,
+    };
+    assert_eq!(
+        validate_planning_namespace_exit(&manifest, &record).ok(),
+        Some(PlanningScope::Probe)
+    );
+    let json = codec::encode(&record).unwrap();
+    assert!(json.contains("\"kind\":\"planning_pid_namespace_extinct_v1\""));
+    assert_eq!(
+        decode_settlement(&json).unwrap(),
+        SettlementDocument::PlanningNamespaceExit(record.clone())
+    );
+    assert!(decode_settlement(&json.replace("\"version\":1", "\"version\":2")).is_err());
+    let refuses = |change: &dyn Fn(&mut PlanningNamespaceExit)| {
+        let mut record = record.clone();
+        change(&mut record);
+        validate_planning_namespace_exit(&manifest, &record).is_err()
+    };
+    assert!(refuses(&|r| r.witness_owner_id = r.owner_id));
+    assert!(refuses(&|r| r.closing_owner_id = r.owner_id));
+    assert!(refuses(&|r| r.graph_id = id()));
+    assert!(refuses(&|r| r.prior_sequence = 0));
+    assert!(refuses(
+        &|r| r.prior_phase = crate::resource_custody::Phase::Settled
+    ));
+}

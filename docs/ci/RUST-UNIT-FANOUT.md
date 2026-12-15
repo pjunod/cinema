@@ -179,10 +179,11 @@ The stage is six jobs (names are part of receipt authentication):
    tests per crate and the shard count, `ceil(tests / 700)` capped at 20 (one
    shard for a small change, about 15 for the whole suite; §8 says why shards are
    this small).
-3. **`Rust units shard i`** (matrix from the plan, any idle x64 `general`
-   runner, the same `plurx-ci` image with the general-job cap of 7 GiB +
-   7 GiB swap and 3 CPUs, so a shard on a production voter host is bounded
-   like every general job). Runs `cargo-nextest nextest run --archive-file …
+3. **`Rust units shard i`** (matrix from the plan, each in a fresh one-job
+   CI Fleet Firecracker VM of 3 vCPU and 9 GiB on the non-voter slots the
+   `ci-fleet-plurx-shards-v1` policy lists, the same `plurx-ci` image in a
+   container of 3 CPUs and 7 GiB without swap, which a first step checks).
+   Runs `cargo-nextest nextest run --archive-file …
    --partition slice:i/N --profile ci --test-threads 2` with the plan's
    filtersets. Shard 1 also runs `make vodencode-restart-check`'s two ignored
    real-FFmpeg restart tests serially. The shard reads a fresh nextest JUnit
@@ -492,7 +493,7 @@ reclaimed VMs replaced without a lost batch.
 - `hiqlite-store`: kept by building the whole unit workspace (§1).
   `plurx-cluster-check`, `cluster-integration-tests` and `hiqlite-contract-tests`
   stay in their ci.yml lanes.
-- Memory: two test threads per shard inside the 7 GiB general cap; the
+- Memory: two test threads per shard inside the shard VM's 7 GiB container; the
   `unit-memory-*` labels remain reserved for coverage.
 - Pre-existing failures: the merge-base check diagnoses their origin; it never
   authorizes promotion. Every failing case remains due until a valid positive
