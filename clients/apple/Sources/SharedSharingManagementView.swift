@@ -11,6 +11,7 @@ struct SharedSharingManagementView: View {
     @State private var networkWaiting = false
     @State private var libraries: [SharedSharingLocalLibrary] = []
     @State private var imports: [SharedSharingImport] = []
+    @State private var unmanagedImports: [SharedSharingUnmanagedImport] = []
     @State private var exports: [SharedSharingExport] = []
     @State private var manifest: SharedSharingEndpointManifest?
     @State private var nextExport: String?
@@ -85,7 +86,17 @@ struct SharedSharingManagementView: View {
                             Button("Disconnect Source", role: .destructive) { confirmation = .disconnect(row.id) }.disabled(busy)
                         }
                     }
-                    if imports.isEmpty { Text("No imported Sources.") }
+                    // Read-only: the app shows that the import exists, so it is
+                    // neither mistaken for lost nor imported twice, but offers
+                    // no action it could not check first.
+                    ForEach(unmanagedImports) { row in
+                        VStack(alignment: .leading) {
+                            Text(row.sourceName ?? "Imported Source").font(.headline)
+                            if let state = row.state { Text(state).font(.caption) }
+                            Text("This app can’t manage this imported Source. Manage it from the web app. Your other Sources are unaffected.").font(.caption)
+                        }
+                    }
+                    if imports.isEmpty && unmanagedImports.isEmpty { Text("No imported Sources.") }
                 }
                 Section("Exports") {
                     ForEach(exports) { row in
@@ -144,9 +155,9 @@ struct SharedSharingManagementView: View {
         #endif
         .task { await load() }
         .onReceive(secrets.objectWillChange) { _ in
-            if secrets.snapshot() == nil { networkWaiting = false; networkLinks = []; imports = []; exports = []; invitationId = nil; editingExport = nil; editingImport = nil; editingEndpoints = nil; confirmation = nil; clearQRPresentation() }
+            if secrets.snapshot() == nil { networkWaiting = false; networkLinks = []; imports = []; unmanagedImports = []; exports = []; invitationId = nil; editingExport = nil; editingImport = nil; editingEndpoints = nil; confirmation = nil; clearQRPresentation() }
         }
-        .onDisappear { networkWaiting = false; networkLinks = []; networkSecrets.leave(); secrets.leave(); imports = []; exports = []; invitationId = nil; clearQRPresentation() }
+        .onDisappear { networkWaiting = false; networkLinks = []; networkSecrets.leave(); secrets.leave(); imports = []; unmanagedImports = []; exports = []; invitationId = nil; clearQRPresentation() }
         .alert(confirmation?.label ?? "Confirm", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } })) {
             Button("Cancel", role: .cancel) { confirmation = nil }
             Button("Confirm", role: .destructive) { if let action = confirmation { confirmation = nil; Task { await confirmed(action) } } }
@@ -257,7 +268,7 @@ struct SharedSharingManagementView: View {
             let client = try SharedSharingManagementClient()
             let libs = try await client.libraries(); let imported = try await client.imports(); let page = try await client.exports(); let endpoints = try await client.endpoints()
             try client.requireCurrent(); guard secrets.snapshot() != nil else { return }
-            libraries = libs; imports = imported; exports = page.rows; nextExport = page.next; exportCursors = []; manifest = endpoints; message = "Current management snapshot loaded."
+            libraries = libs; imports = imported.managed; unmanagedImports = imported.unmanaged; exports = page.rows; nextExport = page.next; exportCursors = []; manifest = endpoints; message = "Current management snapshot loaded."
         } catch { message = error.localizedDescription }
     }
     private func loadMore(_ cursor: String) async {
@@ -439,7 +450,7 @@ private struct SharedSharingAssignmentEditor: View {
         guard let requested = authority.snapshot(), !busy else { return }; busy = true; readCurrent = false; defer { busy = false }
         do {
             let client = try SharedSharingManagementClient()
-            guard let row = try await client.imports().first(where: { $0.id == source.id })?.import,
+            guard let row = try await client.imports().managed.first(where: { $0.id == source.id })?.import,
                   row.sourceServerId == source.sourceServerId, row.catalogueEpoch == source.catalogueEpoch, row.state == "active" else { throw APIError.badURL }
             let assignments = try await client.assignments(row)
             let scope = try await client.sourceLibraries(row)
@@ -536,7 +547,7 @@ private struct SharedSharingEndpointEditor: View {
                 let manifest = try await client.endpoints(); try client.requireCurrent(); guard authority.accepts(request.revision) else { return }
                 revision = manifest?.revision ?? 0; fields = manifest?.endpoints.map(SharedSharingEndpointFields.init) ?? [SharedSharingEndpointFields()]
             case .source(let captured):
-                guard let row = try await client.imports().first(where: { $0.id == captured.id })?.import,
+                guard let row = try await client.imports().managed.first(where: { $0.id == captured.id })?.import,
                       row.sourceServerId == captured.sourceServerId, row.catalogueEpoch == captured.catalogueEpoch,
                       ["claiming", "pending", "active"].contains(row.state) else { throw APIError.badURL }
                 try client.requireCurrent(); guard authority.accepts(request.revision) else { return }

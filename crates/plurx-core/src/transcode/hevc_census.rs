@@ -35,6 +35,8 @@ use serde::{Deserialize, Serialize};
 use crate::domain::MediaFile;
 use crate::fmp4::{self, FragmentReader, InBandParameterSets, Unit};
 
+use super::CopyVideoProbeSource;
+
 /// The stored probe document's key for the census record.
 pub const PROBE_KEY: &str = "plurx_hevc_parameter_sets";
 
@@ -161,12 +163,16 @@ impl Census {
 }
 
 fn is_hevc(source: &MediaFile) -> bool {
-    matches!(source.video_codec.as_deref(), Some("hevc" | "h265"))
+    CopyVideoProbeSource::from(source).is_hevc
 }
 
 /// The stored census for exactly this source revision, if there is one.
 pub fn stored(source: &MediaFile, probe_json: Option<&str>) -> Option<Census> {
-    if !is_hevc(source) {
+    stored_for(source.into(), probe_json)
+}
+
+fn stored_for(source: CopyVideoProbeSource, probe_json: Option<&str>) -> Option<Census> {
+    if !source.is_hevc {
         return None;
     }
     let raw = probe_json?;
@@ -208,7 +214,14 @@ pub fn needs_conclusive_census(source: &MediaFile, probe_json: Option<&str>) -> 
 /// False without a current record, which is the copy path's historical
 /// behaviour; the daemon measures before it reads this on every copy path.
 pub fn in_band_parameter_sets_vary(source: &MediaFile, probe_json: Option<&str>) -> bool {
-    stored(source, probe_json).is_some_and(|census| census.verdict == Verdict::Varying)
+    in_band_parameter_sets_vary_for(source.into(), probe_json)
+}
+
+pub(super) fn in_band_parameter_sets_vary_for(
+    source: CopyVideoProbeSource,
+    probe_json: Option<&str>,
+) -> bool {
+    stored_for(source, probe_json).is_some_and(|census| census.verdict == Verdict::Varying)
 }
 
 /// Film times, in seconds, at which the census samples one keyframe each.

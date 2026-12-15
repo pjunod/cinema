@@ -51,8 +51,11 @@ static CACHE: LazyLock<Mutex<Option<CachedLimits>>> = LazyLock::new(Mutex::defau
 /// root, leaf and leader/thread membership; another worker cannot reuse a wider
 /// or differently contained caller's observation. No Store access or mutation.
 pub fn snapshot() -> EffectiveLimits {
-    snapshot_with_sample().value
+    snapshot_with_sample(CACHE_REUSABLE_FOR).value
 }
+
+/// The longest a cached controller sample serves a plain [`snapshot`].
+const CACHE_REUSABLE_FOR: Duration = Duration::from_secs(1);
 
 fn available_threads() -> Metric<u64> {
     std::thread::available_parallelism()
@@ -64,7 +67,10 @@ fn available_threads() -> Metric<u64> {
 
 // Keep the precise original sample time across cache hits. Admission must use
 // the oldest sampled component, not the time a poll revalidated its identity.
-fn snapshot_with_sample() -> SampledLimits {
+// `max_age` bounds how old a reused sample may be. Admission passes a window
+// well inside its ledger's own freshness limit, so a sample it has just taken
+// is never already at the edge of expiry when its reservation is checked.
+fn snapshot_with_sample(max_age: Duration) -> SampledLimits {
     let sampled_at = Instant::now();
     let threads = available_threads();
     #[cfg(target_os = "linux")]
@@ -81,7 +87,7 @@ fn snapshot_with_sample() -> SampledLimits {
         });
         #[cfg(not(target_os = "linux"))]
         let same_view = cached.value.available_threads == threads;
-        if age < Duration::from_secs(1) && same_view {
+        if age < max_age && same_view {
             let mut value = cached.value;
             value.age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
             return SampledLimits {
@@ -1506,7 +1512,7 @@ mod tests {
         *CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let sample = snapshot_with_sample();
+        let sample = snapshot_with_sample(CACHE_REUSABLE_FOR);
         let sampled_at = sample.at;
         let limits = sample.value;
         assert!(
@@ -1516,15 +1522,19 @@ mod tests {
         );
         let directory = tempfile::tempdir().expect("owned capacity fixture directory");
         for _ in 0..3 {
+            let polled_at = Instant::now();
             let observed = super::admission::snapshot(directory.path());
-            assert!(
-                sampled_at.elapsed() < Duration::from_secs(1),
-                "controlled fixture must poll within the live cache window"
-            );
-            assert_eq!(
-                observed.measured_at, sampled_at,
-                "fresh FD/task/filesystem samples cannot renew cached controller freshness"
-            );
+            if polled_at.duration_since(sampled_at) < super::admission::MAX_SAMPLE_AGE {
+                assert_eq!(
+                    observed.measured_at, sampled_at,
+                    "fresh FD/task/filesystem samples cannot renew cached controller freshness"
+                );
+            } else {
+                assert!(
+                    observed.measured_at >= polled_at,
+                    "admission cannot reuse a controller sample older than its window"
+                );
+            }
             assert_eq!(
                 observed.capacity.cpu_ns_per_second,
                 limits.cpu_ns_per_second

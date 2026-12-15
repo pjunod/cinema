@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en" data-mode="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cinema Activity tab redesign</title>
+<style>
+:root{--bg:#0e0f13;--panel:#171922;--panel2:#1e2230;--line:#2a2f3e;--text:#e8eaf0;--muted:#9aa2b4;--accent:#6ea8fe;--accent2:#8b7cf6;--good:#4ade80;--bad:#f87171;--warn:#fbbf24;--teal:#2dd4bf;--radius:12px;--btn-ink:#07101f;
+  --font:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+[data-mode=light]{--bg:#f6f7f9;--panel:#fff;--panel2:#eef1f6;--line:#dde2ea;--text:#1a1d24;--muted:#5b6472;--accent:#2f6fe0;--accent2:#6d5bd0;--good:#147d47;--bad:#c23e48;--warn:#b45309;--teal:#0f766e;--btn-ink:#fff}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--text);font:15px/1.5 var(--font)}
+a{color:var(--accent);text-decoration:none}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:13px;background:var(--panel2);color:var(--text);font-weight:600;white-space:nowrap}
+button:disabled{opacity:.45;cursor:default}
+button.pri{background:var(--accent);color:var(--btn-ink);border-color:transparent}
+button.danger{color:var(--bad)}
+button.quiet{background:transparent}
+select,input[type=search]{font:inherit;font-size:13px;background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:5px 8px}
+.muted{color:var(--muted)} .mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.good{color:var(--good)} .bad{color:var(--bad)} .warn{color:var(--warn)}
+
+/* ---- review bar: not part of the design ---- */
+.review{position:sticky;top:0;z-index:50;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.review b{font-size:13px;margin-right:6px}
+.review button[aria-pressed=true]{background:var(--accent);color:var(--btn-ink);border-color:transparent}
+.review .sp{flex:1}
+.caption{max-width:1400px;margin:14px auto 0;padding:0 20px;font-size:13.5px;color:var(--muted)}
+.caption b{color:var(--text)}
+.newtag{font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;border:1px dashed var(--accent2);color:var(--accent2);border-radius:5px;padding:0 5px;margin-left:6px;vertical-align:1px;white-space:nowrap}
+
+/* ---- the mock app ---- */
+.frame{max-width:1400px;margin:14px auto 60px;border:1px solid var(--line);border-radius:14px;overflow:hidden;container-type:inline-size;background:var(--bg)}
+.frame.phone{max-width:400px}
+header.top{display:flex;align-items:center;gap:16px;padding:10px 20px;border-bottom:1px solid var(--line)}
+.logo{font-weight:800;font-size:19px;color:var(--accent)}
+.top nav{display:flex;gap:2px}
+.top nav span{padding:7px 11px;color:var(--muted);border-bottom:2px solid transparent;font-size:14px}
+.top nav span.on{color:var(--text);border-bottom-color:var(--accent)}
+.top .sp{flex:1}
+.hpill{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted);background:var(--panel2);border:1px solid var(--line);padding:4px 11px;border-radius:999px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none;display:inline-block}
+.dot.good{background:var(--good)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--bad)}.dot.acc{background:var(--accent)}
+main{padding:20px}
+.phead{display:flex;gap:16px;align-items:flex-end;flex-wrap:wrap;margin-bottom:14px}
+.phead h1{font-size:22px;line-height:1.1;margin:0}
+.phead p{margin:3px 0 0;font-size:13px;color:var(--muted)}
+.phead .sp{flex:1}
+.live{display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--muted)}
+
+.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);overflow:hidden}
+.strip>div{padding:11px 16px 12px;border-left:1px solid var(--line)}
+.strip>div:first-child{border-left:0}
+.k{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+.strip .v{font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;display:flex;gap:8px;align-items:center}
+.strip .s{font-size:12px;color:var(--muted)}
+
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:16px 0 0}
+.tabs button{background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;padding:9px 14px;color:var(--muted);font-size:14px}
+.tabs button[aria-selected=true]{color:var(--text);border-bottom-color:var(--accent)}
+.tabs .cnt{font-size:11.5px;color:var(--muted);margin-left:5px;font-weight:500}
+
+.cols{display:grid;grid-template-columns:minmax(0,1fr);gap:20px;margin-top:16px;align-items:start}
+.cols.insp{grid-template-columns:minmax(0,1fr) 370px}
+.cols.rail{grid-template-columns:230px minmax(0,1fr)}
+
+.lane{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);margin-bottom:16px;overflow:hidden}
+.lanehead{display:flex;gap:10px;align-items:center;padding:11px 14px;border-bottom:1px solid var(--line)}
+.lanehead h2{font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;margin:0;white-space:nowrap}
+.lanehead small{font-size:12.5px;color:var(--muted)}
+.lanehead .sp{flex:1}
+.lane.attn{border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}
+.sub{padding:7px 14px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);background:color-mix(in srgb,var(--panel2) 55%,var(--panel));border-bottom:1px solid var(--line);display:flex;gap:10px;align-items:center}
+.sub .sp{flex:1}.sub span.n{font-weight:500;text-transform:none;letter-spacing:0;font-size:12px}
+
+/* the one row shape used for everything */
+.it{display:grid;grid-template-columns:44px minmax(0,1.3fr) minmax(0,1.5fr) 112px 246px;gap:12px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--line)}
+.it:last-child{border-bottom:0}
+.it.click{cursor:pointer}.it.click:hover{background:color-mix(in srgb,var(--panel2) 50%,var(--panel))}.it .lead{display:flex;align-items:center;gap:4px}.chevsp{display:inline-block;width:22px}.itd{padding:4px 14px 16px 58px;background:var(--bg);border-bottom:1px solid var(--line)}.xbar{display:flex;gap:8px;justify-content:flex-end;margin:-4px 0 10px}
+.it svg,.nlist svg{width:16px;height:16px;color:var(--muted);flex:none}
+.lane td:first-child,.lane td:last-child{white-space:nowrap}
+.it .t{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.it .d{font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.it .acts{display:flex;gap:6px;justify-content:flex-end;align-items:center}
+.node{font-size:12.5px;font-weight:600}
+.node small{display:block;font-weight:400;color:var(--muted);font-size:11px}
+.st{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:999px;padding:2px 9px;font-size:11.5px;font-weight:650;background:var(--panel2);white-space:nowrap}
+.st.bad{border-color:color-mix(in srgb,var(--bad) 45%,var(--line))}
+.st.warn{border-color:color-mix(in srgb,var(--warn) 45%,var(--line));color:var(--text)}
+.bar{height:5px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:5px}
+.bar i{display:block;height:100%;background:var(--accent)}
+.bar.rec i{background:var(--bad)}
+.meters{display:flex;gap:6px 16px;flex-wrap:wrap}
+.meters div{min-width:62px}
+.meters .mk{font-size:10px;font-weight:650;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);display:block}
+.meters .mv{font:600 13px/1.2 var(--mono);font-variant-numeric:tabular-nums}
+.idle{padding:10px 14px;font-size:13px;color:var(--muted)}
+.attnrow{display:flex;gap:12px;align-items:flex-start;padding:10px 14px;border-bottom:1px solid var(--line)}
+.attnrow:last-child{border-bottom:0}
+.attnrow .dot{margin-top:7px}
+.attnrow .b{flex:1;min-width:0}
+.attnrow .b b{display:block}
+.attnrow .b span{font-size:12.5px;color:var(--muted)}
+.attnrow .acts{display:flex;gap:6px;flex-wrap:wrap}
+
+/* inspector */
+.inspector{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px;position:sticky;top:60px}
+.inspector .kick{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);display:flex}
+.inspector h3{font-size:19px;margin:2px 0 8px;line-height:1.2}
+.facts{display:grid;grid-template-columns:96px minmax(0,1fr);gap:5px 12px;font-size:13px;margin:12px 0}
+.facts dt{color:var(--muted)}.facts dd{margin:0}
+.inspector h4{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:16px 0 6px}
+.itabs{display:flex;flex-wrap:wrap;gap:4px;margin:10px 0}
+.itabs button{font-size:12px;padding:3px 9px}
+.itabs button[aria-pressed=true]{color:var(--accent);border-color:var(--accent)}
+details summary{cursor:pointer;color:var(--accent);font-size:12.5px;font-weight:600}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:3px 14px;font-size:12px;background:var(--panel2);border-radius:7px;padding:8px 10px;margin-top:6px}
+.kv b{font-weight:500;color:var(--muted)}
+
+/* work tab */
+.gbar{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;margin:14px 0}
+.gbar button{text-align:left;background:transparent;border:0;border-right:1px solid var(--line);border-radius:0;padding:10px 14px 11px;white-space:normal;box-shadow:inset 0 -3px transparent}
+.gbar button:last-child{border-right:0}
+.gbar button[aria-selected=true]{background:var(--panel2);box-shadow:inset 0 -3px var(--accent)}
+.gbar b{display:block;font-size:14px}.gbar small{display:block;font-weight:400;color:var(--muted);font-size:12px;margin-top:2px}
+.gbar small.bad{color:var(--bad)}.gbar small.warn{color:var(--warn)}
+.gbar .idle b{color:var(--muted);font-weight:550}
+.railbox{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.railbox button{display:block;width:100%;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:10px 14px;white-space:normal}
+.railbox button:last-child{border-bottom:0}
+.railbox button[aria-pressed=true]{background:var(--panel2);box-shadow:inset 3px 0 var(--accent)}
+.railbox b{display:block;font-size:14px}
+.railbox small{display:block;font-weight:400;color:var(--muted);font-size:12px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:14px}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px}
+.tile .v{font-size:19px;font-weight:700;font-variant-numeric:tabular-nums}
+.tile .s{font-size:12px;color:var(--muted)}
+.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--line)}
+.seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{border:0;border-right:1px solid var(--line);border-radius:0;background:transparent;font-weight:500;color:var(--muted)}
+.seg button:last-child{border-right:0}
+.seg button[aria-pressed=true]{background:var(--panel2);color:var(--text);font-weight:650}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);font-size:13px;vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.06em;background:color-mix(in srgb,var(--panel2) 55%,var(--panel))}
+tr:last-child td{border-bottom:0}
+td .t{font-weight:600}td .d{font-size:12px;color:var(--muted)}
+tr.sel td{background:var(--panel2)}
+.bulk{display:flex;gap:8px;align-items:center;padding:8px 14px;background:color-mix(in srgb,var(--accent) 10%,var(--panel));border-bottom:1px solid var(--line);font-size:13px}
+.cover{height:10px;border-radius:5px;background:var(--line);overflow:hidden;display:flex;margin:8px 0 6px}
+.cover i{display:block;height:100%}
+.ctl{display:flex;gap:10px 18px;flex-wrap:wrap;align-items:center;padding:12px 14px;border-top:1px solid var(--line);font-size:13px}
+.ctl label{color:var(--muted);display:flex;gap:6px;align-items:center}
+.cause{display:flex;gap:12px;align-items:center;padding:9px 14px;border-bottom:1px solid var(--line);font-size:13px}
+.cause:last-child{border-bottom:0}.cause .b{flex:1;min-width:0}.cause .b span{color:var(--muted);font-size:12.5px;display:block}
+.pad{padding:12px 14px}
+
+/* starts */
+.phase{display:flex;height:10px;border-radius:3px;overflow:hidden;background:var(--line);min-width:120px}.ntable{table-layout:auto}
+.phase i{display:block;height:100%}
+i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{background:#fbbf24}i.p5{background:#f472b6}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.legend i,.legend i[class]{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.chain td{padding-top:4px;padding-bottom:4px;background:color-mix(in srgb,var(--panel2) 40%,var(--panel));font-size:12px;color:var(--muted)}
+.routebars{display:grid;grid-template-columns:92px 1fr 52px;gap:4px 10px;align-items:center;font-size:12.5px}
+.routebars .rb{height:8px;border-radius:4px;background:var(--line);overflow:hidden}.routebars .rb i{display:block;height:100%;background:var(--accent)}
+
+/* nodes */
+.nodes{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:16px}
+.ncard{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.nhead{display:flex;gap:10px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line)}
+.nhead h3{margin:0;font-size:16px}.nhead .sp{flex:1}
+.tag{font-size:11px;padding:1px 7px;border-radius:999px;border:1px solid var(--line);color:var(--muted);background:var(--panel2)}
+.cap{display:grid;grid-template-columns:104px 1fr 58px;gap:7px 10px;align-items:center;padding:12px 14px;font-size:12.5px}
+.cap .rb{height:8px;border-radius:4px;background:var(--line);overflow:hidden}.cap .rb i{display:block;height:100%;background:var(--accent)}
+.cap .rb.full i{background:var(--warn)}
+.cap .n{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}
+.nlist{border-top:1px solid var(--line)}
+.nlist .li{display:flex;gap:10px;align-items:center;padding:7px 14px;font-size:13px;border-bottom:1px solid var(--line)}
+.nlist .li:last-child{border-bottom:0}.nlist .li .b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mini{display:flex;gap:8px;align-items:center;min-width:92px}.mini .rb{flex:1;height:7px;border-radius:4px;background:var(--line);overflow:hidden;min-width:40px}.mini .rb i{display:block;height:100%;background:var(--accent)}.mini .rb.full i{background:var(--warn)}.mini span{font:600 12px var(--mono);font-variant-numeric:tabular-nums;min-width:34px;text-align:right}
+.ntable td{vertical-align:middle}.ntable tr.nrow{cursor:pointer}.ntable tr.nrow:hover td{background:color-mix(in srgb,var(--panel2) 50%,var(--panel))}.chev{padding:0 5px;font-size:17px;line-height:1;border:0;color:var(--muted)}
+.ntable tr.drawer>td{padding:4px 14px 16px 44px;background:var(--bg);white-space:normal}.dbox{border:1px solid var(--line);border-radius:10px;background:var(--panel);overflow:hidden}
+.dhead{display:flex;gap:10px;align-items:baseline;padding:8px 14px;background:color-mix(in srgb,var(--panel2) 55%,var(--panel));border-bottom:1px solid var(--line)}.dsec+.dsec .dhead{border-top:1px solid var(--line)}
+.dhead b{font-size:13px}.dhead span{font-size:12.5px;color:var(--muted)}
+.dtab{table-layout:fixed}.dtab th{background:transparent;padding:7px 14px 5px;font-size:10.5px;border-bottom:1px solid var(--line)}
+.dtab td{padding:7px 14px;height:38px;vertical-align:middle;white-space:nowrap!important;overflow:hidden;text-overflow:ellipsis;border-bottom:1px solid color-mix(in srgb,var(--line) 55%,transparent)}
+.dtab tr:last-child td{border-bottom:0}.dtab tbody tr:hover td{background:color-mix(in srgb,var(--panel2) 45%,var(--panel))}
+.dtab .r{text-align:right;overflow:visible}.dtab td.mono{font-size:12.5px}.dtab td button{padding:2px 10px;font-size:12px}.dtab .mini{max-width:170px}
+.dfacts{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px 16px;padding:10px 14px;font-size:13px;border-bottom:1px solid var(--line)}.dfacts span{display:block;font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--muted)}.dbox .dfacts+.dsec .dhead{border-top:0}
+@container (max-width:900px){.dfacts{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.dempty{color:var(--muted);font-size:13px;padding:9px 14px}
+.pbar{display:flex;gap:10px;align-items:center}.pbar .bar{flex:0 0 96px;margin:0}.pbar span{font-size:12.5px;color:var(--muted);white-space:nowrap}
+.dfoot{display:flex;gap:8px;align-items:center;padding:9px 14px;border-top:1px solid var(--line);background:color-mix(in srgb,var(--panel2) 55%,var(--panel));font-size:12.5px;flex-wrap:wrap}
+@container (max-width:900px){.dtab{table-layout:auto}.ntable tr.drawer>td{padding-left:14px}}.ntable tr.total td{background:color-mix(in srgb,var(--panel2) 55%,var(--panel))}.nlist .li button{padding:2px 8px;font-size:12px}
+.nfoot{display:flex;gap:8px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--line)}
+
+/* notes */
+.notes{max-width:980px;margin:14px auto 60px;padding:0 20px}
+.notes h2{font-size:18px;margin:28px 0 8px}
+.notes p,.notes li{font-size:14.5px;color:var(--text)}
+.notes li{margin:4px 0}
+.notes table{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden;display:table}
+.notes td:first-child{width:36%;font-weight:600}
+
+@container (max-width:760px){
+  header.top nav,.hpill{display:none}
+  main{padding:14px}
+  .cols.insp,.cols.rail{grid-template-columns:minmax(0,1fr)}
+  .gbar{display:flex;overflow-x:auto}.gbar button{flex:0 0 150px}
+  .it{grid-template-columns:44px minmax(0,1fr) auto;row-gap:4px}.itd{padding-left:14px}.it .t,.it .d{white-space:normal;overflow:visible}
+  .it>.mid{grid-column:2/4;grid-row:2}
+  .it>.where{grid-column:2/4;grid-row:3}
+  .it>.acts{grid-column:2/4;grid-row:4;justify-content:flex-start;margin-top:2px}
+  .it .node small{display:inline;margin-left:6px}
+  .strip{grid-template-columns:1fr 1fr}
+  .tabs{overflow-x:auto}
+  .attnrow{flex-wrap:wrap}.attnrow .acts{width:100%;padding-left:20px}
+}
+</style>
+</head>
+<body>
+<div class="review" role="toolbar" aria-label="Renderings">
+  <b>Rendering</b>
+  <span id="rbtns"></span>
+  <span class="sp"></span>
+  <span class="newtag" style="margin:0">new</span><span class="muted" style="font-size:12px">= control that needs server work</span>
+  <button id="mode" class="quiet">Light</button>
+</div>
+<div class="caption" id="caption"></div>
+<div id="stage"></div>
+
+<script>
+const I={
+ play:'<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v11l9-5.5z" fill="currentColor"/></svg>',
+ tv:'<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="3" width="13" height="8.5" rx="1.5"/><path d="M5.5 14h5"/></svg>',
+ rec:'<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5" fill="var(--bad)"/></svg>',
+ work:'<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4h12M2 8h12M2 12h8"/></svg>',
+ dl:'<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 2v8m0 0-3-3m3 3 3-3M2.5 13.5h11"/></svg>',
+ done:'<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m3 8.5 3.2 3L13 4.5"/></svg>'
+};
+const N='<span class="newtag">new</span>';
+const st=(tone,label)=>`<span class="st ${tone==='bad'||tone==='warn'?tone:''}"><span class="dot ${tone}"></span>${label}</span>`;
+const node=(n,note)=>`<div class="node">${n}${note?`<small>${note}</small>`:''}</div>`;
+const meters=a=>`<div class="meters">${a.map(([k,v,t])=>`<div><span class="mk">${k}</span><span class="mv ${t||''}">${v}</span></div>`).join('')}</div>`;
+const prog=(pct,text,cls='')=>`<div class="d">${text}</div><div class="bar ${cls}"><i style="width:${pct}%"></i></div>`;
+const lane=(title,small,body,extra='',cls='')=>`<section class="lane ${cls}"><div class="lanehead"><h2>${title}</h2><small>${small||''}</small><span class="sp"></span>${extra}</div>${body}</section>`;
+
+function chrome(tab,body,o={}){
+  const c=o.cluster!==false;
+  const tabs=[['now','Now',''],['work','Work',o.solo?'':'5 running · 231 queued'],['starts','Starts',''],[c?'nodes':'server',c?'Nodes':'Server',c?'3 of 3':'']];
+  return `<div class="frame ${o.phone?'phone':''}"><header class="top"><span class="logo">cinema</span><nav><span>Home</span><span>Live TV</span><span>Recordings</span><span class="on">Activity</span><span>Settings</span></nav><span class="sp"></span>
+   <span class="hpill"><span class="dot ${o.solo?'':'acc'}"></span>${o.solo?'Idle':'3 watching · 1 recording · 5 jobs running'}</span></header>
+  <main><div class="phead"><div><h1>Activity</h1><p>${c?'Everything Cinema is doing across the cluster, and the controls for it.':'Everything this server is doing, and the controls for it.'}</p></div><span class="sp"></span>
+   ${c?`<label class="live">Show <select aria-label="Scope"><option>All nodes</option><option>atlas</option><option>birch</option><option>cedar</option></select></label>`:''}
+   <span class="live"><span class="dot good"></span>Live · updated 2 s ago <button class="quiet">Pause updates</button></span></div>
+  ${o.strip||strip(c)}
+  <div class="tabs" role="tablist">${tabs.map(([id,l,n])=>`<button role="tab" aria-selected="${id===tab}" onclick="go('${({now:o.solo?'solo':'now',work:'work',starts:'starts',nodes:'nodes',server:'solo'})[id]}')">${l}${n?`<span class="cnt">${n}</span>`:''}</button>`).join('')}</div>
+  ${body}</main></div>`;
+}
+function strip(c){return `<div class="strip">
+  <div><div class="k">Watching</div><div class="v">4</div><div class="s">3 titles · 1 live channel</div></div>
+  <div><div class="k">Recording</div><div class="v">2</div><div class="s">1 reconnecting</div></div>
+  <div><div class="k">Background work</div><div class="v">5 <span class="s">running</span></div><div class="s">231 queued · 1 blocked</div></div>
+  <div><div class="k">Needs attention</div><div class="v"><span class="dot warn"></span>3</div><div class="s">newest 40 s ago</div></div>
+  ${c?`<div><div class="k">Nodes</div><div class="v"><span class="dot good"></span>3 of 3</div><div class="s">all answered · leader atlas</div></div>`:''}
+ </div>`;}
+
+/* ---------- shared in-place detail ---------- */
+const chev=(id,open)=>`<button class="chev quiet" aria-expanded="${!!open}" aria-label="Show details" data-c="${id}">${open?'▾':'▸'}</button>`;
+const facts=a=>`<div class="dfacts" style="grid-template-columns:repeat(${a.length},minmax(0,1fr))">${a.map(([k,v])=>`<div><span>${k}</span>${v}</div>`).join('')}</div>`;
+const foot=(note,acts)=>`<div class="dfoot"><span class="muted">${note||''}</span><span style="flex:1"></span>${acts||''}</div>`;
+const streamD=o=>`<div class="dbox">${facts([['Viewer',o.viewer],['How',o.how],['Why',o.why],['Started',o.started],['Using',o.using]])}
+ ${o.live?'':sec('Delivery',o.health,[['Demand window','22%'],['Suspends','10%','mono'],['Encode speed','12%','mono'],['Lease','20%'],['Producer','18%'],['Published segment','18%','mono']],[[o.win,o.susp,o.speed,o.lease,o.prod,o.seg]],'')}
+ ${foot(o.note,o.acts)}</div>`;
+const recD=o=>`<div class="dbox">${facts([['Channel',o.ch],['Airing',o.air],['Capture window',o.win],['Last write',o.last],['Write rate',o.rate],['Gaps',o.gaps]])}
+ ${sec('Timeline',o.ev.length+' events',[['When','12%','mono'],['Event','22%'],['Detail','66%']],o.ev,'')}
+ ${foot(o.note,'<button class="danger">Stop recording…</button><button>Open in Recordings →</button>')}</div>`;
+const jobD=o=>`<div class="dbox">${facts([['Requested by',o.req],['Priority',o.prio||'Background'],['Runs on',o.on],['Since requested',o.since],['Tries',o.tries||'1 · no failures'],['Process',o.proc||'—']])}
+ ${o.stage?sec('Stage',o.stage[0],[['Stage','22%'],['Read','22%','mono'],['Speed','14%','mono'],['Elapsed','14%','mono'],['Time left','28%','mono']],[o.stage],''):`<div class="dsec"><div class="dhead"><b>Stage</b><span>${o.wait||'Not started'}</span></div></div>`}
+ ${sec('History',(o.hist||[]).length+(o.hist&&o.hist.length===1?' attempt':' attempts'),[['Node','14%'],['Outcome','16%'],['Reason','36%'],['Started','18%','mono'],['Elapsed','16%','mono']],o.hist||[],'No attempts yet.')}
+ ${foot(o.note,o.acts)}</div>`;
+function it(o){const row=`<div class="it${o.id?' click':''}"${o.id?` onclick="tog('${o.id}')"`:''}><div class="lead">${o.id?chev(o.id,o.open):'<span class="chevsp"></span>'}${I[o.icon]||''}</div><div><div class="t">${o.t}</div><div class="d">${o.d||''}</div></div><div class="mid">${o.mid||''}</div><div class="where">${o.where||''}</div><div class="acts" onclick="event.stopPropagation()">${o.state||''}${o.acts||''}</div></div>`;
+ return o.id?row+`<div class="drawer itd" data-n="${o.id}" ${o.open?'':'hidden'}>${o.det}</div>`:row;}
+const xall='<button onclick="tog(null,true)">Expand all</button><button onclick="tog(null,false)">Collapse all</button>';
+
+/* ---------- NOW ---------- */
+function nowBody(open){
+ const S='<button class="danger">Stop</button>',SN='<button class="danger">Stop'+N+'</button>',C='<button>Cancel</button>';
+ const attn=lane('Needs attention','3 things','\
+<div class="attnrow"><span class="dot bad"></span><div class="b"><b>14 analysis jobs failed: source unreadable</b><span>All on files under Movies 4K, all on birch. Same cause as the blocked scan below.</span></div><div class="acts"><button onclick="go(\'analysis\')">Show them</button><button>Retry all 14</button></div></div>\
+<div class="attnrow"><span class="dot warn"></span><div class="b"><b>Movies 4K scan is blocked on birch</b><span>birch can’t read /mnt/media/movies-4k. atlas or cedar can still run it when a slot frees up.</span></div><div class="acts"><button>Review library locations</button><button>Run on atlas now'+N+'</button></div></div>\
+<div class="attnrow"><span class="dot warn"></span><div class="b"><b>Recording “Late Match” is reconnecting</b><span>Tuner stream dropped 40 s ago. 2 gaps so far, 18 s missed.</span></div><div class="acts"><button>Open recording</button></div></div>','','attn');
+ const watching=lane('Watching','4 viewers on 3 nodes',
+  it({id:'w1',open,icon:'play',t:'The Long Meridian',d:'Dana · Apple TV',mid:meters([['Position','0:42:10'],['Server ahead','58 s'],['Client runway','41 s'],['Rate','8.2 Mb/s']]),where:node('atlas','Transcode · 1080p'),state:st('good','Playing'),acts:S,
+   det:streamD({viewer:'Dana · Apple TV 4K · build 2.14',how:'Transcode to 1080p HEVC, hardware encoder',why:'Device can’t play the 4K Dolby Vision original at this bitrate',started:'6:01 PM · <a href="#" onclick="go(\'starts\');return false">first frame in 1.8 s →</a>',using:'1 GPU session · 2 CPU threads · ffmpeg pid 48122',health:'keeping up',win:pb(84,'61 of 73 s'),susp:'6',speed:'2.31×',lease:'explicit · 30 s · active',prod:'attempt 1 · active',seg:'114 · next 115',acts:'<button class="danger">Stop playback</button><button>Open title →</button>'})})+
+  it({id:'w2',icon:'play',t:'Harbor Lights · S2 E4',d:'Sam · Web',mid:meters([['Position','0:11:52'],['Rate','22.4 Mb/s']]),where:node('cedar','Direct play'),state:st('good','Playing'),acts:SN,
+   det:streamD({live:1,viewer:'Sam · Web · build 2.14',how:'Direct play, original file',why:'The browser plays this file as it is',started:'5:30 PM · first frame in 0.6 s',using:'No encoder · 1 live reader on TV Shows',note:'Direct play has no server session, so there are no delivery numbers to show.',acts:'<button class="danger">Stop playback'+N+'</button><button>Open title →</button>'})})+
+  it({id:'w3',icon:'play',t:'Paper Moons',d:'Lee · shared from Jo’s library · Dolby Vision upgrade',mid:meters([['Position','1:02:33'],['Server ahead','73 s'],['Client runway','44 s']]),where:node('birch','HLS copy · GPU'),state:st('warn','Holding · reserve full'),acts:S,
+   det:streamD({viewer:'Lee · iPhone · build 2.13 · shared from Jo’s library',how:'HLS copy with Dolby Vision Profile 8.1 processing on the GPU',why:'Device plays Profile 8.1; the source is Profile 7 FEL',started:'5:41 PM · first frame in 1.6 s (2nd try)',using:'1 GPU session · ffmpeg pid 20114',health:'holding, viewer has enough',win:pb(100,'73 of 73 s'),susp:'11',speed:'3.02×',lease:'explicit · 30 s · active',prod:'attempt 1 · held (time)',seg:'412 · next 413',note:'Holding is normal: the server has produced as far ahead as it is allowed to and resumes below 60 s.',acts:'<button class="danger">Stop playback</button><button>Open title →</button>'})})+
+  it({id:'w4',icon:'tv',t:'7.1 KXTV · Evening News',d:'Ravi · Android TV · Live TV',mid:'<div class="d">Watching for 12 min · 1080p</div>',where:node('atlas','Live · hardware'),state:st('good','Playing'),acts:SN,
+   det:streamD({live:1,viewer:'Ravi · Android TV · build 2.12',how:'Live TV, hardware encode to 1080p',why:'Tuner output is MPEG-2; the device needs H.264',started:'5:49 PM',using:'1 tuner · 1 GPU session · ffmpeg pid 48301',note:'Shares its tuner with the Evening News recording.',acts:'<button class="danger">Stop'+N+'</button><button>Open Live TV →</button>'})}));
+ const recording=lane('Recording','2 captures',
+  it({id:'r1',open,icon:'rec',t:'Evening News',d:'7.1 KXTV · 6:00–6:30 PM',mid:prog(62,'62% of the capture window · 1.4 GB written','rec'),where:node('atlas'),state:st('bad','Recording'),acts:'<button class="danger">Stop…</button>',
+   det:recD({ch:'7.1 KXTV',air:'6:00–6:30 PM',win:'5:59–6:32 PM',last:'1 s ago',rate:'9.6 Mb/s',gaps:'None',ev:[['5:59:00 PM','Capture started','Tuner 1 on atlas, shared with a live viewer'],['6:00:00 PM','Programme began','On time']]})})+
+  it({id:'r2',icon:'rec',t:'Late Match',d:'11.2 SPN · 5:30–8:00 PM',mid:prog(24,'24% of the capture window · 2 gaps · 3.9 GB written','rec'),where:node('cedar'),state:st('warn','Reconnecting'),acts:'<button class="danger">Stop…</button>',
+   det:recD({ch:'11.2 SPN',air:'5:30–8:00 PM',win:'5:29–8:15 PM',last:'40 s ago',rate:'—',gaps:'<span class="warn">2 · 18 s missed</span>',ev:[['5:29:00 PM','Capture started','Tuner 2 on cedar'],['5:52:14 PM','Gap','Tuner stream dropped for 6 s, reconnected'],['6:07:31 PM','Reconnecting','Tuner stream dropped, retrying every 5 s']],note:'What was written before each gap is kept.'})}),'<a href="#">Upcoming and saved →</a>');
+ const working=lane('Background work','5 running · 231 queued',
+  '<div class="sub">Library<span class="n">1 running · 1 blocked</span><span class="sp"></span></div>'+
+  it({id:'j1',icon:'work',t:'Scanning TV Shows',d:'Library scan · scheduled',mid:prog(31,'1,204 of 3,880 files'),where:node('cedar'),state:st('acc','Running'),acts:C,
+   det:jobD({req:'Schedule',on:'cedar',since:'6 min',proc:'ffprobe batch · pid 8122',stage:['Scanning files','1,204 of 3,880 files','3.4 files/s','6 min','about 13 min'],hist:[['cedar','Running','—','5:57:10 PM','6 min']],acts:C})})+
+  '<div class="sub">Analysis<span class="n">2 running · 212 queued · about 38 a minute, 6 min left</span><span class="sp"></span><button>Pause</button></div>'+
+  it({id:'j2',open,icon:'work',t:'Night Ferry',d:'Media index · requested by playback',mid:prog(61,'61% · 84 MB/s · about 2 min left'),where:node('atlas'),state:st('acc','Running'),acts:C,
+   det:jobD({req:'Playback (Sam pressed play)',prio:'Foreground',on:'atlas',since:'2 min',tries:'2 · 1 yield, no failures',proc:'plurx-index · pid 49011',stage:['Indexing fragments','9.8 of 16.1 GB','84 MB/s','1 min 58 s','about 2 min'],hist:[['atlas','Running','—','6:05:02 PM','1 min 58 s'],['cedar','Yielded','Gave its reader to a viewer','6:04:11 PM','40 s']],note:'A yield hands work back without counting as a failure.',acts:C+'<button>Open title →</button>'})})+
+  it({id:'j3',icon:'work',t:'Quiet Orbit · S1 E3',d:'Media index · background discovery',mid:prog(12,'12% · 79 MB/s · about 5 min left'),where:node('cedar'),state:st('acc','Running'),acts:C,
+   det:jobD({req:'Discovery',on:'cedar',since:'3 min',proc:'plurx-index · pid 8140',stage:['Indexing fragments','0.5 of 4.2 GB','79 MB/s','40 s','about 5 min'],hist:[['cedar','Running','—','6:06:20 PM','40 s']],acts:C+'<button>Open title →</button>'})})+
+  '<div class="sub">Dolby Vision<span class="n">1 running · 14 queued</span><span class="sp"></span></div>'+
+  it({id:'j4',icon:'work',t:'Glass Harbor',d:'Title scan · measuring for Profile 8.1',mid:prog(41,'41% · GPU render and compare'),where:node('birch'),state:st('acc','Running'),acts:C,
+   det:jobD({req:'Prepare button (Dana)',prio:'Front of queue',on:'birch',since:'9 min',proc:'plurx-dv · pid 20933',stage:['GPU render and compare','41% of sample windows','—','9 min','about 13 min'],hist:[['birch','Running','—','5:58:01 PM','9 min']],acts:C+'<button>Open title →</button>'})})+
+  '<div class="sub">Preparing for playback<span class="n">1 running · 4 queued · 1 download</span><span class="sp"></span></div>'+
+  it({id:'j5',icon:'work',t:'Harbor Lights · S2 E5',d:'Pre-transcode · next up for Sam · 3 of 8 this pass',mid:prog(48,'48% · gives up the encoder when someone presses play'),where:node('atlas'),state:st('acc','Running'),acts:'<button>Stop pass</button>',
+   det:jobD({req:'Schedule (next up for Sam)',on:'atlas',since:'7 min',proc:'ffmpeg · pid 49040',stage:['Encoding 1080p','48%','2.1×','7 min','about 8 min'],hist:[['atlas','Running','—','6:00:05 PM','7 min']],note:'Stop pass finishes this title, then stops the pass.',acts:'<button>Stop pass</button><button>Skip this title'+N+'</button>'})})+
+  it({id:'j6',icon:'dl',t:'Paper Moons',d:'Offline download · Lee’s iPhone · 720p',mid:prog(64,'Sending · 1.1 of 1.7 GB'),where:node('atlas'),state:st('acc','Sending'),acts:'<button>Stop</button>',
+   det:jobD({req:'Lee (iPhone)',on:'atlas',since:'14 min',stage:['Sending to device','1.1 of 1.7 GB','6.2 MB/s','3 min','about 2 min'],hist:[['atlas','Sending','Encode finished 6:03 PM','5:53:40 PM','14 min']],acts:'<button>Stop</button>'})})+
+  '<div class="idle">Idle: Subtitles · Housekeeping · Trakt (synced 2 h ago as dana_w)</div>','<a href="#" onclick="go(\'work\');return false">Open the queue →</a>');
+ const recent=lane('Just finished','last 30 minutes',
+  it({icon:'done',t:'Movies scan',d:'Library scan · 3 added, 1 updated, 2,114 unchanged',mid:'<div class="d">Took 4 min</div>',where:node('atlas'),state:'<span class="muted" style="font-size:12.5px">14 min ago</span>'})+
+  it({icon:'done',t:'Morning Report',d:'Recording · 7.1 KXTV · saved, no gaps',mid:'<div class="d">30 min · 2.2 GB</div>',where:node('atlas'),state:'<span class="muted" style="font-size:12.5px">22 min ago</span>'})+
+  it({icon:'done',t:'118 analysis jobs',d:'Media index · all succeeded',mid:'<div class="d">Grouped: one line per kind of work</div>',where:node('3 nodes'),state:'<span class="muted" style="font-size:12.5px">last 30 min</span>'}),'<a href="#" onclick="go(\'work\');return false">All finished work →</a>');
+ return `<div class="xbar">${xall}</div>`+attn+watching+recording+working+recent;
+}
+
+/* ---------- WORK ---------- */
+const rail=(on)=>`<div class="gbar" role="tablist" aria-label="Kind of work">${[
+ ['all','All work','5 running · 231 queued','16 failed'],
+ ['lib','Library','1 running','1 blocked','warn'],
+ ['analysis','Analysis','2 running · 212 queued','14 failed'],
+ ['dv','Dolby Vision','1 running · 14 queued','1 failed'],
+ ['prep','Preparing for playback','1 running · 4 queued','1 failed'],
+ ['sub','Subtitles','Idle'],
+ ['house','Housekeeping','Idle · ran 3 h ago']].map(([id,b,s,x,t])=>`<button role="tab" aria-selected="${id===on}" class="${/^Idle/.test(s)?'idle':''}" onclick="go('${id==='analysis'?'analysis':'work'}')"><b>${b}</b><small>${s}</small>${x?`<small class="${t||'bad'}">${x}</small>`:''}</button>`).join('')}</div>`;
+const wrow=o=>`<tr class="nrow${o.chk?' sel':''}" onclick="tog('${o.id}')"><td onclick="event.stopPropagation()"><input type="checkbox" ${o.chk?'checked':''} aria-label="Select"></td><td>${chev(o.id,o.open)}</td><td><div class="t">${o.t}</div><div class="d">${o.k}</div></td><td>${o.state}</td><td>${o.where}</td><td>${o.prog}</td><td>${o.by}</td><td style="text-align:right" onclick="event.stopPropagation()">${o.acts}</td></tr><tr class="drawer" data-n="${o.id}" ${o.open?'':'hidden'}><td colspan="8">${jobD(o.det)}</td></tr>`;
+const PB=(p,t)=>`<div class="d">${t}</div><div class="bar"><i style="width:${p}%"></i></div>`;
+const WR={
+ nf:{id:'q1',t:'Night Ferry',state:st('acc','Running'),where:'atlas',prog:PB(61,'61% · 84 MB/s · about 2 min left'),by:'Playback<div class="d">2 min ago</div>',acts:'<button>Cancel</button>',det:{req:'Playback (Sam pressed play)',prio:'Foreground',on:'atlas',since:'2 min',tries:'2 · 1 yield, no failures',proc:'plurx-index · pid 49011',stage:['Indexing fragments','9.8 of 16.1 GB','84 MB/s','1 min 58 s','about 2 min'],hist:[['atlas','Running','—','6:05:02 PM','1 min 58 s'],['cedar','Yielded','Gave its reader to a viewer','6:04:11 PM','40 s']],acts:'<button>Cancel</button><button>Open title →</button>'}},
+ gh:{id:'q2',t:'Glass Harbor',k:'Dolby Vision · title scan',state:st('acc','Running'),where:'birch',prog:PB(41,'41% · GPU render and compare'),by:'Prepare button<div class="d">9 min ago</div>',acts:'<button>Cancel</button>',det:{req:'Prepare button (Dana)',prio:'Front of queue',on:'birch',since:'9 min',proc:'plurx-dv · pid 20933',stage:['GPU render and compare','41% of sample windows','—','9 min','about 13 min'],hist:[['birch','Running','—','5:58:01 PM','9 min']],acts:'<button>Cancel</button>'}},
+ tv:{id:'q3',t:'Scanning TV Shows',k:'Library · scan',state:st('acc','Running'),where:'cedar',prog:PB(31,'1,204 of 3,880 files'),by:'Schedule<div class="d">6 min ago</div>',acts:'<button>Cancel</button>',det:{req:'Schedule',on:'cedar',since:'6 min',proc:'ffprobe batch · pid 8122',stage:['Scanning files','1,204 of 3,880 files','3.4 files/s','6 min','about 13 min'],hist:[['cedar','Running','—','5:57:10 PM','6 min']],acts:'<button>Cancel</button>'}},
+ m4:{id:'q4',t:'Movies 4K scan',k:'Library · scan',state:st('warn','Blocked'),where:'Any node<div class="d">birch can’t read it</div>',prog:'<div class="d">Waiting for a node that can read /mnt/media/movies-4k</div>',by:'You<div class="d">11 min ago</div>',acts:`<button>Run on…${N}</button> <button>Cancel</button>`,det:{req:'You (Scan button)',prio:'Manual',on:'Any node that can read the folder',since:'11 min',tries:'0 · refused 4 times',wait:'Blocked: birch offered to run it and can’t read the folder. atlas and cedar have no free heavy slot.',hist:[['birch','Refused','Can’t read /mnt/media/movies-4k','6:03:10 PM','—'],['birch','Refused','Can’t read /mnt/media/movies-4k','6:00:10 PM','—']],note:'It will start on atlas or cedar as soon as one has a free slot.',acts:`<button>Run on…${N}</button><button>Review library locations</button><button>Cancel</button>`}},
+ tl:{id:'q5',t:'Tin Lantern',k:'Dolby Vision · curve fit',state:st('','Queued · 2nd'),where:'Any node',prog:'<div class="d">Waiting for a free heavy slot</div>',by:'Schedule<div class="d">31 min ago</div>',acts:'<button>Move to front</button> <button>Cancel</button>',det:{req:'Schedule',on:'Any node',since:'31 min',tries:'0',wait:'Queued, 2nd in line for a heavy slot (4 of 6 in use)',acts:'<button>Move to front</button><button>Cancel</button>'}},
+ qo:{id:'q6',t:'Quiet Orbit · S1 E4',state:st('','Queued · 3rd'),where:'Any node',prog:'<div class="d">Waiting for a source reader on TV Shows (2 of 2 in use)</div>',by:'Discovery<div class="d">4 min ago</div>',acts:`<button>Move to front${N}</button> <button>Cancel</button>`,det:{req:'Discovery',on:'Any node',since:'4 min',tries:'0',wait:'Queued: both background readers on TV Shows are busy (scan, Quiet Orbit S1 E3)',acts:`<button>Move to front${N}</button><button>Cancel</button>`}},
+ se:{id:'q7',t:'Salt &amp; Ember',k:'Preparing · copy output',state:st('bad','Failed · 3 tries'),where:'atlas<div class="d">last tried</div>',prog:'<div class="d bad">Scratch disk full on atlas</div>',by:'Playback<div class="d">1 h ago</div>',acts:'<button>Retry</button>',det:{req:'Playback (Ravi)',on:'atlas',since:'1 h',tries:'3 of 3 · all failed',wait:'Stopped after 3 tries',hist:[['atlas','Failed','Scratch disk full','5:14:40 PM','12 s'],['atlas','Failed','Scratch disk full','5:13:20 PM','14 s'],['atlas','Failed','Scratch disk full','5:12:47 PM','9 s']],note:'Free space on atlas’s scratch disk, then retry.',acts:`<button>Retry</button><button>Retry on another node${N}</button>`}},
+ q3:{id:'q8',t:'Quiet Orbit · S1 E3',state:st('acc','Running'),where:'cedar',prog:PB(12,'12% · 79 MB/s · about 5 min left'),by:'Discovery<div class="d">3 min ago</div>',acts:'<button>Cancel</button>',det:{req:'Discovery',on:'cedar',since:'3 min',proc:'plurx-index · pid 8140',stage:['Indexing fragments','0.5 of 4.2 GB','79 MB/s','40 s','about 5 min'],hist:[['cedar','Running','—','6:06:20 PM','40 s']],acts:'<button>Cancel</button>'}},
+ cc:{id:'q9',t:'Copper Coast',state:st('bad','Failed · 5 tries'),where:'birch<div class="d">last tried</div>',prog:'<div class="d bad">Source unreadable</div>',by:'Discovery<div class="d">40 min ago</div>',acts:'<button>Retry</button>',det:{req:'Discovery',on:'birch',since:'40 min',tries:'5 of 5 · all failed',wait:'Stopped after 5 tries',hist:[['birch','Failed','Source unreadable: /mnt/media/movies-4k','5:31:00 PM','2 s'],['birch','Failed','Source unreadable: /mnt/media/movies-4k','5:29:00 PM','2 s'],['birch','Failed','Source unreadable: /mnt/media/movies-4k','5:28:00 PM','2 s']],note:'Every try ran on birch, which can’t read this folder.',acts:`<button>Retry</button><button>Retry on another node${N}</button>`}}
+};
+const wr=(k,x={})=>wrow(Object.assign({k:'Analysis · media index'},WR[k],x));
+const workTable=(rows,bulk=true,footText='Showing 7 of 236 · sorted by what runs next',segs=['Active 236','Running 5','Queued 231','Blocked 1','Failed 16','Finished'])=>`<section class="lane" style="margin:0"><div class="toolbar"><div class="seg">${segs.map((x,i)=>`<button aria-pressed="${!i}">${x}</button>`).join('')}</div><input type="search" placeholder="Search title, file or job id" style="flex:1;min-width:70px"><select aria-label="Node"><option>Any node</option><option>atlas</option><option>birch</option><option>cedar</option></select><select aria-label="Requested by"><option>Anyone</option><option>Playback</option><option>You</option><option>Schedule</option></select>${xall}</div>
+ ${bulk?`<div class="bulk"><b>2 selected</b><button>Cancel</button><button>Move to front</button><button>Retry</button><span class="muted">Actions that don’t apply to a selected row are skipped and listed.</span></div>`:''}
+ <table class="ntable"><thead><tr><th style="width:34px"></th><th style="width:30px"></th><th style="width:20%">Work</th><th style="width:12%">State</th><th style="width:10%">Where</th><th>Progress or what it’s waiting on</th><th style="width:10%">Requested by</th><th style="width:17%"></th></tr></thead><tbody>${rows}</tbody></table>
+ <div class="toolbar" style="border-top:1px solid var(--line);border-bottom:0"><span class="muted" style="font-size:12.5px">${footText} · click a row to open it</span><span style="flex:1"></span><button>Load more</button></div></section>`;
+function workBody(){return `<div>${rail('all')}
+ <div class="tiles"><div class="tile"><div class="k">Running</div><div class="v">5</div><div class="s">on 3 nodes</div></div><div class="tile"><div class="k">Queued</div><div class="v">231</div><div class="s">oldest 31 min</div></div><div class="tile"><div class="k">Blocked</div><div class="v warn">1</div><div class="s">can’t start as things are</div></div><div class="tile"><div class="k">Failed</div><div class="v bad">16</div><div class="s">last 24 h · 2 causes</div></div><div class="tile"><div class="k">Churn · 5 min</div><div class="v">4</div><div class="s">3 retries · 1 yield · 0 lost leases</div></div></div>
+ <section class="lane"><div class="ctl" style="border-top:0"><b>All background work</b><button>Pause all${N}</button><span class="muted">Running jobs finish; nothing new starts. Playback and recording are never paused.</span><span style="flex:1"></span><span class="muted">Slots in use: 4 of 6 heavy · <a href="#" onclick="go('nodes');return false">by node →</a></span></div></section>
+ ${workTable(wr('nf',{chk:1,open:1})+wr('gh')+wr('tv')+wr('m4',{open:1})+wr('tl',{chk:1})+wr('qo')+wr('se'))}</div>`;}
+
+function analysisBody(){return `<div>${rail('analysis')}
+ <section class="lane"><div class="lanehead"><h2>Analysis</h2><small>Indexes each file so it can start instantly and seek anywhere, and finds intro and credit markers.</small></div>
+  <div class="pad"><div style="display:flex;gap:16px;align-items:baseline;flex-wrap:wrap"><b style="font-size:19px">3,412 of 3,640 files ready</b><span class="muted" style="font-size:13px">measured 2 h ago · <a href="#">measure again</a></span></div>
+  <div class="cover" role="img" aria-label="94% ready, 6% queued, under 1% failed"><i style="width:93.7%;background:var(--good)"></i><i style="width:5.8%;background:var(--accent)"></i><i style="width:.5%;background:var(--bad)"></i></div>
+  <div class="legend"><span><i style="background:var(--good)"></i>Ready 3,412</span><span><i style="background:var(--accent)"></i>Queued or running 214</span><span><i style="background:var(--bad)"></i>Failed 14</span><span>At about 38 files a minute the queue empties in roughly 6 min.</span></div></div>
+  <div class="ctl"><button class="pri">Pause analysis</button><label>Look for new files <select><option>Hourly</option><option>Every 15 min</option><option>Every 6 h</option><option>Daily</option><option>Never</option></select></label><label>Readers per library folder <select><option>2</option><option>1</option><option>3</option><option>4</option></select></label><label>Give up after <select><option>5 tries</option><option>3 tries</option><option>10 tries</option></select></label><span style="flex:1"></span><a href="#">All analysis settings →</a></div></section>
+ <section class="lane attn"><div class="lanehead"><h2>Failed, by cause</h2><small>14 files · grouped across the whole queue, not just this page</small></div>
+  <div class="cause"><span class="dot bad"></span><div class="b"><b>Source unreadable · 9 files</b><span>birch can’t open files under /mnt/media/movies-4k. Fix the mount, or let another node take them.</span></div><button>Show</button><button>Retry all 9</button><button>Retry on another node${N}</button></div>
+  <div class="cause"><span class="dot warn"></span><div class="b"><b>Ran out of time · 3 files</b><span>Very large files that outlasted the time budget on a busy node.</span></div><button>Show</button><button>Retry all 3</button></div>
+  <div class="cause"><span class="dot"></span><div class="b"><b>Can’t be indexed · 2 files</b><span>Expected: the video format has no fixed timeline. These play by transcode. Nothing to fix.</span></div><button>Show</button></div></section>
+ <section class="lane"><div class="lanehead"><h2>Repairs</h2><small>Shown only when there is something to repair. Each says what it will change before it runs.</small></div>
+  <div class="cause"><span class="dot acc"></span><div class="b"><b>12 queued requests were created by an older analysis engine</b><span>Moving them re-creates each request for the current engine. Nothing is deleted; finished results are untouched.</span></div><button>Review the 12</button></div></section>
+ ${workTable(wr('nf',{k:'Media index'})+wr('q3',{k:'Media index'})+wr('qo',{k:'Media index',state:st('','Queued · 1st')})+wr('cc',{k:'Media index',open:1}),false,'Showing 4 of 228 · sorted by what runs next',['Active 214','Running 2','Queued 212','Failed 14','Finished'])}</div>`;}
+
+/* ---------- STARTS ---------- */
+const PN=['Authorize','Plan','Index lookup','Producer start','First segment to picture'];
+const fms=ms=>ms>=1000?(ms/1000).toFixed(1)+' s':ms+' ms';
+const ph=(o)=>`<div class="phase" role="img" aria-label="Time breakdown">${o.ph.map((p,i)=>p[0]?`<i class="p${i+1}" style="width:${p[0]/100}%"></i>`:'').join('')}</div>`;
+function sdrawer(o){const tot=o.ph.reduce((n,p)=>n+p[0],0);
+ return `<tr class="drawer" data-n="${o.id}" ${o.open?'':'hidden'}><td colspan="10"><div class="dbox">
+  <div class="dfacts"><div><span>Exact time</span>${o.when}</div><div><span>Handled by</span>${o.via||o.node}</div><div><span>Stream owner</span>${o.node}</div><div><span>Index</span>${o.indexLong||o.index}</div><div><span>Store time</span>${o.store}</div></div>
+  ${o.tries?sec('Attempts',o.tries.length,[['When','14%'],['Result','16%'],['Handled by','14%'],['Reason','56%']],o.tries,''):''}
+  ${sec('Where the time went',fms(tot)+(o.ttff?'':' before it ended'),[['Phase','22%'],['Time','8%','mono'],['Share of this start','34%'],['Authority reads','12%','mono'],['Local reads','12%','mono'],['Writes','12%','mono']],
+    o.ph.map((p,i)=>[`<i class="p${i+1}" style="display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:8px"></i>${PN[i]}`,p[0]?fms(p[0]):'—',`<div class="bar" style="margin:0;height:8px"><i class="p${i+1}" style="width:${tot?Math.round(p[0]/tot*100):0}%"></i></div>`,p[1],p[2],p[3]]),'')}
+  <div class="dfoot"><span class="muted">${o.foot||''}</span><span style="flex:1"></span>${o.acts||''}<button>Copy details</button></div></div></td></tr>`;}
+const srow=(o)=>`<tr class="nrow" onclick="tog('${o.id}')"><td><button class="chev quiet" aria-expanded="${!!o.open}" aria-label="Show details" data-c="${o.id}">${o.open?'▾':'▸'}</button> ${o.time}</td><td><div class="t">${o.title}</div></td><td>${o.viewer}</td><td>${o.client}</td><td>${o.route}</td><td>${o.outcome}</td><td>${ph(o)}</td><td class="mono ${o.slow?'warn':''}">${o.ttff||'—'}</td><td>${o.node}${o.via?` <span class="muted">via ${o.via}</span>`:''}</td><td>${o.index}</td></tr>${sdrawer(o)}`;
+function startsBody(){return `<div style="margin-top:16px">
+ <div class="tiles"><div class="tile"><div class="k">Starts · 24 h</div><div class="v">48</div><div class="s">44 presented</div></div><div class="tile"><div class="k">Typical to first frame</div><div class="v">1.4 s</div><div class="s">half were faster</div></div><div class="tile"><div class="k">Slowest</div><div class="v warn">9.2 s</div><div class="s">Tin Lantern · no index</div></div><div class="tile"><div class="k">Failed or refused</div><div class="v bad">3</div><div class="s">1 failed · 2 refused, both retried</div></div><div class="tile"><div class="k">No client report</div><div class="v">1</div><div class="s">unknown, not a failure</div></div>
+  <div class="tile" style="grid-column:span 2"><div class="k">Typical by route</div><div class="routebars" style="margin-top:6px"><span>Direct play</span><div class="rb"><i style="width:14%"></i></div><span class="mono">0.6 s</span><span>Remux</span><div class="rb"><i style="width:26%"></i></div><span class="mono">1.1 s</span><span>HLS copy</span><div class="rb"><i style="width:38%"></i></div><span class="mono">1.6 s</span><span>Transcode</span><div class="rb"><i style="width:80%"></i></div><span class="mono">3.4 s</span></div></div></div>
+ <section class="lane" style="margin:0"><div class="toolbar"><div class="seg"><button aria-pressed="true">All 48</button><button>Presented 44</button><button>Failed 1</button><button>Refused 2</button><button>No report 1</button></div><button aria-pressed="false">Slow only</button><input type="search" placeholder="Title, viewer or client" style="flex:1;min-width:120px"><select aria-label="Route"><option>Any route</option></select><select aria-label="Node"><option>Any node</option></select><button onclick="tog(null,true)">Expand all</button><button onclick="tog(null,false)">Collapse all</button></div>
+ <div class="pad" style="border-bottom:1px solid var(--line)"><div class="legend"><span><i class="p1"></i>Authorize</span><span><i class="p2"></i>Plan</span><span><i class="p3"></i>Index lookup</span><span><i class="p4"></i>Producer start</span><span><i class="p5"></i>First segment to picture</span><span>Bars share one scale: full width is 10 s.</span></div></div>
+ <table class="ntable"><colgroup><col style="width:9%"><col style="width:14%"><col style="width:9%"><col style="width:10%"><col style="width:8%"><col style="width:13%"><col style="width:15%"><col style="width:7%"><col style="width:8%"><col style="width:7%"></colgroup><thead><tr><th>When</th><th>Title</th><th>Viewer</th><th>Client</th><th>Route</th><th>Outcome</th><th>Where the time went</th><th>First frame</th><th>Node</th><th>Index</th></tr></thead><tbody>
+ ${srow({id:'s1',open:1,time:'6:01 PM',when:'Today 6:01:14 PM',title:'The Long Meridian',viewer:'Dana',client:'Apple TV 2.14',route:'Transcode',outcome:st('good','Presented'),ttff:'1.8 s',node:'atlas',index:'Indexed',indexLong:'Indexed · 2 of 2 copy pipelines',store:'96 ms',ph:[[40,1,0,0],[210,0,3,0],[60,0,1,0],[840,0,0,2],[650,'—','—','—']],foot:'Still playing.',acts:'<button onclick="OPEN.add(\'w1\');go(\'now\')">Open the live stream →</button>'})}
+ ${srow({id:'s2',open:1,slow:1,time:'5:54 PM',when:'Today 5:54:02 PM',title:'Tin Lantern',viewer:'Sam',client:'Web 2.14',route:'Transcode',outcome:st('good','Presented')+' <span class="st warn">Slow</span>',ttff:'9.2 s',node:'cedar',index:'Not indexed',indexLong:'Not indexed · 0 of 2 copy pipelines',store:'410 ms',ph:[[60,1,0,0],[240,0,4,0],[5300,2,6,1],[2100,0,0,2],[1500,'—','—','—']],foot:'Most of this start was spent looking for an index that doesn’t exist yet.',acts:'<button class="pri">Index now</button>'})}
+ ${srow({id:'s3',time:'5:41 PM',when:'Today 5:41:30 PM',title:'Paper Moons',viewer:'Lee · shared',client:'iPhone 2.13',route:'HLS copy',outcome:st('good','Presented')+' <span class="muted" style="font-size:12px">2nd try</span>',ttff:'1.6 s',node:'birch',via:'atlas',index:'Indexed',store:'120 ms',ph:[[50,1,0,0],[300,1,3,0],[200,0,2,0],[520,0,0,2],[530,'—','—','—']],tries:[['5:41:29 PM','<span class="bad">Refused</span>','atlas','<span class="mono">source_busy</span> · the source was at its reader limit · client retried 0.4 s later'],['5:41:30 PM','<span class="good">Presented</span>','atlas, owned by birch','—']]})}
+ ${srow({id:'s4',time:'5:30 PM',when:'Today 5:30:11 PM',title:'Harbor Lights · S2 E4',viewer:'Sam',client:'Web 2.14',route:'Direct play',outcome:st('good','Presented'),ttff:'0.6 s',node:'cedar',index:'Not needed',store:'18 ms',ph:[[40,1,0,0],[110,0,2,0],[0,0,0,0],[0,0,0,0],[450,'—','—','—']]})}
+ ${srow({id:'s5',time:'5:12 PM',when:'Today 5:12:47 PM',title:'Salt &amp; Ember',viewer:'Ravi',client:'Android TV 2.12',route:'Transcode',outcome:st('bad','Failed')+' <span class="mono" style="font-size:12px">encoder_exit</span>',node:'atlas',index:'Indexing · <a href="#" onclick="go(\'work\');return false">job →</a>',indexLong:'Indexing now',store:'88 ms',ph:[[50,1,0,0],[230,0,3,0],[80,0,1,0],[3000,0,0,2],[0,'—','—','—']],foot:'The encoder exited before the first segment. Scratch disk on atlas was full.'})}
+ ${srow({id:'s6',time:'4:58 PM',when:'Today 4:58:03 PM',title:'Copper Coast',viewer:'Dana',client:'Apple TV 2.14',route:'Remux',outcome:st('','No client report'),node:'birch',index:'Can’t be indexed',store:'40 ms',ph:[[40,1,0,0],[200,0,2,0],[60,0,1,0],[400,0,0,1],[0,'—','—','—']],foot:'No first-frame report reached the node that handled this start. The client may have reported to another node, or the viewer left before a picture. Unknown, not a failure.'})}
+ </tbody></table><div class="toolbar" style="border-top:1px solid var(--line);border-bottom:0"><span class="muted" style="font-size:12.5px">Newest first · all 3 nodes answered · click a row to open it</span><span style="flex:1"></span><button>Older</button></div></section></div>`;}
+
+/* ---------- NODES ---------- */
+const cap=(k,u,l,full)=>`<span>${k}</span><div class="rb ${full?'full':''}"><i style="width:${l?Math.round(u/l*100):0}%"></i></div><span class="n">${u} / ${l}</span>`;
+const mini=(u,l)=>`<div class="mini"><div class="rb ${u>=l?'full':''}"><i style="width:${l?Math.round(u/l*100):0}%"></i></div><span>${u}/${l}</span></div>`;
+const sec=(label,count,head,rows,empty)=>`<div class="dsec"><div class="dhead"><b>${label}</b><span>${count}</span></div>${rows.length?`<table class="dtab"><colgroup>${head.map(h=>`<col style="width:${h[1]}">`).join('')}</colgroup><thead><tr>${head.map((h,i)=>`<th${h[2]?` class="${h[2]}"`:''}>${h[0]}</th>`).join('')}</tr></thead><tbody>${rows.map(r=>`<tr>${r.map((c,i)=>`<td${head[i]&&head[i][2]?` class="${head[i][2]}"`:''}>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`:`<div class="dempty">${empty}</div>`}</div>`;
+const pb=(pct,text)=>`<div class="pbar"><div class="bar"><i style="width:${pct}%"></i></div><span>${text}</span></div>`;
+const W=['25%','18%','15%','20%','10%','12%'];
+const drawer=(o)=>`<tr class="drawer" data-n="${o.name}" ${o.open?'':'hidden'}><td colspan="9"><div class="dbox">
+  ${sec('Doing now',o.doing.length,[['What',W[0]],['Kind',W[1]],['For',W[2]],['Progress',W[3]],['State',W[4]],['',W[5],'r']],o.doing,'Nothing running on this node.')}
+  ${sec('Processes',o.procs.length,[['Purpose',W[0]],['Program',W[1]],['PID',W[2],'mono'],['Priority',W[3]],['Running for',W[4]],['',W[5],'r']],o.procs,'No child processes.')}
+  ${sec('Kept output',o.kept,[['Title',W[0]],['State',W[1]],['Size',W[2],'mono'],['In use',W[3]],['',W[4]],['',W[5],'r']],o.keptRows,'Nothing kept on this node.')}
+  ${sec('Readers',o.readers.length+(o.readers.length===1?' folder':' folders'),[['Library',W[0]],['Folder','33%','mono'],['Background readers',W[3]],['Live readers',W[4]],['',W[5],'r']],o.readers,'')}
+  <div class="dfoot"><span class="muted">Build 2.14.0 · seen ${o.seen} · ${o.taking}</span><span style="flex:1"></span><button onclick="go('work')">This node’s queue →</button><button>Stop taking new work${o.local?'':N}</button></div></div></td></tr>`;
+const nrow=(o)=>`<tr class="nrow" onclick="tog('${o.name}')"><td><button class="chev quiet" aria-expanded="${!!o.open}" aria-label="Show details for ${o.name}" data-c="${o.name}">${o.open?'▾':'▸'}</button> <span class="dot ${o.tone||'good'}"></span> <b style="font-size:14px">${o.name}</b> ${(o.tags||[]).map(t=>`<span class="tag">${t}</span>`).join(' ')}${o.note?` <span class="warn" style="font-size:12.5px;margin-left:8px">${o.note}</span>`:''}</td><td>${mini(...o.heavy)}</td><td>${mini(...o.cpu)}</td><td>${mini(...o.gpu)}</td><td>${mini(...o.rd)}</td><td class="mono">${o.view}</td><td class="mono">${o.rec}</td><td class="mono">${o.jobs}</td><td class="mono">${o.kept}</td></tr>${drawer(o)}`;
+const STOP='<button class="danger">Stop</button>';
+const OPEN=new Set();
+function syncOpen(){document.querySelectorAll('.drawer').forEach(d=>{const open=OPEN.has(d.dataset.n);d.hidden=!open;const c=document.querySelector(`[data-c="${d.dataset.n}"]`);if(c){c.textContent=open?'▾':'▸';c.setAttribute('aria-expanded',open);}});}
+function tog(n,force){document.querySelectorAll('.drawer').forEach(d=>{if(n&&d.dataset.n!==n)return;const open=force===undefined?d.hidden:force;d.hidden=!open;OPEN[open?'add':'delete'](d.dataset.n);const c=document.querySelector(`[data-c="${d.dataset.n}"]`);c.textContent=open?'▾':'▸';c.setAttribute('aria-expanded',open);});}
+function nodesBody(){return `<div class="strip" style="margin-top:16px"><div><div class="k">Cluster</div><div class="v"><span class="dot good"></span>Healthy</div><div class="s">3 voters · survives 1 failure</div></div><div><div class="k">Leader</div><div class="v">atlas</div><div class="s">term 41</div></div><div><div class="k">Replication</div><div class="v">In sync</div><div class="s">max lag 0</div></div><div><div class="k">Safe to restart</div><div class="v">cedar</div><div class="s"><a href="#">Cluster settings →</a></div></div></div>
+ <section class="lane" style="margin:16px 0 0"><div class="lanehead"><h2>Nodes</h2><small>3 of 3 answered</small><span class="sp"></span><button onclick="tog(null,true)">Expand all</button><button onclick="tog(null,false)">Collapse all</button></div>
+ <table class="ntable"><thead><tr><th style="width:26%">Node</th><th>Heavy work</th><th>CPU threads</th><th>GPU sessions</th><th>Readers</th><th>Viewers</th><th>Recording</th><th>Jobs</th><th>Kept output</th></tr></thead><tbody>
+ ${nrow({open:1,local:1,name:'atlas',tags:['Leader','This node'],heavy:[2,2],cpu:[6,12],gpu:[1,2],rd:[2,4],view:2,rec:1,jobs:3,kept:'2.1 GB',seen:'1 s ago',taking:'taking work, heavy slots full so new heavy jobs wait',
+   doing:[['<b>The Long Meridian</b>','Stream · transcode 1080p','Dana · Apple TV','0:42:10 · 8.2 Mb/s',st('good','Playing'),'<button class="danger">Stop</button>'],['<b>7.1 KXTV · Evening News</b>','Live TV','Ravi · Android TV','watching 12 min',st('good','Playing'),'<button class="danger">Stop'+N+'</button>'],['<b>Evening News</b>','Recording','6:00–6:30 PM',pb(62,'62% · 1.4 GB'),st('bad','Recording'),'<button class="danger">Stop…</button>'],['<b>Night Ferry</b>','Analysis · media index','Playback',pb(61,'61% · 2 min left'),st('acc','Running'),'<button>Cancel</button>'],['<b>Harbor Lights S2 E5</b>','Pre-transcode','Next up for Sam',pb(48,'48% · 3 of 8'),st('acc','Running'),'<button>Stop pass</button>'],['<b>Paper Moons</b>','Offline download · 720p','Lee’s iPhone',pb(64,'64% · 1.1 of 1.7 GB'),st('acc','Sending'),'<button>Stop</button>']],
+   procs:[['Transcode for The Long Meridian','ffmpeg','48122','Playback','41 min',STOP],['Live TV 7.1 for Ravi','ffmpeg','48301','Playback','12 min',STOP],['Recording Evening News','ffmpeg','48390','Playback','19 min',STOP],['Index build for Night Ferry','plurx-index','49011','Background · nice 10 · I/O idle','2 min',STOP],['Pre-transcode Harbor Lights S2 E5','ffmpeg','49040','Background · nice 10 · I/O idle','7 min',STOP]],
+   keptRows:[['Harbor Lights S2 E4','Retained','1.5 GB','Not in use','','<button>Release</button>'],['Night Ferry','Collecting','0.6 GB','Being read by a stream','','<button disabled>Release</button>']],
+   readers:[['Movies','/mnt/media/movies',mini(1,2),'1',''],['TV Shows','/mnt/media/tv',mini(1,2),'0','']]})}
+ ${nrow({open:1,name:'birch',tone:'warn',tags:['Voter'],note:'Can’t read /mnt/media/movies-4k',heavy:[1,2],cpu:[2,8],gpu:[1,1],rd:[1,4],view:1,rec:0,jobs:1,kept:'0 B',seen:'2 s ago',taking:'taking work',
+   doing:[['<b>Paper Moons</b>','Stream · HLS copy · GPU','Lee · shared library','1:02:33 · 73 s ahead',st('warn','Holding'),'<button class="danger">Stop</button>'],['<b>Glass Harbor</b>','Dolby Vision · title scan','Prepare button',pb(41,'41% · GPU compare'),st('acc','Running'),'<button>Cancel</button>']],
+   procs:[['HLS copy for Paper Moons','ffmpeg','20114','Playback','1 h 2 min',STOP],['Title scan for Glass Harbor','plurx-dv','20933','Background · nice 10 · I/O idle','9 min',STOP]],
+   keptRows:[],readers:[['Movies','/mnt/media/movies',mini(1,2),'0',''],['<span class="warn">Movies 4K</span>','/mnt/media/movies-4k','<span class="warn">Unreadable from this node · 9 failed jobs, 1 blocked scan</span>','—','<button>Review locations</button>']]})}
+ ${nrow({name:'cedar',tags:['Voter'],heavy:[1,2],cpu:[3,8],gpu:[0,2],rd:[2,4],view:1,rec:1,jobs:2,kept:'640 MB',seen:'1 s ago',taking:'taking work',
+   doing:[['<b>Harbor Lights S2 E4</b>','Stream · direct play','Sam · Web','0:11:52 · 22.4 Mb/s',st('good','Playing'),'<button class="danger">Stop'+N+'</button>'],['<b>Late Match</b>','Recording','5:30–8:00 PM',pb(24,'24% · 2 gaps'),st('warn','Reconnecting'),'<button class="danger">Stop…</button>'],['<b>Scanning TV Shows</b>','Library · scan','Schedule',pb(31,'1,204 of 3,880'),st('acc','Running'),'<button>Cancel</button>'],['<b>Quiet Orbit S1 E3</b>','Analysis · media index','Discovery',pb(12,'12% · 5 min left'),st('acc','Running'),'<button>Cancel</button>']],
+   procs:[['Recording Late Match','ffmpeg','7710','Playback','49 min',STOP],['Library scan TV Shows','ffprobe batch','8122','Background · nice 10 · I/O idle','6 min',STOP],['Index build for Quiet Orbit S1 E3','plurx-index','8140','Background · nice 10 · I/O idle','3 min',STOP]],
+   keptRows:[['Quiet Orbit S1 E2','Retained','640 MB','Not in use','','<button>Release</button>']],readers:[['TV Shows','/mnt/media/tv',mini(2,2),'0','']]})}
+ <tr class="total"><td><b style="margin-left:34px">All nodes</b></td><td>${mini(4,6)}</td><td>${mini(11,28)}</td><td>${mini(2,5)}</td><td>${mini(5,12)}</td><td class="mono">4</td><td class="mono">2</td><td class="mono">6</td><td class="mono">2.7 GB</td></tr>
+ </tbody></table></section>
+ <p class="muted" style="font-size:12.5px;margin-top:12px">Click a row to open or close it. What you opened stays open through refreshes. A yellow bar means that resource is full on that node. CPU threads are reserved, not measured load. A node that hasn’t reported in 30 s shows “unknown” and is left out of the totals; it is never shown as idle.</p>`;}
+
+/* ---------- SOLO / IDLE ---------- */
+function soloBody(){return `<div class="cols">${'<div>'+
+ lane('Watching','nobody','<div class="idle">Nothing is playing.</div>')+
+ lane('Recording','nothing now','<div class="idle">Next: <b style="color:var(--text)">Evening News</b> at 6:00 PM on 7.1 KXTV.</div>','<a href="#">Upcoming and saved →</a>')+
+ lane('Background work','idle','<div class="idle">Nothing running or queued. Next library check in 38 min · next look for new files to analyze in 12 min.</div>','<a href="#" onclick="go(\'work\');return false">Open the queue →</a>')+
+ lane('Just finished','last 30 minutes',
+  it({icon:'done',t:'Movies scan',d:'Library scan · 3 added, 1 updated, 2,114 unchanged',mid:'<div class="d">Took 4 min</div>',where:'',state:'<span class="muted" style="font-size:12.5px">14 min ago</span>'})+
+  it({icon:'done',t:'3 analysis jobs',d:'Media index · all succeeded',mid:'<div class="d">The 3 new movies</div>',where:'',state:'<span class="muted" style="font-size:12.5px">9 min ago</span>'}),'<a href="#">All finished work →</a>')+'</div>'}</div>`;}
+const soloStrip=`<div class="strip"><div><div class="k">Watching</div><div class="v">0</div><div class="s">last stream ended 1 h ago</div></div><div><div class="k">Recording</div><div class="v">0</div><div class="s">next at 6:00 PM</div></div><div><div class="k">Background work</div><div class="v">Idle</div><div class="s">0 queued</div></div><div><div class="k">Needs attention</div><div class="v"><span class="dot good"></span>Nothing</div><div class="s">all clear</div></div></div>`;
+
+/* ---------- NOTES ---------- */
+const notes=`<div class="notes">
+<h2>What the Activity tab is for</h2>
+<p>It answers four questions, in this order: <b>Is anything wrong?</b> <b>Who is being served right now?</b> <b>What is the server working on, and when will it be done?</b> <b>What can I do about any of it?</b> Everything on the page is one of four things: something that needs attention, a viewer, a recording, or background work. Each is drawn with the same row: what it is, who or what it’s for, progress, where it runs, its state, and its controls.</p>
+<h2>Why today’s page feels jumbled</h2>
+<ul><li>The same job can appear in up to five places (Library scans, Jobs, Cluster workers, Processes, a warning box), each with different wording and different buttons.</li>
+<li>Sections are organized by how the code stores things, not by what you want to know. Some are cluster-wide, some are this node only, and the page rarely says which.</li>
+<li>Content analysis is split across three places: its own workspace, Settings › Analysis, and Settings › Libraries. Nothing in the navigation leads to the workspace.</li>
+<li>Controls are uneven: Stop, Stop…, Cancel, Retry and Prioritize each exist for some kinds of work and not others, and Prioritize is only reachable from a title’s detail page.</li>
+<li>The page is rebuilt from scratch every 3 seconds, so anything you opened closes again unless special code restores it.</li></ul>
+<h2>The four tabs</h2>
+<table><tbody>
+<tr><td>Now</td><td>The default. Needs attention, Watching, Recording, Background work (running items only, grouped by purpose, idle groups collapsed to one line), Just finished. Any row opens in place for its detail.</td></tr>
+<tr><td>Work</td><td>One queue for every kind of background work, filterable by group, state, node and who asked. Replaces the Jobs tab and the analysis workspace. Each group has a header with its backlog, pace, failures by cause and the settings that govern it.</td></tr>
+<tr><td>Starts</td><td>Kept, with the same facts, as one full-width table. Added: time breakdown drawn as a bar on every row, typical time by route, filters, and rows that open in place for per-phase numbers, earlier refused attempts, and links to the live stream and the indexing job.</td></tr>
+<tr><td>Nodes (Server on a standalone install)</td><td>One full-width table with a row per node: how full each resource is, and counts of viewers, recordings and jobs. A row opens in place to show what the node is running, its processes, kept output and readers, with stop-taking-work. Expand all and Collapse all.</td></tr></tbody></table>
+<h2>Where everything on today’s page goes</h2>
+<table><thead><tr><th>Today</th><th>New home</th></tr></thead><tbody>
+<tr><td>Watching, Live television, Source processing, Shared processing</td><td>Now › Watching. One row per viewer; shared-library and Dolby Vision processing are facts on that row, not separate sections.</td></tr>
+<tr><td>“Activity is incomplete”, blocked scans, source leases not collected, manual work waiting, analysis “latest problem”</td><td>Now › Needs attention. One list, each with what’s wrong, where, and one or two actions.</td></tr>
+<tr><td>Recording activity (cards, recent, needs attention)</td><td>Now › Recording, with recording problems in Needs attention and saved recordings in Just finished. A recording row opens in place for its timeline.</td></tr>
+<tr><td>Cluster workers / Server work matrix</td><td>Nodes tab.</td></tr>
+<tr><td>Content analysis summary and live progress</td><td>Now › Background work › Analysis (running items) and Work › Analysis (everything else).</td></tr>
+<tr><td>Preparing media, Offline downloads</td><td>Now › Background work › Preparing for playback.</td></tr>
+<tr><td>Retained rolling output, Processes on this server</td><td>Nodes tab, on the node they belong to. A stream or job’s own process is also named in its own detail.</td></tr>
+<tr><td>Library scans</td><td>Now › Background work › Library while running; Work › Library for queued and past scans.</td></tr>
+<tr><td>Trakt</td><td>A one-line entry under idle work while idle, a normal row while syncing. Linking stays in Settings › Integrations.</td></tr>
+<tr><td>Jobs tab, Job processing rate, By job type, Artifact repairs</td><td>Work tab. Rate becomes pace per group next to its backlog; retries, yields and lost leases are counted as “churn”.</td></tr>
+<tr><td>Work details dialog (Summary, Stages, History)</td><td>Gone. Every row opens in place with the same facts, stage and history, for every kind of item.</td></tr>
+<tr><td>Analysis workspace: Reconcile, Repair legacy indexes, Reopen by code, Index coverage</td><td>Work › Analysis. Coverage is the headline bar. Reopen becomes “Retry all” on each failure cause. Reconcile and legacy repair appear under Repairs only when they have something to do, with a plain statement of what they change.</td></tr>
+<tr><td>Analysis workspace: Pause / Resume button</td><td>Removed as labelled. Today it only pauses the page’s refresh. “Pause analysis” in the new design pauses the queue.</td></tr>
+<tr><td>Settings › Analysis: queue on/off, cadence, retry limits. Settings › Libraries: readers per folder</td><td>The everyday ones are on the Work › Analysis header. The full set stays in Settings, linked from there.</td></tr>
+<tr><td>Header pill</td><td>Same pill, but it also counts background jobs, which it leaves out today.</td></tr></tbody></table>
+<h2>Rules the build must follow</h2>
+<ul><li><b>Refresh updates numbers, never the view.</b> What you opened, selected, filtered, scrolled to or focused is kept. Rows update in place by identity; the page is never rebuilt wholesale.</li>
+<li><b>Detail opens in place</b>, full width under the row, the same way on every tab, with Expand all and Collapse all. Everything starts closed on page load. What you open is remembered for that page load, so it survives data refreshes and switching between Now, Work, Starts and Nodes, and stays open until you close it.</li>
+<li><b>Lists don’t jump.</b> While your pointer or focus is in a list, new rows wait behind a “3 new” marker.</li>
+<li><b>Each fact once.</b> A job appears in one lane on Now and one row in Work.</li>
+<li><b>Unknown is never shown as zero or idle.</b> A node that didn’t answer is named, and its work is marked as possibly missing.</li>
+<li><b>Same verbs everywhere:</b> Stop for viewers, recordings and processes; Cancel, Retry and Move to front for jobs.</li></ul>
+<h2>Controls that need server work <span class="newtag">new</span></h2>
+<table><tbody>
+<tr><td>Stop a stream served by another node</td><td>Today Stop only works on the node you’re connected to, except for shared-processing rows.</td></tr>
+<tr><td>Stop a Live TV viewer</td><td>No stop exists for live viewers today.</td></tr>
+<tr><td>Move to front for any job</td><td>Exists for the two Dolby Vision job kinds only.</td></tr>
+<tr><td>Run on a chosen node / Retry on another node</td><td>A manual request is pinned to whichever node received the click.</td></tr>
+<tr><td>Pause all background work; pause a group other than Analysis</td><td>Only the analysis queue has an on/off switch today.</td></tr>
+<tr><td>Stop taking new work on a remote node</td><td>Maintenance can only be entered from the node itself.</td></tr></tbody></table>
+<p class="muted">Everything not marked <span class="newtag" style="margin:0">new</span> is already supported by the server and only needs the new page. Also found and to be fixed in passing: a dead link to a cluster subtitle setting, and help text pointing at a “Settings › Jobs” tab that doesn’t exist.</p>
+</div>`;
+
+const VIEWS={
+ now:['1 · Now','<b>Now, clustered and busy.</b> The default view. Top to bottom: what needs you, who is being served, what the server is working on, what just finished. Every row has the same shape and opens in place, full width; rows and Expand all / Collapse all work in this rendering. Everything starts closed. What you open stays open while the numbers update and while you move between tabs, until you reload the page.',()=>chrome('now',`<div class="cols"><div>${nowBody(false)}</div></div>`)],
+ work:['2 · Work','<b>Work: one queue for everything.</b> Replaces the Jobs tab. The bar across the top is the kind of work; picking one filters the same table and the counts under it. Sorted by what runs next, with the reason anything is waiting. A row opens in place for its stage and attempt history. Open a job here, switch to Analysis or Now and back, and it is still open.',()=>chrome('work',workBody())],
+ analysis:['3 · Work › Analysis','<b>Analysis as a group inside Work.</b> Replaces the analysis workspace and pulls its everyday settings out of Settings. Failures are grouped by cause across the whole queue, each with its fix.',()=>chrome('work',analysisBody())],
+ starts:['4 · Starts','<b>Starts.</b> Same facts as today, in one full-width table. The time breakdown is drawn on every row on one shared scale, so slow starts and their cause stand out. A row opens in place for the per-phase numbers, attempts and actions, the same way a node does. Rows and Expand all / Collapse all work in this rendering.',()=>chrome('starts',startsBody())],
+ nodes:['5 · Nodes','<b>Nodes.</b> One full-width table. Each node is a row you can open in place. Its detail is one framed block of four stacked tables (doing now, processes, kept output, readers) sharing the same column grid, with a footer for node-level actions. The rows and the Expand all / Collapse all buttons work in this rendering.',()=>chrome('nodes',nodesBody())],
+ solo:['6 · Standalone, idle','<b>A standalone server with nothing going on.</b> No cluster wording, no Nodes column, and idle sections shrink to a sentence that says what happens next.',()=>chrome('now',soloBody(),{cluster:false,solo:true,strip:soloStrip})],
+ phone:['7 · Phone','<b>Now on a phone.</b> The same rows stack, and a row still opens in place underneath itself.',()=>chrome('now',`<div class="cols"><div>${nowBody(false)}</div></div>`,{phone:true})],
+ notes:['Notes','',()=>notes]
+};
+function go(id){
+  const v=VIEWS[id]||VIEWS.now;
+  document.getElementById('stage').innerHTML=v[2]();syncOpen();
+  document.getElementById('caption').innerHTML=v[1];
+  document.getElementById('rbtns').innerHTML=Object.entries(VIEWS).map(([k,x])=>`<button aria-pressed="${k===id}" onclick="go('${k}')">${x[0]}</button>`).join(' ');
+  try{history.replaceState(null,'','#'+id);}catch(e){}
+  window.scrollTo(0,0);
+}
+document.getElementById('mode').onclick=function(){const r=document.documentElement,l=r.dataset.mode==='light';r.dataset.mode=l?'dark':'light';this.textContent=l?'Light':'Dark';};
+addEventListener('hashchange',()=>go(location.hash.slice(1)));
+go(location.hash.slice(1)||'now');
+</script>
+</body>
+</html>

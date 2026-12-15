@@ -505,11 +505,20 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
 
         subtitle_fixture = source.replace(
             "COPY tools/helpers /inputs",
-            "COPY crates/plurxd/src/subtitle_models/self-test.wav /inputs",
+            "COPY crates/plurxd-media-core/src/subtitle_models/self-test.wav /inputs",
         )
         render(subtitle_fixture)
         with self.assertRaisesRegex(ValueError, "daemon's sources"):
             render(subtitle_fixture.replace("subtitle_models/self-test.wav", "subtitle_transcription.rs"))
+
+        dv_vectors = source.replace(
+            "COPY tools/helpers /inputs",
+            "COPY crates/plurx-core/tests/fixtures/dv-synthetic/ /inputs",
+        )
+        render(dv_vectors)
+        for wider in ("crates/plurx-core/tests/fixtures/", "crates/plurx-core/tests/fixtures/dv-synthetic/../../src/"):
+            with self.subTest(wider=wider), self.assertRaisesRegex(ValueError, "daemon's sources"):
+                render(dv_vectors.replace("crates/plurx-core/tests/fixtures/dv-synthetic/", wider))
 
         published = render(source, "forge.lan:3000/noirr/plurx-media-runtime@sha256:" + "b" * 64)
         self.assertNotIn("helper", published.lower())
@@ -1022,11 +1031,17 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
         self.assertIn("linux-dolby-package.json", guard)
         self.assertIn("libmfx1", guard)
         self.assertIn("--step verify-shipping", guard)
+        self.assertIn('--shipping-version "$JELLYFIN_VERSION"', guard)
+        self.assertIn('ffmpeg-planning-elf.json', guard)
+        self.assertIn('grep -Fxq "jellyfin-ffmpeg8=$JELLYFIN_VERSION"', publication)
         self.assertIn('trusted-packaging/scripts/build-linux-dolby-ffmpeg', guard)
         extract = guard.split('if python3 -c', 1)[1].split('--step verify-shipping', 1)[0]
         self.assertIn('sys.argv[1] not in json.load(sys.stdin)["source"]', extract)
         self.assertIn('mat_eof_patch_sha256 0002-preserve-pending-truehd-mat.patch', extract)
         self.assertIn('hls_seek_patch_sha256 0003-anchor-hls-seeks-to-first-output-packet.patch', extract)
+        self.assertIn('dovi_feature_flags_patch_sha256 0007-preserve-dovi-feature-flags.patch', extract)
+        self.assertIn('"ffmpeg_planning_elf_sha256" not in json.load(sys.stdin)', extract)
+        self.assertIn('docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/ffmpeg-planning-elf.json"', extract)
         self.assertIn('docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/$name"', extract)
         self.assertLess(publication.index(marker), publication.index("      - name: Compile and export the exact tagged binaries"))
         # Run the actual container preflight body against an ordinary runtime

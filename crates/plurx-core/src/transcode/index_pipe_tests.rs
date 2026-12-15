@@ -1310,6 +1310,7 @@ fn measured_audio_offset_keeps_encode_filters_and_omits_packet_filter_without_co
         .any(|pair| pair == ["-af", "atrim=start=0.250,asetpts=PTS-STARTPTS"]));
     assert!(!encoded.contains(&"-bsf:a".into()));
     let silent = crate::playback::audio::AudioDelivery {
+        source_index: None,
         action: crate::playback::audio::AudioAction::None,
         downmix: None,
         reason: "fixture".into(),
@@ -1348,6 +1349,7 @@ fn measured_offset_uses_resolved_audio_delivery_instead_of_legacy_encode_hint() 
     });
     let video = CopyVideoOptions::new(false, false);
     let copied = AudioDelivery {
+        source_index: None,
         action: AudioAction::Copy {
             codec: "aac".into(),
             channels: 2,
@@ -1369,6 +1371,7 @@ fn measured_offset_uses_resolved_audio_delivery_instead_of_legacy_encode_hint() 
     assert!(copied_args.contains(&"-bsf:a".into()));
     assert!(!copied_args.contains(&"-af".into()));
     let encoded = AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "aac".into(),
             channels: 2,

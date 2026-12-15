@@ -2920,7 +2920,7 @@ test("VOD acceptance pauses startup indexing until its fixture scan is complete"
   const start = source.indexOf("async function startServer");
   const end = source.indexOf("\nfunction cdpBrowserArgs", start);
   const server = source.slice(start, end);
-  const pause = server.indexOf("body: { vod_index_mins: 0 }");
+  const pause = server.indexOf('body: { group: "analysis", paused: true }');
   const library = server.indexOf('const library = await api(baseUrl, "/libraries"');
   const scan = server.indexOf('"fixture scan"', library);
   const enable = server.indexOf("vod_presentation: true");
@@ -2929,7 +2929,9 @@ test("VOD acceptance pauses startup indexing until its fixture scan is complete"
   assert.ok(pause >= 0, "the startup indexer is explicitly paused");
   assert.ok(pause < library, "indexing is paused before the fixture library can scan");
   assert.ok(library < scan, "the fixture library reaches its explicit scan wait");
+  const run = server.indexOf('body: { group: "analysis", paused: false }', scan);
   assert.ok(scan < enable, "indexing is re-enabled only after the scan wait");
+  assert.ok(enable < run, "analysis runs again only after the scan wait");
 });
 
 test("the manifest keeps the stall-recovery suite reviewable and opt-in", () => {

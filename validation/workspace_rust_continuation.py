@@ -293,8 +293,61 @@ DAEMON_RECOVERY_COVERAGE_WORKFLOW_BADGE_SHA256 = '1b123ba2f9ad94b58fa8dae91303ea
 DOCKER_VOLUME_OWNERSHIP_COVERAGE_WORKFLOW_SHA256 = '2e33d6ea351fe0a67d25e1a4775155fc13e1c698160a971e18a9fc518ad394bb'
 # The post-merge producer enrollment leaves the coverage-off recipe intact.
 MAIN_COVERAGE_WORKFLOW_SHA256 = 'fe5b77ed7d7c4bb3036d682cc6b1448bf6a5112de2d89c693b9f8c6416b890c0'
+# PR #2259 adds only the Activity browser-check step to the web browser job.
+SETTINGS_UI_COVERAGE_WORKFLOW_SHA256 = '386d748df7ce7946d34a6e497fb41f5d6b8168139b38f134ca69aa4f7c273060'
+# PR #2283 adds only the Library channel stage browser-check step to the web browser job.
+LIBRARY_CHANNEL_STAGE_COVERAGE_WORKFLOW_SHA256 = '744d3b97f2b9b6f83d0a2d687e70eb1bf551289b372ec3d53b45ea97d177d3ae'
+# These reviewed changes affect freshly run package and debug fixture jobs.
+# They preserve the selected Rust and Python producers byte for byte.
+ARM_PACKAGE_WORKFLOW_SHA256 = '51a7916ffe4a9614a43193ff64c30ba2f954ddf0da2540866b9b8ee2dd114f23'
+DEBUG_SMOKE_WORKFLOW_SHA256 = '305feb208ff41b71b2b74306bcdccb0827b06b642ef9f6f3a924ea5990a4f246'
+ARM_PACKAGE_AND_DEBUG_SMOKE_WORKFLOW_SHA256 = 'e369bf3cc7dbe540a056548d8402d4dd938d165da049dce8358e23df4f881022'
+# PR #2320 moves only publish_main to the single release carrier
+# (ci-nonvoter-release-amd64). The Rust and Python producers are unchanged.
+RELEASE_CARRIER_WORKFLOW_SHA256 = 'cc261d5c37f741e4b554ae218fd4cf4616e874532dde834fa682ed68f4767ab8'
+# PR #2352 changes only the deadline of the independently run web_layout job.
+WEB_RELEASE_BROWSER_BUDGET_WORKFLOW_SHA256 = '1704cca997b5e3ea685d84caa202fa23b729b6aaf858ad71eca2ca0f8460bea2'
+# The Rust job allows the full daemon suite to finish, and its official
+# partition step binds the static parser. The selected preflight is unchanged.
+OFFICIAL_DAEMON_FIXTURE_WORKFLOW_SHA256 = '74ceb09ad4ff5396a8d477d265063dd2d3a5f6249bc636d430bbaa2938e11bf8'
+# The separately run WAL job has more time for its cold serial compile.
+OFFICIAL_WAL_BUDGET_WORKFLOW_SHA256 = 'e6d5d74185089655820ce890621034e5eca31a8b30dea87f764f2446a2eed20f'
+# The official daemon shards run only in the official-image execution mode.
+OFFICIAL_DAEMON_SHARDS_WORKFLOW_SHA256 = 'ff8eb04842ad47f37fcaf19e0981697ed517920720241b3d23bbfb578bc1ee5f'
+# Full promotion qualification uses the official partitions, its gate verifies
+# their receipts, and VOD acceptance keeps its server on custody storage. The
+# check job and the selected preflight are unchanged.
+PROMOTION_PARTITIONS_WORKFLOW_SHA256 = '1058cc93c8f8654e4e1c2c97f36a3809304802d6514e8633b600b031ab0129ae'
+# The independent WAL job stores its fixtures on the workspace volume and the
+# independent daemon job gets a longer deadline. The continued Rust and Python
+# jobs keep their reviewed recipes.
+RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256 = 'b3ab1044856ebc1f731f4de6c28a9d0810f3172059fceea0c7846c884d9ab609'
+# Playback info adds only the playback-info-browser-check step to the
+# independently run web_layout job. Removing that step restores the release
+# cluster resource workflow byte for byte.
+PLAYBACK_INFO_BROWSER_WORKFLOW_SHA256 = '1bcd5ef70ffc767a638b6d0c82ffbcf23332ecbd229366a271b232bbc5b877c4'
+# The same step on the crate split's workflow: removing it restores the
+# split's measured rust_coverage workflow byte for byte.
+PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256 = '934b96097613e522ac6b5b73ed057866cc6416d81e62727580888bdabff92f85'
+# The same step on #2548's structure-gated workflow (daf73c70): removing it
+# restores that reviewed workflow byte for byte.
+PLAYBACK_INFO_ON_STRUCTURE_GATE_WORKFLOW_SHA256 = '606a49bfefe3de8a5dcd8c9df82cf3d1776a0f47bd72fdab9171a6a3cf307e91'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
 COVERAGE_WORKFLOW_BASES = {
+    # The fresh cluster daemon job uses the pinned static parser. These
+    # variants cover the separate and combined reviewed ARM and debug jobs.
+    '67878a00bea21085e2996bb6f686477d106d7ee268e490905673c8f7d727fcb7': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    'ad614acc8bd95a38eb5a7f80a430a49434b1233a3ceb5593cfe0a70759703eb7': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    'b91fdd96426805c7ace015519f8b0266c8115490918852607f5a0df5b51e20f9': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    'fd5e82b0e0de39d4537d14005a14423d191378534a2b93be0669b76cdb4d5083': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     COVERAGE_WORKFLOW_SHA256: (COVERAGE_WORKFLOW_BASE, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256),
     COVERAGE_WORKFLOW_BADGE_SHA256: (COVERAGE_WORKFLOW_BASE, FIRECRACKER_RUST_GATE_WORKFLOW_SHA256),
     DAEMON_RECOVERY_COVERAGE_WORKFLOW_SHA256: (
@@ -307,6 +360,79 @@ COVERAGE_WORKFLOW_BASES = {
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     MAIN_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    SETTINGS_UI_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    LIBRARY_CHANNEL_STAGE_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    ARM_PACKAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    DEBUG_SMOKE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    ARM_PACKAGE_AND_DEBUG_SMOKE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CARRIER_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    WEB_RELEASE_BROWSER_BUDGET_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    OFFICIAL_DAEMON_FIXTURE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    OFFICIAL_WAL_BUDGET_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    OFFICIAL_DAEMON_SHARDS_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    PROMOTION_PARTITIONS_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # Only the instrumented cluster-daemon step inherits the debug stack.
+    'a365175e8edf22e9fca313332866e31c47a01cd16f5afde4ae17e98eaebafbc1': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # Only the measured rust_coverage job installs Rust before cache setup.
+    'c6f51da478066568a9145eb2432fa0e85cae982f58b6a18b3e1af8a939fc3c3c': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),    # Only scheduling changes: a `structure` job (scripts/ci-structure-check) gates the
+    # jobs that waited on preflight and the final gates require it; the vod_web and
+    # transport voter/learner comments name their capacity and cost edges. Preflight and every
+    # compile and test step, image and bound are the previous workflow's.
+    'daf73c7000869b6ae48d39721b694acdab2777488db21290007aa464b7a76f8a': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    PLAYBACK_INFO_BROWSER_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The crate split's measured rust_coverage workflow (c6f51da4 above) plus
+    # only Playback info's playback-info-browser-check step in web_layout.
+    PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # #2548 and #2540 landed together: the structure-gated workflow (daf73c70
+    # above) plus only Playback info's playback-info-browser-check step in
+    # web_layout, which 934b9609 reviewed on the crate split's workflow.
+    PLAYBACK_INFO_ON_STRUCTURE_GATE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # That workflow (606a49bf), changed only in three jobs that continue no
+    # Rust or Python receipt: `apple`, `android_device` and `package_smoke`
+    # lose their unenforced job-level concurrency group, and `package_smoke`
+    # passes the pinned toolchain image to its compile as a named build
+    # context after logging in to the fleet registry. Preflight and the Rust
+    # check jobs are the previous workflow's.
+    '8f69132baecf34f77c9326655ad623a107287c612409496d439489fbc898e0bf': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }
@@ -477,6 +603,8 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
                      and run['prettyref'] == record['branch'] and inputs['promotion_head_sha'] == prior
                      and str(record['pr']) == str(inputs['promotion_pr']),
                      'Historical Rust promotion identity differs')
+    # Only a whole Rust job can seed a continuation. A partitioned promotion
+    # run has suffixed legs and is refused here; a failed leg means a fresh run.
     jobs = [j for j in api.pages(f'/actions/runs/{run_id}/jobs')
             if j['name'] == 'Rust unit and SQLite contracts']
     receipts.require(len(jobs) == 1 and jobs[0]['id'] == job_id and jobs[0]['run_id'] == run_id

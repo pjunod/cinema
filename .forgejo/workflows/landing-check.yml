@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   landing:
-    name: landings carry their Regression-Test lines
+    name: landings carry their Regression-Test lines; main's history audits clean
     if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, X64, lab, general]
     container:
@@ -42,6 +42,17 @@ jobs:
           LANDING_BEFORE: ${{ github.event.before }}
           LANDING_SHA: ${{ github.sha }}
         run: python3 -m validation.landing check
+      # The whole corrective-history audit of main as pushed: anchor rows,
+      # regression mappings and landing lines. Pull requests no longer fail
+      # for errors main already has (their audit subtracts main's), so this
+      # run is where such an error is owned: it fails, naming what this push
+      # brought apart from what was already standing.
+      - name: Main's corrective history audits clean
+        if: always()
+        env:
+          LANDING_BEFORE: ${{ github.event.before }}
+          LANDING_SHA: ${{ github.sha }}
+        run: python3 -m validation.history --push-before "$LANDING_BEFORE" --candidate "$LANDING_SHA"
       - name: Restore persistent runner workspace ownership
         if: always()
         run: |

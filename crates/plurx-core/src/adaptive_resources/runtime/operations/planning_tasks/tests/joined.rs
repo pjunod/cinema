@@ -60,6 +60,18 @@ pub(super) async fn actual_owner(
     OwnedPreparation,
     Instant,
 ) {
+    actual_owner_with_package(root, None).await
+}
+
+async fn actual_owner_with_package(
+    root: &std::path::Path,
+    audited_package: Option<(&std::path::Path, PathBuf)>,
+) -> (
+    Arc<NodeResourceRuntime>,
+    crate::adaptive_resources::runtime::planning_probe::FixedPlanningProbeOwner,
+    OwnedPreparation,
+    Instant,
+) {
     let ffmpeg = native_tool("PLURX_TEST_FFMPEG", "/usr/bin/ffmpeg");
     let ffprobe = bound_ffprobe();
     let source = root.join("never-opened.mp4");
@@ -95,7 +107,21 @@ pub(super) async fn actual_owner(
         String::from_utf8_lossy(&fixture.stderr)
     );
     drop(fixture);
-    let runtime = fixture_runtime(root);
+    let mut runtime = fixture_runtime(root);
+    if let Some((audited_ffmpeg, cgroup)) = audited_package {
+        assert_ne!(
+            ffmpeg.canonicalize().expect("ordinary FFmpeg"),
+            audited_ffmpeg.canonicalize().expect("audited FFmpeg")
+        );
+        let startup = Arc::get_mut(&mut runtime).expect("unshared runtime at startup");
+        startup
+            .configure_finite_native_root(Some(cgroup), None)
+            .expect("inspect dedicated planning parent");
+        startup
+            .configure_fixed_planning_engine_package(audited_ffmpeg.to_str().unwrap())
+            .expect("load audited package");
+        assert!(startup.fixed_planning_engine_package().is_some());
+    }
     let request = fixture_request(
         root,
         ffprobe.to_string_lossy().into_owned(),
@@ -111,6 +137,171 @@ pub(super) async fn actual_owner(
     assert_eq!(selections.len(), 1);
     let selection = selections.pop().expect("one original selection");
     (runtime, owner, selection, native_deadline)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires the isolated native cgroup, audited FFmpeg package and ordinary toolchain"]
+async fn ordinary_planning_keeps_its_engine_when_a_sealed_package_is_installed() {
+    let root = tempfile::tempdir().expect("durable test scratch");
+    let audited_ffmpeg = native_tool("PLURX_TEST_AUDITED_FFMPEG", "/opt/plurx/ffmpeg/ffmpeg");
+    let cgroup =
+        PathBuf::from(std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private native cgroup"));
+    let (runtime, mut owner, selection, deadline) =
+        actual_owner_with_package(root.path(), Some((&audited_ffmpeg, cgroup))).await;
+    owner
+        .prepare_inputs(deadline)
+        .await
+        .expect("original source");
+    let report = owner
+        .collect_and_refine(deadline)
+        .await
+        .expect("ordinary planning uses its own FFmpeg and system dependency inventory");
+    assert!(report.document().contains("streams"));
+    owner
+        .finish_native(deadline)
+        .await
+        .expect("original P closure");
+    drop(report);
+    drop(selection);
+    let mut cleanup = owner.into_cleanup();
+    cleanup
+        .finish_retirement(deadline)
+        .await
+        .expect("original M closure");
+    assert!(cleanup.known_closed());
+    assert_eq!(
+        runtime.accounting().unwrap().used,
+        ResourceVector::default()
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires the isolated native cgroup, audited package and authored HEVC control"]
+async fn sealed_engine_prelaunch_drift_settles_after_the_original_probe_joins() {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempfile::tempdir().expect("durable test scratch");
+    let delegated =
+        PathBuf::from(std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private native cgroup"));
+    let ffmpeg = native_tool(
+        "PLURX_TEST_AUDITED_FFMPEG",
+        "/usr/lib/jellyfin-ffmpeg/ffmpeg",
+    );
+    let ffprobe = bound_ffprobe();
+    let source = PathBuf::from(
+        std::env::var_os("PLURX_QUAL_FEL_AUTHORED_SOURCE").expect("authored HEVC control"),
+    );
+    let metadata = std::fs::metadata(&source).expect("original source metadata");
+    let mut runtime = fixture_runtime(root.path());
+    let startup = Arc::get_mut(&mut runtime).expect("unshared runtime at startup");
+    startup.rendition_root = Some(root.path().to_owned());
+    startup
+        .configure_finite_native_root(Some(delegated.clone()), None)
+        .expect("inspect dedicated planning parent");
+    startup
+        .configure_fixed_planning_engine_package(ffmpeg.to_str().expect("audited locator"))
+        .expect("load audited package");
+    startup.change_expected_dependency_for_test();
+
+    let mut request = fixture_request(
+        root.path(),
+        ffprobe.to_string_lossy().into_owned(),
+        ffmpeg.to_string_lossy().into_owned(),
+    );
+    request.source.path = source;
+    request.source.scanner_size = i64::try_from(metadata.len()).unwrap();
+    request.source.scanner_mtime = metadata.mtime();
+    request.selected_stream = ProbeStreamSelection::Absolute(0);
+    request.prearm_hevc_configuration = true;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    drop(
+        runtime
+            .prepare_native_factory(deadline, None)
+            .await
+            .expect("process-wide native support"),
+    );
+    let baseline = runtime.accounting().unwrap().used;
+    assert!(baseline.peak_memory_bytes > 0 && baseline.handles > 0);
+    let mut owner = runtime
+        .prepare_adaptive_fixed_planning_probe(request, deadline)
+        .await
+        .expect("reserve original contained probe and engine");
+    let application = owner.take_application_lease(64).expect("original M alias");
+    let selection = plan::original_preparation_for_test(&owner);
+    owner
+        .prepare_inputs(deadline)
+        .await
+        .expect("acquire original source");
+    assert!(owner.collect_and_refine(deadline).await.is_err());
+    let identities = runtime
+        .fixture_joined_probe_identities(&selection)
+        .await
+        .expect("three original probe roots positively joined");
+    assert_ne!(identities[0], identities[1]);
+    assert_ne!(identities[0], identities[2]);
+    assert_ne!(identities[1], identities[2]);
+    {
+        let bundle = selection.state.lock().await;
+        let tasks = bundle.roles[0].planning_tasks.as_ref().unwrap();
+        assert_eq!(
+            tasks.native_state(),
+            PlanningNativeState::EnginePrelaunchRefused
+        );
+        let proof = tasks.engine_prelaunch_close.as_ref().unwrap();
+        assert_eq!(
+            proof.closed_file_prefix(),
+            2,
+            "producer and first provider closed"
+        );
+        assert!(tasks.engine_observed.is_none());
+    }
+    assert!(
+        !std::fs::read_dir(&delegated).unwrap().any(|child| {
+            child
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("plurx-")
+        }),
+        "all original native leaves are gone"
+    );
+    owner
+        .finish_native(deadline)
+        .await
+        .expect("journal settles original P");
+    let mut retained = baseline;
+    {
+        let bundle = selection.state.lock().await;
+        assert!(bundle.roles[0].refunded && bundle.roles[0].planning_tasks.is_none());
+        assert!(!bundle.roles[1].refunded);
+        retained.peak_memory_bytes += bundle.roles[1]
+            .planning_metadata
+            .as_ref()
+            .expect("original M")
+            .plan
+            .retained_memory_bytes;
+    }
+    assert_eq!(runtime.accounting().unwrap().used, retained);
+
+    let mut cleanup = owner.into_cleanup();
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(20),
+        cleanup.finish_retirement(deadline),
+    )
+    .await;
+    assert!(
+        !matches!(blocked, Ok(Ok(()))),
+        "the actual M alias retains its charge"
+    );
+    drop(application);
+    drop(selection);
+    cleanup
+        .finish_retirement(deadline)
+        .await
+        .expect("original M closes");
+    assert!(cleanup.known_closed());
+    assert_eq!(runtime.accounting().unwrap().used, baseline);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

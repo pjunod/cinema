@@ -114,6 +114,14 @@ pub struct TrialAllocation {
     pub cleanup_bound: Duration,
 }
 
+impl TrialAllocation {
+    /// Keep the original sustained-output window ahead of the hard stop,
+    /// even when startup excludes measured encoder waits.
+    pub fn first_verified_output_by(&self) -> Option<Instant> {
+        self.stop_by.checked_sub(USEFUL_WINDOW)
+    }
+}
+
 impl TrialBudget {
     pub fn allocate(self, now: Instant) -> Result<TrialAllocation, TrialRefusal> {
         if self.known_capacity_peer {

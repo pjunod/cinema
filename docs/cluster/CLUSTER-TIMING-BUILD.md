@@ -247,7 +247,7 @@ one cumulative outage budget; expiry tears work down instead of refreshing
 the grace. This is safety and bounded cleanup. It is not proof that all
 unplanned leader failures preserve playback.
 
-Source is [the grace owner](../../crates/plurxd/src/serving_fence.rs) and
+Source is [the grace owner](../../crates/plurxd-cluster/src/serving_fence.rs) and
 [the registry outage loop](../../crates/plurxd/src/transcode/manager/control.rs).
 The tests `an_unknown_span_holds_for_the_grace_and_ends_on_a_definite_answer`,
 `flapping_unknown_spans_share_one_outage_budget` and

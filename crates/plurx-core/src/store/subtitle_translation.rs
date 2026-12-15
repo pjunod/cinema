@@ -1,8 +1,10 @@
 //! Versioned progressive translation identities and immutable cue encoding.
 //!
-//! A preparation recipe is not proof of source byte equality. Only a verified
-//! complete source digest can enter an asset identity; operation epochs fence
-//! work without changing already accepted immutable segment bytes.
+//! A preparation recipe is not proof of source byte equality. An asset identity
+//! carries either a verified complete source digest or, for a provisional
+//! proof, a node-local revision key that a later complete digest promotes
+//! without re-keying. Operation epochs fence work without changing already
+//! accepted immutable segment bytes.
 
 use crate::error::StoreError;
 use serde::{Deserialize, Serialize};
@@ -162,6 +164,29 @@ impl TranslationProfile {
     }
 }
 
+/// How an asset's revision key was proved. `Sha256` keys the asset by the
+/// complete content digest. `Local` keys it by a node-local revision key that
+/// holds only on the attesting node and boot until promotion records the
+/// complete digest beside it. The default keeps existing serialized recipes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceProofKind {
+    #[default]
+    Sha256,
+    Local,
+}
+impl SourceProofKind {
+    pub fn is_sha256(&self) -> bool {
+        *self == Self::Sha256
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+            Self::Local => "local",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RangeRecipe {
@@ -169,7 +194,10 @@ pub struct RangeRecipe {
     pub operation_id: String,
     pub operation_epoch: i64,
     pub source: SourceRevision,
+    /// The complete content digest, or the revision key of a local proof.
     pub source_sha256: String,
+    #[serde(default, skip_serializing_if = "SourceProofKind::is_sha256")]
+    pub source_proof: SourceProofKind,
     pub profile: TranslationProfile,
     /// Audio ordinal, passed to FFmpeg as 0:a:{audio_index}.
     pub audio_index: i64,
@@ -248,6 +276,10 @@ impl RangeRecipe {
             "profile_id": self.profile.id()?,
             "duration_ms": self.duration_ms,
         });
+        // A provisional key can never name the same asset as a content digest.
+        if self.source_proof == SourceProofKind::Local {
+            identity["source_proof"] = json!({"kind": "local", "key": self.source_sha256});
+        }
         // The VAD profiles can resolve an automatic recipe to the same
         // language as a separate explicit recipe. Each producer owns its
         // own publication and read snapshot. Retrying changes only the epoch.

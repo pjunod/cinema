@@ -16,7 +16,7 @@ jobs:
   release:
     enable-openid-connect: true
     if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/main'
-    runs-on: [ci-nonvoter-heavy-amd64]
+    runs-on: [ci-nonvoter-release-amd64]
     timeout-minutes: 15
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

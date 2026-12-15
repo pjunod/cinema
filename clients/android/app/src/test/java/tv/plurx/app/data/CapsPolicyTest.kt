@@ -1,7 +1,13 @@
 package tv.plurx.app.data
 
+import android.media.MediaCodecInfo.CodecProfileLevel
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -82,9 +88,11 @@ class CapsPolicyTest {
     fun decoderEnvelopeAsksMedia3AtEveryRectangleAndRate() {
         val source = java.io.File("src/main/java/tv/plurx/app/data/Caps.kt").readText()
         val limits = source.substringAfter("private fun videoDecoderLimits(").substringBefore("    /**")
-        assertEquals("both rectangle choices ask Media3", 2, Regex("admits\\(width, height, 30\\.0\\)").findAll(limits).count())
+        assertTrue(limits.contains("admits(width, height, 30.0)"))
+        assertTrue(limits.contains("supports(it, 30.0)"))
+        assertTrue(limits.contains("admits(width, height, cadence)"))
         assertTrue(limits.contains("highestAcceptedRate(minOf("))
-        assertTrue(limits.contains("admits(size.first, size.second, cadence)"))
+        assertTrue(limits.contains("supports(size, cadence)"))
         assertTrue(source.contains("selector.isVideoSizeAndRateSupportedV21(width, height, rate)"))
         val probe = source.substringAfter("private fun hlsHevcSampleEntries(").substringBefore("private fun ")
         assertTrue(probe.contains("val rate = entry.maxFrameRate"))
@@ -182,6 +190,72 @@ class CapsPolicyTest {
             ),
             caps.queryParams(),
         )
+    }
+
+    /**
+     * An unrecognized H.264 decoder profile still carries its measured width.
+     * A height-only entry can admit a 2592x1080
+     * scope rung the decoder could not open. The measured width now travels
+     * with every entry, profile or not.
+     */
+    @Test
+    fun profileLessDecoderEntriesKeepTheirMeasuredWidth() {
+        val caps = videoCodecCaps(listOf(
+            VideoDecoderLimit("h264", 1080, profiles = listOf("high"), maxWidth = 1920,
+                maxFrameRate = DecoderFrameRate(60, 1)),
+            // Unrecognized profile: no mapped profile, so no measured rate.
+            VideoDecoderLimit("h264", 1080, profiles = emptyList(), maxWidth = 1920),
+        ))
+        assertEquals(listOf(1920, 1920), caps.decoderEntries.map { it.maxWidth })
+        val unmapped = caps.decoderEntries.single { it.profiles.isEmpty() }
+        assertNull(unmapped.maxFrameRate)
+        val wire = caps.videoEntries(emptyList(), emptyList())
+        assertTrue(wire.all { it.max_width == 1920 && it.max_height == 1080 })
+
+        // A software ceiling clamps its width to the same HD rectangle and
+        // drops the rate it no longer measured.
+        val software = videoCodecCaps(listOf(
+            VideoDecoderLimit("hevc", 2160, hardwareAccelerated = false, profiles = listOf("main"),
+                maxWidth = 3840, maxFrameRate = DecoderFrameRate(30, 1)),
+        )).decoderEntries.single()
+        assertEquals(1080, software.maxHeight)
+        assertEquals(1920, software.maxWidth)
+        assertNull(software.maxFrameRate)
+    }
+
+    @Test
+    fun constrainedH264ProfilesKeepTheirOwnNamesAndMeasuredWidths() {
+        val profiles = listOf(CodecProfileLevel.AVCProfileConstrainedBaseline, CodecProfileLevel.AVCProfileConstrainedHigh)
+        val limits = profiles.map { profile ->
+            VideoDecoderLimit("h264", 1080,
+                profiles = listOf(requireNotNull(Caps.videoProfileName("h264", profile))), maxWidth = 1920)
+        }
+        val wire = videoCodecCaps(limits).videoEntries(emptyList(), emptyList())
+        assertEquals(setOf("constrainedbaseline", "constrainedhigh"), wire.flatMap { it.profiles }.toSet())
+        assertTrue(wire.all { it.max_width == 1920 && it.max_height == 1080 })
+    }
+
+    @Test
+    fun constrainedAvcKeepsTheSmallerVerifiedFastRaster() {
+        val hd = 1920 to 1080
+        val fast = 1280 to 720
+        val small = 854 to 480
+        val sizes = listOf(hd, fast, small)
+        assertEquals(listOf(fast), Caps.fasterConstrainedAvcSizes(sizes, hd, 30.0) { size, rate ->
+            (size == hd && rate <= 30.0) || (size != hd && rate <= 60.0)
+        })
+        assertTrue(Caps.fasterConstrainedAvcSizes(sizes, hd, 60.0) { _, _ -> true }.isEmpty())
+        val ntsc = 60_000.0 / 1001
+        val exactCadence = Caps.measuredDecoderFrameRate(ntsc, true) { it <= ntsc }
+        val fastRow = videoCodecCaps(listOf(
+            VideoDecoderLimit("h264", fast.second, profiles = listOf("constrainedbaseline"),
+                maxWidth = fast.first, maxFrameRate = exactCadence),
+        )).videoEntries(emptyList(), emptyList()).single()
+        assertEquals(DecoderFrameRate(60_000, 1001), fastRow.max_frame_rate)
+        assertEquals(1280, fastRow.max_width)
+        val roundedLimit = 59.94
+        assertEquals(DecoderFrameRate(59_940, 1000),
+            Caps.measuredDecoderFrameRate(roundedLimit, true) { it <= roundedLimit })
     }
 
     @Test
@@ -410,6 +484,100 @@ class CapsPolicyTest {
         assertEquals(listOf("aac", "mp3", "flac"), bare.map { it.codec })
         assertTrue(bare.all { it.max_channels == 2 })
         assertEquals(8, audioSinkClaims(emptySet(), emptySet(), 16).first().max_channels)
+    }
+
+    @Test
+    fun everySinkCarriesEvidenceThatAgreesWithTheLegacyFlag() {
+        val decoded = AudioSinkEvidence(decode = true, offload = false, passthrough = false, objects = false)
+
+        // A handset: stereo PCM, decoders only. Everything is decoded here.
+        val phone = audioSinkClaims(setOf("audio/ac3", "audio/eac3"), emptySet(), pcmChannels = 2)
+        assertEquals(listOf("aac", "mp3", "flac", "ac3", "eac3"), phone.map { it.codec })
+        assertTrue(phone.all { it.evidence == decoded })
+
+        // A television on an HDMI receiver advertising AC-3, E-AC-3 and the
+        // JOC (Atmos) variant, with decoders for both on the box.
+        val receiver = audioSinkClaims(
+            setOf("audio/ac3", "audio/eac3"),
+            setOf(AudioSinkEncoding.AC3, AudioSinkEncoding.E_AC3, AudioSinkEncoding.E_AC3_JOC),
+            pcmChannels = 8,
+        ).associateBy { it.codec }
+        assertEquals(
+            AudioSinkEvidence(decode = true, offload = false, passthrough = true, objects = false),
+            receiver.getValue("ac3").evidence,
+        )
+        assertEquals(
+            AudioSinkEvidence(decode = true, offload = false, passthrough = true, objects = true),
+            receiver.getValue("eac3").evidence,
+        )
+        assertEquals(decoded, receiver.getValue("aac").evidence)
+
+        // The same receiver feeding a box with no Dolby decoders: passthrough
+        // is the only evidence, and it is enough.
+        val sinkOnly = audioSinkClaims(
+            emptySet(),
+            setOf(AudioSinkEncoding.AC3, AudioSinkEncoding.E_AC3),
+            pcmChannels = 6,
+        ).associateBy { it.codec }
+        assertEquals(
+            AudioSinkEvidence(decode = false, offload = false, passthrough = true, objects = false),
+            sinkOnly.getValue("eac3").evidence,
+        )
+
+        // TV speakers: stereo PCM, no bitstream; JOC alone earns neither a
+        // passthrough claim nor objects on a local decode.
+        val speakers = audioSinkClaims(setOf("audio/eac3"), setOf(AudioSinkEncoding.E_AC3_JOC), 2)
+        assertEquals(decoded, speakers.first { it.codec == "eac3" }.evidence)
+
+        // The server's rules, checked over every route above: evidence on
+        // every sink, at least one way to reproduce it, the legacy flag equal
+        // to its passthrough, objects only on a codec that carries them,
+        // offload never claimed.
+        listOf(phone, receiver.values.toList(), sinkOnly.values.toList(), speakers).flatten().forEach { sink ->
+            val evidence = requireNotNull(sink.evidence) { sink.codec }
+            assertTrue(sink.codec, evidence.decode || evidence.offload || evidence.passthrough)
+            assertEquals(sink.codec, sink.passthrough, evidence.passthrough)
+            assertFalse(sink.codec, evidence.offload)
+            if (evidence.objects) assertTrue(sink.codec in setOf("truehd", "eac3", "dts"))
+        }
+    }
+
+    @Test
+    fun theVersionedClaimTravelsWithItsEvidenceInSnakeCase() {
+        val sinks = audioSinkClaims(setOf("audio/eac3"), setOf(AudioSinkEncoding.E_AC3, AudioSinkEncoding.E_AC3_JOC), 6)
+        fun document(audioSinks: List<AudioSinkClaim>) = capsDocument(
+            video = videoCodecCaps(listOf(VideoDecoderLimit("h264", 1080))),
+            audio = listOf("aac"),
+            hdrTypes = emptySet(),
+            decoderDolbyVisionProfiles = emptyList(),
+            client = ClientInfo("android", "52", "test device"),
+            audioSinks = audioSinks,
+        )
+        val versioned = document(sinks)
+        assertEquals(AUDIO_SINK_EVIDENCE_VERSION, versioned.audio_sink_version)
+
+        val wire = Json.parseToJsonElement(Json.encodeToString(versioned)).jsonObject
+        assertEquals(2, wire.getValue("audio_sink_version").jsonPrimitive.int)
+        val eac3 = wire.getValue("audio_sinks").jsonArray.map { it.jsonObject }
+            .first { it.getValue("codec").jsonPrimitive.content == "eac3" }
+        assertTrue(eac3.getValue("passthrough").jsonPrimitive.boolean)
+        val evidence = eac3.getValue("evidence").jsonObject
+        // Every field is on the wire, false ones included.
+        assertEquals(setOf("decode", "offload", "passthrough", "objects"), evidence.keys)
+        assertTrue(evidence.getValue("objects").jsonPrimitive.boolean)
+        assertFalse(evidence.getValue("offload").jsonPrimitive.boolean)
+        val aac = wire.getValue("audio_sinks").jsonArray.map { it.jsonObject }
+            .first { it.getValue("codec").jsonPrimitive.content == "aac" }
+        assertTrue(aac.getValue("evidence").jsonObject.getValue("decode").jsonPrimitive.boolean)
+
+        // No sinks: no version either, the legacy audio contract.
+        val legacy = Json.encodeToString(document(emptyList()))
+        assertFalse(legacy.contains("audio_sink_version"))
+        assertFalse(legacy.contains("evidence"))
+
+        // Replacing the claim keeps the two together.
+        assertEquals(2, document(emptyList()).withAudioClaim(sinks).audio_sink_version)
+        assertNull(versioned.withAudioClaim(emptyList()).audio_sink_version)
     }
 
     @Test

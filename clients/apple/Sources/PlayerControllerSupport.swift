@@ -1210,6 +1210,31 @@ enum PlaybackFirstOutputEvidence {
     }
 }
 
+/// Whether this attachment has presented anything yet: the one fact the
+/// Starting phase is decided from (design §2.1). Unlike the TTFF metric,
+/// which a failure resets and a pending seek defers, it only ever becomes
+/// true, and only a new attachment starts it over.
+struct PlaybackFirstOutputFact: Equatable {
+    private(set) var presented = false
+    private var advancedMs = 0
+    private var lastPlayingPositionMs: Int?
+
+    /// `localFrameExpected`: a video source drawn on this device, where only
+    /// a ready frame counts. Otherwise (audio only, or a picture on AirPlay)
+    /// the film clock advancing while playing is the evidence.
+    mutating func observe(positionMs: Int, playing: Bool, frameReady: Bool, localFrameExpected: Bool) {
+        guard !presented else { return }
+        if frameReady && localFrameExpected { presented = true; return }
+        guard !localFrameExpected, playing else { lastPlayingPositionMs = nil; return }
+        // A jump (a seek) is not progress; only small forward steps add up.
+        if let last = lastPlayingPositionMs, positionMs > last, positionMs - last <= 2_000 {
+            advancedMs += positionMs - last
+            if advancedMs >= 250 { presented = true }
+        }
+        lastPlayingPositionMs = positionMs
+    }
+}
+
 /// Monotonic, one-shot observation of a local ready frame or confirmed audio progress.
 struct ApplePlaybackTTFFState: Equatable {
     private var openedAt: TimeInterval?
@@ -1753,6 +1778,15 @@ enum PlayerOpenIntent: Equatable {
     /// viewer action it inherits the resume attempt's absolute deadline.
     case resumeRepair
     case stallReopen(StallReopenTicket)
+    /// The audio route's canonical claim no longer matches the installed
+    /// session's (`AudioRouteReopenState`). Not a failure: it spends no stall
+    /// budget and a refusal leaves the incumbent playing.
+    case routeReopen(RouteReopenTicket)
+
+    var isRouteReopen: Bool {
+        if case .routeReopen = self { return true }
+        return false
+    }
 }
 
 /// The bound half of a same-session stall reopen: the exact predecessor the

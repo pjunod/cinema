@@ -243,6 +243,81 @@ fn publish(
     }
 }
 
+/// The analysis lane honours the Activity page's pause: a paused `analysis`
+/// group (or all work) refuses the coordination claim of background analysis
+/// and admits it again on resume, while a request a viewer is waiting on
+/// (`foreground`) is never held.
+#[tokio::test]
+async fn a_paused_analysis_group_refuses_the_coordination_claim_except_for_a_viewer() {
+    use super::SettingsStore;
+    for priority in ["normal", "foreground"] {
+        let dir = tempfile::tempdir().expect("directory");
+        let path = dir.path().join("plurx.db");
+        let store = SqliteStore::open(&path).expect("store");
+        rusqlite::Connection::open(&path)
+            .expect("seed")
+            .execute_batch(
+                "INSERT INTO libraries (id, name, kind, paths, anime) VALUES (1, 'Films', 'movies', '[\"/films\"]', 0);
+                 INSERT INTO items (id, library_id, kind, title, sort_title) VALUES (10, 1, 'movie', 'Film', 'film');
+                 INSERT INTO files (id, item_id, path, size, mtime) VALUES (100, 10, '/films/film.mkv', 4096, 77);",
+            )
+            .expect("seed catalogue");
+        let source = source();
+        let request = store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                file_id: 100,
+                source_size: 4096,
+                source_mtime: 77,
+                component: "fragment_index".into(),
+                pipeline_version: source.pipeline_marker(),
+                video_identity: source.video_marker(),
+                requested_generation: source.requested_generation.clone(),
+                priority: priority.into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: NODE.into(),
+                not_before_ms: NOW - 10,
+                created_at_ms: NOW - 10,
+            })
+            .await
+            .expect("coordination request");
+        store
+            .establish_analysis_coordination(&request.request_id, source.clone(), NOW - 5)
+            .await
+            .expect("establish")
+            .expect("role");
+        let claim = |at: i64| {
+            store.claim_analysis_coordination(
+                &request.request_id,
+                source.clone(),
+                NODE,
+                request.fence,
+                at,
+                at + 600_000,
+            )
+        };
+        store
+            .put_setting(&job_pause_key(Some("analysis")), "true")
+            .await
+            .expect("pause");
+        let paused = claim(NOW - 1).await.expect("claim while paused");
+        if priority == "foreground" {
+            assert!(paused.is_some(), "a viewer's analysis is never paused");
+            continue;
+        }
+        assert!(paused.is_none(), "background analysis waits while paused");
+        store
+            .put_setting(&job_pause_key(Some("analysis")), "false")
+            .await
+            .expect("resume");
+        assert!(
+            claim(NOW).await.expect("claim after resume").is_some(),
+            "resumed analysis is claimed"
+        );
+    }
+}
+
 /// An admitted copy build can publish and release its slot even when unrelated
 /// maintenance has filled all remaining slots during the build.
 #[tokio::test]
@@ -1368,4 +1443,80 @@ async fn a_restarted_worker_lists_what_its_predecessor_left_and_keeps_what_it_ta
         .predecessor_analysis_coordination_with_prefix(NODE, boot, "")
         .await
         .is_err());
+}
+
+/// A copy index built before Analysis began to drain still publishes: the
+/// publisher job finishes work already accepted, so the worker enqueues it
+/// as a continuation (`enqueue_continuation`), which a drain never declines.
+/// The same job enqueued as new work is declined.
+#[tokio::test]
+async fn a_draining_analysis_group_still_takes_the_copy_index_publisher() {
+    use super::SettingsStore;
+    let fixture = fixture(true).await;
+    let payload = super::copy_index_v3_publish_payload(
+        &fixture.claim,
+        &fixture.source,
+        &artifact('a', 'b'),
+        fixture.head_epoch,
+    )
+    .expect("payload");
+    let request = || {
+        let id = uuid::Uuid::new_v4().to_string();
+        let dedupe = format!("{:064x}", rand_dedupe("publisher-while-draining"));
+        EnqueueJob {
+            id,
+            payload: payload.clone(),
+            dedupe_key: dedupe.clone(),
+            priority: 1,
+            not_before_ms: NOW,
+            now_ms: NOW,
+            request: JobRequest {
+                scope: "copy-index-v3".into(),
+                request_id: dedupe.clone(),
+                request_digest: dedupe,
+                consumer_kind: "copy_index_v3".into(),
+                consumer_ref: fixture.claim.request_id.clone(),
+                target_node_id: None,
+                deadline_ms: Some(NOW + 600_000),
+                retain_identity: false,
+            },
+        }
+    };
+    for scope in [Some("analysis"), None] {
+        fixture
+            .store
+            .put_setting(&job_drain_key(scope), "true")
+            .await
+            .expect("drain");
+        assert!(
+            matches!(
+                fixture
+                    .store
+                    .enqueue_job(request())
+                    .await
+                    .expect("new work"),
+                EnqueueOutcome::GroupDraining
+            ),
+            "{scope:?}: as new work the publisher is declined"
+        );
+        fixture
+            .store
+            .put_setting(&job_drain_key(scope), "false")
+            .await
+            .expect("undrain");
+    }
+    fixture
+        .store
+        .put_setting(&job_drain_key(Some("analysis")), "true")
+        .await
+        .expect("drain");
+    let outcome = fixture
+        .store
+        .enqueue_continuation(request(), &fixture.claim.request_id)
+        .await
+        .expect("continuation");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
 }

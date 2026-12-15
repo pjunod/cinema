@@ -176,6 +176,44 @@ final class SharedSharingManagementTests: XCTestCase {
         do { _ = try await client.endpoints(); XCTFail("old account response accepted") } catch {}
     }
 
+    /// `tests/sharing/protocol-cases.json` `import_rows`: a row with a null
+    /// pairing code is of an import kind the app does not manage, kept
+    /// read-only beside the rows it manages; any other row that fails the
+    /// Cinema shape still fails the whole list.
+    func testImportListKeepsRowsTheAppCannotManageReadOnly() async throws {
+        let url = try XCTUnwrap(Bundle(for: SharedSharingManagementTests.self).url(forResource: "protocol-cases", withExtension: "json"))
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let rows = try XCTUnwrap((fixture["import_rows"] as? [String: Any])?["rows"] as? [[String: Any]])
+        func expected(_ value: String) -> [[String: Any]] { rows.filter { $0["expected"] as? String == value } }
+        let managed = expected("managed"), unmanaged = expected("unmanaged"), failing = expected("error")
+        XCTAssertFalse(managed.isEmpty || unmanaged.isEmpty || failing.isEmpty)
+        XCTAssertTrue(unmanaged.allSatisfy { (($0["row"] as? [String: Any])?["pairing_code"]) is NSNull })
+        let client = try client()
+        SharedManagementHTTP.body = try JSONSerialization.data(withJSONObject: ["imports": (managed + unmanaged).map { $0["row"]! }])
+        let list = try await client.imports()
+        func importId(_ row: [String: Any]) -> String? { ((row["row"] as? [String: Any])?["import"] as? [String: Any])?["id"] as? String }
+        XCTAssertEqual(list.managed.map(\.id), managed.compactMap(importId))
+        XCTAssertEqual(list.unmanaged.count, unmanaged.count)
+        for (row, kept) in zip(unmanaged, list.unmanaged) {
+            let name = (row["id"] as? String) ?? ""
+            XCTAssertEqual(kept.sourceName, row["source_name"] as? String, name)
+            XCTAssertEqual(kept.state, row["state"] as? String, name)
+            XCTAssertEqual(kept.id, importId(row), name)
+        }
+        // The managed row still validates exactly as before.
+        XCTAssertNoThrow(try list.managed.first?.validate())
+        // A Cinema row that fails its shape, or another kind's row without a
+        // legible id, fails the list as it always has.
+        for row in failing {
+            SharedManagementHTTP.body = try JSONSerialization.data(withJSONObject: ["imports": [managed[0]["row"]!, row["row"]!]])
+            do { _ = try await client.imports(); XCTFail("\((row["id"] as? String) ?? "") accepted") } catch {}
+        }
+        // A list whose rows repeat one import is not a list the app can trust.
+        let unmanagedRow = try XCTUnwrap(unmanaged.first?["row"])
+        SharedManagementHTTP.body = try JSONSerialization.data(withJSONObject: ["imports": [unmanagedRow, unmanagedRow]])
+        do { _ = try await client.imports(); XCTFail("duplicate import rows accepted") } catch {}
+    }
+
     func testAdminSourceLibraryReadBindsFullImportAndAcceptsOnlyExplicitEmptyScope() async throws {
         let client = try client()
         let row = SharedSharingImportSummary(id: uuid, sourceServerId: server, catalogueEpoch: epoch, sourceName: "A", claimId: uuid, remoteGrantId: uuid, state: "active", assignmentGeneration: precise, lifecycleGeneration: 3, endpointGeneration: 1, observedEndpointRevision: nil, endpoints: [])

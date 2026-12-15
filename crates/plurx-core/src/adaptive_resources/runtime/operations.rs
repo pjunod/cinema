@@ -219,6 +219,8 @@ struct PendingFiniteClose {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Effect {
     Arm(Uuid),
+    #[cfg(target_os = "linux")]
+    FiniteInputArm,
     #[cfg_attr(
         not(test),
         expect(
@@ -1395,7 +1397,9 @@ impl NodeResourceRuntime {
 
     /// The actual owned launcher is reached only AFTER arm commit. A named root
     /// can be invoked once; ambiguous/cancelled invocation is never replayed.
-    /// LiveOnly roots remain unsupported for production restart qualification.
+    /// LiveOnly roots survive restart only as held custody, except the fixed
+    /// planning P/M graphs that `resource_custody::planning_exit` closes on a
+    /// proven PID namespace extinction.
     #[cfg(test)]
     pub(crate) async fn spawn_root(
         &self,
@@ -1513,6 +1517,12 @@ impl NodeResourceRuntime {
                 }) {
                     finite.native_arm_prior_sequence = Some(role.sequence);
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(copy) = role.copy_vod.as_mut().filter(|copy| {
+                    copy.native_plan.is_some() && named_arm == Some(copy.acquisition_id)
+                }) {
+                    copy.native_arm_prior_sequence = Some(role.sequence);
+                }
                 start_named_transition(
                     &self.journal,
                     role,
@@ -1575,7 +1585,7 @@ impl NodeResourceRuntime {
                                     .native_factory
                                     .as_ref()
                                     .ok_or(OperationError::State)?,
-                                command: &finite.command,
+                                command: crate::process::contained_launch::FiniteNativeCommand::SoftwareAvc(&finite.command),
                                 descriptors: native_descriptors.ok_or(OperationError::State)?,
                                 allowance: plan.allowance,
                                 limits: plan.limits,
@@ -1597,13 +1607,29 @@ impl NodeResourceRuntime {
                     }
                     #[cfg(target_os = "linux")]
                     NamedAdapter::Copy => {
+                        let copy = role.copy_vod.as_mut().ok_or(OperationError::State)?;
+                        let native = match copy.native_plan.as_ref() {
+                            Some(plan) => Some(physical_graph::finite_native::NativeRootEntry {
+                                factory: copy.native_factory.as_ref().ok_or(OperationError::State)?,
+                                command: crate::process::contained_launch::FiniteNativeCommand::RollingCopy(
+                                    &copy.command,
+                                    copy.command.native_engine.as_deref().ok_or(OperationError::State)?,
+                                ),
+                                descriptors: native_descriptors.ok_or(OperationError::State)?,
+                                allowance: plan.allowance,
+                                limits: plan.limits,
+                                deadline,
+                                continuous: role.continuous_entry_deadline.as_ref(),
+                            }),
+                            None => None,
+                        };
                         graph
                             .spawn_selected_durable_root(
                                 command,
                                 work,
                                 arm,
-                                &mut role.copy_vod.as_mut().ok_or(OperationError::State)?.entered,
-                                None,
+                                &mut copy.entered,
+                                native,
                             )
                             .await
                     }
@@ -1990,8 +2016,16 @@ impl NodeResourceRuntime {
         if transition.effect != Effect::Settle {
             transition.operation.acknowledge(&self.journal)?;
         }
-        if let Effect::Arm(member) = transition.effect {
-            role.armed.insert(member);
+        match transition.effect {
+            Effect::Arm(member) => {
+                role.armed.insert(member);
+            }
+            #[cfg(target_os = "linux")]
+            Effect::FiniteInputArm => {
+                let finite = role.finite_vod.as_ref().ok_or(OperationError::State)?;
+                role.armed.extend(finite.source_members.iter().copied());
+            }
+            _ => {}
         }
         match transition.effect {
             Effect::Scratch(member) => scratch::acknowledge(role, member)?,
@@ -2271,9 +2305,10 @@ fn start_named_transition(
     }
     // No fresh Arm once the original continuous create cutoff has passed. A
     // transition already started still finishes through its original owner.
-    if matches!(effect, Effect::Arm(_))
-        && continuous_window_closed(role.continuous_entry_deadline.as_ref())
-    {
+    let arms_members = matches!(effect, Effect::Arm(_));
+    #[cfg(target_os = "linux")]
+    let arms_members = arms_members || effect == Effect::FiniteInputArm;
+    if arms_members && continuous_window_closed(role.continuous_entry_deadline.as_ref()) {
         return Err(OperationError::Deadline);
     }
     let handle = role.handle.clone().ok_or(OperationError::State)?;

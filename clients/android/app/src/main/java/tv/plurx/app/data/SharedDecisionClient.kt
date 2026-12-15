@@ -161,7 +161,7 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
         val request = Request.Builder().url(auth.origin + context.path("hls/sessions"))
             .header("Authorization", "Bearer ${auth.token}").post(encoded.toRequestBody("application/json".toMediaType()))
             .apply { if (remaining != null) header("X-Plurx-Startup-Remaining-Ms", remaining.toString()) }.build()
-        val bytes = read(request, auth, transport, initialStart = true) { requireCurrent(); context.path("hls/sessions") }
+        val bytes = read(request, auth, transport, initialStart = true, typedRefusals = true) { requireCurrent(); context.path("hls/sessions") }
         coroutineContext.ensureActive(); requireCurrent()
         return strictUtf8(bytes) to retained
     }
@@ -194,7 +194,7 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
         val boundCaps = Json.decodeFromString<DecisionCapsReq>(encoded).caps
         val request = Request.Builder().url(auth.origin + context.path("decision", parameters))
             .header("Authorization", "Bearer ${auth.token}").post(encoded.toRequestBody("application/json".toMediaType())).build()
-        val bytes = read(request, auth, transport) { requireCurrent(); context.path("decision") }
+        val bytes = read(request, auth, transport, typedRefusals = true) { requireCurrent(); context.path("decision") }
         coroutineContext.ensureActive(); requireCurrent()
         val text = strictUtf8(bytes)
         val result = SharedDecision.decode(text).validated(context); requireCurrent()
@@ -230,10 +230,29 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
         private fun strictUtf8(bytes: ByteArray): String = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
         private data class HTTPResponse(val bytes: ByteArray, val status: Int)
-        private suspend fun read(request: Request, auth: Session.PlaybackAuthorization, transport: OkHttpClient, initialStart: Boolean = false, current: () -> Unit): ByteArray =
-            readResponse(request, auth, transport, initialStart, current = current).bytes
+        private const val REFUSAL_BYTES = 16_384
+        /** At most a typed body's worth is read; anything that is not a legible
+         *  `{code, message}` keeps the bare status. */
+        internal fun typedRefusal(status: Int, body: okhttp3.ResponseBody?): Exception {
+            val bare = IllegalStateException("Server returned $status")
+            if (body == null || body.contentLength() > REFUSAL_BYTES) return bare
+            val source = body.source(); source.request(REFUSAL_BYTES.toLong() + 1)
+            if (source.buffer.size > REFUSAL_BYTES) return bare
+            val text = runCatching { strictUtf8(source.buffer.readByteArray()) }.getOrNull() ?: return bare
+            val refusal = parseRefusal(status, text) ?: return bare
+            val code = refusal.code ?: return bare
+            return RefusalException(status, code.take(80), refusal.message.take(512), refusal.positionMs)
+        }
+        private suspend fun read(request: Request, auth: Session.PlaybackAuthorization, transport: OkHttpClient, initialStart: Boolean = false, typedRefusals: Boolean = false, current: () -> Unit): ByteArray =
+            readResponse(request, auth, transport, initialStart, typedRefusals = typedRefusals, current = current).bytes
         @OptIn(InternalCoroutinesApi::class)
-        private suspend fun readResponse(request: Request, auth: Session.PlaybackAuthorization, transport: OkHttpClient, initialStart: Boolean = false, statuses: Set<Int> = setOf(200), maxBytes: Int = 4_194_304, current: () -> Unit): HTTPResponse = withContext(Dispatchers.IO) {
+        /** [typedRefusals]: a shared decision or Start answers B's typed
+         *  `{code, message}` as a [RefusalException] instead of a bare status,
+         *  so the viewer reads B's sentence and the Start ladder sees the code
+         *  ([SharedStartRetry]). B writes these sentences itself; a Source's
+         *  own refusal reaches the viewer as a code only. 401 and 403 stay
+         *  status-based and never read a body. */
+        private suspend fun readResponse(request: Request, auth: Session.PlaybackAuthorization, transport: OkHttpClient, initialStart: Boolean = false, statuses: Set<Int> = setOf(200), maxBytes: Int = 4_194_304, typedRefusals: Boolean = false, current: () -> Unit): HTTPResponse = withContext(Dispatchers.IO) {
             ensureActive(); current()
             val builder = transport.newBuilder().followRedirects(false).followSslRedirects(false).cache(null)
                 .cookieJar(okhttp3.CookieJar.NO_COOKIES).authenticator(okhttp3.Authenticator.NONE)
@@ -247,7 +266,12 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
                 call.execute().use { response ->
                     current(); ensureActive()
                     require(response.request.url == request.url && response.priorResponse == null)
-                    if (response.code !in statuses) throw IllegalStateException("Server returned ${response.code}")
+                    if (response.code !in statuses) {
+                        if (typedRefusals && response.code in 400..599 && response.code != 401 && response.code != 403) {
+                            throw typedRefusal(response.code, response.body)
+                        }
+                        throw IllegalStateException("Server returned ${response.code}")
+                    }
                     val body = requireNotNull(response.body); require(body.contentLength() <= maxBytes)
                     val source = body.source(); source.request(maxBytes.toLong() + 1)
                     val bytes = source.buffer.readByteArray(source.buffer.size.coerceAtMost(maxBytes.toLong() + 1))

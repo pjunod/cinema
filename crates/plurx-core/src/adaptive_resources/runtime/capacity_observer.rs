@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::{AdmissionRefusal, NodeResourceRuntime};
 use crate::resource_limits::admission::AdmissionObservation;
 
-const REUSABLE_FOR: Duration = Duration::from_millis(250);
+const REUSABLE_FOR: Duration = crate::resource_limits::admission::MAX_SAMPLE_AGE;
 
 pub(super) struct CapacityObserver {
     cached: Option<AdmissionObservation>,

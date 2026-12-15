@@ -233,8 +233,8 @@ service path. A site-specific dedicated-account LaunchDaemon is possible, but
 no turnkey one is shipped because its media ACLs and hardware-session policy
 are operator-specific.
 
-The release image contains checksum-pinned `dovi_tool` 2.3.3 and Debian's
-exact `mkvmerge` 74.0.0 build. A bare-metal install needs both commands on
+The release image contains `dovi_tool` 2.3.3 built with plurx's patched RPU
+parser and Debian's exact `mkvmerge` 74.0.0 build. A bare-metal install needs both commands on
 `PATH`, or explicit `PLURX_DOVI_TOOL` and `PLURX_MKVMERGE` paths. Startup probes
 both. If either is missing, too old, or does not return a version, Settings →
 Maintenance names the dependency and disables only on-disk conversion; scanning
@@ -2812,6 +2812,8 @@ clients will spend a failover attempt on an address they cannot resolve. It is
 never given to an unauthenticated caller: `/api/v1/server`, which clients probe
 without a credential to identify an unknown server, does not carry it.
 
+Cluster features: [CLUSTER-FEATURE-VISIBILITY.md](cluster/CLUSTER-FEATURE-VISIBILITY.md).
+
 Inspect the media plane directly on each backend before and during a rollout:
 
 ```bash
@@ -3374,14 +3376,18 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
-- 2026-12-03: protocol 19 retains the accepted HDR10+ peak decision for
-  remote starts and recovery. If a reported-peak start conflicts across
-  the upgrade, retry with a fresh playback request ID.
-- 2026-12-01: protocol 18 carries the source audio claim and delivery for
-  muxed fMP4, including qualified TrueHD.
-- 2026-11-30: protocol 17 lets the split VOD soundtrack identity bind a
+- 2026-12-10: protocol 24 reads claim `decode_max_channels`.
+- 2026-12-09: 23 adds SessionRequest `speaker_atmos_source`.
+- 2026-12-07: 22 names a delivery's companion audio; 21 adds `route` reopens.
+- 2026-12-06: 20 — bounded planning: `bounded_planning` offers,
+  signed `whole_planner_quote`, Prepare purpose `whole_planner_create`.
+- 2026-12-03: 19 keeps the HDR10+ peak decision on remote starts
+  and recovery; a conflict retries with a new request ID.
+- 2026-12-01: 18 carries muxed fMP4 audio claim and delivery
+  for qualified TrueHD.
+- 2026-11-30: 17 lets the split VOD soundtrack identity bind a
   prepared TrueHD proof.
-- 2026-11-28: protocol 16 — rolling HLS layout, child IDs and takeover
+- 2026-11-28: 16 — rolling HLS layout, child IDs and takeover
   sequence epochs. Drain by cohort.
 - 2026-11-28: protocol 15 — sealed encoded VOD layout and projected child IDs.
   [Contract](streaming/SPLIT-HLS-RENDITION-CONTRACT.md).
@@ -3389,18 +3395,14 @@ here. Newest first:
 - 2026-11-27: protocol 13 — the `hls-split-fmp4-v1` copy offer omits its
   soundtrack so languages reuse video. [Detail](streaming/SPLIT-HLS-RENDITION-CONTRACT.md#4-the-offer-names-its-artifact-protocol-13).
 - 2026-11-22: protocol 12 — `split_audio` on the strict `SessionRequest`
-  (one shared video, soundtracks as alternates); protocol 11 refuses it, so
-  drain by cohort. [Detail](streaming/SHARED-VIDEO-MULTILINGUAL-VOD.md).
+  (one shared video, alternate soundtracks); 11 refuses it, so drain
+  by cohort. [Detail](streaming/SHARED-VIDEO-MULTILINGUAL-VOD.md).
 - 2026-11-13: protocol 11 — a server-selected F+ curve digest on the strict
-  `SessionRequest`, with protocol 10 catalog provenance; drain by cohort.
+  `SessionRequest`, with 10's catalog provenance; drain by cohort.
   [Detail](streaming/FEL-RPU-REFIT-BUILD.md).
-
-- 2026-11-13: protocol 10 — retain validated source, track and full-capability
-  catalog-query provenance in `CandidateCatalogContext` so processed commits
-  preserve Copy discovery after Encode normalization. This descriptive query
-  grants no execution authority. Follow the cohort/drain sequence above.
-  Old processed rows without provenance cannot commit; retain or reopen
-  ordinary playback instead.
+- 2026-11-13: protocol 10 — validated source, track and catalog-query
+  provenance in `CandidateCatalogContext` (no execution authority). Old
+  processed rows without it cannot commit; retain or reopen ordinary playback.
 - 2026-11-07 (recorded): protocol 9 — resolved audio claim and delivery on
   `SessionRequest`, `QualityCatalogRequest` and `RemoteStartResponse`.
 
@@ -4017,9 +4019,8 @@ full sweep walk measured it, is in `plurx_subtitle_source_store_bytes` and
 product, not only from metrics:
 
 - **Content analysis → live progress.** Every fragment-index pass has a
-  progress row: the queue worker's (`playback.vod_index_cluster_cache` on) and,
-  since #463's review, the local background loop's as well — the default on a
-  single-node install — keyed `local-index:<file>:<pipeline>` on this node. A
+  progress row: the analysis queue's worker builds every index, on one node
+  as on a cluster (the node-local pass was retired 2026-12-06). A
   row whose pass is also keeping PGS tracks says *Also keeping N PGS tracks · X
   written*, with a link that lands on the switch in Settings → Maintenance. The byte count is
   the stage's size, re-measured at most once a second (the muxer writes a track
@@ -4992,12 +4993,13 @@ renditions, subtitle caches and live playback scratch: an absent row means
 its own eligibility threshold; it never grants additional physical capacity.
 
 **Turning a kind off.** Every node, on every pre-transcode loop tick, cancels
-up to 32 queued rows of each disabled kind without claiming them. Each one is
+up to 32 queued rows of each disabled kind without claiming them. Each is
 counted in `plurx_output_preparation_drained_total{kind}` and logged
-(`output preparation disabled; cancelled queued row`) with its job id. A row a
-node claimed in the same moment goes to `cancelling` and is settled by its
-executor's heartbeat, or by store upkeep at lease expiry if that executor is
-gone. Activity shows the rows as cancelled.
+(`output preparation disabled; cancelled queued row`) with its job id. A row
+claimed meanwhile goes to `cancelling` and is settled by its executor's
+heartbeat, or by store upkeep at lease expiry. Activity shows them cancelled.
+Copies whose footprint is over `cache.max_gb` go too, as do rows on the old 2×
+cap (`plurx_output_preparation_{oversized,superseded}_copy_drained_total`).
 
 **Stop.** A running preparation publishes itself as the producer in Activity.
 Stop there cancels the job on the node that answers the request. It does not
@@ -5738,21 +5740,22 @@ this run, busy now", which is weaker and says so in the evidence.
 
 ## Logs
 
-Structured `tracing` logs are split by job. Settings → System shows the general
-2,000-line process-local ring with a level filter (`info` / `warn` / `error` /
-`debug`) and auto-refresh. Settings → Cluster has a separate ring for
-membership, Hiqlite, and Raft detail, so replication traffic cannot evict the
-playback or library line you are looking for. General events and cluster
-warnings/errors go to stdout/journald; lower-severity cluster detail stays in
-the Cluster tab. Both rings obey `PLURX_LOG` and disappear at restart.
+Settings → System shows 2,000 local lines with auto-refresh and level
+filters (info, warn, error, debug). Cluster logs membership, Hiqlite and
+Raft separately. Both rings obey `PLURX_LOG` and reset on restart.
+General events and cluster warnings/errors also go to stdout/journald.
 
-Each line is `time  level  target — message`. The general targets that matter
-most are `plurxd::scan` (library passes), `plurxd::meta` (provider matches),
-`plurxd::transcode` (encoder selection + why a hardware path was rejected), and
-`plurxd::stream` (session lifecycle). Raise verbosity for one subsystem with
-`PLURX_LOG=plurxd::transcode=debug`; use
-`PLURX_LOG=info,openraft=debug,hiqlite=debug` when the Cluster log needs Raft
-detail.
+Read `time  level  target — message`. Keep explicit targets such as
+`plurxd::job_manager`. For module filters, use `plurxd_http::state` for
+server state, `plurxd_app::job_manager` for job scheduling and
+`plurxd_base::job_lease` for leases. Base and media core modules now use
+`plurxd_base::` and `plurxd_media_core::`.
+
+For both transcode targets, use
+`PLURX_LOG=info,plurxd::transcode=debug,plurxd_media_core::transcode=debug`.
+For Raft detail use `PLURX_LOG=info,openraft=debug,hiqlite=debug`.
+
+The default `PLURX_LOG=info` needs no change.
 
 ## Health & metrics
 
@@ -6174,10 +6177,12 @@ types. A typed cycle survives the six-hour unstarted-queue cleanup; playback
 priority cannot pull it forward. `index_retry_window_expired` is terminal until
 an explicit administrator generation.
 
-**Settings → Analysis → Index analysis** (*Durable analysis queue and shared
-index cache*) is the authoritative enable switch.
-Its media-tool, durable-store, held-source, and compatibility-inventory rows are
-advisory evidence only. An unmet or unavailable row never disables the switch.
+The shared index cache is always on; analysis has one control, **Activity →
+Work → Analysis** Run, Drain or Pause (`jobs.paused.analysis` or
+`jobs.paused.all`). Paused claims nothing in the background; a waiting viewer
+is still served. The first start of this build maps the retired
+`playback.vod_index_cluster_cache` switch, or a cadence of `0`, being off to
+the analysis pause.
 
 ## Hardware transcode & recent Intel GPUs
 
@@ -6272,7 +6277,7 @@ the loading overlay a few seconds longer, then playback).
 | Master playlist returns `hls_init_invalid` or `hls_init_unsupported` | The exact published init contradicts the session's codec claim, is incomplete/malformed, or uses a valid layout plurx cannot describe | Treat the session as terminal. Inspect the producer/muxer and init publication; repeated client polling cannot change immutable invalid bytes |
 | Master playlist returns `init_inspection_unavailable` | Storage or inspection capacity prevented a trustworthy bounded read | Retry within the client startup allowance, then inspect storage and node-capacity logs. Unlike an invalid init, this response does not convict the media |
 | A transcode start returns HTTP 503 with `transcode capacity is temporarily unavailable` | The five-second foreground admission window expired before configured **live** hardware/software capacity became available, or the class cannot run in software and every hardware slot is held | Retry after the named work releases. Background ownership no longer produces this: a live start that waits out the window with only background work in the way is admitted over it (since 2026-09-28, [LIVE-TV-SLOTS-BUSY-OVER-BACKGROUND-RCA](streaming/LIVE-TV-SLOTS-BUSY-OVER-BACKGROUND-RCA.md)), so if the sentence says background encoding did not yield the start was speculative, not a viewer's |
-| `plurx_transcode_background_overrun_total{pool}` is rising | A background worker (pre-transcode producer, subtitle backfill, fragment indexing, probes) held an encoder permit through a phase that never looks at the pool, and a live start was admitted over it after the five-second window | Zero is the design. Each increment has a WARN `background work did not yield within the cooperative window; starting the viewer over it` in `plurxd::transcode` naming the pool; the worker to fix is whatever `plurxd::background_jobs` / `plurxd::state` was doing at that second. The viewer (VOD or Live TV) paid five seconds of delay, not a refusal. The take is bounded by live usage: a pool other viewers have spent is still refused with `spent by live sessions` |
+| `plurx_transcode_background_overrun_total{pool}` is rising | A background worker (pre-transcode producer, subtitle backfill, fragment indexing, probes) held an encoder permit through a phase that never looks at the pool, and a live start was admitted over it after the five-second window | Zero is the design. Each increment has a WARN `background work did not yield within the cooperative window; starting the viewer over it` in `plurxd::transcode` naming the pool; check `plurxd::background_jobs` and `plurxd_app::job_manager` at that time. The viewer (VOD or Live TV) paid five seconds of delay, not a refusal. The take is bounded by live usage: a pool other viewers have spent is still refused with `spent by live sessions` |
 | `plurx_sharing_receiver_orphan_total{outcome="stranded"}` rises, or Settings → Sharing → This node lists stranded playback routes | A shared-playback route whose receiver owner crashed (or whose retirement stalled) was taken over by this node's recovery owner but cannot be retired. The reason says why: `source_refused` or `budget_exhausted` (the Source never confirmed End), `unopenable_capsule` (this node lacks the key that sealed it), `dispatch_unknown` or `partial_binding` (no authenticatable End and no no-send proof) | The rows are kept on purpose: nothing deletes a Source obligation without a confirmed End. `GET /api/v1/sharing/status` → `receiver_recovery` lists them per node with a WARN in `plurxd::sharing` naming import and incarnation. A transient Source outage clears on a later look once the claimed lease lapses; a key or dispatch reason needs the node that holds the key, or operator review ([SHARED-LIBRARIES-IMPLEMENTATION](features/SHARED-LIBRARIES-IMPLEMENTATION.md), "B orphaned receiver crash recovery") |
 | `plurx_transcode_output_enqueue_dropped_total{reason}` is rising | A started VOD session could not hand its complete-output preparation to the output-enqueue worker: `queue_full` means the worker is behind, `worker_stopped` means it has exited (normally only at shutdown) | Each increment has an INFO `complete output preparation not handed off` in `plurxd::transcode` naming the file and reason. Nothing is lost: the title's next start offers the same deduplicated job again, so a drop delays the complete output rather than refusing anything. A steady `queue_full` rate means queue publication itself is slow; read the worker's `complete output preparation queued` / `not queued` lines for `waited_ms` and `elapsed_ms` |
 | Live TV answers `encoder_capacity` ("the tuner owner's encoder is busy") | The tuners were free but the owner's video encoder pool refused the transcode this route needs. Distinct from `tuner_capacity`, which lists what holds the tuners | `GET /api/v1/system` → `hw_slots_in_use` / `hw_slots_max` on the owner; a copy route on the same channel (a client that decodes MPEG-2 or HEVC itself) starts without this |

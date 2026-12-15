@@ -156,6 +156,7 @@ pub(super) fn load(
                     v2::SettlementDocument::NeverArmed(record) => record.operation_id,
                     v2::SettlementDocument::Physical(record) => record.operation_id,
                     v2::SettlementDocument::DirectDaemonExit(record) => record.operation_id,
+                    v2::SettlementDocument::PlanningNamespaceExit(record) => record.operation_id,
                 };
                 let recorded: Vec<u8> = connection.query_row(
                     "SELECT last_operation_id FROM obligations WHERE obligation_id=?1",
@@ -169,6 +170,9 @@ pub(super) fn load(
             if let Some(v2::SettlementDocument::DirectDaemonExit(record)) = &settlement {
                 v2::validate_direct_daemon_exit(&manifest, record)?;
                 super::direct_exit::validate_audit(connection, id, &manifest, record)?;
+            }
+            if let Some(v2::SettlementDocument::PlanningNamespaceExit(record)) = &settlement {
+                super::planning_exit::validate_audit(connection, id, &manifest, record)?;
             }
             if let Some(v2::SettlementDocument::NeverArmed(record)) = &settlement {
                 if record.owner_id != manifest.owner_id
@@ -258,21 +262,7 @@ pub(super) fn protected_paths(inventory: &ObligationInventory) -> Vec<PathBuf> {
         ObligationInventory::TypedV2 { manifest, .. } => manifest
             .members
             .iter()
-            .flat_map(|m| match m {
-                v2::MemberPlan::LegacyV1 { planned } => planned.protected_paths.as_slice(),
-                v2::MemberPlan::SourceV1 { slot, .. }
-                | v2::MemberPlan::DirectSourceV1 { slot, .. }
-                | v2::MemberPlan::FixedProbeDiscoverSourceV1 { slot, .. }
-                | v2::MemberPlan::VodOutputTaskV1 { slot, .. }
-                | v2::MemberPlan::FixedProbeTaskV1 { slot, .. }
-                | v2::MemberPlan::FixedProbeDiscoverTaskV1 { slot, .. }
-                | v2::MemberPlan::FixedPlanningEngineTaskV1 { slot, .. }
-                | v2::MemberPlan::FixedProbeMetadataV1 { slot, .. }
-                | v2::MemberPlan::ScratchAssetsV1 { slot, .. }
-                | v2::MemberPlan::ScratchAssetsV2 { slot, .. }
-                | v2::MemberPlan::ScratchAssetsV3 { slot, .. } => slot.protected_paths.as_slice(),
-                v2::MemberPlan::DirectReadDomainV1 { .. } => &[],
-            })
+            .flat_map(v2::MemberPlan::protected_paths)
             .map(PathBuf::from)
             .collect(),
     }

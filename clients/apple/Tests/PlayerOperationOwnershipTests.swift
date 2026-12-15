@@ -430,11 +430,21 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         var displayCaps = caps
         displayCaps.display = DisplayCaps(hdr: true, dolbyVision: true)
         var seeks: [Int] = []
-        var selectedAudioItems: [AVPlayerItem] = []
+        var reconciledSubtitleItems: [AVPlayerItem] = []
+        var preferredAudioPreparations = 0
         var requests = 0
         var selection = PlayerController.MediaSelectionPreparation()
-        selection.audio = { _, item in { selectedAudioItems.append(item) } }
-        selection.native = { _, _, _ in .init(hasSubtitleOptions: false, apply: { true }) }
+        // HLS startup audio belongs to the server; native subtitle selection runs on both items.
+        selection.audio = { _, _ in
+            preferredAudioPreparations += 1
+            return nil
+        }
+        selection.native = { _, _, item in
+            .init(hasSubtitleOptions: false, apply: {
+                reconciledSubtitleItems.append(item)
+                return true
+            })
+        }
         let controller = PlayerController(
             requestPlaybackDecision: { _, _, _, _ in (decision, displayCaps) },
             mediaSelectionPreparation: selection,
@@ -472,11 +482,14 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                             code: AVError.Code.noCompatibleAlternatesForExternalDisplay.rawValue)
         NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: failed,
                                         userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: error])
-        try await waitUntil("display retry applied the replacement tracks") { selectedAudioItems.count == 2 }
+        try await waitUntil("display retry applied subtitle selection to the replacement") {
+            reconciledSubtitleItems.count == 2
+        }
         XCTAssertEqual(requests, 2)
         XCTAssertEqual(seeks, [90_000, 90_000])
-        XCTAssertTrue(selectedAudioItems.first === failed)
-        XCTAssertTrue(selectedAudioItems.last === controller.player.currentItem)
+        XCTAssertTrue(reconciledSubtitleItems.first === failed)
+        XCTAssertTrue(reconciledSubtitleItems.last === controller.player.currentItem)
+        XCTAssertEqual(preferredAudioPreparations, 0)
         XCTAssertFalse(controller.player.currentItem === failed)
     }
     #endif

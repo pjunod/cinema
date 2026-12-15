@@ -617,7 +617,7 @@ mod tests {
             .await
             .expect("DV levels graft"));
         unchanged("the Dolby Vision levels", current(&store, grant).await);
-        // The title scan's publish trigger and requalification, and the FEL
+        // The title scan's publish trigger, and the FEL
         // queue and verdicts, write whole top-level records the same way.
         for (stage, sql) in [
             ("the Dolby Vision title", "UPDATE files SET probe_json=json_set(probe_json,'$.plurx_dv_title_v1',json('{\"schema\":1,\"complete\":true}'))"),

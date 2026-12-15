@@ -20,19 +20,20 @@ OPTIONAL_CARGO_IDENTITIES = frozenset(
     {
         # The explicit Metal control exists only on macOS. Its exact source
         # identity stays inventoried on Linux without inventing a GPU result.
-        "crates/plurxd/src/pipeprobe.rs::pipeprobe::tests::real_neutral_peak_gate_rejects_old_metal_units",
-        "crates/plurxd/src/http/mod.rs::http::tests::"
+        "crates/plurxd-media/src/pipeprobe.rs::pipeprobe::tests::real_neutral_peak_gate_rejects_old_metal_units",
+        # This pinned transport fixture is compiled only on Linux.
+        "crates/plurxd-http/src/http/tests.rs::http::tests::"
         "sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart",
         "crates/plurxd/tests/sharing_daemon_restart.rs::"
         "sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart",
         "crates/plurx-core/tests/store_contract.rs::hiqlite_activation_node_process",
         "crates/plurx-core/tests/store_contract.rs::hiqlite_contract_node_process",
-        "crates/plurxd/src/live_tv/videotoolbox_tests.rs::"
+        "crates/plurxd-media-core/src/live_tv/videotoolbox_tests.rs::"
         "live_tv::videotoolbox_tests::"
         "live_tv_videotoolbox_atsc1_publishes_decodable_segments",
         # Explicit owned lab acquisition exists only with this test feature on
         # Unix; default cargo --list cannot include it. No wildcard exemption.
-        "crates/plurxd/src/transcode/tests/rolling_grid_campaign.rs::"
+        "crates/plurxd-media-core/src/transcode/tests/rolling_grid_campaign.rs::"
         "transcode::tests::rolling_grid_campaign::owned_real_rolling_cell",
     }
 )
@@ -370,12 +371,15 @@ def _external_module_path(
     external_dir: pathlib.Path,
     name: str,
     attributes: tuple[_Attribute, ...],
+    *,
+    inline_parent: bool,
 ) -> pathlib.Path:
     for attribute in attributes:
         if attribute.path == ("path",):
             tokens = attribute.tokens
             if len(tokens) == 3 and tokens[1].value == "=" and tokens[2].kind == "string":
-                return source.parent / tokens[2].value
+                parent = external_dir if inline_parent else source.parent
+                return parent / tokens[2].value
             raise KnownRedError(
                 f"{source}:{attribute.line}: module #[path] must be one string"
             )
@@ -398,7 +402,12 @@ def _scan_context(
     found: list[IgnoredTest] = []
 
     def walk(
-        start: int, end: int, modules: tuple[str, ...], child_dir: pathlib.Path
+        start: int,
+        end: int,
+        modules: tuple[str, ...],
+        child_dir: pathlib.Path,
+        *,
+        inline_parent: bool = False,
     ) -> None:
         index = start
         while index < end:
@@ -465,12 +474,15 @@ def _scan_context(
                         raise KnownRedError(
                             f"{relative}:{tokens[boundary].line}: unterminated module"
                         )
-                    walk(boundary + 1, close, (*modules, name), child_dir / name)
+                    walk(
+                        boundary + 1, close, (*modules, name), child_dir / name,
+                        inline_parent=True,
+                    )
                     index = close + 1
                     continue
                 if boundary < end and tokens[boundary].value == ";":
                     child = _external_module_path(
-                        source, child_dir, name, tuple(attributes)
+                        source, child_dir, name, tuple(attributes), inline_parent=inline_parent,
                     )
                     if not child.is_file():
                         raise KnownRedError(

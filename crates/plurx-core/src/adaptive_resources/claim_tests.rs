@@ -561,6 +561,64 @@ fn contained_producers_coexist_within_known_task_headroom() {
     assert_eq!(ledger.snapshot().unwrap().held, 0);
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn contained_fixed_planning_accounts_its_roots_once_beside_a_producer() {
+    let ledger = ledger(Metric::Known(100), Metric::Known(100));
+    let incumbent =
+        reserve_contained(&ledger, demand(1, 1, 8), contained(4, 40)).expect("incumbent leaf");
+    let identity = ledger.new_family().expect("planning family");
+    let roles = [
+        FamilyRoleDemand {
+            role: FamilyRole::Video,
+            demand: WorkloadDemand {
+                resources: Metric::Known(ResourceVector {
+                    processes: 56,
+                    ..vector(1, 20)
+                }),
+                ..demand(1, 1, 20)
+            },
+            retained: None,
+        },
+        FamilyRoleDemand {
+            role: FamilyRole::Companion,
+            demand: WorkloadDemand {
+                resources: Metric::Known(ResourceVector {
+                    peak_memory_bytes: 4,
+                    ..ResourceVector::default()
+                }),
+                ..demand(1, 0, 4)
+            },
+            retained: None,
+        },
+    ];
+    let family = [FamilyDemand {
+        identity,
+        roles: &roles,
+    }];
+    let claims = [
+        MemoryClaim::UnknownProducerPeak,
+        MemoryClaim::PlanningMetadata,
+    ];
+    assert!(matches!(
+        ledger.reserve_families_claiming_contained(&family, Some(&claims), false, None),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    let planning = ContainedProducerBound::for_fixed_planning(limits(16, 56), limits(1000, 1000));
+    let owners = ledger
+        .reserve_families_claiming_contained(&family, Some(&claims), false, Some(planning))
+        .expect("the complete bounded planning group fits beside the incumbent");
+    assert_eq!(owners.len(), 2);
+    let snapshot = ledger.snapshot().expect("original charges");
+    assert_eq!(snapshot.held, 3);
+    assert_eq!(snapshot.active_bounded_producers, 2);
+    assert_eq!(snapshot.unknown_task_peak_producers, 0);
+    assert_eq!(snapshot.managed_kernel_task_peak, Metric::Known(96));
+    drop(owners);
+    drop(incumbent);
+    assert_eq!(ledger.snapshot().unwrap().held, 0);
+}
+
 #[test]
 fn summed_contained_task_ceilings_over_headroom_refuse_atomically() {
     let ledger = ledger(Metric::Known(100), Metric::Known(100));

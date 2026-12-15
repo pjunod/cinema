@@ -5,6 +5,7 @@ and compiling make_movie and the current renderer. All outputs use a new child
 directory so earlier control evidence stays intact.
 """
 import argparse
+from fractions import Fraction
 import hashlib
 import json
 import os
@@ -20,12 +21,19 @@ def control_ffmpeg(binary, *args):
                     *map(str, args)], check=True, timeout=60)
 
 
-def author_gops(root, work, ffmpeg, cases, raster='64x64'):
+def author_gops(root, work, ffmpeg, cases, raster='64x64', *, bt2020_pq=False):
+    color_tags = ('-color_primaries', 'bt2020', '-colorspace', 'bt2020nc',
+                  '-color_trc', 'smpte2084') if bt2020_pq else ()
+    encoder_params = 'pools=none:frame-threads=1:bframes=0:keyint=18:log-level=error'
+    if bt2020_pq:
+        # The EL-dropped Annex B remux infers Profile 8 compatibility
+        # from the coded base-layer SPS, independently of container tags.
+        encoder_params += ':colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc'
     for layer, color in [('bl', 'gray'), ('el', 'black')]:
         ffmpeg('-f', 'lavfi', '-i', f'color=c={color}:s={raster}:r=24',
                '-frames:v', '18', '-pix_fmt', 'yuv420p10le', '-c:v', 'libx265',
-               '-x265-params',
-               'pools=none:frame-threads=1:bframes=0:keyint=18:log-level=error',
+               '-x265-params', encoder_params,
+               *color_tags,
                work / f'{layer}.mkv')
     for case in cases:
         subprocess.run([str(root / 'make_movie'), str(work / 'bl.mkv'),
@@ -41,25 +49,52 @@ def author_valid_source(root, work, ffmpeg_binary, ffprobe, mkvmerge):
         control_ffmpeg(ffmpeg_binary, *args)
 
     # The playback fixture must offer a real Auto encode rung.
-    author_gops(root, work, ffmpeg, ['valid'], raster='640x360')
+    author_gops(root, work, ffmpeg, ['valid'], raster='640x360', bt2020_pq=True)
     # Append complete GOPs without losing the Matroska Profile 7 mapping.
     # The clip retains an exclusive boundary after the last 48-picture window.
     source = work / 'source.mkv'
+    appended = work / 'appended.mkv'
     gop = work / 'valid.mkv'
     repeats = 49
-    subprocess.run([mkvmerge, '--quiet', '-o', str(source),
+    pictures = 18 * repeats
+    subprocess.run([mkvmerge, '--quiet', '-o', str(appended),
                     str(gop), *[f'+{gop}'] * (repeats - 1)],
                    check=True, timeout=60)
+
+    # Appending individual millisecond-scale GOPs accumulates roundoff.
+    # Assign the single video track one continuous 24 fps timestamp grid
+    # while retaining the Matroska Profile 7 mapping and coded pictures.
+    timestamps = work / 'timestamp-grid.txt'
+    with timestamps.open('w', encoding='ascii') as output:
+        output.write('# timestamp format v2\n')
+        for frame in range(pictures):
+            ns = round(Fraction(frame * 1_000_000_000, 24))
+            ms, fractional_ms = divmod(ns, 1_000_000)
+            output.write(f'{ms}.{fractional_ms:06d}\n')
+    subprocess.run([mkvmerge, '--quiet', '-o', str(source),
+                    '--timestamps', f'0:{timestamps}', str(appended)],
+                   check=True, timeout=60)
+
     probe = json.loads(subprocess.check_output(
-        [ffprobe, '-v', 'error', '-select_streams', 'v:0', '-count_packets',
-         '-show_streams', '-of', 'json', source], timeout=30))
+        [ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_packets',
+         '-show_streams', '-show_entries', 'stream:packet=pts',
+         '-of', 'json', source], timeout=30))
     stream, = probe['streams']
     config = [record for record in stream.get('side_data_list', [])
               if record.get('side_data_type') == 'DOVI configuration record']
     assert len(config) == 1 and config[0]['dv_profile'] == 7, config
     assert all(config[0][flag] == 1 for flag in (
         'bl_present_flag', 'el_present_flag', 'rpu_present_flag')), config
-    assert int(stream['nb_read_packets']) == 18 * repeats, stream['nb_read_packets']
+    pts = sorted(int(packet['pts']) for packet in probe['packets'])
+    tick = Fraction(stream['time_base'])
+    assert len(pts) == len(set(pts)) == pictures, len(pts)
+    assert pts[0] == 0 and stream['avg_frame_rate'] == '24/1', stream
+    for frame, timestamp in enumerate(pts):
+        actual = timestamp * tick
+        expected = Fraction(frame, 24)
+        assert abs(actual - expected) <= tick, (frame, actual, expected)
+        if frame % 48 == 0:
+            assert actual == expected, (frame, actual, expected)
 
 
 def test_exclusive_window_metadata_boundary():

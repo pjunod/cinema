@@ -229,25 +229,17 @@ test("held-key blur commits while cancellation discards", () => {
   assert.deepEqual(cancelled.commits, []);
 });
 
-test("playback info exposes and remembers the shared playback-info levels", () => {
-  for (const mode of ["mini", "standard", "details", "debug"]) {
-    assert.match(
-      SHIPPED_MARKUP,
-      new RegExp(`data-stats-mode=["']${mode}["']`),
-      `${mode} must remain selectable in the shipped player`,
-    );
-  }
+test("playback info keeps the four stored levels and draws status by theme role", () => {
+  // The panel replaced the level picker with pages (PLAYBACK-INFO-DESIGN.md
+  // §3); the stored value keeps its four words and their meaning.
+  assert.doesNotMatch(SHIPPED_MARKUP, /data-stats-mode=/);
+  assert.match(SHIPPED_UI, /const PI_MODES=Object\.freeze\(\["mini","standard","details","debug"\]\)/);
   assert.match(SHIPPED_UI, /localStorage\.setItem\("plurx_stats_mode",mode\)/);
-  assert.match(SHIPPED_UI, /patchPlaybackInfoRows\(body,STATS_MODE,contractRows/);
-  for (const tone of ["good", "warn", "bad", "muted"]) {
-    assert.match(
-      SHIPPED_CSS,
-      new RegExp(`\\.statsov \\.stat-${tone}`),
-      `${tone} playback diagnostics must have a visible text treatment`,
-    );
+  for (const [role, variable] of [["ok", "--good"], ["warn", "--warn"], ["bad", "--bad"], ["neutral", "--muted"]]) {
+    assert.match(SHIPPED_CSS, new RegExp(`\\.pi-${role}\\{color:var\\(${variable}\\)\\}`),
+      `${role} status must take its colour from the theme`);
   }
-  assert.match(SHIPPED_UI, /function statsRunwayTone\(seconds,suspended\)/);
-  assert.match(SHIPPED_UI, /function statsRateTone\(rate,ahead,suspended,final\)/);
+  assert.doesNotMatch(SHIPPED_CSS, /\.statsov|\.stat-good/);
 });
 
 test("Activity renders explicit lease and demand-window instrumentation", () => {
@@ -258,8 +250,8 @@ test("Activity renders explicit lease and demand-window instrumentation", () => 
   const helpers = new PlaybackContextFunction(
     `${shippedSource("esc")}\n${shippedSource("clockFromSec")}\n${shippedSource("fmtBytes")}\n${shippedSource("fmtMbps")}\n` +
       `${shippedSource("activityMethodLabel")}\n${shippedSource("activityObservedVodSession")}\n${shippedSource("activityStreamState")}\n${shippedSource("activityStreamMeters")}\n` +
-      `${shippedSource("activityStreamDetails")}\n${shippedSource("activityStreamCell")}\n` +
-      "return {activityStreamState,activityStreamMeters,activityStreamDetails,activityStreamCell};",
+      `${shippedSource("activityStreamDetails")}\n` +
+      "return {activityStreamState,activityStreamMeters,activityStreamDetails};",
   )();
   const session = {
     lease_mode: "explicit",
@@ -284,42 +276,36 @@ test("Activity renders explicit lease and demand-window instrumentation", () => 
     ["Policy", "explicit demand"],
     ["Target", "18 s"],
   ]);
-  const cell = helpers.activityStreamCell({ method: "transcode", presentation: "live-recovery", session_id: "s1" }, session, new Set());
-  assert.match(cell, /<span class="stream-state bad">Behind <span class="why">· 3 s deficit<\/span><\/span>/);
-  assert.match(cell, /<span class="k">Demand window<\/span><span class="v">−3 s<span class="of">of 18 s<\/span>/);
-  assert.doesNotMatch(cell, /production deficit 3s|explicit lease 30s/);
+  // The rebuilt Activity row opens to a Delivery section titled by that state,
+  // with the Demand window drawn as a bar labelled "−3 s of 18 s"; the facts
+  // come from these helpers, never from a run-on sentence.
+  const detail = shippedSource("activityStreamDetailHtml");
+  assert.match(detail, /actSection\("Delivery",activityStreamState\(se\)/);
+  assert.match(detail, /dw=meters\.find\(m=>m\.k==="Demand window"\)/);
+  assert.match(detail, /actPbar\(dw\.bar==null\?0:dw\.bar\*100,`\$\{dw\.v\}\$\{dw\.of\?` \$\{dw\.of\}`:""\}`\)/);
+  assert.doesNotMatch(detail, /production deficit|explicit lease \d/);
 });
 
 test("playback info explicitly separates playback mode from delivery method", () => {
   const modes = new PlaybackContextFunction(
-    `${shippedSource("playbackModeName")}\n${shippedSource("playbackModeDetail")}\nreturn {playbackModeName,playbackModeDetail};`,
+    `${shippedSource("playbackModeDetail")}\nreturn {playbackModeDetail};`,
   )();
-  assert.equal(modes.playbackModeName({ vod: true }), "VOD HLS");
-  assert.equal(modes.playbackModeName({ sessionId: "live-1" }), "Live HLS");
-  assert.equal(modes.playbackModeName({}), "Progressive file");
   assert.match(modes.playbackModeDetail({ vod: true }), /fixed, seekable timeline/);
   assert.match(modes.playbackModeDetail({ sessionId: "live-1" }), /growing recovery timeline/);
   const stats = shippedSource("playbackStatsTelemetry");
   assert.match(stats, /playback_mode:playbackModeDetail/);
-  assert.match(stats, /method,playback_mode/);
+  // The method is the session kind's word, set from the same kind the badge uses.
+  assert.match(shippedSource("playbackInfoPlayerReadings"), /values\.method=playbackInfoMethod\(kind\)\.word/);
 });
 
 test("playback info keeps readiness unknown distinct from measured zero", () => {
   const telemetry = new PlaybackContextFunction(
     `${shippedSource("statsServerReady")}\n${shippedSource("statsHttpWait")}\n${shippedSource("playbackWaitCopy")}\nreturn {statsServerReady,statsHttpWait,playbackWaitCopy};`,
   )();
-  assert.deepEqual(telemetry.statsServerReady(null), {
-    value: "Unavailable",
-    state: "Unavailable",
-  });
-  assert.deepEqual(telemetry.statsServerReady({ server_ready_state: "missing" }), {
-    value: "0.0 s",
-    state: "Missing",
-  });
-  assert.deepEqual(
-    telemetry.statsServerReady({ server_ready_state: "ready", server_ready_seconds: 12.34 }),
-    { value: "12.3 s", state: "Ready" },
-  );
+  // Unknown is no reading (the row is not drawn); missing is a measured zero.
+  assert.equal(telemetry.statsServerReady(null), null);
+  assert.equal(telemetry.statsServerReady({ server_ready_state: "missing" }), "0.0 s");
+  assert.equal(telemetry.statsServerReady({ server_ready_state: "ready", server_ready_seconds: 12.34 }), "12.3 s");
   assert.deepEqual(telemetry.statsHttpWait({ http_wait_count: 0 }), {
     value: "0 active",
     note: null,
@@ -428,7 +414,7 @@ test("the health poll runs for a live media wait as well as for the panel", asyn
     const poll = new PlaybackContextFunction(
       "PLAYER", "playbackOwnsAttachedMedia", "document", "playbackWaitSurfaceLive", "api",
       "updateStats", "performance", "setInterval", "statsStreamFormat", "playerToneMapping",
-      `${shippedSource("pollSessionHealth")}\nreturn pollSessionHealth;`,
+      `const PI_PLAYER={open:false};function playbackInfoStripOn(){return false;}\n${shippedSource("pollSessionHealth")}\nreturn pollSessionHealth;`,
     )(
       player,
       () => true,
@@ -1015,23 +1001,29 @@ test("an initial VOD refusal stays visible instead of closing the player", () =>
   );
 });
 
-test("VOD diagnostics describe materialization instead of claiming a cache hit", () => {
-  const status = new PlaybackContextFunction(
-    "health",
-    `${shippedSource("vodServerState")}\nreturn vodServerState(health);`,
+test("VOD diagnostics describe the server's job in the suite's words, never a cache hit", () => {
+  const jobTable = /\nconst PI_JOB=[\s\S]*?\n\}\);/.exec(SHIPPED_UI);
+  assert.ok(jobTable, "PI_JOB is shipped");
+  const job = new PlaybackContextFunction(
+    "p", "health",
+    `${jobTable[0]}\n${shippedSource("playbackInfoJob")}\n${shippedSource("playbackInfoServerJob")}\nreturn playbackInfoServerJob(p,health)?.text??null;`,
   );
-  assert.equal(status(null), "VOD HLS · Waiting for demand");
-  assert.equal(status({ producer_state: "running" }), "VOD HLS · Materializing");
-  assert.equal(
-    status({ producer_state: "held", producer_hold: "working_set" }),
-    "VOD HLS · Holding working set",
-  );
-  assert.equal(
-    status({ producer_state: "held", producer_hold: "ahead" }),
-    "VOD HLS · Holding ahead window",
-  );
-  assert.equal(status({ producer_state: "complete" }), "VOD HLS · Complete");
-  assert.doesNotMatch(status({ producer_state: "complete" }), /cache/i);
+  const vod = { vod: true };
+  assert.equal(job(vod, null), null);
+  assert.equal(job(vod, { producer_state: "running" }), "Running");
+  assert.equal(job(vod, { producer_state: "held", producer_hold: "working_set" }), "Paused · working set full");
+  assert.equal(job(vod, { producer_state: "held", producer_hold: "ahead" }), "Paused · holding ahead of playback");
+  assert.equal(job(vod, { producer_state: "complete" }), "Completed");
+  assert.equal(job(vod, { producer_state: "failed" }), "Failed");
+  assert.equal(job(vod, { producer_state: "waiting" }), "Queued");
+  assert.doesNotMatch(job(vod, { producer_state: "complete" }), /cache/i);
+  // A viewer can stop requesting segments while the producer is idle or
+  // already finished. Only infer a stall for a known running producer.
+  assert.equal(job({}, { suspended: true, hold_reason: "time" }), "Paused · holding a time window");
+  assert.equal(job({}, { delivered_idle_ms: 25_000 }), null);
+  assert.equal(job({}, { producer_state: "running", delivered_idle_ms: 25_000 }), "Stalled");
+  assert.equal(job({}, { producer_state: "complete", delivered_idle_ms: 25_000 }), "Completed");
+  assert.equal(job({}, { final: true }), "Completed");
 });
 
 test("analysis controls are first-class settings separate from playback mode controls", () => {
@@ -1057,7 +1049,8 @@ test("analysis controls are first-class settings separate from playback mode con
   assert.match(liveRecovery, /togRow\("dvlr"/);
   assert.doesNotMatch(panel, /"pvi"/);
   assert.match(analysisPanel, /id="an-every"/);
-  assert.match(analysisPanel, /togRow\("an-enabled"/);
+  assert.doesNotMatch(analysisPanel, /an-enabled/, "Activity's pause is the only analysis control");
+  assert.doesNotMatch(analysisPanel, /\["0","Paused"\]/, "the cadence has no pause of its own");
   assert.match(panel, /id="pvws"/);
   assert.match(panel, /id="pvmb"/);
   assert.match(save, /vod_presentation:/);
@@ -1065,7 +1058,7 @@ test("analysis controls are first-class settings separate from playback mode con
   assert.match(saveLiveRecovery, /vod_live_recovery:/);
   assert.doesNotMatch(save, /vod_index_mins:/);
   assert.match(saveAnalysis, /vod_index_mins:/);
-  assert.match(saveAnalysis, /vod_index_cluster_cache:/);
+  assert.doesNotMatch(saveAnalysis, /vod_index_cluster_cache/);
   assert.match(save, /vod_materialize_budget_secs:/);
   assert.match(save, /vod_block_budget_secs:"8"/);
   assert.match(panel, /VOD HLS/);
@@ -1091,14 +1084,13 @@ test("analysis settings render the numeric retry policy returned by the API", ()
 
   const html = render(
     {
-      vod_index_cluster_cache: true,
       vod_index_mins: 15,
       analysis_max_attempts: 3,
       analysis_lease_secs: 90,
       analysis_backoff_base_secs: 7,
       analysis_backoff_max_secs: 77,
     },
-    { enabled: true },
+    { paused: false },
   );
 
   assert.match(html, /id="an-attempts"[^>]*value="3"/);
@@ -3143,7 +3135,8 @@ test("the shipped player adapter applies state precedence and preview-then-commi
     modal: { classList: makeClasses("open") },
     player: { classList: makeClasses(), contains: () => true },
     ploading: { classList: makeClasses() },
-    statsov: { classList: makeClasses(), dataset: { mode: "standard" }, querySelectorAll: () => [] },
+    statsov: { classList: makeClasses(), dataset: { mode: "standard" }, querySelectorAll: () => [], modal: "false",
+      getAttribute(name) { return name === "aria-modal" ? this.modal : null; }, contains: () => false },
     pmenu: { classList: makeClasses("on"), querySelectorAll: () => [] },
     pseek: control("pseek"),
     pbplay: control("pbplay"),
@@ -3168,6 +3161,7 @@ test("the shipped player adapter applies state precedence and preview-then-commi
     "setTimeout", "clearTimeout",
     [
       "let PLAYER_REPEAT_KEY=null; let PLAYER_REPEAT_COUNT=0; let NUDGE_T=null; const WATCH=null;",
+      shippedSource("playerPanelOutcome"),
       shippedSource("watchRouteInput"),
       "const PLAYER_SEEK_GESTURE=PlaybackPolicy.createHeldKeyCommitter({"+
         "delayMs:PlaybackPolicy.contractTiming('desktop_hotkey_coalesce_ms'),"+
@@ -3233,7 +3227,16 @@ test("the shipped player adapter applies state precedence and preview-then-commi
   assert.equal(player._seekPending, null);
   assert.equal(calls.stats, 0);
   assert.equal(calls.close, 0);
+  // `info` is focus inside the panel (contract §1): on the timeline beside a
+  // docked panel the state is the timeline's, and Back still closes the
+  // panel before it leaves the player. A sheet is modal and is `info`.
+  assert.equal(adapter.playerInputState(), "timeline");
+  adapter.handlePlayerKeydown(key("Escape"));
+  assert.equal(calls.stats, 1, "Back closes the docked panel first");
+  assert.equal(calls.close, 0, "and does not leave the player");
+  elements.statsov.modal = "true";
   assert.equal(adapter.playerInputState(), "info");
+  elements.statsov.modal = "false";
   elements.statsov.classList.remove("on");
 
   // A pointer drag is a scrub even though the keyboard set nothing.
@@ -3303,7 +3306,10 @@ test("the shipped player adapter applies state precedence and preview-then-commi
   assert.equal(adapter.playerInputState(), "transport");
   model.surface = null;
   elements.statsov.classList.add("on");
-  assert.equal(adapter.playerInputState(), "info");
+  elements.statsov.contains = (node) => node === elements.pbplay;
+  document.activeElement = elements.pbplay;
+  assert.equal(adapter.playerInputState(), "info", "focus inside the panel");
+  elements.statsov.contains = () => false;
   elements.statsov.classList.remove("on");
   elements.player.classList.add("idle");
   assert.equal(adapter.playerInputState(), "hidden");
@@ -4132,31 +4138,9 @@ asyncTest("the diagnosed-stall site stops before it raises", async () => {
   assert.deepEqual(runs[0].fault.actions, ["retry", "force_transcode", "close"]);
 });
 
-test("playback-info row builders follow the shared web field list in fixture order", () => {
-  const rows = new PlaybackContextFunction(
-    [
-      shippedBinding("const", "PLAYBACK_INFO_FIELDS"),
-      shippedBinding("const", "STATS_ROWS"),
-      shippedSource("playbackInfoRows"),
-      "return playbackInfoRows;",
-    ].join("\n"),
-  )();
-  const telemetry = Object.fromEntries(inputContract.inputs.map((input) => [input, input]));
-  for (const field of require("./playback-info-fields.json").fields) {
-    telemetry[field.id] = `value:${field.id}`;
-  }
-  telemetry.dynamic_range_mini = "HDR10";
-  for (const mode of ["mini", "standard", "details", "debug"]) {
-    const expected = require("./playback-info-fields.json").fields
-      .filter((field) => field.modes.includes(mode) && (!field.available_on || field.available_on.includes("web")))
-      .map((field) => field.label);
-    assert.deepEqual(rows(mode, telemetry).map((row) => row.label), expected);
-  }
-});
-
 function attachedOutputTelemetry(player){
   return new PlaybackContextFunction("player", "policy", `
-    const PLAYER=player, PlaybackPolicy=policy, PLAYBACK_SURFACE={surface:null}, STATS_MODE="debug";
+    const PLAYER=player, PlaybackPolicy=policy, PLAYBACK_SURFACE={surface:null};
     const performance={now:()=>10000};
     const video={videoWidth:2583,videoHeight:1080,paused:true,readyState:4};
     const document={getElementById:()=>video};
@@ -4164,10 +4148,9 @@ function attachedOutputTelemetry(player){
     const playerRangeBadge=()=>({panel:"Delivered SDR",text:"HDR10 → SDR"});
     const preparedSwitchLedger=()=>({}), bufferRunway=()=>12, clockFromSec=String;
     const playbackModeDetail=()=>"VOD HLS", buildLabel=()=>"test";
-    const vodServerState=()=>"Served from cache",vodHealthWord=()=>"Cached";
-    const decodePredictionLabel=()=>null, playbackSurfaceHistoryText=()=>null;
+    const decodePredictionLabel=()=>null, currentDecodePrediction=()=>null, playbackSurfaceHistoryText=()=>null;
     const fmtMbps=String,fmtBytes=String,fmtChannels=String,langName=String;
-    const hdrLabel=String,statsRunwayTone=()=>"good";
+    const hdrLabel=String,audioLabelMenu=String;
     ${shippedSource("statsCount")}
     ${shippedSource("statsResourceService")}
     ${shippedSource("statsServerReady")}
@@ -4175,12 +4158,13 @@ function attachedOutputTelemetry(player){
     ${shippedSource("statsToneMapPeak")}
     ${shippedSourceIfPresent("statsStreamFormat")}
     ${shippedSource("statsRefitCurves")}
+    ${shippedSource("statsDeviceAudio")}
     ${shippedSource("playbackStatsTelemetry")}
     return playbackStatsTelemetry();
   `)(player,policy);
 }
 
-test("attached cached output reports its frozen frame and Metal renderer", () => {
+test("attached cached output reports its Metal renderer; the Sent column is the server's description only", () => {
   const player={fileId:15,sessionId:"attached-a",vod:true,method:"transcode",autoHeight:1080,
     source:{width:3840,height:2160,video_codec:"hevc",hdr:"hdr10"},
     health:{id:"attached-a",encoder:"vod",producer_state:"complete",admitted:true,
@@ -4188,13 +4172,14 @@ test("attached cached output reports its frozen frame and Metal renderer", () =>
         video_codec:"h264",width:1920,height:1080,encoder:"h264_videotoolbox",
         pipeline:"vt_tonemap_metal",pipeline_label:"GPU tone-map (Metal)",dynamic_range:"sdr"}}};
   const observed=attachedOutputTelemetry(player);
-  assert.equal(observed.stream_frame,"1920×1080");
-  assert.equal(observed.stream_frame_note,"Frozen rendition plan");
   assert.equal(observed.decode_resolution,"2583×1080");
   assert.equal(observed.source_resolution,"3840×2160");
-  assert.equal(observed.stream_format,"H264");
   assert.equal(observed.encoder,"h264_videotoolbox");
   assert.match(observed.encoder_note,/GPU tone-map \(Metal\)/);
+  // The sent frame and format are drawn from sent_stream (API §9.7), never
+  // from these readings (PLAYBACK-INFO-DESIGN.md task H).
+  assert.equal(observed.stream_frame,undefined);
+  assert.equal(observed.stream_format,undefined);
 });
 
 test("resource service stats require fresh known media speed and preserve legacy producer rows", () => {
@@ -4232,41 +4217,82 @@ test("resource service stats require fresh known media speed and preserve legacy
 });
 
 
+test("playback info rows read the field names the server sends", () => {
+  // SourceSummary sends `video_profile`; a rolling session's status sends
+  // `idle_seconds` and `playlist_shape`. No playback response sends a filename.
+  const player={fileId:15,sessionId:"names-a",method:"transcode",
+    source:{video_codec:"hevc",video_profile:"Main 10",bit_depth:10,hdr:"hdr10",filename:"never-sent.mkv"},
+    health:{id:"names-a",idle_seconds:3,last_request:"segment",playlist_shape:"sliding"}};
+  const observed=attachedOutputTelemetry(player);
+  assert.equal(observed.source_video,"HEVC · Main 10 · 10-bit · hdr10");
+  assert.equal(observed.request_idle,"3.0 s");
+  assert.equal(observed.playlist,"sliding");
+  assert.equal(observed.last_request,"segment");
+  assert.equal(observed.source_file,undefined);
+  player.health.idle_seconds=0;
+  assert.equal(attachedOutputTelemetry(player).request_idle,"0.0 s","a measured zero is drawn");
+  player.health={id:"names-a"};
+  const bare=attachedOutputTelemetry(player);
+  assert.equal(bare.request_idle,null);
+  assert.equal(bare.playlist,null);
+});
+
+test("encode speed draws the active production measurement of an ordinary transcode", () => {
+  // Thousandths of realtime, sampled `active_encode_age_ms` before the response.
+  // The harness clock reads 10000 ms.
+  const player={fileId:15,sessionId:"speed-a",vod:true,method:"transcode",healthObservedAt:9000,
+    health:{id:"speed-a",active_encode_milli_realtime:2350,active_encode_age_ms:400}};
+  assert.equal(attachedOutputTelemetry(player).encode_speed,"2.35×");
+  player.health.active_encode_milli_realtime=800;
+  player.health.recent_speed=3;
+  assert.equal(attachedOutputTelemetry(player).encode_speed,"0.80×");
+  player.health.active_encode_age_ms=14500;
+  delete player.health.recent_speed;
+  assert.equal(attachedOutputTelemetry(player).encode_speed,null,
+    "a held sample ages out on the server's 15 s bound");
+  player.health={id:"speed-a",active_encode_milli_realtime:null,active_encode_age_ms:null};
+  assert.equal(attachedOutputTelemetry(player).encode_speed,null,"a shared status spells absence as null");
+  player.health={id:"speed-a",recent_speed:1.5,speed:4};
+  assert.equal(attachedOutputTelemetry(player).encode_speed,"1.50×");
+  player.health={id:"speed-a",speed:4};
+  assert.equal(attachedOutputTelemetry(player).encode_speed,"4.00× (avg)");
+});
+
 test("output facts follow attached success, refusal, reopen and stop", () => {
   const metal={rendition_id:"metal-a",video_action:"encode",dimensions_basis:"recipe",video_codec:"h264",width:1920,height:1080,encoder:"h264_videotoolbox",pipeline_label:"GPU tone-map (Metal)",dynamic_range:"sdr"};
   const p={fileId:15,sessionId:"a",vod:true,method:"transcode",source:{width:3840,height:2160},health:{id:"a",stream_format:metal}};
-  p.directedChange={candidate:{health:{id:"prepared-b",stream_format:{...metal,width:1280,height:720}}}};
-  assert.equal(attachedOutputTelemetry(p).stream_frame,"1920×1080","preparation keeps incumbent facts");
+  p.directedChange={candidate:{health:{id:"prepared-b",stream_format:{...metal,pipeline_label:"CPU tone-map"}}}};
+  assert.match(attachedOutputTelemetry(p).encoder_note,/Metal/,"preparation keeps incumbent facts");
   p.directedChange=null;
-  assert.equal(attachedOutputTelemetry(p).stream_frame,"1920×1080","refusal keeps incumbent facts");
+  assert.match(attachedOutputTelemetry(p).encoder_note,/Metal/,"refusal keeps incumbent facts");
   p.sessionId="b";
-  assert.equal(attachedOutputTelemetry(p).stream_frame,"Unavailable","late predecessor status cannot label committed successor");
+  assert.equal(attachedOutputTelemetry(p).encoder_note,null,"late predecessor status cannot label committed successor");
   p.health={id:"b",stream_format:{...metal,rendition_id:"cpu-b",width:1280,height:720,encoder:"libx264",pipeline_label:"CPU tone-map"}};
-  assert.equal(attachedOutputTelemetry(p).stream_frame,"1280×720");
   assert.match(attachedOutputTelemetry(p).encoder_note,/CPU tone-map/);
   p.sessionId="reopened-c";
-  assert.equal(attachedOutputTelemetry(p).stream_frame,"Unavailable","reopen starts with unknown output");
+  assert.equal(attachedOutputTelemetry(p).encoder_note,null,"reopen starts with unknown output");
   p.sessionId=null;
-  assert.equal(attachedOutputTelemetry(p).stream_frame,"Unavailable","stop cannot retain prior output facts");
-  assert.equal(attachedOutputTelemetry(p).encoder_note,null);
+  assert.equal(attachedOutputTelemetry(p).encoder_note,null,"stop cannot retain prior output facts");
 });
 
 test("output dimensions require a compatible declared basis and never borrow source or player size", () => {
+  const format=new PlaybackContextFunction("p",`${shippedSource("statsStreamFormat")}\nreturn statsStreamFormat(p);`);
   const descriptor={video_action:"encode",dimensions_basis:"recipe",video_codec:"h264",height:1080};
   const p={fileId:15,sessionId:"a",vod:true,method:"transcode",source:{width:3840,height:2160},health:{id:"a",stream_format:descriptor}};
-  assert.equal(attachedOutputTelemetry(p).stream_frame,"Height 1080");
+  assert.deepEqual([format(p).width,format(p).height],[null,1080]);
   for(const bad of [{...descriptor,dimensions_basis:"source_copy",width:3840},
     {...descriptor,dimensions_basis:"unknown",width:3840},
     {...descriptor,video_action:null,width:3840},
     {...descriptor,width:NaN,height:-1},null,[]]){
     p.health.stream_format=bad;
-    assert.equal(attachedOutputTelemetry(p).stream_frame,"Unavailable");
+    const read=format(p);
+    assert.ok(!read||(read.width==null&&read.height==null));
   }
   p.health.stream_format={video_action:"copy",dimensions_basis:"source_copy",video_codec:"hevc",width:704,height:480};
-  assert.equal(attachedOutputTelemetry(p).method,"Remux");
-  assert.equal(attachedOutputTelemetry(p).stream_frame,"704×480");
+  assert.equal(format(p).action,"copy");
+  assert.deepEqual([format(p).width,format(p).height],[704,480]);
   delete p.health.stream_format;
-  assert.equal(attachedOutputTelemetry(p).stream_frame,"Unavailable","older servers remain compatible");
+  assert.equal(format(p),null,"older servers remain compatible");
 });
 
 test("range badges use the attached frozen output without asserting display output", () => {
@@ -4315,31 +4341,6 @@ test("playback info labels tone-map peak provenance without calling policy sourc
     "Tone-map peak 1,000 nits · policy default",
   );
   assert.equal(summarize({tone_map_peak_nits: 1000}), null);
-});
-
-// A section in the shared field list that no column renders is a row nobody
-// can read: the SURFACE section is the ledger half of the surface contract's
-// attributability (§5), and it had to be added to a hand-written column list
-// to appear at all.
-test("every available diagnostic field is rendered in a named disclosure", () => {
-  const render = new PlaybackContextFunction(`${shippedSource("esc")}\n${shippedSource("playbackInfoHelp")}\n${shippedSource("playbackInfoMarkup")}\nreturn playbackInfoMarkup;`)();
-  const fields = require("./playback-info-fields.json").fields;
-  const rows = fields.map(field => ({...field, value: "observed", note: "sample"}));
-  const markup = render("debug", rows, "", "");
-  for (const field of fields) {
-    assert.equal(markup.split(`data-stats-id="${field.id}"`).length - 1, 1, `${field.id} must appear exactly once`);
-  }
-  assert.match(markup, /<summary>Picture &amp; sound<\/summary>/);
-  assert.match(markup, /<summary>Session &amp; history<\/summary>/);
-});
-
-test("missing stream frame stays explicit beside source and player facts", () => {
-  const render = new PlaybackContextFunction(`${shippedSource("esc")}\n${shippedSource("playbackInfoOverview")}\nreturn playbackInfoOverview;`)();
-  const markup = render({decode_resolution: "Unavailable", source_resolution: "3840×2160", stream_frame: "Unavailable", player_state: "Playing", method: "Transcode · cached"});
-  assert.match(markup, /pi-picture[^]*?Source frame[^]*?<strong>3840×2160<\/strong>/);
-  assert.match(markup, /Stream frame[^]*?<strong>Unavailable<\/strong>/);
-  assert.match(markup, /Player display size[^]*?<strong>Unavailable<\/strong>/);
-  assert.match(markup, /Buffered on this device/);
 });
 
 test("decode rescue uses lost frames over a long window, not pipeline latency", () => {
@@ -5374,7 +5375,7 @@ function carryHarness(player) {
     "releaseSession",
     "stopPlayerTimers",
     "clearInterval",
-    "STATS_TIMER",
+    "playbackInfoClose",
     "teardownHls",
     "resetPlaybackSurface",
     "location",
@@ -5405,6 +5406,7 @@ function carryHarness(player) {
       shippedSource("rememberPlaybackTransportIntent"),
       shippedSource("finishPlaybackSeekTelemetry"),
       "let WATCH=null,WATCH_CLOSE_PROMISE=null,WATCH_GENERATION=0; function watchDetach(){return null;}",
+      "const PI_PLAYER={};",
       shippedSource("closePlayer"),
       shippedSource("beginPlaybackPreparation"),"function play(){}",
       shippedSource("retirePlaybackPredecessor"),
@@ -5420,7 +5422,7 @@ function carryHarness(player) {
     () => {},
     () => {},
     () => {},
-    null,
+    () => {},
     () => {},
     () => {},
     // Not an item route: the deferred re-render is a different concern, and the
@@ -7486,20 +7488,28 @@ test("watch delivery follows attachment rather than catalogue status",()=>{
 });
 
 
-test("peer VOD Activity cell preserves measured control and producer facts",()=>{
-  const cell=new PlaybackContextFunction("clockFromSec","fmtBytes","fmtMbps","esc",[
+test("peer VOD Activity row preserves measured control and producer facts",()=>{
+  // The rebuilt Now row derives a peer VOD stream's session from its
+  // vod_observation (activityObservedVodSession) and paints its state, its
+  // meters and the Technical details rows from these helpers.
+  const helpers=new PlaybackContextFunction("clockFromSec","fmtBytes","fmtMbps","esc",[
     shippedSource("activityObservedVodSession"),shippedSource("activityMethodLabel"),
     shippedSource("activityStreamState"),shippedSource("activityStreamMeters"),
-    shippedSource("activityStreamDetails"),shippedSource("activityStreamCell"),
-    "return activityStreamCell;"
+    shippedSource("activityStreamDetails"),
+    "return {activityObservedVodSession,activityStreamState,activityStreamMeters,activityStreamDetails};"
   ].join("\n"))(s=>`${s} s`,n=>`${n} B`,n=>`${n} bps`,String);
-  const html=cell({session_id:"peer-vod",presentation:"vod",method:"hls-copy",
+  const de={session_id:"peer-vod",presentation:"vod",method:"hls-copy",
     delivered_bytes:0,delivered_bps:0,vod_observation:{control_demand:"hold",render_state:"rendering",
-      position_ms:12000,client_runway_ms:3000,control_age_ms:2000,producer_state:"held",producer_hold:"ahead"}},null,new Set());
+      position_ms:12000,client_runway_ms:3000,control_age_ms:2000,producer_state:"held",producer_hold:"ahead"}};
+  const se=helpers.activityObservedVodSession({presentation:"vod",vod_observation:de.vod_observation});
+  const state=helpers.activityStreamState(se);
+  const shown=[state&&state.label,state&&state.why,
+    ...helpers.activityStreamMeters(de,se).flatMap(m=>[m.k,m.v,m.of]),
+    ...helpers.activityStreamDetails(se).flat()].filter(Boolean).join("\n");
   for(const fact of ["Paused","Position","12 s","Client runway","3 s","Demand","hold","Render state","rendering","Producer","held","ahead","2 s ago","0 B"]){
-    assert.ok(html.includes(fact),`peer VOD cell omits ${fact}`);
+    assert.ok(shown.includes(fact),`peer VOD row omits ${fact}`);
   }
-  assert.ok(!html.includes("Live scratch"));
+  assert.ok(!shown.includes("Live scratch"));
 });
 
 test("the browser claims its output's channels for the codecs it decodes, never passthrough", () => {
@@ -7531,6 +7541,12 @@ test("the browser claims its output's channels for the codecs it decodes, never 
     assert.equal(sink.max_channels, 6);
     assert.equal(sink.passthrough, false);
     assert.deepEqual(sink.sample_rates_hz, [44100, 48000]);
+    assert.deepEqual(
+      sink.evidence,
+      { decode: true, offload: false, passthrough: false, objects: false },
+      "a browser decodes what it lists and never offloads, passes through or renders objects",
+    );
+    assert.equal(sink.passthrough, sink.evidence.passthrough, "legacy passthrough agrees with evidence");
   }
   assert.equal(surround.browserAudioSinks("aac", 1)[0].max_channels, 2);
   assert.equal(surround.browserAudioSinks("aac", 32)[0].max_channels, 8);
@@ -7543,8 +7559,153 @@ test("the browser claims its output's channels for the codecs it decodes, never 
   )({ build: "test" }, { userAgent: "test" });
   const claimed = capsDocument({ vcodec: "h264", acodec: "aac", container: "mp4", audioSinks: sinks }, {});
   assert.deepEqual(claimed.audio_sinks, sinks);
+  assert.equal(claimed.audio_sink_version, 2, "evidence rides only under the versioned claim");
   const legacy = capsDocument({ vcodec: "h264", acodec: "aac", container: "mp4", audioSinks: [] }, {});
   assert.equal("audio_sinks" in legacy, false, "an empty claim stays the legacy contract");
+  assert.equal("audio_sink_version" in legacy, false, "no claim, no version");
+  const unknown = helpers({}).browserAudioSinks("aac,ac3", helpers({}).browserOutputChannels());
+  assert.deepEqual(unknown.map((sink) => sink.max_channels), [2, 2], "unknown output stays stereo");
+});
+
+test("an audio route change reopens only a server session whose canonical claim changed", () => {
+  const sink = (codec, channels, extra = {}) => ({
+    codec, max_channels: channels, passthrough: false, sample_rates_hz: [44100, 48000],
+    evidence: { decode: true, offload: false, passthrough: false, objects: false }, ...extra,
+  });
+  const stereo = [sink("aac", 2), sink("eac3", 2)];
+  const surround = [sink("aac", 6), sink("eac3", 6)];
+  assert.equal(policy.audioRouteChanged(stereo, stereo.map((s) => ({ ...s }))), false);
+  assert.equal(
+    policy.audioRouteChanged(stereo, [sink("eac3", 2, { sample_rates_hz: [48000, 44100, 48000] }), sink("AAC", 2)]),
+    false,
+    "order, case and duplicate rates are not a route change",
+  );
+  assert.equal(policy.audioRouteChanged(stereo, surround), true, "a channel change is");
+  assert.equal(policy.audioRouteChanged(null, []), false, "absent and empty are the same claim");
+  assert.equal(
+    policy.audioRouteChanged(stereo, [sink("aac", 2), sink("eac3", 2, { evidence: undefined })]),
+    true,
+    "evidence is part of the claim",
+  );
+
+  const session = { sessionId: "s1", method: "transcode", installedSinks: stereo };
+  assert.equal(policy.audioRouteReopenAction({ ...session, currentSinks: stereo }).action, "none",
+    "the same claim reopens nothing");
+  const reopen = policy.audioRouteReopenAction({ ...session, currentSinks: surround });
+  assert.equal(reopen.action, "reopen");
+  assert.equal(reopen.key, `s1|${policy.audioSinkClaimKey(surround)}`);
+  assert.equal(
+    policy.audioRouteReopenAction({ ...session, method: "remux", copyHls: true, currentSinks: surround }).action,
+    "reopen", "a copy-video HLS session renegotiates too",
+  );
+  for (const [label, facts] of [
+    ["direct play", { method: "direct_play" }],
+    ["progressive remux", { method: "remux", copyHls: false }],
+    ["no session", { sessionId: null }],
+    ["a route reopen in flight", { inFlight: true }],
+    ["the same refused attempt", { refused: reopen.key }],
+  ]) {
+    assert.equal(
+      policy.audioRouteReopenAction({ ...session, ...facts, currentSinks: surround }).action,
+      "none", `${label} does not reopen`,
+    );
+  }
+  assert.equal(
+    policy.audioRouteReopenAction({ ...session, sessionId: "s2", refused: reopen.key, currentSinks: surround }).action,
+    "reopen", "a refusal binds only its own session",
+  );
+  assert.equal(
+    policy.audioRouteReopenAction({ ...session, pendingOpen: true, sessionId: null, currentSinks: surround }).action,
+    "restart_open", "an open without a session asks its decision again",
+  );
+  assert.equal(
+    policy.audioRouteReopenAction({ ...session, pendingOpen: true, method: "direct_play", currentSinks: surround }).action,
+    "none",
+  );
+});
+
+test("a route reopen sends the typed reason only with a session to replace on a server session", () => {
+  const options = { start: 42, audio: 1 };
+  assert.deepEqual(
+    policy.routeReopenSessionOptions({ options, sessionId: "s1", method: "transcode" }),
+    { start: 42, audio: 1, previous_session_id: "s1", reopen_reason: "route" },
+  );
+  assert.deepEqual(options, { start: 42, audio: 1 }, "input stays immutable");
+  assert.deepEqual(
+    policy.routeReopenSessionOptions({ options, sessionId: "s1", method: "remux", copyHls: true }),
+    { start: 42, audio: 1, previous_session_id: "s1", reopen_reason: "route" },
+  );
+  for (const facts of [
+    { sessionId: null, method: "transcode" },
+    { sessionId: "s1", method: "direct_play" },
+    { sessionId: "s1", method: "remux", copyHls: false },
+  ]) {
+    assert.deepEqual(policy.routeReopenSessionOptions({ options, ...facts }), options);
+  }
+  assert.match(
+    shippedSource("executePlaybackMediaChange"),
+    /routeReopenSessionOptions\([\s\S]*?startCopyHls\([^;]*routeOpts\)/,
+    "both server-session routes carry the route reopen options",
+  );
+});
+
+asyncTest("a quiet devicechange reopens the running session once with the new claim", async () => {
+  const build = new Function("PlaybackPolicy", "PLAY_CAPS", "state", [
+    "let PLAYER=null; const timers=[];",
+    "function setTimeout(fn){timers.push(fn);return timers.length;} function clearTimeout(id){timers[id-1]=null;}",
+    "const PLAY_OPEN_GATE={current:()=>true};",
+    "function browserOutputChannelsCached(){return state.channels;}",
+    shippedSource("browserAudioSinks"),
+    "function restartPendingPlaybackOpen(p,reason){state.restarts.push(reason);return true;}",
+    "async function requestPlaybackMediaChange(p,change){state.changes.push({change,caps:p.capsSnapshot});",
+    "  if(state.refuse) return false; p.sessionId='s'+(state.changes.length+1); return true;}",
+    "const AUDIO_ROUTE_QUIET_MS=1000; let AUDIO_ROUTE_TIMER=null;",
+    shippedSource("scheduleAudioRouteCheck"),
+    shippedSource("checkAudioRoute"),
+    "return {setPlayer:p=>{PLAYER=p;},scheduleAudioRouteCheck,checkAudioRoute,timers};",
+  ].join("\n"));
+  const state = { channels: 2, changes: [], restarts: [], refuse: false };
+  const h = build(policy, { acodec: "aac,eac3" }, state);
+  // The session was opened under the stereo claim.
+  const stereo = new Function(
+    `${shippedSource("browserAudioSinks")}\nreturn browserAudioSinks("aac,eac3", 2);`)();
+  const p = { sessionId: "s1", method: "transcode", copyHls: false,
+    capsSnapshot: { display: { hdr: true }, audio_sinks: stereo, audio_sink_version: 2 } };
+  h.setPlayer(p);
+
+  // A burst is one decision, and a claim that did not change reopens nothing.
+  h.scheduleAudioRouteCheck(); h.scheduleAudioRouteCheck(); h.scheduleAudioRouteCheck();
+  assert.equal(h.timers.filter(Boolean).length, 1, "a burst arms one quiet timer");
+  h.timers.filter(Boolean)[0](); await Promise.resolve();
+  assert.equal(state.changes.length, 0, "the same claim does not reopen");
+
+  state.channels = 6;
+  assert.equal(await h.checkAudioRoute(p), true);
+  assert.equal(state.changes.length, 1, "one reopen, then the claims agree");
+  const { change, caps } = state.changes[0];
+  assert.deepEqual(
+    { routeReopen: change.routeReopen, previousSessionId: change.previousSessionId, method: change.method },
+    { routeReopen: true, previousSessionId: "s1", method: "transcode" },
+  );
+  assert.deepEqual(caps.audio_sinks.map((sink) => sink.max_channels), [6, 6], "the successor carries the new claim");
+  assert.equal(caps.audio_sink_version, 2);
+  assert.deepEqual(caps.display, { hdr: true }, "only the audio claim is replaced");
+  assert.equal(await h.checkAudioRoute(p), false, "the installed claim now matches");
+
+  // A refusal restores the incumbent's claim and is not retried in a loop.
+  state.refuse = true; state.channels = 2;
+  const installed = p.capsSnapshot;
+  assert.equal(await h.checkAudioRoute(p), false);
+  assert.equal(state.changes.length, 2, "one refused attempt, no hot loop");
+  assert.equal(p.capsSnapshot, installed, "the incumbent keeps the claim it was opened with");
+  assert.equal(await h.checkAudioRoute(p), false);
+  assert.equal(state.changes.length, 2, "the same refused attempt is not repeated");
+
+  // Direct play has no session to renegotiate.
+  const direct = { sessionId: null, method: "direct_play", capsSnapshot: installed };
+  h.setPlayer(direct);
+  assert.equal(await h.checkAudioRoute(direct), false);
+  assert.equal(state.changes.length, 2);
 });
 
 test("fenced retirement followed by native error 3 reopens once without codec blame", () => {
@@ -7618,4 +7779,14 @@ test('initial multi-audio selection binds audio even when the chosen ordinal is 
  assert.equal(policy.initialRoute({method:'transcode',selectedAudioIndex:0,audioTrackCount:2}),'transcode_hls');
  const choose=shippedSource('choosePlayRoute');assert.match(choose,/initialRoute==='direct'&&\(decision\.audio\?\.length\|\|0\)<=1/,'shared raw bytes need an unambiguous single audio stream');
  const supplied=shippedSource('playbackInitialRoute');assert.match(supplied,/audioTrackCount:decision\.audio\?\.length\|\|1/);
+});
+
+test("output channels are the browser's count, and delivered audio is the server's description", () => {
+  // The sent track is drawn from sent_stream.audio (API §9.7) by the page
+  // model; the older delivered_audio reader is gone with the old panel.
+  assert.doesNotMatch(SHIPPED_UI, /function statsDeliveredAudio\(/);
+  const device=new PlaybackContextFunction(`const browserOutputChannelsCached=()=>6;\n${shippedSource("statsDeviceAudio")}\nreturn statsDeviceAudio;`)();
+  assert.equal(device(),"6");
+  const none=new PlaybackContextFunction(`const browserOutputChannelsCached=()=>null;\n${shippedSource("statsDeviceAudio")}\nreturn statsDeviceAudio;`)();
+  assert.equal(none(),null);
 });

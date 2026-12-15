@@ -525,20 +525,19 @@ impl JoinedProbeFixture {
         worker: std::thread::JoinHandle<std::io::Result<()>>,
         source_failure: DecodeFactError,
     ) -> Self {
-        Self(ProbeExecutionSupervisor {
-            descriptors: None,
-            retirement: Some(retirement),
-            linux: Some(LinuxProbeExecSupervisor {
-                child_sender: None,
-                receiver: None,
-                child_sender_fd: -1,
-                stop,
-                worker: Some(worker),
-                read_cancel,
-                source_failure: Arc::new(std::sync::Mutex::new(Some(source_failure))),
-                test_counter: None,
-            }),
-        })
+        let mut supervisor = ProbeExecutionSupervisor::linux(LinuxProbeExecSupervisor {
+            child_sender: None,
+            receiver: None,
+            child_sender_fd: -1,
+            stop,
+            worker: Some(worker),
+            source_spawn_refused: false,
+            read_cancel,
+            source_failure: Arc::new(std::sync::Mutex::new(Some(source_failure))),
+            test_counter: None,
+        });
+        supervisor.retirement = Some(retirement);
+        Self(supervisor)
     }
 
     pub fn finish_joined(&mut self) -> Result<(), DecodeFactError> {

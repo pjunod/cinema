@@ -14,6 +14,10 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 walkdir = "2"
 
+[patch.crates-io]
+# This standalone workspace needs the same RPU wire helpers as plurx-core.
+dolby_vision = { path = "../../vendor/dolby_vision" }
+
 # This is a validation-only workspace. Debug symbols multiply every worker's
 # retained target directory without improving the semantic cluster proof.
 [profile.dev]

@@ -372,7 +372,7 @@ class MediaRuntimeTests(unittest.TestCase):
 
     def test_bundle_builder_and_plurxd_digest_the_same_renderer_inputs(self):
         inputs = bundle_manifest().INPUTS
-        runtime = (ROOT / "crates/plurxd/src/dv_tools.rs").read_text()
+        runtime = (ROOT / "crates/plurxd-media-core/src/dv_tools.rs").read_text()
         body = runtime.split("fn renderer_source_identity()", 1)[1].split("\n}\n", 1)[0]
         names = re.findall(r'\(\s*"([^"]+)",\s*include_bytes!\("\.\./\.\./\.\./tools/dv_processing/([^"]+)"\),?\s*\)', body)
         self.assertEqual([name for name, _ in names], sorted(inputs))
@@ -422,8 +422,18 @@ class MediaRuntimeTests(unittest.TestCase):
             (root / "tools/dv_processing/second.patch").write_text("another patch")
             added = media_runtime.dv_dependency_inputs(root)
             self.assertNotEqual(before, added)
-            (root / "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock").write_text("moved pin")
-            self.assertNotEqual(added, media_runtime.dv_dependency_inputs(root))
+            (root / "tools/dv_processing/dovi_tool.Cargo.lock").write_text("moved pin")
+            moved = media_runtime.dv_dependency_inputs(root)
+            self.assertNotEqual(added, moved)
+            # Every file of a vendored parser crate counts, nested ones included,
+            # but Markdown, which is documentation.
+            nested = root / "vendor/dolby_vision/src/rpu/extension_metadata/mod.rs"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("patched")
+            patched = media_runtime.dv_dependency_inputs(root)
+            self.assertNotEqual(moved, patched)
+            (root / "vendor/dolby_vision/PLURX-PATCH.md").write_text("notes")
+            self.assertEqual(patched, media_runtime.dv_dependency_inputs(root))
             (root / "tools/dv_processing/build-requirements.txt").unlink()
             with self.assertRaisesRegex(ValueError, "is missing"):
                 media_runtime.dv_dependency_inputs(root)

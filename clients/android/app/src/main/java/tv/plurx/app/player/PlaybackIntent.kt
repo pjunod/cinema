@@ -333,9 +333,10 @@ class PlaybackIntent(
     @Synchronized
     fun generation(): Long = nextSequence
 
-    /** Stream changes inherit an optimistic seek until that target presents. */
+    /** Stream changes inherit a pending seek or initial destination until output presents. */
     @Synchronized
-    fun positionForPlaybackIntent(observedMs: Long): Long = pendingSeek?.targetMs ?: observedMs
+    fun positionForPlaybackIntent(observedMs: Long, openingDestinationMs: Long? = null): Long =
+        pendingSeek?.targetMs ?: openingDestinationMs ?: observedMs
 
     /** An in-place track change cannot acknowledge a seek it inherited. */
     @Synchronized

@@ -3,11 +3,9 @@
 Companion to [DEVELOPMENT_PIPELINE.md](../DEVELOPMENT_PIPELINE.md) (how changes
 reach main) and [RUNNER-DISK.md](RUNNER-DISK.md) (builder storage limits).
 
-**Status:** built; the runtime pin is the `runtime-assets` base in
-`Dockerfile`. The DV helper bundle moved back to the application build on
-2026-11-11; its dependency image is the `dv-processing-dependencies` pin
-beside it. Both were republished as the audited amd64 release base and
-pinned on 2026-11-27.
+**Status:** built. Cinema pins the published Jellyfin FFmpeg 8.1.3-2 runtime in the
+`runtime-assets` stage of `Dockerfile`. The application builds the DV helper
+bundle against the separate `dv-processing-dependencies` image from December 4.
 
 ## Application builds consume the committed digest
 
@@ -22,15 +20,21 @@ crates; it does not contact the Debian snapshot service.
 `Dockerfile.media-runtime` owns the Debian snapshot, FFmpeg and driver packages,
 static probe, VMAF scorer, subtitle recognizer, the service account, and the
 DV helper *dependencies*: FFmpeg, libplacebo and libdovi built from pinned
-sources, published with the compiler and headers the helpers need. Changing
-application source never rebuilds these dependencies. Changes to those inputs
-take effect only after publishing and committing a new pin.
+sources, published with the compiler and headers the helpers need. It also
+builds the runtime's `dovi_tool` from the same patched parser source as
+libdovi (`dovi-tool-build`), never an upstream release binary, and records
+its parser sources beside it (`tools/dv_processing/dovi-tool-inputs.sh`,
+`/usr/share/doc/dovi_tool/build-inputs.sha256`). Changing application source
+never rebuilds these dependencies. Changes to those inputs take effect only
+after publishing and committing a new pin; the application image refuses a
+runtime whose dovi_tool was built from another parser, so a change to the
+vendored parser crates needs both images republished.
 
 ## The application owns the DV helper bundle
 
 The bundle at `/usr/lib/plurx/dv-processing` is application source.
 `plurxd` compiles the identity of `tools/dv_processing` into itself
-(`renderer_source_identity` in `crates/plurxd/src/dv_runtime.rs`) and refuses a
+(`renderer_source_identity` in `crates/plurxd-media-core/src/dv_runtime.rs`) and refuses a
 bundle whose `build-identity.json` names any other sources, so a bundle and the
 daemon that loads it must come from one tree. The `dv-processing-helpers` stage
 of `Dockerfile` therefore compiles the bundle from the build context against
@@ -47,9 +51,11 @@ The dependency image records the files it was built from
 (`/opt/dv-dependencies/build-inputs.sha256`, printed by
 `tools/dv_processing/dependency-inputs.sh`): the dependency recipe, the decoder
 patch, the Python build requirements, the renderer source fetcher (libplacebo
-7.387 and its Vulkan headers) and the two parser pin files under
-`tools/dv_quality/backends/parsed-rpu`. `Dockerfile` records the same identity beside the
-pin. A change to any of them fails
+7.387 and its Vulkan headers), the parser preparation script and its lock
+(`tools/dv_processing/prepare-dovi-source.sh`, `dovi_tool.Cargo.lock`) and
+every file but the Markdown of the vendored `dolby_vision` and
+`bitvec_helpers` crates libdovi is built from. `Dockerfile` records the same
+identity beside the pin. A change to any of them fails
 `tests/operations/test_dv_helper_ownership.py` in the fast lane and fails the
 image build, until new dependencies are published and pinned. The helper
 sources themselves need no publication: edit, build, ship.
@@ -120,17 +126,74 @@ public repository before updating source. Publish publicly first, then commit
 the source update. A missing base fails at image resolution; application builds
 never fall back to rebuilding it.
 
-## Audited amd64 release base — 2026-11-27
+## Jellyfin FFmpeg 8.1.3-2 with Dolby feature flags — 2026-12-13
+
+Forgejo run 14816 built `fd54708cd50c1b39f8d45eec66f9ba5952bcb109` after
+the remux change in #2458. Both platform checks passed. The installed amd64
+muxer preserved the Dolby feature flags in direct and Matroska round trips
+and removed the configuration when stripping Dolby Vision. The remux test
+covers amd64 only. Anonymous pulls verified the index and both manifests
+after the digest-preserving copy to GHCR. The DV dependency pin stayed fixed.
+
+| Platform | Digest |
+|---|---|
+| Public runtime index | `sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2` |
+| linux/amd64 | `sha256:758bc597a6a0f7b8ce430bd184d8b3a3c1716f45ca55228abea1032454f386e5` |
+| linux/arm64 | `sha256:03c7a9c429368e303fe101ff48397131cda244483e457ff6e364a05c1ffec748` |
+
+The December 11 build remains available for rollback. It predates #2458,
+so check the source revision and digest even when the package versions match.
+
+## Jellyfin FFmpeg 8.1.3-2 — 2026-12-11
+
+Forgejo run 14335 built commit `4aa0c7b98b9d04c67e4efab59b1a52a8c2a8689b` with the
+amd64 Dolby audit enabled. Both platform smoke checks passed. The operator
+copied only the runtime index to GHCR with `--all --preserve-digests`.
+The pin command verified the index and both manifests anonymously.
+
+| Platform | Digest |
+|---|---|
+| Public runtime index | `sha256:4754e7769676f1285a2c8021e3037d0b928cbbef7fb2f3e368c40ecd80d042e6` |
+| linux/amd64 | `sha256:a0d52b4d025541df9e7941e5280aec1b7b2738313cad25e766e3017f9042f59e` |
+| linux/arm64 | `sha256:b249e9e55791601ce1152b9ba2c36a788f0390bd44740a81742ae5fba07bfdbd` |
+
+The version banner remains `8.1.3-Jellyfin`. Check the package revision
+`8.1.3-2-bookworm` in `/usr/share/doc/plurx/media-runtime-packages.txt`
+to distinguish this build. For rollback, revert the runtime pin and its
+matching application provenance checks together.
+
+## Patched-parser republication — 2026-12-04
+
+The runtime's dovi_tool and the dependency image's libdovi now build from the
+vendored, patched `dolby_vision` (PLURX-PATCH 6, which keeps CM v4.0 extension
+levels no parser has a type for). Forgejo run 11741 built both images from
+`95556a08c` with `audited_amd64` enabled. The runtime records its dovi_tool
+parser inputs in `/usr/share/doc/dovi_tool/build-inputs.sha256`, and the
+application build compares them with its own tree.
+
+| Image | Index on December 4 | linux/amd64 | linux/arm64 |
+|---|---|---|---|
+| Media runtime | `sha256:ec7e3c8f2b6e9da419687f51ece77f99915ed84a677e4c80667eb33c5b1ed15a` | `sha256:f3b9c46608e6ab0408291d29b50dddb316d457fab51beab55fe13782db914160` | `sha256:f97626481c21310980312df4e0c12fcf3757647e5324cf8b634c831e36784d77` |
+| DV build dependencies | `sha256:d7fb5c7db1cb66ada62f23406a9c270c4bef52c92f606dd10eddf73b50e67a41` | `sha256:1e941b9d8695f0d71b38fbfc59486316fe7c8f40083ae487321b64486bbfbe38` | `sha256:ecf5b031aaf5fc4b01933e6a42d385a237fbe4f7b32f9d0cca1d26072ce23e19` |
+
+`media-runtime-public.yml` still has no runner, so the public copy repeated the
+2026-11-27 procedure with the owner's approval: `skopeo copy --all
+--preserve-digests` from an operator machine, credentials passed by stdin into
+a temporary auth file that was deleted afterwards. `pin` and
+`pin-dv-dependencies` verified both indexes anonymously and rewrote the pins;
+the DV dependency input identity was unchanged.
+
+## Audited amd64 release base — 2026-11-27 (superseded 2026-12-04)
 
 `publish-release.yml` refuses a pinned amd64 runtime that lacks audited Dolby
 shipping provenance, so v0.9.1 never published from the 2026-11-12 base.
 Forgejo run 9389 built both images from `5963ec88f` with `audited_amd64`
 enabled; its amd64 job passed the Dolby provenance smoke.
 
-| Image | Index (pinned) | linux/amd64 | linux/arm64 |
+| Image | Index | linux/amd64 | linux/arm64 |
 |---|---|---|---|
-| Media runtime | `sha256:4ec79d58de22ebb0cb09889de57f245cdd56a884ebec3a5327a90662ce12e6c9` | `sha256:5ab6dd9888f698f7c810af13a84cb7f57381fd0a7ad3ee5812d39457a7f45133` | `sha256:bfe3bd4a9bf77c09f7a2b817e045796f448f392148828a93ca805c41a9dc6fb5` |
-| DV build dependencies | `sha256:dfeb835a147680db0fb90826f99cb4f0a41467c8c42ce1718786686a10bbe066` | `sha256:e9ccb1768b7fa62f496976e7b0d33353294c5268df1379c628148840ed7aeba9` | `sha256:f84379e7c1181c233963c70f4cbd633b12adc34ea311de7e4c7bcc01dbc215c8` |
+| Media runtime (superseded) | `sha256:4ec79d58de22ebb0cb09889de57f245cdd56a884ebec3a5327a90662ce12e6c9` | `sha256:5ab6dd9888f698f7c810af13a84cb7f57381fd0a7ad3ee5812d39457a7f45133` | `sha256:bfe3bd4a9bf77c09f7a2b817e045796f448f392148828a93ca805c41a9dc6fb5` |
+| DV build dependencies (superseded) | `sha256:dfeb835a147680db0fb90826f99cb4f0a41467c8c42ce1718786686a10bbe066` | `sha256:e9ccb1768b7fa62f496976e7b0d33353294c5268df1379c628148840ed7aeba9` | `sha256:f84379e7c1181c233963c70f4cbd633b12adc34ea311de7e4c7bcc01dbc215c8` |
 
 `pjunod/cinema` no longer has self-hosted runners, so `media-runtime-public.yml`
 could not run. The same `skopeo copy --all --preserve-digests` ran from an

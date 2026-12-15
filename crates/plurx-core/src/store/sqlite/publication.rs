@@ -1507,14 +1507,14 @@ fn reconcile_library(
     )? as u64;
     pruned_items += conn.execute(
         "DELETE FROM items WHERE library_id = ?1 AND kind = 'season'
-         AND id NOT IN (SELECT parent_id FROM items
-                        WHERE kind = 'episode' AND parent_id IS NOT NULL)",
+         AND NOT EXISTS (SELECT 1 FROM items child
+                        WHERE child.parent_id = items.id AND child.kind = 'episode')",
         params![library_id],
     )? as u64;
     pruned_items += conn.execute(
         "DELETE FROM items WHERE library_id = ?1 AND kind = 'show'
-         AND id NOT IN (SELECT parent_id FROM items
-                        WHERE kind = 'season' AND parent_id IS NOT NULL)",
+         AND NOT EXISTS (SELECT 1 FROM items child
+                        WHERE child.parent_id = items.id AND child.kind = 'season')",
         params![library_id],
     )? as u64;
     let empty_folders: i64 = conn.query_row(

@@ -15,9 +15,11 @@ use crate::{
 };
 
 mod codec;
+pub(crate) mod dvr_capture_custody;
 pub mod schema;
 pub(crate) mod source_scope;
 pub(crate) mod transactions;
+pub(crate) mod trial_domain;
 pub use codec::selected_recipe_digest;
 pub const MAX_HELD_SOURCE_VERSION_BYTES: usize = 192;
 
@@ -74,6 +76,11 @@ pub struct AdaptiveSourceScope {
 }
 
 impl AdaptiveSourceScope {
+    /// Whether source authority explicitly names a shared storage domain.
+    pub fn has_shared_trial_domain(&self) -> bool {
+        trial_domain::named_keys(self).next().is_some()
+    }
+
     pub fn attempt_domains(&self, worker_node_id: &str) -> Vec<String> {
         let mut domains = self.resource_keys.clone();
         domains.push(worker_node_id.to_owned());
@@ -355,6 +362,20 @@ pub trait AdaptiveResourceAttemptStore: Send + Sync {
         &self,
         claim: &AttemptClaim,
     ) -> Result<AttemptMutation, StoreError>;
+    /// Confirm exclusive ownership for this exact provisional claim before native entry.
+    /// A storage error leaves the acquisition outcome unknown.
+    async fn hold_adaptive_trial_domain(
+        &self,
+        claim: &AttemptClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Acquire the global DVR trial slot and any named source domains atomically.
+    /// A storage error leaves the acquisition outcome unknown.
+    async fn hold_adaptive_dvr_trial(
+        &self,
+        claim: &AttemptClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
     async fn record_adaptive_prepared(
         &self,
         prepared: &PreparedAttempt,

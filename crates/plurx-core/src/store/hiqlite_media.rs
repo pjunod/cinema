@@ -12,9 +12,9 @@ use super::hiqlite::{
 };
 use super::offload::MARK_KEPT_PREDICATE;
 use super::{
-    directory_matches_movie_path, directory_matches_show_path, directory_path_bounds,
-    item_sort_order_by, normalized_directory, show_directory_identity, show_directory_path_bounds,
-    ArtworkInventoryItem, ArtworkRepairFence, IdentityRepairBlocker, IdentityRepairFile,
+    directory_family_identity, directory_family_path_bounds, directory_matches_movie_path,
+    directory_matches_show_path, item_sort_order_by, normalized_directory, ArtworkInventoryItem,
+    ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, IdentityRepairBlocker, IdentityRepairFile,
     IdentityRepairItem, IdentityRepairSnapshot, IdentityRepairWatch, MediaStore, MissingFieldOrder,
     MissingVideoCodecTag, ProgressRails, ReconcileOutcome, RootFingerprintStatus,
     RootRemovalOutcome, SeriesHintOutcome, WatchStore, WatchSummary, IDENTITY_REPAIR_EPISODES_MAX,
@@ -469,30 +469,34 @@ const FILE_COLS: &str = concat!(
 
 fn planning_snapshot_from_rows(
     rows: Vec<PlanningSnapshotRow>,
-) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
-    rows.into_iter()
-        .next()
-        .map(|row| {
-            let settings = serde_json::from_str(&row.settings)
-                .map_err(|error| StoreError::Database(error.to_string()))?;
-            let capacity = super::PlanningCapacity::from_statement(
-                &settings,
-                &row.capacity_catalog,
-                row.capacity_marker.as_deref(),
-            );
-            Ok(super::PlaybackPlanningSnapshot {
-                file: row.file.try_into()?,
-                probe_json: row.probe_json,
-                generation: row.generation,
-                settings,
-                capacity,
-                item_title: row.item_title,
-            })
-        })
-        .transpose()
+) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+    let row = match rows.into_iter().next() {
+        Some(PlanningSnapshotRow(Some(row))) => row,
+        Some(PlanningSnapshotRow(None)) => {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded)
+        }
+        None => return Ok(BoundedPlaybackPlanningSnapshot::Missing),
+    };
+    let settings = serde_json::from_str(&row.settings)
+        .map_err(|error| StoreError::Database(error.to_string()))?;
+    let capacity = super::PlanningCapacity::from_statement(
+        &settings,
+        &row.capacity_catalog,
+        row.capacity_marker.as_deref(),
+    );
+    Ok(BoundedPlaybackPlanningSnapshot::Found(Box::new(
+        super::PlaybackPlanningSnapshot {
+            file: row.file.try_into()?,
+            probe_json: row.probe_json,
+            generation: row.generation,
+            settings,
+            capacity,
+            item_title: row.item_title,
+        },
+    )))
 }
 
-struct PlanningSnapshotRow {
+struct PlanningSnapshotFields {
     file: FileRow,
     probe_json: Option<String>,
     generation: i64,
@@ -501,9 +505,15 @@ struct PlanningSnapshotRow {
     capacity_catalog: String,
     capacity_marker: Option<String>,
 }
+
+struct PlanningSnapshotRow(Option<PlanningSnapshotFields>);
+
 impl From<&mut Row<'_>> for PlanningSnapshotRow {
     fn from(row: &mut Row<'_>) -> Self {
-        Self {
+        if row.get::<i64>("planning_capacity_ok") == 0 {
+            return Self(None);
+        }
+        Self(Some(PlanningSnapshotFields {
             file: FileRow::from(&mut *row),
             probe_json: row.get("planning_probe"),
             generation: row.get("planning_generation"),
@@ -511,7 +521,7 @@ impl From<&mut Row<'_>> for PlanningSnapshotRow {
             item_title: row.get("planning_item_title"),
             capacity_catalog: row.get("planning_capacity_catalog"),
             capacity_marker: row.get("planning_capacity_marker"),
-        }
+        }))
     }
 }
 
@@ -1001,16 +1011,16 @@ pub(super) fn root_removal_statements(
         (
             format!(
                 "DELETE FROM items WHERE library_id = $1 AND {GUARD} AND kind = 'season' \
-                 AND id NOT IN (SELECT parent_id FROM items \
-                                WHERE kind = 'episode' AND parent_id IS NOT NULL) {{LEASE}}"
+                 AND NOT EXISTS (SELECT 1 FROM items child \
+                                WHERE child.parent_id = items.id AND child.kind = 'episode') {{LEASE}}"
             ),
             params!(library_id),
         ),
         (
             format!(
                 "DELETE FROM items WHERE library_id = $1 AND {GUARD} AND kind = 'show' \
-                 AND id NOT IN (SELECT parent_id FROM items \
-                                WHERE kind = 'season' AND parent_id IS NOT NULL) {{LEASE}}"
+                 AND NOT EXISTS (SELECT 1 FROM items child \
+                                WHERE child.parent_id = items.id AND child.kind = 'season') {{LEASE}}"
             ),
             params!(library_id),
         ),
@@ -1281,27 +1291,7 @@ impl HiqliteAuthStore {
         limit_per_library: i64,
     ) -> Result<Vec<HomePreviewPage>, StoreError> {
         let limit_per_library = limit_per_library.clamp(1, 24);
-        let sql = format!(
-            "WITH ranked AS (
-                 SELECT id, library_id,
-                        COUNT(*) OVER (PARTITION BY library_id) AS library_total,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY library_id
-                            ORDER BY added_at DESC, id DESC
-                        ) AS preview_rank
-                   FROM items
-                  WHERE {TOP_LEVEL_ITEM_PREDICATE}
-             ), selected AS (
-                 SELECT id, library_id, library_total, preview_rank
-                   FROM ranked
-                  WHERE preview_rank <= $1
-             )
-             SELECT {}, selected.library_total
-               FROM selected
-               JOIN items i ON i.id = selected.id
-              ORDER BY selected.library_id, selected.preview_rank",
-            item_cols("i")
-        );
+        let sql = crate::store::home_preview_sql(&item_cols("i"), "$1");
         validate_sql(&sql)?;
         trace_statement("home_preview_pages", &sql);
         let rows = self
@@ -1506,22 +1496,100 @@ impl HiqliteAuthStore {
             .collect())
     }
 
+    async fn read_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+        bounded: bool,
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        use super::planning_capacity as capacity;
+        if bounded && !capacity::bounded_key_sizes_fit(keys) {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded);
+        }
+        let keys = capacity::selected_keys(keys)?;
+        let method = if bounded {
+            "bounded_playback_planning_snapshot"
+        } else {
+            "playback_planning_snapshot"
+        };
+        let statement = if bounded {
+            capacity::bounded_statement
+        } else {
+            capacity::statement
+        };
+        let rows = match self
+            .client()
+            .query_planning_map::<PlanningSnapshotRow>(
+                method,
+                statement(FILE_COLS, false),
+                params!(file_id, keys.clone()),
+            )
+            .await?
+        {
+            Some(rows) => rows,
+            // Discard the entire failed optional-schema read. Never combine
+            // any setting or source data with the baseline statement.
+            None => {
+                self.client()
+                    // authority: make one fresh baseline snapshot after the optional shape was unavailable.
+                    .query_consistent_map::<PlanningSnapshotRow, _>(
+                        method,
+                        statement(FILE_COLS, true),
+                        params!(file_id, keys),
+                    )
+                    .await?
+            }
+        };
+        planning_snapshot_from_rows(rows)
+    }
+
     /// [`super::MediaStore::playback_planning_snapshot`] from this node's
-    /// replica: the same one statement, for the applied view's planning read
-    /// (D3b) under its proof and floors only.
+    /// replica, under the applied view's proof and floors.
     pub(super) async fn local_playback_planning_snapshot(
         &self,
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
+        self.read_local_playback_planning_snapshot(file_id, keys, false)
+            .await?
+            .into_unbounded()
+    }
+
+    /// The same replica read with the adaptive planning projection limits.
+    pub(super) async fn local_bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        self.read_local_playback_planning_snapshot(file_id, keys, true)
+            .await
+    }
+
+    async fn read_local_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+        bounded: bool,
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
         use super::planning_capacity as capacity;
+        if bounded && !capacity::bounded_key_sizes_fit(keys) {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded);
+        }
         let keys = capacity::selected_keys(keys)?;
+        let (method, statement): (&str, fn(&str, bool) -> String) = if bounded {
+            (
+                "local_bounded_playback_planning_snapshot",
+                capacity::bounded_statement,
+            )
+        } else {
+            ("local_playback_planning_snapshot", capacity::statement)
+        };
         let rows = self
             .client()
             .query_local_planning_map::<PlanningSnapshotRow>(
-                "local_playback_planning_snapshot",
-                capacity::statement(FILE_COLS, false),
-                capacity::statement(FILE_COLS, true),
+                method,
+                statement(FILE_COLS, false),
+                statement(FILE_COLS, true),
                 params!(file_id, keys),
             )
             .await?;
@@ -1745,7 +1813,7 @@ impl MediaStore for HiqliteAuthStore {
                     })
                     .ok()
                     .and_then(|parsed| parsed.source_directory)
-                    .map(|path| show_directory_identity(&path.to_string_lossy()))
+                    .map(|path| directory_family_identity(&path.to_string_lossy()))
             })
             .collect::<Vec<_>>();
         directories.sort();
@@ -1753,7 +1821,7 @@ impl MediaStore for HiqliteAuthStore {
         let mut directory_owner_ids = Vec::new();
         let mut directory_guard_rows = Vec::new();
         for directory in &directories {
-            let (lower, upper) = show_directory_path_bounds(directory)?;
+            let (lower, upper) = directory_family_path_bounds(directory)?;
             let owners = self
                 .client()
                 .query_consistent_map::<IdentityRepairOwnerRow, _>("identity_repair_snapshot", 
@@ -2128,8 +2196,9 @@ impl MediaStore for HiqliteAuthStore {
         library_id: i64,
         directory: &str,
     ) -> Result<Vec<Item>, StoreError> {
-        let directory = normalized_directory(directory)?;
-        let (lower, upper) = directory_path_bounds(directory)?;
+        let directory = directory_family_identity(normalized_directory(directory)?);
+        let directory = directory.as_str();
+        let (lower, upper) = directory_family_path_bounds(directory)?;
         let item_columns = item_cols("movie");
         let rows = self
             .client()
@@ -2215,7 +2284,7 @@ impl MediaStore for HiqliteAuthStore {
         season_number: i32,
     ) -> Result<Vec<Item>, StoreError> {
         let directory = normalized_directory(directory)?;
-        let (lower, upper) = show_directory_path_bounds(directory)?;
+        let (lower, upper) = directory_family_path_bounds(directory)?;
         let item_columns = item_cols("show");
         let rows = self
             .client()
@@ -2563,27 +2632,7 @@ impl MediaStore for HiqliteAuthStore {
         limit_per_library: i64,
     ) -> Result<Vec<HomePreviewPage>, StoreError> {
         let limit_per_library = limit_per_library.clamp(1, 24);
-        let sql = format!(
-            "WITH ranked AS (
-                 SELECT id, library_id,
-                        COUNT(*) OVER (PARTITION BY library_id) AS library_total,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY library_id
-                            ORDER BY added_at DESC, id DESC
-                        ) AS preview_rank
-                   FROM items
-                  WHERE {TOP_LEVEL_ITEM_PREDICATE}
-             ), selected AS (
-                 SELECT id, library_id, library_total, preview_rank
-                   FROM ranked
-                  WHERE preview_rank <= $1
-             )
-             SELECT {}, selected.library_total
-               FROM selected
-               JOIN items i ON i.id = selected.id
-              ORDER BY selected.library_id, selected.preview_rank",
-            item_cols("i")
-        );
+        let sql = crate::store::home_preview_sql(&item_cols("i"), "$1");
         validate_sql(&sql)?;
         trace_statement("home_preview_pages", &sql);
         let rows = self
@@ -3394,32 +3443,18 @@ impl MediaStore for HiqliteAuthStore {
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<super::PlaybackPlanningSnapshot>, StoreError> {
-        use super::planning_capacity as capacity;
-        let keys = capacity::selected_keys(keys)?;
-        let rows = match self
-            .client()
-            .query_planning_map::<PlanningSnapshotRow>(
-                "playback_planning_snapshot",
-                capacity::statement(FILE_COLS, false),
-                params!(file_id, keys.clone()),
-            )
+        self.read_playback_planning_snapshot(file_id, keys, false)
             .await?
-        {
-            Some(rows) => rows,
-            // Discard the entire failed optional-schema read. Never combine
-            // any setting or source data with the baseline statement.
-            None => {
-                self.client()
-                    // authority: make one fresh baseline snapshot after the optional shape was unavailable.
-                    .query_consistent_map::<PlanningSnapshotRow, _>(
-                        "playback_planning_snapshot",
-                        capacity::statement(FILE_COLS, true),
-                        params!(file_id, keys),
-                    )
-                    .await?
-            }
-        };
-        planning_snapshot_from_rows(rows)
+            .into_unbounded()
+    }
+
+    async fn bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        self.read_playback_planning_snapshot(file_id, keys, true)
+            .await
     }
 
     async fn get_file(&self, id: i64) -> Result<Option<MediaFile>, StoreError> {
@@ -4437,7 +4472,7 @@ impl MediaStore for HiqliteAuthStore {
         limit: i64,
     ) -> Result<Vec<MediaFile>, StoreError> {
         // A local replica read (`query_map`): this only picks candidates. The
-        // graft that follows is fenced on size and mtime and fills the field
+        // graft that follows is fenced on size and mtime and fills the field (or replaces a stale one, `needs_read_sql`)
         // only while it is absent, so a lagging page costs nothing.
         files(
             self.client()
@@ -4448,9 +4483,10 @@ impl MediaStore for HiqliteAuthStore {
                           WHERE video_codec = 'hevc' AND dv_profile IN (5,7,8) \
                             AND dv_rpu_present = 1 \
                             AND probe_json IS NOT NULL \
-                            AND json_type(probe_json, '$.plurx_dv_levels_v1') IS NULL \
+                            AND {needs_read} \
                             AND id > $1 \
-                          ORDER BY id LIMIT $2"
+                          ORDER BY id LIMIT $2",
+                        needs_read = crate::scan::dv_levels::needs_read_sql!("probe_json"),
                     ),
                     params!(after_id, limit.max(0)),
                 )
@@ -4684,16 +4720,16 @@ impl MediaStore for HiqliteAuthStore {
             (
                 "DELETE FROM items WHERE library_id = $1 \
                  AND EXISTS (SELECT 1 FROM scan_reconcile_guards WHERE library_id = $1) \
-                 AND kind = 'season' AND id NOT IN (SELECT parent_id FROM items \
-                     WHERE kind = 'episode' AND parent_id IS NOT NULL)"
+                 AND kind = 'season' AND NOT EXISTS (SELECT 1 FROM items child \
+                     WHERE child.parent_id = items.id AND child.kind = 'episode')"
                     .to_owned(),
                 params!(library_id),
             ),
             (
                 "DELETE FROM items WHERE library_id = $1 \
                  AND EXISTS (SELECT 1 FROM scan_reconcile_guards WHERE library_id = $1) \
-                 AND kind = 'show' AND id NOT IN (SELECT parent_id FROM items \
-                     WHERE kind = 'season' AND parent_id IS NOT NULL)"
+                 AND kind = 'show' AND NOT EXISTS (SELECT 1 FROM items child \
+                     WHERE child.parent_id = items.id AND child.kind = 'season')"
                     .to_owned(),
                 params!(library_id),
             ),
@@ -4899,11 +4935,11 @@ const PRUNE_EMPTY_ITEMS_SQL: [&str; 7] = [
         crate::store::offload::fileless_prunable_leaf!()
     ),
     "DELETE FROM items WHERE library_id = $1 AND kind = 'season' \
-     AND id NOT IN (SELECT parent_id FROM items \
-                    WHERE kind = 'episode' AND parent_id IS NOT NULL)",
+     AND NOT EXISTS (SELECT 1 FROM items child \
+                    WHERE child.parent_id = items.id AND child.kind = 'episode')",
     "DELETE FROM items WHERE library_id = $1 AND kind = 'show' \
-     AND id NOT IN (SELECT parent_id FROM items \
-                    WHERE kind = 'season' AND parent_id IS NOT NULL)",
+     AND NOT EXISTS (SELECT 1 FROM items child \
+                    WHERE child.parent_id = items.id AND child.kind = 'season')",
     "WITH RECURSIVE descendants(root_id, id, kind) AS ( \
          SELECT root.id, child.id, child.kind FROM items root \
          LEFT JOIN items child ON child.parent_id = root.id \

@@ -63,6 +63,10 @@ pub enum AnalysisAdmissionRefusal {
     StateChanged,
     #[error("no matching analysis generation is available to join")]
     GenerationConflict,
+    /// The analysis group, or all background work, is draining: queued work
+    /// continues and new requests are declined. A viewer's is never declined.
+    #[error("Analysis is draining: queued work continues, new requests are declined")]
+    Draining,
 }
 
 impl From<rusqlite::Error> for StoreError {

@@ -35,7 +35,8 @@ pub(super) async fn publish<T: QueueSql>(
         WHERE id=(SELECT json_extract(job.payload_json,'$.file_id') FROM background_jobs job
             WHERE job.id=json_extract($1,'$.token.job_id') AND {owns})
           AND video_codec='hevc' AND dv_rpu_present=1 AND dv_profile IN (5,7,8)
-          AND probe_json IS NOT NULL AND json_type(probe_json,'$.plurx_dv_levels_v1') IS NULL");
+          AND probe_json IS NOT NULL AND {needs_read}",
+        needs_read = crate::scan::dv_levels::needs_read_sql!("probe_json"));
     let succeeded = "id=json_extract($1,'$.token.job_id') AND state='succeeded'
       AND fence=json_extract($1,'$.token.fence') AND result_ref=json_extract($1,'$.reference')";
     let waiters = format!(

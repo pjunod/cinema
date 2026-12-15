@@ -742,6 +742,7 @@ mod tests {
         }];
         let mut o = TranscodeOptions::default();
         let audio = AudioDelivery {
+            source_index: None,
             action: AudioAction::Encode {
                 codec: "aac".into(),
                 channels: 6,
@@ -781,6 +782,7 @@ mod tests {
             Recipe::new(&d, &layout, false).hash()
         );
         o.set_audio_delivery(AudioDelivery {
+            source_index: None,
             action: AudioAction::Copy {
                 codec: "aac".into(),
                 channels: 6,
@@ -814,6 +816,7 @@ mod tests {
         let hash_for = |downmix: Option<DownmixMatrix>| {
             let mut o = TranscodeOptions::default();
             o.set_audio_delivery(AudioDelivery {
+                source_index: None,
                 action: AudioAction::Encode {
                     codec: "aac".into(),
                     channels: 2,

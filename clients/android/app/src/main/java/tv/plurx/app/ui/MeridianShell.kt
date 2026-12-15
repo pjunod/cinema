@@ -181,7 +181,7 @@ internal fun MeridianFeature(item: tv.plurx.app.data.Item, side: androidx.compos
     }
 }
 
-private fun meridianIcon(id: String): ImageVector = when (id) {
+internal fun meridianIcon(id: String): ImageVector = when (id) {
     "home" -> Icons.Filled.Home
     "libraries", "shared-libraries" -> Icons.Filled.VideoLibrary
     "search" -> Icons.Filled.Search

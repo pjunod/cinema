@@ -26,9 +26,11 @@ fn levels_record(top_level: u8) -> DvLevelsRecord {
     DvLevelsRecord::Recorded {
         schema: 1,
         levels: vec![1, top_level],
+        untyped: vec![],
         cm_v40: false,
         rpus: 4,
         unparsed: 0,
+        parser: plurx_core::scan::dv_levels::PARSER,
     }
 }
 
@@ -629,7 +631,7 @@ async fn levels_job_contract(store: &Arc<dyn Store>, backend: &str) {
             source_size: file.size,
             source_mtime: file.mtime,
         },
-        dedupe_key: format!("dv-levels-v1:{}:{}:{}", file.id, file.size, file.mtime),
+        dedupe_key: plurx_core::scan::dv_levels::job_key(file.id, file.size, file.mtime),
         priority: 0,
         not_before_ms: 1000,
         now_ms: 1000,

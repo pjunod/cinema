@@ -174,6 +174,47 @@ static PREPARATION_COMMIT_LEDGER_READ_PAUSE: std::sync::LazyLock<
     std::sync::Mutex<Option<PreparationCommitLedgerReadPause>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
+/// Test seam: the Source activation of these request IDs commits, and its
+/// answer is then replaced by the production consensus timeout, exactly as a
+/// lost response after a leader stall arrives. One-shot per request ID.
+#[cfg(any(feature = "hiqlite-contract-tests", feature = "fixtures"))]
+static SOURCE_ACTIVATION_ANSWER_LOST: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(any(feature = "hiqlite-contract-tests", feature = "fixtures"))]
+impl HiqliteAuthStore {
+    /// Lose the answer of this request's next committed Source activation.
+    #[doc(hidden)]
+    pub fn validation_lose_source_activation_answer(request_id: &str) {
+        assert!(
+            SOURCE_ACTIVATION_ANSWER_LOST
+                .lock()
+                .expect("Source activation answer seam")
+                .insert(request_id.to_owned()),
+            "a Source activation answer loss is already armed for this request"
+        );
+    }
+
+    /// Whether this request's armed answer loss has not happened yet.
+    #[doc(hidden)]
+    pub fn validation_source_activation_answer_loss_pending(request_id: &str) -> bool {
+        SOURCE_ACTIVATION_ANSWER_LOST
+            .lock()
+            .expect("Source activation answer seam")
+            .contains(request_id)
+    }
+}
+
+#[cfg(any(feature = "hiqlite-contract-tests", feature = "fixtures"))]
+fn source_activation_answer_lost(activation: &MediaSessionActivation) -> bool {
+    activation.request_id.as_deref().is_some_and(|request| {
+        SOURCE_ACTIVATION_ANSWER_LOST
+            .lock()
+            .expect("Source activation answer seam")
+            .remove(request)
+    })
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 impl HiqliteAuthStore {
     pub fn validation_pause_next_activation_after_pointer_read() -> (
@@ -3157,7 +3198,8 @@ async fn activate_with_authority(
                         AND session.incarnation_id = $5
                         AND session.updated_at_ms = $1
                         AND session.owner_node_id = job_leases.owner_node_id
-                        AND session.owner_epoch = job_leases.fence)"
+                        AND session.owner_epoch = job_leases.fence)
+                    AND job_leases.resource = 'session:' || $5"
             ),
             params!(
                 activation.now_ms,
@@ -3305,12 +3347,24 @@ async fn activate_with_authority(
         ));
     }
     let statement_count = statements.len();
-    let committed = match store
-        .session_client()
-        .txn(method, statements)
-        .await
-        .map_err(database_error)
-    {
+    // `txn` already answers a StoreError. Re-wrapping it would bury the
+    // exact commit-unknown timeout under a second "database error:" prefix,
+    // and the caller's exact activation reconciler must still recognise it.
+    let committed = store.session_client().txn(method, statements).await;
+    #[cfg(any(feature = "hiqlite-contract-tests", feature = "fixtures"))]
+    let committed = match committed {
+        Ok(results)
+            if authority.is_some()
+                && results.iter().all(Result::is_ok)
+                && source_activation_answer_lost(activation) =>
+        {
+            Err(StoreError::Database(
+                super::hiqlite::REPLICATED_STORE_TIMEOUT.to_owned(),
+            ))
+        }
+        other => other,
+    };
+    let committed = match committed {
         Ok(committed) => committed,
         Err(error)
             if (authority.is_some()
@@ -3672,8 +3726,7 @@ impl MediaSessionStore for HiqliteAuthStore {
                  ON CONFLICT({owner_column}, request_id) DO UPDATE SET
                     incarnation_id = excluded.incarnation_id,
                     recipe_json = excluded.recipe_json,
-                    created_at_ms = excluded.created_at_ms
-                 WHERE library_channel_session_recipes.incarnation_id = excluded.incarnation_id"),
+                    created_at_ms = excluded.created_at_ms"),
                 params!(user_id, request_id, incarnation_id, recipe_json, now_ms),
             )
             .await?
@@ -6778,17 +6831,26 @@ impl MediaSessionStore for HiqliteAuthStore {
 
     async fn maintain_media_sessions(&self, now_ms: i64) -> Result<(), StoreError> {
         let owner_column = LocalSessionSql::load(self).await?.column();
-        let adaptive = !self
-            .client()
-            // authority: choose maintenance predicates from the committed attempt schema.
-            .query_consistent_map::<OwnedHintRow, _>(
-                "maintain_media_sessions",
-                "SELECT 1 FROM sqlite_master
-                  WHERE type='table' AND name='media_resource_requests'",
-                params!(),
-            )
-            .await?
-            .is_empty();
+        // The adaptive attempt tables are permanent once installed, so only a
+        // process that has not yet seen them asks the committed catalogue.
+        // Every reopen runs this maintenance; without the cache each one paid
+        // a leader round trip for a fact that cannot change back.
+        let seen = &self.adaptive_attempt_tables_seen;
+        let adaptive = seen.load(std::sync::atomic::Ordering::Acquire)
+            || !self
+                .client()
+                // authority: choose maintenance predicates from the committed attempt schema.
+                .query_consistent_map::<OwnedHintRow, _>(
+                    "maintain_media_sessions",
+                    "SELECT 1 FROM sqlite_master
+                      WHERE type='table' AND name='media_resource_requests'",
+                    params!(),
+                )
+                .await?
+                .is_empty();
+        if adaptive {
+            seen.store(true, std::sync::atomic::Ordering::Release);
+        }
         let adaptive_layout = match session_layout(self, true).await? {
             SessionLayout::Legacy => attempt_schema::Layout::Legacy,
             SessionLayout::Principal => attempt_schema::Layout::Principal,
@@ -6888,7 +6950,8 @@ impl MediaSessionStore for HiqliteAuthStore {
                     OR EXISTS (SELECT 1 FROM job_leases lease
                       WHERE {ordinary_lease} AND lease.resource LIKE 'session:%' AND lease.updated_at_ms < $4
                         AND NOT EXISTS (SELECT 1 FROM media_sessions session
-                          WHERE lease.resource = 'session:' || session.incarnation_id))"
+                          WHERE session.incarnation_id = CAST(substr(CAST(lease.resource AS BLOB), length(CAST('session:' AS BLOB)) + 1) AS TEXT)
+                            AND lease.resource = 'session:' || session.incarnation_id))"
                 ),
                 params!(retire_before, now_ms, failed_cutoff, retained_cutoff, now_ms.saturating_sub(60_000),
                     now_ms.saturating_sub(crate::playback::continuous_quality::QUALITY_RECEIPT_HORIZON_MS)),
@@ -7088,7 +7151,8 @@ impl MediaSessionStore for HiqliteAuthStore {
                    SELECT lease.rowid FROM job_leases lease
                     WHERE {ordinary_lease} AND lease.resource LIKE 'session:%' AND lease.updated_at_ms < $1
                       AND NOT EXISTS (SELECT 1 FROM media_sessions session
-                        WHERE lease.resource = 'session:' || session.incarnation_id)
+                        WHERE session.incarnation_id = CAST(substr(CAST(lease.resource AS BLOB), length(CAST('session:' AS BLOB)) + 1) AS TEXT)
+                          AND lease.resource = 'session:' || session.incarnation_id)
                     ORDER BY lease.updated_at_ms, lease.rowid LIMIT $2)"),
                 params!(retained_cutoff, MAINTENANCE_BATCH),
             ),

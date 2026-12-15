@@ -104,6 +104,62 @@ struct SharedSharingImport: Decodable, Identifiable {
               (1...4).contains(row.endpoints.count), SharedSharingValidation.code(pairingCode) else { throw APIError.badURL }
     }
 }
+/// One row of the import list. A row whose `pairing_code` is null belongs to
+/// an import kind this app does not manage (one never paired with a Cinema,
+/// such as a Plex import), so it is kept as `.unmanaged` and shown read-only
+/// instead of failing the list. Every other row is a Cinema import and is held
+/// to the full shape: one that fails it still fails the whole list.
+enum SharedSharingImportRow: Decodable {
+    case managed(SharedSharingImport)
+    case unmanaged(SharedSharingUnmanagedImport)
+    private enum Keys: String, CodingKey { case pairingCode }
+    init(from decoder: Decoder) throws {
+        let keys = try decoder.container(keyedBy: Keys.self)
+        if keys.contains(.pairingCode), try keys.decodeNil(forKey: .pairingCode) {
+            self = .unmanaged(try SharedSharingUnmanagedImport(from: decoder))
+        } else {
+            let row = try SharedSharingImport(from: decoder)
+            try row.validate()
+            self = .managed(row)
+        }
+    }
+}
+/// What the app can say about a row it cannot manage: its id, which must be a
+/// canonical UUID like every import's, and the name and state when they are
+/// legible and bounded. It carries no action.
+struct SharedSharingUnmanagedImport: Identifiable, Equatable {
+    let id: String
+    let sourceName: String?
+    let state: String?
+    init(id: String, sourceName: String?, state: String?) { self.id = id; self.sourceName = sourceName; self.state = state }
+    private enum RowKeys: String, CodingKey { case `import` }
+    private enum SummaryKeys: String, CodingKey { case id, sourceName, state }
+    init(from decoder: Decoder) throws {
+        let summary = try decoder.container(keyedBy: RowKeys.self).nestedContainer(keyedBy: SummaryKeys.self, forKey: .import)
+        let id = try summary.decode(String.self, forKey: .id)
+        guard PlaybackFileContext.canonicalUUID(id) else { throw APIError.badURL }
+        self.id = id
+        // Each field on its own: an illegible name or state is left out, never
+        // the row.
+        let name = (try? summary.decodeIfPresent(String.self, forKey: .sourceName))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        sourceName = name.flatMap(Self.displayable)
+        state = (try? summary.decodeIfPresent(String.self, forKey: .state)).flatMap { PlaybackFileContext.matches($0, "^[a-z_]{1,32}$") ? $0 : nil }
+    }
+    /// A name shown as it is: non-empty, at most 256 bytes, and free of
+    /// control and bidirectional formatting characters.
+    static func displayable(_ name: String) -> String? {
+        let bidi: Set<UInt32> = [0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]
+        guard !name.isEmpty, name.utf8.count <= 256,
+              !name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control || bidi.contains($0.value) }) else { return nil }
+        return name
+    }
+}
+/// The whole import list: the rows the app manages, and the ones it shows
+/// read-only.
+struct SharedSharingImports {
+    var managed: [SharedSharingImport]
+    var unmanaged: [SharedSharingUnmanagedImport]
+}
 struct SharedSharingInvitation: Decodable {
     let id: String
     let invitation: String

@@ -1710,6 +1710,7 @@ fn typed_audio_argv_preserves_legacy_six_and_propagates_explicit_surround() {
         copy_pipe_args_with_dolby_vision(&media, 0.0, Some(1), true, Pacing::unpaced(), video)
     );
     let explicit = AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "eac3".into(),
             channels: 6,
@@ -1788,6 +1789,7 @@ fn a_stereo_fold_and_the_offset_share_one_audio_filter_chain() {
     stereo.audio_sink_claims = [(
         "aac".to_owned(),
         crate::playback::audio::AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 2,
             passthrough: false,
@@ -2698,6 +2700,7 @@ fn muxed_truehd_copy_relaxes_only_the_mp4_output() {
     }];
     let video = CopyVideoOptions::new(false, false);
     let delivery = |codec: &str| AudioDelivery {
+        source_index: None,
         action: AudioAction::Copy {
             codec: codec.into(),
             channels: 8,

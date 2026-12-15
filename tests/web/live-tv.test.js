@@ -157,30 +157,35 @@ async function main() {
 
   await test("broadcast info cannot open or survive without its attached live session", () => {
     const lease={current:null},video={src:"",currentSrc:""};
-    let panel={type:"stale live info"},closes=0;
-    const document={getElementById:id=>id==="live-tv-video"?video:panel,
+    const view={open:false},opened=[],refreshed=[];
+    const document={getElementById:id=>id==="live-tv-video"?video:null,
       createElement(){throw new Error("must not create an empty broadcast panel");}};
-    const controls=new Function("document","LIVE_TV_LEASE","closeLiveTvStats",`
+    const controls=new Function("document","LIVE_TV_LEASE","PI_LIVE","playbackInfoOpen","playbackInfoClose",
+      "playbackInfoRefresh","liveTvStatsMount",`
       ${shipped("liveTvHasAttachedMedia")}
       ${shipped("openLiveTvStats")}
       ${shipped("updateLiveTvStats")}
       return {open:openLiveTvStats,update:updateLiveTvStats,attached:liveTvHasAttachedMedia};
-    `)(document,lease,()=>{panel=null;closes++;});
+    `)(document,lease,view,(target,page)=>opened.push(page),()=>{},()=>refreshed.push(true),()=>{});
     controls.open();
-    assert.equal(panel,null);
-    assert.equal(closes,1);
+    assert.deepEqual(opened,[],"no attached session, no panel");
     lease.current={session_id:"live"};
     controls.open();
     assert.equal(controls.attached(),false,"a capability without media is not an attached stream");
+    assert.deepEqual(opened,[]);
     video.src="blob:live";
     assert.equal(controls.attached(),true);
     video.src="";video.currentSrc="blob:live";
     assert.equal(controls.attached(),true,"the attached browser source also counts");
-    lease.current=null;
-    panel={type:"compact live info carried onto a movie page"};
     controls.update();
-    assert.equal(panel,null,"a stale broadcast panel closes instead of rendering empty tuner fields");
-    assert.equal(closes,3);
+    assert.deepEqual(refreshed,[],"a closed panel draws nothing");
+    view.open=true;
+    controls.update();
+    assert.equal(refreshed.length,1);
+    // The readings vanish with the session, and a refresh without readings
+    // closes the panel rather than drawing empty tuner fields.
+    assert.match(shipped("liveTvPlaybackInfoReadings"),/^function liveTvPlaybackInfoReadings\(\)\{\n  if\(!liveTvHasAttachedMedia\(\)\) return null;/);
+    assert.match(shell,/function playbackInfoRefresh\(view\)\{\n  const readings=view\.readings\(\);\n  if\(!readings\)\{\n    if\(view\.open\|\|view\.pinned\) playbackInfoClose\(/);
   });
 
   await test("picture facts keep broadcast, planned frame and browser display distinct", () => {
@@ -192,26 +197,27 @@ async function main() {
     };
     const facts = liveTv.normalizeLiveTvPictureFacts({delivery,
       presentation: {width: 853, height: 480}, attachmentCurrent: true, nowSeconds: 1000});
-    const formatted = liveTv.formatLiveTvPictureFacts(facts);
+    const {values: formatted, notes} = liveTv.liveTvPictureFieldValues(facts);
     assert.equal(formatted.source_resolution, "704×480");
+    assert.equal(notes.source_resolution, "Source probe");
     assert.equal(formatted.stream_frame, "704×480");
-    assert.equal(formatted.stream_frame_note, "Planned output");
     assert.equal(formatted.decode_resolution, "853×480");
+    assert.equal(notes.decode_resolution, "Browser intrinsic dimensions");
     assert.equal(formatted.source_display_aspect, "16:9");
     assert.equal(formatted.frame_comparison, "No resize planned");
-    assert.equal(formatted.aspect_comparison, "Not verified");
+    assert.equal(formatted.aspect_comparison, null, "an unverified shape is no reading");
     assert.equal(liveTv.liveTvReasonText(delivery.reasons), "<img onerror=bad>");
     assert.equal(liveTv.parsePictureRatio("0:1"), null);
     assert.equal(liveTv.parsePictureRatio("N/A"), null);
-    const reduced = liveTv.formatLiveTvPictureFacts(liveTv.normalizeLiveTvPictureFacts({
+    const reduced = liveTv.liveTvPictureFieldValues(liveTv.normalizeLiveTvPictureFacts({
       delivery: {...delivery, source: {...delivery.source, width: 1920, height: 1080, sample_aspect_ratio: "1:1"},
         output: {...delivery.output, width: 1280, height: 720}},
-      presentation: {width: 1920, height: 1080}, attachmentCurrent: true, nowSeconds: 1000}));
+      presentation: {width: 1920, height: 1080}, attachmentCurrent: true, nowSeconds: 1000})).values;
     assert.equal(reduced.frame_comparison, "Resolution reduction planned");
-    const old = liveTv.formatLiveTvPictureFacts(liveTv.normalizeLiveTvPictureFacts({
-      delivery: null, presentation: {width: 853, height: 480}, attachmentCurrent: false, nowSeconds: 1000}));
-    assert.equal(old.stream_frame, "Unavailable");
-    assert.equal(old.decode_resolution, "Unavailable");
+    const old = liveTv.liveTvPictureFieldValues(liveTv.normalizeLiveTvPictureFacts({
+      delivery: null, presentation: {width: 853, height: 480}, attachmentCurrent: false, nowSeconds: 1000})).values;
+    assert.equal(old.stream_frame, null);
+    assert.equal(old.decode_resolution, null);
   });
 
   await test("startup feedback is immediate and repeated channel presses share one tune", async () => {
@@ -516,7 +522,7 @@ async function main() {
     controls.refresh();
     assert.equal(select.parentElement.hidden,true);
     assert.equal(transport.parentElement.hidden,true);
-    assert.match(shipped("liveTvStatsTelemetry"),/selectedCaption\?liveTvCaptionTrackLabel/);
+    assert.match(shipped("liveTvPlaybackInfoReadings"),/selectedCaption\?liveTvCaptionTrackLabel/);
   });
 
   // The handlers live-tv.js wires to the media element: `addtrack` offers the
@@ -2070,29 +2076,32 @@ async function main() {
 
   await test("Activity attributes a tuner to a channel, a viewer, a node and what is on", () => {
     // Anything on this server that uses a tuner and an encoder has to be
-    // attributable from inside the product. The rows have always been in
-    // /activity/detail; the page counted them in its summary and drew none of
-    // them, so "2 active Live TV sessions" was the whole answer.
-    const rows = new Function("esc",
-      `${shipped("liveTvActivityRows")} return liveTvActivityRows;`)(value => String(value));
-    assert.equal(rows(null, {}), "", "no sessions draws no section");
-    assert.equal(rows([], {}), "");
-    const html = rows([
-      { channel_number: "7.1", channel_name: "WABC", user: "paul", owner_node_id: "node-b",
-        encoder: "software", output_height: 720, age_seconds: 372, state: "active",
-        programme_title: "City Beat" },
-      { channel_number: "4.1", channel_name: "WNBC", user: "guest", owner_node_id: "node-b",
-        encoder: "vaapi", output_height: 1080, age_seconds: 30, state: "starting" },
-    ], { "node-b": "media1" });
-    assert.match(html, /Live television/);
+    // attributable from inside the product: each Live TV viewer is a row on
+    // Activity › Now with its channel, programme, viewer, node and encoder.
+    const ui = fs.readFileSync(path.join(__dirname, "../../crates/plurxd/src/web/pages/activity-ui.js"), "utf8");
+    const names = { "node-b": "media1" };
+    const row = new Function("esc", "nodeLabel",
+      `${ui}
+       function activityAdmin(){return true;} function activityNames(){return ${JSON.stringify(names)};}
+       function activityNodeName(id){return id?nodeLabel(activityNames(),id):"";} function activityBusy(){return "";}
+       ${shipped("activityWatchRow")} return (live)=>activityWatchRow({key:"watch:live:"+live.channel_number,live},{});`,
+    )((value) => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"),
+      (roster, id) => roster[id] || `Node ${id}`);
+    const html = row({ channel_number: "7.1", channel_name: "WABC", user: "paul", owner_node_id: "node-b",
+      encoder: "software", output_height: 720, age_seconds: 372, state: "active", programme_title: "City Beat",
+      stop_id: "live-1" });
     assert.match(html, /City Beat/);
+    assert.match(html, /paul/);
     assert.match(html, /media1/, "the roster name, not the raw node id");
-    assert.doesNotMatch(html, /node-b/, "a node with a known name never shows its id");
-    assert.match(html, /6 min · active/);
+    assert.doesNotMatch(html, />node-b</, "a node with a known name never shows its id");
+    assert.match(html, /Watching for 6 min/);
+    assert.match(html, /software/);
     // A row the guide cannot describe is still a row: the session is real
     // whether or not anything knows what is on it.
-    assert.match(html, /WNBC/);
-    assert.match(html, /—/);
+    const bare = row({ channel_number: "4.1", channel_name: "WNBC", user: "guest", owner_node_id: "node-b",
+      encoder: "vaapi", output_height: 1080, age_seconds: 30, state: "starting", stop_id: "live-2" });
+    assert.match(bare, /WNBC/);
+    assert.match(bare, /starting/);
   });
 
   await test("a guide that is off, empty or erroring is a rendered state, not a failure", () => {
@@ -2263,15 +2272,13 @@ async function main() {
     assert.match(shell, /if\(!DVR_REMINDER_TIMER\) DVR_REMINDER_TIMER=setInterval\(pollDvrReminders,30000\);/);
     assert.match(shipped("pollDvrReminders"), /api\("\/dvr\/reminders\?due=1"\)/);
 
-    // Live TV viewer rows keep having no Stop, and the transcode/VOD verb is
-    // still the transcode/VOD verb.
-    assert.doesNotMatch(shipped("liveTvActivityRows"), /Stop/);
-    assert.match(shipped("stopSession"), /\/activity\/sessions\//);
-    assert.doesNotMatch(shipped("stopSession"), /dvr/);
-    assert.match(shipped("stopDvrRecording"), /liveTvStopRecording/);
+    // A Live TV viewer's Stop ends that viewer's session through the stream
+    // verb (kind "live"), and a recording's Stop is the DVR verb and nothing
+    // else: a capture is not a stream.
+    assert.match(shipped("activityWatchRow"), /activityStopStream\(.*,"live",/);
+    assert.match(shipped("activityStopStream"), /api\("\/activity\/streams\/stop"/);
+    assert.match(shell, /\nfunction activityStopRecording\(id,title\)\{return liveTvStopRecording\(id,title\);\}/);
     assert.match(shipped("liveTvStopRecording"), /\/dvr\/recordings\//);
-    assert.doesNotMatch(shipped("stopDvrRecording"), /setTimeout/,
-      "Stop uses the shared Activity refresh rather than creating a second poller");
   });
 
   await test("a running capture describes itself for the row that can stop it", () => {
@@ -2294,6 +2301,15 @@ async function main() {
     const envelope = shipped("liveTvPlaybackEnvelope");
     assert.match(envelope, /max_channels:codec==="aac"\?aacChannels:8/);
     assert.doesNotMatch(envelope, /max_channels:codec==="aac"\?2:8/);
+  });
+  await test("Live TV draws no interruption row without a measurement", () => {
+    // Live TV has no stall counter: its readings carry no stalls value, so the
+    // page model draws no row, and Data availability says why
+    // (tests/web/playback-info-panel.test.js runs the producer itself).
+    const producer=shipped("liveTvPlaybackInfoReadings");
+    assert.doesNotMatch(producer,/values\.stalls/);
+    assert.match(producer,/unsupported\.stalls="This page does not count interruptions for Live TV"/);
+    assert.match(producer,/values\.client_loaded=`\$\{bufferRunway\(v\)\.toFixed\(1\)\} s`/);
   });
   // The complete web gate and the preflight journal both execute this family.
   // Await its child suite once; its source is part of this family's input witness.

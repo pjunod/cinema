@@ -30,9 +30,12 @@ DV_INPUTS_ARG = re.compile(r'(?m)^ARG PLURX_DV_DEPENDENCY_INPUTS="(sha256:[0-9a-
 UNPUBLISHED = "sha256:" + "0" * 64
 DV_RECIPE = re.compile(r"(?m)^# dv-dependency-recipe-sha256: [0-9a-f]{64}$")
 DV_DEPENDENCY_RECIPE_FILES = ("rust-toolchain.toml", "scripts/configure-debian-snapshot")
+# `DIR/**` is every file under DIR but Markdown (documentation, whose edits
+# must not call for a new publication), in byte order of its path.
 DV_DEPENDENCY_INPUTS = (
-    ("tools/dv_processing", ("build-dependencies.sh", "build-requirements.txt", "fetch_renderer_sources.py", "*.patch")),
-    ("tools/dv_quality/backends", ("parsed-rpu/fetch_parser.py", "parsed-rpu/resolved-Cargo.lock")),
+    ("tools/dv_processing", ("build-dependencies.sh", "build-requirements.txt", "dovi_tool.Cargo.lock",
+                             "fetch_renderer_sources.py", "prepare-dovi-source.sh", "*.patch")),
+    ("vendor", ("bitvec_helpers/**", "dolby_vision/**")),
 )
 IMAGE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9.:-]*/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}"
@@ -136,11 +139,17 @@ def dv_dependency_inputs(root: Path = ROOT) -> str:
     lines = []
     for directory, patterns in DV_DEPENDENCY_INPUTS:
         for pattern in patterns:
-            matches = sorted((root / directory).glob(pattern), key=lambda path: path.name.encode())
+            base = root / directory
+            if pattern.endswith("/**"):
+                matches = sorted((path for path in (base / pattern[:-3]).rglob("*")
+                                  if path.is_file() and not path.name.endswith(".md")),
+                                 key=lambda path: path.relative_to(base).as_posix().encode())
+            else:
+                matches = sorted(base.glob(pattern), key=lambda path: path.name.encode())
             if not matches:
                 raise ValueError(f"DV dependency input {directory}/{pattern} is missing")
             for path in matches:
-                name = path.relative_to(root / directory).as_posix()
+                name = path.relative_to(base).as_posix()
                 lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {name}\n")
     return "sha256:" + hashlib.sha256("".join(lines).encode()).hexdigest()
 

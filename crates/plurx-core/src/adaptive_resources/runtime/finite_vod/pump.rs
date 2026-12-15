@@ -294,7 +294,10 @@ impl PumpFinished {
                     }
                     Failure::Landing(_) => FiniteWriterFailureKind::Landing,
                     Failure::Unplaced { .. } => FiniteWriterFailureKind::Unplaced,
-                    Failure::Stream(_) => FiniteWriterFailureKind::Stream,
+                    // Ordinary-only; the finite path has explicit limits.
+                    Failure::Stream(_) | Failure::MemoryBound { .. } => {
+                        FiniteWriterFailureKind::Stream
+                    }
                     Failure::Sink(_) => FiniteWriterFailureKind::Sink,
                     Failure::EngineChanged(_) => FiniteWriterFailureKind::EngineChanged,
                 };
@@ -422,6 +425,7 @@ impl SoftwarePump {
             inner: stdout,
             control: &self.stop,
             blocked_since: None,
+            first_output_seen: false,
         };
         let mut muxer = super::initial_unit::read_initial_unit(
             &mut stdout,
@@ -429,6 +433,11 @@ impl SoftwarePump {
             self.plan.memory.read_chunk_bytes,
         )
         .await?;
+        tracing::debug!(
+            target: "plurx_core::adaptive_resources::finite_startup",
+            phase = "init_read",
+            "original finite producer startup"
+        );
         if muxer
             .resident_memory_bytes()
             .ok()
@@ -453,13 +462,21 @@ impl SoftwarePump {
         let mut marker = Vec::with_capacity(self.plan.encoded_process.len() + 1);
         marker.extend_from_slice(self.plan.encoded_process.as_bytes());
         marker.push(b'\n');
-        publish(
+        self.output
+            .validate_sources()
+            .await
+            .map_err(io::Error::other)?;
+        publish_file(
             &self.output,
             FiniteFile::EncodedProcessMetadata,
             &mut marker,
-            None,
+            deadline()?,
         )
         .await?;
+        self.output
+            .validate_sources()
+            .await
+            .map_err(io::Error::other)?;
         let mut metadata = BoundedBytes::new(self.plan.metadata_bytes)?;
         #[derive(serde::Serialize)]
         struct Identity<'a> {
@@ -476,21 +493,56 @@ impl SoftwarePump {
             },
         )
         .map_err(io::Error::other)?;
-        publish(
+        publish_file(
             &self.output,
             FiniteFile::IdentityMetadata,
             &mut metadata.bytes,
-            None,
+            deadline()?,
         )
         .await?;
-        publish(&self.output, FiniteFile::Init, &mut served.bytes, None).await?;
-        drop(served);
-        self.events
-            .send(initialized_event(&identity)?)
+        self.output
+            .validate_sources()
             .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "finite VOD observer dropped")
-            })?;
+            .map_err(io::Error::other)?;
+        let init_deadline = deadline()?;
+        publish_file(
+            &self.output,
+            FiniteFile::Init,
+            &mut served.bytes,
+            init_deadline,
+        )
+        .await?;
+        self.output
+            .validate_sources()
+            .await
+            .map_err(io::Error::other)?;
+        drop(served);
+        #[cfg(target_os = "linux")]
+        let defer_init = self.stop.trial_startup.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let defer_init = false;
+        let deferred_init = if defer_init {
+            // The trial is private until it verifies service. Its first
+            // segment can sync the same init files before either event.
+            Some(initialized_event(&identity)?)
+        } else {
+            sync_files(
+                &self.output,
+                [
+                    FiniteFile::EncodedProcessMetadata,
+                    FiniteFile::IdentityMetadata,
+                    FiniteFile::Init,
+                ],
+                init_deadline,
+            )
+            .await?;
+            self.output
+                .validate_sources()
+                .await
+                .map_err(io::Error::other)?;
+            announce_init(&self.events, initialized_event(&identity)?).await?;
+            None
+        };
         let generation = Generation {
             plan: self.plan.plan,
             index: None,
@@ -508,6 +560,8 @@ impl SoftwarePump {
             retain_hevc_parameter_sets: false,
             start_entry: self.plan.start_entry,
             policy: self.plan.policy,
+            // The finite reader is bounded by its explicit partition.
+            parser_input_bytes: self.plan.memory.reader.buffer_bytes,
         };
         // Replay precisely the actual init; the bounded initial reader has not
         // consumed the first fragment. No reopened source or reconstructed init.
@@ -518,6 +572,8 @@ impl SoftwarePump {
             events: &self.events,
             stop: &self.stop,
             complete,
+            first_entry: self.plan.start_entry,
+            deferred_init: std::sync::Mutex::new(deferred_init),
             #[cfg(target_os = "linux")]
             telemetry: std::sync::Mutex::new(telemetry),
         };
@@ -549,6 +605,8 @@ struct FiniteSink<'a> {
     events: &'a EventSender,
     stop: &'a FiniteControl,
     complete: &'a AtomicBool,
+    first_entry: u32,
+    deferred_init: std::sync::Mutex<Option<SoftwareVodEvent>>,
     #[cfg(target_os = "linux")]
     telemetry: std::sync::Mutex<FiniteTelemetry>,
 }
@@ -558,13 +616,47 @@ impl Sink for FiniteSink<'_> {
         let count = u64::try_from(bytes.len()).map_err(|_| overflow())?;
         let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
         let entered_publish = Instant::now();
-        publish(
-            self.output,
-            FiniteFile::Segment(entry),
-            &mut bytes,
-            Some(self.stop),
-        )
-        .await?;
+        let deferred_init = self
+            .deferred_init
+            .lock()
+            .map_err(|_| io::Error::other("finite init state unavailable"))?
+            .take();
+        let segment = FiniteFile::Segment(entry);
+        if let Some(initialized) = deferred_init {
+            if entry != self.first_entry {
+                return Err(invalid(
+                    "finite init cannot sync with a different first segment",
+                ));
+            }
+            publish(
+                self.output,
+                segment,
+                &mut bytes,
+                self.stop,
+                [
+                    FiniteFile::EncodedProcessMetadata,
+                    FiniteFile::IdentityMetadata,
+                    FiniteFile::Init,
+                    segment,
+                ],
+            )
+            .await?;
+            announce_init(self.events, initialized).await?;
+        } else {
+            publish(self.output, segment, &mut bytes, self.stop, [segment]).await?;
+        }
+        if entry == self.first_entry {
+            #[cfg(target_os = "linux")]
+            self.stop.update_trial_startup(
+                super::super::finite_policy::TrialStartupWork::first_segment_published,
+            );
+            tracing::debug!(
+                target: "plurx_core::adaptive_resources::finite_startup",
+                phase = "first_segment_published",
+                publication_ms = entered_publish.elapsed().as_millis(),
+                "original finite producer startup"
+            );
+        }
         #[cfg(target_os = "linux")]
         self.telemetry
             .lock()
@@ -596,22 +688,47 @@ impl Sink for FiniteSink<'_> {
     }
 }
 
+async fn announce_init(events: &EventSender, initialized: SoftwareVodEvent) -> io::Result<()> {
+    tracing::debug!(
+        target: "plurx_core::adaptive_resources::finite_startup",
+        phase = "init_published",
+        "original finite producer startup"
+    );
+    events
+        .send(initialized)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "finite VOD observer dropped"))
+}
+
 /// One bound for the whole segment: the queue, publication, sync queue and
 /// sync each wait out a reader's turn on the asset's single journaled I/O
 /// slot within it. Expiry surfaces as `TimedOut`, not as a sink fault.
 ///
-/// With `stop`, a requested owner stop ends the generation before each
+/// A requested owner stop ends the generation before each
 /// durable arm, as the generation's ordinary session-gone end. Output that
 /// cleanup removes at once is never published or synced after the request.
-async fn publish(
+async fn publish<const N: usize>(
     output: &FiniteOutput,
     file: FiniteFile,
     bytes: &mut Vec<u8>,
-    stop: Option<&FiniteControl>,
+    stop: &FiniteControl,
+    sync: [FiniteFile; N],
 ) -> io::Result<()> {
     output.validate_sources().await.map_err(io::Error::other)?;
     stopping(stop)?;
     let deadline = deadline()?;
+    publish_file(output, file, bytes, deadline).await?;
+    stopping(stop)?;
+    sync_files(output, sync, deadline).await?;
+    output.validate_sources().await.map_err(io::Error::other)
+}
+
+async fn publish_file(
+    output: &FiniteOutput,
+    file: FiniteFile,
+    bytes: &mut Vec<u8>,
+    deadline: Instant,
+) -> io::Result<()> {
     let ticket = output
         .queue_file_wait(file, bytes, deadline)
         .await
@@ -619,17 +736,22 @@ async fn publish(
     output
         .finish(&ticket, deadline)
         .await
-        .map_err(|error| error.into_io_error())?;
-    stopping(stop)?;
+        .map_err(|error| error.into_io_error())
+}
+
+async fn sync_files<const N: usize>(
+    output: &FiniteOutput,
+    files: [FiniteFile; N],
+    deadline: Instant,
+) -> io::Result<()> {
     let ticket = output
-        .queue_sync_one_wait(file, deadline)
+        .queue_sync_wait(files, deadline)
         .await
         .map_err(|error| error.into_io_error())?;
     output
         .finish(&ticket, deadline)
         .await
-        .map_err(|error| error.into_io_error())?;
-    output.validate_sources().await.map_err(io::Error::other)
+        .map_err(|error| error.into_io_error())
 }
 /// The producer's stdout as the writer reads it. Time the writer is blocked
 /// waiting for the encoder's output is reported to the trial startup witness,
@@ -638,6 +760,7 @@ struct ProducerWaitTimed<'a, R> {
     inner: R,
     control: &'a FiniteControl,
     blocked_since: Option<Instant>,
+    first_output_seen: bool,
 }
 impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ProducerWaitTimed<'_, R> {
     fn poll_read(
@@ -646,18 +769,52 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ProducerWaitTimed
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
         let this = &mut *self;
+        let before = buf.filled().len();
         let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
-        if poll.is_pending() {
-            this.blocked_since.get_or_insert_with(Instant::now);
-        } else if let Some(since) = this.blocked_since.take() {
-            this.control.producer_waited(since.elapsed());
+        // Tokio can also return Pending to yield a task that has exhausted
+        // its cooperative budget. That yield is not a wait on the encoder.
+        if poll.is_pending() && tokio::task::coop::has_budget_remaining() {
+            if this.blocked_since.is_none() {
+                let now = Instant::now();
+                this.blocked_since = Some(now);
+                #[cfg(target_os = "linux")]
+                this.control
+                    .update_trial_startup(|work| work.begin_pipe_wait(now));
+                if !this.first_output_seen {
+                    tracing::debug!(
+                        target: "plurx_core::adaptive_resources::finite_startup",
+                        phase = "first_pipe_wait",
+                        "original finite producer startup"
+                    );
+                }
+            }
+        } else {
+            let blocked = this.blocked_since.take().map(|since| {
+                let now = Instant::now();
+                #[cfg(target_os = "linux")]
+                this.control
+                    .update_trial_startup(|work| work.end_pipe_wait(now));
+                now.saturating_duration_since(since)
+            });
+            if let Some(wait) = blocked {
+                this.control.producer_waited(wait);
+            }
+            if !this.first_output_seen && buf.filled().len() > before {
+                this.first_output_seen = true;
+                tracing::debug!(
+                    target: "plurx_core::adaptive_resources::finite_startup",
+                    phase = "first_pipe_bytes",
+                    wait_ms = blocked.unwrap_or_default().as_millis(),
+                    "original finite producer startup"
+                );
+            }
         }
         poll
     }
 }
 
-fn stopping(stop: Option<&FiniteControl>) -> io::Result<()> {
-    if stop.is_some_and(FiniteControl::requested) {
+fn stopping(stop: &FiniteControl) -> io::Result<()> {
+    if stop.requested() {
         // NotFound is the generation's session-gone end, reported as `Ran`.
         return Err(io::Error::new(
             io::ErrorKind::NotFound,

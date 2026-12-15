@@ -79,7 +79,7 @@ failure is classed by what stopped it:
   `inconclusive` against the revision. `needs_census` (copy starts:
   playback, HLS create, Source) is false for that record, so a start waits on
   the census at most once per revision. `needs_conclusive_census` (index
-  discovery, the local index pass, the cluster analysis claim) stays true
+  discovery, the cluster analysis claim) stays true
   until `INDEX_ATTEMPTS` (5) such index runs have ended inconclusive, in case
   a failure was the moment's after all (a read error ffmpeg reports as an
   exit). Each counts itself in the record (`index_attempts`), so the bound
@@ -104,8 +104,8 @@ failure is classed by what stopped it:
   process (`TRANSIENT_AT_START`, keyed on file, size and mtime, with no
   expiry), so later starts there keep the stored decision instead of waiting
   on the census again; the next process's first start measures it. That is
-  the path that measures again when index work is paused
-  (`vod_index_mins = 0`).
+  the path that measures again when analysis is paused (Activity's pause;
+  analysis comes only from the durable cluster queue).
 
 A conclusive run replaces the record for every copy path. The store never
 lets an inconclusive record replace a verdict (`constant` or `varying`), or a

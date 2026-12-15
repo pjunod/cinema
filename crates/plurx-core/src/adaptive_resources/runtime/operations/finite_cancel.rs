@@ -165,7 +165,10 @@ impl NodeResourceRuntime {
             return Err(OperationError::State);
         }
         if let Some(transition) = &role.transition {
-            if !matches!(transition.effect, Effect::Arm(_) | Effect::Source(_)) {
+            let source_prefix = matches!(transition.effect, Effect::Arm(_) | Effect::Source(_));
+            #[cfg(target_os = "linux")]
+            let source_prefix = source_prefix || transition.effect == Effect::FiniteInputArm;
+            if !source_prefix {
                 return Err(OperationError::State);
             }
             // Resume only the original captured operation. Unknown remains

@@ -3,10 +3,15 @@
 //! they are not guarantees or persistent reservations.
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::adaptive_resources::ResourceCapacity;
 use crate::process::observation::{Metric, UnknownReason};
+
+/// The oldest controller sample an admission observation may carry. A
+/// reservation refuses capacity evidence more than one second old, so a
+/// returned observation leaves it at least three quarters of that window.
+pub(crate) const MAX_SAMPLE_AGE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug)]
 pub struct AdmissionObservation {
@@ -20,8 +25,11 @@ pub struct AdmissionObservation {
 /// not a physical-device or future-allocation guarantee.
 pub fn snapshot(output_root: &Path) -> AdmissionObservation {
     // CPU/RAM/NOFILE may be cached. Preserve their precise oldest sample time
-    // even though FD/task/filesystem headroom below is sampled for this call.
-    let sample = super::snapshot_with_sample();
+    // even though FD/task/filesystem headroom below is sampled for this call,
+    // and never reuse one older than MAX_SAMPLE_AGE: the ledger refuses
+    // evidence older than one second, and a sample reused at the end of the
+    // plain one-second cache window would expire before its reservation.
+    let sample = super::snapshot_with_sample(MAX_SAMPLE_AGE);
     let measured_at = sample.at;
     let limits = sample.value;
     #[cfg(not(target_os = "linux"))]

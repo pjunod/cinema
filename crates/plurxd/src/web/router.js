@@ -8,7 +8,6 @@ function pagePhaseName(route){
   if(route.startsWith("#/recordings")) return "recordings";
   if(route==="#/library-channels") return "library-channels";
   if(route==="#/activity") return "activity";
-  if(route==="#/analysis") return "analysis";
   if(isSettingsRoute(route)) return "settings";
   return "home";
 }
@@ -84,6 +83,8 @@ async function render(){
   // A join token is bearer authority, so leaving Settings drops the only
   // in-memory copy even before a later Settings visit clears it again.
   if(!isSettingsRoute(h)) forgetJoinToken();
+  // A just-made access token secret is bearer authority too.
+  if(!isSettingsRoute(h)&&typeof forgetAccessTokenSecret==="function")forgetAccessTokenSecret();
   // A Settings section switch is not a page load: the aggregate the previous
   // section fetched stays cached. Anything else arriving at Settings starts
   // from a clean read. The bare #/settings and the older #/admin are rewritten
@@ -117,7 +118,6 @@ async function render(){
     else if(h==="#/live-tv") await viewLiveTv(generation);
     else if(h.startsWith("#/recordings")) await viewRecordings(generation);
     else if(h==="#/library-channels") await viewLibraryChannels(generation);
-    else if(h==="#/analysis") await viewAnalysis(generation);
     else if(isSettingsRoute(h)) await viewSettings(generation,!stayingInSettings);
     else await viewHome(generation);
     // Converted routes restore at the moment their content lands; this catches

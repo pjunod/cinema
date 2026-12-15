@@ -376,7 +376,17 @@ DOM_JS = """
   const desc = (el) => {
     const tag = el.tagName.toLowerCase();
     let s = tag;
-    if (el.id) s += "#" + el.id;
+    // These file-specific mounts include a scanner-assigned ID. Keep the
+    // mount's identity and structure portable across scan orders.
+    if (tag === "dd" && /^picture-[0-9]+$/.test(el.id)
+        && el.id === "picture-" + el.getAttribute("data-picture-row")) {
+      s += "#picture-<id>";
+    } else if (tag === "div" && /^prep-file-[0-9]+$/.test(el.id)
+               && el.classList.contains("prep-status")) {
+      s += "#prep-file-<id>";
+    } else if (el.id) {
+      s += "#" + el.id;
+    }
     // Array.from(): classList is a DOMTokenList, and SVG elements carry one
     // too (their `className` is an SVGAnimatedString and would stringify to
     // "[object SVGAnimatedString]").
@@ -778,6 +788,21 @@ class SelfHost:
             self.proc.kill()
             self.proc.wait(timeout=10)
 
+    def report_early_exit(self):
+        status = self.proc.poll() if self.proc else None
+        if status is None:
+            return
+        try:
+            with self.log.open("rb") as log:
+                end = log.seek(0, os.SEEK_END)
+                log.seek(max(0, end - 16384))
+                tail = log.read(16384)
+            overflow = b"fatal runtime error: stack overflow" in tail
+        except OSError:
+            overflow = "unknown (log unavailable)"
+        print(f"Fixture daemon exited with status {status} before cleanup "
+              f"(stack overflow in log: {overflow}).", file=sys.stderr)
+
     def start(self):
         generate_media(self.media_dir, self.args.ffmpeg)
         # The database is rebuilt from scratch every run. Reusing it would carry
@@ -905,8 +930,10 @@ class SelfHost:
         # Developer shows whether a live FEL reconstruction fits its configured
         # software pool. An auto-sized pool makes the same page depend on the
         # runner's core count. Seed the real setting on the throwaway server.
+        api(self.base_url, "/cluster/jobs/pause", self.token, "POST",
+            {"group": "analysis", "paused": True})
         api(self.base_url, "/settings", self.token, "PUT",
-            {"vod_index_mins": 0, "cinema_remote_control": True,
+            {"cinema_remote_control": True,
              "transcode_software_pool_threads": 4})
         # Auto selects VideoToolbox on some Macs and Software on Linux. Pin a
         # real node-scoped choice, then apply it at the existing recovery boot;
@@ -1287,7 +1314,7 @@ def pause_activity_polling(page, name, timeout_ms):
     This changes neither the endpoint nor its response; it makes the measured
     polling window begin at a named boundary instead of at browser-load luck.
     """
-    if name in {"activity", "auth"}:
+    if name in {"activity", "analysis", "auth"}:
         return False
     page.evaluate("""() => {
       if (ACT_TIMER) clearInterval(ACT_TIMER);
@@ -1795,7 +1822,8 @@ def capture_route(pw_context, base_url, name, route, args, shot, layout_id):
     # tests/web/section-nav.test.js. The request itself is still logged.
     # Inspect the actual readiness response, preserving API/schema failures and
     # every unknown/new row. Only the bounded runtime host facts are pinned.
-    if name == "activity":
+    activity_view = name in {"activity", "analysis"}
+    if activity_view:
         for pattern in ("**/api/v1/activity/detail", "**/api/v1/cluster/jobs?*"):
             page.route(pattern, lambda request: capture_activity_clock(request, problems))
     page.route("**/api/v1/developer/readiness",
@@ -1909,14 +1937,15 @@ def capture_route(pw_context, base_url, name, route, args, shot, layout_id):
             resume_activity_polling(page)
         settle_ms = args.settle_ms
         if name == "analysis":
-            # The status page has already published one settled queue
-            # snapshot. Freeze its two-second route poll at that named state;
-            # otherwise a loaded runner can fit either two or three identical
-            # requests into the later 4.5s observation window.
-            page.evaluate("""() => {
-              if (PAGE_TIMER) clearInterval(PAGE_TIMER);
-              PAGE_TIMER = null;
-            }""")
+            # The legacy URL opens Work → Analysis inside Activity. Its
+            # canonical route owns the same retained three-second poll.
+            page.wait_for_function(
+                """() => location.hash === "#/activity"
+                  && ACTIVITY_UI.tab === "work"
+                  && ACTIVITY_UI.work.group === "analysis"
+                """,
+                timeout=args.timeout,
+            )
         if name == "settings":
             # The Libraries tab loads scan status once, then polls every 2s.
             # The two ticks the golden records are retained and stopped inside
@@ -1979,12 +2008,13 @@ def capture_route(pw_context, base_url, name, route, args, shot, layout_id):
                 "() => window.__plurxGlobalActivityCaptureTick === true && !ACT_POLLING",
                 timeout=args.timeout,
             )
-        if name == "activity":
-            # The initial render and exactly one shipped timer callback must
-            # both finish. Do not normalize counts: an extra application fetch
-            # remains in api_calls and must still fail the unchanged golden.
+        if activity_view:
+            # Record the initial render and exactly one Activity poll. Work
+            # loads its analysis details separately from the activity detail.
             page.wait_for_function(
-                "() => window.__plurxActivityCaptureTick === true && ACTIVITY_DETAIL_BUSY === 0",
+                """() => window.__plurxActivityCaptureTick === true
+                  && ACTIVITY_DETAIL_BUSY === 0 && !ACTIVITY_DATA.overviewBusy
+                  && !ACTIVITY_DATA.workBusy && !ACTIVITY_ANALYSIS.busy""",
                 timeout=args.timeout,
             )
         if route.get("player"):
@@ -2083,24 +2113,17 @@ def capture_route(pw_context, base_url, name, route, args, shot, layout_id):
             raise Fail(f"{name}: " + "; ".join(problems[:5]))
         return focus, counted_api_calls(name, route, api_calls), dom
     finally:
-        # A context disappearing is not the same lifecycle as a viewer closing
-        # the player. Return an HLS capability immediately instead of leaving
-        # later layout captures to race the idle reaper, but do not call
-        # closePlayer(): its real viewer lifecycle correctly writes progress,
-        # while the baseline fixture must remain immutable across captures.
-        # The page may already have failed or closed, so cleanup is deliberately
-        # best-effort and cannot replace the verdict from the capture itself.
+        # Close while the progress interceptor is still active. Otherwise
+        # pagehide can write watch state while Playwright closes the context,
+        # changing Home and category captures for the next layout.
+        # Cleanup stays best-effort if the page failed before opening a player.
         if route.get("player") and not page.is_closed():
             try:
                 page.evaluate("""() => {
-                  if (PLAYER && PLAYER.sessionId) {
-                    releaseSession(PLAYER.sessionId);
-                    PLAYER.sessionId = null;
+                  if (typeof PLAYER !== "undefined" && PLAYER) {
+                    return closePlayer({routeLeave:true});
                   }
-                  stopPlayerTimers();
-                  teardownHls();
                 }""")
-                page.wait_for_timeout(100)
             except Exception:
                 pass
         page.close()
@@ -2828,6 +2851,8 @@ def main(argv):
 
         failures = result["failures"]
         if failures:
+            if host:
+                host.report_early_exit()
             print("\nFAILED captures:", file=sys.stderr)
             for line in failures:
                 print("  " + line, file=sys.stderr)
@@ -2881,6 +2906,8 @@ def main(argv):
                       f"({len(result['pixels'])} captures).")
         return status
     except Fail as e:
+        if host:
+            host.report_early_exit()
         print(f"error: {e}", file=sys.stderr)
         return 1
     finally:

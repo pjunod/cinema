@@ -68,6 +68,29 @@ pub fn generate_token() -> Result<String, AuthError> {
 /// either being tried against the other's table.
 pub const API_KEY_PREFIX: &str = "plx_";
 
+/// Prefix of a personal access token: a named, absolutely-expiring login
+/// credential an account mints for itself (development sessions, scripts,
+/// the `plurxd` command line). It is a login-token kind, not a key: it acts
+/// as the account, on every route a sign-in opens. The prefix lets a person
+/// recognise one in a shell history, and lets the minting route refuse a
+/// caller that is itself presenting one.
+pub const PERSONAL_ACCESS_TOKEN_PREFIX: &str = "plt_";
+
+/// Generate a personal access token: `plt_` + 64 hex (256 random bits, the
+/// same strength as a sign-in token). Store only [`hash_token`] of it.
+pub fn generate_personal_access_token() -> Result<String, AuthError> {
+    Ok(format!(
+        "{PERSONAL_ACCESS_TOKEN_PREFIX}{}",
+        generate_token()?
+    ))
+}
+
+/// Whether a presented secret is shaped like a personal access token. Prefix
+/// only: it never says whether the credential is valid.
+pub fn is_personal_access_token(secret: &str) -> bool {
+    secret.starts_with(PERSONAL_ACCESS_TOKEN_PREFIX)
+}
+
 /// Minimum age of an authentication activity timestamp before it is refreshed.
 ///
 /// Authentication still performs an authority-consistent credential lookup on
@@ -191,6 +214,18 @@ mod tests {
         assert!(!is_handoff_code(&code[1..]));
         assert!(!is_handoff_code(&format!("{}=", &code[1..])));
         assert!(!is_handoff_code(&generate_token().expect("login token")));
+    }
+
+    #[test]
+    fn personal_access_tokens_carry_their_prefix_and_full_strength() {
+        let token = generate_personal_access_token().expect("token");
+        assert!(is_personal_access_token(&token), "{token}");
+        assert_eq!(token.len(), PERSONAL_ACCESS_TOKEN_PREFIX.len() + 64);
+        assert_ne!(token, generate_personal_access_token().expect("second"));
+        // Neither of the other kinds is mistaken for one, and it is not a key.
+        assert!(!is_personal_access_token(&generate_token().expect("login")));
+        assert!(!is_personal_access_token(&generate_api_key().expect("key")));
+        assert!(!is_api_key(&token));
     }
 
     #[test]

@@ -953,6 +953,193 @@ pub fn format_start_seconds(path: &Path) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// `stream` (fragmented MP4) with a SYNTHETIC CM4+ RPU appended to every
+/// video sample: the authored Profile 8.1 RPU of
+/// `tests/fixtures/dv-runtime/frame-000.nal`, given stand-in L15, L18,
+/// extended L11 and level-200 blocks whose payloads carry the sample's
+/// decode index (`dv_ext_blocks::synthetic`). For routes that need more
+/// fragments and keyframes than the 64x64 vectors have — seeks and segment
+/// boundaries. Deterministic, so an index pipe and a feed rewritten
+/// separately still agree sample for sample. Not Dolby Vision 2.
+pub fn with_synthetic_cm4plus_rpus(stream: &[u8]) -> Vec<u8> {
+    use crate::fmp4::{FragmentReader, Init, Unit};
+    use crate::transcode::dv_ext_blocks::synthetic;
+
+    let base = include_bytes!("../tests/fixtures/dv-runtime/frame-000.nal");
+    let mut reader = FragmentReader::new();
+    reader.push(stream);
+    let mut out: Vec<u8> = Vec::with_capacity(stream.len() * 2);
+    let mut init: Option<Init> = None;
+    let mut frame: u32 = 0;
+    while let Some(unit) = reader.next_unit().expect("parsing the fixture stream") {
+        match unit {
+            Unit::Init(parsed) => {
+                out.extend_from_slice(&parsed.bytes);
+                init = Some(parsed);
+            }
+            Unit::Fragment(mut fragment) => {
+                let init = init.as_ref().expect("an init before any fragment");
+                let video = init.video().expect("a video track");
+                let width = usize::from(video.nal_length_size);
+                assert!(matches!(width, 1 | 2 | 4), "an hvcC length width");
+                crate::fmp4::rewrite_video_samples(
+                    &mut fragment,
+                    &init.tracks,
+                    video.id,
+                    |sample| {
+                        let rpu = synthetic::inject_nal(base, frame).expect("a CM v4.0 RPU");
+                        frame += 1;
+                        let mut next = Vec::with_capacity(sample.len() + width + rpu.len());
+                        next.extend_from_slice(sample);
+                        next.extend_from_slice(&(rpu.len() as u64).to_be_bytes()[8 - width..]);
+                        next.extend_from_slice(&rpu);
+                        Ok(next)
+                    },
+                )
+                .expect("injecting the RPUs");
+                out.extend_from_slice(&fragment.bytes);
+            }
+            Unit::Trailer => {}
+        }
+    }
+    if let Some(at) = trailer_at(stream) {
+        out.extend_from_slice(&stream[at..]);
+    }
+    out
+}
+
+/// A SYNTHETIC CM4+ Dolby Vision vector (`tests/fixtures/dv-synthetic`):
+/// `p81` (Profile 8.1) or `p7-fel` (Profile 7 FEL), every RPU carrying
+/// stand-in L15, L18, extended L11 and level-200 blocks with invented
+/// payloads. Not Dolby Vision 2; see that directory's README.
+pub fn synthetic_dv_vector(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/dv-synthetic")
+        .join(format!("SYNTHETIC-cm4plus-{name}.mp4"));
+    std::fs::read(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; run scripts/generate-dv-synthetic-vectors",
+            path.display()
+        )
+    })
+}
+
+/// What a delivery route may do to an RPU's extension blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKeeping {
+    /// The RPU travels untouched: every block, typed or not, identical and
+    /// in the same order.
+    Every,
+    /// The RPU is rewritten (Profile 8.1 conversion, F+ refit): the blocks
+    /// plurx has no reading for are kept byte for byte and in their order;
+    /// the typed ones are the rewrite's to change.
+    Unread,
+}
+
+/// Every delivered frame's extension blocks against its source frame, block
+/// by block. `delivered` and `source` are fragmented MP4 (init then
+/// fragments); delivered times are read in the source's video timescale.
+/// Frames pair in presentation order: the delivered frames must be
+/// consecutive source frames, each once and in order. The run starts at the
+/// source frame at the first delivered time plus `offset` (in that
+/// timescale), or with `None` (a seek or a remux that restarts the clock) at
+/// the source frame whose blocks the first delivered frame carries. The
+/// synthetic vectors number every frame in their unread blocks, so equal
+/// blocks name the frame. Panics naming the route, frame and block that
+/// differ.
+/// Returns how many delivered frames were compared, which must be every
+/// delivered frame.
+pub fn assert_dv_blocks_kept(
+    route: &str,
+    source: &[u8],
+    delivered: &[u8],
+    offset: Option<i128>,
+    keeping: BlockKeeping,
+) -> usize {
+    use crate::transcode::dv_ext_blocks::{fmp4_frame_blocks, ExtBlock};
+    let source = fmp4_frame_blocks(source).expect("source blocks read");
+    let mut delivered = fmp4_frame_blocks(delivered)
+        .unwrap_or_else(|e| panic!("{route}: delivered RPUs unreadable: {e}"));
+    assert!(!delivered.is_empty(), "{route}: no video frames delivered");
+    // A remux may write another video timescale: compare in the source's.
+    let scale = source.first().map_or(1, |f| i128::from(f.timescale));
+    for frame in &mut delivered {
+        let ticks = frame.presentation * scale;
+        let own = i128::from(frame.timescale.max(1));
+        assert_eq!(
+            ticks % own,
+            0,
+            "{route}: delivered time {} in 1/{own} s is no source tick (1/{scale} s)",
+            frame.presentation
+        );
+        frame.presentation = ticks / own;
+        frame.timescale = u32::try_from(scale).expect("timescale");
+    }
+    let kept = |blocks: &[ExtBlock]| -> Vec<ExtBlock> {
+        match keeping {
+            BlockKeeping::Every => blocks.to_vec(),
+            BlockKeeping::Unread => blocks.iter().filter(|b| !b.typed).cloned().collect(),
+        }
+    };
+    // Pair frames by presentation order: the delivered frames must be a run
+    // of consecutive source frames, each once and in order. Times place the
+    // run, not each frame: ffmpeg clamps a first frame's negative composition
+    // offset to zero, so one frame of a remux may sit off its source's time.
+    let mut source = source;
+    source.sort_by_key(|f| f.presentation);
+    delivered.sort_by_key(|f| f.presentation);
+    if let Some(pair) = delivered
+        .windows(2)
+        .find(|pair| pair[0].presentation == pair[1].presentation)
+    {
+        panic!("{route}: two delivered frames at {}", pair[0].presentation);
+    }
+    let first = &delivered[0];
+    let start = match offset {
+        Some(offset) => source
+            .iter()
+            .position(|f| f.presentation == first.presentation + offset)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{route}: the first delivered frame, at {}, has no source frame",
+                    first.presentation + offset
+                )
+            }),
+        None => source
+            .iter()
+            .position(|f| kept(&f.blocks) == kept(&first.blocks))
+            .unwrap_or_else(|| {
+                panic!("{route}: the first delivered frame matches no source frame")
+            }),
+    };
+    assert!(
+        start + delivered.len() <= source.len(),
+        "{route}: {} delivered frames from source frame {start}, the source has {}",
+        delivered.len(),
+        source.len()
+    );
+    for (n, (frame, from)) in delivered.iter().zip(&source[start..]).enumerate() {
+        let at = from.presentation;
+        let want = kept(&from.blocks);
+        assert!(
+            want.iter().any(|b| !b.typed),
+            "{route}: source frame at {at} carries no unread block, so it proves nothing"
+        );
+        let got = kept(&frame.blocks);
+        if got != want {
+            let levels = |b: &[ExtBlock]| b.iter().map(|b| b.level).collect::<Vec<_>>();
+            panic!(
+                "{route}: frame {n} (delivered at {}) is not source frame {} at {at}: levels {:?} for {:?}\n  got  {got:?}\n  want {want:?}",
+                frame.presentation,
+                start + n,
+                levels(&got),
+                levels(&want)
+            );
+        }
+    }
+    delivered.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

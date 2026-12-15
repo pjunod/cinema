@@ -10,7 +10,8 @@ name: Rust units
 # select   -> which crates' inputs differ from the merge-base, minus tests that
 #             already passed under the same content key (receipts).
 # archive  -> one cargo-nextest archive of those crates' test binaries.
-# shard    -> `nextest run --partition slice:i/N` on idle x64 runners; each pass
+# shard    -> `nextest run --partition slice:i/N` in one-job CI Fleet
+#             Firecracker VMs; each pass
 #             is checkpointed in the job log as it happens.
 # verdict  -> proves every planned test ran exactly once, publishes receipts.
 # baseline -> only when something failed: runs the failures at the merge-base;
@@ -98,13 +99,22 @@ jobs:
     name: "Rust units: build archive"
     needs: select
     if: github.server_url != 'https://github.com' && (needs.select.outputs.build == 'true')
-    runs-on: [ci-nonvoter-compile-amd64]
+    # Where the archive is built (docs/ci/RUST-UNIT-ARCHIVE-VM.md). RUST_UNITS_ARCHIVE=aws
+    # (a repository variable, so switching it re-keys nothing) asks for a 16-CPU VM that
+    # ci-fleet's overflow scaler launches for this one job and terminates after it;
+    # anything else is the compile pool. The label, the container's options and the
+    # checked bounds each read the variable, and it is read from `vars`, not from a
+    # needed job's output: the forge can then place this job when the run is created,
+    # and a failed select skips it instead of failing the whole run. The forge reads it
+    # when the run is created and the runner when it takes the job; the second step
+    # fails the job if the two readings put it on the wrong machine.
+    runs-on: ${{ fromJSON(vars.RUST_UNITS_ARCHIVE == 'aws' && '["ci-nonvoter-archive-amd64"]' || '["ci-nonvoter-compile-amd64"]') }}
     # The same private CI image as ci.yml's full Rust lane: Rust 1.97.1, the
     # Jellyfin FFmpeg 8 build and the native libraries. Its digest is part of
     # every crate's key through this file.
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      options: ${{ vars.RUST_UNITS_ARCHIVE == 'aws' && '--memory 56g --memory-swap 56g --cpus 16 --cpuset-cpus 0-15 --pids-limit 8192' || '--memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096' }}
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -130,7 +140,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in ${{ vars.RUST_UNITS_ARCHIVE == 'aws' && 'memory.max=60129542144 memory.swap.max=0 ''cpu.max=1600000 100000'' cpuset.cpus.effective=0-15 pids.max=8192' || 'memory.max=21474836480 memory.swap.max=0 ''cpu.max=400000 100000'' cpuset.cpus.effective=0-3 pids.max=4096' }}; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -139,11 +149,23 @@ jobs:
               exit 1
             fi
           done
+      - name: Refuse a runner that is not this route's
+        shell: sh
+        run: |
+          # The archive VM's runner names its pool to every job (CI_FLEET_OVERFLOW_POOL in
+          # its config); no other runner sets it. The VM's 56 GiB and 16 Cargo jobs must not
+          # run anywhere else, and the compile pool's one-job build must not run on the VM.
+          want=${{ vars.RUST_UNITS_ARCHIVE == 'aws' && 'archive' || 'none' }}
+          have="${CI_FLEET_OVERFLOW_POOL:-none}"
+          if [ "$have" != "$want" ]; then
+            echo "this job's bounds are for runner pool '$want', but its runner's pool is '$have'" >&2
+            exit 1
+          fi
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Size Cargo parallelism from the container's limits
-        run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"
+        run: python3 scripts/ci-cargo-jobs --profile archive >> "$GITHUB_ENV"
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-native-deps
         with:
@@ -176,15 +198,20 @@ jobs:
           python3 -m validation.rust_units check-graph --metadata target/rust-units/metadata.json
       # The whole unit workspace is built so feature unification is exactly
       # `make unit`'s (plurx-core gets hiqlite-store from plurxd); the archive
-      # holds only the due crates' test binaries. Unchanged crates are fresh
-      # in the persistent target directory, so this costs what changed.
+      # holds only the due crates' test binaries. On the compile pool unchanged
+      # crates are fresh in the persistent target directory, so this costs what
+      # changed; the archive VM starts empty and builds everything.
       - name: Build the due crates' tests into one nextest archive
         run: |
           filter="$(python3 -m validation.rust_units archive-filter)"
           echo "archive filterset: $filter"
+          started="$(date +%s)"
           cargo nextest archive --locked --workspace --exclude plurx-cluster-check \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           ls -l target/rust-units/archive.tar.zst
+          # Each build measures the rule that sized it (scripts/ci-cargo-jobs). The line is
+          # a measurement, never a verdict: --report prints what it could read and exits 0.
+          python3 scripts/ci-cargo-jobs --report "$(( $(date +%s) - started ))"
       - name: Plan the shards
         id: plan
         # RUST_UNITS_FANOUT=aws (a repository variable, so switching it re-keys nothing) runs a plan
@@ -207,7 +234,8 @@ jobs:
             target/rust-units/listing.json
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          # Forgejo rounds down the remaining time. Request two days to retain one.
+          retention-days: 2
           compression-level: 0
       - name: Keep the plan for the verdict
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -235,22 +263,24 @@ jobs:
     name: "Rust units shard ${{ matrix.shard }}"
     needs: rust_units_archive
     if: github.server_url != 'https://github.com' && (needs.rust_units_archive.outputs.shards != '[]')
-    # Any idle x64 `general` runner. The container caps each shard at the
-    # fleet's general-job budget, so a shard on a production voter host is
-    # bounded exactly like every other general job (docs/ci/RUNNER-DISK.md).
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    # Each shard in a fresh one-job CI Fleet Firecracker VM (3 vCPU, 9 GiB)
+    # on the non-voter slots the shards policy lists, not on the shared
+    # `general` pool: sixteen shards a lane there queued behind every other
+    # general job and ran up to 55 minutes on its slowest hosts. The guest
+    # gives the container the VM's vCPUs and its memory less 2 GiB, which the
+    # options and the bounds check below say again.
+    runs-on: [ci-fleet-plurx-shards-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 7168m --memory-swap 7168m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     defaults:
       run:
         shell: bash
-    # About 700 tests: 10 to 16 minutes of tests on a 3-CPU runner and up to
-    # about 55 on the slowest general runner (2-CPU quota, slower cores), plus
-    # two minutes to fetch the archive. The rest is room for one hung test,
+    # About 700 tests: 10 to 16 minutes of tests on 3 whole vCPUs, plus two
+    # minutes to fetch the archive. The rest is room for one hung test,
     # which nextest ends after 20 minutes (docs/ci/RUST-UNIT-FANOUT.md §8).
     timeout-minutes: 90
     strategy:
@@ -258,6 +288,33 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.rust_units_archive.outputs.shards) }}
     steps:
+      - name: Verify the container bounds the VM's guest set
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=7516192768 memory.swap.max=0 'cpu.max=300000 100000' cpuset.cpus.effective=0-2 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -464,6 +521,105 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 90
+      - name: Publish the plurxd-admission receipt
+        if: always() && steps.verdict.outputs.key_plurxd_admission != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-admission-${{ steps.verdict.outputs.key_plurxd_admission }}
+          path: target/rust-units/receipts/plurxd-admission/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Publish the plurxd-app receipt
+        if: always() && steps.verdict.outputs.key_plurxd_app != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-app-${{ steps.verdict.outputs.key_plurxd_app }}
+          path: target/rust-units/receipts/plurxd-app/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Publish the plurxd-base receipt
+        if: always() && steps.verdict.outputs.key_plurxd_base != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-base-${{ steps.verdict.outputs.key_plurxd_base }}
+          path: target/rust-units/receipts/plurxd-base/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Publish the plurxd-cluster receipt
+        if: always() && steps.verdict.outputs.key_plurxd_cluster != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-cluster-${{ steps.verdict.outputs.key_plurxd_cluster }}
+          path: target/rust-units/receipts/plurxd-cluster/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Publish the plurxd-catalog-http receipt
+        if: always() && steps.verdict.outputs.key_plurxd_catalog_http != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-catalog-http-${{ steps.verdict.outputs.key_plurxd_catalog_http }}
+          path: target/rust-units/receipts/plurxd-catalog-http/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Publish the plurxd-http receipt
+        if: always() && steps.verdict.outputs.key_plurxd_http != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-http-${{ steps.verdict.outputs.key_plurxd_http }}
+          path: target/rust-units/receipts/plurxd-http/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Publish the plurxd-media receipt
+        if: always() && steps.verdict.outputs.key_plurxd_media != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-media-${{ steps.verdict.outputs.key_plurxd_media }}
+          path: target/rust-units/receipts/plurxd-media/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Publish the plurxd-media-core receipt
+        if: always() && steps.verdict.outputs.key_plurxd_media_core != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-media-core-${{ steps.verdict.outputs.key_plurxd_media_core }}
+          path: target/rust-units/receipts/plurxd-media-core/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Publish the plurxd-playback receipt
+        if: always() && steps.verdict.outputs.key_plurxd_playback != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-playback-${{ steps.verdict.outputs.key_plurxd_playback }}
+          path: target/rust-units/receipts/plurxd-playback/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Publish the plurxd-telemetry receipt
+        if: always() && steps.verdict.outputs.key_plurxd_telemetry != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-telemetry-${{ steps.verdict.outputs.key_plurxd_telemetry }}
+          path: target/rust-units/receipts/plurxd-telemetry/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+      - name: Publish the plurxd-version receipt
+        if: always() && steps.verdict.outputs.key_plurxd_version != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-units-plurxd-version-${{ steps.verdict.outputs.key_plurxd_version }}
+          path: target/rust-units/receipts/plurxd-version/receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
       - name: Hand the failures to the merge-base check
         if: always() && steps.verdict.outputs.failures == 'true'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -590,20 +746,54 @@ jobs:
         env:
           PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe
         run: |
-          mapfile -t filters < <(cd "$RUST_UNITS_TOOLS" && python3 -m validation.rust_units \
-            baseline-filter --failures "$RUST_UNITS_TOOLS/failures.json")
           output="$RUST_UNITS_TOOLS/merge-base-nextest.log"
+          listing="$RUST_UNITS_TOOLS/merge-base-listing.json"
+          # Which test binaries the merge-base builds: nextest rejects the
+          # whole invocation (exit 94) when one filter names a binary that
+          # does not exist there, such as a crate or target new at head.
+          set +e
+          cargo nextest list --locked --workspace --exclude plurx-cluster-check \
+            --config-file "$RUST_UNITS_TOOLS/nextest.toml" --profile ci --run-ignored all \
+            --message-format json > "$listing"
+          listed=$?
+          set -e
+          base=()
+          if [ "$listed" -eq 0 ]; then
+            base=(--base-listing "$listing")
+          else
+            echo "merge-base nextest list exited $listed; filtering by head ids alone"
+          fi
+          # A file, not process substitution, so a crash fails the step
+          # instead of reading as "nothing to run at the merge-base".
+          (cd "$RUST_UNITS_TOOLS" && python3 -m validation.rust_units \
+            baseline-filter --failures "$RUST_UNITS_TOOLS/failures.json" "${base[@]}") \
+            > "$RUST_UNITS_TOOLS/merge-base-filters.txt"
+          mapfile -t filters < "$RUST_UNITS_TOOLS/merge-base-filters.txt"
+          # The container's /tmp is an overlay, which custody refuses as a
+          # durable filesystem; run on the checkout's disk as the shards do
+          # (validation.rust_units.use_checkout_test_tmp), or every custody
+          # test reads as failing at the merge-base.
+          mkdir -p target/rust-units
+          TMPDIR="$(mktemp -d "$PWD/target/rust-units/shard-tmp-XXXXXX")"
+          export TMPDIR
           args=()
           for expression in "${filters[@]}"; do args+=(-E "$expression"); done
-          set +e
-          cargo nextest run --locked --workspace --exclude plurx-cluster-check \
-            --config-file "$RUST_UNITS_TOOLS/nextest.toml" --profile ci --no-fail-fast \
-            --color never --run-ignored all --test-threads 2 "${args[@]}" 2>&1 | tee "$output"
-          echo "merge-base nextest exited ${PIPESTATUS[0]}"
-          set -e
+          if [ "${#args[@]}" -eq 0 ]; then
+            # No failing test's binary exists at the merge-base; an
+            # unfiltered run would run everything instead.
+            echo "no failing test's binary exists at the merge-base" | tee "$output"
+          else
+            set +e
+            cargo nextest run --locked --workspace --exclude plurx-cluster-check \
+              --config-file "$RUST_UNITS_TOOLS/nextest.toml" --profile ci --no-fail-fast \
+              --color never --run-ignored all --test-threads 2 "${args[@]}" 2>&1 | tee "$output"
+            echo "merge-base nextest exited ${PIPESTATUS[0]}"
+            set -e
+          fi
+          rm -rf -- "$TMPDIR"
           cd "$RUST_UNITS_TOOLS"
           python3 -m validation.rust_units classify \
-            --failures "$RUST_UNITS_TOOLS/failures.json" --log "$output"
+            --failures "$RUST_UNITS_TOOLS/failures.json" --log "$output" "${base[@]}"
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         continue-on-error: true

@@ -154,7 +154,7 @@ ANDROID_JVM_PATHS = (
 # the `web.experience` point's compiled surface, minus prose.
 WEB_LAYOUT_PATHS = (
     "brand/tokens.css",
-    "crates/plurxd/src/http/web.rs",
+    "crates/plurxd-http/src/http/web.rs",
     "crates/plurxd/src/web/**",
     "scripts/contrast-*",
     "scripts/control-reporter-browser-check",
@@ -240,16 +240,24 @@ RELEASE_BUILD_PATHS = (
     "**/build.rs",
     # build.rs includes these with #[path]; `**/build.rs` alone misses them.
     "crates/plurxd/build_support/**",
+    "crates/plurxd-version/build_support/**",
     "Dockerfile",
     "Dockerfile.media-runtime",
     "scripts/media-runtime",
     ".forgejo/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
-    # against the pinned dependency image, whose inputs include the last two.
+    # against the pinned dependency image, whose inputs include the vendored
+    # parser crates that libdovi and dovi_tool are built from. Both are
+    # checked against the synthetic CM4+ vectors before they ship.
     "tools/dv_processing/**",
-    "tools/dv_quality/backends/parsed-rpu/fetch_parser.py",
-    "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock",
+    "vendor/dolby_vision/**",
+    "vendor/bitvec_helpers/**",
+    "crates/plurx-core/tests/fixtures/dv-synthetic/**",
     "rust-toolchain.toml",
+    # package-smoke resolves its toolchain build context with this script
+    # and refuses an image the script says was built from another recipe.
+    "scripts/rust-toolchain-image",
+    ".forgejo/workflows/rust-toolchain-image.yml",
     # Copied into the runtime-assets stage that package-smoke builds.
     "scripts/build-static-ffprobe",
     "scripts/ci-buildkit-prune",
@@ -273,10 +281,13 @@ CONTAINER_PATHS = (
     "scripts/media-runtime",
     ".forgejo/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
-    # against the pinned dependency image, whose inputs include the last two.
+    # against the pinned dependency image, whose inputs include the vendored
+    # parser crates that libdovi and dovi_tool are built from. Both are
+    # checked against the synthetic CM4+ vectors before they ship.
     "tools/dv_processing/**",
-    "tools/dv_quality/backends/parsed-rpu/fetch_parser.py",
-    "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock",
+    "vendor/dolby_vision/**",
+    "vendor/bitvec_helpers/**",
+    "crates/plurx-core/tests/fixtures/dv-synthetic/**",
     "deploy/**",
     "plurx.example.toml",
     "rust-toolchain.toml",
