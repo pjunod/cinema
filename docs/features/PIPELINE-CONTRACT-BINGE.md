@@ -142,7 +142,9 @@ SQL on SQLite (v162) and Hiqlite, versioned as one object set
 - `plan_shows` does not say who started a plan. The per-show `binge_status`
   read does (`requested_by.user_id`, the requester's wire user id), and the
   poller records it on the mirror row (`requested_by`), where it survives
-  later `plan_shows` refreshes.
+  later `plan_shows` refreshes. The requester is internal, used only to
+  bind invitations: the binge routes (PR4) must not show it to anyone who
+  is not a member of the plan.
 - `binge_member` is `requested` until Curator shows the person active, then
   `active`; only `active` is consent.
 - `binge_invitation` keeps who was invited. An invitation joins only the plan
@@ -150,8 +152,13 @@ SQL on SQLite (v162) and Hiqlite, versioned as one object set
   plan, or when the mirror shows an open plan for its show whose
   `requested_by` is the inviter. If the show's open plan was started by
   someone else, the inviter's start was absorbed, and the invitation
-  expires. An unbound accept changes nothing. An accept records a
-  `requested` member and queues the `binge_join` in the same transaction.
+  expires. This can expire an invitation made just before a read too early,
+  if the mirror still lists a plan that is ending and was started by
+  someone else. That fails closed: nobody joins the wrong plan, and the
+  inviter invites again. An invitation takes its show's ids from the show
+  item, so the plan check and the join event use the same show. An unbound
+  accept changes nothing. An accept records a `requested` member and queues
+  the `binge_join` in the same transaction.
   An invitation still unbound after 7 days expires. The invite route also
   checks that the inviter may see the invitee and the show.
 - `binge_skip`, `binge_holder_ref` (precomputed HMACs) and

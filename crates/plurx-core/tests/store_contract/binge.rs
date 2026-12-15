@@ -225,8 +225,6 @@ async fn the_plan_show_mirror_is_replaced_whole_and_ends_what_left() {
             .binge_invitation_create(&NewBingeInvitation {
                 id: "inv_42",
                 show_item: show_42,
-                show_tmdb: None,
-                show_imdb: Some("tt0903747"),
                 inviter: b,
                 invitee: a,
                 plan_id: Some(42),
@@ -381,8 +379,6 @@ async fn invitations_join_only_the_plan_their_inviter_started() {
         let invitation = |id: &'static str, plan_id: Option<i64>| NewBingeInvitation {
             id,
             show_item,
-            show_tmdb: Some(95_396),
-            show_imdb: None,
             inviter,
             invitee,
             plan_id,
@@ -492,6 +488,25 @@ async fn invitations_join_only_the_plan_their_inviter_started() {
                 .expect("not the requester"),
             "{backend}: only the requester names their plan"
         );
+        // The show comes from the item, not the caller: a plan for another
+        // show is refused, and the stored ids are the item's.
+        let (elsewhere, _) = show(store.as_ref(), "Elsewhere", Some(2_024)).await;
+        assert!(
+            !store
+                .binge_invitation_create(&NewBingeInvitation {
+                    show_item: elsewhere,
+                    ..invitation("inv_elsewhere", Some(41))
+                })
+                .await
+                .expect("another show"),
+            "{backend}: a plan for another show is refused"
+        );
+        assert!(store
+            .binge_invitation_list_for(invitee)
+            .await
+            .expect("list")
+            .iter()
+            .all(|i| i.show_tmdb == Some(95_396) && i.show_imdb.is_none()));
 
         assert_eq!(
             store
@@ -562,8 +577,6 @@ async fn invitations_join_only_the_plan_their_inviter_started() {
         let absorbed = |id: &'static str, created_at: i64| NewBingeInvitation {
             id,
             show_item: absorbed_show,
-            show_tmdb: Some(1_399),
-            show_imdb: None,
             inviter,
             invitee,
             plan_id: None,
@@ -612,7 +625,6 @@ async fn invitations_join_only_the_plan_their_inviter_started() {
         assert!(store
             .binge_invitation_create(&NewBingeInvitation {
                 show_item: unplanned_show,
-                show_tmdb: Some(77),
                 ..invitation("inv_unplanned", None)
             })
             .await
@@ -848,8 +860,6 @@ async fn skips_are_set_and_cleared_and_a_deleted_users_binge_rows_go_with_them()
                 .binge_invitation_create(&NewBingeInvitation {
                     id,
                     show_item,
-                    show_tmdb: Some(95_396),
-                    show_imdb: None,
                     inviter,
                     invitee,
                     plan_id: None,
@@ -952,8 +962,6 @@ async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
             .binge_invitation_create(&NewBingeInvitation {
                 id: "inv_import",
                 show_item,
-                show_tmdb: Some(95_396),
-                show_imdb: None,
                 inviter: user,
                 invitee,
                 plan_id: Some(41),

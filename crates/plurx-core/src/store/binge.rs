@@ -322,16 +322,15 @@ pub struct BingeMember {
     pub state: BingeMemberState,
 }
 
-/// What an invitation write records. The id is made by the caller. With a
-/// `plan_id`, the plan must be open, for the invitation's show, and started
-/// by the inviter; without one, the invitation is bound later (see the
-/// module docs).
+/// What an invitation write records. The id is made by the caller. The
+/// show's ids are copied from `show_item` by the store, so the plan check,
+/// the binding and the join event all use the same show. With a `plan_id`,
+/// the plan must be open, for that show, and started by the inviter;
+/// without one, the invitation is bound later (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NewBingeInvitation<'a> {
     pub id: &'a str,
     pub show_item: i64,
-    pub show_tmdb: Option<i64>,
-    pub show_imdb: Option<&'a str>,
     pub inviter: i64,
     pub invitee: i64,
     pub plan_id: Option<i64>,
@@ -449,7 +448,9 @@ impl BingePlanEvent<'_> {
 /// `created_at`) is Unix seconds.
 #[async_trait]
 pub trait BingeStore: Send + Sync {
-    /// The open plans' shows, as last mirrored.
+    /// The open plans' shows, as last mirrored. `requested_by` is for the
+    /// store's own binding: a route must not show it to anyone who is not a
+    /// member of the plan.
     async fn binge_plan_shows(&self) -> Result<Vec<BingePlanShow>, StoreError>;
     /// Replace the mirror with `shows` (from a successful `plan_shows` read
     /// begun at `refreshed_at`), and end what belonged to plans that left:
@@ -501,8 +502,8 @@ pub trait BingeStore: Send + Sync {
     async fn binge_member_leave(&self, plan_id: i64, user_id: i64) -> Result<bool, StoreError>;
 
     /// Record a pending invitation. `false` for a repeated id, a missing
-    /// user, someone inviting themselves, a `show_item` that is not a show,
-    /// or a `plan_id` that is not an open plan for the show started by the
+    /// user, someone inviting themselves, a `show_item` that is not a show
+    /// with an id Curator can match, or a `plan_id` that is not an open plan for the show started by the
     /// inviter. Whether the inviter may see the invitee and the show is
     /// checked by the caller (PR4's invite route), not here.
     async fn binge_invitation_create(
@@ -861,20 +862,19 @@ impl<T: Backend> BingeStore for T {
             .sharing_txn(vec![(
                 "INSERT INTO binge_invitation\
                  (id,show_tmdb,show_imdb,show_item,inviter,invitee,plan_id,created_at,state) \
-                 SELECT json_extract($1,'$.id'),json_extract($1,'$.show_tmdb'),\
-                 json_extract($1,'$.show_imdb'),json_extract($1,'$.show_item'),\
+                 SELECT json_extract($1,'$.id'),s.tmdb_id,s.imdb_id,s.id,\
                  json_extract($1,'$.inviter'),json_extract($1,'$.invitee'),\
                  json_extract($1,'$.plan_id'),json_extract($1,'$.created_at'),'pending' \
-                 WHERE json_extract($1,'$.inviter')<>json_extract($1,'$.invitee') \
-                 AND (json_extract($1,'$.show_tmdb') IS NOT NULL OR json_extract($1,'$.show_imdb') IS NOT NULL) \
+                 FROM items s WHERE s.id=json_extract($1,'$.show_item') AND s.kind='show' \
+                 AND (s.tmdb_id IS NOT NULL OR s.imdb_id IS NOT NULL) \
+                 AND json_extract($1,'$.inviter')<>json_extract($1,'$.invitee') \
                  AND (SELECT count(*) FROM users WHERE id IN \
                       (json_extract($1,'$.inviter'),json_extract($1,'$.invitee')))=2 \
-                 AND EXISTS (SELECT 1 FROM items s WHERE s.id=json_extract($1,'$.show_item') AND s.kind='show') \
                  AND (json_extract($1,'$.plan_id') IS NULL OR EXISTS (SELECT 1 FROM binge_plan_show p \
                       JOIN jellyfin_entity_ids j ON j.wire_id=p.requested_by AND j.entity_kind='user' \
                       AND j.native_id=json_extract($1,'$.inviter') AND j.retired=0 \
                       WHERE p.plan_id=json_extract($1,'$.plan_id') \
-                      AND (p.tmdb=json_extract($1,'$.show_tmdb') OR p.imdb=json_extract($1,'$.show_imdb')))) \
+                      AND (p.tmdb=s.tmdb_id OR p.imdb=s.imdb_id))) \
                  ON CONFLICT(id) DO NOTHING"
                     .into(),
                 vec![json(invitation)?.into()],
