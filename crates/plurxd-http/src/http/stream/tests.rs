@@ -2078,16 +2078,9 @@ fn content_types() {
     assert_eq!(content_type(Path::new("a.pdf")), "application/pdf");
 }
 
-/// The backfill writes chapters into the stored probe without disturbing
-/// what else is in it — and refuses to invent a document for a file whose
-/// probe never succeeded, because `probe_json IS NULL` is the fingerprint
-/// the repair job keys on.
-/// How long the stored-marker decision test lets a decision run before calling
-/// it a hang. The test's claim is that the decision reads stored markers and
-/// never probes or backfills; the assertions on the unchanged probe JSON, the
-/// absent annotation set and the empty analysis queue prove that. A two-second
-/// bound only measured how busy the shard was (14.0 s on a loaded lane, 5.2 s
-/// alone), so it is a hang guard here, not a latency claim.
+/// Bound hangs on loaded shards. The test checks the stored markers and
+/// verifies that the decision leaves no backfill or queued analysis. A probe
+/// attempt that fails without side effects is outside these assertions.
 const STORED_MARKER_TEST_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[tokio::test]
