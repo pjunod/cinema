@@ -4228,6 +4228,7 @@ mod tests {
 
     fn hevc_source(hdr: Option<&str>) -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,
@@ -5247,6 +5248,7 @@ mod tests {
 
         let src = plurx_core::testfixtures::source("clean-cra");
         let file = MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,

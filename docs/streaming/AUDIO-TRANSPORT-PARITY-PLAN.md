@@ -218,6 +218,63 @@ action variant; the split rendition and encoded VOD seal the selected index,
 so they take no companion yet. Rank 6 is today's ladder: FFmpeg's
 AC-3/E-AC-3 encoders stop at 5.1.
 
+**Built (slice 6b part 1, the equivalence fact as an input; decisions
+A-3BB547CF, revised by A-A30056E5).** Ranks 2 and 5 now have their proof:
+a measured equivalence, recorded per file as a probe-document graft
+(`plurx_audio_equivalence_v1`, `scan::audio_equivalence`). Storing it as a
+graft rather than a table gives the right invalidation for free. The
+record names both tracks by index, codec, channels and profile, and track
+indices only mean something against the probe revision they were measured
+on, so a probe republish drops the record.
+- **Measurement.** The centre channels of both tracks are decoded at 8 kHz
+  over 12 windows of 30 s, spread over 3 to 97% of the title. A coarse lag
+  comes from log-energy envelopes (±2 s, 10 ms hops), then a fine lag from
+  waveform correlation with parabolic interpolation.
+- **Verdicts.**
+  - Agreement is judged on 2 s blocks at the window's lag; a window reports
+    its worst block.
+  - A window where either track decoded short, where one side has signal
+    and the other is silent, or with a non-finite value counts against
+    equivalence. Only a window silent on both sides is no evidence.
+  - *Equivalent* needs at least 8 windows with signal, every block with
+    NCC ≥ 0.85 and a gain-matched residual ≤ −12 dB, and every lag within
+    1 ms of the median.
+  - Too few windows with signal is *inconclusive*, which is terminal for
+    the algorithm revision.
+  - Anything else is *different*.
+- **Candidates.** Same stated language, different codecs, neither
+  commentary nor description (by disposition or by title), a provable front
+  centre, and at least one carrying object audio.
+- **Consumption.**
+  - Every file read projects the graft into `MediaFile::audio_equivalence`,
+    keeping only *equivalent* pairs whose identities still match the
+    probe and whose lag is at most 10 ms.
+  - A sync offset forces an encode, so the lag is tolerated, not applied.
+  - Every `resolve_program_audio` call site therefore passes the same proof
+    from the file it already holds, and a decision and its later re-proof
+    cannot disagree.
+  - `same_program_companions` accepts a measured sibling alongside a shared
+    stream id; dispositions still exclude.
+- **Production.** A background job, `audio_equivalence_scan`, measures and
+  grafts. It is modelled on the Dolby Vision levels pass and shares its
+  maintenance lane, admission and preemption.
+  - One durable job per source generation, keyed by file, size, mtime and
+    algorithm revision.
+  - Candidates are paged by one SQL predicate (`needs_measure_sql`), which
+    also gates enqueue demand and the publication graft.
+  - The graft and the job's completion commit atomically under the claim.
+  - Each pair and window is one admitted, source-fenced FFmpeg run; a pair
+    the decoder refuses is recorded inconclusive. An accurate input
+    seek and `first_pts=0` keep the tracks on the container's timeline.
+  - Every source the pass reads gets a record, so none is selected again
+    under the same algorithm: a source with no candidate pair is recorded
+    with no pairs, and a title too short for the windows as inconclusive.
+  - A source that keeps failing is recorded as unreadable.
+- **Not yet.** Thresholds are from synthetic re-encodes and dubs. They are
+  confirmed on the library (The Wild Robot, Wicked, Bring Her Back) before
+  any change to `ALGORITHM`. The split rendition and encoded VOD still seal
+  the selected index.
+
 ### 3.3 Object audio and profiles as facts
 
 - **Probe:** `AudioStream.profile` stores ffprobe's bounded, opaque audio
