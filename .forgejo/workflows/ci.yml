@@ -2143,9 +2143,6 @@ jobs:
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && ((needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true') || needs.scope.outputs.desktop_macos == 'true')
     runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]
-    concurrency:
-      group: plurx-apple-silicon-heavy
-      cancel-in-progress: false
     # Full mobile units precede the same mandatory native suite as the fast lane.
     timeout-minutes: 120
     env:
@@ -2311,9 +2308,6 @@ jobs:
     needs: [scope, preflight, android_apks]
     if: ${{ github.server_url != 'https://github.com' && (!cancelled() && needs.scope.result == 'success' && needs.preflight.result == 'success' && needs.scope.outputs.android_device == 'true' && needs.scope.outputs.retain_android_device != 'true' && needs.preflight.outputs.android_device_retained != 'true') }}
     runs-on: [self-hosted, macOS, ARM64, lab, apple, primary]
-    concurrency:
-      group: plurx-apple-silicon-heavy
-      cancel-in-progress: false
     timeout-minutes: 35
     env:
       PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -2436,11 +2430,11 @@ jobs:
   package_smoke:
     name: package and smoke (${{ matrix.arch }})
     runs-on: ${{ fromJSON(matrix.runs_on) }}
-    concurrency:
-      # Forgejo coerces logical operators to booleans. Format the selected
-      # template directly so ARM64 shares the full Apple and device group.
-      group: ${{ format(matrix.concurrency_group, github.run_id) }}
-      cancel-in-progress: false
+    # No job-level concurrency group. The arm64 row, `apple` and
+    # `android_device` used to name `plurx-apple-silicon-heavy` so the laptop
+    # that carries all three would run one at a time; Forgejo accepts a
+    # job-level group and assigns the jobs together anyway (the browser gates
+    # found the same, see `vod_web`), so the group ordered nothing.
     needs: [scope, structure]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.release_build == 'true' || needs.scope.outputs.container == 'true')
     timeout-minutes: ${{ matrix.timeout_minutes }}
@@ -2449,7 +2443,6 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            concurrency_group: plurx-package-{0}-amd64
             timeout_minutes: 90
             compile_build_arg: ""
             ready_timeout_seconds: 60
@@ -2458,7 +2451,6 @@ jobs:
             docker_machine: x86_64
             runs_on: '["ci-nonvoter-heavy-amd64"]'
           - arch: arm64
-            concurrency_group: plurx-apple-silicon-heavy
             timeout_minutes: 150
             # The native 8-GiB guest needs a serial Cargo job budget for ThinLTO.
             compile_build_arg: CARGO_BUILD_JOBS=1
@@ -2557,12 +2549,40 @@ jobs:
           docker inspect --format 'BuildKit memory={{.HostConfig.Memory}} memory-swap={{.HostConfig.MemorySwap}}' "buildx_buildkit_${BUILDER}0"
       - name: Derive the binary-only Bookworm build
         id: binary-build
+        env:
+          REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
         run: |
+          set -euo pipefail
           python3 -m validation.release_dockerfile --binary-export \
             Dockerfile Dockerfile.binaries
           echo "source_date_epoch=$(git log -1 --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
+          # Assigned first: a refusal (no pin, or a pin made for another
+          # recipe) fails this step, not the next one on an empty reference.
+          toolchain_image="$(scripts/rust-toolchain-image reference "$REGISTRY")"
+          echo "toolchain_image=$toolchain_image" >> "$GITHUB_OUTPUT"
       - name: Preflight package workspace space
         run: scripts/release-package-candidate --check-space .
+      # Both builds below pull from the fleet registry: the compile takes its
+      # digest-pinned toolchain image there, and Dockerfile.release starts
+      # FROM the private, digest-pinned media runtime. Their builder needs the
+      # same fleet credential the publishers use.
+      - name: Authenticate the builds to the private fleet registry
+        uses: https://github.com/docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          username: fleet
+          password: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+      # The image records the recipe it was built from. A pin edited by hand,
+      # or a stage changed without a publication, stops here with the bump
+      # instructions instead of compiling on another base or compiler.
+      - name: Require the toolchain image published from this tree
+        env:
+          BUILDER: ${{ steps.buildx-cache.outputs.builder-name }}
+          IMAGE: ${{ steps.binary-build.outputs.toolchain_image }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect --builder "$BUILDER" "$IMAGE" --format '{{json .Image}}' \
+            | scripts/rust-toolchain-image require-published
       - name: Compile and export the exact candidate binaries
         uses: https://github.com/docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -2572,6 +2592,10 @@ jobs:
           target: release-binaries
           platforms: linux/${{ matrix.arch }}
           outputs: type=local,dest=binary-export
+          # The published image stands in for the `build-toolchain` stage, so
+          # this build downloads no compiler (docs/ci/RUST-TOOLCHAIN-IMAGE.md).
+          build-contexts: |
+            build-toolchain=docker-image://${{ steps.binary-build.outputs.toolchain_image }}
           build-args: |
             ${{ matrix.compile_build_arg }}
             PLURX_BUILD_REF=${{ github.sha }}
@@ -2621,14 +2645,6 @@ jobs:
             release-bin/*.sha256
           if-no-files-found: error
           retention-days: 1
-      # Dockerfile.release starts FROM the private, digest-pinned media
-      # runtime; its builder needs the same fleet credential the publishers use.
-      - name: Authenticate the runtime build to the private media-runtime registry
-        uses: https://github.com/docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
-          username: fleet
-          password: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
       - name: Build the runtime from only the verified binaries
         uses: https://github.com/docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
