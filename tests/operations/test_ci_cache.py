@@ -1423,6 +1423,11 @@ class CiCacheContractCase(unittest.TestCase):
     def test_the_compiler_cache_is_opt_in_and_shared_by_every_lane(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture, _, environment = self._runner_fixture(directory)
+            # Model an empty cache consistently. An empty directory can use
+            # blocks on Linux, dropping the rounded GiB budget by one.
+            du = fixture / "bin" / "du"
+            du.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+            du.chmod(0o755)
             environment["COMPILER_CACHE"] = "false"
             _, outputs = self._configure(fixture, environment)
             self.assertNotIn("compiler_cache_dir", outputs)
