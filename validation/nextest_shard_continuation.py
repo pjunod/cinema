@@ -199,9 +199,13 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # nextest event stream and nextest runner move unchanged into validation/evidence.py, which
 # joins this harness and the manifest's; the frame prefixes, error class and every select,
 # shard, verdict, merge-base and archive command, filter, image and bound are unchanged.
+# rust-units.yml re-reviewed for unit shards in one-job CI Fleet Firecracker VMs: only the shard
+# job's runs-on (ci-fleet-plurx-shards-v1), its container options (7168m, no swap, 3 CPUs,
+# cpuset 0-2) and the matching first-step cgroup bounds check change, plus comments. The image,
+# every select, shard, verdict, merge-base and archive command, filter and partition are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '73b9a3bbcc2aad573541cf6477c7942d29322f540bf791e114b3f0b4a7307e48',
- '.github/workflows/rust-units.yml': 'd3f86a4a885fb4a074aca2b7e86afe07220f882f7e8d9aef555b8e06f5e0b5d1',
+ '.github/workflows/rust-units.yml': '53cb7b134f258bc096e864e44292b786b0c9b29264cb6745e7a8cfb8f1975639',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
