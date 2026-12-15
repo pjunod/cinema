@@ -111,11 +111,119 @@ pub(crate) fn validate_direct_daemon_exit(
     Ok(())
 }
 
+/// The fixed planning constructor's root reason. Restart closure recognizes
+/// only roots minted by that constructor, never another LiveOnly graph.
+pub(crate) const FIXED_PLANNING_ROOT_LIVE_ONLY_REASON: &str =
+    "original fixed planning root requires live task custody";
+
+/// Audit of one fixed planning P or M obligation whose original daemon was
+/// the init (PID 1) of a PID namespace that a later same-boot daemon recorded
+/// as destroyed. The private native proof is consumed by the dedicated journal
+/// command; this record never authorizes a current-runtime close or refund.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlanningNamespaceExit {
+    pub version: u32,
+    pub kind: PlanningNamespaceExitKind,
+    pub owner_id: Id,
+    pub graph_id: Id,
+    pub operation_id: Id,
+    pub closing_owner_id: Id,
+    /// The later-registered same-boot init whose namespace token equals the
+    /// original owner's. It may be the closing owner itself.
+    pub witness_owner_id: Id,
+    pub prior_operation_id: Id,
+    pub prior_sequence: i64,
+    pub prior_phase: crate::resource_custody::Phase,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PlanningNamespaceExitKind {
+    PlanningPidNamespaceExtinctV1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanningScope {
+    /// The P graph: fixed planning roots, one discovered source, one probe
+    /// task and one engine task. Every member is a process, descriptor,
+    /// pipe, task or allocation of the original daemon's process graph.
+    Probe,
+    /// The companion M graph: daemon-resident metadata memory only.
+    Metadata,
+}
+
+fn fixed_planning_root(plan: &super::super::PlannedMember) -> bool {
+    plan.kind == super::super::MemberKind::Root
+        && plan.adapter == super::super::Adapter::ProcessRoot
+        && plan.adapter_version == 1
+        && plan.domain == "local_process_observation_v1"
+        && plan.owned_by.is_none()
+        && plan.depends_on.is_empty()
+        && plan.maximum_cardinality == 1
+        && plan.protected_paths.is_empty()
+        && matches!(&plan.recovery, super::super::RecoveryMethod::LiveOnly { reason }
+            if reason == FIXED_PLANNING_ROOT_LIVE_ONLY_REASON)
+}
+
+/// Only the immutable fixed planning shapes qualify. A graph with scratch,
+/// cgroup, tuner, remote, direct-source or any other external member, or any
+/// root not minted by the planning constructor, is not in scope: its custody
+/// can outlive the original process graph.
+pub(crate) fn planning_namespace_scope(manifest: &Manifest) -> Result<PlanningScope, CustodyError> {
+    validate_manifest(manifest)?;
+    if let [MemberPlan::FixedProbeMetadataV1 { slot, .. }] = manifest.members.as_slice() {
+        if slot.owned_by.is_none() && slot.depends_on.is_empty() {
+            return Ok(PlanningScope::Metadata);
+        }
+        return Err(codec::invalid());
+    }
+    let (mut roots, mut sources, mut tasks_v1, mut tasks_v2, mut engines) = (0, 0, 0, 0, 0);
+    for member in &manifest.members {
+        match member {
+            MemberPlan::LegacyV1 { planned } if fixed_planning_root(planned) => roots += 1,
+            MemberPlan::FixedProbeDiscoverSourceV1 { .. }
+            | MemberPlan::FixedProbeDiscoverSourceV2 { .. } => sources += 1,
+            MemberPlan::FixedProbeDiscoverTaskV1 { .. } => tasks_v1 += 1,
+            MemberPlan::FixedProbeDiscoverTaskV2 { .. } => tasks_v2 += 1,
+            MemberPlan::FixedPlanningEngineTaskV1 { .. } => engines += 1,
+            _ => return Err(codec::invalid()),
+        }
+    }
+    let expected_roots = match (tasks_v1, tasks_v2) {
+        (1, 0) => 4,
+        (0, 1) => 5,
+        _ => return Err(codec::invalid()),
+    };
+    if roots != expected_roots || sources != 1 || engines != 1 {
+        return Err(codec::invalid());
+    }
+    Ok(PlanningScope::Probe)
+}
+
+pub(crate) fn validate_planning_namespace_exit(
+    manifest: &Manifest,
+    record: &PlanningNamespaceExit,
+) -> Result<PlanningScope, CustodyError> {
+    let scope = planning_namespace_scope(manifest)?;
+    if record.version != 1
+        || record.owner_id != manifest.owner_id
+        || record.graph_id != manifest.graph_id
+        || record.closing_owner_id == record.owner_id
+        || record.witness_owner_id == record.owner_id
+        || record.prior_sequence <= 0
+        || record.prior_phase == crate::resource_custody::Phase::Settled
+    {
+        return Err(codec::invalid());
+    }
+    Ok(scope)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SettlementDocument {
     Physical(Settlement),
     NeverArmed(NeverArmed),
     DirectDaemonExit(DirectDaemonExit),
+    PlanningNamespaceExit(PlanningNamespaceExit),
 }
 pub(crate) fn decode_settlement(json: &str) -> Result<SettlementDocument, CustodyError> {
     #[derive(Deserialize)]
@@ -130,6 +238,13 @@ pub(crate) fn decode_settlement(json: &str) -> Result<SettlementDocument, Custod
                 return Err(codec::invalid());
             }
             Ok(SettlementDocument::DirectDaemonExit(value))
+        }
+        Some("planning_pid_namespace_extinct_v1") => {
+            let value: PlanningNamespaceExit = codec::decode(json)?;
+            if value.version != 1 {
+                return Err(codec::invalid());
+            }
+            Ok(SettlementDocument::PlanningNamespaceExit(value))
         }
         Some("prepared_never_armed") => {
             let value: NeverArmed = codec::decode(json)?;

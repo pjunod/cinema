@@ -1452,20 +1452,17 @@ pub(super) fn preserve_prepared_audio(
     // not the encoder's bytes. A full-encode VOD successor can never copy
     // audio, so a byte comparison refused every Original→rung switch from a
     // copy session even when both deliver stereo AAC. The splice is a
-    // discontinuity; only a codec or channel-count change is unsafe there.
-    if candidate
-        .audio_delivery
-        .as_ref()
-        .and_then(|audio| audio.presentation_identity())
-        != predecessor
-            .audio_delivery
-            .as_ref()
-            .and_then(|audio| audio.presentation_identity())
-    {
+    // discontinuity; only a codec, channel-count or object-audio change is
+    // unsafe there (an Atmos copy and a plain encode share codec and bed).
+    if candidate.audio_delivery.as_ref().and_then(|audio| {
+        audio.presentation_identity_in(&source.audio_streams, candidate.audio_index)
+    }) != predecessor.audio_delivery.as_ref().and_then(|audio| {
+        audio.presentation_identity_in(&source.audio_streams, predecessor.audio_index)
+    }) {
         return Err(ApiError::typed(
             StatusCode::UNPROCESSABLE_ENTITY,
             "prepared_output_unsupported",
-            "the audio codec or channel count changed; reopen instead of switching a prepared successor",
+            "the audio codec, channel count or object audio changed; reopen instead of switching a prepared successor",
         ));
     }
     if let (crate::transcode::SessionKind::Copy { aac, .. }, Some(audio)) =

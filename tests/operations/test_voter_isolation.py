@@ -259,6 +259,24 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                          "cpu.max": "1600000 100000", "cpuset.cpus.effective": "0-15",
                          "pids.max": "8192"}
 
+    # The Store shards run in one-job CI Fleet Firecracker VMs. The guest gives the container
+    # the VM's vCPUs and its memory less 2 GiB; the job's options and its bounds check say the same.
+    STORE_JOB = (".forgejo/workflows/store-shards.yml", "shard")
+    STORE_VM_CAPS = {"--memory": "3072m", "--memory-swap": "3072m", "--cpus": "2",
+                     "--cpuset-cpus": "0-1", "--pids-limit": "4096"}
+    STORE_VM_EFFECTIVE = {"memory.max": "3221225472", "memory.swap.max": "0",
+                          "cpu.max": "200000 100000", "cpuset.cpus.effective": "0-1",
+                          "pids.max": "4096"}
+
+    def test_the_store_shard_vm_checks_the_container_its_guest_sizes(self):
+        block = self.job(*self.STORE_JOB)
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", block)
+        header = block.split("    steps:\n", 1)[0]
+        options = re.search(r"(?m)^      options: (.+)$", header)[1].split()
+        self.assertEqual(dict(zip(options[::2], options[1::2])), self.STORE_VM_CAPS)
+        for name, value in self.STORE_VM_EFFECTIVE.items():
+            self.assertIn(f"{name}={value}" if " " not in value else f"'{name}={value}'", block)
+
     def job(self, path, name, *, archive_vm=False):
         workflow = (ROOT / path).read_text()
         matches = re.findall(r"(?ms)^  " + name + r":\n.*?(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
@@ -531,10 +549,10 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
 
-    def test_store_routes_exclude_legacy_voter_labels_and_preserve_two_shards(self):
+    def test_store_routes_exclude_legacy_voter_labels_and_fan_shards_out_to_ci_fleet_vms(self):
         from validation.runner_fleet import eligible, self_hosted_label_sets
         jobs = ((".forgejo/workflows/ci.yml", "cluster_store_legacy"),
-                (".forgejo/workflows/store-shards.yml", "shard"),
+                (".forgejo/workflows/store-shards.yml", "build"),
                 (".forgejo/workflows/cluster-store-backstop.yml", "cluster-store-backstop"),
                 (".forgejo/workflows/ci.yml", "cluster_topology"),
                 (".forgejo/workflows/ci.yml", "cluster_transport_recovery_contracts"),
@@ -551,8 +569,12 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                 self.assertFalse(eligible(legacy, selectors[0]))
                 self.assertEqual(selectors[0], ("ci-nonvoter-store",))
         shards = self.job(".forgejo/workflows/store-shards.yml", "shard")
-        self.assertEqual(re.findall(r'(?m)^      SHARD_COUNT: "(\d+)"$', shards), ["2"])
-        self.assertEqual(re.findall(r"(?m)^        shard_index: \[(.+)\]$", shards), ["0, 1"])
+        # The shards run the shared binary in one-job CI Fleet VMs; no persistent runner carries the label.
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", shards)
+        count = int(re.findall(r'(?m)^      SHARD_COUNT: "(\d+)"$', shards)[0])
+        self.assertGreater(count, 2)
+        self.assertEqual(re.findall(r"(?m)^        shard_index: \[(.+)\]$", shards),
+                         [", ".join(map(str, range(count)))])
 
     def test_release_rust_invocations_keep_their_profile_and_leave_parallelism_to_the_builder(self):
         # The Dockerfile's build stage is what `make docker-up` compiles on a

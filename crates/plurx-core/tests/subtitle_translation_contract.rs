@@ -4535,7 +4535,7 @@ async fn discard_retires_only_this_nodes_stale_boot_provisional_assets_despite_r
     .await
     .is_empty());
 
-    // A named asset is retired only when it is that node's dead-boot proof.
+    // A named asset is retired only when that node attested it.
     store
         .discard_provisional_translation_sources(discard("peer", Some(&current.asset_id)))
         .await
@@ -4546,6 +4546,141 @@ async fn discard_retires_only_this_nodes_stale_boot_provisional_assets_despite_r
         .await
         .expect("peer's own dead boot");
     assert!(retired(&conn, &peer.asset_id));
+    // Naming it retires this boot's own proof too: the caller saw the
+    // attested object replaced, so no boot can vouch for it any more.
+    store
+        .discard_provisional_translation_sources(discard("worker", Some(&current.asset_id)))
+        .await
+        .expect("this boot's replaced source");
+    assert!(retired(&conn, &current.asset_id));
+    let suspended = operation_row(&store, &current.operation_id, 1800).await;
+    assert!(suspended["asset_id"].is_null());
+    assert_eq!(suspended["state"], "suspended");
+    // Promoted and full-digest assets are never retired by name.
+    for kept in [&promoted, &content] {
+        store
+            .discard_provisional_translation_sources(discard("worker", Some(&kept.asset_id)))
+            .await
+            .expect("named durable asset");
+        assert!(!retired(&conn, &kept.asset_id));
+    }
+}
+
+#[tokio::test]
+async fn promotable_lists_only_this_boots_unpromoted_provisional_bindings() {
+    use plurx_core::store::subtitle_translation_read::TranslationQuery;
+    let (_dir, store, conn) = fixture();
+    let local = SourceProofKind::Local;
+    let mine = start_bound(&store, 0, "worker", NEW_BOOT, local, &"1".repeat(64), 1000).await;
+    let also_mine = start_bound(&store, 5, "worker", NEW_BOOT, local, &"7".repeat(64), 1000).await;
+    start_bound(&store, 1, "worker", OLD_BOOT, local, &"2".repeat(64), 1000).await;
+    start_bound(&store, 2, "peer", NEW_BOOT, local, &"3".repeat(64), 1000).await;
+    start_bound(
+        &store,
+        3,
+        "worker",
+        NEW_BOOT,
+        SourceProofKind::Sha256,
+        &"4".repeat(64),
+        1000,
+    )
+    .await;
+    let promoted = start_bound(&store, 4, "worker", NEW_BOOT, local, &"5".repeat(64), 1000).await;
+    assert!(store
+        .promote_translation_source(promotion(
+            &promoted,
+            "worker",
+            NEW_BOOT,
+            &"6".repeat(64),
+            1100
+        ))
+        .await
+        .expect("promotion"));
+    let promotable = |now| {
+        read_as_service(
+            &store,
+            now,
+            TranslationQuery::Promotable {
+                node_id: "worker".into(),
+                boot_id: NEW_BOOT.into(),
+            },
+        )
+    };
+    // The creating demands have expired: asset order, none demanded.
+    let rows = promotable(20_000).await;
+    let ids = |rows: &[serde_json::Value]| -> Vec<String> {
+        rows.iter()
+            .map(|row| row["asset_id"].as_str().expect("asset").to_owned())
+            .collect()
+    };
+    let mut expected = vec![mine.asset_id.clone(), also_mine.asset_id.clone()];
+    expected.sort();
+    assert_eq!(ids(&rows), expected, "{rows:?}");
+    assert!(rows.iter().all(|row| row["demanded"] == false));
+    let first = rows
+        .iter()
+        .find(|row| row["asset_id"] == mine.asset_id.as_str())
+        .expect("mine");
+    assert_eq!(first["operation_id"], mine.operation_id.as_str());
+    assert_eq!(first["source_sha256"], "1".repeat(64));
+
+    // A live viewer demand puts its asset first, ahead of asset order.
+    let (later, earlier) = (&expected[1], &expected[0]);
+    let demanded = if *later == mine.asset_id {
+        &mine
+    } else {
+        &also_mine
+    };
+    conn.execute(
+        "INSERT INTO subtitle_translation_demands(id,operation_id,operation_epoch,user_id,playback_id,generation,position_ms,playback_rate,paused,expires_at_ms,created_at_ms,updated_at_ms) VALUES(?1,?2,1,1,'viewer',1,0,1.0,0,30000,20000,20000)",
+        rusqlite::params![uuid::Uuid::new_v4().to_string(), demanded.operation_id],
+    )
+    .expect("live demand");
+    let rows = promotable(20_000).await;
+    assert_eq!(ids(&rows), vec![later.clone(), earlier.clone()], "{rows:?}");
+    assert_eq!(rows[0]["demanded"], true);
+    assert_eq!(rows[1]["demanded"], false);
+
+    // The promotion's own guards: a catalogue change hides the asset, and a
+    // removed worker promotes nothing.
+    conn.execute(
+        "INSERT INTO settings(key,value) VALUES('internal.cluster_job_owner_removed.worker','1')",
+        [],
+    )
+    .expect("removed owner");
+    assert!(promotable(20_000).await.is_empty());
+    conn.execute(
+        "DELETE FROM settings WHERE key='internal.cluster_job_owner_removed.worker'",
+        [],
+    )
+    .expect("owner back");
+    assert_eq!(promotable(20_000).await.len(), 2);
+    conn.execute("UPDATE files SET mtime=mtime+1 WHERE id=1", [])
+        .expect("rescanned source");
+    assert!(promotable(20_000).await.is_empty());
+
+    // The plan scans only this node's bindings and looks the rest up.
+    let mut explain = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            plurx_core::store::subtitle_translation_read::promotable_sql()
+        ))
+        .expect("plan");
+    let plan = explain
+        .query_map(
+            [r#"{"node_id":"worker","boot_id":"b","now_ms":1}"#],
+            |row| row.get::<_, String>(3),
+        )
+        .expect("plan rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("plan rows")
+        .join("\n");
+    let scans: Vec<&str> = plan.lines().filter(|line| line.contains("SCAN")).collect();
+    assert!(
+        scans.len() == 1
+            && (scans[0].contains("SCAN b") || scans[0].contains("source_bindings AS b")),
+        "{plan}"
+    );
 }
 
 #[tokio::test]

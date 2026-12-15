@@ -1,6 +1,6 @@
 # Adaptive resource custody — storage, startup and recovery limits
 
-**Status:** open · implementation active · updated 2026-10-29. Selected Linux
+**Status:** open · implementation active · updated 2026-12-14. Selected Linux
 owners use the retained journal and operation book; complete admission and
 recovery remain unfinished. The [implementation ledger](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 records source, execution evidence and remaining M0–M7 work separately. No
@@ -42,6 +42,36 @@ planning closure, not complete R1 selective recovery, native peak bounds or
 legacy admission coverage. Startup still refuses if
 `has_unreconciled_custody()` remains true after reconciliation, before competing
 legacy native work; its remaining replacement is tracked in the ledger.
+
+## Restart closure of fixed planning graphs — PID namespace extinction
+
+LiveOnly roots otherwise survive a restart only as held custody. One case now
+has a positive restart proof: a fixed planning P graph (its constructor's
+LiveOnly roots, one discovered source, one probe task, one engine task) and its
+companion M metadata graph. Everything those graphs own is a process, pipe,
+descriptor, task or allocation of the original daemon's process graph.
+
+[`planning_exit.rs`](../../crates/plurx-core/src/resource_custody/planning_exit.rs)
+closes them at journal open, under the held installation lock, only when the
+original owner recorded itself as PID 1 of its PID namespace and a daemon
+registered later on the same known boot recorded itself as PID 1 of a namespace
+with the same nsfs token and a later start. A namespace has one init for its
+whole life, every descendant process stays in it or a nested namespace, any
+live or zombie member keeps it allocated, and an allocated namespace's nsfs
+inode is unique on that boot. So the original namespace, with every process of
+the graph, had ended before the later daemon existed. Restarted containers
+recycle the inode often, which is how the stuck node's journal already holds
+its witness. The current owner can be the witness only while it is actually
+PID 1 of the namespace it recorded.
+
+The settlement is a distinct `planning_pid_namespace_extinct_v1` audit naming
+the old, witness and closing owners. Reconstruction re-derives the proof from
+those owner rows and their registration order and checks the request
+fingerprint, so an edited audit fails. A different token, a non-init owner,
+an unknown boot or namespace, a witness registered or started earlier, and any
+graph with scratch, cgroup, tuner, remote or direct-source custody all stay
+held. A changed boot is not used. Native cgroup leaves are not P members; the
+native factory's clean-parent check fences them. The startup gate is unchanged.
 
 ## Historical storage and bridge record through b63cb217c
 

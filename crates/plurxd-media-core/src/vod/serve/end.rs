@@ -852,14 +852,33 @@ impl VodServe {
         &self,
         session_id: &str,
     ) -> Option<VodPublication<VodSessionInfo>> {
-        let (rendition, target_height, owner, delivery, control_snapshot, audio_resource_service) = {
+        let (
+            rendition,
+            audio_rendition,
+            target_height,
+            owner,
+            delivery,
+            control_snapshot,
+            audio_resource_service,
+        ) = {
             let sessions = self.shared.sessions.lock().await;
             let session = sessions.get(session_id)?;
             if session.tombstone.is_some() {
                 return None;
             }
+            let rendition = session.live_rendition().map(Arc::clone)?;
+            // A split presentation's soundtrack is the one its master marks
+            // default; otherwise the primary carries its own, unless it is a
+            // split's shared video.
+            let audio_rendition = stream_format::default_soundtrack(
+                session.children.iter().map(|child| &child.rendition),
+                session.requested_audio_index,
+            )
+            .map(Arc::clone)
+            .or_else(|| (!rendition.recipe.audio_excluded).then(|| Arc::clone(&rendition)));
             (
-                session.live_rendition().map(Arc::clone)?,
+                rendition,
+                audio_rendition,
                 session.target_height,
                 session.response_owner(),
                 Arc::clone(&session.delivery),
@@ -1060,6 +1079,11 @@ impl VodServe {
                     && rendition.recipe.video.dolby_vision_refit().is_none())
                 .then(|| "No F+ curve table is pinned to this rendition".to_owned()),
                 stream_format: stream_format::for_rendition(&rendition),
+                sent_stream: Some(stream_format::sent_stream(
+                    session_id,
+                    &rendition,
+                    audio_rendition.as_deref(),
+                )),
                 active_encode_milli_realtime: active_production.map(|proof| proof.milli_realtime),
                 active_encode_age_ms: active_production.map(|proof| {
                     u32::try_from(proof.observed_at.elapsed().as_millis()).unwrap_or(u32::MAX)

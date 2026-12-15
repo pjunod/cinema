@@ -349,10 +349,14 @@ Today that means three `ci-store` slots — `gha-lab1-general-01` on `lab1`,
 `gha-lab5-general-02` on `lab5` and `gha-lab2-android-01` on `lab2` — and
 one `ci-topology` slot on `gha-lab5-general-01`.
 
-Because one host may hold only one slot, the Store shard count is *bounded by*
-the number of slots rather than chosen: a surplus shard has no runner of its
-own to take and serialises behind a busy one. `make operations-check` enforces
-that bound in both directions, which is worth one worked example.
+The Store shards no longer need a slot each: `store-shards.yml` builds the
+test binary once on a `ci-nonvoter-store` slot and runs each shard in a fresh
+one-job CI Fleet Firecracker VM (2 vCPU / 5 GiB; the container gets 2 CPUs and
+3 GiB, and two whole CPUs is the floor below which a three-voter startup times
+out) on a non-voter slot that the fleet's Store policy lists. The slot's
+budget is what keeps several shards on one machine from oversubscribing it.
+The worked example below is from when the
+shard count was bounded by the slots.
 
 #### A runner is not a slot until the lane passes on it
 

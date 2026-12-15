@@ -943,6 +943,10 @@ from = "crates/plurxd/src/subtitle_translation/manager.rs"
 to = "crates/plurxd-media-core/src/subtitle_translation/manager.rs"
 
 [[moves]]
+from = "crates/plurxd/src/subtitle_translation/promotion.rs"
+to = "crates/plurxd-media-core/src/subtitle_translation/promotion.rs"
+
+[[moves]]
 from = "crates/plurxd/src/subtitle_translation/mod.rs"
 to = "crates/plurxd-media-core/src/subtitle_translation/mod.rs"
 
@@ -1305,6 +1309,10 @@ to = "crates/plurxd-media-core/src/transcode/tests/fixtures/placeholder-source.m
 [[moves]]
 from = "crates/plurxd/src/transcode/tests/rolling_grid_campaign.rs"
 to = "crates/plurxd-media-core/src/transcode/tests/rolling_grid_campaign.rs"
+
+[[moves]]
+from = "crates/plurxd/src/transcode/tests/rolling_sent_stream.rs"
+to = "crates/plurxd-media-core/src/transcode/tests/rolling_sent_stream.rs"
 
 [[moves]]
 from = "crates/plurxd/src/transcode/tests/seam_census.rs"

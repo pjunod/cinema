@@ -2075,6 +2075,132 @@ async fn scan_identity_movie_version_uses_directory_after_display_rename() {
     );
 }
 
+/// Live 2026-12-13: Curator kept an upgraded copy of a movie in its generated
+/// `(Manual copy <hex>)` sibling folder, and the display title had been
+/// enriched with a colon no folder can hold. The copy must join the existing
+/// movie as a version rather than become a second movie.
+#[tokio::test]
+async fn scan_identity_movie_manual_copy_folder_is_a_version_of_the_movie() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let dir = tempfile::tempdir().expect("tmp");
+    write_fake_video(
+        dir.path(),
+        "Ash Crown - The Long Road (2001)/Ash Crown - The Long Road (2001) [Bluray 1080p].mkv",
+    )
+    .await;
+    let library = movie_library(&store, dir.path()).await;
+    scan_library(&store, &library).await.expect("initial scan");
+    let movie = store
+        .list_top_items(library.id, ItemSort::Title, 0, 10)
+        .await
+        .expect("movies")
+        .items[0]
+        .clone();
+    store
+        .update_item_fields(
+            movie.id,
+            &ItemEdit {
+                title: Some("Ash Crown: The Long Road".into()),
+                ..ItemEdit::default()
+            },
+        )
+        .await
+        .expect("enrich");
+    let copy = write_fake_video(
+        dir.path(),
+        "Ash Crown - The Long Road (2001) (Manual copy 82714fcad8)/\
+         Ash Crown - The Long Road (2001) [Bluray 2160p].mkv",
+    )
+    .await;
+    scan_path(&store, &library, &copy)
+        .await
+        .expect("targeted scan");
+
+    let movies = store
+        .list_top_items(library.id, ItemSort::Title, 0, 10)
+        .await
+        .expect("movies")
+        .items;
+    assert_eq!(movies.len(), 1, "{movies:?}");
+    assert_eq!(
+        store
+            .files_for_item(movie.id)
+            .await
+            .expect("versions")
+            .len(),
+        2
+    );
+
+    // A full scan of the same tree keeps the one movie: the family is the
+    // scanner's identity, not only the notification's.
+    scan_library(&store, &library).await.expect("rescan");
+    assert_eq!(
+        store
+            .list_top_items(library.id, ItemSort::Title, 0, 10)
+            .await
+            .expect("movies")
+            .items
+            .len(),
+        1
+    );
+}
+
+/// Live 2026-12-13: an upgrade landed in the movie's own folder spelled
+/// `Title - Subtitle (Year)` while the folder (and the first, scene-named
+/// file) spelled it `Title Subtitle (Year)`. Punctuation alone must not cost
+/// the new file its folder's ownership.
+#[tokio::test]
+async fn scan_identity_movie_upgrade_spelled_with_other_punctuation_keeps_its_folder() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let dir = tempfile::tempdir().expect("tmp");
+    write_fake_video(
+        dir.path(),
+        "Rook Lane Backroom (2022)/Rook.Lane.Backroom.2022.1080p.WEB-DL.x264-GRP.mkv",
+    )
+    .await;
+    let library = movie_library(&store, dir.path()).await;
+    scan_library(&store, &library).await.expect("initial scan");
+    let movie = store
+        .list_top_items(library.id, ItemSort::Title, 0, 10)
+        .await
+        .expect("movies")
+        .items[0]
+        .clone();
+    store
+        .update_item_fields(
+            movie.id,
+            &ItemEdit {
+                title: Some("Rook Lane: Backroom".into()),
+                ..ItemEdit::default()
+            },
+        )
+        .await
+        .expect("enrich");
+    let upgrade = write_fake_video(
+        dir.path(),
+        "Rook Lane Backroom (2022)/Rook Lane - Backroom (2022) [WEB-DL 2160p].mkv",
+    )
+    .await;
+    scan_path(&store, &library, &upgrade)
+        .await
+        .expect("targeted scan");
+
+    let movies = store
+        .list_top_items(library.id, ItemSort::Title, 0, 10)
+        .await
+        .expect("movies")
+        .items;
+    assert_eq!(movies.len(), 1, "{movies:?}");
+    assert_eq!(
+        store
+            .files_for_item(movie.id)
+            .await
+            .expect("versions")
+            .len(),
+        2
+    );
+}
+
 #[tokio::test]
 async fn scan_identity_library_root_is_not_a_show_directory_identity() {
     let store = SqliteStore::open_in_memory().expect("store");

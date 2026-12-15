@@ -17,7 +17,9 @@ from validation import workspace_rust_execute as workspace
 
 # Keep the existing case shards with the library that now owns the server
 # suite. The small entry-point library is covered by the ordinary core lane.
-DAEMON_TARGET = "plurxd-http@src/lib.rs"
+# Targets are keyed by Cargo's executable stem, which spells the crate name
+# with underscores, so plurxd-http compiles to plurxd_http-<hash>.
+DAEMON_TARGET = "plurxd_http@src/lib.rs"
 DAEMON_ENTRY_TARGET = "plurxd@src/lib.rs"
 DAEMON_PARTITIONS = ("daemon-0", "daemon-1", "daemon-2")
 PARTITIONS = ("core", "store", *DAEMON_PARTITIONS)

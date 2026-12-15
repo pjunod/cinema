@@ -55,6 +55,7 @@ harness = [
     "scripts/ci-cargo-cache-prepare",
     "validation/__init__.py",
     "validation/runner.py",
+    "validation/evidence.py",
     "validation/rust_units.py",
     "validation/rust-unit-inputs.toml",
     # Runs a fanned-out plan's tests: the executor program, its VM image and the CI job's driver.
