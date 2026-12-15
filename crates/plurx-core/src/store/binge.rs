@@ -1194,15 +1194,15 @@ impl<T: Backend> BingeStore for T {
     ) -> Result<bool, StoreError> {
         // Both statements check the epoch the refs were computed under, so a
         // moved epoch writes nothing.
-        let epoch_is = epoch_is("$2");
+        let held_at = epoch_is("$2");
         self.sharing_txn(vec![
             (
-                format!("DELETE FROM binge_holder_ref WHERE {epoch_is} AND json_valid($1)"),
+                format!("DELETE FROM binge_holder_ref WHERE {held_at} AND json_valid($1)"),
                 vec![json(refs)?.into(), epoch.into()],
             ),
             (
                 format!(
-                    "{HOLDER_REF_INSERT} AND {epoch_is} \
+                    "{HOLDER_REF_INSERT} AND {held_at} \
                      ORDER BY key ON CONFLICT(plan_id,user_id) DO NOTHING"
                 ),
                 vec![json(refs)?.into(), epoch.into()],

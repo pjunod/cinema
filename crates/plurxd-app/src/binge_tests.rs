@@ -194,7 +194,10 @@ async fn an_unsupported_or_failing_curator_changes_nothing() {
         BingeStatus::Unsupported
     );
     failing.store(true, Ordering::Relaxed);
-    assert!(poll_once(store.as_ref()).await.is_err(), "a 5xx is an error");
+    assert!(
+        poll_once(store.as_ref()).await.is_err(),
+        "a 5xx is an error"
+    );
     assert_eq!(
         store.binge_plan_shows().await.expect("mirror"),
         vec![mirror(41, Some(95_396), None)],
@@ -387,14 +390,16 @@ async fn a_requested_member_shown_active_is_activated() {
         .expect("join"));
     let received = Received::default();
     let base = curator_fake(
-        script(move |body| match body.get("user_id").and_then(Value::as_str) {
-            Some(id) => ok(json!({"matched": true, "plan_id": 41, "state": "active",
+        script(
+            move |body| match body.get("user_id").and_then(Value::as_str) {
+                Some(id) => ok(json!({"matched": true, "plan_id": 41, "state": "active",
                                   "members": [{"user_id": id, "state": "active"}]})),
-            None if body.get("kind").is_some() => {
-                ok(json!({"matched": true, "plan_id": 41, "state": "active"}))
-            }
-            None => ok(json!({"plans": [], "plan_shows": [{"plan_id": 41, "tmdb": 95_396}]})),
-        }),
+                None if body.get("kind").is_some() => {
+                    ok(json!({"matched": true, "plan_id": 41, "state": "active"}))
+                }
+                None => ok(json!({"plans": [], "plan_shows": [{"plan_id": 41, "tmdb": 95_396}]})),
+            },
+        ),
         Arc::clone(&received),
         false,
     )
@@ -413,7 +418,11 @@ async fn a_requested_member_shown_active_is_activated() {
     assert_eq!(states[&queued], BingeMemberState::Requested);
     let named = sent(&received)
         .iter()
-        .filter_map(|body| body.get("user_id").and_then(Value::as_str).map(str::to_owned))
+        .filter_map(|body| {
+            body.get("user_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .collect::<Vec<_>>();
     assert_eq!(named, vec![joined_wire]);
     assert!(!named.contains(&queued_wire));
@@ -451,7 +460,13 @@ async fn reads_name_only_admins_and_active_members_and_are_cached() {
     pair(store.as_ref(), &base).await;
     let client = BingeClient::new(Arc::clone(&store));
     let show = show_ids();
-    for asker in [None, Some(stranger), Some(requested), Some(member), Some(admin)] {
+    for asker in [
+        None,
+        Some(stranger),
+        Some(requested),
+        Some(member),
+        Some(admin),
+    ] {
         assert!(matches!(
             client.status(asker, Some(&show)).await.expect("read"),
             BingeStatus::Answer(_)
@@ -459,7 +474,11 @@ async fn reads_name_only_admins_and_active_members_and_are_cached() {
     }
     let named = sent(&received)
         .iter()
-        .map(|body| body.get("user_id").and_then(Value::as_str).map(str::to_owned))
+        .map(|body| {
+            body.get("user_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         named,
@@ -471,7 +490,10 @@ async fn reads_name_only_admins_and_active_members_and_are_cached() {
         "the stranger and the pending member reuse the anonymous answer"
     );
     let calls = sent(&received).len();
-    client.status(Some(member), Some(&show)).await.expect("read");
+    client
+        .status(Some(member), Some(&show))
+        .await
+        .expect("read");
     assert_eq!(sent(&received).len(), calls, "within the 30 s floor");
 }
 
@@ -485,7 +507,10 @@ async fn holder_refs_are_stable_and_rotate_with_the_watch_sync_setting() {
     let viewer = user(store.as_ref(), "viewer", false).await;
     store
         .replace_plan_shows(
-            &[mirror(41, Some(95_396), None), mirror(42, Some(1_399), None)],
+            &[
+                mirror(41, Some(95_396), None),
+                mirror(42, Some(1_399), None),
+            ],
             10,
         )
         .await
@@ -518,10 +543,7 @@ async fn holder_refs_are_stable_and_rotate_with_the_watch_sync_setting() {
         }
     };
     let first = stored(41).await;
-    assert_eq!(
-        Some(first.clone()),
-        holder_ref(&key, 41, &viewer_wire, 0)
-    );
+    assert_eq!(Some(first.clone()), holder_ref(&key, 41, &viewer_wire, 0));
     assert_ne!(first, stored(42).await, "differs across plans");
     refresh_holder_refs(store.as_ref()).await.expect("again");
     assert_eq!(stored(41).await, first, "stable per person, plan and epoch");
@@ -530,7 +552,9 @@ async fn holder_refs_are_stable_and_rotate_with_the_watch_sync_setting() {
     let rotated = stored(41).await;
     assert_ne!(rotated, first, "a new epoch, a new ref");
     assert_eq!(Some(rotated.clone()), holder_ref(&key, 41, &viewer_wire, 1));
-    put_watch_sync(store.as_ref(), true).await.expect("on again");
+    put_watch_sync(store.as_ref(), true)
+        .await
+        .expect("on again");
     assert_eq!(stored(41).await, rotated, "no change, no rotation");
 }
 
@@ -649,7 +673,10 @@ async fn the_mirror_waits_for_every_node_to_advertise_binge() {
         PollOutcome::Upgrading
     );
     assert!(store.binge_plan_shows().await.expect("mirror").is_empty());
-    assert!(sent(&received).is_empty(), "nothing is read while upgrading");
+    assert!(
+        sent(&received).is_empty(),
+        "nothing is read while upgrading"
+    );
 
     roster
         .execute(
@@ -665,7 +692,10 @@ async fn the_mirror_waits_for_every_node_to_advertise_binge() {
 
     // An older binary's heartbeat moves `last_seen_at` without the row.
     roster
-        .execute("UPDATE cluster_nodes SET last_seen_at=200 WHERE node_id='b'", [])
+        .execute(
+            "UPDATE cluster_nodes SET last_seen_at=200 WHERE node_id='b'",
+            [],
+        )
         .expect("rollback heartbeat");
     assert_eq!(
         poll_once(store.as_ref()).await.expect("poll"),

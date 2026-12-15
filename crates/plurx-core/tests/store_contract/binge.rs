@@ -1748,7 +1748,11 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
         );
         assert_eq!(setting(BINGE_WATCH_SYNC_EPOCH).await, None, "{backend}");
         assert_eq!(
-            store.binge_holder_ref(41, ada).await.expect("ref").as_deref(),
+            store
+                .binge_holder_ref(41, ada)
+                .await
+                .expect("ref")
+                .as_deref(),
             Some("h_0"),
             "{backend}: no change, no rotation"
         );
@@ -1776,9 +1780,16 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
             .replace_holder_refs_for_epoch(&refs("h_1"), 1)
             .await
             .expect("epoch 1"));
-        assert!(!store.put_watch_sync_setting(true, 22).await.expect("on again"));
+        assert!(!store
+            .put_watch_sync_setting(true, 22)
+            .await
+            .expect("on again"));
         assert_eq!(
-            store.binge_holder_ref(41, ada).await.expect("ref").as_deref(),
+            store
+                .binge_holder_ref(41, ada)
+                .await
+                .expect("ref")
+                .as_deref(),
             Some("h_1"),
             "{backend}"
         );
