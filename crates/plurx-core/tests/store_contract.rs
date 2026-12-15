@@ -34622,6 +34622,100 @@ async fn scan_identity_directory_contract() {
             vec![movie],
             "{backend}: a contradictory filename cannot lend collection-folder ownership"
         );
+        // Curator's generated copy folder belongs to the movie's directory in
+        // both directions, and so does a file spelling the title with other
+        // punctuation than its folder.
+        let family = store
+            .insert_item(&NewItem {
+                library_id: movies.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Ash Crown: The Long Road".into(),
+                year: Some(2001),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("family movie");
+        store
+            .upsert_file(
+                family,
+                "/contract/movies/Ash Crown The Long Road (2001)/Ash Crown - The Long Road (2001) [Bluray].mkv",
+                1,
+                1,
+                &ProbeResult::default(),
+            )
+            .await
+            .expect("family movie file");
+        // The upgrade kept in the generated copy folder is evidence for the
+        // same movie, found from either folder through the widened range.
+        store
+            .upsert_file(
+                family,
+                "/contract/movies/Ash Crown The Long Road (2001) (Manual copy 82714fcad8)/Ash Crown - The Long Road (2001) [Bluray 2160p].mkv",
+                1,
+                1,
+                &ProbeResult::default(),
+            )
+            .await
+            .expect("family copy file");
+        let copy_only = store
+            .insert_item(&NewItem {
+                library_id: movies.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Copper Road: Restored".into(),
+                year: Some(2024),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("copy-only movie");
+        store
+            .upsert_file(
+                copy_only,
+                "/contract/movies/Copper Road (2024) (Manual copy 0123456789)/Copper Road (2024).mkv",
+                1,
+                1,
+                &ProbeResult::default(),
+            )
+            .await
+            .expect("copy-only file");
+        assert_eq!(
+            store
+                .find_movies_by_directory(movies.id, "/contract/movies/Copper Road (2024)")
+                .await
+                .expect("copy-only family")
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![copy_only],
+            "{backend}: a movie held only in a copy folder owns its base directory"
+        );
+        for directory in [
+            "/contract/movies/Ash Crown The Long Road (2001)",
+            "/contract/movies/Ash Crown The Long Road (2001) (Manual copy 82714fcad8)",
+        ] {
+            let ids = store
+                .find_movies_by_directory(movies.id, directory)
+                .await
+                .expect("family movies")
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, vec![family], "{backend}: {directory}");
+        }
+        assert!(
+            store
+                .find_movies_by_directory(
+                    movies.id,
+                    "/contract/movies/Ash Crown The Long Road (2001) (Extended)"
+                )
+                .await
+                .expect("edition movies")
+                .is_empty(),
+            "{backend}: an edition folder is not a generated copy"
+        );
     })
     .await;
 }
