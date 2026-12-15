@@ -4092,12 +4092,12 @@ assert.equal(context.ACT_TIMER, null);
             "github.event.inputs", shards.split("\njobs:\n", 1)[1]
         )
         # The binary is built once on the Store build carriers; the shards run
-        # on the bounded nonvoter compile pool, all selecting the same label set
+        # in one-job CI Fleet VMs, all selecting the same label
         # (a per-shard runner class is what once produced `ci-store-shard-1`, a
         # label no runner carried).
         build_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["build"]
         self.assertEqual([("ci-nonvoter-store",)], self_hosted_label_sets(build_job))
-        self.assertEqual([("ci-nonvoter-compile-amd64",)], self_hosted_label_sets(shard))
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", shard)
         self.assertIn("    needs: build\n", shard)
         self.assertIn("fail-fast: false", shard)
         # The count lives in one place and both invocations read it. The matrix
@@ -5426,7 +5426,7 @@ assert.equal(context.ACT_TIMER, null);
                     path == ".forgejo/workflows/store-shards.yml"
                     and name == "shard"
                 ):
-                    expected = "    runs-on: [ci-nonvoter-compile-amd64]"
+                    expected = "    runs-on: [ci-fleet-plurx-store-v1]"
                 elif (
                     path == ".forgejo/workflows/store-shards.yml"
                     and name in {"build", "lineage"}
@@ -5814,17 +5814,14 @@ assert.equal(context.ACT_TIMER, null);
                     f"{label} is assigned to a production plurx voter",
                 )
 
-        # Store shards run replicated hiqlite clusters: every runner that can
-        # take one must be off the production voters, and no host may have two
-        # such runners, or two shards could share a loaded host.
+        # Store shards run replicated hiqlite clusters, so no persistent runner may take
+        # one: they ask only for CI Fleet's ephemeral label, whose policy lists non-voter
+        # slots whose budgets keep co-located shards from oversubscribing a host.
         store_shard_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["shard"]
-        (selector,) = self_hosted_label_sets(store_shard_job)
-        carriers = [r for r in runners if set(selector) <= set(r["labels"])]
-        self.assertTrue(carriers)
-        self.assertEqual([], sorted({r["host"] for r in carriers} & voters),
-                         "a Store shard can land on a production voter")
-        hosts = [r["host"] for r in carriers]
-        self.assertEqual(len(hosts), len(set(hosts)), "two Store shard carriers share a host")
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", store_shard_job)
+        self.assertFalse([r["name"] for r in runners if "ci-fleet-plurx-store-v1" in r["labels"]])
+        self.assertIn("ci-fleet-plurx-store-v1",
+                      {profile["label"] for profile in fleet.get("ephemeral_jobs", [])})
 
     def test_root_job_containers_restore_persistent_workspace_ownership(self):
         # A CI Fleet job's VM is fresh, but its Cargo cache disk is not.
