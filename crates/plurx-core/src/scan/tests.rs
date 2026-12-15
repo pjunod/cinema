@@ -2082,7 +2082,7 @@ async fn scan_identity_movie_version_uses_directory_after_display_rename() {
 #[tokio::test]
 async fn scan_identity_movie_manual_copy_folder_is_a_version_of_the_movie() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(
         dir.path(),
         "Ash Crown - The Long Road (2001)/Ash Crown - The Long Road (2001) [Bluray 1080p].mkv",
@@ -2152,7 +2152,7 @@ async fn scan_identity_movie_manual_copy_folder_is_a_version_of_the_movie() {
 #[tokio::test]
 async fn scan_identity_movie_upgrade_spelled_with_other_punctuation_keeps_its_folder() {
     let store = SqliteStore::open_in_memory().expect("store");
-    let dir = tempfile::tempdir().expect("tmp");
+    let dir = crate::test_tempdir().expect("tmp");
     write_fake_video(
         dir.path(),
         "Rook Lane Backroom (2022)/Rook.Lane.Backroom.2022.1080p.WEB-DL.x264-GRP.mkv",
