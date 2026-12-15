@@ -904,6 +904,7 @@ async function play(fileId, title, resumeMs, knownDurMs, meta, reservedOpenAttem
   if(!decided) return;
   const prepared=preparePlayOutgoing(attempt,decided.decision,decided.selection);
   const openedPlayer=PLAYER=buildPlayer(attempt,decided,prepared);
+  if(typeof playbackInfoPlayerAttached==="function") playbackInfoPlayerAttached();
   const openIsAttached=()=>attempt.openIsCurrent()&&PLAYER===openedPlayer
     &&PLAYER.openToken===attempt.openAttempt.token;
   const initialAudio=presentPlayerChrome(attempt,decided,prepared,openIsAttached);
@@ -941,10 +942,12 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
     const wanted=PLAYER;
     const latest=samePlaybackFile(wanted,fileId,meta);
     const retry={fileId,title,knownDurMs,meta,predecessor,
-      resumeMs:latest&&wanted.controlSeek?Math.round(wanted.controlSeek.targetMs):resumeMs,
+      resumeMs:!retryIntent?.freshControl&&latest&&wanted.controlSeek
+        ?Math.round(wanted.controlSeek.targetMs):resumeMs,
       wantsPlayback:fullIntent.wantsPlayback,
       selection:latest?playbackSelection(wanted,meta.fileContext||fileId):attempt.selection,
       audioOffsetMs:latest?(wanted.aoffset||0):attempt.sessionAudioOffset,
+      freshControl:!!retryIntent?.freshControl,
       peakIncumbent:attempt.peakIncumbent};
     play.failedPreparation=retry;
     if(play.pendingIntent===fullIntent)play.pendingIntent=null;
@@ -1041,15 +1044,16 @@ function capturePlayInputs(fileId,meta,retryIntent){
   const peakIncumbent=retryIntent?.peakIncumbent||(continuingPlayback
     &&document.getElementById("modal")?.classList.contains("open")
     ?{capsSnapshot:PLAYER.capsSnapshot||{display:{}}}:null);
-  const carriedSeek=retryIntent?.controlSeek||(continuingPlayback&&PLAYER.controlSeek);
+  const continuingControl=continuingPlayback&&!retryIntent?.freshControl;
+  const carriedSeek=retryIntent?.controlSeek||(continuingControl&&PLAYER.controlSeek);
   const replacementControlSeek=carriedSeek
     ? Object.assign({},carriedSeek,{executed:false,frameFloor:0,audioPositionMs:null})
     : null;
-  const replacementControlSequenceFloor=continuingPlayback
+  const replacementControlSequenceFloor=continuingControl
     ? Math.max(Number(PLAYER.controlSequenceFloor)||0,
         Number(PLAYER.controlReporter&&PLAYER.controlReporter.sequence)||0)
     : 0;
-  const replacementControlIntentGeneration=continuingPlayback
+  const replacementControlIntentGeneration=continuingControl
     ? (PLAYER.controlIntentGeneration||0) : 0;
   // The track choice this playback runs with: the detail screen's pickers on a
   // cold start, what is already playing on an internal reopen.
@@ -1236,6 +1240,9 @@ function buildPlayer(attempt,decided,prepared){
     refusedOriginal:false,
     aoffset:sessionAudioOffset, declared:decision.declared_offset_ms||0,
     reasons:(decision.reasons||[]), title, meta:meta||null, decodeRescued:false,
+    // What the server says it sends for a direct play (API §9.7); Playback
+    // info binds it to this file before reading it.
+    decisionSentStream:decision.sent_stream||null,
     // The one automatic session-open claim; see claimAutoFallback.
     autoFallbackInFlight:false,
     learnedLimit:learnedLimitView,
@@ -1526,7 +1533,7 @@ function finishPlayAttach(attempt,prepared,openedPlayer,openIsAttached){
   video.addEventListener("loadedmetadata", probeDecode, {once:true});
   armHitchDetector(video);
   armPlaybackSampling(video,openedPlayer);
-  video.onended=()=>{ handleEnded(fileId).catch(()=>{}); };
+  video.onended=()=>{ handleEnded(fileId,video).catch(()=>{}); };
   pbTick(); pbSyncPlayIcon();   // seed the transport (total time, play icon) at once
   playerActivity();
   fullIntent.afterSubtitleBurnRemoval?.(openedPlayer);
@@ -1579,7 +1586,7 @@ function scheduleAudioRouteCheck(){
 // claim. The successor carries the new claim, keeps position and the selected
 // tracks, and the incumbent retires only once it has started.
 async function checkAudioRoute(p){
-  if(!p||PLAYER!==p) return false;
+  if(!p||PLAYER!==p||p.mediaAttachment?.naturalEndMs!=null) return false;
   const state=p.audioRoute||(p.audioRoute={inFlight:false,refused:null});
   const current=browserAudioSinks(PLAY_CAPS.acodec, browserOutputChannelsCached());
   const incumbent=p.capsSnapshot||null, sessionId=p.sessionId||null;

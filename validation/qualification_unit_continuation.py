@@ -253,6 +253,18 @@ RETENTION_RUST_EXECUTORS = {
 }
 
 
+# The WAL checkout volume has a disk reserve, unlike the host's root /tmp.
+# Both the original executor and this exact scratch wrapper run the same
+# retained and fresh test commands.
+WAL_WORKSPACE_SCRATCH = [
+    'set -euo pipefail',
+    'workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"',
+    'wal_scratch="$(mktemp -d -- "$workspace/.plurx-cluster-wal.XXXXXXXX")"',
+    'export TMPDIR="$wal_scratch"',
+    """trap 'rm -rf --one-file-system -- "$wal_scratch"' EXIT""",
+]
+
+
 def retention_enabled_rust_executor(workflow, kind, steps=None):
     """Recognize only the reviewed conditional native executor source shape."""
     expected = RETENTION_RUST_EXECUTORS.get(kind)
@@ -273,14 +285,21 @@ def retention_enabled_rust_executor(workflow, kind, steps=None):
     header.extend('          ' + key + ': ' + value
                   for key, value in expected['env'].items())
     header.append('        run: |')
+    recipes = [(header, expected['run'])]
+    if kind == 'wal':
+        recipes.append((
+            header[:1] + ['        shell: bash'] + header[1:],
+            WAL_WORKSPACE_SCRATCH + expected['run'],
+        ))
     matches = []
     for step in steps:
         lines = step.rstrip('\n').splitlines()
         if not lines or lines[0] != header[0]:
             continue
-        receipts.require(lines[:len(header)] == header
-                         and all(line.startswith('          ') for line in lines[len(header):])
-                         and run_commands('jobs:\n  proof:\n' + step, 'proof') == expected['run'],
+        commands = run_commands('jobs:\n  proof:\n' + step, 'proof')
+        receipts.require(any(lines[:len(start)] == start
+                             and all(line.startswith('          ') for line in lines[len(start):])
+                             and commands == run for start, run in recipes),
                          'Retention-enabled Rust step changes execution context')
         matches.append(step)
     return len(matches) == 1

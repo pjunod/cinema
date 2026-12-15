@@ -59,37 +59,59 @@ class KnownRedContractTest(unittest.TestCase):
         # measurement behind EMBED_THREADS, which needs the same model files.
         fixtures = load_opt_in_fixtures()
         validate_opt_in_fixtures(fixtures, ignored, load_entries())
+        # The module name can survive a crate move. Check that each opt-in
+        # command selects the package containing its exact source, too.
+        for fixture in fixtures:
+            with self.subTest(identity=fixture["test"]):
+                package = fixture["test"].split("/")[1]
+                command = fixture["command"].split()
+                self.assertIn("-p", command)
+                self.assertEqual(command[command.index("-p") + 1], package)
         fixture_ids = {fixture["test"] for fixture in fixtures}
         self.assertEqual(fixture_ids, {
             "crates/plurx-core/src/transcode/dv_refit_title_tests.rs::transcode::dv_refit_title::tests::two_real_helper_runs_give_the_same_digest",
-            "crates/plurxd/src/dv_disk/tests.rs::dv_disk::tests::real_fel_fit_is_written_and_read_back",
-            "crates/plurxd/src/fragindex/refit_acceptance_tests.rs::fragindex::refit_acceptance_tests::real_fitted_index_and_seek_publish_stored_curves",
-            "crates/plurxd/src/playback_cache.rs::playback_cache::tests::actual_playback_cache_inventory_cost",
-            "crates/plurxd/src/decode_facts/tests.rs::decode_facts::tests::packaged_static_ffprobe_uses_supported_bounded_source_read_syscalls",
-            "crates/plurxd/src/transcoder_optimization/comparison.rs::transcoder_optimization::comparison::tests::real_media_production_tools_comparison",
-            "crates/plurxd/src/pipeprobe.rs::pipeprobe::tests::real_neutral_peak_gate_rejects_old_metal_units",
-            "crates/plurxd/src/subtitle_transcription.rs::subtitle_transcription::tests::managed_real_engine_held_fd_clean_environment_recognizes_fixture",
-            "crates/plurxd/src/http/shared_receiver_forwarding_fixture.rs::http::shared_receiver_fixture::forwarding_fixture::sharing_receiver_nonowner_signed_http_resource_and_end_require_actual_driver_closure",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_confirmed_end",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_busy_preserves_same_native_session",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_and_logs_one_stage",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_not_yet_rejoins_the_same_source_start",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_ready_in_retry_gap_is_retired_without_delivery",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_direct_range_head_through_b",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_quality_reopen_preserves_position_and_releases_slot",
-            "crates/plurxd/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_prepared_handoff_commit_and_abort",
-            "crates/plurxd/src/http/tests.rs::http::tests::sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart",
+            "crates/plurxd-media-core/src/dv_disk/tests.rs::dv_disk::tests::real_fel_fit_is_written_and_read_back",
+            "crates/plurxd-media-core/src/fragindex/refit_acceptance_tests.rs::fragindex::refit_acceptance_tests::real_fitted_index_and_seek_publish_stored_curves",
+            "crates/plurxd-media/src/playback_cache.rs::playback_cache::tests::actual_playback_cache_inventory_cost",
+            "crates/plurxd-media-core/src/decode_facts/tests.rs::decode_facts::tests::packaged_static_ffprobe_uses_supported_bounded_source_read_syscalls",
+            "crates/plurxd-media-core/src/transcoder_optimization/comparison.rs::transcoder_optimization::comparison::tests::real_media_production_tools_comparison",
+            "crates/plurxd-media/src/pipeprobe.rs::pipeprobe::tests::real_neutral_peak_gate_rejects_old_metal_units",
+            "crates/plurxd-media-core/src/subtitle_transcription.rs::subtitle_transcription::tests::managed_real_engine_held_fd_clean_environment_recognizes_fixture",
+            "crates/plurxd-http/src/http/shared_receiver_forwarding_fixture.rs::http::shared_receiver_fixture::forwarding_fixture::sharing_receiver_nonowner_signed_http_resource_and_end_require_actual_driver_closure",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_confirmed_end",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_caption_busy_preserves_same_native_session",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_and_logs_one_stage",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_not_yet_rejoins_the_same_source_start",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_ready_in_retry_gap_is_retired_without_delivery",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_source_direct_range_head_through_b",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_quality_reopen_preserves_position_and_releases_slot",
+            "crates/plurxd-http/src/http/shared_receiver_fixture.rs::http::shared_receiver_fixture::sharing_receiver_real_pinned_prepared_handoff_commit_and_abort",
+            "crates/plurxd-http/src/http/tests.rs::http::tests::sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart",
             "crates/plurxd/tests/sharing_daemon_restart.rs::sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart",
-            "crates/plurxd/src/http/sharing_start_decode.rs::http::sharing_start_decode::tests::sharing_start_transport_pinned_source_h1_and_receiver_h1_h2_preserve_raw_envelope",
-            "crates/plurxd/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_receiver_pinned_decision_http1_http2_revalidates_file_assignment_and_login",
-            "crates/plurxd/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_scope",
-            "crates/plurxd/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_admin_pinned_library_read_bootstraps_empty_matrix_and_fences_connection",
-            "crates/plurxd/src/subtitle_text_translation/engine.rs::subtitle_text_translation::engine::qualification::pinned_publisher_bundle_passes_production_multilingual_self_test",
-            "crates/plurxd/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_whisper_install_and_verify_qualify_both_speech_tasks",
-            "crates/plurxd/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_progressive_worker_commits_both_tasks_for_selected_audio_two",
-            "crates/plurxd/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_progressive_worker_covers_advancing_playback_for_both_tasks",
+            "crates/plurxd-http/src/http/sharing_start_decode.rs::http::sharing_start_decode::tests::sharing_start_transport_pinned_source_h1_and_receiver_h1_h2_preserve_raw_envelope",
+            "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_receiver_pinned_decision_http1_http2_revalidates_file_assignment_and_login",
+            "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_scope",
+            "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_admin_pinned_library_read_bootstraps_empty_matrix_and_fences_connection",
+            "crates/plurxd-media-core/src/subtitle_text_translation/engine.rs::subtitle_text_translation::engine::qualification::pinned_publisher_bundle_passes_production_multilingual_self_test",
+            "crates/plurxd-http/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_whisper_install_and_verify_qualify_both_speech_tasks",
+            "crates/plurxd-http/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_progressive_worker_commits_both_tasks_for_selected_audio_two",
+            "crates/plurxd-http/src/subtitle_translation/installer.rs::subtitle_translation::installer::qualification::pinned_progressive_worker_covers_advancing_playback_for_both_tasks",
         })
+        # The pinned restart test is Linux-only. Its new module mount must
+        # allow absence on other hosts without exempting another source.
+        restart_name = (
+            "http::tests::sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart"
+        )
+        restart, = (test for test in ignored if test.cargo_name == restart_name)
+        validate_listed_tests((restart,), ())
+        validate_listed_tests((restart,), (restart_name,))
+        old_source = "crates/plurxd-http/src/http/mod.rs"
+        wrong_source = IgnoredTest(
+            f"{old_source}::{restart_name}", restart_name, restart.reason, old_source, restart.line
+        )
+        with self.assertRaisesRegex(KnownRedError, "absent"):
+            validate_listed_tests((wrong_source,), ())
         # #811 adds three ffmpeg 8 fixture checks of the repeated-HEVC
         # description collapse (generations, output, copy pipe), each needing
         # the captured ffmpeg 8 media its ignore reason names.
@@ -97,7 +119,7 @@ class KnownRedContractTest(unittest.TestCase):
         # It requires an owned manifest, real browser and an explicit ignored
         # invocation; its module is feature/Unix-gated, absent in default lists.
         capture_identity = (
-            "crates/plurxd/src/transcode/tests/rolling_grid_campaign.rs::"
+            "crates/plurxd-media-core/src/transcode/tests/rolling_grid_campaign.rs::"
             "transcode::tests::rolling_grid_campaign::owned_real_rolling_cell"
         )
         captures = tuple(item for item in ignored if item.identity == capture_identity)
@@ -109,7 +131,7 @@ class KnownRedContractTest(unittest.TestCase):
         # product regression. Unlike S11, its source is not feature-gated:
         # it must resolve once in an ordinary Cargo listing, never be absent.
         public_wire_identity = (
-            "crates/plurxd/src/http/tests/public_copy_wire.rs::"
+            "crates/plurxd-http/src/http/tests/public_copy_wire.rs::"
             "http::tests::public_copy_wire::"
             "public_copy_new_retained_attachment_freezes_measured_master_and_exact_mux_wire"
         )
@@ -122,7 +144,7 @@ class KnownRedContractTest(unittest.TestCase):
             "http::tests::public_copy_wire::public_copy_new_retained_attachment_freezes_measured_master_and_exact_mux_wire",
         )
         subtitle_identity = (
-            "crates/plurxd/src/subtitle_transcription.rs::subtitle_transcription::tests::"
+            "crates/plurxd-media-core/src/subtitle_transcription.rs::subtitle_transcription::tests::"
             "managed_real_engine_held_fd_clean_environment_recognizes_fixture"
         )
         subtitle_fixtures = tuple(item for item in ignored if item.identity == subtitle_identity)
@@ -161,12 +183,27 @@ class KnownRedContractTest(unittest.TestCase):
         # private two-daemon lab; the two private_* entries are child processes
         # their parent test executes. Bind each identity to its exact reason.
         adaptive_environment_reasons = {
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/runtime_tests.rs::"
+            "adaptive_resources::runtime::operations::copy_vod::runtime_tests::bounded_native_copy_publishes_valid_media_and_refunds_after_leaf_close":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/runtime_tests.rs::"
+            "adaptive_resources::runtime::operations::copy_vod::runtime_tests::bounded_native_copy_preclone_refusal_closes_exact_original_arm_and_refunds":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/adaptive_resources/runtime/operations/copy_vod/runtime_tests.rs::"
+            "adaptive_resources::runtime::operations::copy_vod::runtime_tests::bounded_native_copy_root_only_cancel_closes_enforced_leaf_and_refunds":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
             "crates/plurx-core/src/adaptive_resources/runtime/finite_vod/tests/retirement_readers.rs::"
             "adaptive_resources::runtime::operations::finite_retirement_reader_tests::bounded_native_software_preclone_refusal_settles_exact_original_arm":
                 "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
             "crates/plurx-core/src/adaptive_resources/runtime/finite_vod/tests/retirement_readers.rs::"
             "adaptive_resources::runtime::operations::finite_retirement_reader_tests::bounded_native_software_vod_retires_original_and_reuses_capacity":
                 "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/adaptive_resources/runtime/finite_vod/tests/retirement_readers.rs::"
+            "adaptive_resources::runtime::operations::finite_retirement_reader_tests::bounded_native_software_vod_consumes_same_paid_successor_grant":
+                "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg",
+            "crates/plurx-core/src/process/contained_launch.rs::"
+            "process::contained_launch::tests::delegated_root_outlives_the_thread_that_launched_it":
+                "requires explicit delegated cgroup2 root and clone3; proves the root outlives its launching thread",
             "crates/plurx-core/src/process/contained_launch.rs::"
             "process::contained_launch::tests::private_contained_child_entry":
                 "private child executable entry; invoked only by delegated cgroup test",
@@ -273,6 +310,20 @@ class KnownRedContractTest(unittest.TestCase):
         )
         # Main's native FFmpeg/libvmaf qualification remains independently
         # admitted; keep it in addition to effort's two acquisition identities.
+        # The pinned restart test is Linux-only. Its new module mount must
+        # allow absence on other hosts without exempting another source.
+        restart_name = (
+            "http::tests::sharing_pinned_transport_recovers_committed_claim_and_rotation_after_restart"
+        )
+        restart, = (test for test in ignored if test.cargo_name == restart_name)
+        validate_listed_tests((restart,), ())
+        validate_listed_tests((restart,), (restart_name,))
+        old_source = "crates/plurxd-http/src/http/mod.rs"
+        wrong_source = IgnoredTest(
+            f"{old_source}::{restart_name}", restart_name, restart.reason, old_source, restart.line
+        )
+        with self.assertRaisesRegex(KnownRedError, "absent"):
+            validate_listed_tests((wrong_source,), ())
         # #811 adds three operator-run ffmpeg 8 fixture checks (captured
         # generations, a captured output and a captured copy pipe), each
         # needing the capture its ignore reason names: 21 -> 24.
@@ -289,7 +340,7 @@ class KnownRedContractTest(unittest.TestCase):
             )
         }
         additional_fixture_reasons[
-            "crates/plurxd/src/http/remote/live_fixture.rs::http::remote::live_fixture::"
+            "crates/plurxd-http/src/http/remote/live_fixture.rs::http::remote::live_fixture::"
             "remote_live_server_fixture"
         ] = "explicit loopback-only synthetic acceptance server; stops by file, Ctrl-C or one hour"
         additional_fixture_reasons[
@@ -299,25 +350,25 @@ class KnownRedContractTest(unittest.TestCase):
         # The DV processing effort (#968) adds one operator-run probe of the
         # installed FEL helper against a bounded timestamped source.
         additional_fixture_reasons[
-            "crates/plurxd/src/dv_segment.rs::dv_segment::tests::"
+            "crates/plurxd-media-core/src/dv_segment.rs::dv_segment::tests::"
             "actual_segment_helper_nut_encoder_preserves_owned_custody"
         ] = "requires reviewed Linux FEL helper and bounded timestamped source"
         # The tone-map census (#1019) adds one operator-run smoke of a real
         # census on the build host through the production spawn seam.
         additional_fixture_reasons[
-            "crates/plurxd/src/pipeprobe/census.rs::pipeprobe::census::tests::"
+            "crates/plurxd-media-core/src/pipeprobe/census.rs::pipeprobe::census::tests::"
             "census_smoke_on_this_host"
         ] = "needs real ffmpeg and, for a hardware encoder, a GPU"
         # Shared-read indexing adds one operator-run differential over a real
         # source on the target storage, named by PLURX_SHARED_READ_SOURCE.
         additional_fixture_reasons[
-            "crates/plurxd/src/fragindex/tests.rs::fragindex::tests::"
+            "crates/plurxd-media-core/src/fragindex/tests.rs::fragindex::tests::"
             "real_source_shared_read_differential"
         ] = "reads a whole real source several times; run by hand on the target storage"
         # DV repair R02 exercises actual source probing, native helper windows,
         # AAC cadence and VAAPI output; it requires the installed HDR graph.
         additional_fixture_reasons[
-            "crates/plurxd/src/vodencode_manager_tests.rs::transcode::tests::"
+            "crates/plurxd-media-core/src/vodencode_manager_tests.rs::transcode::tests::"
             "actual_processed_hdr_windows_verify_audio_cadence_native_shapes_and_seek"
         ] = "requires actual HDR source, deployed renderer, real GPU and measured FEL receipt for Profile81"
         # DV Profile 5 completeness uses private, bounded FFmpeg captures;
@@ -325,9 +376,9 @@ class KnownRedContractTest(unittest.TestCase):
         for identity in (
             "crates/plurx-core/src/fmp4/dvh1_tests.rs::fmp4::tests::"
             "captured_dvh1_completeness_preserves_dolby_vision_and_publishes",
-            "crates/plurxd/src/copyseg.rs::copyseg::tests::"
+            "crates/plurxd-media-core/src/copyseg.rs::copyseg::tests::"
             "captured_dvh1_rolling_options_publish_and_reject_unproven_samples",
-            "crates/plurxd/src/fragindex/tests.rs::fragindex::tests::"
+            "crates/plurxd-media-core/src/fragindex/tests.rs::fragindex::tests::"
             "captured_dvh1_completeness_builds_a_constant_index",
         ):
             additional_fixture_reasons[identity] = (
@@ -336,26 +387,26 @@ class KnownRedContractTest(unittest.TestCase):
         # Mac package repair (#1239) executes actual Metal/Vulkan graphs with
         # an explicit complete package; ordinary Linux unit runners lack it.
         additional_fixture_reasons[
-            "crates/plurxd/src/ffmpeg_support.rs::ffmpeg_support::tests::"
+            "crates/plurxd-media-core/src/ffmpeg_support.rs::ffmpeg_support::tests::"
             "complete_macos_package_runs_metal_and_vulkan"
         ] = "requires PLURX_TEST_FFMPEG pointing at a complete native Mac package"
         # Profile 7 FEL qualification (#1290) runs the deployed helper on a
         # radeonsi VA-API device against a real P7 FEL title.
         additional_fixture_reasons[
-            "crates/plurxd/src/source_probe/title_work_tests.rs::source_probe::title_work::tests::"
+            "crates/plurxd-http/src/state/source_probe_daemon_tests.rs::job_manager::tests::source_probe_daemon_tests::"
             "physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict"
         ] = "physical: the deployed processing helper, a radeonsi VA-API device and a P7 FEL title"
         # The title/index parity check (#1301) needs a real title, the
         # processing bundle and its standalone aggregate; ordinary unit
         # runners do not provide those operator-owned inputs.
         additional_fixture_reasons[
-            "crates/plurxd/src/fragindex/tests.rs::fragindex::tests::dv_title_companion::"
+            "crates/plurxd-media-core/src/fragindex/tests.rs::fragindex::tests::dv_title_companion::"
             "physical_the_index_pass_reads_the_standalone_title_aggregate"
         ] = "physical: a processing bundle (PLURX_DV_PROCESSING_DIR), a Dolby Vision title and its standalone aggregate"
         # Vendor FEL qualification (#1491) measures one real P7 FEL title with
         # the actual AMD, Intel or NVIDIA encoder of the host it runs on.
         additional_fixture_reasons[
-            "crates/plurxd/src/source_probe/fel_qualification.rs::source_probe::fel_qualification::tests::"
+            "crates/plurxd-media-core/src/source_probe/fel_qualification.rs::source_probe::fel_qualification::tests::"
             "actual_vendor_fel_qualification_measures_and_stores_its_own_recipe"
         ] = "requires an actual P7 FEL source, deployed renderer and actual GPU/driver"
         additional_fixtures = tuple(
@@ -545,6 +596,27 @@ mod beta;
             )
             validate_listed_tests(
                 ignored, ("alpha::held_case", "beta::held_case")
+            )
+
+    def test_path_under_inline_module_uses_the_inline_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            crate = self._crate(root, "mod outer;\n")
+            src = crate / "src"
+            (src / "outer.rs").write_text(
+                '#[path = "sibling.rs"] mod at_file;\n'
+                'mod inline { #[path = "fixture.rs"] mod mounted; }\n'
+            )
+            nested = src / "outer" / "inline"
+            nested.mkdir(parents=True)
+            for file in (src / "sibling.rs", nested / "fixture.rs"):
+                file.write_text('#[test] #[ignore = "owned fixture"] fn fixture() {}\n')
+            self.assertEqual(
+                {item.identity for item in ignored_tests(root)},
+                {
+                    "crates/example/src/sibling.rs::outer::at_file::fixture",
+                    "crates/example/src/outer/inline/fixture.rs::outer::inline::mounted::fixture",
+                },
             )
 
     def test_duplicate_catalog_and_cargo_identities_fail_closed(self):

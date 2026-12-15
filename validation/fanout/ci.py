@@ -107,17 +107,7 @@ def batch_outcomes(tests, results):
 
 def frame(outcomes):
     """Evidence lines `rust_units.logged_outcomes` accepts as one completed invocation."""
-    if "FAIL" in outcomes.values():
-        returncode = 100
-    elif "PASS" in outcomes.values():
-        returncode = 0
-    else:
-        returncode = 4
-    lines = [rust_units.EVIDENCE_CASE + json.dumps([test, status], separators=(",", ":"))
-             for test, status in sorted(outcomes.items())]
-    lines.append(rust_units.EVIDENCE_END + json.dumps(
-        [returncode, len(outcomes), rust_units.evidence_digest(outcomes)], separators=(",", ":")))
-    return lines
+    return rust_units.FRAMES.frame(outcomes)
 
 
 def failure_output(console, failed):

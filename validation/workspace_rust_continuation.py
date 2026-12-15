@@ -318,6 +318,20 @@ OFFICIAL_DAEMON_SHARDS_WORKFLOW_SHA256 = 'ff8eb04842ad47f37fcaf19e0981697ed51792
 # their receipts, and VOD acceptance keeps its server on custody storage. The
 # check job and the selected preflight are unchanged.
 PROMOTION_PARTITIONS_WORKFLOW_SHA256 = '1058cc93c8f8654e4e1c2c97f36a3809304802d6514e8633b600b031ab0129ae'
+# The independent WAL job stores its fixtures on the workspace volume and the
+# independent daemon job gets a longer deadline. The continued Rust and Python
+# jobs keep their reviewed recipes.
+RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256 = 'b3ab1044856ebc1f731f4de6c28a9d0810f3172059fceea0c7846c884d9ab609'
+# Playback info adds only the playback-info-browser-check step to the
+# independently run web_layout job. Removing that step restores the release
+# cluster resource workflow byte for byte.
+PLAYBACK_INFO_BROWSER_WORKFLOW_SHA256 = '1bcd5ef70ffc767a638b6d0c82ffbcf23332ecbd229366a271b232bbc5b877c4'
+# The same step on the crate split's workflow: removing it restores the
+# split's measured rust_coverage workflow byte for byte.
+PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256 = '934b96097613e522ac6b5b73ed057866cc6416d81e62727580888bdabff92f85'
+# The same step on #2548's structure-gated workflow (daf73c70): removing it
+# restores that reviewed workflow byte for byte.
+PLAYBACK_INFO_ON_STRUCTURE_GATE_WORKFLOW_SHA256 = '606a49bfefe3de8a5dcd8c9df82cf3d1776a0f47bd72fdab9171a6a3cf307e91'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
 COVERAGE_WORKFLOW_BASES = {
     # The fresh cluster daemon job uses the pinned static parser. These
@@ -379,6 +393,46 @@ COVERAGE_WORKFLOW_BASES = {
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     PROMOTION_PARTITIONS_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # Only the instrumented cluster-daemon step inherits the debug stack.
+    'a365175e8edf22e9fca313332866e31c47a01cd16f5afde4ae17e98eaebafbc1': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # Only the measured rust_coverage job installs Rust before cache setup.
+    'c6f51da478066568a9145eb2432fa0e85cae982f58b6a18b3e1af8a939fc3c3c': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),    # Only scheduling changes: a `structure` job (scripts/ci-structure-check) gates the
+    # jobs that waited on preflight and the final gates require it; the vod_web and
+    # transport voter/learner comments name their capacity and cost edges. Preflight and every
+    # compile and test step, image and bound are the previous workflow's.
+    'daf73c7000869b6ae48d39721b694acdab2777488db21290007aa464b7a76f8a': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    PLAYBACK_INFO_BROWSER_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The crate split's measured rust_coverage workflow (c6f51da4 above) plus
+    # only Playback info's playback-info-browser-check step in web_layout.
+    PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # #2548 and #2540 landed together: the structure-gated workflow (daf73c70
+    # above) plus only Playback info's playback-info-browser-check step in
+    # web_layout, which 934b9609 reviewed on the crate split's workflow.
+    PLAYBACK_INFO_ON_STRUCTURE_GATE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # That workflow (606a49bf), changed only in three jobs that continue no
+    # Rust or Python receipt: `apple`, `android_device` and `package_smoke`
+    # lose their unenforced job-level concurrency group, and `package_smoke`
+    # passes the pinned toolchain image to its compile as a named build
+    # context after logging in to the fleet registry. Preflight and the Rust
+    # check jobs are the previous workflow's.
+    '8f69132baecf34f77c9326655ad623a107287c612409496d439489fbc898e0bf': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }

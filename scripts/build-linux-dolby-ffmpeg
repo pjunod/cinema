@@ -41,7 +41,8 @@ def validate_parser_union(source, binary, provenance):
     union = {"archive_sha256": source["source_sha256"], "commit": source["source_commit"],
              "local_patch_sha256": source["local_patch_sha256"],
              "quilt_digest": canonical_digest(source["upstream_quilt"])}
-    for patch_digest in ("mat_eof_patch_sha256", "hls_seek_patch_sha256", "dovi_split_patch_sha256"):
+    for patch_digest in ("mat_eof_patch_sha256", "hls_seek_patch_sha256", "dovi_split_patch_sha256",
+                         "dovi_feature_flags_patch_sha256"):
         if patch_digest in source:
             union[patch_digest] = source[patch_digest]
     sealed = json.loads((provenance / "manifest.json").read_text())
@@ -507,7 +508,12 @@ def verify_closure(package, seconds):
         raise
 
 
-def validate_shipping_package(package, *, require_mat=False, require_hls_seek=False):
+CURRENT_PACKAGE = "8.1.3-2-bookworm"
+PREVIOUS_PACKAGE = "8.1.3-1-bookworm"
+
+
+def validate_shipping_package(package, *, require_mat=False, require_hls_seek=False,
+                              require_dovi_flags=False, version=CURRENT_PACKAGE):
     package = package.resolve(strict=True)
     facts = json.loads((package / "provenance/linux-dolby-package.json").read_text())
     if facts.get("schema_version") != 1 or not facts.get("elf_closure"):
@@ -529,9 +535,16 @@ def validate_shipping_package(package, *, require_mat=False, require_hls_seek=Fa
         actual = package / member
         if actual.is_symlink() or sha(actual) != row["sha256"]:
             raise ValueError("shipping runtime object changed")
-    expected = {"archive_sha256": "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140",
-                "commit": "253db2a7b0a8045c54ce68ce33d7f601229b1822",
+    expected = {"archive_sha256": "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078",
+                "commit": "7250de8375a4959ac1c25c139ce9789fdac199fb",
                 "local_patch_sha256": "467cecbbf0e70a406cb6bc47130ad49cdda2d81adcdf4d6d4e2d960c5e3b9fe8"}
+    # A historical release tag can still name the earlier immutable Docker image.
+    # New builds and installs always use the current source pair.
+    if version == PREVIOUS_PACKAGE:
+        expected.update(archive_sha256="87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140",
+                        commit="253db2a7b0a8045c54ce68ce33d7f601229b1822")
+    elif version != CURRENT_PACKAGE:
+        raise ValueError("unknown Jellyfin shipping version")
     if require_mat or "mat_eof_patch_sha256" in facts["source"]:
         mat = package / "provenance/source-offer/0002-preserve-pending-truehd-mat.patch"
         expected["mat_eof_patch_sha256"] = "03c80a25bd4fe2a1b32f6fe35c0b0e73323a03e305286cfa9d64aa3e516754a4"
@@ -547,6 +560,13 @@ def validate_shipping_package(package, *, require_mat=False, require_hls_seek=Fa
                 or not hls_seek.resolve().is_relative_to(package)
                 or sha(hls_seek) != expected["hls_seek_patch_sha256"]):
             raise ValueError("shipping HLS seek patch is missing or changed")
+    if require_dovi_flags or "dovi_feature_flags_patch_sha256" in facts["source"]:
+        preparer = load("prepare-linux-dolby-ffmpeg")
+        expected["dovi_feature_flags_patch_sha256"] = preparer.DOVI_FLAGS_PATCH_SHA256
+        flags = package / "provenance/source-offer" / preparer.DOVI_FLAGS_PATCH
+        if (flags.is_symlink() or not flags.is_file() or not flags.resolve().is_relative_to(package)
+                or sha(flags) != preparer.DOVI_FLAGS_PATCH_SHA256):
+            raise ValueError("shipping Dolby Vision feature flags patch is missing or changed")
     if "dovi_split_patch_sha256" in facts["source"]:
         split_patches = load("prepare-linux-dolby-ffmpeg").DOVI_SPLIT_PATCHES
         expected["dovi_split_patch_sha256"] = split_patches
@@ -561,7 +581,7 @@ def validate_shipping_package(package, *, require_mat=False, require_hls_seek=Fa
 
 
 def install_shipping_package(package, destination):
-    facts = validate_shipping_package(package, require_mat=True, require_hls_seek=True)
+    facts = validate_shipping_package(package, require_mat=True, require_hls_seek=True, require_dovi_flags=True)
     system_objects = shipping_system_objects(package)
     destination.mkdir(parents=True, exist_ok=True)
     for name in ["ffmpeg", "ffprobe"]:
@@ -600,14 +620,14 @@ def shipping_system_objects(package):
     return objects
 
 
-def verify_shipping_runtime(package):
+def verify_shipping_runtime(package, *, version=CURRENT_PACKAGE):
     """Recheck installed audited bytes and complete system-provider manifests.
 
     The caller separately runs the shipping manifest's checksum verification
     inside the immutable runtime. This check binds both manifests to the exact
     audited path inventory while allowing the recorded shipping-base revisions.
     """
-    facts = validate_shipping_package(package)
+    facts = validate_shipping_package(package, version=version)
     expected = shipping_system_objects(package)
     manifests = {}
     for name in ["system-elf-sha256.txt", "shipping-system-elf-sha256.txt"]:
@@ -823,10 +843,10 @@ def package_pipeline(root, jobs, seconds):
         add(role["archive"], role["url"], role["archive_sha256"])
         for name, member in role["source_offer"]["files"].items():
             add(name, member["url"], member["sha256"])
-    add("jellyfin-source.tar.gz", "https://codeload.github.com/jellyfin/jellyfin-ffmpeg/tar.gz/refs/tags/v8.1.3-1",
-        "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140")
-    add("jellyfin-bookworm-amd64.deb", "https://repo.jellyfin.org/debian/pool/main/j/jellyfin-ffmpeg/jellyfin-ffmpeg8_8.1.3-1-bookworm_amd64.deb",
-        "4829b34df16843ecf1aca8b1a600874b5c767396e1d1990c889c761fd143d928")
+    add("jellyfin-source.tar.gz", "https://codeload.github.com/jellyfin/jellyfin-ffmpeg/tar.gz/refs/tags/v8.1.3-2",
+        "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078")
+    add("jellyfin-bookworm-amd64.deb", "https://repo.jellyfin.org/debian/pool/main/j/jellyfin-ffmpeg/jellyfin-ffmpeg8_8.1.3-2-bookworm_amd64.deb",
+        "75558a2282c6f6f3ce88dd10e87c4b4d3af4736a1a1c812a57c1c57f849b58f6")
     deadline = time.monotonic() + seconds
     total = 0
     for name, (url, expected) in sorted(downloads.items()):
@@ -879,6 +899,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--step", required=True, choices=["prepare", "configure", "compile", "install", "assemble", "verify-closure", "docker-build", "install-shipping", "verify-shipping", "pipeline"])
     parser.add_argument("--root", required=True, type=Path)
+    parser.add_argument("--shipping-version", choices=[CURRENT_PACKAGE, PREVIOUS_PACKAGE], default=CURRENT_PACKAGE)
     parser.add_argument("--sdk", type=Path)
     parser.add_argument("--source-archive", type=Path)
     parser.add_argument("--sealed-parser", type=Path)
@@ -913,7 +934,7 @@ def main():
     elif args.step == "verify-shipping":
         if args.output is None:
             parser.error("verify-shipping requires --output pointing to installed runtime bytes")
-        facts = verify_shipping_runtime(args.output)
+        facts = verify_shipping_runtime(args.output, version=args.shipping_version)
     elif args.step == "prepare":
         if args.sdk is None or args.source_archive is None:
             parser.error("prepare requires --sdk and --source-archive")

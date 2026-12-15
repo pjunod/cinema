@@ -29,7 +29,7 @@ E-13ACC64C38 evidence, not re-measured.
 | --- | --- |
 | Progressive, muxed fMP4 copy | aac, ac3, eac3, mp3, flac, alac |
 | Muxed fMP4 copy with `MuxedFmp4CopyClaim` | plus TrueHD (decoder or passthrough sink) and DTS (decoder only) |
-| Split HLS (`split_soundtrack_should_copy`) | aac, ac3, eac3 after a packet proof; TrueHD through a prepared artifact; E-AC-3 JOC refused (`transcode/vod.rs`, "copied E-AC-3 JOC requires HLS channel signaling") |
+| Split HLS (`split_soundtrack_should_copy`) | aac, ac3, eac3 after a packet proof; TrueHD through a prepared artifact; E-AC-3 JOC was refused ("copied E-AC-3 JOC requires HLS channel signaling"), copied since slice 6a (3.4) |
 | Rolling HLS | aac, ac3, eac3, mp3 |
 | Encoded VOD | nothing; always AAC on the film-global lattice |
 
@@ -161,7 +161,8 @@ renderer*. Ranking, first admitted wins:
    route takes an equivalent JOC track before FLAC 7.1.
 3. Lossless re-encode keeping the layout (FLAC, or PCM where the carrier
    allows), for a client that decodes it at that channel count, with the
-   encoder qualified for that target layout.
+   encoder qualified for that target layout. The channel count is the
+   client's decode ceiling (below), not its output's.
 4. A core extracted without re-encoding where the bitstream really embeds
    one: `dca_core` for DTS-HD MA/DTS:X carrying a compatible DTS core.
    TrueHD has no embedded AC-3 core (`truehd_core` only strips Atmos
@@ -175,6 +176,26 @@ renderer*. Ranking, first admitted wins:
 6. Lossy encode at the source layout up to the sink's channel ceiling
    (E-AC-3 7.1, then 5.1), with the encoder qualified for that layout.
 7. Today's ladder.
+
+**Decode ceiling.** A sink's `max_channels` is what the output route
+reproduces, and what a receiver takes when the bitstream is passed through.
+A client that decodes a codec itself folds the decoded layout to its output,
+so its output's channel count does not bound what it can be sent. Its
+evidence states `decode_max_channels`, the most channels its decoder takes
+for that codec, and every rank above judges a decoding client by it: the
+split TrueHD rendition, the lossless rank, the E-AC-3 and AC-3 layouts and
+the AAC tail. A stated ceiling also bounds a copy. A versioned claim that
+does not state it keeps `max_channels` for an encode, no ceiling for a copy
+and no decoded split TrueHD rendition, so a client's answers change only
+when it sends the field. A qualified split TrueHD decoder takes the
+untouched source even if the receiver supports another codec. When copy is
+unavailable, the fallback ranks prefer a codec the route plays at the
+layout (such as AC-3 5.1 to a receiver beside a stereo PCM output) over one
+the client would decode and fold. The Linux player sends 8; web, Apple and
+Android do not send it yet. A client that
+sends it no longer matches the stereo AAC artifacts the producers plan
+under the canonical claim for multichannel sources, so those sessions
+encode live.
 
 **Absent claims [F-7].** Clients that send no claim keep the legacy contract
 exactly (copy/remux preserved, AAC 5.1 320k on six-channel copy-video
@@ -223,6 +244,14 @@ AC-3/E-AC-3 encoders stop at 5.1.
   master `CHANNELS` value). `preparation.rs` admits a successor across a
   splice only when that matches; otherwise the master is reissued. Rendering
   evidence (what the TV did) stays out of byte keys.
+- **Built (F-8, object contract).** Whether a delivery carries objects is
+  derived, not stored, like `object_audio()`: `AudioDelivery::carries_objects`
+  reads the delivered stream's probe facts (a copy keeps its stream's
+  objects, an encode has none, an unknown profile counts as none). The
+  prepared-successor check compares `presentation_identity_in` (codec,
+  channels, objects), so an Atmos copy no longer splices to a plain encode
+  with the same codec and bed. No wire or byte-identity change: the source
+  and action already determine the bytes.
 - **Diagnostics:** `delivered_audio` and each client's info panel show the
   delivered essence, the reason, and the device output; badges come from the
   probe.
@@ -253,6 +282,18 @@ recorded); and a plain E-AC-3 control under the same settings. Delivered-JOC
 evidence and device-rendering evidence are recorded separately. If an
 encoder or renderer receipt cannot be obtained, the effort records the
 concrete blocker (AC-7).
+
+**Built (slice 6a, signalling).** The `dec3` extension's complexity index is
+a proved init fact (`DolbyAudioSampleEntryFacts.joc_complexity`; a JOC flag
+without an index is malformed). A copied E-AC-3 JOC soundtrack on split HLS
+is admitted with it, and the split master writes `CHANNELS="{n}/JOC"` (Apple
+HLS Authoring Specification) instead of the bed channel count; before this a
+selected Atmos E-AC-3 track failed the split generation outright. Rolling
+native split still refuses a JOC init at projection (its one rendition is an
+encode), and encoded VOD stays AAC. Not yet: `AudioDelivery` does not record
+that objects survive (3.3, F-8), so `presentation_identity` cannot refuse a
+prepared successor that drops JOC at a splice; and rank 2 still waits for the
+equivalence fact.
 
 ### 3.5 Clients and route changes [F-10]
 
@@ -304,6 +345,17 @@ its decision again. Direct play and progressive remux are not renegotiated
 (the same limitation as Apple); Live TV never enters the VOD player.
 
 ### 3.6 Relation to #2267 [F-11]
+
+For a preserved Dolby Vision copy with no conversion, a generic split
+preference on a multi-track title can coexist with a qualified muxed audio
+claim. The catalogue and session creation use the same selected track and
+carrier checks. A positive claim retires the split preference before recipe
+selection. Unqualified audio keeps its normal fallback.
+
+The native copy writer has a separate hard limit on one published segment.
+Before adding a GOP, account for the merged sample table, track boxes and
+payload. Cut before a GOP that would exceed the slot even below the preferred
+duration. Keep the pending-input budget and publication guard independent.
 
 #2267 admits the muxed TrueHD claim during Dolby Vision conversion when
 native FEL is ruled out. At `4239cc93f` the planner (`could_use_native_fel`)

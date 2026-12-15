@@ -21,7 +21,11 @@ On `maca`, `gha-maca-linux-arm-01` serves `release-arm64`. CI packaging uses
 9 GiB persistent swap and a 48 GiB sparse disk. The native release compiler
 peaked at 6.9 GiB RSS. Each guest has its own Docker engine and registration.
 The CI guest sets `PLURX_CI_BUILDKIT_MAX_GB=10` to cap its reusable build
-cache. The retired `gha-macb-linux-arm-01` registration stays in Forgejo history.
+cache. One package build leaves 14.6 to 15.3 GB there (jobs 154028 and 154123,
+2026-12-13), so at that cap the post-build prune removes what the build just
+made and the next run compiles cold. The build's Rust toolchain does not rely
+on that cache: it is a pinned image
+([RUST-TOOLCHAIN-IMAGE.md](RUST-TOOLCHAIN-IMAGE.md)). The retired `gha-macb-linux-arm-01` registration stays in Forgejo history.
 
 Keep `async-proof-owned` on the existing `gha-lab5-general-03` slot.
 The owning `codex/async-store-refinement` branch records its target-only

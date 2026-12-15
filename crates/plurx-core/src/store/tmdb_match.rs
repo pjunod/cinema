@@ -47,4 +47,5 @@ pub(super) const REPLACE_MATCH_UPDATE: &str = ")
         SELECT season.id FROM items season JOIN target ON season.parent_id = target.id
         WHERE season.library_id = $2 AND season.kind = 'season' AND target.kind = 'show')))";
 
-pub(super) const MATCHED_RATING_ROWS: &str = "WHERE item_id IN (SELECT id FROM target)";
+pub(super) const MATCHED_RATING_ROWS: &str =
+    "WHERE item_id IN (SELECT id FROM target) AND item_id = $1";

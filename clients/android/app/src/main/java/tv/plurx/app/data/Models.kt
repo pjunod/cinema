@@ -768,6 +768,8 @@ data class Decision(
     val delivered_dolby_vision_profile: Int? = null,
     /** Enhancement carried by this direct delivery; session responses replace it. */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /** Direct play only: the file is sent unchanged (docs/API.md §9.7); read with [SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 /** `POST /files/{id}/picture`: [picture] is null for a file without video. */
@@ -1194,6 +1196,8 @@ data class PlaybackSessionStatus(
     /** Explicit CPU tone-map input; `default` is policy, not source truth. */
     val tone_map_peak_nits: Long? = null,
     val tone_map_peak_source: String? = null,
+    /** HDR input delivered as SDR on any server pipeline. Absent from older servers. */
+    val tone_mapped: Boolean? = null,
     val speed: Double? = null,
     val recent_speed: Double? = null,
     val out_time_ms: Long? = null,
@@ -1237,6 +1241,8 @@ data class PlaybackSessionStatus(
     val production_ahead_seconds: Long? = null,
     val production_target_seconds: Long? = null,
     val producer_state: String? = null,
+    /** VOD arm: the session holds an admitted place in the title store (docs/API.md §9.5). */
+    val admitted: Boolean? = null,
     val ahead_seconds: Long? = null,
     val ahead_bytes: Long? = null,
     val hold_reason: String? = null,
@@ -1254,6 +1260,17 @@ data class PlaybackSessionStatus(
     val suspend_count: Long? = null,
     val last_request: String? = null,
     val idle_seconds: Long? = null,
+    /** What the server reports sending for this session (docs/API.md §9.7); read with [SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
+)
+
+/**
+ * `GET /stream/{id}/status`: a progressive remux's own registry entry. Only its
+ * description is read; it is keyed to the `stream=` id the player opened with.
+ */
+@Serializable
+data class ProgressiveStreamStatus(
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 /**

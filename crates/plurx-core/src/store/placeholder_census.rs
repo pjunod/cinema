@@ -2310,7 +2310,11 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // 107 -> 108: media::files_missing_dv_levels (Dolby Vision levels pass)
 // prepares its ?1/?2 page SELECT, then binds exactly [after_id, limit] in the
 // following query_map call, the same shape as its files_missing_* siblings.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 108;
+// 108 -> 107: home_preview_pages now uses the shared query builder. The
+// preview plan regression prepares both backend spellings with one parameter.
+// 107 -> 106: with_recording_page now keeps each DVR page query beside its
+// bindings, including the default partial-index path.
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 106;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {

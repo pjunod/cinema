@@ -104,14 +104,18 @@ pub struct SplitAudio {
     /// The source audio stream index. It becomes `STABLE-RENDITION-ID="a{n}"`,
     /// which the web player switches by in place.
     pub source_index: i64,
-    /// The stream title, if any. NAME falls back to the language, then
-    /// `Track N`.
+    /// The stream title, if any; part of the NAME (see `audio_name`).
     pub title: Option<String>,
     /// The source language tag, normalised to BCP 47 on write.
     pub language: Option<String>,
     pub default: bool,
     /// Proved by the init; written as `CHANNELS`.
     pub channels: Option<u16>,
+    /// An E-AC-3 JOC rendition's complexity index, proved by its init. It
+    /// replaces the channel count in `CHANNELS` as `"{n}/JOC"` (Apple HLS
+    /// Authoring Specification), so a player knows the rendition carries
+    /// Dolby Atmos objects.
+    pub joc_complexity: Option<u8>,
     /// RFC 6381 codec of the verified init.
     pub codec: String,
     /// Required under [`SplitBandwidth::PerRole`], absent under `Combined`.
@@ -188,30 +192,93 @@ fn language(raw: Option<&str>) -> Option<String> {
     (!tag.is_empty() && tag != "und").then_some(tag)
 }
 
+/// The readable name of one audio rendition, as a player lists it:
+/// language, then the track's own title when it adds something, then the
+/// sent format — "English · Commentary · AAC 2.0", "French · E-AC-3 5.1".
+/// The format is the rendition's verified codec and channel count, which is
+/// what this rendition carries, not what the source track was. `None` when
+/// nothing about the track is known.
+fn audio_name(track: &SplitAudio) -> Option<String> {
+    // The same normalised tag LANGUAGE carries, named when the table knows it.
+    let tag = language(track.language.as_deref());
+    let language = tag
+        .as_deref()
+        .map(|tag| crate::tracks::language_name(Some(tag)));
+    let format = match (audio_codec_label(&track.codec), track.channels) {
+        (Some(codec), Some(channels)) => Some(match channel_layout_label(channels) {
+            Some(layout) => format!("{codec} {layout}"),
+            None => codec.to_owned(),
+        }),
+        (Some(codec), None) => Some(codec.to_owned()),
+        (None, _) => None,
+    };
+    let title = track
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .filter(|title| {
+            // A title that only repeats the language or the format adds
+            // nothing beside them.
+            !language.is_some_and(|language| title.eq_ignore_ascii_case(language))
+                && !format
+                    .as_deref()
+                    .is_some_and(|format| title.eq_ignore_ascii_case(format))
+        });
+    let parts: Vec<&str> = [language, title, format.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!parts.is_empty()).then(|| quoted(&parts.join(" · ")))
+}
+
+/// The common name of an RFC 6381 audio codec, or `None` for one this table
+/// does not know; an unreadable identifier is left out of the name.
+fn audio_codec_label(codec: &str) -> Option<&'static str> {
+    let codec = codec.trim();
+    let lower = codec.to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "mp4a.40.5" => "HE-AAC",
+        "mp4a.40.29" => "HE-AAC v2",
+        "mp4a.69" | "mp4a.6b" | "mp3" => "MP3",
+        "ac-3" => "AC-3",
+        "ec-3" => "E-AC-3",
+        "flac" => "FLAC",
+        "opus" => "Opus",
+        "alac" => "ALAC",
+        "mlpa" => "TrueHD",
+        "dtsc" | "dtse" | "dtsh" | "dtsl" | "dtsx" => "DTS",
+        "ipcm" | "lpcm" => "PCM",
+        other if other.starts_with("mp4a.40.") => "AAC",
+        other if other.starts_with("ac-4") => "AC-4",
+        _ => return None,
+    })
+}
+
+/// A channel count in the words players use, mirroring the clients'
+/// `fmtChannels`.
+fn channel_layout_label(channels: u16) -> Option<String> {
+    match channels {
+        0 => None,
+        1 => Some("Mono".to_owned()),
+        2 => Some("2.0".to_owned()),
+        6 => Some("5.1".to_owned()),
+        7 => Some("6.1".to_owned()),
+        8 => Some("7.1".to_owned()),
+        n => Some(format!("{n}ch")),
+    }
+}
+
 impl SplitPresentation {
-    /// NAMEs in source order, unique within the group: the title, else the
-    /// language, else `Track N`; a repeat gains ` (N)`.
+    /// NAMEs in source order, unique within the group; see [`audio_name`].
+    /// A repeat gains ` (N)`.
     fn audio_names(audio: &[&SplitAudio]) -> Vec<String> {
         let mut used = BTreeSet::new();
         audio
             .iter()
             .enumerate()
             .map(|(ordinal, track)| {
-                let base = track
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|title| !title.is_empty())
-                    .map(quoted)
-                    .or_else(|| {
-                        track
-                            .language
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|lang| !lang.is_empty())
-                            .map(quoted)
-                    })
-                    .unwrap_or_else(|| format!("Track {}", ordinal + 1));
+                let base = audio_name(track).unwrap_or_else(|| format!("Track {}", ordinal + 1));
                 let mut name = base.clone();
                 let mut copy = 2;
                 while !used.insert(name.clone()) {
@@ -399,8 +466,14 @@ impl SplitPresentation {
                 if track.default { "YES" } else { "NO" },
                 if autoselect { "YES" } else { "NO" },
             );
-            if let Some(channels) = track.channels {
-                let _ = write!(out, ",CHANNELS=\"{channels}\"");
+            match (track.joc_complexity, track.channels) {
+                (Some(complexity), _) => {
+                    let _ = write!(out, ",CHANNELS=\"{complexity}/JOC\"");
+                }
+                (None, Some(channels)) => {
+                    let _ = write!(out, ",CHANNELS=\"{channels}\"");
+                }
+                (None, None) => {}
             }
             let _ = writeln!(
                 out,
@@ -477,6 +550,7 @@ mod tests {
             language: Some(language.into()),
             default,
             channels: Some(2),
+            joc_complexity: None,
             codec: "mp4a.40.2".into(),
             budget: Some(SplitBudget {
                 peak_bps: 160_000,
@@ -502,8 +576,8 @@ mod tests {
             master,
             format!(
                 "#EXTM3U\n#EXT-X-VERSION:7\n\
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"eng\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\",URI=\"audio/{c}/index.m3u8\"\n\
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"fre\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a2\",URI=\"audio/{d}/index.m3u8\"\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English · AAC 2.0\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\",URI=\"audio/{c}/index.m3u8\"\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"French · AAC 2.0\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a2\",URI=\"audio/{d}/index.m3u8\"\n\
 #EXT-X-STREAM-INF:BANDWIDTH=8160000,RESOLUTION=1920x1080,FRAME-RATE=23.976,CODECS=\"avc1.640028,mp4a.40.2\",VIDEO-RANGE=SDR,AUDIO=\"audio\"\n\
 video/{b}/index.m3u8\n",
                 b = id('b'),
@@ -522,12 +596,16 @@ video/{b}/index.m3u8\n",
             audio('d', 2, "eng", false),
             SplitAudio {
                 language: None,
+                channels: None,
+                codec: "zzzz".into(),
                 ..audio('e', 3, "", false)
             },
         ];
         let master = p.master_text().expect("master");
-        assert!(master.contains("NAME=\"eng\",LANGUAGE=\"en\""));
-        assert!(master.contains("NAME=\"eng (2)\",LANGUAGE=\"en\",DEFAULT=NO,AUTOSELECT=NO"));
+        assert!(master.contains("NAME=\"English · AAC 2.0\",LANGUAGE=\"en\""));
+        assert!(master
+            .contains("NAME=\"English · AAC 2.0 (2)\",LANGUAGE=\"en\",DEFAULT=NO,AUTOSELECT=NO"));
+        // Nothing known about a track still names it.
         assert!(master.contains("NAME=\"Track 3\",DEFAULT=NO"));
         let titled = SplitAudio {
             title: Some("Commentary \"Dir\"".into()),
@@ -537,7 +615,52 @@ video/{b}/index.m3u8\n",
         assert!(p
             .master_text()
             .expect("master")
-            .contains("NAME=\"Commentary 'Dir'\""));
+            .contains("NAME=\"English · Commentary 'Dir' · AAC 2.0\""));
+    }
+
+    #[test]
+    fn audio_rendition_names_read_language_title_codec_and_channel_layout() {
+        let named = |language: Option<&str>, title: Option<&str>, codec: &str, channels| {
+            audio_name(&SplitAudio {
+                language: language.map(str::to_owned),
+                title: title.map(str::to_owned),
+                codec: codec.to_owned(),
+                channels,
+                ..audio('c', 1, "", true)
+            })
+        };
+        assert_eq!(
+            named(Some("eng"), None, "ec-3", Some(6)).as_deref(),
+            Some("English · E-AC-3 5.1")
+        );
+        assert_eq!(
+            named(Some("fre"), Some("Main mix"), "mp4a.40.2", Some(2)).as_deref(),
+            Some("French · Main mix · AAC 2.0")
+        );
+        // The format is what the rendition carries, whatever the title says.
+        assert_eq!(
+            named(Some("ger"), Some("TrueHD 7.1"), "ac-3", Some(6)).as_deref(),
+            Some("German · TrueHD 7.1 · AC-3 5.1")
+        );
+        // A title repeating the language or the format is not said twice.
+        assert_eq!(
+            named(Some("eng"), Some("English"), "mp4a.40.2", Some(1)).as_deref(),
+            Some("English · AAC Mono")
+        );
+        assert_eq!(
+            named(Some("eng"), Some("aac 2.0"), "mp4a.40.2", Some(2)).as_deref(),
+            Some("English · AAC 2.0")
+        );
+        // Unknown parts are left out, never guessed.
+        assert_eq!(
+            named(Some("und"), None, "ec-3", None).as_deref(),
+            Some("E-AC-3")
+        );
+        assert_eq!(
+            named(None, Some("Director"), "zzzz", Some(8)).as_deref(),
+            Some("Director")
+        );
+        assert_eq!(named(None, None, "zzzz", Some(2)), None);
     }
 
     #[test]
@@ -550,10 +673,16 @@ video/{b}/index.m3u8\n",
             audio('f', 4, "fr", false),
         ];
         let master = p.master_text().expect("valid alternate soundtrack master");
-        assert!(master.contains("NAME=\"eng\",LANGUAGE=\"en\",DEFAULT=NO,AUTOSELECT=NO"));
-        assert!(master.contains("NAME=\"en\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES"));
-        assert!(master.contains("NAME=\"fre\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES"));
-        assert!(master.contains("NAME=\"fr\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=NO"));
+        assert!(
+            master.contains("NAME=\"English · AAC 2.0\",LANGUAGE=\"en\",DEFAULT=NO,AUTOSELECT=NO")
+        );
+        assert!(master
+            .contains("NAME=\"English · AAC 2.0 (2)\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES"));
+        assert!(
+            master.contains("NAME=\"French · AAC 2.0\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES")
+        );
+        assert!(master
+            .contains("NAME=\"French · AAC 2.0 (2)\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=NO"));
     }
 
     #[test]
@@ -636,6 +765,30 @@ video/{b}/index.m3u8\n",
             master.find("TYPE=SUBTITLES").expect("subs")
                 < master.find("#EXT-X-STREAM-INF").expect("variant")
         );
+    }
+
+    #[test]
+    fn split_master_signals_a_copied_joc_rendition_by_its_complexity_index() {
+        let mut p = presentation();
+        p.audio = vec![
+            SplitAudio {
+                channels: Some(6),
+                joc_complexity: Some(16),
+                codec: "ec-3".into(),
+                ..audio('c', 1, "eng", true)
+            },
+            SplitAudio {
+                channels: Some(6),
+                codec: "ec-3".into(),
+                ..audio('d', 2, "eng", false)
+            },
+        ];
+        let master = p.master_text().expect("master");
+        // Apple HLS Authoring Specification: Dolby Atmos in E-AC-3 names its
+        // JOC complexity index, not a bed channel count.
+        assert!(master.contains("CHANNELS=\"16/JOC\",STABLE-RENDITION-ID=\"a1\""));
+        assert!(master.contains("CHANNELS=\"6\",STABLE-RENDITION-ID=\"a2\""));
+        assert!(master.contains("CODECS=\"avc1.640028,ec-3\""));
     }
 
     #[test]

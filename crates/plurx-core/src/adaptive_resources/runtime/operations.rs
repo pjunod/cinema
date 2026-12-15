@@ -811,20 +811,18 @@ impl NodeResourceRuntime {
                                             )
                                     );
                                     let claims_match = claims.is_some_and(|claims| {
-                                        claims == [entry.memory_claim].as_slice()
+                                        matches!(claims, [claim] if ledger.rebound_claim_matches(
+                                            entry, role.demand, *claim, grant.proposed_containment, contained,
+                                        ))
                                     });
                                     if !resources_fit || !claims_match {
-                                        let normalized = claims.and_then(|claims| {
-                                            let [claim] = claims else {
-                                                return None;
-                                            };
-                                            ledger.producer_claims(role.demand, *claim, contained).ok()
-                                        });
                                         tracing::warn!(
                                             wanted_resources = ?role.demand.resources,
                                             admitted_resources = ?entry.resources,
                                             wanted_claims = ?claims,
-                                            normalized_claims = ?normalized,
+                                            wanted_containment = ?contained,
+                                            granted_containment = ?grant.proposed_containment,
+                                            admitted_containment = ?entry.contained,
                                             admitted_memory_claim = ?entry.memory_claim,
                                             admitted_task_claim = ?entry.task_claim,
                                             "finite successor demand does not match its rebound charge"
@@ -1397,7 +1395,9 @@ impl NodeResourceRuntime {
 
     /// The actual owned launcher is reached only AFTER arm commit. A named root
     /// can be invoked once; ambiguous/cancelled invocation is never replayed.
-    /// LiveOnly roots remain unsupported for production restart qualification.
+    /// LiveOnly roots survive restart only as held custody, except the fixed
+    /// planning P/M graphs that `resource_custody::planning_exit` closes on a
+    /// proven PID namespace extinction.
     #[cfg(test)]
     pub(crate) async fn spawn_root(
         &self,
@@ -1515,6 +1515,12 @@ impl NodeResourceRuntime {
                 }) {
                     finite.native_arm_prior_sequence = Some(role.sequence);
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(copy) = role.copy_vod.as_mut().filter(|copy| {
+                    copy.native_plan.is_some() && named_arm == Some(copy.acquisition_id)
+                }) {
+                    copy.native_arm_prior_sequence = Some(role.sequence);
+                }
                 start_named_transition(
                     &self.journal,
                     role,
@@ -1577,7 +1583,7 @@ impl NodeResourceRuntime {
                                     .native_factory
                                     .as_ref()
                                     .ok_or(OperationError::State)?,
-                                command: &finite.command,
+                                command: crate::process::contained_launch::FiniteNativeCommand::SoftwareAvc(&finite.command),
                                 descriptors: native_descriptors.ok_or(OperationError::State)?,
                                 allowance: plan.allowance,
                                 limits: plan.limits,
@@ -1599,13 +1605,29 @@ impl NodeResourceRuntime {
                     }
                     #[cfg(target_os = "linux")]
                     NamedAdapter::Copy => {
+                        let copy = role.copy_vod.as_mut().ok_or(OperationError::State)?;
+                        let native = match copy.native_plan.as_ref() {
+                            Some(plan) => Some(physical_graph::finite_native::NativeRootEntry {
+                                factory: copy.native_factory.as_ref().ok_or(OperationError::State)?,
+                                command: crate::process::contained_launch::FiniteNativeCommand::RollingCopy(
+                                    &copy.command,
+                                    copy.command.native_engine.as_deref().ok_or(OperationError::State)?,
+                                ),
+                                descriptors: native_descriptors.ok_or(OperationError::State)?,
+                                allowance: plan.allowance,
+                                limits: plan.limits,
+                                deadline,
+                                continuous: role.continuous_entry_deadline.as_ref(),
+                            }),
+                            None => None,
+                        };
                         graph
                             .spawn_selected_durable_root(
                                 command,
                                 work,
                                 arm,
-                                &mut role.copy_vod.as_mut().ok_or(OperationError::State)?.entered,
-                                None,
+                                &mut copy.entered,
+                                native,
                             )
                             .await
                     }

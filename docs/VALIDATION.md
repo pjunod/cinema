@@ -349,10 +349,14 @@ Today that means three `ci-store` slots — `gha-lab1-general-01` on `lab1`,
 `gha-lab5-general-02` on `lab5` and `gha-lab2-android-01` on `lab2` — and
 one `ci-topology` slot on `gha-lab5-general-01`.
 
-Because one host may hold only one slot, the Store shard count is *bounded by*
-the number of slots rather than chosen: a surplus shard has no runner of its
-own to take and serialises behind a busy one. `make operations-check` enforces
-that bound in both directions, which is worth one worked example.
+The Store shards no longer need a slot each: `store-shards.yml` builds the
+test binary once on a `ci-nonvoter-store` slot and runs each shard in a fresh
+one-job CI Fleet Firecracker VM (2 vCPU / 5 GiB; the container gets 2 CPUs and
+3 GiB, and two whole CPUs is the floor below which a three-voter startup times
+out) on a non-voter slot that the fleet's Store policy lists. The slot's
+budget is what keeps several shards on one machine from oversubscribing it.
+The worked example below is from when the
+shard count was bounded by the slots.
 
 #### A runner is not a slot until the lane passes on it
 
@@ -453,10 +457,12 @@ qualification evidence, and `Main promotion gate` depends directly on the
 complete matrix.
 
 At least one `ci-arm64` VM must therefore remain online for self-hosted
-qualification. The ARM package row shares the `plurx-apple-silicon-heavy`
-concurrency group with Apple tests so laptop capacity is not oversubscribed;
-`queue: max` preserves every pending required job instead of replacing an
-older pending candidate.
+qualification. The ARM package row and the Apple tests run on the same laptop
+and are not serialized: Forgejo enforces a concurrency group on a run, not on
+a job, so the job-level group they used to name never held one back
+([RUST-TOOLCHAIN-IMAGE.md](ci/RUST-TOOLCHAIN-IMAGE.md)). The package build
+takes its Rust toolchain from a digest-pinned image in the fleet registry
+and downloads no compiler.
 
 Persistent lab runners verify their pinned ffmpeg, Playwright, XcodeGen, KVM,
 and cross-compiler dependencies but do not mutate themselves; Ansible remains
@@ -930,6 +936,68 @@ It is not an exemption. Unknown commits, checks, and points fail; duplicate
 claims fail; and a new corrective commit with neither a test nor a mapping
 fails the baseline.
 
+### A moved file keeps its history: `validation/moves.toml`
+
+The audit maps a corrective commit to points by the paths it touched, as the
+commit spelled them, with no rename detection. A move therefore took a fix's
+points away: before the move table, a slice of the plurxd crate split kept
+every moved file's former path in `points.toml` (and in
+`allow_unmatched_globs`) by hand, and a missed one went unseen unless a ledger
+row's points stopped intersecting.
+
+[`validation/moves.toml`](../validation/moves.toml) records where files went.
+The audit matches each path under its own spelling and under the one the table
+resolves it to (following chains and folder moves), and a test the commit
+added is still found in the file where it lives now. So `points.toml` names
+only current paths. The table is fail-closed: a path under its `watch` globs
+that a corrective commit touched and that the tree no longer has must be
+moved to a path the tree has, or retired with a reason; otherwise the audit
+fails, naming the path and the first commit that touched it. Paths already
+gone at the table's `since` commit are outside the rule. In pull request mode
+the gap is the change's own, so the move's pull request is what fails.
+
+After a move, let Git propose the rows instead of writing them:
+
+```bash
+python3 -m validation.history --record-moves
+```
+
+It appends a row for each rename, commit by commit, since `since` (or the
+fork point, in a table without one), collapsing chains; a move that already
+landed without its rows is found too. Review the rows like any other diff: the
+audit judges the table, not the detection, and a file rewritten as it moved
+(which rename detection misses) still fails until its row is written by hand.
+
+### A pull request may not take a point away from a fix
+
+The move table is checked by mechanism; the merge-target guard checks the
+result. In pull request mode (`--merge-target`, `scripts/paperwork`, the
+landing check) every corrective commit the merge target audits must keep every
+point it has there. That closes, in one comparison, each way a move could
+still drop a fix's evidence: a shim left at the old path while the glob moves
+on, a deleted move table, a bumped `since`, a narrowed `watch`, a moved file
+retired, or a glob simply dropped. A loss that is meant (the guarded code is
+gone) is acknowledged by a reviewed row in `validation/moves.toml`:
+
+```toml
+[[acknowledged_point_loss]]
+point = "playback.pipeline"
+commits = ["45e2da44"]   # omit to acknowledge the point's loss for every commit
+reason = "the Windows child supervisor was removed with its tests"
+```
+
+The baseline is each commit as the merge target maps it; a fix new in the
+change is mapped under the target's catalog and table, and a commit that is no
+longer audited at all has lost every point. The rows are a record: every row
+the change's history had (its fork point's rows) must stay exactly as it landed
+(deleting or rewording one is an error; rows the merge target gained after the
+fork are not the change's to keep), and a landed row admits nothing again. A row the change adds is
+new, even when a landed row names the same point and commit: that is how a
+point restored to a fix and then lost again is acknowledged a second time. A
+new row must admit a real loss against the merge target, and a row without
+`commits` is only for a point the catalog no longer has. If the merge target cannot be audited, the guard fails
+rather than passing what it never compared. Gaining points is never an error.
+
 ### One mapping, one file
 
 The mapping ledger is a directory, not a file. Each entry lives in its own
@@ -1174,9 +1242,7 @@ name a build. They are forward-looking instructions rather than evidence, so
 
 ## Add a functionality point — define the behavior before its command
 
-Start with the promise and the code capable of violating it. Then attach the
-smallest existing check that proves the promise. Add a new command only when
-the current test layers cannot observe the behavior.
+Identify the promise and the code that could break it. Use the smallest existing check that proves it. Add a command only for behavior those checks cannot observe.
 
 ```toml
 [[points]]
@@ -1184,7 +1250,7 @@ id = "search.results"
 title = "Cross-library search"
 contract = "A viewer sees authorized movies, series, and episodes ranked by a stable query."
 paths = [
-  "crates/plurxd/src/http/search.rs",
+  "crates/plurxd-http/src/http/browse.rs",
   "crates/plurx-core/src/store/sqlite/media.rs",
   "clients/**/Search*",
 ]
@@ -1198,7 +1264,7 @@ Checks are declared once and reused:
 [[checks]]
 id = "search-contract"
 title = "Search API contract cases"
-command = "cargo test -p plurxd http::search::tests -- --nocapture"
+command = "cargo test --locked -p plurxd-http --lib http::tests::local_search_defaults -- --nocapture"
 profiles = ["commit", "ci", "full", "nightly"]
 requires = ["cargo"]
 missing = "fail"

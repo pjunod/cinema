@@ -642,7 +642,7 @@ No secret and no digest beyond an eight-character fingerprint is ever in it.
 | GET | `/api/v1/scan/status` | bearer | Per-library scan status |
 | GET | `/api/v1/activity` | bearer | Flat list of what the server is doing |
 | GET | `/api/v1/activity/detail` | bearer; admin sees more | The activity page. Admin responses include `source_processed[]`: Source-owned Dolby Vision preparation and rendition work with one-way `stop_id`, optional one-way published `session_id`, title, grant, viewer, reason, and `node_id`. They also include `receiver_processed[]` for actual retained B processed successors, with one-way `stop_id`, Receiver node, Source server ID and current import display name where available, viewer ID and an honest shared-item fallback title. The page joins published Source rows to their delivery by `session_id` and shows separate preparation and B successor rows. No trial bytes, progress percentage or invented start time is implied |
-| GET | `/api/v1/activity/starts` | admin | Query `limit`, `before`. One row per playback start across the cluster, newest first: each media-session create (route `vod` or `rolling`, a retry that replayed its owner's session included) and each direct or progressive request that opened a start (route `direct` or `progressive`, so a `vod_index_pending` fallback to the remux is its own row): time, title, client build, route, refusal, phases, owner node, time to first frame, outcome, index state and the `index now` action (from each title's own newest fragment-index request). `outcome` `unobserved` means no client report reached the node that handled the start (the report may have gone to another node). `before` is the `next_before` cursor of the previous page; a node's page never ends inside a millisecond, so rows sharing one are not skipped. Every committed member is asked, learners included; members that did not answer are listed under `unavailable`; their starts are missing, not absent |
+| GET | `/api/v1/activity/starts` | admin | Query `limit`, `before`. One row per playback start across the cluster, newest first: each media-session create (route `vod` or `rolling`, a retry that replayed its owner's session included) and each direct or progressive request that opened a start (route `direct` or `progressive`, so a `vod_index_pending` fallback to the remux is its own row): time, title, client build, route, refusal, phases, owner node, time to first frame, outcome, the engine (`engine` `copy` or `transcode` and `encoder`, from the session's own start row; null for a refusal, a direct or progressive start, or a session another node owns), `rolling_reason` and `rolling_detail` (the VOD refusal that put a `rolling` start on the rolling engine, `requested_live`, `preferred_native_fel`, or `preferred_browser_hdr10_split`), `start_kind` (the client's `cold-start`, `resume`, …), on a rolling start the server's share of the start (`first_publication_ms` from the create's arrival to the first playlist the session could serve, `startup_policy` `native`, `hlsjs` or `mpv` for the window that playlist had to fill, `first_publication_media_ms` and `first_publication_bytes` for what it held, `producer_speed_milli`; null for already published output or when the answering node did not record both the create and the first publication, including cross-node starts), `source` (the file's container, video codec, height, `hdr` and `hdr_format`), index state and the `index now` action (from each title's own newest fragment-index request). `outcome` `unobserved` means no client report reached the node that handled the start (the report may have gone to another node). `before` is the `next_before` cursor of the previous page; a node's page never ends inside a millisecond, so rows sharing one are not skipped. Every committed member is asked, learners included; members that did not answer are listed under `unavailable`; their starts are missing, not absent |
 | DELETE | `/api/v1/activity/sessions/{id}` | admin | Stops one local transcode or VOD session, or a Source processed operation by its Activity `stop_id`. A remote Source stop resolves its committed owner from the signed Activity snapshot and sends a signed, node-bound peer request; 503 means the owner did not confirm physical settlement |
 | DELETE | `/api/v1/activity/offline/{id}` | admin | Cancels and deletes one visible offline package |
 | DELETE | `/api/v1/activity/producer` | admin | Stops the pre-transcode producer after the current title |
@@ -1781,6 +1781,8 @@ cadence.
 | PUT | `/files/{id}/audio-offset` | bearer | Deprecated. Validates and echoes `offset_ms` clamped to ±15 000; persists nothing |
 
 Both decision handlers answer the same question and return the same body.
+A direct-play decision also carries `sent_stream` (§9.7) saying the original
+file is sent unchanged.
 `POST` validates the document, marks the caps as v2, and uses the same
 decision logic.
 `force`, `audio` and `subtitle` stay on the query string in both forms,
@@ -2038,7 +2040,13 @@ qualification; the design is
   display's `presentation_target` (`DisplayCaps`) and `audio_sinks`
   (`DeviceCaps`; at most 16 entries), in
   `crates/plurx-core/src/playback/caps.rs`. A presentation target describes
-  the display; it grants no codec capability.
+  the display; it grants no codec capability. Under `audio_sink_version: 2`
+  each sink's `evidence` may state `decode_max_channels` (1–16, only with
+  `decode` or `offload`): the most channels the client's own decoder takes
+  for that codec. `max_channels` stays the output route's channel count. The
+  server encodes for a decoding client up to its decode ceiling and leaves
+  the fold to the client; without the field an encode stops at `max_channels`
+  and a copy has no ceiling.
 - **Decision and session responses.** `DecisionResponse`
   (`crates/plurxd/src/http/stream.rs`) and the session-create `StartResponse`
   (`crates/plurxd/src/http/hls/session_guard.rs`) may carry
@@ -2049,7 +2057,7 @@ qualification; the design is
   workers offer that recipe. Create sets the protocol only when a quality owner was negotiated
   (`crates/plurxd/src/http/hls/create.rs`). An optional candidate
   `planned_codec` describes its actual immutable output contract, such as
-  `h264` or `hevc`; it is not selection authority. Absent values preserve
+  `h264`, `h264-constrained-baseline` or `hevc`; it is not selection authority. Absent values preserve
   legacy handling. Candidate lookup still requires full recipe equality,
   source binding and current capability validation before starting a producer.
 - **Session create (§9).** An Auto ask for one candidate is
@@ -2108,7 +2116,7 @@ qualification; the design is
     `X-Plurx-Recovery-Accepted: <event_id>`.
 - **Control exchange (§10).** `selection.quality` may be
   `{"mode":"auto","candidate_id":…}` (`QualitySelection`,
-  `crates/plurxd/src/playback_control.rs`), and `capabilities` may carry
+  `crates/plurxd-playback/src/playback_control.rs`), and `capabilities` may carry
   `presentation_target` and `decoder_caps: {revision, video[]}`
   (`DynamicCapabilities`); a missing value keeps the previous exchange's.
 
@@ -2207,6 +2215,8 @@ alike.
 | `delivered_bps` | Recent delivery rate in **bits** per second, or `null` before a window closes. Bits, because that is the unit a viewer's link is sold in |
 | `delivered_idle_ms` | Age of that rate. A client with a full buffer stops fetching, which is health, not a slow link — the rate keeps its last real value and this says how old it is, so a reader can tell a measurement from a memory |
 | `readrate` | Configured input pace as a multiple of realtime, so a client can say "at its limit" rather than implying the machine is the constraint. Default 4.0, admin-settable, `0` disables pacing; the first 30 s is delivered flat out so seeks stay instant |
+
+`sent_stream` describes what the remux sends; see §9.7.
 
 Entries disappear when the response body is dropped, which is the same moment
 the ffmpeg is taken down.
@@ -2542,13 +2552,17 @@ Registered outside the `{segment}` catch-all: a static path segment wins over
 a parameter regardless of registration order, and `status` is not a valid
 segment name anyway.
 
-The body is an **untagged** two-arm enum, so existing live clients see
-byte-for-byte the object they already consume. VOD is the primary
+The body is an **untagged** two-arm enum, so existing live clients see the
+object they already consume, with only additive optional keys such as
+`sent_stream`. VOD is the primary
 presentation, and its arm carries `producer_state`, `producer_hold`,
 `producer_decision`, `published_end_ms`, `ready_ahead_end_ms`,
 `fetched_end_ms`, `ahead_seconds`, `materialized_segments`/`_bytes`,
 `planned_segments`/`_bytes`, `working_set_bytes` and its budget, `admitted`,
-`delivered_bytes`, `delivered_bps`, `suspended`, `final`.
+`delivered_bytes`, `delivered_bps`, `suspended`, `final`, and `sent_stream`
+(§9.7), the session's description of what it sends. The rolling
+(`presentation: live-recovery`) arm carries the same `sent_stream` once the
+session has recorded its plan.
 
 Selected finite software producers also expose optional `resource_service`:
 `generation`, `phase`, `unit`, `completed`, `units_per_second`, `interval_ms`,
@@ -2731,6 +2745,121 @@ ledger work.
 Nothing that may succeed on a retry answers a 4xx other than 429, because
 clients settle any other 4xx as a final refusal and would silently cancel the
 viewer's change.
+
+### 9.7 `sent_stream` — what the server sends, on every playback response
+
+One optional object, the same type everywhere, describes what the server is
+sending for one playback session. Players draw the "Sent" (or "Planned")
+column of Playback info from it and from nothing else. It is carried by:
+
+| Response | When present | `session.kind` / `session.id` |
+|---|---|---|
+| `GET /hls/{session}/status`, VOD arm (§9.3) | Every VOD session, encode or copy | `hls` / the session id |
+| `GET /hls/{session}/status`, rolling live-recovery arm | Once the session has recorded its plan (every session a start builds) | `hls` / the session id |
+| `GET /stream/{id}/status` (§8.3) | Once the remux's plan is recorded | `progressive` / the `?stream=` id (see below) |
+| `GET /live-tv/sessions/{capability}/status` (§17.4) | Once the delivery plan exists | `live_tv` / the session id |
+| `GET`/`POST /files/{id}/decision` (§7) | Only for `delivery.mode = direct` | `direct_file` / the body's `file_id` as a decimal string |
+
+A remux or transcode decision carries none: its session does not exist yet,
+and the session's status describes it. On the HLS status the rolling arm and
+the VOD arm carry the same object; the activity listing does not.
+
+```json
+"sent_stream": {
+  "session":   {"kind": "hls", "id": "…"},
+  "rendition": "…",
+  "packaging": {"value": "hls", "basis": "planned"},
+  "container": {"value": "fmp4", "basis": "planned"},
+  "video": {
+    "action":        {"value": "encode", "basis": "planned"},
+    "codec":         {"value": "hevc", "basis": "planned"},
+    "profile":       {"value": "main10", "basis": "planned"},
+    "width":         {"value": 1920, "basis": "planned"},
+    "height":        {"value": 1080, "basis": "planned"},
+    "dynamic_range": {"value": "hdr10", "basis": "planned"},
+    "dolby_vision_profile": {"value": 8, "basis": "planned"},
+    "bitrate_bps":   {"value": 8000000, "basis": "planned"},
+    "frame_rate":    {"value": {"numerator": 24000, "denominator": 1001}, "basis": "planned"}
+  },
+  "audio": {
+    "action":       {"value": "encode", "basis": "planned"},
+    "source_index": {"value": 1, "basis": "planned"},
+    "codec":        {"value": "aac", "basis": "planned"},
+    "channels":     {"value": 2, "basis": "planned"},
+    "bitrate_bps":  {"value": 192000, "basis": "planned"},
+    "language":     {"value": "eng", "basis": "planned"}
+  }
+}
+```
+
+Rules a reader can rely on:
+
+- **Keyed.** `session` is always present, and `session.id` is always a JSON
+  string: a direct-play key is `"42"` while the decision's `file_id` is the
+  number `42`. A client discards a description whose `session` (or, within an
+  HLS session, `rendition`) is not the one it is playing, so a late answer
+  from a previous session is never drawn.
+- **The audio is the default soundtrack.** A split HLS presentation offers one
+  soundtrack per source track; `audio` describes the one the master marks
+  `DEFAULT=YES` (the requested track, otherwise the first). A player may
+  switch, so a client compares `audio.source_index` with the track it has
+  selected and drops `audio` when they differ.
+- **Progressive key.** A progressive remux is keyed by the client's
+  `?stream=` id, and a seek re-opens the remux under the same id, replacing
+  the description with the new remux's. A client that changes the audio track
+  or anything else about the remux opens it under a new id, or the status may
+  briefly describe the previous remux under the same key.
+- **Every value is optional and attributed.** Each value is
+  `{value, basis}`; `basis` is `planned` (what the server decided to produce)
+  or `sampled` (what it observed in its own output). **No producer sends a
+  sampled value today**, so every basis is `planned` and clients draw
+  "Planned"; `sampled` is reserved for output the server measures, and a
+  client draws "Sent" only when one appears.
+- **Unknown is absent.** A producer that does not know a value sends no key
+  for it, and never sends the source's value in its place.
+- **A copy is a fact, not a copy of values.** `action: copy` means the track
+  is sent as the file has it: draw the source track ("Original track") for
+  every value the copy leaves unchanged, and expect no codec, size, rate or
+  channel values for it. A video copy can still change its signalling — strip
+  Dolby Vision to its HDR10 base, convert Profile 7 to 8.1, refit it — so VOD,
+  rolling and progressive copies carry the planned `dynamic_range` and, when
+  Dolby Vision survives, `dolby_vision_profile`. Draw those instead of the source's.
+  `packaging: file` (direct play) means the whole file is sent unchanged;
+  there are no `video` or `audio` objects.
+- `source_index` and `language` identify the selected audio track, so they
+  appear for either action.
+
+Vocabularies: `packaging` `file | progressive | hls`; `container`
+`fmp4 | mpegts`; `action` `copy | encode`; codecs are ffmpeg names (`h264`,
+`hevc`, `aac`, `eac3`); `dynamic_range` `sdr | hdr10 | hlg | dolby_vision`
+(HDR10+ reads `hdr10`, as in the decision); `dolby_vision_profile` is the
+profile number the sent bytes carry; `bitrate_bps` is a target average in bits
+per second, the encoder's target rather than a measurement (under QVBR or CRF
+too).
+
+What each producer fills today:
+
+| Producer | Values | Basis |
+|---|---|---|
+| VOD encode | video codec, profile, width, height, dynamic range (the delivered grade: a Dolby Vision plan to SDR reads `sdr`, one to Profile 8.1 reads `dolby_vision` / 8), bitrate, frame rate; audio from the typed delivery | planned |
+| VOD copy | video `copy` with dynamic range and Dolby Vision profile; audio from the typed delivery, else `copy` or `encode` with codec `aac` | planned |
+| VOD split soundtrack | the default soundtrack's own recipe: `encode` AAC with channels and bitrate, or `copy` for a prepared source or TrueHD copy | planned |
+| Rolling HLS encode | video codec (the sample-entry family the master's CODECS name), width and height (the master's planned output size), dynamic range (the delivered grade, as Start reports it); audio from the typed delivery, else `encode` AAC when the producer runs the legacy AAC arguments | planned |
+| Rolling HLS copy | container `fmp4`; video `copy` with dynamic range and Dolby Vision profile (the served copy flags, as Start's badge); audio from the typed delivery, else `copy` or `encode` AAC | planned |
+| Progressive remux | video `copy` with the decision's dynamic range and Dolby Vision profile; audio from the typed delivery, the AAC 2.0 256 kb/s fallback, or `copy`; no `audio` when the requested track does not exist | planned |
+| Live TV | container; encoded video codec, plus width and height when the plan scales; encoded audio codec | planned |
+| Direct play | `packaging: file` | planned |
+
+A rolling encode omits the video bitrate and profile (the session does not
+record them), the frame rate (the session freezes the source's rate, and a
+contract that normalizes geometry may change the output's) and the container
+(a retry may change the muxer). Its audio
+is absent when the session records neither a typed delivery nor the legacy
+AAC encode. Live TV omits an encoded track's channel count (the plan holds a ceiling the
+encoder may lower), an encode's dynamic range, the frame rate (no filter fixes
+it) and an unscaled encode's frame size (the tuner's, only probed). The older
+`stream_format` object on the VOD status stays unchanged for existing
+clients.
 
 ---
 
@@ -3978,7 +4107,8 @@ them.
 `{state, channel, owner_node_id, encoder, output_height, media_sequence,
 age_seconds, idle_seconds, signal?, error?}`. `channel` carries the source
 format fields from §17.3; `encoder` and `output_height` describe plurx's
-H.264/AAC delivery stream.
+H.264/AAC delivery stream. Optional `delivery` is the full delivery plan, and
+optional `sent_stream` (§9.7) describes what the session sends.
 
 When the device exposes `/status.json` and names a busy tuner row for the
 session's virtual channel, `signal` is
@@ -4268,7 +4398,7 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | POST | `/api/v1/cluster/learner-join-tokens` | admin | The same, wire-distinct, for a **learner** |
 | GET | `/api/v1/cluster/join-tokens` | admin | Outstanding (issued, unexpired) join tokens: `{fingerprint, raft_id, role, created_at, expires_at}` (milliseconds), at most 100; empty when not a cluster |
 | DELETE | `/api/v1/cluster/join-tokens/{fingerprint}` | admin | Revokes one unused join token by its eight-hex fingerprint; 404 once it is used, expired or unknown |
-| GET | `/api/v1/cluster/work/storage-domains` | admin | Library roots, applied `mappings`, latest `pending` revision/state, `waiting_on` (at most 32 rows) and distinct `waiting_total`; each domain's background source readers are a setting (`storage_domain_source_readers` on `/api/v1/settings`, default 1, plus one for live demand) and two library workers per provider |
+| GET | `/api/v1/cluster/work/storage-domains` | admin | Library roots, applied `mappings`, latest `pending` revision/state, `waiting_on` (at most 32 rows) and distinct `waiting_total`. Each domain can have an aggregate background source reader limit through `storage_domain_source_readers` on `/api/v1/settings`. Without a domain limit, the per-root limits still apply. Library workers have a separate limit of two per provider. |
 | PUT | `/api/v1/cluster/work/storage-domains` | admin | Array of `{library_id, root_path, domain_id}` saves the desired revision immediately, at most 256 roots / 64 KiB. Empty IDs are omitted for the global fallback. Returns 200 with `saved`, `revision`, `applied`, latest `pending`, `waiting_on` and `waiting_total`; 400 for invalid input or a stale library root. Eligible nodes apply atomically when affected jobs and disturbed-domain readers no longer depend on the previous mapping. [Apply status](server/STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md) |
 | GET | `/api/v1/cluster/jobs` | admin | Optional `state` (a stored state, or `active` = queued+running+cancelling, `blocked`, `finished` = succeeded+failed+cancelled, `all`), `kind`, `group` (`library`, `analysis`, `dv`, `prep`, `subtitles`, `housekeeping`), `node_id`, `q` (substring of title, library or id), `by` (`requested_by`), `error_code` (exact last error code, `unknown` for none, across every retained row; failures a later run superseded are left out), `limit` (1–100; default 100) and `cursor` (the previous `next_cursor`). Queued, active and blocked lists are in claim order (administrator front, due, priority, age) with a 1-based `position` on queued rows; other lists are newest first. `total` counts every matching row. Each row adds `group`, `requested_by` (`playback`, `manual`, `schedule`, `discovery` or the stored consumer kind), `item_id`, `front`, `retry` (`null`, or a failed or cancelled job's newest later run `{job_id, state}`, `state` one of `queued`, `running`, `succeeded`, `failed`, `cancelled`: the same work started again by any path, an administrator retry included), and `blocked` with `reason`, `refused_by` and `suggested_node` when it cannot start. Bounded counts and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
 | GET | `/api/v1/cluster/jobs/overview` | admin | `{observed_at_ms, paused_all, state_all, groups:[{id, running, queued, blocked, failed_24h, state, paused, drainable, completed_window, pace_window_ms, pace_per_min, eta_ms, churn, last_finished_ms}], churn:{window_ms, retries, yields, lost_leases}, causes:[{group, kind, code, count, retry_count, request_only, nodes, retryable, last_ms}], running, running_total, blocked, blocked_total, finished:[{group, kind, count, succeeded, failed, last_ms, node_id, nodes, title?, took_ms?}], oldest_queued_ms:{all, <group>}, overdue_manual}`. `state` (and `state_all`) is the switch: `running`, `draining` (new work declined, queued work continues) or `paused` (nothing new claimed); `paused` stays for compatibility. Pace: a group's attempts that succeeded in the last 15 minutes, per minute; `eta_ms` is the queued count that can start (blocked left out) at that pace (`null` at zero pace or while the group or all work is paused). Churn: attempts finished in the last 5 minutes as `retry`, `yielded` or `lease_expired`, for all work and per group. Causes: every retained failure no later run superseded (a later run that succeeded, or that failed and is counted itself, so work that keeps failing counts once), by group and last error code, including failed analysis requests that never had a job (`request_only` of `count`, which the list cannot show); `kind` is the kind with most of them; `retry_count` is what `retry-cause` acts on now (retryable kinds and request-only analysis failures with no live later run) and `retryable` is `retry_count > 0`. `running` and `blocked` hold at most 50 list rows; `blocked` also holds queued jobs pinned to a node in maintenance or a learner that is not serving (`reason`, `refused_by`, `suggested_node`). `nodes` is `{<node_id>: {running, queued_pinned}}`, counts not rows: running jobs by owner and queued jobs pinned or targeted to the node. `finished` groups terminal attempts of the last 30 minutes by kind. |

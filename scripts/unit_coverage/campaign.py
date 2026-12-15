@@ -46,18 +46,18 @@ AUGMENTED = (
     ('plurxd', 'live_tv_two_node', 'test', 1),
 )
 NATIVE = (
-    ('plurxd', 'vodserve::tests::encoded_vod_vfr_input_is_sampled_on_the_declared_rational_grid', 600),
-    ('plurxd', 'vodserve::tests::encoded_vod_bitmap_burn_restores_cues_that_predate_video_seek_landing', 600),
-    ('plurxd', 'decode_facts::tests::descriptor_bound_idet_overrules_misflag_and_confirms_interlace', 120),
-    ('plurxd', 'transcode::media_origin::probe_media_origin_reads_the_preceding_keyframe', 60),
-    ('plurxd', 'ffmpeg::tests::dovi_probe_output_receives_frame_hashes', 30),
+    ('plurxd-media-core', 'vodserve::tests::encoded_vod_vfr_input_is_sampled_on_the_declared_rational_grid', 600),
+    ('plurxd-media-core', 'vodserve::tests::encoded_vod_bitmap_burn_restores_cues_that_predate_video_seek_landing', 600),
+    ('plurx-core', 'process::fixed_probe::tests::descriptor_bound_idet_overrules_misflag_and_confirms_interlace', 120),
+    ('plurxd-media-core', 'transcode::media_origin::probe_media_origin_reads_the_preceding_keyframe', 60),
+    ('plurxd-media-core', 'ffmpeg::tests::dovi_probe_output_receives_frame_hashes', 30),
     ('plurx-core', 'transcode::encoder::tests::benchmark_real_cpu_emits_a_complete_positive_measurement', 240),
-    ('plurxd', 'transcoder_optimization::comparison::tests::real_media_production_tools_comparison', 900),
-    ('plurxd', 'pipeprobe::census::tests::census_smoke_on_this_host', 300),
-    ('plurxd', 'live_tv::caption_probe::live_caption_audit_on_this_node', 600),
-    ('plurxd', 'vodserve::tests::encoded_vod_two_hour_audio_restart_budget', 300),
-    ('plurxd', 'storeprobe::tests::a_real_file_yields_a_real_throughput_and_seek_number', 120),
-    ('plurxd', 'http::publication::tests::epub_manifest_does_not_expand_large_resource', 180),
+    ('plurxd-media-core', 'transcoder_optimization::comparison::tests::real_media_production_tools_comparison', 900),
+    ('plurxd-media-core', 'pipeprobe::census::tests::census_smoke_on_this_host', 300),
+    ('plurxd-media-core', 'live_tv::caption_probe::live_caption_audit_on_this_node', 600),
+    ('plurxd-media-core', 'vodserve::tests::encoded_vod_two_hour_audio_restart_budget', 300),
+    ('plurxd-media-core', 'storeprobe::tests::a_real_file_yields_a_real_throughput_and_seek_number', 120),
+    ('plurxd-http', 'http::publication::tests::epub_manifest_does_not_expand_large_resource', 180),
 )
 
 
@@ -476,7 +476,9 @@ class Campaign:
         if not rustc.startswith('rustc ' + RUST + ' ') or not cargo.startswith('cargo ' + RUST + ' '):
             raise ValueError('compiler and Cargo must both match pinned Rust ' + RUST)
         tool = cargo_home / 'bin/cargo-llvm-cov'
-        version = subprocess.run([str(tool), '--version'], env=self.env, text=True,
+        # Direct invocation still requires Cargo's subcommand argument.
+        version_cmd = [str(tool), 'llvm-cov', '--version']
+        version = subprocess.run(version_cmd, env=self.env, text=True,
                                  capture_output=True).stdout.strip() if tool.is_file() else ''
         if version != 'cargo-llvm-cov ' + LLVM_COV:
             install_env = dict(self.env)
@@ -484,7 +486,7 @@ class Campaign:
             self.run('install-llvm-cov', ['cargo', 'install', 'cargo-llvm-cov', '--locked',
                                         '--version', '=' + LLVM_COV, '--root', cargo_home, '--force'],
                      env=install_env, bound=3600)
-        version = self.capture('llvm-cov-version', [tool, '--version'])
+        version = self.capture('llvm-cov-version', version_cmd)
         if version != 'cargo-llvm-cov ' + LLVM_COV:
             raise ValueError('cargo-llvm-cov version mismatch')
         sysroot = Path(self.capture('rust-sysroot', ['rustc', '--print', 'sysroot']))
@@ -611,8 +613,14 @@ class Campaign:
         cargo_targets = ['--workspace', '--tests', '--exclude', EXCLUDED]
         selection = []
         if augmented and self.qualification:
+            # One Cargo invocation keeps feature unification: plurx-core's
+            # `fixtures` features come from plurxd's dev-dependency. Since split
+            # S0 plurxd is a lib too, so `--lib` also builds the daemon's
+            # augmented lib harness; this job never runs it, so the object
+            # selection omits it instead of exporting an object without profiles.
             cargo_targets = self.qualification_targets()
-            selection = ['--package', 'plurx-core', '--package', 'plurxd']
+            selection = ['--package', 'plurx-core', '--package', 'plurxd',
+                         '--omit-test-lib', 'plurxd']
         self.run(tag + '-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
                  '--format-version', '1', *flags], stdout=directory / 'metadata.json')
         self.run(tag + '-build', ['cargo', 'test', '--offline', '--locked', *cargo_targets,
@@ -658,18 +666,25 @@ class Campaign:
 
     def preflight(self, metadata, receipt):
         directories = self.test_env(metadata)
-        binary = self.artifact(receipt, 'plurxd', 'plurxd', 'bin')
-        available = self.names('daemon-preflight', binary, directories['plurxd'])
-        required = {
-            'http::tests::sharing_http_claim_approval_rotation_and_pending_catalogue_denial',
-            'store_result::tests::production_store_results_never_use_bare_let_underscore',
-            'store_result::tests::every_classified_failure_has_a_bounded_metric_row',
-        }
-        if not required <= available:
-            raise ValueError('required sharing/store preflight tests are missing')
-        selected = required | {name for name in available if name.startswith('store_result::tests::')}
-        self.run('daemon-preflight', [binary, *sorted(selected), '--exact', '--test-threads=1'],
-                 cwd=directories['plurxd'], bound=300)
+        # The Store and sharing cases run in their owning lib harnesses.
+        harnesses = (
+            ('daemon-preflight', 'plurxd-http', 'plurxd_http',
+             {'http::tests::sharing_http_claim_approval_rotation_and_pending_catalogue_denial'}, None),
+            ('base-preflight', 'plurxd-base', 'plurxd_base',
+             {'store_result::tests::production_store_results_never_use_bare_let_underscore',
+              'store_result::tests::every_classified_failure_has_a_bounded_metric_row'},
+             'store_result::tests::'),
+        )
+        runs = []
+        for tag, package, target, required, prefix in harnesses:
+            binary = self.artifact(receipt, package, target, 'lib')
+            available = self.names(tag, binary, directories[package])
+            if not required <= available:
+                raise ValueError('required sharing/store preflight tests are missing')
+            selected = required | {name for name in available if prefix and name.startswith(prefix)}
+            runs.append((tag, binary, selected, directories[package]))
+        for tag, binary, selected, cwd in runs:
+            self.run(tag, [binary, *sorted(selected), '--exact', '--test-threads=1'], cwd=cwd, bound=300)
 
     def sharing(self, metadata, receipt):
         if os.environ.get('PLURX_SHARING_FIXTURE_IP') != self.env['PLURX_SHARING_FIXTURE_IP']:
@@ -682,13 +697,15 @@ class Campaign:
         self.verify_normal_bins(receipt)
         directories = self.test_env(metadata)
         failed = False
-        for target, kind, filters in [('plurxd', 'bin', ('sharing_',)),
-                                       ('sharing_daemon_restart', 'test', ())]:
-            binary = self.artifact(receipt, 'plurxd', target, kind)
-            names = self.names('sharing-' + target, binary, directories['plurxd'],
-                               ignored=True, filters=filters)
-            failed |= bool(self.run('sharing-' + target, [binary, '--ignored', '--exact',
-                           *sorted(names), '--test-threads=1'], cwd=directories['plurxd'],
+        harnesses = (
+            ('sharing-plurxd', 'plurxd-http', 'plurxd_http', 'lib', ('sharing_',)),
+            ('sharing-sharing_daemon_restart', 'plurxd', 'sharing_daemon_restart', 'test', ()),
+        )
+        for tag, package, target, kind, filters in harnesses:
+            binary = self.artifact(receipt, package, target, kind)
+            names = self.names(tag, binary, directories[package], ignored=True, filters=filters)
+            failed |= bool(self.run(tag, [binary, '--ignored', '--exact',
+                           *sorted(names), '--test-threads=1'], cwd=directories[package],
                            bound=3600, check=False))
         self.verify_normal_bins(receipt)
         if failed:
@@ -742,7 +759,7 @@ class Campaign:
         env['PLURX_TEST_NAMESPACE_BOOTSTRAP'] = self.artifact(receipt, 'plurxd', 'plurxd', 'bin', False)
         failed = False
         for index, (package, name, bound) in enumerate(NATIVE):
-            target, kind = ('plurx_core', 'lib') if package == 'plurx-core' else ('plurxd', 'bin')
+            target, kind = package.replace('-', '_'), 'lib'
             binary = self.artifact(receipt, package, target, kind)
             tag = 'native-' + str(index)
             names = self.names(tag, binary, directories[package], ignored=True,

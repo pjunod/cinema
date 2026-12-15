@@ -1,8 +1,0 @@
-[[fixes]]
-id = "desktop.macos-polled-upgrade-transition"
-commits = []
-supplements = "desktop.macos-quiet-upgrade-results"
-source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
-source_anchor = "let changed = snapshot.update?.state != update.state"
-test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
-test_anchor = "testPolledFailureIsShownOnEachTransitionAndEachTransaction"

@@ -108,6 +108,7 @@ pub mod access_tokens;
 pub use access_tokens::AccessTokenStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
+mod background_job_dispatch;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -1568,9 +1569,10 @@ pub(crate) fn normalized_directory(directory: &str) -> Result<&str, StoreError> 
 }
 
 /// Curator keeps additional physical copies in generated sibling folders.
-/// Their exact reserved suffix identifies one logical series directory; it
-/// does not change file paths or make arbitrary editions equivalent.
-pub(crate) fn show_directory_identity(directory: &str) -> String {
+/// Their exact reserved suffix identifies one logical show or movie
+/// directory; it does not change file paths or make arbitrary editions
+/// equivalent.
+pub(crate) fn directory_family_identity(directory: &str) -> String {
     static COPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^(.+) \(Manual copy [0-9a-f]{10}\)(?: \(([2-9]|[1-9][0-9]+)\))?$")
             .expect("valid manual copy suffix")
@@ -1593,8 +1595,10 @@ pub(crate) fn show_directory_identity(directory: &str) -> String {
 /// generated siblings. Callers must validate exact family membership in Rust.
 /// Repair also snapshots every owner in this range for its atomic SQL guard:
 /// a new neighboring owner can refuse a repair, never silently join it.
-pub(crate) fn show_directory_path_bounds(directory: &str) -> Result<(String, String), StoreError> {
-    let directory = show_directory_identity(normalized_directory(directory)?);
+pub(crate) fn directory_family_path_bounds(
+    directory: &str,
+) -> Result<(String, String), StoreError> {
+    let directory = directory_family_identity(normalized_directory(directory)?);
     let (_, upper) = directory_path_bounds(&directory)?;
     Ok((format!("{directory} "), upper))
 }
@@ -1606,15 +1610,18 @@ pub(crate) fn directory_matches_show_path(path: &str, directory: &str) -> bool {
         .ok()
         .and_then(|parsed| parsed.source_directory)
         .is_some_and(|candidate| {
-            show_directory_identity(&candidate.to_string_lossy())
-                == show_directory_identity(directory)
+            directory_family_identity(&candidate.to_string_lossy())
+                == directory_family_identity(directory)
         })
 }
 
 pub(crate) fn directory_matches_movie_path(path: &str, directory: &str) -> bool {
     crate::scan::parse::parse_movie(std::path::Path::new(path))
         .source_directory
-        .is_some_and(|candidate| candidate.to_string_lossy() == directory)
+        .is_some_and(|candidate| {
+            directory_family_identity(&candidate.to_string_lossy())
+                == directory_family_identity(directory)
+        })
 }
 
 #[cfg(test)]
@@ -4285,6 +4292,33 @@ pub(crate) const TOP_LEVEL_ITEM_PREDICATE: &str =
     "(kind IN ('movie','show','book','audiobook') OR \
      (kind IN ('folder','video','photo') AND parent_id IS NULL))";
 
+/// Read each library's exact total and select only its first preview page.
+/// The ordered library walk follows catalogue rows, including legacy IDs.
+fn home_preview_sql(item_columns: &str, limit_parameter: &str) -> String {
+    format!(
+        "WITH RECURSIVE library_ids(id) AS (
+             SELECT MIN(library_id) FROM items
+             UNION ALL
+             SELECT (SELECT MIN(library_id) FROM items WHERE library_id > library_ids.id)
+               FROM library_ids WHERE id IS NOT NULL
+         ), pages AS MATERIALIZED (
+             SELECT library_ids.id AS library_id,
+                    (SELECT COUNT(*) FROM items
+                      WHERE library_id = library_ids.id AND {TOP_LEVEL_ITEM_PREDICATE}) AS library_total
+               FROM library_ids WHERE id IS NOT NULL
+         )
+         SELECT {item_columns}, pages.library_total
+           FROM pages
+          CROSS JOIN items i
+          WHERE i.id IN (
+              SELECT id FROM items
+               WHERE library_id = pages.library_id AND {TOP_LEVEL_ITEM_PREDICATE}
+               ORDER BY added_at DESC, id DESC LIMIT {limit_parameter}
+          )
+          ORDER BY pages.library_id, i.added_at DESC, i.id DESC"
+    )
+}
+
 /// The `ORDER BY` for a library grid page, for every backend and every sort.
 ///
 /// **Every clause ends in `id`, and that is the point.** `sort_title` is not
@@ -6032,6 +6066,15 @@ pub trait MediaSessionStore: Send + Sync + 'static {
 
     /// Server-only, proof-bearing first Source activation. Backends without
     /// the candidate conditional writer remain unavailable.
+    ///
+    /// An exact-identity guarded write: an `Err` for which
+    /// [`StoreError::is_commit_unknown`] holds may have committed. The caller
+    /// resolves it by replaying the same incarnation, session, fingerprint,
+    /// recipe and response under authority re-derived from a current member
+    /// observation (its own new time and lease); the replay commits it or
+    /// reads back the committed exact route, and every guard is re-evaluated.
+    /// This is the second exact-state class beside the byte-for-byte
+    /// idempotent writes: identical identity, re-derived authority.
     async fn activate_source_media_session(
         &self,
         _authority: &crate::sharing_source_sessions::SourceSessionWriteAuthority,

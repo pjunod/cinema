@@ -2,33 +2,52 @@
 
 ARG PLURX_MEDIA_RUNTIME_REPOSITORY=ghcr.io/pjunod/cinema-media-runtime
 
-# Pinned by digest: `1-bookworm` floats, and what floats with it is this
-# image's Debian system libraries and its own rustup. The compiler is not
-# pinned here -- the toolchain layer below installs what rust-toolchain.toml
-# names -- so this digest is the system-library
-# pin, nothing more. `scripts/image-base-drift` prints this digest beside
-# the current upstream one; the weekly Rust dependency audit runs it.
-FROM rust:1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build
+# The compiler the daemon is built with: the pinned Debian base plus the
+# toolchain rust-toolchain.toml names, and nothing of the source tree. It is a
+# stage of its own so that it can be published once and pulled, instead of
+# downloaded from static.rust-lang.org inside a build. `1-bookworm` floats, and
+# what floats with it is this image's Debian system libraries and its own
+# rustup, so the base is pinned by digest; `scripts/image-base-drift` prints
+# that digest beside the current upstream one and the weekly Rust dependency
+# audit runs it.
+#
+# Full CI's `package and smoke` does not execute this stage. It passes the
+# published copy as the named build context `build-toolchain`, which BuildKit
+# substitutes for the stage, so that build downloads no compiler and pulls no
+# base from docker.io. A runner's BuildKit cache cannot be what keeps the
+# toolchain: the arm64 packaging guest prunes its builder to a budget smaller
+# than one build, and the prune evicted this layer after every job
+# (docs/ci/RUST-TOOLCHAIN-IMAGE.md). A build given no such context (the
+# release publisher, `make docker-up` on a node, the public mirror) runs the
+# stage as written.
+#
+# The two lines below are the pin: the sha256 of this stage's instructions and
+# rust-toolchain.toml, and the index published from them. Change either input
+# and a contract fails until a pin made for the new sha256 is recorded;
+# `scripts/rust-toolchain-image pin` takes that sha256 from the publish run
+# and refuses any other. The image records it too, and the job compares the
+# pulled image's record with this tree before it compiles.
+# build-toolchain-recipe-sha256: 97d92d63413179e968a5a4c4bd4d85e3ec0753125404707454b147dd05f8f9ee
+# build-toolchain-image: noirr/plurx-rust-toolchain@sha256:9a21aba629df31b047e725d034c7df5acf0b0c330f5b079d2c7fd7e1712c29ed
+FROM rust:1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build-toolchain
 WORKDIR /src
-# The pinned compiler is fetched here, in a layer keyed only on
-# rust-toolchain.toml, and never by the compile below. The base image's own
-# toolchain is whatever `1-bookworm` shipped; without this layer the first
-# `cargo` in the compile RUN saw rust-toolchain.toml name 1.97.1 plus
-# rustfmt/clippy, and rustup downloaded them from static.rust-lang.org inside
-# every build whose source changed (CI run 9051 failed on one network blip
-# there). BuildKit reuses this layer from the runner's persistent builder
-# (.github/actions/buildx-cache) until the toolchain file or the base digest
-# changes, so a source change no longer touches static.rust-lang.org at all.
-# It comes before every ARG and ENV below: those carry the commit (its SHA,
-# ref and time), and an instruction after a changed one misses the cache.
 COPY rust-toolchain.toml ./
 # Keep the manager provided by the pinned image while installing the toolchain.
 RUN rustup toolchain install --profile minimal --no-self-update \
     && rustc --version | grep -F "rustc $(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml) "
+
+FROM build-toolchain AS build
 # From here a missing toolchain or component is a build error, not a silent
-# download (rustup 1.28+). `COPY . .` re-copies the identical file, so the
-# toolchain installed above is the one every later cargo resolves.
+# download (rustup 1.28+).
 ENV RUSTUP_AUTO_INSTALL=0
+# The stage above, or the published image standing in for it, must carry the
+# compiler this checkout names. Checked here, offline, before any per-commit
+# ARG or ENV: those carry the commit (its SHA, ref and time), and an
+# instruction after a changed one misses the cache.
+COPY rust-toolchain.toml ./
+RUN rustc --version | grep -F "rustc $(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml) " \
+    || { echo 'FATAL: the build-toolchain stage does not carry the compiler rust-toolchain.toml names.' >&2; \
+         echo 'Publish and pin a new toolchain image: docs/ci/RUST-TOOLCHAIN-IMAGE.md.' >&2; exit 1; }
 # `.git` is not in the build context (see .dockerignore), so the build script
 # can't derive the commit itself — CI passes it in, e.g.
 #   docker build --build-arg PLURX_BUILD_REF="$(git describe --tags --always --dirty)"
@@ -39,7 +58,7 @@ ENV PLURX_BUILD_REF=${PLURX_BUILD_REF}
 ARG PLURX_BUILD_SHA=""
 ENV PLURX_BUILD_SHA=${PLURX_BUILD_SHA}
 # The commit's committer time, so two builds of one commit stamp the same
-# `built_at` into plurxd (crates/plurxd/build_support/source_date.rs) and
+# `built_at` into plurxd (crates/plurxd-version/build_support/source_date.rs) and
 # BuildKit writes the same image timestamps. Every caller derives it:
 #   docker build --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
 # Left unset, build.rs falls back to the compile clock, because this context
@@ -137,6 +156,12 @@ RUN cc -std=c11 -O2 -Wall -Wextra -Werror -I/opt/dv-dependencies/include \
 RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
         /build-inputs/dv_processing/controls/test_scan_segment_endpoint.py \
         --scanner /opt/dv-bundle/bin/scan_title
+# The F+ statistics pass classes an access unit without its enhancement-layer
+# picture as a pairing refusal (exit 4), not a generic decode failure. Its
+# --refit-stats mode decodes in software, so CPU only.
+RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
+        /build-inputs/dv_processing/controls/test_refit_pairing_exit.py \
+        --helper /opt/dv-bundle/bin/segment_decode_render
 # The base reconstruction control drives the production base renderer, which
 # needs a Vulkan device. This stage has the compiler and headers but no
 # Vulkan driver, so it only compiles the control, with the helper's own
@@ -158,7 +183,7 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
 # pin whose dovi_tool came from others. A base published before 2026-11-12
 # still carries a DV helper bundle of its own. The runtime stage below
 # discards it and installs the one built from this context.
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:ec7e3c8f2b6e9da419687f51ece77f99915ed84a677e4c80667eb33c5b1ed15a AS runtime-assets
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2 AS runtime-assets
 
 # M5's CI image uses the shipped runtime's media assets, not a second ffmpeg
 # install on a persistent runner. These two tool images are pinned by index
@@ -265,7 +290,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
 # runtime assertions could report a result.
 FROM runtime-assets AS runtime
 ARG PLURX_BUILD_SHA=""
-ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:ec7e3c8f2b6e9da419687f51ece77f99915ed84a677e4c80667eb33c5b1ed15a"
+ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2"
 ENV PLURX_MEDIA_RUNTIME_DIGEST=${PLURX_MEDIA_RUNTIME_DIGEST}
 # The fleet rollout inspects this label on the pulled image ID before it trusts
 # checkout-owned deployment policy. Redeclare the build arg in this final stage:

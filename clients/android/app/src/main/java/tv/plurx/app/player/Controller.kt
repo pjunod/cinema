@@ -819,14 +819,38 @@ class Controller internal constructor(
     private val progressiveTransport: Boolean
         get() = recipeOwnership.attachedTransport == PlaybackMediaTransport.ProgressiveRemux
 
+    /** The `stream=` id of the latest progressive remux open; a fresh one per open. */
+    private var progressiveStreamIdState: String? by mutableStateOf(null)
+
+    /**
+     * The open progressive remux's own `stream=` id, which keys its
+     * `/stream/{id}/status` and the description of what it sends. Null on any
+     * other transport.
+     */
+    val progressiveStreamId: String?
+        get() = progressiveStreamIdState?.takeIf { progressiveTransport }
+
+    /**
+     * The continuous HLS rendition presenting, by its server key (the row's
+     * `rendition_id`, the key a session's `sent_stream.rendition` names). Null
+     * when this player is not on a continuous attachment or the rendition
+     * cannot be told apart by its height: then no rendition is compared.
+     */
+    val presentingRenditionId: String?
+        get() = continuousAttachment?.takeIf { player === continuousPlayer }
+            ?.rendition(player.videoSize.height)?.text("rendition_id")
+
     var encoder: String? = null
         private set
 
-    var sessionStatus: PlaybackSessionStatus? by mutableStateOf(null)
-        private set
-    private var sessionStatusObservedAtMs: Long? by mutableStateOf(null)
+    /** The status poll's latest answer, and whether the last request failed (design §2.7). */
+    internal val serverStatus = ServerStatusSample(::monotonicNowMs)
+    val sessionStatus: PlaybackSessionStatus?
+        get() = serverStatus.status
+    private val sessionStatusObservedAtMs: Long?
+        get() = serverStatus.observedAtMs
     val sessionStatusAgeMs: Long?
-        get() = sessionStatusObservedAtMs?.let { (monotonicNowMs() - it).coerceAtLeast(0) }
+        get() = serverStatus.ageMs
     val presentationProgressAgeMs: Long?
         get() = openStallTracker.progressAgeMs(monotonicNowMs())
     val currentSessionId: String? get() = sessionId
@@ -1012,8 +1036,12 @@ class Controller internal constructor(
     var statusPollingVisible: () -> Boolean = { false }
     var playbackStallCount by mutableIntStateOf(0)
         private set
-    var lastTimeToFirstFrameMs by mutableStateOf<Long?>(null)
-        private set
+    /** Whether a frame has been presented, and the opening's time to first frame. */
+    private val firstFrame = FirstFrameRecord()
+    val lastTimeToFirstFrameMs: Long?
+        get() = firstFrame.timeToFirstFrameMs
+    val presentedFirstFrame: Boolean
+        get() = firstFrame.presented
 
     /**
      * This player's passive control reporting. Nothing about playback depends
@@ -1360,7 +1388,8 @@ class Controller internal constructor(
 
     private val listener = object : Player.Listener {
         override fun onPlayerError(error: PlaybackException) {
-            scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { handlePlayerError(error) }
+            val failure = decoderCompatibilityFailure(error)
+            scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { handlePlayerError(failure) }
         }
 
         private suspend fun handlePlayerError(error: PlaybackException) {
@@ -1453,7 +1482,8 @@ class Controller internal constructor(
                 return
             }
             if (handleAudioSinkFailure(error, refusal)) return
-            val decodeRecovery = controlErrorCode(error.errorCode) == ClientErrorCode.DECODER && noteAutoDecodeFailure()
+            val decodeRecovery = controlErrorCode(error.errorCode) == ClientErrorCode.DECODER &&
+                noteAutoDecodeFailure(failedCandidateId = continuousRenditionUnsupported(error)?.candidateId)
             if (player !== failureAttachment || !stallGuard.isCurrent(failureAttempt)) return
             if (decodeRecovery) {
                 restartAt(realPosition(), "decode-quality")
@@ -1576,7 +1606,8 @@ class Controller internal constructor(
             establishedPlayback = true
             openingDestinationMs = null
             openStallTracker.reset()
-            lastTimeToFirstFrameMs = playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs
+            // A seek's first frame is unmeasured and must not read as not started.
+            firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)
             // The client's own presentation proof: an actual frame on the
             // surface, on the generation that is attached, foreground, with
             // playback requested (contract §3.4).
@@ -3637,8 +3668,7 @@ class Controller internal constructor(
      */
     private fun startStatusPolling(polledSessionId: String) {
         statusPollingJob?.cancel()
-        sessionStatus = null
-        sessionStatusObservedAtMs = null
+        serverStatus.begin(polledSessionId)
         statusPollingJob = scope.launch {
             // Report the first failed sample once. A closed panel uses a
             // bounded ten-second interval; visible readers keep two seconds.
@@ -3659,13 +3689,17 @@ class Controller internal constructor(
                             }
                         }
                     }
-                    sessionStatus = observed
-                    sessionStatusObservedAtMs = monotonicNowMs()
+                    serverStatus.answered(polledSessionId, observed)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (_: Exception) {
                     // Keep the last real sample. A completed session may
                     // disappear before the player finishes its buffered tail.
                     // The picture is untouched either way, so the surface is
-                    // too — but the stats stopping is worth one line.
+                    // too — but the stats stopping is worth one line, and the
+                    // panel draws the sample's age and the failure at once.
+                    if (!isActive || sessionId != polledSessionId) return@launch
+                    serverStatus.failedRequest(polledSessionId)
                     if (!reportedFailure) {
                         reportedFailure = true
                         surfaceOwner.logOnly(
@@ -3684,11 +3718,13 @@ class Controller internal constructor(
     private fun clearStatusPolling() {
         statusPollingJob?.cancel()
         statusPollingJob = null
-        sessionStatus = null
-        sessionStatusObservedAtMs = null
+        serverStatus.begin(null)
     }
 
     private fun remuxUri(ms: Long): String = progressiveRemuxUri(
+        // Each open is a new remux process, so it gets its own id, as the web
+        // player's remuxUrl does; only this parameter is added to the request.
+        streamId = java.util.UUID.randomUUID().toString().also { progressiveStreamIdState = it },
         plannedUrl = if (plan.mode == "direct") {
             Session.url(fileContext.path("stream.mp4"))
         } else {
@@ -4269,11 +4305,16 @@ class Controller internal constructor(
         surfaceOwner.logOnly(mediaMutationEpoch, "auto_quality_recovery:${if (severe) "link" else "encode"}:${next.id}")
     }
 
-    private fun noteAutoDecodeFailure(pressure: AutoDecodePressureEvidence? = null): Boolean {
+    /**
+     * [failedCandidateId] names the candidate the decoder refused when that is
+     * known and may differ from the one playing: a continuous switch whose
+     * reserved rendition Media3 could not admit. Otherwise the active one.
+     */
+    private fun noteAutoDecodeFailure(pressure: AutoDecodePressureEvidence? = null, failedCandidateId: String? = null): Boolean {
         if (!tv.plurx.app.data.Session.displayAwareAuto || !tv.plurx.app.data.Session.autoAbr ||
             tv.plurx.app.data.Session.displayAwareAutoProtocol != "route-v1" ||
             autoRouteProtocol != "route-v1" || !autoExecuting()) return false
-        val current = autoCatalog.firstOrNull { it.id == autoActiveCandidateId } ?: return false
+        val current = autoCatalog.firstOrNull { it.id == (failedCandidateId ?: autoActiveCandidateId) } ?: return false
         val session = sessionId ?: return false
         val observedAt = monotonicNowMs()
         // The failure is this device's own evidence, so the candidate joins the
@@ -6309,8 +6350,7 @@ class Controller internal constructor(
         // status poll started above refills both within a couple of seconds;
         // until it does, no answer is better than the predecessor's.
         encoder = null
-        sessionStatus = null
-        sessionStatusObservedAtMs = null
+        serverStatus.clearSample()
         establishedPlayback = false
         runCatching {
             playbackTelemetry.report(event = "prepared_transport_adopted", level = "info",
@@ -6472,8 +6512,7 @@ class Controller internal constructor(
         encoder = predecessor.encoder
         establishedPlayback = predecessor.establishedPlayback
         predecessor.sessionId?.let(::startStatusPolling) ?: clearStatusPolling()
-        sessionStatus = predecessor.sessionStatus
-        sessionStatusObservedAtMs = predecessor.sessionStatusObservedAtMs
+        serverStatus.restore(predecessor.sessionStatus, predecessor.sessionStatusObservedAtMs)
         // Viewer controls keep their latest values across media rollback.
         // ON_STOP still suppresses output without replacing standing Play intent.
         predecessor.player.volume = failedSuccessor.volume

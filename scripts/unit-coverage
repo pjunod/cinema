@@ -40,6 +40,9 @@ CONTAINER_ENV = {
     "RUST_TEST_THREADS": "2",
     "RUST_MIN_STACK": "8388608",
     "PLURX_SHARING_FIXTURE_IP": FIXTURE_IP,
+    # Custody fixtures refuse the container's overlay /tmp; keep test temp
+    # directories on the bind-mounted job volume, as the other CI jobs do.
+    "TMPDIR": "/opt/coverage-output/tmp",
 }
 PACKAGES = (
     "build-essential ca-certificates clang cmake curl git iproute2 jq libssl-dev "
@@ -181,9 +184,16 @@ def assert_network_space(routes, networks):
         raise ValueError("the ordinary Docker bridge must provide an RFC1918 outbound network")
 
 
-def assert_container_policy(inspected, mounts):
+def coverage_memory_gib(qualification):
+    # The instrumented daemon harness can exceed 16 GiB even with one Cargo
+    # worker. Only qualification runs on the 20 GiB, no-swap heavy pool.
+    return (20, 20) if qualification else (16, 18)
+
+
+def assert_container_policy(inspected, mounts, *, qualification=False):
+    memory, combined = coverage_memory_gib(qualification)
     host = inspected["HostConfig"]
-    expected = {"Memory": 16 * GIB, "MemorySwap": 18 * GIB, "NanoCpus": 3_000_000_000, "PidsLimit": 4096}
+    expected = {"Memory": memory * GIB, "MemorySwap": combined * GIB, "NanoCpus": 3_000_000_000, "PidsLimit": 4096}
     for key, value in expected.items():
         if host.get(key) != value:
             raise ValueError(f"container policy mismatch: {key}")
@@ -222,6 +232,9 @@ def campaign_script(commit, digest, epoch, native, qualification=False):
     flags = ' --qualification' if qualification else ' --native' if native else ''
     # Inputs below are generated hex/integer identities, never shell text from callers.
     return f"""set -euo pipefail
+# Match the Linux allowlist in resource_custody/storage.rs before any work.
+install -d -m 700 "$TMPDIR"
+case "$(stat -f -c %t "$TMPDIR")" in ef53|58465342|9123683e|2fc12fc1) ;; *) echo "TMPDIR $TMPDIR is not a supported local durable filesystem: $(stat -f -c '%t %T' "$TMPDIR")" >&2; exit 1;; esac
 . /etc/os-release
 test "$ID" = {distribution} && test "$VERSION_ID" = {version}
 apt-get -o Acquire::Retries=3 update
@@ -345,12 +358,14 @@ def execute(args):
                     raise ValueError("coverage image must not create undeclared anonymous volumes")
                 record["image_id"] = image["Id"]
                 record["network_id"] = docker("network", "create", "--driver", "bridge", "--internal", "--subnet", str(SUBNET), "--gateway", "100.127.250.1", *labels, network).strip()
-                command = ["create", "--name", name, *labels, "--network", "bridge", "--cpus", "3", "--memory", "16g", "--memory-swap", "18g", "--pids-limit", "4096", "--workdir", "/workspace/noirr/plurx", "--entrypoint", "/bin/sleep"]
+                qualification = getattr(args, "qualification", False)
+                memory, combined = coverage_memory_gib(qualification)
+                command = ["create", "--name", name, *labels, "--network", "bridge", "--cpus", "3", "--memory", f"{memory}g", "--memory-swap", f"{combined}g", "--pids-limit", "4096", "--workdir", "/workspace/noirr/plurx", "--entrypoint", "/bin/sleep"]
                 for target, host_path in mounts.items():
                     command += ["--mount", f"type=bind,src={host_path},dst={target}"]
                 record["container_id"] = docker(*command, image["Id"], "infinity").strip()
                 container_created = True
-                record["container_policy"] = assert_container_policy(json.loads(docker("inspect", name))[0], mounts)
+                record["container_policy"] = assert_container_policy(json.loads(docker("inspect", name))[0], mounts, qualification=qualification)
                 docker("start", name)
                 docker("network", "connect", "--ip", FIXTURE_IP, network, name)
                 inspection = json.loads(docker("network", "inspect", network))[0]
@@ -358,7 +373,7 @@ def execute(args):
                     raise ValueError("CGNAT network isolation/ownership mismatch")
                 bootstrap = root / "bootstrap.sh"
                 bootstrap.write_text(campaign_script(commit, digest, epoch, args.native,
-                                                     getattr(args, "qualification", False)))
+                                                     qualification))
                 record["status"] = "running"
                 write_receipt(receipt, record)
                 print(f"unit-coverage: {commit}; receipts and full log: {root}", flush=True)
@@ -383,10 +398,10 @@ def execute(args):
                             raise RuntimeError("refusing bind cleanup without exact container ownership")
                         # Stop the whole proved-owned container before restoring
                         # mounts. Restart runs only the configured idle sleep.
-                        assert_container_policy(inspection, mounts)
+                        assert_container_policy(inspection, mounts, qualification=qualification)
                         docker("stop", "--time", "20", identity)
                         docker("start", identity)
-                        assert_container_policy(json.loads(docker("inspect", identity))[0], mounts)
+                        assert_container_policy(json.loads(docker("inspect", identity))[0], mounts, qualification=qualification)
                         docker("exec", identity, "/usr/bin/chown", "-R", "--", f"{os.getuid()}:{os.getgid()}", *mounts, timeout=120)
                     except Exception as caught:
                         cleanup_errors.append(f"bind ownership restoration: {caught}")
