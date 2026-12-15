@@ -758,7 +758,7 @@ pub(crate) fn select_active_finite_r(
 }
 
 enum RetainedSImportMode {
-    Adoptable(Mutex<Option<BootstrapFold>>),
+    Adoptable(Box<Mutex<Option<BootstrapFold>>>),
     // No live fold can be taken from this mode. Only the recorded frozen
     // inventory serves to match the actual directory descriptors.
     IndexedQuarantine(v2::IndexedOutputEvidence),
@@ -1075,7 +1075,7 @@ pub(crate) fn select_dormant_retained_s(
         mode: if let Some(evidence) = custody.indexed_output {
             RetainedSImportMode::IndexedQuarantine(evidence)
         } else {
-            RetainedSImportMode::Adoptable(Mutex::new(Some(target)))
+            RetainedSImportMode::Adoptable(Box::new(Mutex::new(Some(target))))
         },
         manifest: manifest.clone(),
         member_id: slot.member_id,

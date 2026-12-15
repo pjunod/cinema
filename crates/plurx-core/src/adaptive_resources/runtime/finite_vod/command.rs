@@ -183,7 +183,7 @@ pub struct SoftwareAvcCommand {
 }
 
 enum CommandMode {
-    Encoded(EncodedCommand),
+    Encoded(Box<EncodedCommand>),
     #[cfg(target_os = "linux")]
     Indexed(Box<IndexedCommand>),
 }
@@ -515,7 +515,7 @@ impl SoftwareAvcCommand {
         };
         validate_collection_limits(&command)?;
         let command = Self {
-            mode: CommandMode::Encoded(command),
+            mode: CommandMode::Encoded(Box::new(command)),
         };
         command.resident_memory_bytes()?;
         Ok(command)
@@ -627,9 +627,8 @@ impl SoftwareAvcCommand {
         &self,
     ) -> io::Result<usize> {
         let owned = match &self.mode {
-            CommandMode::Encoded(encoded) => encoded
-                .resident_memory_bytes()?
-                .checked_sub(size_of::<EncodedCommand>()),
+            // The boxed command's own bytes are owned heap here.
+            CommandMode::Encoded(encoded) => Some(encoded.resident_memory_bytes()?),
             #[cfg(target_os = "linux")]
             CommandMode::Indexed(indexed) => indexed
                 .copy
