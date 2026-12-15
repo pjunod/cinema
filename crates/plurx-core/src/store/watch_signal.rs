@@ -578,7 +578,7 @@ macro_rules! leave_at {
 /// `pending` but claimed by a drain (`claim_until` set) or already tried
 /// (`attempts > 0`, a timeout may have reached Curator). Replicated SQL has
 /// no clock, so an expired claim counts as claimed. A join that settled
-/// `ok` and was purged 30 days later leaves no row, and counts as sent. A
+/// `ok` retains its membership marker after outbox expiry. A
 /// join never claimed is dropped with the user (the cleanup deletes it), so
 /// no lone leave goes; a join that failed terminally (a 4xx) sends no leave;
 /// a request that never queued a join, an invitee who never accepted and a
@@ -605,12 +605,11 @@ macro_rules! user_leave_trigger {
             "FROM binge_member m ",
             "JOIN jellyfin_entity_ids j ON j.entity_kind='user' AND j.native_id=m.user_id AND j.retired=0 ",
             "LEFT JOIN binge_plan_show p ON p.plan_id=m.plan_id ",
-            "WHERE m.user_id=OLD.id AND (m.state='active' OR (",
+            "WHERE m.user_id=OLD.id AND (m.state='active' OR ",
             "EXISTS(SELECT 1 FROM binge_join_queued q WHERE q.plan_id=m.plan_id AND q.user_id=m.user_id) ",
-            "AND (EXISTS(SELECT 1 FROM watched_outbox o WHERE o.user_ref=OLD.id AND o.event='binge_join' ",
-            "AND o.plan_ref=m.plan_id AND (o.status='ok' OR (o.status='pending' AND (o.claim_until<>0 OR o.attempts>0)))) ",
-            "OR NOT EXISTS(SELECT 1 FROM watched_outbox o WHERE o.user_ref=OLD.id AND o.event='binge_join' ",
-            "AND o.plan_ref=m.plan_id)))) ORDER BY m.plan_id;\n",
+            "OR EXISTS(SELECT 1 FROM watched_outbox o WHERE o.user_ref=OLD.id AND o.event='binge_join' ",
+            "AND o.plan_ref=m.plan_id AND o.created_at>=m.joined_at AND o.status='pending' ",
+            "AND (o.claim_until<>0 OR o.attempts>0))) ORDER BY m.plan_id;\n",
             "END"
         )
     };

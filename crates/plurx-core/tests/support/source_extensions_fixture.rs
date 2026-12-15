@@ -1471,6 +1471,7 @@ fn rewind_binge_v2_to_v163(conn: &rusqlite::Connection) {
     assert_eq!(rows, 0, "queued plan joins cannot be discarded");
     conn.execute_batch(
         "DROP TRIGGER binge_user_delete; \
+         DROP TRIGGER binge_join_delivered; \
          DROP TABLE binge_join_queued; \
          CREATE TRIGGER binge_user_delete AFTER DELETE ON users BEGIN \
          DELETE FROM binge_member WHERE user_id=OLD.id; \

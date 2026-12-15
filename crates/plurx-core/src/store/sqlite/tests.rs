@@ -3122,6 +3122,78 @@ async fn two_plans_on_one_show_name_the_plan_the_watcher_is_in() {
     );
 }
 
+#[tokio::test]
+async fn expired_join_outcomes_and_reused_user_ids_do_not_invent_consent() {
+    use crate::store::{JellyfinEntityKind, JellyfinIdentityStore, UserStore};
+
+    for (status, expire) in [("failed", true), ("ok", true), ("ok", false)] {
+        let (store, user, _) = watch_signal_fixture().await;
+        plan_41(&store, user, false).await;
+        store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[user])
+            .await
+            .expect("wire");
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO watched_outbox(payload,event,plan_ref,user_ref,created_at)
+                 VALUES ('{}','binge_join',41,?1,30)",
+                    [user],
+                )?;
+                conn.execute(
+                    "UPDATE watched_outbox SET status=?1,updated_at=31 WHERE event='binge_join'",
+                    [status],
+                )?;
+                if expire {
+                    conn.execute("INSERT INTO watched_outbox(payload) VALUES ('{}')", [])?;
+                    conn.execute(
+                        "UPDATE watched_outbox SET status='ok',updated_at=3000000
+                              WHERE id=last_insert_rowid()",
+                        [],
+                    )?;
+                    assert_eq!(
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM watched_outbox WHERE event='binge_join'",
+                            [],
+                            |r| r.get::<_, i64>(0)
+                        )?,
+                        0
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .expect("settle join");
+        assert!(store.delete_user(user).await.expect("delete"));
+        let expected = usize::from(status == "ok");
+        assert_eq!(pending_seqs(&store).await.len(), expected);
+        let next = store
+            .create_user("replacement", "hash", false)
+            .await
+            .expect("replacement")
+            .id;
+        assert_eq!(user, next);
+        plan_41(&store, next, false).await;
+        store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[next])
+            .await
+            .expect("new wire");
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO watched_outbox(payload,event,plan_ref,user_ref,created_at)
+                          VALUES ('{}','binge_join',41,?1,30)",
+                    [next],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("unclaimed join");
+        assert!(store.delete_user(next).await.expect("delete replacement"));
+        assert_eq!(pending_seqs(&store).await.len(), expected);
+    }
+}
+
 /// Deleting a user deletes their queued events and counters, and a settled
 /// row is purged 30 days after it settled by the settle of a later row.
 #[tokio::test]

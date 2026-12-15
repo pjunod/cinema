@@ -28,7 +28,7 @@
 //!   transaction.
 //! - **`binge_skip`** is a member's *Skip this episode*.
 //! - **`binge_join_queued`** (version 2) records each `(plan, user)` whose
-//!   `binge_join` was queued, in the same transaction, so a user delete sends
+//!   `binge_join` settled successfully, in the settle transaction, so a user delete sends
 //!   `binge_leave` only for a plan Curator may have seen them in.
 //! - **`binge_holder_ref`** holds each person's precomputed `holder_ref` per
 //!   open plan (an HMAC computed outside SQL), and **`binge_holder_sent`**
@@ -126,11 +126,19 @@ macro_rules! holder_sent_table {
          PRIMARY KEY (plan_id, user_id, item_id)) STRICT"
     };
 }
-/// Version 2 (v164): which `(plan, user)` pairs have had a `binge_join`
-/// queued, written in the transaction that queues it. With `active`, it says
-/// Curator has seen the person in the plan, so a user delete sends a
-/// `binge_leave` only for these (Fable Q2). A separate table rather than a
-/// `binge_member` column: the set's tables are never altered in place.
+/// A successful join stays known after outbox expiry. The marker belongs
+/// to this membership and is deleted with it. Missing outbox rows alone
+/// cannot distinguish a delivered join from a rejected one.
+macro_rules! join_delivered_trigger {
+    () => {
+        "CREATE TRIGGER IF NOT EXISTS binge_join_delivered AFTER UPDATE OF status ON watched_outbox \
+         WHEN NEW.event='binge_join' AND OLD.status='pending' AND NEW.status='ok' BEGIN\n\
+         INSERT OR IGNORE INTO binge_join_queued(plan_id,user_id) \
+         SELECT plan_id,user_id FROM binge_member WHERE plan_id=NEW.plan_ref \
+         AND user_id=NEW.user_ref AND joined_at<=NEW.created_at;\n\
+         END"
+    };
+}
 macro_rules! join_queued_table {
     () => {
         "CREATE TABLE IF NOT EXISTS binge_join_queued (\
@@ -244,13 +252,13 @@ pub(crate) const VERSION_SQL: &str =
 pub(crate) const SHAPE_SQL: &str = "SELECT name, sql FROM sqlite_master WHERE name IN \
      ('binge_plan_show', 'binge_member', 'binge_invitation', 'binge_invitation_invitee', \
       'binge_skip', 'binge_holder_ref', 'binge_holder_sent', 'binge_user_delete', \
-      'binge_join_queued', 'binge_schema')";
+      'binge_join_queued', 'binge_join_delivered', 'binge_schema')";
 
 /// The marker's table name in [`SHAPE_SQL`].
 pub(crate) const MARKER_NAME: &str = "binge_schema";
 
 /// The objects, in install order, after the columns.
-pub(crate) const OBJECTS: [(&str, &str, &str); 9] = [
+pub(crate) const OBJECTS: [(&str, &str, &str); 10] = [
     ("binge_plan_show", "TABLE", plan_show_table!()),
     ("binge_member", "TABLE", member_table!()),
     ("binge_invitation", "TABLE", invitation_table!()),
@@ -260,6 +268,7 @@ pub(crate) const OBJECTS: [(&str, &str, &str); 9] = [
     ("binge_holder_sent", "TABLE", holder_sent_table!()),
     ("binge_user_delete", "TRIGGER", user_delete_trigger!()),
     ("binge_join_queued", "TABLE", join_queued_table!()),
+    ("binge_join_delivered", "TRIGGER", join_delivered_trigger!()),
 ];
 
 /// The binge object set, installed by the shared versioned-set rules.
@@ -311,6 +320,8 @@ pub(crate) const SQLITE_V2_SCHEMA: i64 = 164;
 /// the marker raised.
 pub(crate) const SQLITE_V2_MIGRATION: &str = concat!(
     join_queued_table!(),
+    ";\n",
+    join_delivered_trigger!(),
     ";\n",
     "DROP TRIGGER IF EXISTS binge_user_delete;\n",
     user_delete_trigger!(),
@@ -684,21 +695,6 @@ fn bind_and_absorb(refreshed_at: i64) -> Vec<Statement> {
 /// wire id `j` (left-joined). `$1` is the user id and `$2` the time, as the
 /// shared `seq` formula reads them; `body` is the event's own fields and
 /// `plan_ref` the plan it names.
-/// Record every `binge_join` the user has pending as queued: run after the
-/// insert that queues one, in its transaction, it records exactly the joins
-/// that were queued (a refused insert queues nothing, so records nothing).
-/// A user delete then sends `binge_leave` only for a plan Curator may have
-/// seen the person in (Fable Q2).
-fn join_queued_record(user_id: i64) -> Statement {
-    (
-        "INSERT INTO binge_join_queued(plan_id,user_id) SELECT plan_ref,user_ref FROM watched_outbox \
-         WHERE user_ref=$1 AND event='binge_join' AND status='pending' AND plan_ref IS NOT NULL \
-         ON CONFLICT(plan_id,user_id) DO NOTHING"
-            .into(),
-        vec![user_id.into()],
-    )
-}
-
 fn plan_event_insert(body: &str, plan_ref: &str, source: &str) -> String {
     let next_seq = super::watch_signal::NEXT_SEQ_FOR_PARAMS;
     format!(
@@ -1034,7 +1030,6 @@ impl<T: Backend> BingeStore for T {
                 ],
             ));
             statements.push(counter_catch_up(invitee));
-            statements.push(join_queued_record(invitee));
         }
         statements.push((
             format!("UPDATE binge_invitation SET state='accepted' WHERE {accepting}"),
@@ -1143,7 +1138,7 @@ impl<T: Backend> BingeStore for T {
         event: &BingePlanEvent<'_>,
         at: i64,
     ) -> Result<bool, StoreError> {
-        let mut statements = vec![
+        let statements = vec![
             (
                 plan_event_insert(
                     "json($3)",
@@ -1163,9 +1158,6 @@ impl<T: Backend> BingeStore for T {
             ),
             counter_catch_up(user_id),
         ];
-        if matches!(event, BingePlanEvent::Join { .. }) {
-            statements.push(join_queued_record(user_id));
-        }
         let counts = self.sharing_txn(statements).await?;
         Ok(counts.first() == Some(&1))
     }
@@ -1208,7 +1200,10 @@ mod tests {
             assert!(super::SQLITE_MIGRATION.contains(column), "{column}");
         }
         for (name, _, object) in super::OBJECTS {
-            let migration = if matches!(name, "binge_join_queued" | "binge_user_delete") {
+            let migration = if matches!(
+                name,
+                "binge_join_queued" | "binge_user_delete" | "binge_join_delivered"
+            ) {
                 super::SQLITE_V2_MIGRATION
             } else {
                 super::SQLITE_MIGRATION
