@@ -464,7 +464,7 @@ pub(super) async fn local_durable_digest(client: &TimedClient) -> Result<String,
             client,
             "SELECT json_array(id, payload, attempts, last_error, status, next_at, \
                     created_at, updated_at, claim_until, event, user_ref, show_ref, seq, \
-                    plan_show) AS value \
+                    plan_show, plan_ref, consent, anon_user) AS value \
              FROM watched_outbox ORDER BY id",
         )
         .await?,

@@ -1623,3 +1623,83 @@ async fn deleting_a_user_leaves_the_plans_curator_has_seen_them_in() {
     })
     .await;
 }
+
+/// A requested member's leave depends on what became of their queued
+/// `binge_join`: delivered, claimed by a drain, or already tried (a timeout
+/// may have reached Curator) sends a leave; a join no drain claimed is
+/// dropped with the user, and one that failed terminally sends nothing.
+#[tokio::test]
+async fn a_requested_members_leave_follows_what_became_of_their_join() {
+    for_each_backend(|store, backend| async move {
+        let (show_id, _) = show(store.as_ref(), "Asked", Some(95_396)).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("plan");
+        let join = BingePlanEvent::Join {
+            plan_id: 41,
+            from: FROM,
+            invitation: None,
+        };
+        let mut users = Vec::new();
+        for name in ["sent", "failed", "tried", "claimed", "unclaimed"] {
+            let user = store.create_user(name, "hash", false).await.expect(name).id;
+            wire(store.as_ref(), user).await;
+            assert!(store
+                .binge_member_request(41, user, FROM, 20)
+                .await
+                .expect("asked"));
+            assert!(store
+                .enqueue_plan_event(user, show_id, &join, 30)
+                .await
+                .expect("join"));
+            if name == "sent" {
+                deliver_rows(store.as_ref()).await;
+            } else if name != "unclaimed" {
+                let mut due = store.due_watched(50).await.expect("claim");
+                assert_eq!(due.len(), 1, "{backend}: {name}");
+                let entry = due.remove(0);
+                let settled = match name {
+                    "failed" => Some(("failed", 0)),
+                    "tried" => Some(("pending", i64::MAX / 2)),
+                    _ => None,
+                };
+                if let Some((status, next_at)) = settled {
+                    store
+                        .settle_watched(&OutboxEntry {
+                            attempts: 1,
+                            status: status.into(),
+                            next_at,
+                            ..entry
+                        })
+                        .await
+                        .expect("settle");
+                }
+            }
+            users.push(user);
+        }
+        for user in users {
+            assert!(store.delete_user(user).await.expect("delete"), "{backend}");
+        }
+        let mut left = deliver_rows(store.as_ref())
+            .await
+            .into_iter()
+            .map(|(body, _)| {
+                assert_eq!(body["event"], "binge_leave", "{backend}: {body}");
+                body["user"].as_str().expect("user").to_owned()
+            })
+            .collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(
+            left,
+            vec!["claimed", "sent", "tried"],
+            "{backend}: only joins Curator may have seen"
+        );
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: the unsent joins went with their users"
+        );
+    })
+    .await;
+}

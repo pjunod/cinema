@@ -207,9 +207,11 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   plan Curator has seen them in, from a `BEFORE DELETE` trigger that reads
   the live wire id first: an `active` member, or a `requested` one whose
   `binge_join` was queued (`binge_join_queued`, SQLite v164, written in the
-  join's transaction). If that join is still pending, both are dropped. A
-  request that queued no join, an invitee, a holder and a user with no wire
-  id send nothing. The row has no `user_ref`, so the user-delete cleanup
+  join's transaction) and was delivered or may have been sent: settled `ok`
+  (or purged after it), or still pending but claimed or already tried. A
+  join never claimed is dropped with the user and sends no leave; nor does a
+  join that failed terminally (a 4xx), a request that queued no join, an
+  invitee, a holder or a user with no wire id. The row has no `user_ref`, so the user-delete cleanup
   leaves it whatever order the triggers run in. Its `at` is the newest time
   the database holds for the person and plan (there is no clock in
   replicated SQL).

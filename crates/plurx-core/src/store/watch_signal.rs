@@ -65,9 +65,9 @@
 //!   an `active` member of an open plan (`binge_plan_show`, matched by the
 //!   show's TMDB or IMDb id) for this show. A `requested` member has not
 //!   consented yet (Fable D3). With several matching plans, `plan_ref` is the
-//!   lowest the watcher is active in, else the lowest. The row's `consent` is `member` or `setting`;
-//!   delivery re-checks the setting only for `setting`. A row about a plan's
-//!   show carries `plan_show` and `plan_ref`.
+//!   lowest the watcher is active in, else the lowest. The row's `consent`
+//!   is `member` or `setting`; delivery re-checks the setting only for
+//!   `setting`. A row about a plan's show carries `plan_show` and `plan_ref`.
 //! - Anyone else on a plan's show also gets a `holder` at `started`
 //!   (`finished: false`) and at `watched` (`finished: true`), with the
 //!   precomputed `holder_ref` and `consent = 'anonymous'`, whatever the
@@ -84,8 +84,9 @@
 //!   id to any row with a `user_ref`, cannot name a holder; it may send one
 //!   out of lane order.
 //! - Deleting a user queues a `binge_leave` for every plan Curator has seen
-//!   them in (`active`, or a queued `binge_join` that is no longer pending),
-//!   from a `BEFORE DELETE` trigger (see `user_leave_trigger!`).
+//!   them in (`active`, or a queued `binge_join` that was delivered or may
+//!   have been sent), from a `BEFORE DELETE` trigger (see
+//!   `user_leave_trigger!`).
 //!
 //! The `WHEN` clauses are unchanged, so the hot path is as cheap as in v1.
 //!
@@ -572,10 +573,15 @@ macro_rules! leave_at {
     };
 }
 /// A deleted user leaves every plan Curator has seen them in: an `active`
-/// member, or a `requested` one whose `binge_join` was queued
-/// (`binge_join_queued`). A request whose `binge_join` is still pending is
-/// dropped with it (the cleanup deletes the join), so no lone leave goes; a
-/// request that never queued a join, an invitee who never accepted and a
+/// member, or a `requested` one whose queued `binge_join`
+/// (`binge_join_queued`) was delivered (`ok`) or may have been sent: still
+/// `pending` but claimed by a drain (`claim_until` set) or already tried
+/// (`attempts > 0`, a timeout may have reached Curator). Replicated SQL has
+/// no clock, so an expired claim counts as claimed. A join that settled
+/// `ok` and was purged 30 days later leaves no row, and counts as sent. A
+/// join never claimed is dropped with the user (the cleanup deletes it), so
+/// no lone leave goes; a join that failed terminally (a 4xx) sends no leave;
+/// a request that never queued a join, an invitee who never accepted and a
 /// holder send nothing. An `active` member always leaves, even with a
 /// resume `binge_join` still pending: Curator already counts them. It
 /// runs before the delete, while the user's wire id is still live (the
@@ -601,8 +607,10 @@ macro_rules! user_leave_trigger {
             "LEFT JOIN binge_plan_show p ON p.plan_id=m.plan_id ",
             "WHERE m.user_id=OLD.id AND (m.state='active' OR (",
             "EXISTS(SELECT 1 FROM binge_join_queued q WHERE q.plan_id=m.plan_id AND q.user_id=m.user_id) ",
-            "AND NOT EXISTS(SELECT 1 FROM watched_outbox o WHERE o.user_ref=OLD.id AND o.event='binge_join' ",
-            "AND o.status='pending' AND o.plan_ref=m.plan_id))) ORDER BY m.plan_id;\n",
+            "AND (EXISTS(SELECT 1 FROM watched_outbox o WHERE o.user_ref=OLD.id AND o.event='binge_join' ",
+            "AND o.plan_ref=m.plan_id AND (o.status='ok' OR (o.status='pending' AND (o.claim_until<>0 OR o.attempts>0)))) ",
+            "OR NOT EXISTS(SELECT 1 FROM watched_outbox o WHERE o.user_ref=OLD.id AND o.event='binge_join' ",
+            "AND o.plan_ref=m.plan_id)))) ORDER BY m.plan_id;\n",
             "END"
         )
     };
