@@ -2404,7 +2404,9 @@ async fn the_gdm_responder_binds_its_port_and_joins_the_search_group() {
     #[cfg(target_os = "linux")]
     socket
         .leave_multicast_v4(
-            plurx_compat_plex::gdm::GDM_MULTICAST_ADDR.parse().unwrap(),
+            plurx_compat_plex::gdm::GDM_MULTICAST_ADDR
+                .parse()
+                .expect("valid GDM multicast address"),
             std::net::Ipv4Addr::LOCALHOST,
         )
         .expect("the responder joined the search group on loopback");
