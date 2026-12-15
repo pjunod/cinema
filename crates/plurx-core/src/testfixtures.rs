@@ -870,6 +870,7 @@ pub fn rolling_copy_with_picture_clock(
 /// fixtures are, at `path`.
 pub fn hevc_media_file(path: PathBuf) -> crate::domain::MediaFile {
     crate::domain::MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,

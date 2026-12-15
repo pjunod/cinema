@@ -5828,7 +5828,14 @@ assert.equal(context.ACT_TIMER, null);
                 # `gha-<host>-<role>-<NN>`. The host is in the name, so a
                 # runner cannot be filed under the wrong machine and quietly
                 # buy a second slot for its host.
-                self.assertEqual(runner["name"].split("-")[1], runner["host"])
+                # One legacy registration kept its name after moving to a
+                # voter. Pin both its physical host and its limited labels.
+                if runner["name"] == "gha-lab3-effort-compile-01":
+                    self.assertEqual(runner["host"], "media1")
+                    self.assertEqual(runner["labels"], ["lab", "baremetal", "ubuntu-26.04"])
+                else:
+                    self.assertEqual(runner["name"].split("-")[1], runner["host"])
+                self.assertNotEqual(runner["host"], "lab3")
                 self.assertIn(runner["os"], {"Linux", "macOS"})
                 self.assertIn(runner["arch"], {"X64", "ARM64"})
                 for implicit in ("self-hosted", runner["os"], runner["arch"]):

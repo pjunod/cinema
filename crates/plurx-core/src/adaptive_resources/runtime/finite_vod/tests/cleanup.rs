@@ -562,6 +562,7 @@ fn probe_fixture_media_source(
         serde_json::from_slice(&probe_bytes).expect("actual probe JSON");
     let probe = crate::scan::probe::parse_probe_json(&document);
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         id: 1,
         item_id: 1,
         path: source.clone(),

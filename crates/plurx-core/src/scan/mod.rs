@@ -6,6 +6,7 @@
 //! cheap and easy on shared storage. Probing runs sequentially for the same
 //! reason — a scan should not thrash a NAS.
 
+pub mod audio_equivalence;
 pub mod containment;
 pub mod dv_levels;
 pub mod dv_title;
