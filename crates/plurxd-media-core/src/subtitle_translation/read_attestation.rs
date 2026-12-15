@@ -25,7 +25,68 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_ENTRIES: usize = 64;
 const NO_BORROWED_SLOT: u8 = MAX_ENTRIES as u8;
-static HASH_IO: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+/// The read-preparation lease slot reserved for provisional-source promotion.
+/// Read attestations and borrowed slots never use it, so a long promotion
+/// hash takes no slot from playback preparation.
+const PROMOTION_SLOT: u8 = MAX_ENTRIES as u8 - 1;
+/// The coordinator lease resource of the node's one promotion hash.
+pub(super) fn promotion_resource(node_id: &str) -> String {
+    format!("subtitle-read-attest:{node_id}:{PROMOTION_SLOT}")
+}
+
+/// A request that a background hash yield the node's hash lane: a
+/// foreground read attestation found the lane held, or a demanded promotion
+/// waits behind an undemanded one. The hash parks its prefix and yields, the
+/// way it yields to playback pressure. A request lapses on its own after a
+/// few seconds (on the monotonic clock), so a waiter that never retries
+/// cannot hold the hash off.
+pub(super) struct YieldSignal {
+    /// Nanoseconds after [`EPOCH`] until which the request stands.
+    until_ns: std::sync::atomic::AtomicU64,
+    notify: tokio::sync::Notify,
+}
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+const YIELD_FOR: Duration = Duration::from_secs(3);
+fn monotonic_ns() -> u64 {
+    u64::try_from(EPOCH.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+impl YieldSignal {
+    pub(super) fn new() -> Self {
+        Self {
+            until_ns: std::sync::atomic::AtomicU64::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+    pub(super) fn signal(&self) {
+        let until = monotonic_ns().saturating_add(YIELD_FOR.as_nanos() as u64);
+        self.until_ns.store(until, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+    pub(super) fn clear(&self) {
+        self.until_ns.store(0, Ordering::Release);
+    }
+    pub(super) fn waiting(&self) -> bool {
+        monotonic_ns() < self.until_ns.load(Ordering::Acquire)
+    }
+    /// Resolves once a yield is requested.
+    async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.waiting() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+async fn yield_requested(signal: Option<&YieldSignal>) {
+    match signal {
+        Some(signal) => signal.wait().await,
+        None => std::future::pending().await,
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
@@ -37,9 +98,9 @@ struct Key {
     identity: FileIdentity,
     object_version: String,
 }
-struct Work {
-    fence: SourceFence,
-    hash: SourceHash,
+pub(super) struct Work {
+    pub(super) fence: SourceFence,
+    pub(super) hash: SourceHash,
 }
 enum Status {
     Running,
@@ -56,6 +117,11 @@ pub(crate) struct ReadAttestations {
     entries: Mutex<VecDeque<Entry>>,
     borrowed_slot: AtomicU8,
     cancel: CancellationToken,
+    waiting: Arc<YieldSignal>,
+    /// The node's one full-source hash I/O lane. Read attestation and
+    /// provisional-source promotion share it; it belongs to the node's
+    /// runtime, so separate nodes (and test fixtures) never contend.
+    hash_io: Arc<Semaphore>,
 }
 pub struct ReadPreparationSlot {
     owner: Arc<ReadAttestations>,
@@ -98,7 +164,19 @@ impl ReadAttestations {
             entries: Mutex::new(VecDeque::new()),
             borrowed_slot: AtomicU8::new(NO_BORROWED_SLOT),
             cancel: CancellationToken::new(),
+            waiting: Arc::new(YieldSignal::new()),
+            hash_io: Arc::new(Semaphore::new(1)),
         })
+    }
+    /// The node's hash lane, taken without waiting.
+    pub(super) fn try_hash_lane(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.hash_io).try_acquire_owned().ok()
+    }
+    /// Hold the node's hash lane, as a long hash would.
+    #[cfg(test)]
+    pub(super) fn hash_lane(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.try_hash_lane()
+            .expect("a fresh node's hash lane is free")
     }
     /// Allocation shares the subtitle cache lock and its existing lease keys.
     pub(super) fn try_borrow_slot(self: &Arc<Self>) -> Option<ReadPreparationSlot> {
@@ -106,14 +184,23 @@ impl ReadAttestations {
         if self.borrowed_slot.load(Ordering::Relaxed) != NO_BORROWED_SLOT {
             return None;
         }
-        let slot = (0..MAX_ENTRIES as u8)
-            .rev()
-            .find(|slot| !entries.iter().any(|entry| entry.slot == *slot))?;
+        let slot = (0..MAX_ENTRIES as u8).rev().find(|slot| {
+            *slot != PROMOTION_SLOT && !entries.iter().any(|entry| entry.slot == *slot)
+        })?;
         self.borrowed_slot.store(slot, Ordering::Relaxed);
         Some(ReadPreparationSlot {
             owner: Arc::clone(self),
             slot,
         })
+    }
+    /// How many read attestations this process has started or cached.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn entry_count(&self) -> usize {
+        self.entries().len()
+    }
+    /// The signal a promotion hash yields the hash lane to.
+    pub(super) fn reader_waiting(&self) -> Arc<YieldSignal> {
+        Arc::clone(&self.waiting)
     }
     fn entries(&self) -> std::sync::MutexGuard<'_, VecDeque<Entry>> {
         self.entries
@@ -180,7 +267,7 @@ impl ReadAttestations {
             );
         }
         let borrowed = self.borrowed_slot.load(Ordering::Relaxed);
-        let capacity = MAX_ENTRIES - usize::from(borrowed != NO_BORROWED_SLOT);
+        let capacity = MAX_ENTRIES - 1 - usize::from(borrowed != NO_BORROWED_SLOT);
         if entries.len() >= capacity {
             let idle = entries
                 .iter()
@@ -189,7 +276,11 @@ impl ReadAttestations {
             entries.remove(idle);
         }
         let slot = (0..MAX_ENTRIES as u8)
-            .find(|slot| *slot != borrowed && !entries.iter().any(|entry| entry.slot == *slot))
+            .find(|slot| {
+                *slot != borrowed
+                    && *slot != PROMOTION_SLOT
+                    && !entries.iter().any(|entry| entry.slot == *slot)
+            })
             .ok_or_else(pending)?;
         entries.push_back(Entry {
             slot,
@@ -235,9 +326,12 @@ impl ReadAttestations {
             return result;
         }
         let limits = services.transcode.read_attestation_limits().await;
-        let lane = Arc::clone(&HASH_IO)
-            .try_acquire_owned()
-            .map_err(|_| pending())?;
+        let Some(lane) = self.try_hash_lane() else {
+            // A background promotion yields the lane to this reader.
+            self.waiting.signal();
+            return Err(pending());
+        };
+        self.waiting.clear();
         let permit = services
             .transcode
             .admit_read_attestation(limits)
@@ -264,145 +358,219 @@ impl ReadAttestations {
             .find(|entry| entry.key == key)
             .map(|entry| entry.slot)
             .ok_or_else(pending)?;
-        let node_id = services.node_id.to_owned();
         let owner = Arc::downgrade(self);
-        let cancel = self.cancel.child_token();
-        let shutdown = services.shutdown.clone();
-        let store = Arc::clone(services.store);
-        let transcode = Arc::clone(&services.transcode);
+        let scope = HashScope {
+            store: Arc::clone(services.store),
+            transcode: Arc::clone(&services.transcode),
+            node_id: services.node_id.to_owned(),
+            resource: format!("subtitle-read-attest:{}:{slot}", services.node_id),
+            file_id: key.file_id,
+            source_size: key.size,
+            source_mtime: key.mtime,
+            limits,
+            cancel: self.cancel.child_token(),
+            shutdown: services.shutdown.clone(),
+            yield_to: None,
+            yield_demand: None,
+        };
         // The owned task survives request cancellation. It holds no AppState or
         // strong cache owner; dropping Runtime cancels it without an Arc cycle.
         tokio::spawn(async move {
-            use plurx_core::cluster::coordination::{LeaseClaim, StoreCoordinator};
-            use plurx_core::store::background_jobs_resources::{
-                BackgroundSourceOwner, BackgroundSourceRegistration,
-            };
-            let mut work = work;
-            let mut lane = lane;
-            let mut permit = permit;
-            let coordinator = match StoreCoordinator::new(Arc::clone(&store), node_id.clone()) {
-                Ok(value) => value,
-                Err(_) => {
-                    finish(&owner, &key, Status::Paused(work));
-                    return;
-                }
-            };
-            // Slots are process-cache slots, not source keys. Reuse keeps lease
-            // metadata bounded; the coordinator's monotone fence owns each run.
-            let resource = format!("subtitle-read-attest:{node_id}:{slot}");
-            let mut lease = match coordinator
-                .acquire(&resource, Duration::from_secs(30))
-                .await
-            {
-                Ok(LeaseClaim::Acquired(lease)) => lease,
-                _ => {
-                    finish(&owner, &key, Status::Paused(work));
-                    return;
-                }
-            };
-            let source_owner = BackgroundSourceOwner::ReadAttestation {
-                lease: lease.clone(),
-                file_id: key.file_id,
-                source_size: key.size,
-                source_mtime: key.mtime,
-            };
-            let custody = match store
-                .register_background_source_custody(source_owner.clone(), crate::clock::clock_ms())
-                .await
-            {
-                Ok(BackgroundSourceRegistration::Registered(receipt)) => receipt,
-                _ => {
-                    crate::background_jobs::settle_read_lease(&store, &source_owner, None, false)
-                        .await;
-                    finish(&owner, &key, Status::Paused(work));
-                    return;
-                }
-            };
-            if cancel.is_cancelled()
-                || shutdown.is_cancelled()
-                || crate::clock::clock_ms() >= lease.expires_at_unix_ms
-            {
-                // Activation succeeded, but no hash worker or source read was
-                // started. The exact armed custody is physically settled here.
-                settle_activated_without_reader(&store, &source_owner, custody).await;
-                finish(&owner, &key, Status::Paused(work));
-                return;
-            }
-            let budget = crate::background_jobs::SourceReadBudget::from_existing_custody(
-                Arc::clone(&store),
-                &custody,
-                cancel.clone(),
-            );
-            let pressure = budget.wait_pressure();
-            tokio::pin!(pressure);
-            let mut renewal = tokio::time::interval(Duration::from_secs(5));
-            renewal.tick().await;
-            let status = loop {
-                let chunk_cancel = cancel.child_token();
-                let read_cancel = chunk_cancel.clone();
-                let read_budget = Arc::clone(&budget);
-                let mut chunk = tokio::task::spawn_blocking(move || {
-                    let _cpu = permit;
-                    let result = work.hash.step_budgeted(&read_cancel, &read_budget);
-                    (work, result, lane)
-                });
-                let mut pause = false;
-                let joined = loop {
-                    tokio::select! {
-                        biased;
-                        ()=shutdown.cancelled()=>{chunk_cancel.cancel();break chunk.await;},
-                        ()=cancel.cancelled()=>{chunk_cancel.cancel();break chunk.await;},
-                        ()=&mut pressure=>{pause=true;chunk_cancel.cancel();break chunk.await;},
-                        _=renewal.tick()=>{
-                            match coordinator.renew(&lease,Duration::from_secs(30)).await {
-                                Ok(Some(next))=>lease=next,
-                                _=>{pause=true;chunk_cancel.cancel();break chunk.await;}
-                            }
-                        },
-                        result=&mut chunk=>break result,
+            let store = Arc::clone(&scope.store);
+            let status = match custodied_hash(scope, work, lane, permit).await {
+                Hashed::Digest(digest, work) => {
+                    let valid = digest == key.sha256
+                        && work.fence.unchanged().await
+                        && final_source(&*store, &key).await;
+                    if valid {
+                        Status::Ready(Arc::new(work.fence))
+                    } else {
+                        failed(true)
                     }
-                };
-                let (next, result, io) = match joined {
-                    Ok(value) => value,
-                    Err(_) => break failed(false),
-                };
-                work = next;
-                lane = io;
-                if cancel.is_cancelled() || shutdown.is_cancelled() {
-                    break failed(false);
                 }
-                match result {
-                    Err(error) if pause && error.to_string().contains("worker_interrupted") => {
-                        break Status::Paused(work)
-                    }
-                    Err(error) => break failed(error.to_string().contains("source_changed")),
-                    Ok(_) if pause => break Status::Paused(work),
-                    Ok(Some(digest)) => {
-                        let valid = digest == key.sha256
-                            && work.fence.unchanged().await
-                            && final_source(&*store, &key).await;
-                        break if valid {
-                            Status::Ready(Arc::new(work.fence))
-                        } else {
-                            failed(true)
-                        };
-                    }
-                    Ok(None) => {}
-                }
-                tokio::task::yield_now().await;
-                let Some(next) = transcode.admit_read_attestation(limits) else {
-                    break Status::Paused(work);
-                };
-                permit = next;
+                Hashed::Paused(work) => Status::Paused(work),
+                Hashed::Failed { changed } => failed(changed),
             };
-            // Every hash/read future has physically joined before either its
-            // exact coordinator fence or its source custody can be returned.
-            crate::background_jobs::settle_read_lease(&store, &source_owner, Some(custody), true)
-                .await;
             finish(&owner, &key, status);
         });
         Err(pending())
     }
+}
+
+/// Where a custodied full-source hash runs: its exact source owner, the
+/// read-preparation lease resource it holds, and its admission limits.
+pub(super) struct HashScope {
+    pub(super) store: Arc<dyn plurx_core::store::Store>,
+    pub(super) transcode: Arc<dyn crate::fragment_admission::ReadCapacity>,
+    pub(super) node_id: String,
+    pub(super) resource: String,
+    pub(super) file_id: i64,
+    pub(super) source_size: i64,
+    pub(super) source_mtime: i64,
+    pub(super) limits: (usize, usize),
+    pub(super) cancel: CancellationToken,
+    pub(super) shutdown: CancellationToken,
+    /// A background hash yields to waiting foreground readers.
+    pub(super) yield_to: Option<Arc<YieldSignal>>,
+    /// An undemanded promotion hash also yields to a demanded one.
+    pub(super) yield_demand: Option<Arc<YieldSignal>>,
+}
+/// How a custodied hash ended. Every read has joined and the source custody
+/// and lease are settled before this is returned.
+pub(super) enum Hashed {
+    /// The held object hashed to its end; the caller rechecks its path.
+    Digest(String, Work),
+    /// Playback pressure, lease loss or refused admission paused the hash;
+    /// the settled prefix resumes on a later attempt.
+    Paused(Work),
+    Failed {
+        changed: bool,
+    },
+}
+
+/// One full held-source hash inside the existing source arbiter: an exact
+/// coordinator lease on a read-preparation slot, registered source custody,
+/// the shared hash I/O lane and read-attestation admission per chunk.
+/// Playback pressure pauses it with its prefix intact.
+pub(super) async fn custodied_hash(
+    scope: HashScope,
+    work: Work,
+    lane: tokio::sync::OwnedSemaphorePermit,
+    permit: crate::admission::TranscodePermit,
+) -> Hashed {
+    let HashScope {
+        store,
+        transcode,
+        node_id,
+        resource,
+        file_id,
+        source_size,
+        source_mtime,
+        limits,
+        cancel,
+        shutdown,
+        yield_to,
+        yield_demand,
+    } = scope;
+    use plurx_core::cluster::coordination::{LeaseClaim, StoreCoordinator};
+    use plurx_core::store::background_jobs_resources::{
+        BackgroundSourceOwner, BackgroundSourceRegistration,
+    };
+    let mut work = work;
+    let mut lane = lane;
+    let mut permit = permit;
+    let coordinator = match StoreCoordinator::new(Arc::clone(&store), node_id.clone()) {
+        Ok(value) => value,
+        Err(_) => {
+            return Hashed::Paused(work);
+        }
+    };
+    // Slots are process-cache slots, not source keys. Reuse keeps lease
+    // metadata bounded; the coordinator's monotone fence owns each run.
+    let mut lease = match coordinator
+        .acquire(&resource, Duration::from_secs(30))
+        .await
+    {
+        Ok(LeaseClaim::Acquired(lease)) => lease,
+        _ => {
+            return Hashed::Paused(work);
+        }
+    };
+    let source_owner = BackgroundSourceOwner::ReadAttestation {
+        lease: lease.clone(),
+        file_id,
+        source_size,
+        source_mtime,
+    };
+    let custody = match store
+        .register_background_source_custody(source_owner.clone(), crate::clock::clock_ms())
+        .await
+    {
+        Ok(BackgroundSourceRegistration::Registered(receipt)) => receipt,
+        _ => {
+            crate::background_jobs::settle_read_lease(&store, &source_owner, None, false).await;
+            return Hashed::Paused(work);
+        }
+    };
+    if cancel.is_cancelled()
+        || shutdown.is_cancelled()
+        || crate::clock::clock_ms() >= lease.expires_at_unix_ms
+    {
+        // Activation succeeded, but no hash worker or source read was
+        // started. The exact armed custody is physically settled here.
+        settle_activated_without_reader(&store, &source_owner, custody).await;
+        return Hashed::Paused(work);
+    }
+    let budget = crate::background_jobs::SourceReadBudget::from_existing_custody(
+        Arc::clone(&store),
+        &custody,
+        cancel.clone(),
+    );
+    let pressure = budget.wait_pressure();
+    tokio::pin!(pressure);
+    let mut renewal = tokio::time::interval(Duration::from_secs(5));
+    renewal.tick().await;
+    let status = loop {
+        let chunk_cancel = cancel.child_token();
+        let read_cancel = chunk_cancel.clone();
+        let read_budget = Arc::clone(&budget);
+        let mut chunk = tokio::task::spawn_blocking(move || {
+            let _cpu = permit;
+            let result = work.hash.step_budgeted(&read_cancel, &read_budget);
+            (work, result, lane)
+        });
+        let mut pause = false;
+        let joined = loop {
+            tokio::select! {
+                biased;
+                ()=shutdown.cancelled()=>{chunk_cancel.cancel();break chunk.await;},
+                ()=cancel.cancelled()=>{chunk_cancel.cancel();break chunk.await;},
+                ()=&mut pressure=>{pause=true;chunk_cancel.cancel();break chunk.await;},
+                ()=yield_requested(yield_to.as_deref())=>{pause=true;chunk_cancel.cancel();break chunk.await;},
+                ()=yield_requested(yield_demand.as_deref())=>{pause=true;chunk_cancel.cancel();break chunk.await;},
+                _=renewal.tick()=>{
+                    match coordinator.renew(&lease,Duration::from_secs(30)).await {
+                        Ok(Some(next))=>lease=next,
+                        _=>{pause=true;chunk_cancel.cancel();break chunk.await;}
+                    }
+                },
+                result=&mut chunk=>break result,
+            }
+        };
+        let (next, result, io) = match joined {
+            Ok(value) => value,
+            Err(_) => break Hashed::Failed { changed: false },
+        };
+        work = next;
+        lane = io;
+        // Cancellation and shutdown stop the hash like pressure: the settled
+        // prefix stays intact for its owner to park or drop.
+        let pause = pause || cancel.is_cancelled() || shutdown.is_cancelled();
+        match result {
+            Err(error) if pause && error.to_string().contains("worker_interrupted") => {
+                break Hashed::Paused(work)
+            }
+            Err(error) => {
+                break Hashed::Failed {
+                    changed: error.to_string().contains("source_changed"),
+                }
+            }
+            // A step that reached the end holds the complete digest even
+            // when a pause arrived with it.
+            Ok(Some(digest)) => break Hashed::Digest(digest, work),
+            Ok(None) if pause => break Hashed::Paused(work),
+            Ok(None) => {}
+        }
+        tokio::task::yield_now().await;
+        let Some(next) = transcode.admit_read_attestation(limits) else {
+            break Hashed::Paused(work);
+        };
+        permit = next;
+    };
+    // Every hash/read future has physically joined before either its
+    // exact coordinator fence or its source custody can be returned.
+    crate::background_jobs::settle_read_lease(&store, &source_owner, Some(custody), true).await;
+    status
 }
 async fn settle_activated_without_reader(
     store: &Arc<dyn plurx_core::store::Store>,
@@ -465,12 +633,12 @@ mod tests {
         let slot = cache.try_borrow_slot().expect("one free slot");
         assert_eq!(
             slot.resource("media-node"),
-            "subtitle-read-attest:media-node:63"
+            "subtitle-read-attest:media-node:62"
         );
         assert!(cache.try_borrow_slot().is_none());
         {
             let mut entries = cache.entries();
-            for index in 0..(MAX_ENTRIES as u8 - 1) {
+            for index in 0..(MAX_ENTRIES as u8 - 2) {
                 let mut occupied = key.clone();
                 occupied.file_id += i64::from(index) + 1;
                 entries.push_back(Entry {
@@ -482,7 +650,12 @@ mod tests {
         }
         drop(slot);
         assert!(cache.start(&key, fresh).is_ok());
-        assert_eq!(cache.entries().back().expect("new subtitle entry").slot, 63);
+        assert_eq!(cache.entries().back().expect("new subtitle entry").slot, 62);
+        assert_eq!(
+            promotion_resource("media-node"),
+            "subtitle-read-attest:media-node:63",
+            "promotion holds its own slot"
+        );
         assert!(cache.try_borrow_slot().is_none());
     }
 

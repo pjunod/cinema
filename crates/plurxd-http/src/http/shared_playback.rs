@@ -262,6 +262,10 @@ pub(super) fn source_decision_payload(mut decision: stream::DecisionResponse) ->
     // Complete-output measurements are public HTTP advisories backed by this
     // process's retained artifacts. They are not part of the private peer wire.
     decision.measured_candidate_outputs = None;
+    // The sent-stream description is keyed to the receiver's file identity,
+    // which the receiver writes itself (`project_decoded_decision`). Keeping
+    // it off this closed wire also keeps older receivers decoding.
+    decision.sent_stream = None;
     json!(decision)
 }
 

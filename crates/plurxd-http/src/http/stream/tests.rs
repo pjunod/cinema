@@ -906,6 +906,7 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
             measured_candidate_outputs: None,
             file_id: 42,
             vod_indexed: false,
+            sent_stream: direct_sent_stream(42, &delivery),
             decision,
             play_url,
             delivery,
@@ -946,6 +947,10 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
     assert!(
         converted.get("enhancement").is_none(),
         "session owns its enhancement"
+    );
+    assert!(
+        converted.get("sent_stream").is_none(),
+        "a remux is described by its session, which does not exist yet: {converted}"
     );
     assert_eq!(
         converted.pointer("/delivered_audio/action/kind"),
@@ -2852,5 +2857,114 @@ fn decision_names_the_highest_decoder_compatible_rung_below_an_incompatible_auto
     assert_eq!(
         decision_quality_candidate_id(&none_compatible, true, aspect, None, 2160),
         None
+    );
+}
+
+/// A progressive remux's sent-stream description (playback info §6 item 9)
+/// follows the same inputs as its ffmpeg arguments: the video is a copy and
+/// repeats nothing of the source, and the audio is the typed delivery, the
+/// AAC fallback or a copy of the selected track.
+#[test]
+fn progressive_sent_stream_follows_the_remux_plan() {
+    use plurx_core::playback::sent_stream::{Reading, SentSessionKind, TrackAction};
+    let mut file = hevc_file(Some("dolby_vision"));
+    file.audio_streams = vec![
+        plurx_core::domain::AudioStream {
+            index: 0,
+            language: Some("fre".into()),
+            ..Default::default()
+        },
+        plurx_core::domain::AudioStream {
+            index: 1,
+            language: Some("eng".into()),
+            ..Default::default()
+        },
+    ];
+    // A Dolby Vision source remuxed for a client without Dolby Vision: the
+    // copy strips it to the HDR10 base, and the decision says so.
+    let stripped = (
+        plurx_core::playback::delivered_dynamic_range(
+            &file,
+            plurx_core::playback::PlaybackMethod::Remux,
+            false,
+            plurx_core::transcode::OutputGrade::Sdr,
+        ),
+        plurx_core::playback::delivered_dolby_vision_profile(
+            &file,
+            plurx_core::playback::PlaybackMethod::Remux,
+            false,
+            false,
+        ),
+    );
+    assert_eq!(stripped, ("hdr10", None));
+    let copy = progressive_sent_stream("pb-1", &file, stripped, None, false, 1);
+    assert!(copy.describes(SentSessionKind::Progressive, "pb-1"));
+    let json = serde_json::to_value(&copy).expect("serialize");
+    assert_eq!(
+        json["video"],
+        serde_json::json!({
+            "action": {"value": "copy", "basis": "planned"},
+            "dynamic_range": {"value": "hdr10", "basis": "planned"},
+        })
+    );
+    // Converted from Profile 7 to 8.1: Dolby Vision, Profile 8.
+    let converted =
+        progressive_sent_stream("pb-1", &file, ("dolby_vision", Some(8)), None, false, 1)
+            .video
+            .expect("video");
+    assert_eq!(converted.dolby_vision_profile, Some(Reading::planned(8)));
+    assert_eq!(
+        json["audio"],
+        serde_json::json!({
+            "action": {"value": "copy", "basis": "planned"},
+            "source_index": {"value": 1, "basis": "planned"},
+            "language": {"value": "eng", "basis": "planned"},
+        })
+    );
+
+    let fallback = progressive_sent_stream("pb-1", &file, stripped, None, true, 0)
+        .audio
+        .expect("audio");
+    assert_eq!(fallback.action, Reading::planned(TrackAction::Encode));
+    assert_eq!(fallback.codec, Some(Reading::planned("aac".to_owned())));
+    assert_eq!(fallback.channels, Some(Reading::planned(2)));
+    assert_eq!(fallback.bitrate_bps, Some(Reading::planned(256_000)));
+    assert_eq!(fallback.language, Some(Reading::planned("fre".to_owned())));
+    // The fallback's planned values are the arguments it passes.
+    assert_eq!(
+        progressive_audio_args(true),
+        &["-c:a", "aac", "-ac", "2", "-b:a", "256k", "-ar", "48000"]
+    );
+
+    let typed = plurx_core::playback::audio::AudioDelivery {
+        action: plurx_core::playback::audio::AudioAction::Encode {
+            codec: "aac".into(),
+            channels: 6,
+            layout: None,
+            bitrate_kbps: 384,
+            sample_rate: 48_000,
+        },
+        downmix: None,
+        reason: "test".into(),
+        source_index: None,
+    };
+    let audio = progressive_sent_stream("pb-1", &file, stripped, Some(&typed), true, 1)
+        .audio
+        .expect("audio");
+    assert_eq!(audio.channels, Some(Reading::planned(6)));
+    assert_eq!(audio.bitrate_bps, Some(Reading::planned(384_000)));
+
+    // `?audio=5` on a two-track file: `a:5?` maps nothing, so nothing is sent.
+    assert!(
+        progressive_sent_stream("pb-1", &file, stripped, None, false, 5)
+            .audio
+            .is_none()
+    );
+
+    file.audio_streams.clear();
+    assert!(
+        progressive_sent_stream("pb-1", &file, stripped, None, true, 0)
+            .audio
+            .is_none()
     );
 }

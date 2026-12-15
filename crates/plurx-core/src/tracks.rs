@@ -133,6 +133,45 @@ pub fn bcp47_tag(code: Option<&str>) -> &str {
         .unwrap_or(raw)
 }
 
+/// The display name of a container's language code, for rendition names.
+///
+/// Kept in step with [`LANG_ALIASES`], which [`bcp47_tag`] reads, so a
+/// language that matches never renders as a bare three-letter code. An
+/// unknown code comes back as its tag rather than a guess, and no code at
+/// all comes back as `und`.
+pub fn language_name(code: Option<&str>) -> &str {
+    match bcp47_tag(code) {
+        "en" => "English",
+        "it" => "Italian",
+        "ja" => "Japanese",
+        "es" => "Spanish",
+        "fr" => "French",
+        "de" => "German",
+        "pt" => "Portuguese",
+        "ko" => "Korean",
+        "zh" => "Chinese",
+        "ru" => "Russian",
+        "hi" => "Hindi",
+        "ar" => "Arabic",
+        "nl" => "Dutch",
+        "sv" => "Swedish",
+        "pl" => "Polish",
+        "no" => "Norwegian",
+        "da" => "Danish",
+        "fi" => "Finnish",
+        "tr" => "Turkish",
+        "th" => "Thai",
+        "vi" => "Vietnamese",
+        "uk" => "Ukrainian",
+        "cs" => "Czech",
+        "el" => "Greek",
+        "he" => "Hebrew",
+        "hu" => "Hungarian",
+        "ro" => "Romanian",
+        other => other,
+    }
+}
+
 /// Does a stream's language tag mean the preferred language?
 pub fn lang_matches(code: &Option<String>, pref: &str) -> bool {
     let Some(code) = code else { return false };

@@ -12,15 +12,14 @@ use super::hiqlite::{
 };
 use super::offload::MARK_KEPT_PREDICATE;
 use super::{
-    directory_matches_movie_path, directory_matches_show_path, directory_path_bounds,
-    item_sort_order_by, normalized_directory, show_directory_identity, show_directory_path_bounds,
-    ArtworkInventoryItem, ArtworkRepairFence, BoundedPlaybackPlanningSnapshot,
-    IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
-    IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ProgressRails,
-    ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, WatchStore,
-    WatchSummary, IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX,
-    IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN,
-    IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    directory_family_identity, directory_family_path_bounds, directory_matches_movie_path,
+    directory_matches_show_path, item_sort_order_by, normalized_directory, ArtworkInventoryItem,
+    ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, IdentityRepairBlocker, IdentityRepairFile,
+    IdentityRepairItem, IdentityRepairSnapshot, IdentityRepairWatch, MediaStore, MissingFieldOrder,
+    MissingVideoCodecTag, ProgressRails, ReconcileOutcome, RootFingerprintStatus,
+    RootRemovalOutcome, SeriesHintOutcome, WatchStore, WatchSummary, IDENTITY_REPAIR_EPISODES_MAX,
+    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
+    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 use crate::domain::DolbyVisionFacts;
 use crate::domain::{
@@ -1820,7 +1819,7 @@ impl MediaStore for HiqliteAuthStore {
                     })
                     .ok()
                     .and_then(|parsed| parsed.source_directory)
-                    .map(|path| show_directory_identity(&path.to_string_lossy()))
+                    .map(|path| directory_family_identity(&path.to_string_lossy()))
             })
             .collect::<Vec<_>>();
         directories.sort();
@@ -1828,7 +1827,7 @@ impl MediaStore for HiqliteAuthStore {
         let mut directory_owner_ids = Vec::new();
         let mut directory_guard_rows = Vec::new();
         for directory in &directories {
-            let (lower, upper) = show_directory_path_bounds(directory)?;
+            let (lower, upper) = directory_family_path_bounds(directory)?;
             let owners = self
                 .client()
                 .query_consistent_map::<IdentityRepairOwnerRow, _>("identity_repair_snapshot", 
@@ -2203,8 +2202,9 @@ impl MediaStore for HiqliteAuthStore {
         library_id: i64,
         directory: &str,
     ) -> Result<Vec<Item>, StoreError> {
-        let directory = normalized_directory(directory)?;
-        let (lower, upper) = directory_path_bounds(directory)?;
+        let directory = directory_family_identity(normalized_directory(directory)?);
+        let directory = directory.as_str();
+        let (lower, upper) = directory_family_path_bounds(directory)?;
         let item_columns = item_cols("movie");
         let rows = self
             .client()
@@ -2290,7 +2290,7 @@ impl MediaStore for HiqliteAuthStore {
         season_number: i32,
     ) -> Result<Vec<Item>, StoreError> {
         let directory = normalized_directory(directory)?;
-        let (lower, upper) = show_directory_path_bounds(directory)?;
+        let (lower, upper) = directory_family_path_bounds(directory)?;
         let item_columns = item_cols("show");
         let rows = self
             .client()

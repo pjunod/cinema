@@ -1121,6 +1121,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun hlsSessionStatus(sessionId: String) = api().hlsSessionStatus(sessionId)
 
+    suspend fun progressiveStreamStatus(streamId: String) = api().progressiveStreamStatus(streamId)
+
     /** Throws on failure; the caller decides how small the notice is. */
     suspend fun retainHlsOutputOff(sessionId: String) {
         api().retainHlsOutput(sessionId, RetainOutputReq(retain_output = false))

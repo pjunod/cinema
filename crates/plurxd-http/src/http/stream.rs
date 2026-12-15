@@ -1963,6 +1963,7 @@ async fn decision_for_file(
         file_id: id,
         vod_indexed,
         source: source_summary(&file, probe_json.as_deref()),
+        sent_stream: direct_sent_stream(id, &delivery),
         decision,
         play_url,
         delivery,
@@ -1982,6 +1983,16 @@ async fn decision_for_file(
         prior_kbps: candidate_prior.and_then(|prior| prior.sustained_kbps),
         prefer_segmented,
     })
+}
+
+/// Direct play's description: the original file, sent unchanged. Every other
+/// delivery waits for the session that will describe it.
+pub(crate) fn direct_sent_stream(
+    file_id: i64,
+    delivery: &DeliveryPlan,
+) -> Option<plurx_core::playback::sent_stream::SentStream> {
+    matches!(delivery, DeliveryPlan::Direct { .. })
+        .then(|| plurx_core::playback::sent_stream::SentStream::direct_file(file_id))
 }
 
 /// The container's own per-stream start-time story: audio start minus video
@@ -2734,6 +2745,25 @@ async fn serve_stream_mp4(
         file.item_id,
         readrate,
     ));
+    let audio_delivery = (caps.achannels.is_some()
+        || caps
+            .caps_v2
+            .as_ref()
+            .is_some_and(|caps| !caps.audio_sinks.is_empty()))
+    .then_some(&served.delivered_audio);
+    if let Some((stream, _)) = tracked.as_ref() {
+        stream.describe(progressive_sent_stream(
+            &sid,
+            &file,
+            (
+                served.delivered_dynamic_range,
+                served.delivered_dolby_vision_profile,
+            ),
+            audio_delivery,
+            served.transcode_audio,
+            audio,
+        ));
+    }
     #[cfg(windows)]
     let source = crate::fragment_index_cluster::open_source_fence(&file, None)
         .await
@@ -2750,12 +2780,7 @@ async fn serve_stream_mp4(
             uuid::Uuid::new_v4(),
             plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Transfer,
         ),
-        audio_delivery: (caps.achannels.is_some()
-            || caps
-                .caps_v2
-                .as_ref()
-                .is_some_and(|caps| !caps.audio_sinks.is_empty()))
-        .then_some(&served.delivered_audio),
+        audio_delivery,
         path: &remux_path,
         #[cfg(windows)]
         source: &source.handle,
@@ -4023,6 +4048,78 @@ fn progressive_audio_args(transcode_audio: bool) -> &'static [&'static str] {
     } else {
         &["-c:a", "copy"]
     }
+}
+
+/// The untyped AAC fallback [`progressive_audio_args`] encodes, as the plan
+/// reports it.
+const PROGRESSIVE_AAC_CHANNELS: u32 = 2;
+const PROGRESSIVE_AAC_BITRATE_BPS: u64 = 256_000;
+
+/// What a progressive remux sends, decided by the same inputs as its ffmpeg
+/// arguments in [`remux`]: the video is always copied, and the audio follows
+/// the typed delivery when there is one, else the AAC fallback or a copy.
+///
+/// `video_signalling` is the decision's `delivered_dynamic_range` and
+/// `delivered_dolby_vision_profile`: the copy's bitstream filter keeps, strips
+/// or converts Dolby Vision on that decision, so the copy reports them.
+fn progressive_sent_stream(
+    stream_id: &str,
+    media: &MediaFile,
+    video_signalling: (&str, Option<u8>),
+    audio_delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
+    transcode_audio: bool,
+    audio_index: i64,
+) -> plurx_core::playback::sent_stream::SentStream {
+    use plurx_core::playback::sent_stream::{
+        Packaging, Reading, SentAudio, SentContainer, SentSessionKind, SentStream, SentVideo,
+        TrackAction,
+    };
+    let mut sent = SentStream::new(
+        SentSessionKind::Progressive,
+        stream_id,
+        Packaging::Progressive,
+    );
+    sent.container = Some(Reading::planned(SentContainer::Fmp4));
+    sent.video = media
+        .video_codec
+        .as_ref()
+        .filter(|codec| !codec.is_empty())
+        .map(|_| SentVideo::planned_copy(video_signalling.0, video_signalling.1));
+    let language_of = |index: i64| {
+        media
+            .audio_streams
+            .iter()
+            .find(|stream| stream.index == index)
+            .and_then(|stream| stream.language.clone())
+    };
+    // The remux maps `a:N?`: a stream the file does not have maps nothing,
+    // and ffmpeg sends no audio at all.
+    let mapped = audio_delivery
+        .and_then(|delivery| delivery.source_index)
+        .unwrap_or(audio_index);
+    sent.audio = if !media
+        .audio_streams
+        .iter()
+        .any(|stream| stream.index == mapped)
+    {
+        None
+    } else if let Some(delivery) = audio_delivery {
+        SentAudio::planned_from_delivery(delivery, Some(audio_index), language_of)
+    } else {
+        let mut audio = if transcode_audio {
+            SentAudio {
+                codec: Some(Reading::planned("aac".to_owned())),
+                channels: Some(Reading::planned(PROGRESSIVE_AAC_CHANNELS)),
+                bitrate_bps: Some(Reading::planned(PROGRESSIVE_AAC_BITRATE_BPS)),
+                ..SentAudio::action(Reading::planned(TrackAction::Encode))
+            }
+        } else {
+            SentAudio::action(Reading::planned(TrackAction::Copy))
+        };
+        audio.set_track(Some(audio_index), language_of);
+        Some(audio)
+    };
+    sent
 }
 
 /// The candidate `/decision` names for Auto. A transcode takes the shared

@@ -33,45 +33,72 @@ class LiveTvTest {
             reasons = listOf(LiveTvDeliveryReason("video_incompatible", "The active player did not claim the complete source video route.")),
         )
         val planned = liveTvPictureInfo(plan, { null }, null)
-        assertEquals("704×480", planned.sourceFrame)
-        assertEquals("16:9", planned.sourceDisplayAspect)
-        assertEquals("No resize planned", planned.frameComparison)
-        assertEquals("Planned output", planned.streamNote)
-        assertEquals("Not measured", planned.streamPixelAspect)
-        assertEquals("The active player did not claim the complete source video route.", planned.reason)
+        assertEquals(704L, planned.source?.width)
+        assertEquals(480L, planned.source?.height)
+        assertEquals("40:33", planned.source?.pixelAspect)
+        assertEquals("16:9", planned.source?.displayAspect)
+        assertEquals("mpeg2video", planned.source?.codec)
+        assertFalse(planned.sourceObserved)
+        // Nothing measured yet: no value, and no "Not measured" standing in for one.
+        assertNull(planned.streamPixelAspect)
+        assertFalse(planned.shapeDiffers)
+        assertEquals(listOf("The active player did not claim the complete source video route."), planned.reasons)
 
         val matchingFormat = androidx.media3.common.Format.Builder().setWidth(704).setHeight(480).build()
         var attachedSample = androidx.media3.common.VideoSize(704, 480, 0, 40f / 33f)
-        val measured = liveTvPictureInfo(plan, { attachedSample }, null,
-            format = matchingFormat)
-        assertEquals("Measured stream · decoded/cropped frame", measured.streamNote)
+        val measured = liveTvPictureInfo(plan, { attachedSample }, null, format = matchingFormat)
         assertEquals("≈40:33", measured.streamPixelAspect)
-        assertEquals("Frame dimensions unchanged", measured.frameComparison)
-        assertEquals("Stream aspect agrees with source", measured.aspectComparison)
+        assertFalse(measured.shapeDiffers)
         attachedSample = androidx.media3.common.VideoSize(704, 480, 0, 1f)
-        val changedAspect = liveTvPictureInfo(plan, { attachedSample }, null,
-            format = matchingFormat)
-        assertEquals("Stream aspect differs from source", changedAspect.aspectComparison)
-        val unknownBasis = liveTvPictureInfo(plan, { attachedSample }, null)
-        assertEquals("Not verified", unknownBasis.aspectComparison)
+        assertTrue(liveTvPictureInfo(plan, { attachedSample }, null, format = matchingFormat).shapeDiffers)
+        // No compatible frame basis: the shapes are not compared, so nothing differs.
+        assertFalse(liveTvPictureInfo(plan, { attachedSample }, null).shapeDiffers)
         assertNull(eligibleLiveTvVideoSample(704, 480, 90, 1f))
         assertNull(eligibleLiveTvVideoSample(0, 480, 0, 1f))
         val unattached = liveTvPictureInfo(plan, { error("stale sample must not be read") }, null,
             format = matchingFormat, attachmentCurrent = false)
-        assertEquals("Planned output", unattached.streamNote)
+        assertNull(unattached.streamPixelAspect)
     }
 
-    @Test fun playbackPictureReportsMeasuredReductionAndPlanConflict() {
-        val plan = LiveTvDelivery(
-            output = LiveTvDeliveryOutput("mpegts", "h264", "ac3", 1280, 720, audio_channels = 2),
-            video_action = "encode", audio_action = "copy", packaging = "mpegts",
-            source = LiveTvDeliverySource(1920, 1080, sample_aspect_ratio = "1:1"),
+    @Test fun livePanelDrawsNoPlaceholderAndListsWhatTheTunerDoesNotReport() {
+        val channel = LiveTvChannel("one", "7.1", "Fixture News")
+        val picture = liveTvPictureInfo(null, { null }, null)
+        fun rows(readings: LiveTvPlayerReadings, status: LiveTvStatus? = null) =
+            tv.plurx.app.player.playbackInfoRows(liveTvPlaybackDetails(channel, picture, status, "cap-1", readings))
+        val measured = rows(LiveTvPlayerReadings(phase = tv.plurx.app.player.InfoPhase.Playing, playerSize = "873×480", bufferedMs = 4_200))
+        // Nothing in the live player counts interruptions: the row has no value, so it is not drawn.
+        assertNull(measured.firstOrNull { it.id == "stalls" }?.value)
+        assertEquals("873×480", measured.single { it.id == "decode_resolution" }.value)
+        assertEquals("4.2 s", measured.single { it.id == "client_loaded" }.value)
+        val unmeasured = rows(LiveTvPlayerReadings())
+        assertNull(unmeasured.single { it.id == "decode_resolution" }.value)
+        val placeholders = setOf("Unavailable", "Not reported", "Not measured", "Not verified")
+        (measured + unmeasured).forEach { assertFalse(it.id, it.value in placeholders) }
+
+        val bare = tv.plurx.app.player.buildPlaybackInfo(liveTvPlaybackDetails(channel, picture, null, "cap-1", LiveTvPlayerReadings()))
+        assertTrue(bare.dataAvailability.any { it.first == "Reception" })
+        assertNull(bare.page(tv.plurx.app.player.InfoPage.Live))
+
+        val receiving = LiveTvStatus(state = "active", signal = LiveTvSignal(strength_percent = 82, quality_percent = 91, symbol_quality_percent = 100))
+        val full = tv.plurx.app.player.buildPlaybackInfo(
+            liveTvPlaybackDetails(channel, picture, receiving, "cap-1", LiveTvPlayerReadings(liveEdgeMs = 6_200)),
         )
-        val reduced = liveTvPictureInfo(plan, { androidx.media3.common.VideoSize(1280, 720, 0, 1f) }, null)
-        assertEquals("Stream resolution reduced", reduced.frameComparison)
-        val disagreement = liveTvPictureInfo(plan, { androidx.media3.common.VideoSize(1920, 1080, 0, 1f) }, null)
-        assertEquals("1920×1080", disagreement.streamFrame)
-        assertTrue(disagreement.planConflict!!.contains("planned 1280×720"))
+        assertFalse(full.dataAvailability.any { it.first == "Reception" })
+        val live = checkNotNull(full.page(tv.plurx.app.player.InfoPage.Live))
+        assertEquals(listOf("Live edge", "Reception"), live.groups.map { it.title })
+    }
+
+    @Test fun liveSentStreamIsDrawnOnlyForTheSessionItWasReadFor() {
+        val channel = LiveTvChannel("one", "7.1", "Fixture News")
+        val sent = kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"session":{"kind":"live_tv","id":"cap-1"},"packaging":{"value":"hls","basis":"planned"},
+               "video":{"action":{"value":"encode","basis":"planned"},"width":{"value":1280,"basis":"planned"},"height":{"value":720,"basis":"planned"}}}""",
+        )
+        val status = LiveTvStatus(state = "active", sent_stream = sent)
+        val picture = liveTvPictureInfo(null, { null }, null)
+        assertEquals("cap-1", liveTvPlaybackDetails(channel, picture, status, "cap-1", LiveTvPlayerReadings()).sentStream?.session?.id)
+        assertNull(liveTvPlaybackDetails(channel, picture, status, "cap-2", LiveTvPlayerReadings()).sentStream)
+        assertNull(liveTvPlaybackDetails(channel, picture, status, null, LiveTvPlayerReadings()).sentStream)
     }
 
     @Test fun liveConfigurationLeavesTheTargetOffsetToThePlaylist() {

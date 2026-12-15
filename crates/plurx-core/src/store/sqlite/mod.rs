@@ -1437,6 +1437,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
     // v160: dispatch background commands to their own family tables.
     super::background_job_dispatch::SCHEMA,
+    // v161: seek the cursor in newest-airing DVR recording pages.
+    crate::dvr::DVR_RECORDING_AIRING_INDEX,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

@@ -16,14 +16,14 @@ use crate::domain::{
 use crate::error::StoreError;
 use crate::mediafacts::{FactsRow, MediaFacts};
 use crate::store::{
-    directory_matches_movie_path, directory_matches_show_path, directory_path_bounds,
-    item_sort_order_by, normalized_directory, show_directory_identity, show_directory_path_bounds,
-    ArtworkInventoryItem, ArtworkRepairFence, BoundedPlaybackPlanningSnapshot,
-    IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
-    IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ReconcileOutcome,
-    RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, IDENTITY_REPAIR_EPISODES_MAX,
-    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
-    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    directory_family_identity, directory_family_path_bounds, directory_matches_movie_path,
+    directory_matches_show_path, item_sort_order_by, normalized_directory, ArtworkInventoryItem,
+    ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, IdentityRepairBlocker, IdentityRepairFile,
+    IdentityRepairItem, IdentityRepairSnapshot, IdentityRepairWatch, MediaStore, MissingFieldOrder,
+    MissingVideoCodecTag, ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome,
+    SeriesHintOutcome, IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX,
+    IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN,
+    IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 
 pub(super) fn identity_repair_snapshot(
@@ -143,7 +143,7 @@ pub(super) fn identity_repair_snapshot(
                 })
                 .ok()
                 .and_then(|parsed| parsed.source_directory)
-                .map(|path| show_directory_identity(&path.to_string_lossy()))
+                .map(|path| directory_family_identity(&path.to_string_lossy()))
         })
         .collect::<Vec<_>>();
     directories.sort();
@@ -151,7 +151,7 @@ pub(super) fn identity_repair_snapshot(
     let mut directory_owner_ids = Vec::new();
     let mut directory_guard_rows = Vec::new();
     for directory in &directories {
-        let (lower, upper) = show_directory_path_bounds(directory)?;
+        let (lower, upper) = directory_family_path_bounds(directory)?;
         let mut statement = conn.prepare(
             "SELECT f.path, show.id
                FROM files f INDEXED BY sqlite_autoindex_files_1
@@ -677,8 +677,8 @@ impl MediaStore for SqliteStore {
         library_id: i64,
         directory: &str,
     ) -> Result<Vec<Item>, StoreError> {
-        let directory = normalized_directory(directory)?.to_owned();
-        let (lower, upper) = directory_path_bounds(&directory)?;
+        let directory = directory_family_identity(normalized_directory(directory)?);
+        let (lower, upper) = directory_family_path_bounds(&directory)?;
         self.with_conn(move |conn| {
             let item_columns = item_cols("movie");
             let mut statement = conn.prepare(&format!(
@@ -767,7 +767,7 @@ impl MediaStore for SqliteStore {
         season_number: i32,
     ) -> Result<Vec<Item>, StoreError> {
         let directory = normalized_directory(directory)?.to_owned();
-        let (lower, upper) = show_directory_path_bounds(&directory)?;
+        let (lower, upper) = directory_family_path_bounds(&directory)?;
         self.with_conn(move |conn| {
             let item_columns = item_cols("show");
             let mut statement = conn.prepare(&format!(

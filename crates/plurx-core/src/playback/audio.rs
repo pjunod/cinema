@@ -658,6 +658,40 @@ impl AudioDelivery {
         }
     }
 
+    /// Whether this delivery carries object audio (Dolby Atmos, DTS:X),
+    /// derived from the delivered stream's probe facts like
+    /// [`AudioStream::object_audio`] (brief 3.3, F-8): a copy keeps its
+    /// stream's objects and an encode never has any. An unknown profile
+    /// counts as none, which keeps every catalog row that predates the fact
+    /// on its earlier answer.
+    pub fn carries_objects(&self, streams: &[AudioStream], selected: Option<i64>) -> bool {
+        if !matches!(self.action, AudioAction::Copy { .. }) {
+            return false;
+        }
+        // The same selection the resolver makes: the named stream, else the
+        // first one.
+        let delivered = self
+            .delivered_index(selected)
+            .and_then(|index| streams.iter().find(|stream| stream.index == index))
+            .or_else(|| streams.first());
+        delivered
+            .and_then(AudioStream::object_audio)
+            .is_some_and(|objects| objects != crate::domain::ObjectAudio::None)
+    }
+
+    /// [`Self::presentation_identity`] plus the object contract. E-AC-3 JOC
+    /// and a plain E-AC-3 encode share a codec and a bed channel count, but a
+    /// prepared successor that switches between them at a splice would drop
+    /// (or invent) the Atmos objects the incumbent's master advertised.
+    pub fn presentation_identity_in(
+        &self,
+        streams: &[AudioStream],
+        selected: Option<i64>,
+    ) -> Option<(&str, u8, bool)> {
+        self.presentation_identity()
+            .map(|(codec, channels)| (codec, channels, self.carries_objects(streams, selected)))
+    }
+
     pub fn bitrate_kbps(&self) -> Option<u32> {
         match self.action {
             AudioAction::None => Some(0),
@@ -1752,6 +1786,89 @@ mod tests {
                 "{route:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_prepared_switch_sees_atmos_objects_that_codec_and_channels_hide() {
+        let mut joc = source("eac3", 6);
+        joc.index = 1;
+        joc.profile = Some("Dolby Digital Plus + Dolby Atmos".into());
+        let mut plain = source("eac3", 6);
+        plain.index = 2;
+        plain.profile = Some("Dolby Digital Plus".into());
+        let mut legacy = source("eac3", 6);
+        legacy.index = 3;
+        let streams = vec![joc, plain, legacy];
+        let copy = AudioDelivery {
+            action: AudioAction::Copy {
+                codec: "eac3".into(),
+                channels: 6,
+            },
+            downmix: None,
+            reason: "copied".into(),
+            source_index: None,
+        };
+        let encode = AudioDelivery {
+            action: AudioAction::Encode {
+                codec: "eac3".into(),
+                channels: 6,
+                layout: None,
+                bitrate_kbps: 640,
+                sample_rate: 48_000,
+            },
+            downmix: None,
+            reason: "encoded".into(),
+            source_index: None,
+        };
+        // Codec and bed channel count alone call these the same decoder.
+        assert_eq!(copy.presentation_identity(), encode.presentation_identity());
+        // The Atmos copy carries objects; an encode of it never does.
+        assert!(copy.carries_objects(&streams, Some(1)));
+        assert!(!encode.carries_objects(&streams, Some(1)));
+        assert_ne!(
+            copy.presentation_identity_in(&streams, Some(1)),
+            encode.presentation_identity_in(&streams, Some(1)),
+        );
+        // A plain E-AC-3 copy, or a catalog row without the profile fact,
+        // keeps the earlier answer: a splice to the encode stays allowed.
+        for plain_or_unknown in [Some(2), Some(3)] {
+            assert!(!copy.carries_objects(&streams, plain_or_unknown));
+            assert_eq!(
+                copy.presentation_identity_in(&streams, plain_or_unknown),
+                encode.presentation_identity_in(&streams, plain_or_unknown),
+            );
+        }
+        // A companion copy is judged by the stream it delivers.
+        let companion = AudioDelivery {
+            source_index: Some(1),
+            ..copy.clone()
+        };
+        assert!(companion.carries_objects(&streams, Some(2)));
+        // The common switch still splices: the same Atmos track copied on
+        // both sides, named or chosen as the first stream.
+        assert_eq!(
+            copy.presentation_identity_in(&streams, Some(1)),
+            copy.presentation_identity_in(&streams, None),
+        );
+        assert!(copy.carries_objects(&streams, None));
+        // TrueHD Atmos is object audio too; a silent delivery has neither an
+        // identity nor objects.
+        let mut truehd = source("truehd", 8);
+        truehd.profile = Some("Dolby TrueHD + Dolby Atmos".into());
+        let truehd_copy = AudioDelivery {
+            action: AudioAction::Copy {
+                codec: "truehd".into(),
+                channels: 8,
+            },
+            ..copy.clone()
+        };
+        assert!(truehd_copy.carries_objects(std::slice::from_ref(&truehd), None));
+        let silent = AudioDelivery {
+            action: AudioAction::None,
+            ..copy.clone()
+        };
+        assert!(!silent.carries_objects(&streams, Some(1)));
+        assert_eq!(silent.presentation_identity_in(&streams, Some(1)), None);
     }
 
     /// Ranked fallback, rank 4: an HDMV TrueHD stream's interleaved AC-3,

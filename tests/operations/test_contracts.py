@@ -2168,7 +2168,10 @@ assert.equal(context.ACT_TIMER, null);
         vod_web = workflow.split("\n  vod_web:", 1)[1].split(
             "\n  web_layout:", 1
         )[0]
-        self.assertIn("needs: [scope, preflight, web_layout]", vod_web)
+        # A capacity edge: both Chromium gates pin the same four cores.
+        self.assertIn("needs: [scope, structure, web_layout]", vod_web)
+        self.assertIn("--cpuset-cpus 0-3", vod_web)
+        self.assertIn("--cpuset-cpus 0-3", web_layout)
         self.assertNotIn("group: plurx-browser-heavy", web_layout)
         self.assertNotIn("group: plurx-browser-heavy", vod_web)
         self.assertIn("--case suspend-resume", vod_web)
@@ -2364,7 +2367,7 @@ assert.equal(context.ACT_TIMER, null);
 
         package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         self.assertNotIn("needs: check", package)
-        self.assertIn("needs: [scope, preflight]", package)
+        self.assertIn("needs: [scope, structure]", package)
 
         preflight = workflow_job_blocks(".forgejo/workflows/ci.yml")["preflight"]
         operations_run = workflow_step_blocks(preflight)["Check CI, deploy, and shipping contracts"]
@@ -2619,9 +2622,23 @@ assert.equal(context.ACT_TIMER, null);
         for path in (".forgejo/workflows/ci.yml", ".forgejo/workflows/main-fast-lane.yml"):
             self.assertNotIn("compile_only", read(path), "main qualification has no task-unit bypass")
 
+    def test_final_ci_gates_require_the_structural_gate(self):
+        # Jobs that start on `structure` are skipped when it fails, and these
+        # gates accept skipped jobs, so each must name it and require success.
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        for name in ("publish_main", "pr_gate", "badge"):
+            with self.subTest(job=name):
+                job = jobs[name]
+                self.assertIn("      - structure\n", job)
+                self.assertIn("STRUCTURE_RESULT: ${{ needs.structure.result }}", job)
+        for name in ("publish_main", "pr_gate"):
+            self.assertIn('if [ "$STRUCTURE_RESULT" != success ]; then', jobs[name])
+        self.assertIn('"$PREFLIGHT_RESULT" "$STRUCTURE_RESULT"', jobs["badge"])
+
     def test_native_macos_tray_is_independent_of_retained_mobile_evidence(self):
         def enabled(expression, *, apple, desktop, retained, tv_adopted=False, native_adopted=False,
-                    preflight="success", requested=True, scope_success=True, cancelled=False):
+                    preflight="success", structure="success", requested=True, scope_success=True,
+                    cancelled=False):
             values = {"apple": apple, "desktop_macos": desktop, "retain_apple": retained,
                       "lane_requested": requested}
             expression = re.sub(
@@ -2633,6 +2650,7 @@ assert.equal(context.ACT_TIMER, null);
             expression = re.sub(r"needs\.preflight\.result == '(success|skipped)'",
                                 lambda match: str(preflight == match[1]), expression)
             expression = expression.replace("needs.scope.result == 'success'", str(scope_success))
+            expression = expression.replace("needs.structure.result == 'success'", str(structure == "success"))
             expression = expression.replace("needs.preflight.outputs.apple_native_retained != 'true'",
                                             str(not native_adopted))
             expression = expression.replace("!cancelled()", str(not cancelled))
@@ -2670,16 +2688,17 @@ assert.equal(context.ACT_TIMER, null);
                 self.assertFalse(enabled(workflow_step_scalar(desktop, "if"),
                                          apple=True, desktop=False, retained=False))
                 if path.endswith("main-fast-lane.yml"):
-                    self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
-                                             preflight="failure"))
-                    self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
-                                             preflight="skipped"))
+                    # The macOS job waits only for the structural gate (preflight
+                    # still gates promotion), and never runs when it did not pass.
+                    for structure in ("failure", "skipped"):
+                        self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
+                                                 structure=structure))
                     # Apple is a requested-lane job (docs/ci/REQUESTED-LANE.md):
                     # a cheap push run never allocates the macOS runner.
                     self.assertFalse(enabled(condition, apple=True, desktop=True, retained=False,
                                              requested=False))
                     self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
-                                             preflight="skipped", requested=False))
+                                             structure="skipped", requested=False))
                     self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
                                              cancelled=True))
                     receipts = steps["Authenticate compatible original native test receipts"]
@@ -3985,7 +4004,8 @@ assert.equal(context.ACT_TIMER, null);
         ):
             self.assertIn(condition, scope)
         lineage = shard_jobs["lineage"]
-        self.assertIn("needs: shard", lineage)
+        # Lineage reads nothing from the shards, so it must not wait for them.
+        self.assertNotIn("needs:", lineage)
         self.assertIn("inputs.execution-mode == 'official-image'", lineage)
         self.assertEqual(self_hosted_label_sets(lineage), [("ci-nonvoter-store",)])
         self.assertIn("inputs.execution-mode == 'promotion'", lineage)
@@ -4072,12 +4092,12 @@ assert.equal(context.ACT_TIMER, null);
             "github.event.inputs", shards.split("\njobs:\n", 1)[1]
         )
         # The binary is built once on the Store build carriers; the shards run
-        # on the bounded nonvoter compile pool, all selecting the same label set
+        # in one-job CI Fleet VMs, all selecting the same label
         # (a per-shard runner class is what once produced `ci-store-shard-1`, a
         # label no runner carried).
         build_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["build"]
         self.assertEqual([("ci-nonvoter-store",)], self_hosted_label_sets(build_job))
-        self.assertEqual([("ci-nonvoter-compile-amd64",)], self_hosted_label_sets(shard))
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", shard)
         self.assertIn("    needs: build\n", shard)
         self.assertIn("fail-fast: false", shard)
         # The count lives in one place and both invocations read it. The matrix
@@ -4741,11 +4761,11 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn("uses: ./.github/actions/cargo-cache-finalize", job)
         self.assertEqual(
             workflow_job_needs(voter),
-            ("scope", "preflight", "cluster_transport_recovery_contracts"),
+            ("scope", "structure", "cluster_transport_recovery_contracts"),
         )
         self.assertEqual(
             workflow_job_needs(learner),
-            ("scope", "preflight", "cluster_transport_recovery_contracts"),
+            ("scope", "structure", "cluster_transport_recovery_contracts"),
         )
         self.assertNotIn("cluster_transport_recovery_learner", voter)
         self.assertNotIn("cluster_transport_recovery_voter", learner)
@@ -5406,7 +5426,7 @@ assert.equal(context.ACT_TIMER, null);
                     path == ".forgejo/workflows/store-shards.yml"
                     and name == "shard"
                 ):
-                    expected = "    runs-on: [ci-nonvoter-compile-amd64]"
+                    expected = "    runs-on: [ci-fleet-plurx-store-v1]"
                 elif (
                     path == ".forgejo/workflows/store-shards.yml"
                     and name in {"build", "lineage"}
@@ -5614,12 +5634,25 @@ assert.equal(context.ACT_TIMER, null);
                 profile = ephemeral.get((path, name))
                 if profile:
                     seen_ephemeral.add((path, name))
+                    main_only = "github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main'"
                     declaration = f"[{profile['label']}]"
                     self.assertEqual(re.findall(r"(?m)^ +runs-on: (.+)$", block),
                                      [declaration])
                     ephemeral_declarations.append(declaration)
-                    main_only = "github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main'"
-                    if profile.get("trust") == "same_repository":
+                    # A reusable workflow trusted as this repository's own branches runs
+                    # for pull requests through its callers; it needs no switch or pin.
+                    pull_request_job = (profile.get("trust") == "same_repository"
+                                        and re.search(r"(?m)^  workflow_call:", workflow) is not None)
+                    if pull_request_job:
+                        self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
+                        # Its runs come from pull requests and their callers, never from
+                        # a target-branch trigger that would run a fork's code as ours.
+                        callers = [other for other in all_workflow_paths()
+                                   if re.search(r"(?m)^ +uses: \./" + re.escape(path) + r"\s*$", other.read_text())]
+                        self.assertTrue(callers, f"{path} has no caller")
+                        for text in [workflow, *(other.read_text() for other in callers)]:
+                            self.assertNotRegex(text, r"(?m)^  pull_request_target:")
+                    elif profile.get("trust") == "same_repository":
                         # Trusted as this repository's own branches are: a dispatch on
                         # main that takes inputs, with no content pin or switch.
                         self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
@@ -5781,17 +5814,14 @@ assert.equal(context.ACT_TIMER, null);
                     f"{label} is assigned to a production plurx voter",
                 )
 
-        # Store shards run replicated hiqlite clusters: every runner that can
-        # take one must be off the production voters, and no host may have two
-        # such runners, or two shards could share a loaded host.
+        # Store shards run replicated hiqlite clusters, so no persistent runner may take
+        # one: they ask only for CI Fleet's ephemeral label, whose policy lists non-voter
+        # slots whose budgets keep co-located shards from oversubscribing a host.
         store_shard_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["shard"]
-        (selector,) = self_hosted_label_sets(store_shard_job)
-        carriers = [r for r in runners if set(selector) <= set(r["labels"])]
-        self.assertTrue(carriers)
-        self.assertEqual([], sorted({r["host"] for r in carriers} & voters),
-                         "a Store shard can land on a production voter")
-        hosts = [r["host"] for r in carriers]
-        self.assertEqual(len(hosts), len(set(hosts)), "two Store shard carriers share a host")
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", store_shard_job)
+        self.assertFalse([r["name"] for r in runners if "ci-fleet-plurx-store-v1" in r["labels"]])
+        self.assertIn("ci-fleet-plurx-store-v1",
+                      {profile["label"] for profile in fleet.get("ephemeral_jobs", [])})
 
     def test_root_job_containers_restore_persistent_workspace_ownership(self):
         # A CI Fleet job's VM is fresh, but its Cargo cache disk is not.

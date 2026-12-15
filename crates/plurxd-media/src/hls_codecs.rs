@@ -163,6 +163,12 @@ impl FrozenHlsCodecFacts {
         }
     }
 
+    /// The producer encodes the audio with the legacy AAC arguments: no typed
+    /// delivery, and the input has audio.
+    pub fn legacy_aac_encode(&self) -> bool {
+        matches!(self.audio, CodecAudioFact::LegacyAacEncode)
+    }
+
     pub fn with_retained_output(mut self, facts: Option<RetainedOutputFacts>) -> Self {
         self.retained_output = facts;
         self
