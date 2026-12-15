@@ -57,8 +57,12 @@ pub struct Execution<'a> {
 const RATE: i64 = 16_000;
 #[cfg(unix)]
 const MAX_PCM_BYTES: u64 = 4 * 1024 * 1024;
+// Retain both source and resampled clock records for a 40 s window plus
+// 2 s preroll. DTS at 48 kHz emits a frame every 512 samples and already
+// exceeds 1 MiB. Budget up to 96 kHz at that cadence: 42 s × 188 frames/s
+// × 2 filters × about 256 bytes per record fits in 4 MiB.
 #[cfg(unix)]
-const MAX_CHILD_LOG: usize = 1024 * 1024;
+const MAX_DECODE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// The whole private attempt stays reserved until TempDir has removed it.
 /// Catalog coverage is durable; only these disposable execution files evict.
@@ -1362,7 +1366,7 @@ async fn decode_window(
     let decoding = plurx_core::process::bounded::output_command_clean_env_selected_stderr(
         &mut decode,
         wall,
-        MAX_CHILD_LOG,
+        MAX_DECODE_OUTPUT_BYTES,
         plurx_core::process::ChildWork::background("progressive subtitle translation"),
         clock_frame_record,
     );
@@ -2475,6 +2479,17 @@ mod tests {
 
     #[tokio::test]
     async fn actual_multichannel_decoder_keeps_clock_frames_past_side_data_log_budget() {
+        decode_surround_window("eac3", "5.1", "640k").await;
+    }
+
+    #[tokio::test]
+    async fn full_dts_surround_window_retains_every_clock_frame() {
+        // 512 samples per frame at 48 kHz produce three times as many
+        // clock records as E-AC-3, even with all side data filtered out.
+        decode_surround_window("dca", "5.1(side)", "768k").await;
+    }
+
+    async fn decode_surround_window(codec: &str, layout: &str, bitrate: &str) {
         let root = tempfile::tempdir().expect("owned surround fixture");
         let root = root.path().canonicalize().expect("canonical fixture root");
         let source_path = root.join("surround.mkv");
@@ -2493,11 +2508,13 @@ mod tests {
                 "-ac",
                 "6",
                 "-channel_layout",
-                "5.1",
+                layout,
                 "-c:a",
-                "eac3",
+                codec,
+                "-strict",
+                "experimental",
                 "-b:a",
-                "640k",
+                bitrate,
                 "-threads",
                 "1",
                 "-f",
@@ -2506,7 +2523,7 @@ mod tests {
             .arg(&source_path);
         child_output(&mut generate, Duration::from_secs(20), 8192, false)
             .await
-            .expect("actual E-AC-3 fixture encoder");
+            .expect("actual surround fixture encoder");
         let source = plurx_core::fs_secure::open_read_nofollow(&source_path)
             .await
             .expect("held surround fixture")
