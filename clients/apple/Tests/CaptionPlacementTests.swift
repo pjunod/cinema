@@ -31,6 +31,27 @@ final class CaptionPlacementTests: XCTestCase {
         XCTAssertNotNil(text.animation(forKey: "caption-visibility"))
     }
 
+    func testOversizedCaptionRespectsPlaybackInfoUntilClosed() throws {
+        let surface = PlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 960, height: 240))
+        let item = AVPlayerItem(asset: AVMutableComposition())
+        let lines = Array(repeating: "Caption", count: 24).joined(separator: "\n")
+        let cue = CaptionCue(cueId: "tall", startMs: 0, endMs: 5000, text: lines)
+        surface.applyCaptionWindow(.init(revision: 1, baseMs: 0, offsetMs: 0, cues: [cue]), to: item)
+        let parent = try XCTUnwrap(surface.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.first)
+        let text = try XCTUnwrap(parent.sublayers?.first as? CATextLayer)
+
+        surface.applyCaptionClearance(0.25, items: [])
+        let visible = CaptionClearance.region(videoRect: surface.bounds, bounds: surface.bounds, clearance: 0.25)
+        surface.layoutCaptions(videoRect: visible)
+        XCTAssertFalse(text.frame.isEmpty)
+        XCTAssertTrue(visible.contains(text.frame))
+
+        surface.applyCaptionClearance(0, items: [])
+        surface.layoutCaptions(videoRect: surface.bounds)
+        XCTAssertGreaterThan(text.frame.maxX, visible.maxX)
+        XCTAssertTrue(surface.bounds.contains(text.frame))
+    }
+
     func testWrappedTextAndAccessibilityFontsMustFitAboveSafeEdge() {
         let node = CATextLayer()
         let safeArea = CGRect(x: 30, y: 0, width: 350, height: 360)
