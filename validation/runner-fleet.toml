@@ -56,7 +56,7 @@ version = 1
 # `lab3` runs production plurx as the cluster's non-voting learner, so it is
 # not listed: a learner holds no vote, and AGENTS.md sends bounded builds to a
 # learner rather than a voter. It also hosts the forge and the curator
-# service, the most loaded node, so it carries no CI runner (owner,
+# service, the most loaded node, so it carries no active Plurx CI runner (owner,
 # 2026-12-10).
 voter_hosts = ["lab6", "lab4", "media1"]
 
@@ -323,24 +323,17 @@ arch = "X64"
 # a merge slot. One daemon per 8 GiB guest; duplicate services are disabled.
 labels = ["lab", "incus", "ubuntu-24.04", "ci-coverage"]
 
-# The former lab3 guests remain retired. A dedicated host registration
-# is dedicated to effort metadata compilation with explicit 8 GiB/no-swap,
-# four-CPU child bounds. It cannot take Store/topology or general jobs.
+# The registration name predates the move to media1. The live registration
+# no longer advertises ci-effort-compile.
 [[runners]]
 name = "gha-lab3-effort-compile-01"
-host = "lab3"
+host = "media1"
 os = "Linux"
 arch = "X64"
-labels = ["lab", "baremetal", "ubuntu-26.04", "ci-effort-compile"]
+labels = ["lab", "baremetal", "ubuntu-26.04"]
 
-# lab3 is the plurx learner (see `voter_hosts`) and also hosts the forge and
-# the curator service, which makes it the fleet's most loaded node. On
-# 2026-12-10 the owner ruled that it should run the least CI/CD:
-# `gha-lab3-plurx-compile-01` (the 20 GiB `plurx-heavy.slice` compile carrier
-# added 2026-12-06) was drained after its running job and removed. Do not add
-# a CI runner to lab3. (The `gha-lab3-effort-compile-01` row above names lab3,
-# but its daemon unit was found on media1 on 2026-12-07, not on lab3; that row
-# needs its own correction.)
+# Keep Plurx CI off lab3. The owner paused gha-lab3-plurx-compile-01
+# on 2026-12-10 after its running job drained. The service remains installed.
 
 # The former lab6 general and lab4 guests are retired; recovery must not
 # recreate the obsolete FFmpeg capability. The diagnostic guest remains.
