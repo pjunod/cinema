@@ -79,6 +79,35 @@ pub(super) fn registration_rank(
     )?)
 }
 
+/// Every recorded owner with its registration rank. Reconstruction keeps only
+/// the owners active custody names, so a witness is read from the table.
+#[cfg(target_os = "linux")]
+pub(super) fn recorded_owners(
+    connection: &rusqlite::Connection,
+) -> Result<Vec<(i64, OwnerIdentity)>, CustodyError> {
+    let mut statement = connection.prepare(
+        "SELECT rowid,owner_id,node_id,cluster_id,os_boot_json,daemon_process_json,platform_domain_json FROM owners ORDER BY rowid",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut owners = Vec::new();
+    while let Some(row) = rows.next()? {
+        let owner = OwnerIdentity {
+            owner_id: codec::uuid_from_bytes(&row.get::<_, Vec<u8>>(1)?)?,
+            node_id: row.get(2)?,
+            cluster_id: row.get(3)?,
+            os_boot: codec::decode(&row.get::<_, String>(4)?)?,
+            daemon_process: codec::decode(&row.get::<_, String>(5)?)?,
+            platform_domain: codec::decode(&row.get::<_, String>(6)?)?,
+        };
+        transaction::validate_owner(&owner)?;
+        owners.try_reserve(1).map_err(|_| {
+            CustodyError::new(ErrorKind::Exhausted, "recorded owner bound unavailable")
+        })?;
+        owners.push((row.get(0)?, owner));
+    }
+    Ok(owners)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) struct Claim {
     pub(super) obligation: Uuid,

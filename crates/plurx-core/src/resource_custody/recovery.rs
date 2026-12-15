@@ -226,29 +226,31 @@ impl PositivePreviousNamespaceExtinction {
         current: &OwnerIdentity,
         old_owner_id: Uuid,
     ) -> bool {
-        let recorded = |expected: &OwnerIdentity| {
-            recovered
-                .owners
+        // Reconstruction lists only the owners active custody names; the
+        // witness is usually not one of them, so read the owner table itself.
+        let Ok(owners) = super::planning_exit::recorded_owners(connection) else {
+            return false;
+        };
+        let rank = |expected: &OwnerIdentity| {
+            owners
                 .iter()
-                .any(|owner| same_owner(owner, expected))
+                .find(|(_, owner)| same_owner(owner, expected))
+                .map(|(rank, _)| *rank)
         };
         let ranks = (
-            super::planning_exit::registration_rank(connection, self.old_owner.owner_id),
-            super::planning_exit::registration_rank(connection, self.witness.owner_id),
-            super::planning_exit::registration_rank(connection, self.current_owner.owner_id),
+            rank(&self.old_owner),
+            rank(&self.witness),
+            rank(&self.current_owner),
         );
         self.journal_id == recovered.journal_id
             && self.installation_id == recovered.installation_id
             && self.old_owner.owner_id == old_owner_id
             && self.old_owner.owner_id != current.owner_id
             && same_owner(&self.current_owner, current)
-            && recorded(&self.old_owner)
-            && recorded(&self.witness)
-            && recorded(&self.current_owner)
             && self.old_owner.node_id == current.node_id
             && self.old_owner.cluster_id == current.cluster_id
             && super::planning_exit::recycled_init_namespace(&self.old_owner, &self.witness)
-            && matches!(ranks, (Ok(old), Ok(witness), Ok(current))
+            && matches!(ranks, (Some(old), Some(witness), Some(current))
                 if old < witness && witness <= current)
     }
 }
@@ -272,10 +274,16 @@ pub(crate) fn prove_previous_namespace_extinction(
         )
     };
     let current = &options.owner;
-    let old = recovered
-        .owners
+    let owners = super::planning_exit::recorded_owners(connection)?;
+    let (old_rank, old) = owners
         .iter()
-        .find(|owner| owner.owner_id == old_owner_id)
+        .find(|(_, owner)| owner.owner_id == old_owner_id)
+        .map(|(rank, owner)| (*rank, owner))
+        .ok_or_else(unavailable)?;
+    let current_rank = owners
+        .iter()
+        .find(|(_, owner)| same_owner(owner, current))
+        .map(|(rank, _)| *rank)
         .ok_or_else(unavailable)?;
     if old.owner_id == current.owner_id
         || old.node_id != current.node_id
@@ -284,8 +292,6 @@ pub(crate) fn prove_previous_namespace_extinction(
         return Err(unavailable());
     }
     let _held_installation_lock = &options.daemon_lock;
-    let old_rank = super::planning_exit::registration_rank(connection, old.owner_id)?;
-    let current_rank = super::planning_exit::registration_rank(connection, current.owner_id)?;
     let current_is_live_init = || {
         std::process::id() == 1
             && current.daemon_process.pid == 1
@@ -293,11 +299,11 @@ pub(crate) fn prove_previous_namespace_extinction(
             && current.platform_domain.namespace == current_pid_namespace_token()
     };
     let mut witness: Option<(i64, &OwnerIdentity)> = None;
-    for candidate in &recovered.owners {
+    for (rank, candidate) in &owners {
+        let rank = *rank;
         if !super::planning_exit::recycled_init_namespace(old, candidate) {
             continue;
         }
-        let rank = super::planning_exit::registration_rank(connection, candidate.owner_id)?;
         if rank <= old_rank
             || rank > current_rank
             || (candidate.owner_id == current.owner_id
