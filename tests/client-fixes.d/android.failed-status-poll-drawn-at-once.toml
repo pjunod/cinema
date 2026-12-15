@@ -1,7 +1,0 @@
-[[fixes]]
-id = "android.failed-status-poll-drawn-at-once"
-commits = ["8b3ecfff675753bf486f32ef2dd3387963b7c9d0"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "serverStatus.failedRequest(polledSessionId)"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/ServerStatusSampleTest.kt"
-test_anchor = "fun aFailedPollDrawsTheLastSampleWithItsAgeAtOnce()"

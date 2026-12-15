@@ -1,7 +1,0 @@
-[[fixes]]
-id = "android.playback-info-tv-overview-return-20261213"
-commits = ["6919c0d0aa7f65a0f2902b4dcff384f1851757f6"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoPanel.kt"
-source_anchor = "val wanted = tvWantedSubPage(entry, entryLanded, keyPages)"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoTvFocusTest.kt"
-test_anchor = "fun aReturnToAPagedOverviewOpensOnTheRowsPage()"
