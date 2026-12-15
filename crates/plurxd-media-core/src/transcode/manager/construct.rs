@@ -1659,8 +1659,12 @@ impl TranscodeManager {
         let threads = budget
             .checked_sub(self.admissions.software_in_use())?
             .min(limit);
+        let max_hw_sessions = self.max_hw_sessions().await;
+        // An upgrade can pause background work while we wait for the heavy
+        // turn or admission inputs. Check again after the last await.
         // This work may never use the pool's lone-job oversized exception.
         if threads < 2
+            || self.admissions.background_paused()
             || self.admissions.live_is_waiting()
             || self
                 .offline_waiting
@@ -1670,7 +1674,7 @@ impl TranscodeManager {
         }
         self.admissions
             .try_admit_bundle(
-                self.max_hw_sessions().await,
+                max_hw_sessions,
                 budget,
                 &TranscodeResourceEstimate {
                     hardware_slot: false,

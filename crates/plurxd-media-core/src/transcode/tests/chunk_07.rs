@@ -755,6 +755,34 @@ async fn queued_finish_wins_the_heavy_turn_from_a_try_acquire_retaker() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn upgrade_pause_blocks_a_queued_finish_at_its_heavy_turn() {
+    use std::{future::Future, task::Poll};
+    use tokio_util::sync::CancellationToken;
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let (manager, _work, _cache) = cached_manager(&store);
+    let held = manager
+        .admit_fragment()
+        .await
+        .expect("existing background work");
+    let cancel = CancellationToken::new();
+    let mut finish = Box::pin(manager.admit_background_progressive_speech_queued(&cancel));
+    std::future::poll_fn(|cx| {
+        assert!(finish.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let pause = manager.pause_background_for_upgrade();
+    drop(held);
+    assert!(finish.await.is_none());
+    assert_eq!(manager.admissions.software_in_use(), 0);
+    assert!(!manager.background_worker_in_use());
+    drop(pause);
+    assert!(manager.admit_fragment().await.is_some());
+}
+
 #[tokio::test]
 async fn live_waiter_beats_a_queued_finish_at_its_heavy_turn() {
     use std::{future::Future, task::Poll};
