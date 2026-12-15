@@ -111,6 +111,11 @@ pub struct SplitAudio {
     pub default: bool,
     /// Proved by the init; written as `CHANNELS`.
     pub channels: Option<u16>,
+    /// An E-AC-3 JOC rendition's complexity index, proved by its init. It
+    /// replaces the channel count in `CHANNELS` as `"{n}/JOC"` (Apple HLS
+    /// Authoring Specification), so a player knows the rendition carries
+    /// Dolby Atmos objects.
+    pub joc_complexity: Option<u8>,
     /// RFC 6381 codec of the verified init.
     pub codec: String,
     /// Required under [`SplitBandwidth::PerRole`], absent under `Combined`.
@@ -461,8 +466,14 @@ impl SplitPresentation {
                 if track.default { "YES" } else { "NO" },
                 if autoselect { "YES" } else { "NO" },
             );
-            if let Some(channels) = track.channels {
-                let _ = write!(out, ",CHANNELS=\"{channels}\"");
+            match (track.joc_complexity, track.channels) {
+                (Some(complexity), _) => {
+                    let _ = write!(out, ",CHANNELS=\"{complexity}/JOC\"");
+                }
+                (None, Some(channels)) => {
+                    let _ = write!(out, ",CHANNELS=\"{channels}\"");
+                }
+                (None, None) => {}
             }
             let _ = writeln!(
                 out,
@@ -539,6 +550,7 @@ mod tests {
             language: Some(language.into()),
             default,
             channels: Some(2),
+            joc_complexity: None,
             codec: "mp4a.40.2".into(),
             budget: Some(SplitBudget {
                 peak_bps: 160_000,
@@ -753,6 +765,30 @@ video/{b}/index.m3u8\n",
             master.find("TYPE=SUBTITLES").expect("subs")
                 < master.find("#EXT-X-STREAM-INF").expect("variant")
         );
+    }
+
+    #[test]
+    fn split_master_signals_a_copied_joc_rendition_by_its_complexity_index() {
+        let mut p = presentation();
+        p.audio = vec![
+            SplitAudio {
+                channels: Some(6),
+                joc_complexity: Some(16),
+                codec: "ec-3".into(),
+                ..audio('c', 1, "eng", true)
+            },
+            SplitAudio {
+                channels: Some(6),
+                codec: "ec-3".into(),
+                ..audio('d', 2, "eng", false)
+            },
+        ];
+        let master = p.master_text().expect("master");
+        // Apple HLS Authoring Specification: Dolby Atmos in E-AC-3 names its
+        // JOC complexity index, not a bed channel count.
+        assert!(master.contains("CHANNELS=\"16/JOC\",STABLE-RENDITION-ID=\"a1\""));
+        assert!(master.contains("CHANNELS=\"6\",STABLE-RENDITION-ID=\"a2\""));
+        assert!(master.contains("CODECS=\"avc1.640028,ec-3\""));
     }
 
     #[test]

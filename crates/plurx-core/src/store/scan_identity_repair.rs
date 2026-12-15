@@ -304,8 +304,9 @@ pub fn plan_identity_repair(
                         "a physical show directory equals a library root",
                     ));
                 }
-                source_directories
-                    .insert(super::show_directory_identity(&directory.to_string_lossy()));
+                source_directories.insert(super::directory_family_identity(
+                    &directory.to_string_lossy(),
+                ));
                 let show_id = items
                     .get(&file.item_id)
                     .and_then(|episode| episode.parent_id)

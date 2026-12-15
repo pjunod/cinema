@@ -349,7 +349,10 @@ pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp
 pub struct DolbyAudioSampleEntryFacts {
     pub codec: &'static str,
     pub channels: u16,
-    pub joc: bool,
+    /// The E-AC-3 JOC (Dolby Atmos) complexity index from the `dec3`
+    /// extension, `None` for a channel-based stream. HLS signals it as
+    /// `CHANNELS="{n}/JOC"`.
+    pub joc_complexity: Option<u8>,
 }
 
 pub fn dolby_audio_sample_entry_facts(
@@ -373,7 +376,7 @@ pub fn dolby_audio_sample_entry_facts(
             Ok(DolbyAudioSampleEntryFacts {
                 codec: "ac-3",
                 channels: dolby_base_channels(mode >> 2),
-                joc: false,
+                joc_complexity: None,
             })
         }
         b"ec-3" => {
@@ -437,15 +440,19 @@ fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Err
         }
         rest
     };
-    let joc = match extension {
-        [] | [0] => false,
-        [1, _] => true,
+    // ETSI TS 102 366 F.6: flag_ec3_extension_type_a, then
+    // complexity_index_type_a, 1 to 16. A JOC stream always names its object
+    // count, and the value is written verbatim into the HLS master.
+    let joc_complexity = match extension {
+        [] | [0] => None,
+        [1, complexity @ 1..=16] => Some(*complexity),
+        [1, _] => return malformed("dec3 JOC complexity index is outside 1 to 16"),
         _ => return malformed("unsupported dec3 extension"),
     };
     Ok(DolbyAudioSampleEntryFacts {
         codec: "ec-3",
         channels,
-        joc,
+        joc_complexity,
     })
 }
 

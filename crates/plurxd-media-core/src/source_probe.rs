@@ -1113,21 +1113,25 @@ const PARK_STOP_GRACE: Duration = Duration::from_secs(5);
     clippy::too_many_arguments,
     reason = "owned scan retains both physical and durable controls plus source/tool identity validation"
 )]
-pub async fn run_source_admitted_probe<F, T, E, V, VF>(
-    transcode: &dyn crate::fragment_admission::FragmentWorker,
-    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
-    cancel: &CancellationToken,
-    shutdown: &CancellationToken,
-    progress: Option<&dyn AnalysisProgressSink>,
-    fence: &crate::background_jobs::JobFence,
+pub fn run_source_admitted_probe<'a, F, T, E, V, VF>(
+    transcode: &'a dyn crate::fragment_admission::FragmentWorker,
+    admission: &'a Arc<crate::fragment_admission::FragmentAdmission>,
+    cancel: &'a CancellationToken,
+    shutdown: &'a CancellationToken,
+    progress: Option<&'a dyn AnalysisProgressSink>,
+    fence: &'a crate::background_jobs::JobFence,
     validate_resume: V,
     work: F,
-) -> Result<T, E>
+) -> impl std::future::Future<Output = Result<T, E>> + 'a
 where
-    F: std::future::Future<Output = Result<T, E>>,
-    V: Fn() -> VF,
-    VF: std::future::Future<Output = bool>,
+    F: std::future::Future<Output = Result<T, E>> + 'a,
+    V: Fn() -> VF + 'a,
+    VF: std::future::Future<Output = bool> + 'a,
+    T: 'a,
+    E: 'a,
 {
+    // A plain fn, not an async one: an async wrapper would hold the work a
+    // second time beside the future it forwards to (rust-lang/rust#62958).
     run_source_admitted(
         transcode,
         admission,
@@ -1139,7 +1143,6 @@ where
         work,
         CapacityPolicy::Cancel,
     )
-    .await
 }
 
 /// [`run_source_admitted_probe`], except that foreground CPU demand parks the
@@ -1151,21 +1154,25 @@ where
     clippy::too_many_arguments,
     reason = "owned scan retains both physical and durable controls plus source/tool identity validation"
 )]
-pub(crate) async fn run_source_admitted_parkable<F, T, E, V, VF>(
-    transcode: &dyn crate::fragment_admission::FragmentWorker,
-    admission: &Arc<crate::fragment_admission::FragmentAdmission>,
-    cancel: &CancellationToken,
-    shutdown: &CancellationToken,
-    progress: Option<&dyn AnalysisProgressSink>,
-    fence: &crate::background_jobs::JobFence,
+pub(crate) fn run_source_admitted_parkable<'a, F, T, E, V, VF>(
+    transcode: &'a dyn crate::fragment_admission::FragmentWorker,
+    admission: &'a Arc<crate::fragment_admission::FragmentAdmission>,
+    cancel: &'a CancellationToken,
+    shutdown: &'a CancellationToken,
+    progress: Option<&'a dyn AnalysisProgressSink>,
+    fence: &'a crate::background_jobs::JobFence,
     validate_resume: V,
     work: F,
-) -> Result<T, E>
+) -> impl std::future::Future<Output = Result<T, E>> + 'a
 where
-    F: std::future::Future<Output = Result<T, E>>,
-    V: Fn() -> VF,
-    VF: std::future::Future<Output = bool>,
+    F: std::future::Future<Output = Result<T, E>> + 'a,
+    V: Fn() -> VF + 'a,
+    VF: std::future::Future<Output = bool> + 'a,
+    T: 'a,
+    E: 'a,
 {
+    // A plain fn, not an async one: an async wrapper would hold the work a
+    // second time beside the future it forwards to (rust-lang/rust#62958).
     run_source_admitted(
         transcode,
         admission,
@@ -1177,7 +1184,6 @@ where
         work,
         CapacityPolicy::Park,
     )
-    .await
 }
 
 #[expect(
@@ -1201,7 +1207,16 @@ where
     VF: std::future::Future<Output = bool>,
 {
     let source_budget = fence.source_budget();
-    let work = crate::background_jobs::budgeted(Arc::clone(&source_budget), work);
+    // Box the budgeted work before the adapters below. Each of them
+    // (cancellable, pausable, the work keeper, the select loop) takes its
+    // future by value, and an async fn keeps the moved argument beside the
+    // wrapped copy (rust-lang/rust#62958). Held inline, the work multiplied
+    // through this stack into a 939 KiB title future and a 1.3 MiB poll
+    // frame, which overflowed 2 MiB daemon workers.
+    let work = Box::pin(crate::background_jobs::budgeted(
+        Arc::clone(&source_budget),
+        work,
+    ));
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (fence, validate_resume, capacity);

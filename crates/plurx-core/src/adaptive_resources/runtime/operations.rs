@@ -1395,7 +1395,9 @@ impl NodeResourceRuntime {
 
     /// The actual owned launcher is reached only AFTER arm commit. A named root
     /// can be invoked once; ambiguous/cancelled invocation is never replayed.
-    /// LiveOnly roots remain unsupported for production restart qualification.
+    /// LiveOnly roots survive restart only as held custody, except the fixed
+    /// planning P/M graphs that `resource_custody::planning_exit` closes on a
+    /// proven PID namespace extinction.
     #[cfg(test)]
     pub(crate) async fn spawn_root(
         &self,

@@ -189,6 +189,145 @@ pub(crate) fn prove_previous_daemon_exit(
     })
 }
 
+/// Positive destruction of the PID namespace whose init was the old daemon,
+/// and therefore of every process that daemon's graphs could have left.
+/// It closes only graphs whose whole custody lived in that process graph.
+pub(crate) struct PositivePreviousNamespaceExtinction {
+    journal_id: Uuid,
+    installation_id: Uuid,
+    old_owner: OwnerIdentity,
+    witness: OwnerIdentity,
+    current_owner: OwnerIdentity,
+}
+
+fn same_owner(left: &OwnerIdentity, right: &OwnerIdentity) -> bool {
+    left.owner_id == right.owner_id
+        && left.node_id == right.node_id
+        && left.cluster_id == right.cluster_id
+        && left.os_boot == right.os_boot
+        && left.daemon_process == right.daemon_process
+        && left.platform_domain == right.platform_domain
+}
+
+impl PositivePreviousNamespaceExtinction {
+    pub(crate) fn owner_id(&self) -> Uuid {
+        self.old_owner.owner_id
+    }
+    pub(crate) fn witness_owner_id(&self) -> Uuid {
+        self.witness.owner_id
+    }
+    pub(crate) fn closing_owner_id(&self) -> Uuid {
+        self.current_owner.owner_id
+    }
+    pub(crate) fn matches(
+        &self,
+        connection: &Connection,
+        recovered: &RecoverySnapshot,
+        current: &OwnerIdentity,
+        old_owner_id: Uuid,
+    ) -> bool {
+        // Reconstruction lists only the owners active custody names; the
+        // witness is usually not one of them, so read the owner table itself.
+        let Ok(owners) = super::planning_exit::recorded_owners(connection) else {
+            return false;
+        };
+        let rank = |expected: &OwnerIdentity| {
+            owners
+                .iter()
+                .find(|(_, owner)| same_owner(owner, expected))
+                .map(|(rank, _)| *rank)
+        };
+        let ranks = (
+            rank(&self.old_owner),
+            rank(&self.witness),
+            rank(&self.current_owner),
+        );
+        self.journal_id == recovered.journal_id
+            && self.installation_id == recovered.installation_id
+            && self.old_owner.owner_id == old_owner_id
+            && self.old_owner.owner_id != current.owner_id
+            && same_owner(&self.current_owner, current)
+            && self.old_owner.node_id == current.node_id
+            && self.old_owner.cluster_id == current.cluster_id
+            && super::planning_exit::recycled_init_namespace(&self.old_owner, &self.witness)
+            && matches!(ranks, (Some(old), Some(witness), Some(current))
+                if old < witness && witness <= current)
+    }
+}
+
+/// Select a witness for the old owner's PID namespace destruction from the
+/// complete validated journal, under the held installation lock. A recorded
+/// later same-boot init with the same nsfs token is the evidence; the current
+/// owner may be that witness only when this process is now PID 1 of the
+/// namespace it recorded. Anything else, including a different token, a
+/// non-init owner or an earlier witness, leaves the old obligations held.
+pub(crate) fn prove_previous_namespace_extinction(
+    options: &OpenOptions,
+    connection: &Connection,
+    recovered: &RecoverySnapshot,
+    old_owner_id: Uuid,
+) -> Result<PositivePreviousNamespaceExtinction, CustodyError> {
+    let unavailable = || {
+        CustodyError::new(
+            ErrorKind::IdentityMismatch,
+            "previous daemon namespace extinction unproven",
+        )
+    };
+    let current = &options.owner;
+    let owners = super::planning_exit::recorded_owners(connection)?;
+    let (old_rank, old) = owners
+        .iter()
+        .find(|(_, owner)| owner.owner_id == old_owner_id)
+        .map(|(rank, owner)| (*rank, owner))
+        .ok_or_else(unavailable)?;
+    let current_rank = owners
+        .iter()
+        .find(|(_, owner)| same_owner(owner, current))
+        .map(|(rank, _)| *rank)
+        .ok_or_else(unavailable)?;
+    if old.owner_id == current.owner_id
+        || old.node_id != current.node_id
+        || old.cluster_id != current.cluster_id
+    {
+        return Err(unavailable());
+    }
+    let _held_installation_lock = &options.daemon_lock;
+    let current_is_live_init = || {
+        std::process::id() == 1
+            && current.daemon_process.pid == 1
+            && current.platform_domain.namespace.is_some()
+            && current.platform_domain.namespace == current_pid_namespace_token()
+    };
+    let mut witness: Option<(i64, &OwnerIdentity)> = None;
+    for (rank, candidate) in &owners {
+        let rank = *rank;
+        if !super::planning_exit::recycled_init_namespace(old, candidate) {
+            continue;
+        }
+        if rank <= old_rank
+            || rank > current_rank
+            || (candidate.owner_id == current.owner_id
+                && !(same_owner(candidate, current) && current_is_live_init()))
+            || witness.is_some_and(|(earliest, _)| earliest <= rank)
+        {
+            continue;
+        }
+        witness = Some((rank, candidate));
+    }
+    let (_, witness) = witness.ok_or_else(unavailable)?;
+    let proof = PositivePreviousNamespaceExtinction {
+        journal_id: recovered.journal_id,
+        installation_id: recovered.installation_id,
+        old_owner: old.clone(),
+        witness: witness.clone(),
+        current_owner: current.clone(),
+    };
+    if !proof.matches(connection, recovered, current, old_owner_id) {
+        return Err(unavailable());
+    }
+    Ok(proof)
+}
+
 /// A positive observation that one committed fixed software root cannot still
 /// own a process on this kernel/PID namespace. It closes no scratch object and
 /// grants no ledger credit; the full old R remains held until native cleanup.

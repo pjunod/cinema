@@ -821,8 +821,15 @@ async fn bounded_native_software_vod_retires_original_and_reuses_capacity() {
         "original domain removed before positive process close"
     );
     let before = fixture.runtime.accounting().unwrap();
-    assert_eq!(before.unknown_peak_producers, 1);
-    assert_eq!(before.unknown_task_peak_producers, 1);
+    // The contained producer takes its enforced ceilings only while node
+    // memory and task capacity are both known; otherwise it serializes as an
+    // unknown peak. Which applies depends on the host's observation.
+    use crate::process::observation::Metric;
+    let bounded = matches!(before.capacity.memory_bytes, Metric::Known(_))
+        && matches!(before.capacity.kernel_tasks, Metric::Known(_));
+    assert_eq!(before.unknown_peak_producers, usize::from(!bounded));
+    assert_eq!(before.unknown_task_peak_producers, usize::from(!bounded));
+    assert_eq!(before.active_bounded_producers, usize::from(bounded));
     let retained = fixture
         .owner
         .retire_output(deadline())
@@ -890,7 +897,12 @@ async fn bounded_native_software_preclone_refusal_settles_exact_original_arm() {
     let binding = preparation.state.lock().await.roles[0].binding;
     let held = runtime.accounting().unwrap();
     assert_eq!(held.unknown_held, 1);
-    assert_eq!(held.unknown_peak_producers, 1);
+    // As in the retirement fixture, the held producer's claim class follows
+    // the host's capacity observation.
+    use crate::process::observation::Metric;
+    let bounded = matches!(held.capacity.memory_bytes, Metric::Known(_))
+        && matches!(held.capacity.kernel_tasks, Metric::Known(_));
+    assert_eq!(held.unknown_peak_producers, usize::from(!bounded));
     assert_eq!(held.used.processes, 1);
     assert_eq!(
         native_children(&delegated),
