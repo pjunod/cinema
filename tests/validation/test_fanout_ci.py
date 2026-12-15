@@ -114,8 +114,28 @@ class FillTest(unittest.TestCase):
         def launch(market, slots):
             calls.append((market, slots))
             granted = min(slots, grants.get(market, 0))
-            return [(f"i-{market}-{n}", 1) for n in range(granted)], [] if granted else [("fleet", "refused")]
+            return [(f"i-{market}-{n}", 1) for n in range(granted)], [] if granted else [("fleet", "InsufficientInstanceCapacity: refused")]
         return launch, calls
+
+    def test_last_replacement_slot_limits_both_markets(self):
+        launch, calls = self.launcher({"on-demand": 8})
+        ci.fill(ci.topup_slots(8, 0, 15), 8, launch)
+        self.assertEqual(calls, [("spot", 1), ("on-demand", 1)])
+        self.assertEqual(ci.topup_slots(8, 0, 16), 0)
+        self.assertEqual(ci.topup_slots(8, 7, 8), 1)
+
+    def test_fleet_weights_cannot_round_up_the_last_vm(self):
+        for slots in range(1, 17):
+            types = ci.exact_types(driver.EXEC_TYPES.split(","), slots)
+            weights = {driver.slots_for(t) for t in types}
+            self.assertEqual(len(weights), 1)
+            self.assertEqual(slots % weights.pop(), 0)
+
+    def test_configuration_failure_does_not_buy_on_demand(self):
+        def refused(market, slots):
+            self.assertEqual(market, "spot")
+            return [], [("fleet", "UnauthorizedOperation: denied")]
+        self.assertEqual(len(ci.fill(8, 8, refused)), 1)
 
     def test_spot_takes_what_its_quota_allows_and_on_demand_the_rest(self):
         launch, calls = self.launcher({"spot": 8, "on-demand": 8})

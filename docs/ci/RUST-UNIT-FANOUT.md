@@ -447,7 +447,7 @@ The job:
    of about 100;
 2. launches spot executor VMs (`validation/fanout/executor.py` in the baked
    image named by the committed `validation/fanout/executor-image.json`) as one
-   EC2 Fleet across five zones and about 25 instance types, price-capacity
+   EC2 Fleet across five zones and all eligible families at one VM size that divides the requested slots, price-capacity
    optimized, one 4-vCPU slot per 700 tests up to `RUST_UNITS_FANOUT_SLOTS`
    (default 8). Slots the spot vCPU quota (`RUST_UNITS_FANOUT_VCPU`, default
    32) has no room for, or that spot has no capacity for, are launched on
@@ -455,7 +455,8 @@ The job:
    run takes, which is cheaper than the wait. Only when the on-demand vCPU
    quota is full as well, a quota the AWS overflow's heavy VMs also use, does
    the run wait for room. It replaces reclaimed VMs the same way while batches
-   wait;
+   wait. A run may launch at most twice its slot target including replacements.
+   Unexpected spot errors block fallback for that attempt;
 3. prints one report frame per finished batch in the format of §5a, built
    from the executors' results after checking each against the evidence
    digest its executor computed from nextest's JUnit report. No checkpoint

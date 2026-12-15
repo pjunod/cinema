@@ -146,6 +146,17 @@ def receipt(plan, outcomes):
             "job": rust_units.JOB_SHARD.format(index=1), "results": results}
 
 
+def topup_slots(want, live, launched):
+    return max(0, min(want - live, driver.REPLACE_FACTOR * want - launched))
+
+
+def exact_types(types, slots):
+    # A mixed-weight fleet can round up the last VM. Use one weight that
+    # divides the request, keeping every family and zone at that size.
+    weight = max(n for n in map(driver.slots_for, types) if slots % n == 0)
+    return [t for t in types if driver.slots_for(t) == weight]
+
+
 def fill(need, spot_room, launch):
     """Ask spot for the slots its quota has room for, then on demand for whatever spot did not grant.
 
@@ -163,6 +174,11 @@ def fill(need, spot_room, launch):
         more, errors = launch(market, slots)
         granted += sum(n for _, n in more)
         asked.append((market, slots, more, errors))
+        if market == "spot" and any(message.partition(":")[0] not in {
+                "InsufficientInstanceCapacity", "InsufficientCapacity", "MaxSpotInstanceCountExceeded",
+                "VcpuLimitExceeded", "UnfulfillableCapacity",
+                "capacity-not-available", "instance-limit-exceeded"} for _, message in errors):
+            break
     return asked
 
 
@@ -310,12 +326,13 @@ class Run:
             since = float("inf") if last_launch is None else self.clock() - last_launch
             if driver.wants_topup(live_slots, want, pending, launched, since):
                 last_launch = self.clock()
-                need = want - live_slots
+                need = topup_slots(want, live_slots, launched)
                 room = min(need, self.free_slots())
                 if room <= 0:
                     log("spot quota is in use by other runs")
                 launch = lambda market, slots: self.fanout.launch_fleet(  # noqa: E731
-                    self.args.run, version, slots, types, subnets, "price-capacity-optimized", market)
+                    self.args.run, version, slots, exact_types(types, slots), subnets,
+                    "price-capacity-optimized", market)
                 for market, asked, more, errors in fill(need, room, launch):
                     per_vm.update(more)
                     launched += sum(n for _, n in more)
