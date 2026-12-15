@@ -11,7 +11,7 @@ use plurx_core::store::binge::{
     BingeEpisode, BingeHolderRef, BingeMember, BingeMemberState, BingePlanEvent, BingePlanShow,
     InvitationAnswer, NewBingeInvitation, INVITATION_UNPLANNED_TTL_SECS,
 };
-use plurx_core::store::{BingeStore, JellyfinEntityKind, JellyfinIdentityStore};
+use plurx_core::store::{JellyfinEntityKind, JellyfinIdentityStore};
 
 const FROM: BingeEpisode = BingeEpisode {
     season: 1,
@@ -910,6 +910,7 @@ async fn skips_are_set_and_cleared_and_a_deleted_users_binge_rows_go_with_them()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
     use plurx_core::store::binge::BingeInvitationState;
+    use plurx_core::store::BingeStore;
     let _case = HIQLITE_CASE.lock().await;
     let cluster = ContractCluster::start().await;
     let store = open_contract_hiqlite_store(&cluster).await;
