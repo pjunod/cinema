@@ -136,14 +136,24 @@ SQL on SQLite (v162) and Hiqlite, versioned as one object set
 (`binge_schema`) like the watch signals:
 
 - `binge_plan_show` mirrors `plan_shows`, replaced whole in one transaction
-  from a successful read. Plans that left lose their members (those recorded
-  before the read), holder refs and holder sends, and their pending
-  invitations expire.
+  from a successful read. Plans that left lose their members and pending
+  invitations recorded before the read's first second (times are Unix
+  seconds), and their holder refs and holder sends.
+- `plan_shows` does not say who started a plan. The per-show `binge_status`
+  read does (`requested_by.user_id`, the requester's wire user id), and the
+  poller records it on the mirror row (`requested_by`), where it survives
+  later `plan_shows` refreshes.
 - `binge_member` is `requested` until Curator shows the person active, then
   `active`; only `active` is consent.
-- `binge_invitation` keeps who was invited. An accept joins the invitation's
-  plan, or the open plan for the show by its ids, and records a `requested`
-  member; an invitation with no plan expires after 7 days.
+- `binge_invitation` keeps who was invited. An invitation joins only the plan
+  it is bound to: one its inviter started. It is bound when made for such a
+  plan, or when the mirror shows an open plan for its show whose
+  `requested_by` is the inviter. If the show's open plan was started by
+  someone else, the inviter's start was absorbed, and the invitation
+  expires. An unbound accept changes nothing. An accept records a
+  `requested` member and queues the `binge_join` in the same transaction.
+  An invitation still unbound after 7 days expires. The invite route also
+  checks that the inviter may see the invitee and the show.
 - `binge_skip`, `binge_holder_ref` (precomputed HMACs) and
   `binge_holder_sent` complete the set. Deleting a user deletes every binge
   row that names them. An import copies members, invitations and skips; the

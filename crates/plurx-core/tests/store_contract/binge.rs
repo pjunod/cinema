@@ -1,8 +1,9 @@
 //! Binge plans (docs/features/PIPELINE-CONTRACT-BINGE.md, phase 2) on both
 //! backends: the plan-show mirror is replaced whole and ends what belonged to
 //! a plan that left; membership is `requested` until Curator shows the
-//! person active; invitations are accepted into an open plan, declined or
-//! expired; a plan event is sequenced with the person's watch events; and a
+//! person active; invitations are bound only to a plan their inviter
+//! started, accepted into it (with the join queued in the same commit),
+//! declined, absorbed or expired; a plan event is sequenced with the person's watch events; and a
 //! deleted user's rows go with them.
 use super::*;
 use plurx_core::domain::{ItemKind, MetadataPatch, NewItem};
@@ -10,7 +11,7 @@ use plurx_core::store::binge::{
     BingeEpisode, BingeHolderRef, BingeMember, BingeMemberState, BingePlanEvent, BingePlanShow,
     InvitationAnswer, NewBingeInvitation, INVITATION_UNPLANNED_TTL_SECS,
 };
-use plurx_core::store::BingeStore;
+use plurx_core::store::{BingeStore, JellyfinEntityKind, JellyfinIdentityStore};
 
 const FROM: BingeEpisode = BingeEpisode {
     season: 1,
@@ -22,7 +23,20 @@ fn plan(plan_id: i64, tmdb: Option<i64>, imdb: Option<&str>) -> BingePlanShow {
         plan_id,
         tmdb,
         imdb: imdb.map(str::to_owned),
+        requested_by: None,
     }
+}
+
+/// The user's wire id, the one Curator names as a plan's `requested_by`.
+async fn wire<S: JellyfinIdentityStore + ?Sized>(store: &S, user: i64) -> String {
+    store
+        .jellyfin_entity_ids(JellyfinEntityKind::User, &[user])
+        .await
+        .expect("user wire id")
+        .pop()
+        .expect("allocated")
+        .wire_id
+        .to_string()
 }
 
 /// A show with the given TMDB id (or none), with one season and one
@@ -104,9 +118,10 @@ async fn the_plan_show_mirror_is_replaced_whole_and_ends_what_left() {
             .expect("ada")
             .id;
         let b = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let (show_42, _) = show(store.as_ref(), "Mirror", Some(1_399)).await;
         let shows = vec![
             plan(41, Some(95_396), None),
-            plan(42, None, Some("tt0903747")),
+            plan(42, Some(1_399), Some("tt0903747")),
             // No id Curator could match by: skipped.
             plan(43, None, None),
             // A repeated plan keeps its first row.
@@ -116,9 +131,9 @@ async fn the_plan_show_mirror_is_replaced_whole_and_ends_what_left() {
             .replace_plan_shows(&shows, 100)
             .await
             .expect("replace");
-        let mirrored = vec![
+        let mut mirrored = vec![
             plan(41, Some(95_396), None),
-            plan(42, None, Some("tt0903747")),
+            plan(42, Some(1_399), Some("tt0903747")),
         ];
         assert_eq!(
             store.binge_plan_shows().await.expect("shows"),
@@ -133,6 +148,30 @@ async fn the_plan_show_mirror_is_replaced_whole_and_ends_what_left() {
             store.binge_plan_shows().await.expect("shows"),
             mirrored,
             "{backend}: replacing with the same list changes nothing"
+        );
+        // The requester comes from a `binge_status` read and survives a
+        // `plan_shows` refresh, which does not carry it.
+        let b_wire = wire(store.as_ref(), b).await;
+        assert!(store
+            .binge_plan_set_requester(42, &b_wire, 101)
+            .await
+            .expect("requester"));
+        assert!(
+            !store
+                .binge_plan_set_requester(43, &b_wire, 101)
+                .await
+                .expect("not open"),
+            "{backend}"
+        );
+        store
+            .replace_plan_shows(&shows, 102)
+            .await
+            .expect("refresh");
+        mirrored[1].requested_by = Some(b_wire);
+        assert_eq!(
+            store.binge_plan_shows().await.expect("shows"),
+            mirrored,
+            "{backend}"
         );
 
         assert!(store
@@ -185,7 +224,7 @@ async fn the_plan_show_mirror_is_replaced_whole_and_ends_what_left() {
         assert!(store
             .binge_invitation_create(&NewBingeInvitation {
                 id: "inv_42",
-                show_item: 1,
+                show_item: show_42,
                 show_tmdb: None,
                 show_imdb: Some("tt0903747"),
                 inviter: b,
@@ -224,11 +263,16 @@ async fn the_plan_show_mirror_is_replaced_whole_and_ends_what_left() {
             Some("h_41b".into())
         );
 
-        // A member recorded after the read began is left for the next read.
+        // A member recorded after the read began, or in its first second,
+        // is left for the next read.
         assert!(store
             .binge_member_activate(44, b, FROM, 300)
             .await
             .expect("b in 44"));
+        assert!(store
+            .binge_member_activate(45, b, FROM, 250)
+            .await
+            .expect("b in 45"));
         store
             .replace_plan_shows(&[plan(41, Some(95_396), None)], 250)
             .await
@@ -237,6 +281,11 @@ async fn the_plan_show_mirror_is_replaced_whole_and_ends_what_left() {
             store.binge_members(44).await.expect("44").len(),
             1,
             "{backend}"
+        );
+        assert_eq!(
+            store.binge_members(45).await.expect("45").len(),
+            1,
+            "{backend}: the same second is not before the read"
         );
     })
     .await;
@@ -304,7 +353,7 @@ async fn membership_is_requested_until_active_and_leaving_removes_it() {
 }
 
 #[tokio::test]
-async fn invitations_are_accepted_into_an_open_plan_declined_or_expired() {
+async fn invitations_join_only_the_plan_their_inviter_started() {
     for_each_backend(|store, backend| async move {
         let inviter = store
             .create_user("dee", "hash", false)
@@ -316,11 +365,23 @@ async fn invitations_are_accepted_into_an_open_plan_declined_or_expired() {
             .await
             .expect("eli")
             .id;
-        let (show_item, _) = show(store.as_ref(), "Open", Some(95_396)).await;
-        let invitation = |id: &'static str, tmdb: i64, plan_id: Option<i64>| NewBingeInvitation {
+        let other = store
+            .create_user("fox", "hash", false)
+            .await
+            .expect("fox")
+            .id;
+        let inviter_wire = wire(store.as_ref(), inviter).await;
+        let invitee_wire = wire(store.as_ref(), invitee).await;
+        let other_wire = wire(store.as_ref(), other).await;
+        store
+            .put_setting("monarr.watched_sync", "1")
+            .await
+            .expect("setting");
+        let (show_item, episode) = show(store.as_ref(), "Open", Some(95_396)).await;
+        let invitation = |id: &'static str, plan_id: Option<i64>| NewBingeInvitation {
             id,
             show_item,
-            show_tmdb: Some(tmdb),
+            show_tmdb: Some(95_396),
             show_imdb: None,
             inviter,
             invitee,
@@ -328,64 +389,120 @@ async fn invitations_are_accepted_into_an_open_plan_declined_or_expired() {
             created_at: 1_000,
         };
         assert!(store
-            .binge_invitation_create(&invitation("inv_1", 95_396, None))
+            .binge_invitation_create(&invitation("inv_1", None))
             .await
             .expect("create"));
         assert!(!store
-            .binge_invitation_create(&invitation("inv_1", 95_396, None))
+            .binge_invitation_create(&invitation("inv_1", None))
             .await
             .expect("again"));
         assert!(
             !store
                 .binge_invitation_create(&NewBingeInvitation {
                     invitee: inviter,
-                    ..invitation("inv_self", 95_396, None)
+                    ..invitation("inv_self", None)
                 })
                 .await
                 .expect("self"),
             "{backend}: nobody invites themselves"
         );
-        let pending = store
-            .binge_invitation_list_for(invitee)
-            .await
-            .expect("list");
-        assert_eq!(
-            pending.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
-            ["inv_1"]
-        );
-
-        // No open plan for the show yet: nothing changes.
-        assert_eq!(
-            store
-                .binge_invitation_accept("inv_1", invitee, FROM, 1_100)
+        assert!(
+            !store
+                .binge_invitation_create(&NewBingeInvitation {
+                    show_item: episode,
+                    ..invitation("inv_episode", None)
+                })
                 .await
-                .expect("early"),
-            InvitationAnswer::NoOpenPlan,
-            "{backend}"
+                .expect("episode"),
+            "{backend}: an invitation is for a show"
+        );
+        assert!(
+            !store
+                .binge_invitation_create(&invitation("inv_early", Some(41)))
+                .await
+                .expect("no plan"),
+            "{backend}: a named plan must be open"
         );
         assert_eq!(
             store
                 .binge_invitation_list_for(invitee)
                 .await
                 .expect("list")
-                .len(),
-            1
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            ["inv_1"]
         );
 
+        // No plan for the show yet, and then an open plan whose requester is
+        // not known: the invitation is bound to nothing, so an accept
+        // changes nothing and queues nothing.
+        assert_eq!(
+            store
+                .binge_invitation_accept("inv_1", invitee, FROM, 1_100, true)
+                .await
+                .expect("early"),
+            InvitationAnswer::NoOpenPlan,
+            "{backend}"
+        );
         store
             .replace_plan_shows(&[plan(41, Some(95_396), None)], 1_200)
             .await
             .expect("plan opens");
         assert_eq!(
             store
-                .binge_invitation_accept("inv_1", inviter, FROM, 1_300)
+                .binge_invitation_accept("inv_1", invitee, FROM, 1_250, true)
+                .await
+                .expect("unbound"),
+            InvitationAnswer::NoOpenPlan,
+            "{backend}: an open plan on the show is not the inviter's until a read says so"
+        );
+        assert!(store.binge_members(41).await.expect("members").is_empty());
+        assert!(
+            deliver_watch_signals(store.as_ref()).await.is_empty(),
+            "{backend}: a refused accept queues no join"
+        );
+
+        // A `binge_status` read names the inviter as the requester: bound.
+        assert!(store
+            .binge_plan_set_requester(41, &inviter_wire, 1_260)
+            .await
+            .expect("requester"));
+        assert_eq!(
+            store
+                .binge_invitation_list_for(invitee)
+                .await
+                .expect("list")[0]
+                .plan_id,
+            Some(41),
+            "{backend}"
+        );
+        assert!(store
+            .binge_invitation_create(&invitation("inv_bound", Some(41)))
+            .await
+            .expect("bound at creation"));
+        assert!(
+            !store
+                .binge_invitation_create(&NewBingeInvitation {
+                    inviter: invitee,
+                    invitee: other,
+                    ..invitation("inv_not_theirs", Some(41))
+                })
+                .await
+                .expect("not the requester"),
+            "{backend}: only the requester names their plan"
+        );
+
+        assert_eq!(
+            store
+                .binge_invitation_accept("inv_1", inviter, FROM, 1_300, true)
                 .await
                 .expect("wrong person"),
             InvitationAnswer::NotFound
         );
         assert_eq!(
             store
-                .binge_invitation_accept("inv_1", invitee, FROM, 1_300)
+                .binge_invitation_accept("inv_1", invitee, FROM, 1_300, true)
                 .await
                 .expect("accept"),
             InvitationAnswer::Done { plan_id: Some(41) },
@@ -402,46 +519,102 @@ async fn invitations_are_accepted_into_an_open_plan_declined_or_expired() {
             )],
             "{backend}: an accept is a request until Curator shows them active"
         );
+        let sent = deliver_watch_signals(store.as_ref()).await;
+        assert_eq!(sent.len(), 1, "{backend}: the join commits with the accept");
+        assert_eq!(sent[0]["event"], "binge_join");
+        assert_eq!(sent[0]["plan_id"], 41);
+        assert_eq!(sent[0]["invitation"], "inv_1");
+        assert_eq!(
+            sent[0]["from"],
+            serde_json::json!({"season": 1, "episode": 1})
+        );
+        assert_eq!(sent[0]["user_id"], invitee_wire);
+        assert_eq!(sent[0]["tmdb"], 95_396);
+        assert_eq!(sent[0]["at"], 1_300);
         assert_eq!(
             store
-                .binge_invitation_accept("inv_1", invitee, FROM, 1_400)
+                .binge_invitation_accept("inv_1", invitee, FROM, 1_400, true)
                 .await
                 .expect("repeat"),
             InvitationAnswer::NotPending
         );
-        assert!(store
-            .binge_invitation_list_for(invitee)
-            .await
-            .expect("list")
-            .is_empty());
+        assert!(deliver_watch_signals(store.as_ref()).await.is_empty());
 
-        assert!(store
-            .binge_invitation_create(&invitation("inv_2", 95_396, None))
-            .await
-            .expect("create"));
         assert_eq!(
             store
-                .binge_invitation_decline("inv_2", invitee)
+                .binge_invitation_decline("inv_bound", invitee)
                 .await
                 .expect("decline"),
-            InvitationAnswer::Done { plan_id: None }
+            InvitationAnswer::Done { plan_id: Some(41) }
         );
         assert_eq!(
             store
-                .binge_invitation_decline("inv_2", invitee)
+                .binge_invitation_decline("inv_bound", invitee)
                 .await
                 .expect("again"),
             InvitationAnswer::NotPending
         );
 
-        // A week with no plan for the show: expired. An invitation whose show
-        // has an open plan is waiting to be accepted, not expired.
+        // An absorbed start: the inviter's invitations for a show whose open
+        // plan someone else started expire, unless made after the read
+        // began, which the next read decides.
+        let (absorbed_show, _) = show(store.as_ref(), "Absorbed", Some(1_399)).await;
+        let absorbed = |id: &'static str, created_at: i64| NewBingeInvitation {
+            id,
+            show_item: absorbed_show,
+            show_tmdb: Some(1_399),
+            show_imdb: None,
+            inviter,
+            invitee,
+            plan_id: None,
+            created_at,
+        };
         assert!(store
-            .binge_invitation_create(&invitation("inv_3", 1_399, None))
+            .binge_invitation_create(&absorbed("inv_absorbed", 1_000))
             .await
             .expect("create"));
         assert!(store
-            .binge_invitation_create(&invitation("inv_4", 95_396, None))
+            .binge_invitation_create(&absorbed("inv_late", 2_000))
+            .await
+            .expect("create"));
+        store
+            .replace_plan_shows(
+                &[plan(41, Some(95_396), None), plan(51, Some(1_399), None)],
+                1_500,
+            )
+            .await
+            .expect("someone else's plan opens");
+        assert!(store
+            .binge_plan_set_requester(51, &other_wire, 1_500)
+            .await
+            .expect("requester"));
+        assert_eq!(
+            store
+                .binge_invitation_accept("inv_absorbed", invitee, FROM, 1_600, false)
+                .await
+                .expect("absorbed"),
+            InvitationAnswer::NotPending,
+            "{backend}: an absorbed start's invitation expired"
+        );
+        assert!(store.binge_members(51).await.expect("members").is_empty());
+        assert_eq!(
+            store
+                .binge_invitation_accept("inv_late", invitee, FROM, 1_600, false)
+                .await
+                .expect("late"),
+            InvitationAnswer::NoOpenPlan,
+            "{backend}: never bound to someone else's plan"
+        );
+
+        // A week bound to no plan: expired, even with someone else's plan
+        // open on the show.
+        let (unplanned_show, _) = show(store.as_ref(), "Unplanned", Some(77)).await;
+        assert!(store
+            .binge_invitation_create(&NewBingeInvitation {
+                show_item: unplanned_show,
+                show_tmdb: Some(77),
+                ..invitation("inv_unplanned", None)
+            })
             .await
             .expect("create"));
         let due = 1_000 + INVITATION_UNPLANNED_TTL_SECS;
@@ -463,15 +636,21 @@ async fn invitations_are_accepted_into_an_open_plan_declined_or_expired() {
                 .iter()
                 .map(|i| i.id.as_str())
                 .collect::<Vec<_>>(),
-            ["inv_4"]
+            ["inv_late"]
         );
         assert_eq!(
             store
-                .binge_invitation_accept("inv_3", invitee, FROM, due)
+                .binge_invitation_expire(2_000 + INVITATION_UNPLANNED_TTL_SECS)
                 .await
-                .expect("expired"),
-            InvitationAnswer::NotPending
+                .expect("expire"),
+            1,
+            "{backend}: another person's open plan does not keep it alive"
         );
+        assert!(store
+            .binge_invitation_list_for(invitee)
+            .await
+            .expect("list")
+            .is_empty());
     })
     .await;
 }
@@ -748,6 +927,11 @@ async fn import_copies_binge_choices_and_reset_clears_every_binge_table() {
             .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
             .await
             .expect("plan");
+        let requester = wire(&sqlite, user).await;
+        assert!(sqlite
+            .binge_plan_set_requester(41, &requester, 10)
+            .await
+            .expect("requester"));
         assert!(sqlite
             .binge_member_activate(41, user, FROM, 20)
             .await

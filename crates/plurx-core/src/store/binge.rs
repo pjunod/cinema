@@ -8,15 +8,24 @@
 //!   a successful read, so a show leaves the mirror only when Curator stopped
 //!   naming it. The same transaction ends what belonged to the plans that
 //!   left: their members, holder refs and holder sends go, and their pending
-//!   invitations expire.
+//!   invitations expire. `plan_shows` does not say who started a plan, so
+//!   `requested_by` (the requester's wire user id) comes from the per-show
+//!   `binge_status` read (`requested_by.user_id`) through
+//!   [`BingeStore::binge_plan_set_requester`], and survives later refreshes.
 //! - **`binge_member`** is Cinema's own record of consent. A row is
 //!   `requested` from the moment a person asks to join (or accepts an
 //!   invitation) until a per-user read shows them active in the plan, and
 //!   only an `active` row is consent: a pending request may never be
 //!   approved, so until then that person is "anyone else" (Fable D3).
 //! - **`binge_invitation`** keeps who was invited; Curator only learns a
-//!   count. An accept takes the plan from the invitation, or else from the
-//!   mirror by the show's ids, and records a `requested` member.
+//!   count. An invitation joins only the plan it is bound to. It is bound
+//!   when made for a plan the inviter started, or later, when the mirror
+//!   shows an open plan for its show whose `requested_by` is the inviter. When
+//!   the show's open plan was started by someone else, the inviter's start
+//!   was absorbed into that plan, and the invitation expires: the inviter
+//!   cannot invite people into another person's plan. An accept records a
+//!   `requested` member and, if asked, queues the `binge_join` in the same
+//!   transaction.
 //! - **`binge_skip`** is a member's *Skip this episode*.
 //! - **`binge_holder_ref`** holds each person's precomputed `holder_ref` per
 //!   open plan (an HMAC computed outside SQL), and **`binge_holder_sent`**
@@ -24,8 +33,17 @@
 //!   from state the poller recomputes, so an import does not copy them.
 //!
 //! Deleting a user deletes every row that names them: `users.id` can be
-//! reused. Times and ids are always parameters; nothing here calls a clock or
-//! a random generator in SQL, so every voter writes the same rows.
+//! reused. The trigger reads and writes only binge tables, which no other
+//! `AFTER DELETE ON users` trigger touches, so it does not depend on the
+//! order SQLite fires those triggers in. PR2 queues `binge_leave` for a
+//! member who is deleted from a `BEFORE DELETE ON users` trigger, or inside
+//! this trigger's own body, reading the wire id before
+//! `jellyfin_retire_user` retires it; it must not rely on firing order
+//! either.
+//!
+//! All times are Unix seconds. Times and ids are always parameters; nothing
+//! here calls a clock or a random generator in SQL, so every voter writes
+//! the same rows.
 //!
 //! **Plan events** go on the watched outbox through [`BingeStore::enqueue_plan_event`]:
 //! one `INSERT ... SELECT` with the phase-1 `seq` formula, then the trigger's
@@ -39,7 +57,7 @@
 //! trigger are one set with a version in `binge_schema`, installed by the
 //! shared rules of `object_set.rs`, like the watch signals.
 
-use super::sharing::Backend;
+use super::sharing::{Backend, Statement};
 use crate::error::StoreError;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -54,8 +72,8 @@ pub const INVITATION_UNPLANNED_TTL_SECS: i64 = 7 * 86_400;
 macro_rules! plan_show_table {
     () => {
         "CREATE TABLE IF NOT EXISTS binge_plan_show (\
-         plan_id INTEGER PRIMARY KEY, tmdb INTEGER, imdb TEXT, refreshed_at INTEGER NOT NULL, \
-         CHECK (tmdb IS NOT NULL OR imdb IS NOT NULL)) STRICT"
+         plan_id INTEGER PRIMARY KEY, tmdb INTEGER, imdb TEXT, requested_by TEXT, \
+         refreshed_at INTEGER NOT NULL, CHECK (tmdb IS NOT NULL OR imdb IS NOT NULL)) STRICT"
     };
 }
 macro_rules! member_table {
@@ -103,8 +121,9 @@ macro_rules! holder_sent_table {
     };
 }
 /// A deleted user's binge rows go with the user: the id can be reused, and
-/// the rows name someone who is no longer there. (Phase 2's trigger set v2
-/// queues `binge_leave` for a joined or requesting member before this runs.)
+/// the rows name someone who is no longer there. It touches only binge
+/// tables, so the firing order of the other user-delete triggers does not
+/// matter.
 macro_rules! user_delete_trigger {
     () => {
         "CREATE TRIGGER IF NOT EXISTS binge_user_delete AFTER DELETE ON users BEGIN\n\
@@ -273,12 +292,16 @@ pub struct BingeEpisode {
     pub episode: i64,
 }
 
-/// One row of Curator's `plan_shows`: an open plan and its show's ids.
+/// One row of Curator's `plan_shows`: an open plan and its show's ids, and
+/// its requester's wire user id once a `binge_status` read has named it
+/// (`plan_shows` itself does not carry it).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BingePlanShow {
     pub plan_id: i64,
     pub tmdb: Option<i64>,
     pub imdb: Option<String>,
+    #[serde(default)]
+    pub requested_by: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,7 +322,10 @@ pub struct BingeMember {
     pub state: BingeMemberState,
 }
 
-/// What an invitation write records. The id is made by the caller.
+/// What an invitation write records. The id is made by the caller. With a
+/// `plan_id`, the plan must be open, for the invitation's show, and started
+/// by the inviter; without one, the invitation is bound later (see the
+/// module docs).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NewBingeInvitation<'a> {
     pub id: &'a str,
@@ -340,7 +366,9 @@ pub enum InvitationAnswer {
     /// Accepted into this plan (the member row is `requested`), or declined
     /// (`plan_id` is the invitation's, if it had one).
     Done { plan_id: Option<i64> },
-    /// The show has no open plan yet: nothing changed, ask again later.
+    /// The invitation is not bound to an open plan (the inviter's plan has
+    /// not opened yet, or its show item is gone): nothing changed, ask again
+    /// later.
     NoOpenPlan,
     /// Already accepted, declined or expired.
     NotPending,
@@ -417,21 +445,37 @@ impl BingePlanEvent<'_> {
 }
 
 /// Replicated binge-plan state, on both backends through the shared
-/// [`Backend`].
+/// [`Backend`]. Every time (`at`, `now`, `refreshed_at`, `joined_at`,
+/// `created_at`) is Unix seconds.
 #[async_trait]
 pub trait BingeStore: Send + Sync {
     /// The open plans' shows, as last mirrored.
     async fn binge_plan_shows(&self) -> Result<Vec<BingePlanShow>, StoreError>;
     /// Replace the mirror with `shows` (from a successful `plan_shows` read
-    /// taken at `refreshed_at`), and end what belonged to plans that left:
-    /// their holder refs and holder sends, their members who joined no later
-    /// than the read, and their pending invitations (expired). A show
-    /// without ids is skipped; a repeated plan id keeps its first row.
+    /// begun at `refreshed_at`), and end what belonged to plans that left:
+    /// their holder refs and holder sends, their members who joined before
+    /// the read (`joined_at < refreshed_at`; a member who joined in the
+    /// read's own second is left for the next read), and their pending
+    /// invitations made before the read (expired). A show without ids is
+    /// skipped; a repeated plan id keeps its first row. A plan that stays
+    /// keeps its known `requested_by` unless `shows` names one. Then binds
+    /// and absorbs unbound invitations (see the module docs).
     async fn replace_plan_shows(
         &self,
         shows: &[BingePlanShow],
         refreshed_at: i64,
     ) -> Result<(), StoreError>;
+    /// Record an open plan's requester, from the per-show `binge_status`
+    /// read begun at `refreshed_at` (`requested_by.user_id`, the requester's
+    /// wire user id), then bind and absorb unbound invitations for its show:
+    /// one made by the requester is bound to the plan; one made by anyone
+    /// else before the read expires. `false` when the plan is not mirrored.
+    async fn binge_plan_set_requester(
+        &self,
+        plan_id: i64,
+        requested_by: &str,
+        refreshed_at: i64,
+    ) -> Result<bool, StoreError>;
 
     /// The plan's members, by user id.
     async fn binge_members(&self, plan_id: i64) -> Result<Vec<BingeMember>, StoreError>;
@@ -457,7 +501,10 @@ pub trait BingeStore: Send + Sync {
     async fn binge_member_leave(&self, plan_id: i64, user_id: i64) -> Result<bool, StoreError>;
 
     /// Record a pending invitation. `false` for a repeated id, a missing
-    /// user, or someone inviting themselves.
+    /// user, someone inviting themselves, a `show_item` that is not a show,
+    /// or a `plan_id` that is not an open plan for the show started by the
+    /// inviter. Whether the inviter may see the invitee and the show is
+    /// checked by the caller (PR4's invite route), not here.
     async fn binge_invitation_create(
         &self,
         invitation: &NewBingeInvitation<'_>,
@@ -467,22 +514,27 @@ pub trait BingeStore: Send + Sync {
         &self,
         invitee: i64,
     ) -> Result<Vec<BingeInvitation>, StoreError>;
-    /// Accept: the plan is the invitation's, or else the open plan for the
-    /// show by its ids; the person becomes a `requested` member from `from`.
+    /// Accept into the open plan the invitation is bound to (never another
+    /// plan on the show); the person becomes a `requested` member from
+    /// `from`. With `queue_join`, the person's `binge_join` (naming the plan
+    /// and the invitation) is queued in the same transaction, so the member
+    /// row and the outbox row commit together or not at all.
     async fn binge_invitation_accept(
         &self,
         id: &str,
         invitee: i64,
         from: BingeEpisode,
         at: i64,
+        queue_join: bool,
     ) -> Result<InvitationAnswer, StoreError>;
     async fn binge_invitation_decline(
         &self,
         id: &str,
         invitee: i64,
     ) -> Result<InvitationAnswer, StoreError>;
-    /// Expire pending invitations that have no plan to join a week after
-    /// they were made. Returns how many expired.
+    /// Expire pending invitations still bound to no plan a week after they
+    /// were made, whatever else is open on the show. Returns how many
+    /// expired.
     async fn binge_invitation_expire(&self, now: i64) -> Result<usize, StoreError>;
 
     /// A member's *Skip this episode* (membership is checked by the caller).
@@ -532,16 +584,88 @@ const INVITATION_JSON: &str = "json_object('id',id,'show_item',show_item,'show_t
      'show_imdb',show_imdb,'inviter',inviter,'invitee',invitee,'plan_id',plan_id,\
      'created_at',created_at,'state',state)";
 
-/// The plan an invitation's accept joins, for a row of `binge_invitation`:
-/// its own plan while that is open, or, with none, the open plan for its
-/// show by ids. `NULL` when there is none.
-const OPEN_PLAN: &str = "(SELECT p.plan_id FROM binge_plan_show p WHERE \
-     (binge_invitation.plan_id IS NOT NULL AND p.plan_id=binge_invitation.plan_id) OR \
-     (binge_invitation.plan_id IS NULL AND (p.tmdb=binge_invitation.show_tmdb OR p.imdb=binge_invitation.show_imdb)) \
-     ORDER BY p.plan_id LIMIT 1)";
+/// For a row of `binge_invitation`: the inviter's live wire user id, the id
+/// Curator knows them by and names as a plan's `requested_by`.
+const INVITER_WIRE: &str = "(SELECT j.wire_id FROM jellyfin_entity_ids j \
+     WHERE j.entity_kind='user' AND j.native_id=binge_invitation.inviter AND j.retired=0)";
+
+/// For a row `p` of `binge_plan_show` and a row of `binge_invitation`: the
+/// plan is for the invitation's show.
+const SAME_SHOW: &str = "(p.tmdb=binge_invitation.show_tmdb OR p.imdb=binge_invitation.show_imdb)";
+
+/// For a row of `binge_invitation`: its show item is still a show Curator
+/// can match.
+const SHOW_ITEM: &str = "EXISTS (SELECT 1 FROM items s WHERE s.id=binge_invitation.show_item \
+     AND s.kind='show' AND (s.tmdb_id IS NOT NULL OR s.imdb_id IS NOT NULL))";
+
+/// Bind each pending, unbound invitation to the open plan for its show that
+/// its inviter started; then expire one made before the read (`$1`) whose
+/// show's open plan was started by someone else (the inviter's start was
+/// absorbed). A plan whose requester is not known yet decides nothing.
+fn bind_and_absorb(refreshed_at: i64) -> Vec<Statement> {
+    vec![
+        (
+            format!(
+                "UPDATE binge_invitation SET plan_id=(SELECT p.plan_id FROM binge_plan_show p \
+                 WHERE {SAME_SHOW} AND p.requested_by={INVITER_WIRE} ORDER BY p.plan_id LIMIT 1) \
+                 WHERE state='pending' AND plan_id IS NULL AND EXISTS (SELECT 1 FROM binge_plan_show p \
+                 WHERE {SAME_SHOW} AND p.requested_by={INVITER_WIRE})"
+            ),
+            vec![],
+        ),
+        (
+            format!(
+                "UPDATE binge_invitation SET state='expired' \
+                 WHERE state='pending' AND plan_id IS NULL AND created_at<$1 \
+                 AND EXISTS (SELECT 1 FROM binge_plan_show p WHERE {SAME_SHOW} \
+                 AND p.requested_by IS NOT NULL AND p.requested_by IS NOT {INVITER_WIRE})"
+            ),
+            vec![refreshed_at.into()],
+        ),
+    ]
+}
+
+/// The outbox insert for a plan event. `source` is the `FROM ... WHERE ...`
+/// tail and must name the show item `s`, the user `u` and the user's live
+/// wire id `j` (left-joined). `$1` is the user id and `$2` the time, as the
+/// shared `seq` formula reads them; `body` is the event's own fields and
+/// `plan_ref` the plan it names.
+fn plan_event_insert(body: &str, plan_ref: &str, source: &str) -> String {
+    let next_seq = super::watch_signal::NEXT_SEQ_FOR_PARAMS;
+    format!(
+        "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,\
+         updated_at,claim_until,event,user_ref,show_ref,seq,plan_show,plan_ref,consent) \
+         SELECT json_patch(json_patch('{{}}',{body}),json_object('event',$4,'kind','show',\
+         'tmdb',s.tmdb_id,'imdb',s.imdb_id,'at',$2,'seq',{next_seq},'user',u.username,\
+         'user_id',j.wire_id,'issuer',(SELECT value FROM settings WHERE key='instance.id'))),\
+         0,'','pending',$2,$2,$2,0,$4,u.id,s.id,{next_seq},1,{plan_ref},'action' {source}"
+    )
+}
+
+/// The user's live wire id, for a user row `u`.
+const USER_WIRE_JOIN: &str = "LEFT JOIN jellyfin_entity_ids j \
+     ON j.entity_kind='user' AND j.native_id=u.id AND j.retired=0";
+
+/// The `seq` counter catch-up for the user `$1`, after a plan-event insert.
+fn counter_catch_up(user_id: i64) -> Statement {
+    (
+        super::watch_signal::COUNTER_CATCH_UP_FOR_PARAM.to_owned(),
+        vec![user_id.into()],
+    )
+}
 
 /// What every plan-end statement leaves alone: the plans now open.
 const GONE: &str = "plan_id NOT IN (SELECT plan_id FROM binge_plan_show)";
+
+/// Keep the first row of each plan with an id Curator could match by.
+fn first_rows(shows: &[BingePlanShow]) -> Vec<&BingePlanShow> {
+    let mut seen = std::collections::BTreeSet::new();
+    shows
+        .iter()
+        .filter(|show| show.tmdb.is_some() || show.imdb.is_some())
+        .filter(|show| seen.insert(show.plan_id))
+        .collect()
+}
 
 async fn answer<T: Backend + ?Sized>(
     store: &T,
@@ -572,8 +696,8 @@ async fn answer<T: Backend + ?Sized>(
 impl<T: Backend> BingeStore for T {
     async fn binge_plan_shows(&self) -> Result<Vec<BingePlanShow>, StoreError> {
         self.sharing_read(
-            "SELECT json_object('plan_id',plan_id,'tmdb',tmdb,'imdb',imdb) AS payload \
-             FROM binge_plan_show ORDER BY plan_id",
+            "SELECT json_object('plan_id',plan_id,'tmdb',tmdb,'imdb',imdb,\
+             'requested_by',requested_by) AS payload FROM binge_plan_show ORDER BY plan_id",
             vec![],
         )
         .await?
@@ -587,36 +711,68 @@ impl<T: Backend> BingeStore for T {
         shows: &[BingePlanShow],
         refreshed_at: i64,
     ) -> Result<(), StoreError> {
-        let shows = json(shows)?;
-        self.sharing_txn(vec![
-            ("DELETE FROM binge_plan_show".into(), vec![]),
+        let shows = json(&first_rows(shows))?;
+        let mut statements = vec![
             (
-                "INSERT INTO binge_plan_show(plan_id,tmdb,imdb,refreshed_at) \
+                "DELETE FROM binge_plan_show WHERE plan_id NOT IN \
+                 (SELECT json_extract(value,'$.plan_id') FROM json_each($1))"
+                    .into(),
+                vec![shows.clone().into()],
+            ),
+            // A plan that stays keeps the requester a `binge_status` read
+            // named, which `plan_shows` does not carry.
+            (
+                "INSERT INTO binge_plan_show(plan_id,tmdb,imdb,requested_by,refreshed_at) \
                  SELECT json_extract(value,'$.plan_id'),json_extract(value,'$.tmdb'),\
-                 json_extract(value,'$.imdb'),$2 FROM json_each($1) \
-                 WHERE json_extract(value,'$.tmdb') IS NOT NULL OR json_extract(value,'$.imdb') IS NOT NULL \
-                 ORDER BY key ON CONFLICT(plan_id) DO NOTHING"
+                 json_extract(value,'$.imdb'),json_extract(value,'$.requested_by'),$2 \
+                 FROM json_each($1) WHERE true ORDER BY key \
+                 ON CONFLICT(plan_id) DO UPDATE SET tmdb=excluded.tmdb,imdb=excluded.imdb,\
+                 requested_by=COALESCE(excluded.requested_by,binge_plan_show.requested_by),\
+                 refreshed_at=excluded.refreshed_at"
                     .into(),
                 vec![shows.into(), refreshed_at.into()],
             ),
             (format!("DELETE FROM binge_holder_ref WHERE {GONE}"), vec![]),
-            (format!("DELETE FROM binge_holder_sent WHERE {GONE}"), vec![]),
-            // A member recorded after the read began belongs to a plan the
-            // read could not have seen yet; the next refresh decides it.
             (
-                format!("DELETE FROM binge_member WHERE {GONE} AND joined_at<=$1"),
+                format!("DELETE FROM binge_holder_sent WHERE {GONE}"),
+                vec![],
+            ),
+            // A member or invitation recorded in or after the read's first
+            // second may belong to a plan the read could not have seen yet;
+            // the next refresh decides it.
+            (
+                format!("DELETE FROM binge_member WHERE {GONE} AND joined_at<$1"),
                 vec![refreshed_at.into()],
             ),
             (
                 format!(
                     "UPDATE binge_invitation SET state='expired' \
-                     WHERE state='pending' AND plan_id IS NOT NULL AND {GONE}"
+                     WHERE state='pending' AND plan_id IS NOT NULL AND {GONE} AND created_at<$1"
                 ),
-                vec![],
+                vec![refreshed_at.into()],
             ),
-        ])
-        .await?;
+        ];
+        statements.extend(bind_and_absorb(refreshed_at));
+        self.sharing_txn(statements).await?;
         Ok(())
+    }
+
+    async fn binge_plan_set_requester(
+        &self,
+        plan_id: i64,
+        requested_by: &str,
+        refreshed_at: i64,
+    ) -> Result<bool, StoreError> {
+        if requested_by.is_empty() || requested_by.len() > 64 {
+            return Err(invalid());
+        }
+        let mut statements = vec![(
+            "UPDATE binge_plan_show SET requested_by=$2 WHERE plan_id=$1".into(),
+            vec![plan_id.into(), requested_by.to_owned().into()],
+        )];
+        statements.extend(bind_and_absorb(refreshed_at));
+        let counts = self.sharing_txn(statements).await?;
+        Ok(counts.first() == Some(&1))
     }
 
     async fn binge_members(&self, plan_id: i64) -> Result<Vec<BingeMember>, StoreError> {
@@ -713,6 +869,12 @@ impl<T: Backend> BingeStore for T {
                  AND (json_extract($1,'$.show_tmdb') IS NOT NULL OR json_extract($1,'$.show_imdb') IS NOT NULL) \
                  AND (SELECT count(*) FROM users WHERE id IN \
                       (json_extract($1,'$.inviter'),json_extract($1,'$.invitee')))=2 \
+                 AND EXISTS (SELECT 1 FROM items s WHERE s.id=json_extract($1,'$.show_item') AND s.kind='show') \
+                 AND (json_extract($1,'$.plan_id') IS NULL OR EXISTS (SELECT 1 FROM binge_plan_show p \
+                      JOIN jellyfin_entity_ids j ON j.wire_id=p.requested_by AND j.entity_kind='user' \
+                      AND j.native_id=json_extract($1,'$.inviter') AND j.retired=0 \
+                      WHERE p.plan_id=json_extract($1,'$.plan_id') \
+                      AND (p.tmdb=json_extract($1,'$.show_tmdb') OR p.imdb=json_extract($1,'$.show_imdb')))) \
                  ON CONFLICT(id) DO NOTHING"
                     .into(),
                 vec![json(invitation)?.into()],
@@ -744,36 +906,60 @@ impl<T: Backend> BingeStore for T {
         invitee: i64,
         from: BingeEpisode,
         at: i64,
+        queue_join: bool,
     ) -> Result<InvitationAnswer, StoreError> {
-        // Both statements test the invitation while it is still pending, so
-        // the member is recorded exactly when the accept takes effect.
-        let counts = self
-            .sharing_txn(vec![
-                (
-                    format!(
-                        "INSERT INTO binge_member(plan_id,user_id,from_season,from_episode,joined_at,state) \
-                         SELECT {OPEN_PLAN},invitee,$3,$4,$5,'requested' FROM binge_invitation \
-                         WHERE id=$1 AND invitee=$2 AND state='pending' AND {OPEN_PLAN} IS NOT NULL \
-                         ON CONFLICT(plan_id,user_id) DO NOTHING"
+        // Every statement tests the invitation while it is still pending and
+        // bound to an open plan, so the member, the join event and the
+        // accept take effect together or not at all.
+        let accepting = format!(
+            "binge_invitation.id=$1 AND binge_invitation.invitee=$2 \
+             AND binge_invitation.state='pending' \
+             AND binge_invitation.plan_id IN (SELECT plan_id FROM binge_plan_show) AND {SHOW_ITEM}"
+        );
+        let mut statements = vec![(
+            format!(
+                "INSERT INTO binge_member(plan_id,user_id,from_season,from_episode,joined_at,state) \
+                 SELECT plan_id,invitee,$3,$4,$5,'requested' FROM binge_invitation WHERE {accepting} \
+                 ON CONFLICT(plan_id,user_id) DO NOTHING"
+            ),
+            vec![
+                id.to_owned().into(),
+                invitee.into(),
+                from.season.into(),
+                from.episode.into(),
+                at.into(),
+            ],
+        )];
+        if queue_join {
+            let body = serde_json::json!({"from": from, "invitation": id}).to_string();
+            // `$1`/`$2` are the user and time the `seq` formula reads; the
+            // invitation's own `$1`/`$2` become `$5`/`$1` here.
+            let accepting = accepting.replace("$1", "$5").replace("$2", "$1");
+            statements.push((
+                plan_event_insert(
+                    "json_patch(json($3),json_object('plan_id',binge_invitation.plan_id))",
+                    "binge_invitation.plan_id",
+                    &format!(
+                        "FROM binge_invitation JOIN items s ON s.id=binge_invitation.show_item \
+                         JOIN users u ON u.id=binge_invitation.invitee {USER_WIRE_JOIN} WHERE {accepting}"
                     ),
-                    vec![
-                        id.to_owned().into(),
-                        invitee.into(),
-                        from.season.into(),
-                        from.episode.into(),
-                        at.into(),
-                    ],
                 ),
-                (
-                    format!(
-                        "UPDATE binge_invitation SET plan_id={OPEN_PLAN},state='accepted' \
-                         WHERE id=$1 AND invitee=$2 AND state='pending' AND {OPEN_PLAN} IS NOT NULL"
-                    ),
-                    vec![id.to_owned().into(), invitee.into()],
-                ),
-            ])
-            .await?;
-        answer(self, id, invitee, counts.get(1) == Some(&1)).await
+                vec![
+                    invitee.into(),
+                    at.into(),
+                    body.into(),
+                    "binge_join".to_owned().into(),
+                    id.to_owned().into(),
+                ],
+            ));
+            statements.push(counter_catch_up(invitee));
+        }
+        statements.push((
+            format!("UPDATE binge_invitation SET state='accepted' WHERE {accepting}"),
+            vec![id.to_owned().into(), invitee.into()],
+        ));
+        let counts = self.sharing_txn(statements).await?;
+        answer(self, id, invitee, counts.last() == Some(&1)).await
     }
 
     async fn binge_invitation_decline(
@@ -796,9 +982,7 @@ impl<T: Backend> BingeStore for T {
         let counts = self
             .sharing_txn(vec![(
                 "UPDATE binge_invitation SET state='expired' \
-                 WHERE state='pending' AND plan_id IS NULL AND created_at<=$1 \
-                 AND NOT EXISTS (SELECT 1 FROM binge_plan_show p \
-                      WHERE p.tmdb=binge_invitation.show_tmdb OR p.imdb=binge_invitation.show_imdb)"
+                 WHERE state='pending' AND plan_id IS NULL AND created_at<=$1"
                     .into(),
                 vec![(now - INVITATION_UNPLANNED_TTL_SECS).into()],
             )])
@@ -877,20 +1061,16 @@ impl<T: Backend> BingeStore for T {
         event: &BingePlanEvent<'_>,
         at: i64,
     ) -> Result<bool, StoreError> {
-        let next_seq = super::watch_signal::NEXT_SEQ_FOR_PARAMS;
         let counts = self
             .sharing_txn(vec![
                 (
-                    format!(
-                        "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,\
-                         updated_at,claim_until,event,user_ref,show_ref,seq,plan_show,plan_ref,consent) \
-                         SELECT json_patch(json_patch('{{}}',json($3)),json_object('event',$4,'kind','show',\
-                         'tmdb',s.tmdb_id,'imdb',s.imdb_id,'at',$2,'seq',{next_seq},'user',u.username,\
-                         'user_id',j.wire_id,'issuer',(SELECT value FROM settings WHERE key='instance.id'))),\
-                         0,'','pending',$2,$2,$2,0,$4,u.id,s.id,{next_seq},1,json_extract($3,'$.plan_id'),'action' \
-                         FROM items s JOIN users u ON u.id=$1 \
-                         LEFT JOIN jellyfin_entity_ids j ON j.entity_kind='user' AND j.native_id=u.id AND j.retired=0 \
-                         WHERE s.id=$5 AND s.kind='show' AND (s.tmdb_id IS NOT NULL OR s.imdb_id IS NOT NULL)"
+                    plan_event_insert(
+                        "json($3)",
+                        "json_extract($3,'$.plan_id')",
+                        &format!(
+                            "FROM items s JOIN users u ON u.id=$1 {USER_WIRE_JOIN} \
+                             WHERE s.id=$5 AND s.kind='show' AND (s.tmdb_id IS NOT NULL OR s.imdb_id IS NOT NULL)"
+                        ),
                     ),
                     vec![
                         user_id.into(),
@@ -900,10 +1080,7 @@ impl<T: Backend> BingeStore for T {
                         show_id.into(),
                     ],
                 ),
-                (
-                    super::watch_signal::COUNTER_CATCH_UP_FOR_PARAM.to_owned(),
-                    vec![user_id.into()],
-                ),
+                counter_catch_up(user_id),
             ])
             .await?;
         Ok(counts.first() == Some(&1))
@@ -923,6 +1100,20 @@ mod tests {
             crate::store::replicated::ReplicatedSql::new(sql).expect("replayable on every voter");
             assert!(!sql.contains('$') && !sql.contains('?'), "{sql}");
         }
+    }
+
+    /// The runtime statements built here replay on every voter too.
+    #[test]
+    fn built_binge_statements_have_no_leader_only_values() {
+        for (sql, _) in super::bind_and_absorb(1) {
+            crate::store::replicated::ReplicatedSql::new(&sql).expect("bind and absorb");
+        }
+        let insert = super::plan_event_insert(
+            "json($3)",
+            "json_extract($3,'$.plan_id')",
+            "FROM items s JOIN users u ON u.id=$1 LEFT JOIN jellyfin_entity_ids j ON 0 WHERE s.id=$5",
+        );
+        crate::store::replicated::ReplicatedSql::new(&insert).expect("plan event insert");
     }
 
     #[test]
