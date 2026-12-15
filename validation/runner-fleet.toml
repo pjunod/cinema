@@ -66,11 +66,12 @@ voter_hosts = ["lab6", "lab4", "media1"]
 # remove, so "one slot per host" is what makes the Store shard count a
 # statement about machines rather than about runner services.
 #
-# The Store shards themselves now run the once-built binary on the bounded
-# nonvoter compile pool, which has one runner per host and none on a voter;
-# `make operations-check` rejects a shard selector that a voter, or two
-# runners on one host, could answer. `ci-nonvoter-store` keeps the build and
-# schema lineage. The
+# The Store shards themselves now run the once-built binary in one-job CI
+# Fleet Firecracker VMs (`ci-fleet-plurx-store-v1`, an `ephemeral_jobs` label
+# below that no persistent runner carries). Their voter isolation is the CI
+# Fleet policy's `hosts` list, which names nonvoter Firecracker workers only;
+# this repository checks that the label stays ephemeral and unrostered.
+# `ci-nonvoter-store` keeps the build and schema lineage. The
 # legacy `ci-store` rows below record the previously advertised labels on
 # `lab1`, `lab5` and `lab2`. Store workflows now request `ci-nonvoter-store`;
 # legacy labels grant no eligibility for that alias. Record its two physical
@@ -107,6 +108,16 @@ trust = "same_repository"
 workflow = ".forgejo/workflows/uncapped-lane.yml"
 job = "uncapped"
 label = "ci-fleet-plurx-uncapped-v1"
+trust = "same_repository"
+
+# The replicated Store shards, each in a fresh one-job CI Fleet Firecracker
+# VM. Trusted as the persistent runners trust this repository's own pull
+# requests (never a fork); CI Fleet places them only on the non-voter slots
+# its Store policy lists in `hosts`.
+[[ephemeral_jobs]]
+workflow = ".forgejo/workflows/store-shards.yml"
+job = "shard"
+label = "ci-fleet-plurx-store-v1"
 trust = "same_repository"
 
 # A targeted WAL workflow on main. CI Fleet checks reviewed workflow content
