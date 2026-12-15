@@ -146,20 +146,7 @@ pub(in crate::adaptive_resources::runtime) fn original_software_fixture_selected
     OwnedPreparation,
     Uuid,
 ) {
-    // Match the ordinary finite child's explicit loader planning. The selected
-    // child clears its environment; the probe's inherited loader path alone
-    // cannot make this fixed executable runnable.
-    let loader_env = std::env::var_os("LD_LIBRARY_PATH")
-        .map(|value| {
-            let text = value.to_str().expect("fixture loader path is valid UTF-8");
-            assert!(
-                text.len() <= 4096 && !text.contains('\0'),
-                "fixture loader path exceeds the production planning bound"
-            );
-            (std::ffi::OsString::from("LD_LIBRARY_PATH"), value)
-        })
-        .into_iter()
-        .collect();
+    let loader_env = native_fixture_loader_env();
     let (runtime, owner) = original_owner_with_producer(
         root,
         false,
@@ -173,6 +160,30 @@ pub(in crate::adaptive_resources::runtime) fn original_software_fixture_selected
     let preparation = owner.preparation.clone();
     let member = owner.scratch_member;
     (runtime, owner, preparation, member)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(in crate::adaptive_resources::runtime) fn fixture_preparation(
+    owner: &SoftwareVodOwner,
+) -> OwnedPreparation {
+    owner.preparation.clone()
+}
+
+fn native_fixture_loader_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    // Match the ordinary finite child's explicit loader planning. The selected
+    // child clears its environment; the probe's inherited loader path alone
+    // cannot make this fixed executable runnable.
+    std::env::var_os("LD_LIBRARY_PATH")
+        .map(|value| {
+            let text = value.to_str().expect("fixture loader path is valid UTF-8");
+            assert!(
+                text.len() <= 4096 && !text.contains('\0'),
+                "fixture loader path exceeds the production planning bound"
+            );
+            (std::ffi::OsString::from("LD_LIBRARY_PATH"), value)
+        })
+        .into_iter()
+        .collect()
 }
 
 fn original_owner_with_cutoff(
@@ -238,6 +249,53 @@ fn original_request_with_producer(
             .args(["-t", "1", "-an", "-c:v", "copy"])
             .arg(&source),
     );
+    let mut options = super::super::tests::options(
+        root,
+        super::super::daemon_owner(
+            "finite-cleanup-node".into(),
+            "finite-cleanup-cluster".into(),
+        ),
+        InstallationContext::FirstInstallation,
+    );
+    let renditions = root.join("renditions");
+    std::fs::create_dir(&renditions).expect("actual configured output root");
+    options.queue_capacity = 4;
+    let mut runtime = NodeResourceRuntime::open_with_rendition_root(options, renditions)
+        .expect("original runtime");
+    if let Some(native_root) = native_root {
+        runtime
+            .configure_finite_native_root(Some(native_root.to_owned()), None)
+            .expect("default native root configuration");
+    }
+    let runtime = Arc::new(runtime);
+    let request = fixture_request(
+        &runtime,
+        root,
+        source,
+        (producer, loader_env, native_root.is_some()),
+        generation_epoch,
+        reject_prepare,
+        continuous_entry_deadline,
+    );
+    runtime
+        .update_capacity(1, request.demand.resources)
+        .expect("known fixture capacity");
+    (runtime, request)
+}
+
+fn fixture_request(
+    runtime: &NodeResourceRuntime,
+    root: &Path,
+    source: PathBuf,
+    (producer, loader_env, native): (
+        SoftwareAvcPumpPlan,
+        Vec<(std::ffi::OsString, std::ffi::OsString)>,
+        bool,
+    ),
+    generation_epoch: u64,
+    reject_prepare: bool,
+    continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
+) -> SoftwareVodRequest {
     let source = std::fs::canonicalize(source).expect("actual source path");
     let metadata = std::fs::metadata(&source).expect("actual source metadata");
     let identity = crate::source_identity::SourceIdentity::from_metadata(&metadata);
@@ -257,6 +315,7 @@ fn original_request_with_producer(
         serde_json::from_slice(&probe_bytes).expect("actual probe JSON");
     let probe = crate::scan::probe::parse_probe_json(&document);
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         id: 1,
         item_id: 1,
         path: source.clone(),
@@ -337,7 +396,7 @@ fn original_request_with_producer(
     let execution = TranscodeExecution::from_options(&file, &options, Pacing::unpaced(), ".")
         .expect("actual execution");
     let grid = VodFrameGrid::new(24, 1).expect("original pump grid");
-    let engine_objects = if native_root.is_some() {
+    let engine_objects = if native {
         let executable = &executable_path;
         let report = crate::testfixtures::run(std::process::Command::new("ldd").arg(executable));
         let report = std::str::from_utf8(&report).expect("actual loader dependency output");
@@ -385,25 +444,6 @@ fn original_request_with_producer(
         root.to_owned(),
     )
     .expect("fixed software command");
-    let mut options = super::super::tests::options(
-        root,
-        super::super::daemon_owner(
-            "finite-cleanup-node".into(),
-            "finite-cleanup-cluster".into(),
-        ),
-        InstallationContext::FirstInstallation,
-    );
-    let renditions = root.join("renditions");
-    std::fs::create_dir(&renditions).expect("actual configured output root");
-    options.queue_capacity = 4;
-    let mut runtime = NodeResourceRuntime::open_with_rendition_root(options, renditions)
-        .expect("original runtime");
-    if let Some(native_root) = native_root {
-        runtime
-            .configure_finite_native_root(Some(native_root.to_owned()), None)
-            .expect("default native root configuration");
-    }
-    let runtime = Arc::new(runtime);
     let mut vector = ResourceVector {
         cpu_ns_per_second: 1_000_000_000,
         peak_memory_bytes: 256 * 1024 * 1024,
@@ -413,7 +453,7 @@ fn original_request_with_producer(
         tuner_slots: 0,
         scratch_bytes: 64 * 1024 * 1024,
     };
-    let native_plan = if native_root.is_some() {
+    let native_plan = if native {
         let before = runtime.accounting().expect("ledger before pure projection");
         let fd_count = || {
             std::fs::read_dir("/proc/self/fd")
@@ -444,61 +484,87 @@ fn original_request_with_producer(
     } else {
         None
     };
-    runtime
-        .update_capacity(1, Metric::Known(vector))
-        .expect("known fixture capacity");
     // The original public constructor queues these immutable bounds. The
     // actual journal validator rejects zero file objects; no fixture returns
     // an injected error or replaces the original accepted command/result.
-    (
-        runtime,
-        SoftwareVodRequest {
-            native_plan,
-            rebound: None,
-            rendition_id: "original-finite".into(),
-            generation_epoch,
-            recipe_source_binding: "actual-original-source".into(),
-            command,
-            producer,
-            sources: vec![FiniteSourceRequest {
-                path: source,
-                media_file_id: "1".into(),
-                object_version: identity.render_s1(),
-                scanner_size: file.size,
-                scanner_mtime: file.mtime,
-            }],
-            segment_count: 1,
-            encoded_process_marker: true,
-            demand: WorkloadDemand {
-                resources: Metric::Known(vector),
-                limit_epoch: 1,
-                trial: false,
-            },
-            application_owner_bytes: 0,
-            #[cfg(target_os = "linux")]
-            placement_observation: None,
-            output: FiniteOutputLimits {
-                response_memory_bytes: 1024 * 1024,
-                retained_metadata_bytes: 1024 * 1024,
-                client_state_bytes: 1024 * 1024,
-                resident_file_objects: if reject_prepare { 0 } else { 4 },
-                resident_logical_bytes: 4 * 1024 * 1024,
-                reserved_storage_bytes: 64 * 1024 * 1024,
-                one_file_logical_bytes: 1024 * 1024,
-                one_io_payload_bytes: 1024 * 1024,
-                live_handles: 8,
-                reader_leases: 4,
-                // Bootstrap, maximum payload, and bounded sync/publication workspace.
-                resident_memory_bytes: 3 * 1024 * 1024,
-                allocation_unit_bytes: 4096,
-                per_object_reserve_bytes: 4096,
-                child_directory_reserve_bytes: 4096,
-                parent_entry_reserve_bytes: 4096,
-                bootstrap_memory_bytes: 1024 * 1024,
-            },
-            continuous_entry_deadline,
+    SoftwareVodRequest {
+        native_plan,
+        rebound: None,
+        rendition_id: "original-finite".into(),
+        generation_epoch,
+        recipe_source_binding: "actual-original-source".into(),
+        command,
+        producer,
+        sources: vec![FiniteSourceRequest {
+            path: source,
+            media_file_id: "1".into(),
+            object_version: identity.render_s1(),
+            scanner_size: file.size,
+            scanner_mtime: file.mtime,
+        }],
+        segment_count: 1,
+        encoded_process_marker: true,
+        demand: WorkloadDemand {
+            resources: Metric::Known(vector),
+            limit_epoch: 1,
+            trial: false,
         },
-    )
+        application_owner_bytes: 0,
+        #[cfg(target_os = "linux")]
+        placement_observation: None,
+        output: FiniteOutputLimits {
+            response_memory_bytes: 1024 * 1024,
+            retained_metadata_bytes: 1024 * 1024,
+            client_state_bytes: 1024 * 1024,
+            resident_file_objects: if reject_prepare { 0 } else { 4 },
+            resident_logical_bytes: 4 * 1024 * 1024,
+            reserved_storage_bytes: 64 * 1024 * 1024,
+            one_file_logical_bytes: 1024 * 1024,
+            one_io_payload_bytes: 1024 * 1024,
+            live_handles: 8,
+            reader_leases: 4,
+            // Bootstrap, maximum payload, and bounded sync/publication workspace.
+            resident_memory_bytes: 3 * 1024 * 1024,
+            allocation_unit_bytes: 4096,
+            per_object_reserve_bytes: 4096,
+            child_directory_reserve_bytes: 4096,
+            parent_entry_reserve_bytes: 4096,
+            bootstrap_memory_bytes: 1024 * 1024,
+        },
+        continuous_entry_deadline,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(in crate::adaptive_resources::runtime) fn original_native_successor_requests(
+    root: &Path,
+    delegated: &Path,
+    producer: SoftwareAvcPumpPlan,
+    next_producer: SoftwareAvcPumpPlan,
+) -> (
+    Arc<NodeResourceRuntime>,
+    SoftwareVodRequest,
+    SoftwareVodRequest,
+) {
+    let (runtime, original) = original_request_with_producer(
+        root,
+        false,
+        SoftwareVodRequest::INITIAL_GENERATION_EPOCH,
+        None,
+        producer,
+        native_fixture_loader_env(),
+        Some(delegated),
+    );
+    let next = fixture_request(
+        &runtime,
+        root,
+        root.join("source.mkv"),
+        (next_producer, native_fixture_loader_env(), true),
+        original.generation_epoch + 1,
+        false,
+        None,
+    );
+    (runtime, original, next)
 }
 
 fn engine_object_version(path: PathBuf) -> (PathBuf, String) {
@@ -523,7 +589,7 @@ async fn exact_recent_service_uses_ordinary_admission_before_local_trial() {
     use crate::resource_history::CostSample;
     use crate::resource_policy::TrialRefusal;
 
-    let root = tempfile::tempdir().expect("actual software routing fixture");
+    let root = crate::test_tempdir().expect("actual software routing fixture");
     let (runtime, mut request) = original_request_with_producer(
         root.path(),
         false,
@@ -628,7 +694,7 @@ async fn exact_recent_service_uses_ordinary_admission_before_local_trial() {
 
 #[tokio::test]
 async fn expired_original_continuous_cutoff_refuses_r_before_any_reservation() {
-    let root = tempfile::tempdir().expect("actual software cutoff fixture");
+    let root = crate::test_tempdir().expect("actual software cutoff fixture");
     let clock = Arc::new(crate::cluster::clock::ClusterClockGuard::new(false));
     let original = clock
         .capture_continuous()
@@ -654,7 +720,7 @@ async fn expired_original_continuous_cutoff_refuses_r_before_any_reservation() {
 
 #[tokio::test]
 async fn zero_typed_software_generation_refuses_before_any_reservation() {
-    let root = tempfile::tempdir().expect("actual software generation fixture");
+    let root = crate::test_tempdir().expect("actual software generation fixture");
     let (runtime, result) = original_owner_at_generation(root.path(), false, 0);
     let Err(error) = result else {
         panic!("zero typed generation must not allocate an owner");
@@ -723,7 +789,7 @@ async fn finish_same_ticket(
 #[tokio::test]
 async fn grouped_finite_input_arm_refunds_before_and_between_native_source_opens() {
     for open_first in [false, true] {
-        let root = tempfile::tempdir().expect("durable finite input fixture");
+        let root = crate::test_tempdir().expect("durable finite input fixture");
         let (runtime, mut owner) = original_owner(root.path(), false);
         owner
             .prepare(deadline())
@@ -753,7 +819,7 @@ async fn grouped_finite_input_arm_refunds_before_and_between_native_source_opens
 
 #[tokio::test]
 async fn accepted_finite_cleanup_ignores_new_admission_epoch_but_waits_for_original_app_aliases() {
-    let root = tempfile::tempdir().expect("durable finite fixture");
+    let root = crate::test_tempdir().expect("durable finite fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     assert!(runtime
         .acknowledge_finite_preparation_for_cleanup(&owner.preparation)
@@ -779,7 +845,7 @@ async fn accepted_finite_cleanup_ignores_new_admission_epoch_but_waits_for_origi
 /// unadopted grant is gone with the process) recovers no charge at all.
 #[tokio::test]
 async fn a_successor_close_rebinds_the_charge_and_a_restart_before_its_prepare_refunds_whole() {
-    let root = tempfile::tempdir().expect("durable finite fixture");
+    let root = crate::test_tempdir().expect("durable finite fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     assert!(runtime
         .acknowledge_finite_preparation_for_cleanup(&owner.preparation)
@@ -849,7 +915,7 @@ async fn a_successor_close_rebinds_the_charge_and_a_restart_before_its_prepare_r
 /// its predecessor never closed) leaves no family registered in the book.
 #[tokio::test]
 async fn an_abandoned_successor_demand_unregisters_its_family() {
-    let root = tempfile::tempdir().expect("durable finite fixture");
+    let root = crate::test_tempdir().expect("durable finite fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     let demand = owner.successor_demand().expect("a successor demand");
     let family = demand.family;
@@ -873,7 +939,7 @@ async fn an_abandoned_successor_demand_unregisters_its_family() {
 /// error, never an empty answer.
 #[tokio::test]
 async fn an_unarmed_planned_output_has_no_file_yet_and_a_foreign_member_is_state() {
-    let root = tempfile::tempdir().expect("durable finite fixture");
+    let root = crate::test_tempdir().expect("durable finite fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     assert!(runtime
         .acknowledge_finite_preparation_for_cleanup(&owner.preparation)
@@ -911,7 +977,7 @@ async fn an_unarmed_planned_output_has_no_file_yet_and_a_foreign_member_is_state
 #[tokio::test]
 async fn definitely_unaccepted_finite_prepare_keeps_charge_until_same_no_root_ticket_drops_app_aliases(
 ) {
-    let root = tempfile::tempdir().expect("durable finite fixture");
+    let root = crate::test_tempdir().expect("durable finite fixture");
     let (runtime, owner) = original_owner(root.path(), true);
     assert!(
         owner
@@ -938,7 +1004,7 @@ async fn definitely_unaccepted_finite_prepare_keeps_charge_until_same_no_root_ti
 #[tokio::test]
 async fn cancelled_original_source_root_observation_resumes_before_parent_file_close_without_relaunch(
 ) {
-    let root = tempfile::tempdir().expect("durable actual native fixture");
+    let root = crate::test_tempdir().expect("durable actual native fixture");
     let (runtime, mut owner) = original_owner(root.path(), false);
     owner
         .prepare_inputs(deadline())
@@ -974,7 +1040,7 @@ async fn cancelled_original_source_root_observation_resumes_before_parent_file_c
 
 #[tokio::test]
 async fn existing_rendition_child_fails_start_and_original_cancel_settles_the_whole_r() {
-    let root = tempfile::tempdir().expect("durable actual native fixture");
+    let root = crate::test_tempdir().expect("durable actual native fixture");
     let (runtime, mut owner) = original_owner(root.path(), false);
     // Another owner's directory already occupies this exact rendition name.
     // The original mkdirat must fail with EEXIST and never adopt it.
@@ -1034,7 +1100,7 @@ async fn existing_rendition_child_fails_start_and_original_cancel_settles_the_wh
 
 #[tokio::test]
 async fn fixed_finite_workspace_consumes_only_actual_completed_ticket() {
-    let root = tempfile::tempdir().expect("original fixed-workspace fixture");
+    let root = crate::test_tempdir().expect("original fixed-workspace fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     assert!(runtime
         .acknowledge_finite_preparation_for_cleanup(&owner.preparation)
@@ -1086,7 +1152,7 @@ async fn fixed_finite_workspace_consumes_only_actual_completed_ticket() {
 
 #[tokio::test]
 async fn empty_finite_ticket_selectors_without_native_success_refuse_completion() {
-    let root = tempfile::tempdir().expect("original incomplete-ticket fixture");
+    let root = crate::test_tempdir().expect("original incomplete-ticket fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     assert!(runtime
         .acknowledge_finite_preparation_for_cleanup(&owner.preparation)

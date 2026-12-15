@@ -78,7 +78,7 @@ fn accounting_proof(
 
 #[tokio::test]
 async fn live_multi_member_settlement_closes_armed_roots_and_refunds_once() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let (owner, roots) = armed_roots(&runtime).await;
     let mut bundle = owner.state.lock().await;
@@ -130,7 +130,7 @@ async fn live_multi_member_settlement_closes_armed_roots_and_refunds_once() {
 
 #[tokio::test]
 async fn incomplete_live_settlement_keeps_all_charge_and_original_command() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let (owner, roots) = armed_roots(&runtime).await;
     let mut bundle = owner.state.lock().await;

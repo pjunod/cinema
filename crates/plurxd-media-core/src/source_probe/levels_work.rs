@@ -49,6 +49,21 @@ pub(super) struct LevelsTask {
 }
 
 impl LevelsTask {
+    /// Another lowest-priority read sharing this lane and its preemption
+    /// (the audio equivalence pass).
+    pub(super) fn from_work(
+        work: Pin<Box<dyn Future<Output = bool> + Send>>,
+        cancel: CancellationToken,
+        probe_pipeline: String,
+    ) -> Self {
+        Self {
+            work,
+            cancel,
+            probe_pipeline,
+            probe_after: None,
+        }
+    }
+
     /// Starts at most one read, after the title and F+ lanes found nothing to
     /// run. `after` walks the DV sources lacking a record across ticks.
     pub(super) async fn start(

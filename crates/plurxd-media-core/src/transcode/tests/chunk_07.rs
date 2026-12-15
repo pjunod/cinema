@@ -708,6 +708,122 @@ async fn cancelled_background_admission_removes_its_queued_turn() {
     assert!(manager.fragment_worker_idle(&next));
 }
 
+/// The pre-transcode producer re-takes the lone heavy slot with a single try
+/// at every title boundary. A requested finish queued for the next heavy turn
+/// still wins the release, so the producer cannot starve it title after title.
+#[tokio::test]
+async fn queued_finish_wins_the_heavy_turn_from_a_try_acquire_retaker() {
+    use std::{future::Future, task::Poll};
+    use tokio_util::sync::CancellationToken;
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let (manager, _work, _cache) = cached_manager(&store);
+    let mut title = Arc::clone(&manager.background_heavy)
+        .try_acquire_owned()
+        .expect("producer holds the heavy slot");
+    // With no queued turn, the producer re-takes the slot at each boundary.
+    for _ in 0..3 {
+        drop(title);
+        title = Arc::clone(&manager.background_heavy)
+            .try_acquire_owned()
+            .expect("re-taken at the title boundary");
+    }
+    let cancel = CancellationToken::new();
+    let mut finish = Box::pin(manager.admit_background_progressive_speech_queued(&cancel));
+    std::future::poll_fn(|cx| {
+        assert!(finish.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(title);
+    assert!(
+        Arc::clone(&manager.background_heavy)
+            .try_acquire_owned()
+            .is_err(),
+        "the producer's next-title try cannot jump the queued finish"
+    );
+    let admission = finish.await.expect("the finish takes the released turn");
+    assert!(manager.speech_capacity_available(&admission));
+    assert!(manager.background_worker_in_use());
+    drop(admission);
+    assert_eq!(manager.admissions.software_in_use(), 0);
+    assert!(
+        Arc::clone(&manager.background_heavy)
+            .try_acquire_owned()
+            .is_ok(),
+        "the producer resumes once the finish is done"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn upgrade_pause_blocks_a_queued_finish_at_its_heavy_turn() {
+    use std::{future::Future, task::Poll};
+    use tokio_util::sync::CancellationToken;
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let (manager, _work, _cache) = cached_manager(&store);
+    let held = manager
+        .admit_fragment()
+        .await
+        .expect("existing background work");
+    let cancel = CancellationToken::new();
+    let mut finish = Box::pin(manager.admit_background_progressive_speech_queued(&cancel));
+    std::future::poll_fn(|cx| {
+        assert!(finish.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let pause = manager.pause_background_for_upgrade();
+    drop(held);
+    assert!(finish.await.is_none());
+    assert_eq!(manager.admissions.software_in_use(), 0);
+    assert!(!manager.background_worker_in_use());
+    drop(pause);
+    assert!(manager.admit_fragment().await.is_some());
+}
+
+#[tokio::test]
+async fn live_waiter_beats_a_queued_finish_at_its_heavy_turn() {
+    use std::{future::Future, task::Poll};
+    use tokio_util::sync::CancellationToken;
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let (manager, _work, _cache) = cached_manager(&store);
+    let held = manager
+        .admit_fragment()
+        .await
+        .expect("existing background work");
+    let cancel = CancellationToken::new();
+    let mut finish = Box::pin(manager.admit_background_progressive_speech_queued(&cancel));
+    std::future::poll_fn(|cx| {
+        assert!(finish.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let viewer = manager.admissions.wait_for_slot();
+    drop(held);
+    assert!(
+        finish.await.is_none(),
+        "the queued finish cannot take a waiting viewer's capacity"
+    );
+    assert_eq!(manager.admissions.software_in_use(), 0);
+    assert!(
+        !manager.background_worker_in_use(),
+        "the declined turn released the heavy slot"
+    );
+    assert!(
+        manager
+            .admit_background_progressive_speech_queued(&cancel)
+            .await
+            .is_none(),
+        "a finish requested while the viewer waits does not queue"
+    );
+    assert!(!manager.background_worker_in_use());
+    drop(viewer);
+    assert!(manager.admit_fragment().await.is_some());
+}
+
 #[tokio::test]
 async fn progressive_caption_admission_requests_cooperative_background_yield() {
     use std::{future::Future, task::Poll};

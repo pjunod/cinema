@@ -448,6 +448,7 @@ fn candidates(caps: &EncoderCaps, proven: &[(Encoder, Pipeline)]) -> Vec<Candida
 
 fn source_metadata(case: &Case, path: &Path) -> plurx_core::domain::MediaFile {
     plurx_core::domain::MediaFile {
+        audio_equivalence: Vec::new(),
         id: 0,
         item_id: 0,
         path: path.into(),

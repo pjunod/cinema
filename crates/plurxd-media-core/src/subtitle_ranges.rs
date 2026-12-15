@@ -416,6 +416,7 @@ mod tests {
 
     fn file(path: std::path::PathBuf) -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 77,
             item_id: 1,

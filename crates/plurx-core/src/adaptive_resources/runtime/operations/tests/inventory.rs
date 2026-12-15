@@ -6,7 +6,7 @@ use crate::adaptive_resources::owner_inventory::{
 
 #[tokio::test]
 async fn original_row_precedes_entry_and_dropped_selection_keeps_it_owned() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).unwrap();
     let binding = owner.state.lock().await.roles[0].binding;
@@ -67,7 +67,7 @@ async fn original_row_precedes_entry_and_dropped_selection_keeps_it_owned() {
 
 #[tokio::test]
 async fn final_bundle_alias_blocks_census_retirement_after_baseline_refund() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).unwrap();
     runtime
@@ -120,7 +120,7 @@ async fn final_bundle_alias_blocks_census_retirement_after_baseline_refund() {
 
 #[tokio::test]
 async fn census_exhaustion_preserves_ordinary_entry_but_never_completeness() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let mut unrelated = Vec::new();
     for _ in 0..MAX_INVENTORY_OWNERS {
@@ -185,7 +185,7 @@ async fn census_exhaustion_preserves_ordinary_entry_but_never_completeness() {
 
 #[tokio::test]
 async fn losing_original_token_refuses_latch_and_keeps_hidden_charge() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).unwrap();
     runtime
@@ -212,7 +212,7 @@ async fn losing_original_token_refuses_latch_and_keeps_hidden_charge() {
 
 #[tokio::test]
 async fn dropped_preparation_waiter_preserves_original_census_and_operation() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).unwrap();
     let state = Arc::clone(&owner.state);
@@ -257,7 +257,7 @@ async fn dropped_preparation_waiter_preserves_original_census_and_operation() {
 
 #[tokio::test]
 async fn later_typed_construction_failure_does_not_accumulate_overflow_lookups() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let mut originals = Vec::new();
     for _ in 0..MAX_INVENTORY_OWNERS {

@@ -787,6 +787,10 @@ from = "crates/plurxd/src/source_probe/dv_title.rs"
 to = "crates/plurxd-media-core/src/source_probe/dv_title.rs"
 
 [[moves]]
+from = "crates/plurxd/src/source_probe/equivalence_work.rs"
+to = "crates/plurxd-media-core/src/source_probe/equivalence_work.rs"
+
+[[moves]]
 from = "crates/plurxd/src/source_probe/fel_qualification.rs"
 to = "crates/plurxd-media-core/src/source_probe/fel_qualification.rs"
 

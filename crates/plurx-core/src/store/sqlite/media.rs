@@ -2180,6 +2180,28 @@ impl MediaStore for SqliteStore {
         .await
     }
 
+    async fn files_missing_audio_equivalence(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {FILE_COLS} FROM files
+                  WHERE probe_json IS NOT NULL AND {needs}
+                    AND id > ?1
+                  ORDER BY id LIMIT ?2",
+                needs = crate::scan::audio_equivalence::needs_measure_sql!(
+                    "probe_json",
+                    "audio_streams"
+                ),
+            ))?;
+            let rows = stmt.query_map(params![after_id, limit.max(0)], file_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
     async fn files_missing_dv_levels(
         &self,
         after_id: i64,

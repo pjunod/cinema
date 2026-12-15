@@ -501,6 +501,23 @@ fn has_glibc_arena_override(legacy_override: bool, tunables: Option<&std::ffi::O
 /// daemon has returned, before the process exits anyway.
 const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(10);
 
+/// Every daemon worker's stack, stated rather than inherited. Tokio otherwise
+/// takes the default from RUST_MIN_STACK, which CI raises to 8 MiB for debug
+/// test futures: a real daemon under test then had four times the stack
+/// production has, and futures too large for production passed there.
+/// Oversized futures are boxed where they are created, never fixed here.
+///
+/// A release daemon gets 2 MiB, Tokio's own default and what production has
+/// always run. An unoptimized build reserves several times the stack for the
+/// same code, so a debug daemon (the real-daemon contracts) gets 8 MiB. That
+/// value only fits unoptimized frames and says nothing about production
+/// headroom; the release future-size tests guard that.
+#[cfg(not(debug_assertions))]
+pub const DAEMON_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
+/// See the release definition: unoptimized frames only, not production headroom.
+#[cfg(debug_assertions)]
+pub const DAEMON_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// Run the daemon, then drop its runtime (and every task, listener and store
 /// handle it still owns) before the process exits: an error's exit status is
 /// set only after that, never with `std::process::exit` from inside it.
@@ -509,6 +526,7 @@ fn daemon_main() -> anyhow::Result<()> {
     configure_daemon_malloc_arenas();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(DAEMON_WORKER_STACK_BYTES)
         .build()
         .context("building the Tokio runtime")?;
     let outcome = runtime.block_on(daemon_run());

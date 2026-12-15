@@ -19,6 +19,7 @@ pub fn fixture_file(kind: &str, id: i64) -> MediaFile {
     let metadata = std::fs::metadata(&path).expect("fixture metadata");
     let hevc = kind != "h264";
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id,
         item_id: 1,

@@ -4191,7 +4191,7 @@
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
-      "id_prefix": "operations:test_contracts.OperationsContractCase.test_required_arm_package_is_native_and_serialized_with_apple",
+      "id_prefix": "operations:test_contracts.OperationsContractCase.test_required_arm_package_is_native_and_names_no_job_level_group",
       "inputs": [
         ".forgejo/workflows/ci.yml"
       ],

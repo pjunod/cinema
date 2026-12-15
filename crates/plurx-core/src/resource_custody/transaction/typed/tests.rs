@@ -14,12 +14,16 @@ struct Fixture {
     _reservation: ResourceReservation,
 }
 fn fixture(trial: bool) -> Fixture {
+    fixture_for(trial, owner(), &[])
+}
+/// `identity` keeps every recorded field except its ID, which the typed
+/// manifest fixes; `earlier` owners are registered before it, in order.
+fn fixture_for(trial: bool, mut identity: OwnerIdentity, earlier: &[OwnerIdentity]) -> Fixture {
     let root = tempfile::Builder::new()
         .prefix("plurx-typed-fixture-")
         .tempdir()
         .unwrap();
     let manifest = v2::tests::fixture();
-    let mut identity = owner();
     identity.owner_id = manifest.owner_id.uuid();
     let mut storage = storage::Storage::open(&options(
         root.path(),
@@ -27,6 +31,9 @@ fn fixture(trial: bool) -> Fixture {
         InstallationContext::FirstInstallation,
     ))
     .unwrap();
+    for prior in earlier {
+        register_owner(&mut storage.connection, prior).unwrap();
+    }
     register_owner(&mut storage.connection, &identity).unwrap();
     let (legacy, reservation) = new_obligation(identity.owner_id, vector(10));
     let handle = ObligationHandle {

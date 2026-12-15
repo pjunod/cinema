@@ -509,6 +509,7 @@ mod engine {
     fn media_file(path: PathBuf) -> MediaFile {
         let metadata = std::fs::metadata(&path).expect("fixture metadata");
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,
