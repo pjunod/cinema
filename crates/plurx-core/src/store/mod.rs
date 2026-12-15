@@ -106,6 +106,8 @@ pub use downloaded_subtitles::{
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
 pub mod access_tokens;
 pub use access_tokens::AccessTokenStore;
+pub mod binge;
+pub use binge::BingeStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
@@ -175,6 +177,7 @@ mod sqlite;
 mod telemetry;
 mod timeline_annotations;
 
+pub(crate) mod object_set;
 pub(crate) mod offload;
 mod publication;
 mod scan_identity_repair;
@@ -6990,6 +6993,7 @@ pub trait Store:
     + PlaybackHandoffStore
     + DelegationStore
     + AccessTokenStore
+    + BingeStore
     + RemoteStore
     + InvitationStore
     + PlaybackTelemetryStore
@@ -7055,6 +7059,7 @@ impl<T> Store for T where
         + PlaybackHandoffStore
         + DelegationStore
         + AccessTokenStore
+        + BingeStore
         + RemoteStore
         + InvitationStore
         + PlaybackTelemetryStore

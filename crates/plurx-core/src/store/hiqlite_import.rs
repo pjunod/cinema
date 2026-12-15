@@ -1183,6 +1183,8 @@ const TABLES: &[TablePlan] = &[
             "show_ref",
             "seq",
             "plan_show",
+            "plan_ref",
+            "consent",
         ],
         order_by: "id",
         minimum_schema: 10,
@@ -1195,6 +1197,54 @@ const TABLES: &[TablePlan] = &[
         columns: &["user_id", "show_id", "seq"],
         order_by: "user_id, show_id",
         minimum_schema: super::watch_signal::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    // Binge plans (phase 2): who joined or asked to join which plan, who was
+    // invited, and what a member chose to skip are people's choices and are
+    // imported. The plan-show mirror and the holder refs and sends are
+    // rebuilt by the plan-show poller, so they are not.
+    TablePlan {
+        name: "binge_member",
+        columns: &[
+            "plan_id",
+            "user_id",
+            "from_season",
+            "from_episode",
+            "joined_at",
+            "state",
+        ],
+        order_by: "plan_id, user_id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_invitation",
+        columns: &[
+            "id",
+            "show_tmdb",
+            "show_imdb",
+            "show_item",
+            "inviter",
+            "invitee",
+            "plan_id",
+            "created_at",
+            "state",
+        ],
+        order_by: "id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_skip",
+        columns: &["user_id", "item_id", "at"],
+        order_by: "user_id, item_id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
         import_filter: None,
         sealed_columns: &[],
         parent_first: false,
@@ -4146,6 +4196,10 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
                 schema_version,
                 qualify,
             ) {
+                projection.to_owned()
+            } else if let Some(projection) =
+                super::binge::import_projection(table.name, column, schema_version)
+            {
                 projection.to_owned()
             } else if table.name == "watch_state" && *column == "manual_origin" {
                 // Origin is mutation context, never restored authority. Replaying

@@ -1847,6 +1847,9 @@ mod tests {
             // v161 installs the watch signals. The shared dispatch rewind
             // removes their triggers, indexes, empty counter and columns first.
             "CREATE TABLE IF NOT EXISTS watched_seq",
+            // v162 adds the binge-plan tables. The shared watch-signal rewind
+            // removes them, their trigger and the outbox columns first.
+            "CREATE TABLE IF NOT EXISTS binge_plan_show",
         ];
 
         assert!(

@@ -218,11 +218,44 @@ macro_rules! any_due {
 }
 /// The next `seq` for the outbox row's user: above every counter the user
 /// has, and never below the write's own time in milliseconds.
-macro_rules! next_seq {
-    () => {
-        "MAX((SELECT COALESCE(MAX(q.seq),0)+1 FROM watched_seq q WHERE q.user_id=w.user_id),w.updated_at*1000)"
+macro_rules! next_seq_for {
+    ($user:literal, $at:literal) => {
+        concat!(
+            "MAX((SELECT COALESCE(MAX(q.seq),0)+1 FROM watched_seq q WHERE q.user_id=",
+            $user,
+            "),",
+            $at,
+            "*1000)"
+        )
     };
 }
+macro_rules! next_seq {
+    () => {
+        next_seq_for!("w.user_id", "w.updated_at")
+    };
+}
+/// The counter catch-up after an outbox insert for `$user`: every show whose
+/// newest queued `seq` is above the user's counters takes it.
+macro_rules! counter_catch_up {
+    ($user:literal) => {
+        concat!(
+            "INSERT INTO watched_seq(user_id,show_id,seq) SELECT o.user_ref,o.show_ref,MAX(o.seq) FROM watched_outbox o ",
+            "WHERE o.user_ref=",
+            $user,
+            " AND o.seq>(SELECT COALESCE(MAX(q.seq),0) FROM watched_seq q WHERE q.user_id=",
+            $user,
+            ") ",
+            "GROUP BY o.user_ref,o.show_ref ON CONFLICT(user_id,show_id) DO UPDATE SET seq=excluded.seq"
+        )
+    };
+}
+
+/// `next_seq!`'s formula for an outbox row written outside the trigger
+/// (binge plan events): `$1` the user, `$2` the event's time in seconds.
+pub(crate) const NEXT_SEQ_FOR_PARAMS: &str = next_seq_for!("$1", "$2");
+/// The trigger's own counter catch-up for user `$1`, run after an outbox
+/// insert written outside the trigger.
+pub(crate) const COUNTER_CATCH_UP_FOR_PARAM: &str = counter_catch_up!("$1");
 
 /// One event: the outbox row (only with consent and an id Curator can match),
 /// then the counter catch-up, then the marker step. `$event` is the wire name,
@@ -249,9 +282,8 @@ macro_rules! emit {
             "LEFT JOIN jellyfin_entity_ids j ON j.entity_kind='user' AND j.native_id=w.user_id AND j.retired=0 ",
             "WHERE w.user_id=NEW.user_id AND w.item_id=NEW.item_id AND (s.tmdb_id IS NOT NULL OR s.imdb_id IS NOT NULL) ",
             "AND EXISTS(SELECT 1 FROM settings WHERE key='monarr.watched_sync' AND value='1') AND ", $due, ";\n",
-            "INSERT INTO watched_seq(user_id,show_id,seq) SELECT o.user_ref,o.show_ref,MAX(o.seq) FROM watched_outbox o ",
-            "WHERE o.user_ref=NEW.user_id AND o.seq>(SELECT COALESCE(MAX(q.seq),0) FROM watched_seq q WHERE q.user_id=NEW.user_id) ",
-            "GROUP BY o.user_ref,o.show_ref ON CONFLICT(user_id,show_id) DO UPDATE SET seq=excluded.seq;\n",
+            counter_catch_up!("NEW.user_id"),
+            ";\n",
             "UPDATE watch_state SET ", $marker, " WHERE user_id=NEW.user_id AND item_id=NEW.item_id AND ", $due_bare, ";\n"
         )
     };
@@ -505,65 +537,22 @@ pub(crate) const OBJECTS: [(&str, &str, &str); 8] = [
     ("watched_outbox_purge", "TRIGGER", purge_trigger!()),
 ];
 
-/// An object's text as `sqlite_master` keeps it: SQLite drops `IF NOT EXISTS`
-/// and the spacing is not significant.
-fn canonical(sql: &str) -> String {
-    sql.trim()
-        .trim_end_matches(';')
-        .replacen(" IF NOT EXISTS ", " ", 1)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// What brings the installed objects to [`OBJECTS`], given `(name, sql)` for
-/// those present and the installed object-set version (`0` without a
-/// marker), or `None` when a newer release installed a newer set.
-///
-/// - Installed version lower than [`OBJECT_SET_VERSION`]: a missing object is
-///   created, and an index or trigger whose text differs is dropped and
-///   created again in the same transaction (the fragment-publication
-///   precedent), then the marker is raised.
-/// - The same version: only a missing object is created.
-/// - Higher: nothing. In a rolling upgrade or a rollback an older node that
-///   restarts must not reinstall its older bodies over the newer ones for the
-///   whole cluster, so it leaves them alone and keeps running.
-///
-/// A non-empty plan runs after [`INSTALL_GUARD`] in one transaction, which
-/// refuses it if a newer set was installed after the version was read.
-///
-/// The counter table holds state and is never replaced; a table of another
-/// shape is refused.
-pub(crate) fn object_plan(
-    present: &[(String, String)],
-    installed_version: i64,
-) -> Result<Option<Vec<String>>, crate::error::StoreError> {
-    if installed_version > OBJECT_SET_VERSION {
-        return Ok(None);
-    }
-    let replace = installed_version < OBJECT_SET_VERSION;
-    let mut plan = Vec::new();
-    for (name, kind, sql) in OBJECTS {
-        match present.iter().find(|(found, _)| found == name) {
-            Some((_, installed)) if canonical(installed) == canonical(sql) => {}
-            Some(_) if kind == "TABLE" => {
-                return Err(crate::error::StoreError::Migration(format!(
-                    "watch signal table {name} has an unexpected shape"
-                )));
-            }
-            Some(_) if replace => {
-                plan.push(format!("DROP {kind} {name}"));
-                plan.push(sql.to_owned());
-            }
-            Some(_) => {}
-            None => plan.push(sql.to_owned()),
-        }
-    }
-    if replace {
-        plan.push(marker_set!().to_owned());
-    }
-    Ok(Some(plan))
-}
+/// The watch-signal object set, installed and upgraded by the shared
+/// versioned-set rules (`object_set.rs`). The counter table holds state and
+/// is never replaced; a table of another shape is refused.
+pub(crate) const SET: super::object_set::ObjectSet = super::object_set::ObjectSet {
+    label: "watch signal",
+    columns: &COLUMNS,
+    column_present_sql: COLUMN_PRESENT_SQL,
+    backfill: Some(("signal_phase", MARKER_BACKFILL)),
+    objects: &OBJECTS,
+    version: OBJECT_SET_VERSION,
+    guard: &INSTALL_GUARD,
+    marker_set: marker_set!(),
+    marker_name: MARKER_NAME,
+    version_sql: VERSION_SQL,
+    shape_sql: SHAPE_SQL,
+};
 
 /// Run once, in the transaction that adds the marker columns: what each
 /// existing row says now counts as already told.
@@ -738,7 +727,8 @@ mod tests {
         crate::store::sqlite::SqliteStore::migrate(&conn).expect("current schema");
         conn.execute_batch("UPDATE watch_signal_schema SET version = 0;")
             .expect("older set");
-        let stale = super::object_plan(&installed(&conn), version(&conn))
+        let stale = super::SET
+            .plan(&installed(&conn), version(&conn))
             .expect("plan")
             .expect("older sets are replaced");
 
@@ -784,7 +774,9 @@ mod tests {
         crate::store::sqlite::SqliteStore::migrate(&conn).expect("current schema");
         assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
         assert_eq!(
-            super::object_plan(&installed(&conn), version(&conn)).expect("plan"),
+            super::SET
+                .plan(&installed(&conn), version(&conn))
+                .expect("plan"),
             Some(vec![]),
             "the migrated objects are the current ones"
         );
@@ -800,7 +792,9 @@ mod tests {
         ))
         .expect("newer set");
         assert_eq!(
-            super::object_plan(&installed(&conn), version(&conn)).expect("newer plan"),
+            super::SET
+                .plan(&installed(&conn), version(&conn))
+                .expect("newer plan"),
             None,
             "an older binary reinstalled its bodies over a newer set"
         );
@@ -810,7 +804,8 @@ mod tests {
             "DROP INDEX watched_outbox_done; UPDATE watch_signal_schema SET version = 0;",
         )
         .expect("older set");
-        let plan = super::object_plan(&installed(&conn), version(&conn))
+        let plan = super::SET
+            .plan(&installed(&conn), version(&conn))
             .expect("upgrade plan")
             .expect("older sets are replaced");
         assert_eq!(
@@ -825,7 +820,9 @@ mod tests {
         apply(&conn, &plan).expect("apply upgrade");
         assert_eq!(version(&conn), super::OBJECT_SET_VERSION);
         assert_eq!(
-            super::object_plan(&installed(&conn), version(&conn)).expect("settled"),
+            super::SET
+                .plan(&installed(&conn), version(&conn))
+                .expect("settled"),
             Some(vec![])
         );
         let body: String = conn
@@ -841,7 +838,8 @@ mod tests {
         // whole set and the marker.
         conn.execute_batch("DROP TABLE watch_signal_schema;")
             .expect("no marker");
-        let fresh = super::object_plan(&installed(&conn), 0)
+        let fresh = super::SET
+            .plan(&installed(&conn), 0)
             .expect("fresh plan")
             .expect("unversioned sets are replaced");
         assert_eq!(fresh, vec![marker_set!().to_owned()]);
@@ -850,7 +848,7 @@ mod tests {
 
         conn.execute_batch("DROP TABLE watched_seq; CREATE TABLE watched_seq (x INTEGER);")
             .expect("foreign counter");
-        assert!(super::object_plan(&installed(&conn), 0).is_err());
+        assert!(super::SET.plan(&installed(&conn), 0).is_err());
     }
 
     #[test]
