@@ -422,6 +422,8 @@ class CatalogCase(unittest.TestCase):
             "scripts/build-static-ffprobe",
             "scripts/ci-buildkit-prune",
             "scripts/ci-execution-mode",
+            "scripts/rust-toolchain-image",
+            ".forgejo/workflows/rust-toolchain-image.yml",
             "vendor/hiqlite/Cargo.toml",
             "validation/ci_scope.py",
             "validation/release_dockerfile.py",

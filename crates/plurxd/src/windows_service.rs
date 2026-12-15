@@ -247,6 +247,7 @@ fn run_service() -> windows_service::Result<()> {
         super::canonicalize_storage_roots(&mut config)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
+            .thread_stack_size(super::DAEMON_WORKER_STACK_BYTES)
             .build()?;
         runtime.block_on(super::run(config))
     })();

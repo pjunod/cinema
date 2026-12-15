@@ -617,11 +617,18 @@ pub fn budgeted<F: std::future::Future>(
     work: F,
 ) -> tokio::task::futures::TaskLocalFuture<
     Arc<SourceReadBudget>,
-    tokio::task::futures::TaskLocalFuture<Arc<dyn crate::source_budget::SourceBudget>, F>,
+    tokio::task::futures::TaskLocalFuture<
+        Arc<dyn crate::source_budget::SourceBudget>,
+        std::pin::Pin<Box<F>>,
+    >,
 > {
     // The read-only view and concrete handle share one spend ledger.
-    let read_budget: Arc<dyn crate::source_budget::SourceBudget> = Arc::clone(&budget) as _;
-    SOURCE_BUDGET.scope(budget, crate::source_budget::scope(read_budget, work))
+    let read_budget = Arc::clone(&budget);
+    // Keep large probe futures off the daemon worker stack.
+    SOURCE_BUDGET.scope(
+        budget,
+        crate::source_budget::scope(read_budget, Box::pin(work)),
+    )
 }
 pub fn source_budget() -> Option<Arc<SourceReadBudget>> {
     SOURCE_BUDGET.try_with(Arc::clone).ok()
@@ -639,6 +646,27 @@ impl super::JobFence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(unreachable_code, clippy::diverging_sub_expression)]
+    fn budget_scope_holds_its_work_once() {
+        // Two nested scopes once kept three copies of the caller's work: the
+        // source-probe title future reached 939 KiB (rust-lang/rust#62958).
+        async fn heavy() {
+            let held = [1_u8; 64 * 1024];
+            tokio::task::yield_now().await;
+            std::hint::black_box(&held);
+        }
+        fn size<F: std::future::Future>(_: impl FnOnce() -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        let work = size(heavy);
+        let scoped = size(|| budgeted(unreachable!(), heavy()));
+        assert!(
+            scoped <= work + 1024,
+            "budget scope holds its {work}-byte work in {scoped} bytes"
+        );
+    }
 
     #[tokio::test]
     async fn ambient_read_allowance_uses_the_same_scoped_budget() {

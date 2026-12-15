@@ -1561,7 +1561,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(unpinned, [], "a base image is not pinned by digest")
         self.assertIn(
             "FROM rust:1-bookworm@sha256:"
-            "93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build",
+            "93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build-toolchain\n",
             dockerfile,
         )
         self.assertIn(
@@ -1571,40 +1571,48 @@ assert.equal(context.ACT_TIMER, null);
             dockerfile,
         )
 
-    def test_release_build_stage_installs_its_pinned_toolchain_before_the_source(self):
-        # The `build` stage starts from a floating-version rust image, so the
-        # first cargo that sees rust-toolchain.toml makes rustup download the
-        # pinned compiler and components from static.rust-lang.org. When that
-        # happened inside the compile RUN it recurred on every source change,
-        # and one network blip failed `package and smoke (arm64)` (run 9051).
-        # The download must live in a layer keyed only on rust-toolchain.toml,
-        # and nothing after it may fetch silently.
+    def test_release_build_takes_its_pinned_toolchain_from_a_stage_of_its_own(self):
+        # The base is a floating-version rust image, so the first cargo that
+        # sees rust-toolchain.toml makes rustup download the pinned compiler
+        # and components from static.rust-lang.org. Inside the compile RUN
+        # that recurred on every source change (run 9051). In a layer of the
+        # `build` stage it recurred whenever a runner's builder had lost the
+        # layer, which on the arm64 packaging guest was every job: four of
+        # six `package and smoke (arm64)` jobs failed there on 2026-12-13/14.
+        # The download therefore lives in a stage that sees nothing but
+        # rust-toolchain.toml, so that CI can substitute a published image
+        # for it, and nothing after it may fetch silently.
         dockerfile = read("Dockerfile")
-        build = dockerfile.split(" AS build\n", 1)[1].split("\nFROM ", 1)[0]
-        copy_toolchain = build.index("COPY rust-toolchain.toml ./")
+        toolchain = dockerfile.split(" AS build-toolchain\n", 1)[1].split("\nFROM ", 1)[0]
         toolchain_install = "RUN rustup toolchain install --profile minimal --no-self-update"
-        install = build.index(toolchain_install)
-        no_auto = build.index("ENV RUSTUP_AUTO_INSTALL=0")
-        copy_source = build.index("\nCOPY . .\n")
-        self.assertLess(copy_toolchain, install)
-        self.assertLess(install, no_auto)
-        self.assertLess(no_auto, copy_source)
-        # Every ARG and ENV of the stage carries per-commit values (the build
-        # SHA, ref and SOURCE_DATE_EPOCH CI passes), and BuildKit invalidates
-        # every instruction after a changed one. The toolchain layer has to
-        # come before all of them, or each commit downloads it again.
-        first_arg_or_env = min(
-            build.index(marker) for marker in ("\nARG ", "\nENV ") if marker in build
-        )
-        self.assertLess(install, first_arg_or_env)
-        self.assertLess(build.index("ENV PLURX_BUILD_SHA"), copy_source)
-        # The layer verifies the installed compiler against the channel the
-        # file names, so the version is stated once.
-        self.assertIn("rust-toolchain.toml)", build[install:no_auto])
+        self.assertLess(toolchain.index("COPY rust-toolchain.toml ./"), toolchain.index(toolchain_install))
+        # The stage is the image's whole recipe: no per-commit ARG or ENV, and
+        # no other file of the tree.
+        self.assertNotRegex(toolchain, r"(?m)^(ARG|ENV) ")
+        self.assertEqual(re.findall(r"(?m)^(?:COPY|ADD) .*$", toolchain), ["COPY rust-toolchain.toml ./"])
+        # It verifies the installed compiler against the channel the file
+        # names, so the version is stated once.
+        self.assertIn("rust-toolchain.toml)", toolchain.split(toolchain_install, 1)[1])
         self.assertRegex(
             (ROOT / "rust-toolchain.toml").read_text(),
             r'(?m)^channel = "\d+\.\d+\.\d+"$',
         )
+        self.assertIn("\nFROM build-toolchain AS build\n", dockerfile)
+        build = dockerfile.split(" AS build\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertNotIn("rustup toolchain install", build)
+        no_auto = build.index("ENV RUSTUP_AUTO_INSTALL=0")
+        # Whatever stands in for the stage must carry this checkout's
+        # compiler; the build says so offline before the source arrives.
+        verify = build.index("RUN rustc --version | grep -F")
+        copy_source = build.index("\nCOPY . .\n")
+        self.assertLess(no_auto, build.index("COPY rust-toolchain.toml ./"))
+        self.assertLess(build.index("COPY rust-toolchain.toml ./"), verify)
+        self.assertIn("docs/ci/RUST-TOOLCHAIN-IMAGE.md", build[verify:copy_source])
+        # Every ARG of the stage carries per-commit values (the build SHA, ref
+        # and SOURCE_DATE_EPOCH CI passes), and BuildKit invalidates every
+        # instruction after a changed one. The check comes before all of them.
+        self.assertLess(verify, build.index("\nARG "))
+        self.assertLess(build.index("ENV PLURX_BUILD_SHA"), copy_source)
         with tempfile.TemporaryDirectory() as scratch:
             output = Path(scratch) / "Dockerfile.binaries"
             subprocess.run(
@@ -1616,9 +1624,13 @@ assert.equal(context.ACT_TIMER, null);
                 check=True,
             )
             derived = output.read_text()
+        # The binary export keeps the stage and its pin, so the job that
+        # builds it can name the published image for the same Dockerfile.
         self.assertIn("RUSTUP_AUTO_INSTALL=0", derived)
-        self.assertIn("COPY rust-toolchain.toml ./", derived)
+        self.assertIn(" AS build-toolchain\n", derived)
         self.assertIn(toolchain_install, derived)
+        self.assertIn("\nFROM build-toolchain AS build\n", derived)
+        self.assertRegex(derived, r"(?m)^# build-toolchain-image: noirr/plurx-rust-toolchain@sha256:[0-9a-f]{64}$")
 
     def test_base_image_pin_drift_is_reported_weekly_and_gates_nothing(self):
         # A pin nobody looks at is a stale pin. The weekly dependency audit is
@@ -1753,6 +1765,34 @@ assert.equal(context.ACT_TIMER, null);
         bind_step = ci_package_steps["Bind the binary set to this candidate tree"]
         self.assertIn("file: Dockerfile.binaries", compile_step)
         self.assertIn("target: release-binaries", compile_step)
+        # The compile never runs the toolchain stage: the published image is
+        # named once, by the script that reads the Dockerfile's pin, and the
+        # registry login and the image's own recipe record come first.
+        self.assertIn(
+            "          build-contexts: |\n"
+            "            build-toolchain=docker-image://${{ steps.binary-build.outputs.toolchain_image }}\n",
+            compile_step,
+        )
+        derive = ci_package_steps["Derive the binary-only Bookworm build"]
+        # Assigned, not expanded inside `echo`: a refused pin fails this step
+        # with the script's message, not the next one on an empty reference.
+        self.assertIn("          set -euo pipefail\n", derive)
+        self.assertIn(
+            '          toolchain_image="$(scripts/rust-toolchain-image reference "$REGISTRY")"\n'
+            '          echo "toolchain_image=$toolchain_image" >> "$GITHUB_OUTPUT"\n',
+            derive,
+        )
+        self.assertNotRegex(ci_package, r"plurx-rust-toolchain@sha256:")
+        names = list(ci_package_steps)
+        login = names.index("Authenticate the builds to the private fleet registry")
+        stamp = names.index("Require the toolchain image published from this tree")
+        self.assertLess(login, stamp)
+        self.assertLess(stamp, names.index("Compile and export the exact candidate binaries"))
+        self.assertEqual(ci_package.count("docker/login-action@"), 1)
+        self.assertIn(
+            "| scripts/rust-toolchain-image require-published",
+            ci_package_steps["Require the toolchain image published from this tree"],
+        )
         self.assertIn("scripts/release-package-candidate", bind_step)
         self.assertIn("binary-export release-bin", bind_step)
         self.assertIn("for name in plurxd plurx-cluster-check", bind_step)
@@ -3841,8 +3881,8 @@ assert.equal(context.ACT_TIMER, null);
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         package = jobs["package_smoke"]
         self.assertIn("timeout-minutes: ${{ matrix.timeout_minutes }}", package)
-        self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +concurrency_group: [^\n]+\n +timeout_minutes: 90$")
-        self.assertRegex(package, r"(?m)^ +\- arch: arm64\n +concurrency_group: [^\n]+\n +timeout_minutes: 150$")
+        self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +timeout_minutes: 90$")
+        self.assertRegex(package, r"(?m)^ +\- arch: arm64\n +timeout_minutes: 150$")
         self.assertEqual(re.findall(r"(?m)^ +timeout_minutes: (\d+)$", package), ["90", "150"])
         for name, minutes in (("preflight", 30), ("check", 240), ("cluster_store_legacy", 150), ("cluster_wal", 90)):
             with self.subTest(job=name):
@@ -4360,7 +4400,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("build-args: |\n            ${{ matrix.compile_build_arg }}", build)
         self.assertIn("ARG CARGO_BUILD_JOBS", read("Dockerfile"))
 
-    def test_required_arm_package_is_native_and_serialized_with_apple(self):
+    def test_required_arm_package_is_native_and_names_no_job_level_group(self):
         workflow = read(".forgejo/workflows/ci.yml")
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         package = jobs["package_smoke"]
@@ -4411,15 +4451,17 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn("package_smoke", workflow_job_needs(pr_gate))
         self.assertNotIn("native_arm_shadow", jobs)
-        self.assertIn("plurx-apple-silicon-heavy", package)
-        self.assertIn("plurx-apple-silicon-heavy", apple)
-        self.assertIn("cancel-in-progress: false", package)
-        self.assertIn("cancel-in-progress: false", apple)
-        # Forgejo supports the standard concurrency group and cancellation
-        # policy, but rejects the non-standard `queue` mapping key during
-        # workflow schema validation before a runner can start.
-        self.assertNotIn("queue:", package)
-        self.assertNotIn("queue:", apple)
+        # Forgejo keeps a concurrency group per run, never per job. The
+        # `plurx-apple-silicon-heavy` group these jobs named was accepted and
+        # ordered nothing: in six runs of 2026-12-13/14 `apple` and the arm64
+        # package row received their tasks in the same second. A guard that
+        # does not hold is not restored; the non-standard `queue` key was
+        # rejected by workflow schema validation and stays out too.
+        for name in ("package_smoke", "apple", "android_device"):
+            with self.subTest(job=name):
+                self.assertNotRegex(jobs[name], r"(?m)^    concurrency:")
+                self.assertNotIn("concurrency_group", jobs[name])
+                self.assertNotIn("queue:", jobs[name])
 
     def test_ci_caches_are_keyed_to_what_they_cache(self):
         workflow = read(".forgejo/workflows/ci.yml")
@@ -5871,8 +5913,14 @@ assert.equal(context.ACT_TIMER, null);
             image,
             "^" + re.escape(FLEET_REGISTRY_EXPR) + r"/noirr/plurx-ci@sha256:[0-9a-f]{64}$",
         )
+        # The shards run in CI Fleet VMs sized to them; every general job
+        # keeps the general-job cap in the same image.
         self.assertEqual(
-            "--memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096", expected.group(2)
+            "--memory 7168m --memory-swap 7168m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096",
+            expected.group(2),
+        )
+        general_container = expected.group(0).replace(
+            expected.group(2), "--memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096"
         )
         # The only general-lane jobs outside the image, each with the reason
         # it is outside. A job leaves this table by entering the image;
@@ -5942,7 +5990,7 @@ assert.equal(context.ACT_TIMER, null);
                         seen.add((relative, name))
                         self.assertNotIn(image, header, "this job entered the image; drop its row")
                         continue
-                    self.assertIn(expected.group(0), header)
+                    self.assertIn(general_container, header)
                     self.assertEqual(1, len(re.findall(r"(?m)^    container:", block)))
                     # The image is the environment: nothing a job needs is
                     # downloaded into it per run.
@@ -5965,8 +6013,10 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(1, len(digests), "the workflows pin more than one plurx-ci digest")
         for job in ("paperwork", "scope", "preflight", "web_compile", "promotion_gate"):
             self.assertIn((".forgejo/workflows/main-fast-lane.yml", job), inside)
-        for job in ("select", "shard", "verdict", "gate"):
+        # The shard job, in its CI Fleet VM, is the source of `image` above.
+        for job in ("select", "verdict", "gate"):
             self.assertIn((".forgejo/workflows/rust-units.yml", job), inside)
+        self.assertNotIn((".forgejo/workflows/rust-units.yml", "shard"), inside)
 
         # The image has one definition and one publication path: the `ci`
         # stage, built and pushed by ci-image.yml, which then runs both
@@ -6051,7 +6101,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("        shell: bash\n", publish)
         probe = image_jobs["probe"]
         self.assertIn("      image: ${{ needs.publish.outputs.image }}\n", probe)
-        self.assertIn("      options: " + expected.group(2) + "\n", probe)
+        self.assertIn("      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096\n", probe)
         self.assertIn("    defaults:\n      run:\n        shell: bash\n", probe)
         self.assertIn("          fetch-depth: 0\n", probe)
         self.assertIn("python3 scripts/provision-hiqlite-upstream", probe)
