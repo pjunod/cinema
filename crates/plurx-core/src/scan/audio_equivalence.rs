@@ -22,10 +22,12 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{AudioStream, ObjectAudio};
 
 pub const PROBE_FIELD: &str = "plurx_audio_equivalence_v1";
-pub const SCHEMA: u32 = 1;
+// A v1 reader accepts *any* algorithm under schema 1. Keep the graft
+// location stable but change the schema so it cannot act on v2 results.
+pub const SCHEMA: u32 = 2;
 /// The measurement revision. A record from an earlier revision is measured
-/// again (see [`needs_read_sql`]); thresholds and windows below belong to it.
-pub const ALGORITHM: u32 = 1;
+/// again (see [`needs_measure_sql`]); thresholds and windows below belong to it.
+pub const ALGORITHM: u32 = 2;
 
 /// Sample rate the centre channels are decoded to.
 pub const SAMPLE_RATE: u32 = 8_000;
@@ -190,6 +192,11 @@ fn bounded(mut text: String) -> String {
     text
 }
 
+// V1 evidence remains usable until the scanner replaces it.
+fn known_revision(schema: u32, algorithm: u32) -> bool {
+    matches!((schema, algorithm), (1, 1) | (SCHEMA, ALGORITHM))
+}
+
 impl AudioEquivalenceRecord {
     pub fn measured(ffmpeg: impl Into<String>, pairs: Vec<PairVerdict>) -> Self {
         Self::Measured {
@@ -218,8 +225,7 @@ impl AudioEquivalenceRecord {
                 ffmpeg,
                 pairs,
             } => {
-                *schema == SCHEMA
-                    && *algorithm >= 1
+                known_revision(*schema, *algorithm)
                     && ffmpeg.len() <= MAX_REASON
                     && pairs.len() <= MAX_PAIRS
                     && pairs.iter().all(|pair| {
@@ -238,7 +244,7 @@ impl AudioEquivalenceRecord {
                 schema,
                 algorithm,
                 reason,
-            } => *schema == SCHEMA && *algorithm >= 1 && reason.len() <= MAX_REASON,
+            } => known_revision(*schema, *algorithm) && reason.len() <= MAX_REASON,
         }
     }
 
@@ -475,6 +481,36 @@ fn ncc(a: &[f64], b: &[f64], lag: i64) -> f64 {
     cross / (energy_a * energy_b).sqrt()
 }
 
+// Evaluate b[i + fraction] with one fixed delay for the entire window.
+// At 8 kHz, rounding even 0.3 samples can dominate a lossy re-encode's
+// residual. A Lanczos window limits ringing and normalization preserves DC.
+// Use only complete kernels so padding cannot create apparent agreement.
+const RADIUS: usize = 31;
+
+fn fractional_delay(samples: &[f64], fraction: f64) -> Vec<f64> {
+    fn sinc(x: f64) -> f64 {
+        let phase = std::f64::consts::PI * x;
+        if phase == 0.0 {
+            1.0
+        } else {
+            phase.sin() / phase
+        }
+    }
+    let mut taps = [0.0; 2 * RADIUS + 1];
+    for (i, tap) in taps.iter_mut().enumerate() {
+        let x = i as f64 - RADIUS as f64 - fraction;
+        *tap = sinc(x) * sinc(x / (RADIUS + 1) as f64);
+    }
+    let total = taps.iter().sum::<f64>();
+    for tap in &mut taps {
+        *tap /= total;
+    }
+    samples
+        .windows(taps.len())
+        .map(|window| window.iter().zip(&taps).map(|(s, t)| s * t).sum())
+        .collect()
+}
+
 /// Measure one window of two centre channels decoded from the same seek,
 /// both mono at [`SAMPLE_RATE`].
 ///
@@ -543,7 +579,8 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
         0.0
     };
     let lag_us = ((lag as f64 + offset) * 1_000_000.0 / f64::from(SAMPLE_RATE)).round() as i64;
-    // Agreement, block by block, at the best integer lag.
+    // Use the same fractional estimate for correlation and residual.
+    // Never re-fit individual blocks: that could hide a changed edit.
     let (start_a, start_b) = if lag >= 0 {
         (0, lag as usize)
     } else {
@@ -554,9 +591,21 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
         &a64[start_a..start_a + overlap],
         &b64[start_b..start_b + overlap],
     );
+    let shifted;
+    let (x, y) = if offset.abs() * 1_000_000.0 < 0.5 * f64::from(SAMPLE_RATE) {
+        // No fractional component at the stored microsecond precision.
+        (x, y)
+    } else {
+        shifted = fractional_delay(y, offset);
+        (&x[RADIUS..overlap - RADIUS], shifted.as_slice())
+    };
     let block = BLOCK_SECONDS * SAMPLE_RATE as usize;
     let (mut score, mut residual_db, mut active) = (f64::INFINITY, f64::NEG_INFINITY, 0);
-    for (x, y) in x.chunks_exact(block).zip(y.chunks_exact(block)) {
+    // Cover the tail even when alignment leaves a partial block. Anchor
+    // the last complete block at the end instead of discarding up to 2 s.
+    for at in (0..x.len()).step_by(block) {
+        let start = at.min(x.len() - block);
+        let (x, y) = (&x[start..start + block], &y[start..start + block]);
         let level = |v: &[f64]| v.iter().map(|s| s * s).sum::<f64>() / v.len() as f64;
         if level(x) < VOICED_POWER && level(y) < VOICED_POWER {
             continue;
@@ -673,7 +722,7 @@ pub fn job_key(file_id: i64, size: i64, mtime: i64) -> String {
 /// audio by its probed profile, and no record from the current
 /// [`ALGORITHM`]. The pass itself decides the exact pairs and records a
 /// source with none as measured with no pairs, so the predicate never
-/// selects it again. The `1` is pinned to [`ALGORITHM`] by a test.
+/// selects it again. The revision is pinned to [`ALGORITHM`] by a test.
 macro_rules! needs_measure_sql {
     ($probe:literal, $streams:literal) => {
         concat!(
@@ -690,7 +739,7 @@ macro_rules! needs_measure_sql {
             ",'$.plurx_audio_equivalence_v1') IS NULL OR ",
             "COALESCE(json_extract(",
             $probe,
-            ",'$.plurx_audio_equivalence_v1.algorithm'),0) < 1))"
+            ",'$.plurx_audio_equivalence_v1.algorithm'),0) < 2))"
         )
     };
 }
@@ -772,6 +821,84 @@ mod tests {
             TrackIdentity::of(&streams[0]).expect("a"),
             TrackIdentity::of(&streams[1]).expect("b"),
         )
+    }
+
+    #[test]
+    fn fractional_delay_preserves_a_match_but_not_a_changed_line() {
+        // Generate both tracks analytically, independently of the interpolator.
+        let signal = |delay: f64| -> Vec<f32> {
+            (0..WINDOW_SECONDS as usize * SAMPLE_RATE as usize)
+                .map(|i| {
+                    let t = (i as f64 - delay) / f64::from(SAMPLE_RATE);
+                    let phase = std::f64::consts::TAU * t;
+                    let envelope = 0.25 + 0.2 * (phase * (1.3 + 0.05 * t)).sin();
+                    (envelope
+                        * ((phase * (300.0 + 21.0 * t)).sin()
+                            + (phase * (1500.0 + 17.0 * t)).cos())) as f32
+                })
+                .collect()
+        };
+        let film = signal(0.0);
+        for delay in [-36.49, 36.32, 36.0] {
+            let mut other = signal(delay);
+            let window = measure_window(&film, &other);
+            assert!(
+                (window.lag_us as f64 - delay * 125.0).abs() < 12.0,
+                "{window:?}"
+            );
+            let (a, b) = identities();
+            assert_eq!(
+                judge(a, b, &[window; WINDOWS]).verdict,
+                Verdict::Equivalent,
+                "{window:?}"
+            );
+            // A mismatch confined to the last second must still count.
+            let last = other.len() - SAMPLE_RATE as usize;
+            // Reverse just the last line, preserving its power exactly.
+            other[last..].reverse();
+            let mut windows = [window; WINDOWS];
+            windows[WINDOWS - 1] = measure_window(&film, &other);
+            let (a, b) = identities();
+            assert_eq!(judge(a, b, &windows).verdict, Verdict::Different);
+
+            other[last..].fill(0.0);
+            let edited = measure_window(&film, &other);
+            assert!(
+                edited.voiced && edited.residual_db > MAX_RESIDUAL_DB,
+                "{edited:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn revision_two_schedules_a_rescan_without_reinterpreting_future_records() {
+        let db = rusqlite::Connection::open_in_memory().expect("SQLite");
+        let query = format!("SELECT {}", needs_measure_sql!("?1", "?2"));
+        let tracks = serde_json::to_string(&wild_robot()).expect("tracks");
+        let mut record = AudioEquivalenceRecord::measured("test", vec![]);
+        for (schema, algorithm, expected) in [
+            (1, 1, true),
+            (1, 2, false),
+            (2, 1, false),
+            (2, 2, true),
+            (2, 3, false),
+        ] {
+            if let AudioEquivalenceRecord::Measured {
+                schema: s,
+                algorithm: a,
+                ..
+            } = &mut record
+            {
+                *s = schema;
+                *a = algorithm;
+            }
+            assert_eq!(record.well_formed(), expected);
+            let doc = serde_json::json!({ PROBE_FIELD: &record }).to_string();
+            let needs: bool = db
+                .query_row(&query, [&doc, &tracks], |row| row.get(0))
+                .expect("selection");
+            assert_eq!(needs, algorithm < ALGORITHM);
+        }
     }
 
     #[test]
@@ -959,8 +1086,8 @@ mod tests {
 
     #[test]
     fn the_needs_measure_predicate_names_the_current_algorithm() {
-        assert_eq!(ALGORITHM, 1, "update the literal in needs_measure_sql");
-        assert!(needs_measure_sql!("p", "s").contains("< 1"));
-        assert!(job_key(7, 100, 200).ends_with("algorithm1"));
+        assert_eq!(ALGORITHM, 2, "update the literal in needs_measure_sql");
+        assert!(needs_measure_sql!("p", "s").contains("< 2"));
+        assert!(job_key(7, 100, 200).ends_with("algorithm2"));
     }
 }
