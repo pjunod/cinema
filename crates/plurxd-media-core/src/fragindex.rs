@@ -1748,13 +1748,7 @@ fn identity_for_transform(
     video: transcode::CopyVideoOptions,
     transform: Option<&str>,
 ) -> SourceIdentity {
-    let mut recipe = transcode::copy_video_args(file, video);
-    if video.dolby_vision_refit().is_none() && video.hdr10plus_generated().is_none() {
-        recipe.push(format!(
-            "--plurx-copy-landing-clock={}",
-            plurx_core::segplan::COPY_LANDING_CLOCK_REVISION
-        ));
-    }
+    let mut recipe = transcode::indexed_copy_video_args(file, video);
     if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
         // A failed pre-repair P5 index is a terminal persisted refusal.
         // Move only the affected recipe so it can rebuild after upgrading.

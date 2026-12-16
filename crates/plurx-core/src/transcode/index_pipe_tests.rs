@@ -37,6 +37,45 @@ fn hevc_dv() -> MediaFile {
 }
 
 #[test]
+fn shared_index_fingerprint_argv_preserves_previous_recipes() {
+    let mut avc = hevc_dv();
+    avc.video_codec = Some("h264".into());
+    avc.hdr = None;
+    avc.hdr_format = None;
+    let hevc = hevc_dv();
+    let ordinary = CopyVideoOptions::new(false, false);
+    let retained = CopyVideoOptions::new(true, true).with_parameter_set_retention(true);
+    let refit = ordinary
+        .with_dolby_vision_conversion(true)
+        .with_dolby_vision_refit(Some([1; 32]));
+    let generated = ordinary.with_hdr10plus_generated(Some([2; 32]));
+    assert!(refit.dolby_vision_refit().is_some());
+    assert!(generated.hdr10plus_generated().is_some());
+    let landing_revision = format!(
+        "--plurx-copy-landing-clock={}",
+        crate::segplan::COPY_LANDING_CLOCK_REVISION
+    );
+    for (source, options, had_landing_revision) in [
+        (&avc, ordinary, true),
+        (&hevc, ordinary, true),
+        (&hevc, retained, true),
+        (&hevc, refit, false),
+        (&hevc, generated, false),
+    ] {
+        let mut original = copy_video_args(source, options);
+        if had_landing_revision {
+            original.push(landing_revision.clone());
+        }
+        let shared = indexed_copy_video_args(source, options);
+        assert_eq!(shared, original);
+        assert_eq!(
+            crate::segplan::argv_fingerprint(&shared),
+            crate::segplan::argv_fingerprint(&original),
+        );
+    }
+}
+
+#[test]
 fn retained_parameter_sets_keep_hls_sample_entries_and_preserve_needed_updates() {
     for (hdr, label, compatibility, preserve, sample_entry) in [
         (None, None, None, false, "hvc1"),

@@ -328,10 +328,10 @@
       {
         "table": "39 bounded process cancellation",
         "source": "crates/plurx-core/src/process/bounded.rs",
-        "anchor": "pub async fn cancellable<T>(",
+        "anchor": "pub fn cancellable<F: std::future::Future>(",
         "scope": "item",
         "item": "fn cancellable",
-        "item_sha256": "7d641c4feae7e5908dad139835b5de22e28e0160d077056590d81c7642d104b3"
+        "item_sha256": "78a7d5f249036f1a57a9adf1937bcd839daab097b4bc12fffbd9a90055872f1c"
       },
       {
         "table": "40 provider item deadline",
