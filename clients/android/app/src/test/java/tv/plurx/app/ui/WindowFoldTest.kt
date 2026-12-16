@@ -118,4 +118,29 @@ class WindowFoldTest {
         assertNull(liveTvTabletopPicture(NodeFold(850.dp, 760.dp, null)))
         assertNull(liveTvTabletopPicture(null))
     }
+
+    @Test
+    fun seasonsFillTheRightPaneAsAGrid() {
+        val seasons = (1L..6L).map { Item(id = it, kind = "season", title = "Season $it") }
+        val show = ItemDetail(item = Item(id = 9, kind = "show", title = "Saltmarsh"), children = seasons)
+        // 426 dp right of the hinge with 24 dp margins: two 132 dp posters a row.
+        val columns = detailChildColumns(426.dp, 24.dp)
+        assertEquals(2, columns)
+        assertEquals(DetailPane.Children to 2, detailRemoteTarget("detail-child:1", false, show, split = true, childColumns = columns))
+        assertEquals(DetailPane.Children to 4, detailRemoteTarget("detail-child:5", false, show, split = true, childColumns = columns))
+        assertEquals(1, detailChildColumns(100.dp, 24.dp))
+    }
+
+    @Test
+    fun aSpreadIsDrawnOnlyWithItsOwnPages() {
+        val pair = ReaderSpread(listOf(1, 2), SpreadLayout.Pair)
+        val next = ReaderSpread(listOf(3, 4), SpreadLayout.Pair)
+        val rendered = RenderedSpread(pair, Result.success(listOf("p2", "p3")))
+        assertEquals(listOf("p2", "p3"), renderedFor(rendered, pair)?.getOrNull())
+        // Turning the page: the old bitmaps are not drawn under the new spread.
+        assertNull(renderedFor(rendered, next))
+        // A single old page never fills a pair.
+        assertNull(renderedFor(RenderedSpread(pair, Result.success(listOf("p2"))), pair))
+        assertNull(renderedFor<String>(null, pair))
+    }
 }

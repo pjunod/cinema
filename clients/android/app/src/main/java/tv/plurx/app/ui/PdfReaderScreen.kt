@@ -161,10 +161,12 @@ fun PdfReaderScreen(fileId: Long, expectedSize: Long, onExit: () -> Unit) {
             ReaderSpread(listOf(pageIndex), SpreadLayout.Single)
         }
     }
-    val pages by produceState<Result<List<Bitmap>>?>(null, pdf, spread) {
+    // Bitmaps travel with the spread they were rendered for: while the next
+    // spread renders, the old bitmaps are never drawn under its layout or label.
+    val rendered by produceState<RenderedSpread<Bitmap>?>(null, pdf, spread) {
         val document = pdf ?: return@produceState
         val shown = spread ?: return@produceState
-        value = try {
+        value = RenderedSpread(shown, try {
             Result.success(withContext(Dispatchers.IO) {
                 document.renderLock.withLock {
                     val rendered = mutableListOf<Bitmap>()
@@ -181,8 +183,9 @@ fun PdfReaderScreen(fileId: Long, expectedSize: Long, onExit: () -> Unit) {
             throw cancelled
         } catch (failure: Exception) {
             Result.failure(failure)
-        }
+        })
     }
+    val pages = renderedFor(rendered, spread)
 
     Column(Modifier.fillMaxSize().then(readerNodeModifier)) {
         Row(
@@ -218,7 +221,7 @@ fun PdfReaderScreen(fileId: Long, expectedSize: Long, onExit: () -> Unit) {
                         shown == null || pages == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
                         }
-                        pages?.isFailure == true -> Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                        pages.isFailure -> Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
                             Text("Cinema could not render this PDF page.", color = MaterialTheme.colorScheme.error)
                             if (first > 0) Button(onClick = { pageIndex = first - 1 }) { Text("Previous page") }
                         }
@@ -226,13 +229,13 @@ fun PdfReaderScreen(fileId: Long, expectedSize: Long, onExit: () -> Unit) {
                             Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                             contentAlignment = Alignment.TopCenter,
                         ) {
-                            PdfPage(pages!!.getOrThrow().first(), shown.pages.first())
+                            PdfPage(pages.getOrThrow().first(), shown.pages.first())
                         }
                         // The hinge can go before the spread is recomputed without it.
                         fold == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
                         }
-                        else -> PdfSpread(pages!!.getOrThrow(), shown, fold.start, fold.end)
+                        else -> PdfSpread(pages.getOrThrow(), shown, fold.start, fold.end)
                     }
                 }
             }
@@ -260,6 +263,13 @@ private fun renderPdfPage(renderer: PdfRenderer, pageIndex: Int): Bitmap {
 }
 
 /** How a spread sits around the hinge. */
+/** Pages rendered for one spread. */
+internal data class RenderedSpread<B>(val spread: ReaderSpread, val pages: Result<List<B>>)
+
+/** The rendered pages if they belong to [spread]; null while it is still rendering. */
+internal fun <B> renderedFor(rendered: RenderedSpread<B>?, spread: ReaderSpread?): Result<List<B>>? =
+    rendered?.takeIf { spread != null && it.spread == spread && it.pages.getOrNull()?.size.let { size -> size == null || size == spread.pages.size } }?.pages
+
 internal enum class SpreadLayout {
     /** No hinge: one page, full width, scrolled, as the reader always drew it. */
     Single,

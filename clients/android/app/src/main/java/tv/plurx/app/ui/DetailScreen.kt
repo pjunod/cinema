@@ -252,6 +252,10 @@ private fun DetailContent(
         detailSplit(it.width, it.span, hasChildren = detail.children.isNotEmpty(), television = formFactor == FormFactor.Television)
     }
     val childList = rememberLazyListState()
+    // Seasons (or other poster children) fill the right pane as a grid.
+    val childColumns = if (split != null && paneNode != null) {
+        detailChildColumns(paneNode.width - split.firstWidth - split.gap, side)
+    } else 1
     val remoteKeys = detailRemoteKeys(
         marquee = marquee && split == null,
         actions = buildList {
@@ -267,7 +271,7 @@ private fun DetailContent(
         detail = detail,
     )
     RemoteOrder(remoteKeys) { key ->
-        val (pane, index) = detailRemoteTarget(key, marquee, detail, split != null)
+        val (pane, index) = detailRemoteTarget(key, marquee, detail, split != null, childColumns)
         scope.launch { (if (pane == DetailPane.Children) childList else remoteList).scrollToItem(index) }
     }
     val actions: @Composable () -> Unit = {
@@ -307,7 +311,7 @@ private fun DetailContent(
                 onSelection = {
                     // Opens the existing picker: the Info section's version and
                     // track choices, scrolled into view with focus moved there.
-                    val target = detailRemoteTarget("choice:Version", marquee, detail, split != null).second
+                    val target = detailRemoteTarget("choice:Version", marquee, detail, split != null, childColumns).second
                     scope.launch {
                         remoteList.animateScrollToItem(target)
                         runCatching { mediaFocus.requestFocus() }
@@ -472,6 +476,19 @@ private fun DetailContent(
                         }
                     }
                 }
+            } else if (split != null) {
+                items(detail.children.chunked(childColumns), key = { row -> "child-row:${row.first().id}" }) { row ->
+                    Row(
+                        Modifier.padding(start = side, end = side, bottom = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(DetailChildGap),
+                    ) {
+                        row.forEach { child ->
+                            CompositionLocalProvider(LocalRemoteItemPrefix provides "detail-child") {
+                                PosterCard(child, width = DetailChildWidth) { onOpenItem(child.id) }
+                            }
+                        }
+                    }
+                }
             } else {
                 item {
                     LazyRow(
@@ -563,21 +580,29 @@ internal fun detailSplit(width: Dp, fold: FoldSpanDp?, hasChildren: Boolean, tel
 
 internal enum class DetailPane { Main, Children }
 
+/** Poster width and gap in the split page's grid of seasons. */
+internal val DetailChildWidth = 132.dp
+internal val DetailChildGap = 16.dp
+
+/** How many posters fit across the right pane between its [side] margins. */
+internal fun detailChildColumns(paneWidth: Dp, side: Dp): Int =
+    ((paneWidth - side * 2 + DetailChildGap) / (DetailChildWidth + DetailChildGap)).toInt().coerceAtLeast(1)
+
 /**
  * Which list a companion-remote key scrolls, and to which item. One column:
  * [detailRemoteListIndex]. Split: the children pane starts with a spacer and
  * its heading; the details pane is the header, the media section and the
  * editions, in that order whatever the layout.
  */
-internal fun detailRemoteTarget(key: String, marquee: Boolean, detail: ItemDetail, split: Boolean): Pair<DetailPane, Int> {
+internal fun detailRemoteTarget(key: String, marquee: Boolean, detail: ItemDetail, split: Boolean, childColumns: Int = 1): Pair<DetailPane, Int> {
     if (!split) return DetailPane.Main to detailRemoteListIndex(key, marquee, detail)
     val episode = detail.children.indexOfFirst { "detail-episode:${it.id}" == key }
-    val child = detail.children.any { "detail-child:${it.id}" == key }
+    val child = detail.children.indexOfFirst { "detail-child:${it.id}" == key }
     val edition = detail.editions.any { "detail-edition:${it.id}" == key }
     val mediaOffset = if (detail.files.isNotEmpty()) 1 else 0
     return when {
         episode >= 0 -> DetailPane.Children to 2 + episode
-        child -> DetailPane.Children to 2
+        child >= 0 -> DetailPane.Children to 2 + child / childColumns.coerceAtLeast(1)
         edition -> DetailPane.Main to 1 + mediaOffset + 1
         key.startsWith("choice:") -> DetailPane.Main to 1
         else -> DetailPane.Main to 0
