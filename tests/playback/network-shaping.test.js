@@ -341,17 +341,19 @@ test("steady frame window excludes preload time but preserves later and switch g
     "no new callback after the origin remains an open blackout");
 });
 
-test("VOD readiness requires a published index for the selected file", () => {
-  const detail = { files: [
-    { id: 1, vod_index_status: "indexed" },
-    { id: 42, vod_index_status: "pending" },
-  ] };
-  assert.equal(lab.hasPublishedFragmentIndex(detail, 42), false);
-  assert.equal(lab.hasPublishedFragmentIndex(null, 42), false);
-  detail.files[1].vod_index_status = "partial";
-  assert.equal(lab.hasPublishedFragmentIndex(detail, 42), false);
-  detail.files[1].vod_index_status = "indexed";
-  assert.equal(lab.hasPublishedFragmentIndex(detail, 42), true);
+test("VOD readiness without filenames requires an indexed scanned copy candidate", async () => {
+  const files = new Map([
+    ["encoded.mp4", {item_id: 3, id: 30, video_codec: "mpeg4"}],
+    ["avc.mp4", {item_id: 4, id: 40, video_codec: "h264"}],
+    ["hevc.mp4", {item_id: 5, id: 50, video_codec: "hevc"}],
+  ]);
+  const targets = lab.fragmentIndexTargets(files, []);
+  await assert.rejects(lab.requireFragmentIndexes([], false, async () => ({})), /no eligible/);
+  assert.deepEqual(targets.map(file => file.id), [40, 50]);
+  const other = async () => ({files: [{id: 30, vod_index_status: "indexed"}]});
+  await assert.rejects(lab.requireFragmentIndexes(targets, false, other), /40=missing.*50=missing/);
+  const ready = async id => ({files: [{id: 50, vod_index_status: id === 5 ? "indexed" : "pending"}]});
+  assert.equal(await lab.requireFragmentIndexes(targets, false, ready), true);
 });
 
 // ---------------------------------------------------------------- profiles
@@ -2876,11 +2878,29 @@ test("API parsing preserves opaque 64-bit ids for later routes", () => {
   assert.equal(parsed.nested.item_id, "-9007199254740993");
 });
 
-test("VOD readiness matches the exact opaque file id", () => {
-  const detail = { files: [{ id: "8622887431169855001", vod_index_status: "indexed" }] };
-  assert.equal(lab.hasPublishedFragmentIndex(detail, "8622887431169855001"), true);
-  assert.equal(lab.hasPublishedFragmentIndex(detail, "862288743116985500"), false);
-  assert.equal(lab.hasPublishedFragmentIndex(detail, "8622887431169855000"), false);
+test("VOD readiness requires exact indexed files together and reads each item once", async () => {
+  const large = "8622887431169855001";
+  const targets = [{item_id: large, id: 4}, {item_id: large, id: large}, {item_id: 2, id: 8}];
+  const reads = [];
+  let status = "partial";
+  const detail = async id => {
+    reads.push(id);
+    if (id === 2) return {files: [{id: 8, vod_index_status: "indexed"}]};
+    return {files: [
+      {id: 42, vod_index_status: "indexed"},
+      {id: "4", vod_index_status: "indexed"},
+      {id: "8622887431169855000", vod_index_status: "indexed"},
+      {id: large, vod_index_status: status},
+    ]};
+  };
+  await assert.rejects(lab.requireFragmentIndexes(targets, true, detail), /8622887431169855001=partial/);
+  status = "indexed";
+  reads.length = 0;
+  assert.equal(await lab.requireFragmentIndexes(targets, true, detail), true);
+  assert.deepEqual(reads, [large, 2]);
+  await assert.rejects(lab.requireFragmentIndexes(targets, true, async () => ({files: [
+    {id: large, vod_index_status: "indexed"}, {id: 42, vod_index_status: "indexed"},
+  ]})), /4=missing.*8=missing/);
 });
 
 test("actual Auto pressure uses the profile's own links, never rates derived from the costs", () => {
