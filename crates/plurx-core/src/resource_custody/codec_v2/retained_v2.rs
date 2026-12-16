@@ -170,7 +170,7 @@ impl RetainedAssetsV2 {
         Ok(())
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn indexed_output_commitment(&self) -> Option<([u8; 32], [u8; 32])> {
         self.indexed_output
             .as_ref()
