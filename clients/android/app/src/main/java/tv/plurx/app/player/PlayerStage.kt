@@ -172,3 +172,46 @@ internal fun dockedOutcome(outcome: PlayerInputOutcome, input: PlayerContractInp
     PlayerInputOutcome.ToggleChrome -> PlayerInputOutcome.Ignore
     else -> outcome
 }
+
+/**
+ * The transport's visibility: the viewer's request, or always while docked.
+ * Writes go to the request, so hiding while docked takes effect on undocking
+ * and nothing a docked stage ignores is lost or invented.
+ */
+internal class DockedChrome(
+    private val requested: androidx.compose.runtime.MutableState<Boolean>,
+    private val docked: androidx.compose.runtime.State<Boolean>,
+) {
+    operator fun getValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>): Boolean = requested.value || docked.value
+    operator fun setValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>, value: Boolean) {
+        requested.value = value
+    }
+}
+
+/** Whether the idle timer runs: never while docked, where the transport stays. */
+internal fun idleHideArmed(playing: Boolean, panelOpen: Boolean, previewing: Boolean, failed: Boolean, docked: Boolean): Boolean =
+    playing && !panelOpen && !previewing && !failed && !docked
+
+/** The largest transport, as approved for tabletop: a 96 dp play button and 68 dp skips. */
+internal const val TransportMaxScale = 96f / 56f
+
+/**
+ * How much larger than the overlay's the docked transport is drawn: as large
+ * as the dock allows, up to [TransportMaxScale]. The dock must hold the five
+ * buttons across (less 28 dp margins and four gaps) and grows from today's
+ * size at 200 dp tall to the largest at 400 dp. The overlay stays at 1.
+ */
+internal fun PlayerStage.transportScale(width: Dp, height: Dp): Float {
+    val (dockWidth, dockHeight) = when (this) {
+        PlayerStage.Overlay -> return 1f
+        is PlayerStage.Tabletop -> width to height - dockTop
+        is PlayerStage.Companion -> splitStart to height - pictureHeight
+    }
+    val across = (dockWidth - 56.dp - 32.dp) / (48.dp * 4 + 56.dp)
+    val tall = 1f + (TransportMaxScale - 1f) * ((dockHeight - 200.dp) / 200.dp).coerceIn(0f, 1f)
+    return minOf(across, tall).coerceIn(1f, TransportMaxScale)
+}
+
+/** A skip button's size at [scale]: 48 dp at 1, 68 dp at [TransportMaxScale]. */
+internal fun transportSkipSize(scale: Float): Dp =
+    48.dp + 20.dp * ((scale - 1f) / (TransportMaxScale - 1f)).coerceIn(0f, 1f)

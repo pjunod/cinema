@@ -60,6 +60,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VerticalSplit
@@ -77,6 +78,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.rememberCoroutineScope
@@ -892,7 +894,8 @@ private fun PlayerContent(
     var pendingMs by remember(controller) { mutableStateOf<Long?>(null) }
     var timelineFocused by remember { mutableStateOf(false) }
     var isPlaying by remember(controller) { mutableStateOf(playbackIntent.playbackRequested) }
-    var controlsVisible by remember { mutableStateOf(true) }
+    // What the viewer asked for; what is on screen is `controlsVisible` below.
+    val chromeRequest = remember { mutableStateOf(true) }
     var panel by remember { mutableStateOf<PlayerPanel?>(null) }
     var statsMode by remember(preferences.playbackInfoMode) {
         mutableStateOf(PlaybackStatsMode.fromStorage(preferences.playbackInfoMode))
@@ -953,13 +956,27 @@ private fun PlayerContent(
     } ?: PlayerStage.Overlay
     val companionHidden = stage !is PlayerStage.Companion && stage !is PlayerStage.Tabletop && stageNode != null &&
         companionFits(stageNode.width, stageNode.height, videoAspectRatio, television, isInPip, plan.isAudioOnly)
-    // A docked transport is always shown: dockedOutcome never hides it.
-    LaunchedEffect(stage.docked) { if (stage.docked) controlsVisible = true }
+    // The transport is on screen while docked or while the viewer's chrome is
+    // up. Read through a State, so a timer or callback started in another
+    // stage sees the stage as it is now (docs/clients/ANDROID-FOLDABLES.md §3).
+    val dockedNow = rememberUpdatedState(stage.docked)
+    val dockedChrome = remember { DockedChrome(chromeRequest, dockedNow) }
+    var controlsVisible by dockedChrome
+    // Leaving a docked stage shows the overlay chrome, and the idle timer
+    // below hides it again.
+    LaunchedEffect(stage.docked) { if (!stage.docked) controlsVisible = true }
+    // On a table the dock offers the next episode, found by the same lookup
+    // autoplay uses; nothing is offered for a film or a last episode.
+    val tabletopNext by produceState<PlaybackTarget?>(null, itemId, stage is PlayerStage.Tabletop) {
+        value = if (stage is PlayerStage.Tabletop && plan.nextAudiobookPartId == null) {
+            catchingUnlessCancelled { vm.nextEpisode(itemId) }.getOrNull()
+        } else null
+    }
     // The panel, its quality chip, and the wait overlay consume session status.
     // Prepared replacement is also checked by the controller itself.
     SideEffect {
         controller.statusPollingVisible = {
-            !isInPip && (panel != null || stripPinned || controlsVisible || stage.docked || findingNext || progressFault != null)
+            !isInPip && (panel != null || stripPinned || controlsVisible || findingNext || progressFault != null)
         }
     }
 
@@ -1046,7 +1063,7 @@ private fun PlayerContent(
         // runtime does not promise to deliver before the next key arrives —
         // so asking it first let a direction scrub chrome nobody could see,
         // which is the one thing ruling 1 forbids.
-        !controlsVisible && !stage.docked -> PlayerInputState.Hidden
+        !controlsVisible -> PlayerInputState.Hidden
         timelineFocused && pendingMs != null -> PlayerInputState.Scrub
         timelineFocused -> PlayerInputState.Timeline
         else -> PlayerInputState.Transport
@@ -1067,7 +1084,7 @@ private fun PlayerContent(
 
     fun applyOutcome(routed: PlayerInputOutcome, input: PlayerContractInput,
         exitOrigin: PlaybackExitOrigin = PlaybackExitOrigin.Input): Boolean {
-        val outcome = if (stage.docked) dockedOutcome(routed, input) else routed
+        val outcome = if (dockedNow.value) dockedOutcome(routed, input) else routed
         fun commitPreview() {
             pendingMs?.let(::seekWithMarkerUndo)
             pendingMs = null
@@ -1524,8 +1541,8 @@ private fun PlayerContent(
             }
         }
     }
-    LaunchedEffect(lastInteraction, isPlaying, panel, pendingMs, blockingFault) {
-        if (isPlaying && panel == null && pendingMs == null && blockingFault == null) {
+    LaunchedEffect(lastInteraction, isPlaying, panel, pendingMs, blockingFault, stage.docked) {
+        if (idleHideArmed(isPlaying, panel != null, pendingMs != null, blockingFault != null, stage.docked)) {
             delay(PlayerInputPolicy.HIDE_AFTER_MS)
             applyOutcome(
                 PlayerInputPolicy.route(
@@ -1812,6 +1829,8 @@ private fun PlayerContent(
             Controls(
                 modifier = stage.controlsModifier(),
                 docked = stage.docked,
+                transportScale = stageNode?.let { stage.transportScale(it.width, it.height) } ?: 1f,
+                onNextEpisode = tabletopNext?.let { next -> { playNext(next) } },
                 onShowCompanion = if (companionHidden) { { vm.setPlayerCompanion(true) } } else null,
                 diagnosticGeneration = controller.diagnosticAuthorizationGeneration,
                 title = plan.title,
@@ -2109,6 +2128,10 @@ internal fun Controls(
     docked: Boolean = false,
     /** Shown when the companion panel would fit but the viewer hid it. */
     onShowCompanion: (() -> Unit)? = null,
+    /** Docked: how much larger the transport is drawn (PlayerStage.transportScale). */
+    transportScale: Float = 1f,
+    /** Tabletop, for an episode with a next one. */
+    onNextEpisode: (() -> Unit)? = null,
     diagnosticGeneration: Long? = null,
     title: String,
     subtitle: String? = null,
@@ -2215,6 +2238,11 @@ internal fun Controls(
                     Icon(Icons.Filled.PictureInPictureAlt, contentDescription = "Picture in picture", tint = Color.White)
                 }
             }
+            if (onNextEpisode != null) {
+                TvIconButton(onClick = onNextEpisode) {
+                    Icon(Icons.Filled.SkipNext, contentDescription = "Next episode", tint = Color.White)
+                }
+            }
             if (onShowCompanion != null) {
                 TvIconButton(onClick = onShowCompanion) {
                     Icon(Icons.Filled.VerticalSplit, contentDescription = "Show panel", tint = Color.White)
@@ -2259,6 +2287,8 @@ internal fun Controls(
             Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                // A large docked transport spreads over its dock.
+                .then(if (transportScale > 1f) Modifier.fillMaxHeight() else Modifier)
                 .then(
                     if (docked) Modifier else Modifier.background(
                         Brush.verticalGradient(
@@ -2268,7 +2298,7 @@ internal fun Controls(
                 )
                 .padding(horizontal = if (formFactor == FormFactor.Compact) 12.dp else 28.dp)
                 .padding(top = if (docked) 56.dp else 72.dp, bottom = 22.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = if (transportScale > 1f) Arrangement.SpaceEvenly else Arrangement.spacedBy(6.dp),
         ) {
             if (!marquee) Text(
                 playerHeading(title, subtitle),
@@ -2355,9 +2385,10 @@ internal fun Controls(
                         TransportOptions()
                     }
                 } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp * transportScale)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
                             TransportButtons(
+                                scale = transportScale,
                                 isPlaying = isPlaying,
                                 timelineAbove = durationMs > 0L,
                                 focus = resolvedFocus,
@@ -2390,8 +2421,8 @@ internal fun playerContextLine(releaseDate: String?, runtimeLabel: String?): Str
     ).takeIf { it.isNotEmpty() }?.joinToString("   ·   ")
 
 @Composable
-private fun SeekArrows(count: Int, backward: Boolean, label: String) {
-    Canvas(Modifier.size(34.dp).semantics { contentDescription = label }) {
+private fun SeekArrows(count: Int, backward: Boolean, label: String, extent: Dp = 34.dp) {
+    Canvas(Modifier.size(extent).semantics { contentDescription = label }) {
         val scale = size.width / 32f
         val top = (size.height - 24f * scale) / 2f
         fun x(value: Float): Float = (if (backward) 32f - value else value) * scale
@@ -2410,6 +2441,8 @@ private fun SeekArrows(count: Int, backward: Boolean, label: String) {
 
 @Composable
 private fun TransportButtons(
+    /** 1 everywhere but a roomy dock; see PlayerStage.transportScale. */
+    scale: Float = 1f,
     isPlaying: Boolean,
     timelineAbove: Boolean,
     focus: PlayerControlFocus,
@@ -2438,47 +2471,53 @@ private fun TransportButtons(
         .focusProperties { up = if (timelineAbove) focus.timeline else FocusRequester.Cancel }
         .onFocusChanged { if (it.isFocused) onFocused(control) }
 
+    val skip = transportSkipSize(scale)
+    val arrows = 34.dp * (skip / 48.dp)
     Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp * scale),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TvIconButton(onClick = onSeekBack30, modifier = modifier(PlayerControlId.SkipBack30, 48.dp)) {
+        TvIconButton(onClick = onSeekBack30, modifier = modifier(PlayerControlId.SkipBack30, skip)) {
             SeekArrows(
                 count = 3,
                 backward = true,
                 label = "Back 30 seconds",
+                extent = arrows,
             )
         }
-        TvIconButton(onClick = onSeekBack, modifier = modifier(PlayerControlId.SkipBack, 48.dp)) {
+        TvIconButton(onClick = onSeekBack, modifier = modifier(PlayerControlId.SkipBack, skip)) {
             SeekArrows(
                 count = 2,
                 backward = true,
                 label = "Back 10 seconds",
+                extent = arrows,
             )
         }
         TvIconButton(
             onClick = onPlayPause,
-            modifier = modifier(PlayerControlId.PlayPause, 56.dp),
+            modifier = modifier(PlayerControlId.PlayPause, 56.dp * scale),
         ) {
             Icon(
                 if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 contentDescription = if (isPlaying) "Pause" else "Play",
                 tint = Color.White,
-                modifier = Modifier.size(42.dp),
+                modifier = Modifier.size(42.dp * scale),
             )
         }
-        TvIconButton(onClick = onSeekForward, modifier = modifier(PlayerControlId.SkipForward, 48.dp)) {
+        TvIconButton(onClick = onSeekForward, modifier = modifier(PlayerControlId.SkipForward, skip)) {
             SeekArrows(
                 count = 2,
                 backward = false,
                 label = "Forward 10 seconds",
+                extent = arrows,
             )
         }
-        TvIconButton(onClick = onSeekForward30, modifier = modifier(PlayerControlId.SkipForward30, 48.dp)) {
+        TvIconButton(onClick = onSeekForward30, modifier = modifier(PlayerControlId.SkipForward30, skip)) {
             SeekArrows(
                 count = 3,
                 backward = false,
                 label = "Forward 30 seconds",
+                extent = arrows,
             )
         }
     }

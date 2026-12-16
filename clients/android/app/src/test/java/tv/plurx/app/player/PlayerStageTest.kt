@@ -107,4 +107,37 @@ class PlayerStageTest {
         assertEquals("Playing · 29 min left", companionEpisodeLine(episode, playing = true, positionMs = 1_260_000, durationMs = 3_000_000))
         assertEquals("50m", companionEpisodeLine(episode, playing = false, positionMs = 0, durationMs = 0))
     }
+
+    @Test
+    fun aDockedTransportCannotBeHiddenByATimerFromAnotherStage() {
+        // Started in the overlay; folded onto a table before the idle timer fired.
+        val requested = androidx.compose.runtime.mutableStateOf(true)
+        val docked = androidx.compose.runtime.mutableStateOf(false)
+        var visible by DockedChrome(requested, docked)
+        docked.value = true
+        visible = false // the stale timer's Hide
+        assertTrue(visible)
+        // Unfolded: the overlay hides as the viewer's chrome says.
+        docked.value = false
+        assertFalse(visible)
+        // Docked, the idle timer does not run; undocked it does again.
+        assertFalse(idleHideArmed(playing = true, panelOpen = false, previewing = false, failed = false, docked = true))
+        assertTrue(idleHideArmed(playing = true, panelOpen = false, previewing = false, failed = false, docked = false))
+    }
+
+    @Test
+    fun theDockedTransportGrowsWithItsDock() {
+        // Overlay: today's size.
+        assertEquals(1f, PlayerStage.Overlay.transportScale(883.dp, 852.dp))
+        // Pixel 10 Pro Fold on a table: a 426 dp dock, 883 dp wide — the largest.
+        val table = PlayerStage.Tabletop(426.dp, 426.dp).transportScale(883.dp, 852.dp)
+        assertEquals(TransportMaxScale, table, 0.001f)
+        assertEquals(96f, 56f * table, 0.01f)
+        assertEquals(68.dp, transportSkipSize(table))
+        // A short dock stays at today's size.
+        assertEquals(1f, PlayerStage.Tabletop(680.dp, 680.dp).transportScale(883.dp, 852.dp))
+        // The companion's 426 dp column limits it by width.
+        val companion = PlayerStage.Companion(479.dp, 426.dp, 426.dp).transportScale(852.dp, 883.dp)
+        assertTrue(companion > 1.2f && companion < TransportMaxScale)
+    }
 }
