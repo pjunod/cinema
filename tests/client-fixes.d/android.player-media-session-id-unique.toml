@@ -1,0 +1,11 @@
+# 6c07e3f8: moving to the next video composes the next player before the
+# last one is disposed, and two media sessions with Media3's default empty id
+# cannot coexist: autoplay of the next episode crashed with "Session ID must
+# be unique". The test holds two player sessions at once.
+[[fixes]]
+id = "android.player-media-session-id-unique"
+commits = ["6c07e3f8"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "mediaSessionTransport(player, null)).setId(playerMediaSessionId()).build()"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlayerMediaSessionIdTest.kt"
+test_anchor = "fun twoPlayersCanHoldSessionsAtOnce()"

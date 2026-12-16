@@ -601,6 +601,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setAutoplayNext(enabled: Boolean) = updatePreferences { copy(autoplayNext = enabled) }
 
     fun setPlaybackInfoMode(mode: String) = updatePreferences { copy(playbackInfoMode = mode) }
+    fun setPlayerCompanion(shown: Boolean) = updatePreferences { copy(playerCompanion = shown) }
 
     /**
      * Settings → Playback → "Prepared replacement".
