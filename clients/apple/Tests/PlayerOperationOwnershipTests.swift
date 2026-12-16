@@ -1816,6 +1816,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         let seekEntered = expectation(description: "native seek suspended")
         let deadlineEntered = expectation(description: "seek deadline suspended")
         var finishSeek: CheckedContinuation<Bool, Never>?
+        var armedInitialDeadline = false
         var fireDeadline: CheckedContinuation<Void, Error>?
         var preparation = PlayerController.MediaSelectionPreparation()
         preparation.audio = { _, _ in nil }
@@ -1829,6 +1830,13 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 }
             },
             waitNativeSeekDeadline: {
+                // Recovery prepares a replacement item with its own bounded seek.
+                // Only the initial stalled seek uses the manually fired deadline.
+                guard !armedInitialDeadline else {
+                    try await Task.sleep(for: .seconds(PlayerController.seekPresentationDeadlineSeconds))
+                    return
+                }
+                armedInitialDeadline = true
                 try await withCheckedThrowingContinuation {
                     fireDeadline = $0
                     deadlineEntered.fulfill()
@@ -1839,6 +1847,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         defer {
             controller.stop()
             finishSeek?.resume(returning: false)
+            fireDeadline?.resume(throwing: CancellationError())
         }
         let model = AppModel()
         controller.startOffline(model: model, item: offlineItem(path: path))
@@ -1846,7 +1855,9 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         let predecessor = try XCTUnwrap(controller.player.currentItem)
         controller.seek(toMs: 2_000)
         await fulfillment(of: [seekEntered, deadlineEntered], timeout: 3)
-        try XCTUnwrap(fireDeadline).resume()
+        let initialDeadline = try XCTUnwrap(fireDeadline)
+        fireDeadline = nil
+        initialDeadline.resume()
         try await waitUntil("native seek repair attached a fresh item") {
             controller.player.currentItem !== predecessor
         }

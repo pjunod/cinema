@@ -13,7 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / 'target/validation/workspace-rust'
 SELECTION = OUTPUT.with_name('workspace-rust-selection.json')
-WORKSPACE = ['--workspace', '--locked', '--exclude', 'plurx-cluster-check']
+WORKSPACE = ['--workspace', '--locked', '--exclude', 'plurx-cluster-check', '--features', 'plurxd/cluster']
 RUNNER_VARIABLE = 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER'
 
 
@@ -62,8 +62,11 @@ def test_command():
 
 
 def compiled_targets():
+    # The Linux compiler needs more stack for the daemon test binary. Only
+    # the build subprocess uses this stack; the runner inherits the test setting.
     result = subprocess.run([*test_command(), '--no-run', '--message-format=json'],
-                            cwd=ROOT, stdout=subprocess.PIPE, check=True, text=True)
+                            cwd=ROOT, stdout=subprocess.PIPE, check=True, text=True,
+                            env={**os.environ, 'RUST_MIN_STACK': '16777216'})
     metadata = json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps',
                           '--format-version','1'], cwd=ROOT))
     packages = {p['id']:Path(p['manifest_path']).parent for p in metadata['packages']}

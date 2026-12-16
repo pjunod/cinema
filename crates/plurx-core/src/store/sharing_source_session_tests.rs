@@ -27,27 +27,37 @@ async fn sharing_source_authority_seeks_exact_catalogue_keys() {
     let connection =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("read-only plan connection");
-    let mut statement = connection
-        .prepare(&format!(
-            "EXPLAIN QUERY PLAN SELECT 1 WHERE {}",
-            authority_guard("1=1")
-        ))
-        .expect("full Source catalogue guard");
-    let plan = statement
-        .raw_query()
-        .mapped(|row| row.get::<_, String>(3))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("plan details")
-        .join("\n");
-    assert!(
-        plan.contains("SEARCH i USING INTEGER PRIMARY KEY (rowid=?)"),
-        "{plan}"
-    );
-    assert!(
-        plan.contains("SEARCH f USING INTEGER PRIMARY KEY (rowid=?)")
-            || plan.contains("SEARCH f USING INDEX idx_files_item (item_id=? AND rowid=?)"),
-        "{plan}"
-    );
+    // The guard's schema witness differs between standalone and replicated
+    // authority; both shapes must seek the catalogue keys.
+    let local = SourceAuthority::Local(crate::sharing_source_sessions::LocalSourceAuthority {
+        node_id: "plan".into(),
+        boot_id: Uuid::nil(),
+        master_fingerprint: String::new(),
+        generation: String::new(),
+    });
+    for authority in [local, proof()] {
+        let mut statement = connection
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT 1 WHERE {}",
+                authority_guard(&authority, "1=1")
+            ))
+            .expect("full Source catalogue guard");
+        let plan = statement
+            .raw_query()
+            .mapped(|row| row.get::<_, String>(3))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan details")
+            .join("\n");
+        assert!(
+            plan.contains("SEARCH i USING INTEGER PRIMARY KEY (rowid=?)"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("SEARCH f USING INTEGER PRIMARY KEY (rowid=?)")
+                || plan.contains("SEARCH f USING INDEX idx_files_item (item_id=? AND rowid=?)"),
+            "{plan}"
+        );
+    }
 }
 
 async fn setup(store: &SqliteStore) -> (Uuid, CredentialKey) {
@@ -224,14 +234,16 @@ async fn intent_for_media(
         _ => panic!("intent"),
     }
 }
-fn proof() -> SourceAdmissionMembers {
-    source_admission_members_with_purpose_for_unit_test(
-        1,
-        &BTreeSet::from([1]),
-        now_ms().expect("Source candidate fixture operation"),
-        &CredentialKey::from_bytes([17; 32]),
+fn proof() -> SourceAuthority {
+    SourceAuthority::Replicated(
+        source_admission_members_with_purpose_for_unit_test(
+            1,
+            &BTreeSet::from([1]),
+            now_ms().expect("Source candidate fixture operation"),
+            &CredentialKey::from_bytes([17; 32]),
+        )
+        .expect("Source candidate fixture operation"),
     )
-    .expect("Source candidate fixture operation")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2305,6 +2317,7 @@ async fn sharing_source_owned_renewal_snapshot_preserves_progress_revision_and_c
         let captured_now = now_ms().expect("clock");
         let observed_members = |at| {
             source_admission_members_with_purpose_for_unit_test(1, &BTreeSet::from([1]), at, &key)
+                .map(SourceAuthority::Replicated)
                 .expect("matching member floor")
         };
         let mut before_heartbeat = (*owned).clone();
@@ -2812,6 +2825,7 @@ async fn sharing_source_owned_route_refusals_say_whether_they_pass() {
         now - 3_600_000,
         &CredentialKey::from_bytes([17; 32]),
     )
+    .map(SourceAuthority::Replicated)
     .expect("stale observation");
     let reason = unavailable(
         store
@@ -3864,15 +3878,17 @@ impl super::super::sharing::Backend for PreparationInterleavedStore<'_> {
         self.store.sharing_purpose_archive_rows().await
     }
 }
-async fn preparation_members(store: &SqliteStore) -> SourceAdmissionMembers {
+async fn preparation_members(store: &SqliteStore) -> SourceAuthority {
     let rows = store.sharing_read("SELECT json_quote(MAX(last_seen_at)) AS payload FROM cluster_nodes WHERE removed_at IS NULL", vec![]).await.expect("actual heartbeat");
     let heartbeat: i64 = serde_json::from_str(&rows[0]).expect("heartbeat timestamp");
-    crate::cluster::membership::source_preparation_members_for_unit_test(
-        now_ms().expect("completed observation"),
-        heartbeat,
-        &CredentialKey::from_bytes([17; 32]),
+    SourceAuthority::Replicated(
+        crate::cluster::membership::source_preparation_members_for_unit_test(
+            now_ms().expect("completed observation"),
+            heartbeat,
+            &CredentialKey::from_bytes([17; 32]),
+        )
+        .expect("timestamp-accurate fixture observation"),
     )
-    .expect("timestamp-accurate fixture observation")
 }
 async fn preparation_reservation(
     store: &SqliteStore,
@@ -4010,6 +4026,7 @@ async fn sharing_source_preparation_refresh_refuses_changed_scope_and_generation
                     now_ms().expect("clock"),
                     &credential,
                 )
+                .map(SourceAuthority::Replicated)
                 .expect("changed roster")
             }
             5 => {}

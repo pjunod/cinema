@@ -24,6 +24,7 @@ pub(super) const AI_AUTHORITY: u8 = 2;
 pub(super) const CURRENT: u8 = AI_AUTHORITY;
 
 /// The migrations that lead from `generation` to [`CURRENT`].
+#[cfg(feature = "hiqlite-store")]
 pub(super) fn migrations_after(generation: u8) -> Vec<&'static str> {
     [LIVE_TITLE_MIGRATION, AI_AUTHORITY_MIGRATION]
         .into_iter()
