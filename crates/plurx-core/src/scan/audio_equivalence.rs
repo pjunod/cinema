@@ -826,7 +826,7 @@ mod tests {
     #[test]
     fn fractional_delay_preserves_a_match_but_not_a_changed_line() {
         // Generate both tracks analytically, independently of the interpolator.
-        let signal = |delay: f64| -> Vec<f32> {
+        let test_waveform = |delay: f64| -> Vec<f32> {
             (0..WINDOW_SECONDS as usize * SAMPLE_RATE as usize)
                 .map(|i| {
                     let t = (i as f64 - delay) / f64::from(SAMPLE_RATE);
@@ -838,9 +838,9 @@ mod tests {
                 })
                 .collect()
         };
-        let film = signal(0.0);
+        let film = test_waveform(0.0);
         for delay in [-36.49, 36.32, 36.0] {
-            let mut other = signal(delay);
+            let mut other = test_waveform(delay);
             let window = measure_window(&film, &other);
             assert!(
                 (window.lag_us as f64 - delay * 125.0).abs() < 12.0,
