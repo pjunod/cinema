@@ -693,6 +693,16 @@ async fn wait_for_fragment_index(
     }
 }
 
+fn requested_index_is_local(job: &Value, file_id: i64) -> bool {
+    // The detail view's state follows the current worker, which can be
+    // cancelled after the request published. Local availability is tied
+    // to this request's result cache key and target voter.
+    job["file_id"] == file_id.to_string()
+        && job["component"] == "fragment_index"
+        && job["request_state"] == "ready"
+        && job["preparation"]["local_available"] == true
+}
+
 async fn prepare_fragment_index_on_voter(
     client: &reqwest::Client,
     daemon: &mut Daemon,
@@ -728,7 +738,7 @@ async fn prepare_fragment_index_on_voter(
             .json::<Value>()
             .await
             .expect("analysis job JSON");
-        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+        if requested_index_is_local(&job, file_id) {
             let item = client
                 .get(format!("{base}/api/v1/items/{item_id}"))
                 .bearer_auth(token)
@@ -824,6 +834,26 @@ fn strip_ansi_csi(input: &str) -> String {
         }
     }
     String::from_utf8(plain).expect("removing ASCII control sequences preserves UTF-8")
+}
+
+#[test]
+fn a_ready_local_index_survives_worker_cancellation() {
+    let mut job = json!({
+        "file_id": "1", "component": "fragment_index",
+        "state": "canceled", "request_state": "ready",
+        "preparation": {"local_available": true}
+    });
+    assert!(requested_index_is_local(&job, 1));
+    assert!(!requested_index_is_local(&job, 11));
+    job["component"] = json!("skip_markers");
+    assert!(!requested_index_is_local(&job, 1));
+    job["component"] = json!("fragment_index");
+    job["state"] = json!("published");
+    job["preparation"]["local_available"] = json!(false);
+    assert!(!requested_index_is_local(&job, 1));
+    job["preparation"]["local_available"] = json!(true);
+    job["request_state"] = json!("running");
+    assert!(!requested_index_is_local(&job, 1));
 }
 
 #[test]
