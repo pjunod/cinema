@@ -2537,6 +2537,18 @@ pub fn keyframe_probe_args(source_path: &str, start_seconds: f64) -> Vec<String>
     ]
 }
 
+/// Shared canonical index recipe, before codec-specific output transforms.
+pub fn indexed_copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<String> {
+    let mut args = copy_video_args(source, options);
+    if options.dolby_vision_refit().is_none() && options.hdr10plus_generated().is_none() {
+        args.push(format!(
+            "--plurx-copy-landing-clock={}",
+            crate::segplan::COPY_LANDING_CLOCK_REVISION
+        ));
+    }
+    args
+}
+
 /// The arguments that decide the **video** bytes of a copy pipe.
 ///
 /// Extracted so the index pipe and the production pipe cannot drift: an index

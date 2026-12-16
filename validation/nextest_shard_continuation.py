@@ -202,17 +202,22 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # nextest event stream and nextest runner move unchanged into validation/evidence.py, which
 # joins this harness and the manifest's; the frame prefixes, error class and every select,
 # shard, verdict, merge-base and archive command, filter, image and bound are unchanged.
+# rust_units.py and rust-units.yml re-reviewed for the symlinked test temp root: a shard and
+# the merge-base check now name their checkout-backed temp directory through a same-disk
+# symlink alias (rust_units.py test-tmp), so Linux runs see a symlinked TMPDIR as macOS does
+# and fixtures that skip the canonical temp root fail here instead of on a developer's Mac.
+# The nextest commands, filters, image, bounds and continuation schema are unchanged.
 # rust-units.yml re-reviewed for unit shards in one-job CI Fleet Firecracker VMs: only the shard
 # job's runs-on (ci-fleet-plurx-shards-v1), its container options (7168m, no swap, 3 CPUs,
 # cpuset 0-2) and the matching first-step cgroup bounds check change, plus comments. The image,
 # every select, shard, verdict, merge-base and archive command, filter and partition are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '73b9a3bbcc2aad573541cf6477c7942d29322f540bf791e114b3f0b4a7307e48',
- '.github/workflows/rust-units.yml': 'e273859e959dacb1f3c607ff00e81969cf55e71cffa91634f8e58316369abfba',
+ '.github/workflows/rust-units.yml': 'cd1204a6935117b664e6240ca64527826d061a7a09e3d3a6da5cef0dd35aba9f',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
- 'validation/rust_units.py': '3dc2457cf49d519d39ad0914b270a2805a64973dc54f4ff705167be916acdadf'}
+ 'validation/rust_units.py': '14f4c5627e81edf969c7433c1dc6a46d5f1329cba0dfd04a3c93824f6f2ef93a'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.

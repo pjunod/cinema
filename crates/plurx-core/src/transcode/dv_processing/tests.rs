@@ -248,6 +248,7 @@ fn backend() -> DvBackendIdentity {
 }
 fn media() -> crate::domain::MediaFile {
     crate::domain::MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 42,
         item_id: 7,

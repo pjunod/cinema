@@ -4749,6 +4749,7 @@ fn the_pipe_declares_the_same_tracks_as_the_hls_muxer() {
     );
 
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -4857,6 +4858,7 @@ fn encoded_vod_restarts_keep_init_identity_across_chapters() {
     );
 
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,

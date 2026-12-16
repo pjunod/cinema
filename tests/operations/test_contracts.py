@@ -756,6 +756,19 @@ assert.equal(context.ACT_TIMER, null);
 
         self.assertRegex(profile, r"(?m)^debug = 0$")
 
+    def test_dev_and_test_builds_share_dependency_artifacts(self):
+        # Dependencies match the test profile's debug = 0 in development
+        # builds too, so the two profiles reuse one compiled copy of each.
+        import tomllib
+
+        profiles = tomllib.loads(read("Cargo.toml"))["profile"]
+        self.assertEqual(profiles["dev"]["package"]["*"], {"debug": 0})
+        self.assertEqual(profiles["test"], {"debug": 0})
+        self.assertNotIn("debug", profiles.get("dev", {}))
+        # The recovery harness keeps dependency line tables for diagnosis.
+        self.assertEqual(profiles["transport-recovery"]["package"]["*"], {"debug": 1})
+
+    def test_hiqlite_spike_omits_debug_information(self):
         spike = read("spikes/hiqlite-m0/Cargo.toml")
         for name in ("dev", "test"):
             with self.subTest(workspace="hiqlite-m0", profile=name):
@@ -4199,6 +4212,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("type=gha,mode=max,scope=cluster-store-build", build)
         share = workflow_step_blocks(build_job)["Share the Store test binary with the shards"]
         self.assertIn("name: store-contract-binary", share)
+        self.assertRegex(share, r"(?m)^          retention-days: 2$")
         # The aggregate collects `cluster-store-shard-*`; the binary must not match.
         self.assertFalse("store-contract-binary".startswith("cluster-store-shard-"))
         fetch = workflow_step_blocks(shard)["Fetch the shared Store test binary"]
@@ -4554,6 +4568,8 @@ assert.equal(context.ACT_TIMER, null);
         apk_build = jobs["android_apks"]
         self.assertIn("run: make android-instrumentation-build", apk_build)
         self.assertIn("name: android-tv-instrumentation-apks", apk_build)
+        upload = workflow_step_blocks(apk_build)["Upload app and test APKs"]
+        self.assertRegex(upload, r"(?m)^          retention-days: 2$")
         self.assertIn("name: android-tv-instrumentation-apks", android_device)
         self.assertIn('ANDROID_ADB_SERVER_PORT: "5138"', android_device)
         self.assertEqual(android_device.count("emulator-port: 5584"), 2)

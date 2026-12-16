@@ -19,6 +19,9 @@ lane=$4
   || die "toolchain must be a pinned Rust release"
 [[ "$lane" =~ ^[a-z0-9][a-z0-9.-]*$ ]] \
   || die "lane must be filesystem-safe"
+case "$lane" in
+  cargo-home|sccache) die "lane name is reserved: $lane" ;;
+esac
 
 tool_cache=$(cd -P -- "$requested_tool_cache" 2>/dev/null && pwd -P) \
   || die "cannot resolve runner tool cache: $requested_tool_cache"

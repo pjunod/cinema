@@ -17,7 +17,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,13 @@ const ACTIVITY_PATH: &str = "/_internal/v1/activity-snapshot";
 // measures process scheduling, HTTP delivery, and JSON decoding on a shared CI
 // host, so leave wall-clock headroom without weakening the exact unit proof.
 const ACTIVITY_TIMEOUT_WALL_CEILING: Duration = Duration::from_secs(5);
+// Node A reuses a completed peer wave for one second. A measured wave starts
+// only after the proxy has been idle for longer than that, so it can never be
+// served from a snapshot some earlier wave left behind.
+const SHARED_WAVE_EXPIRY: Duration = Duration::from_millis(1_500);
+// Background readers share node A's wave on a 30-second cadence, so one quiet
+// expiry interval is always reachable well inside this bound.
+const QUIET_WAVE_BOUND: Duration = Duration::from_secs(20);
 
 fn canonical_tempdir() -> tempfile::TempDir {
     let root =
@@ -203,10 +210,43 @@ impl Drop for Daemon {
 /// Node B's own answers to one replayed-proof burst: (status, refusal class).
 type ReplayedAnswers = Arc<std::sync::Mutex<Vec<(StatusCode, Option<String>)>>>;
 
+/// Every Activity read node A sent through the proxy, whoever on node A led
+/// it, and when the last one settled. One lock, so a quiet-window check reads
+/// a consistent count, in-flight total and settle time.
+struct ProxyTraffic {
+    requests: u64,
+    in_flight: u64,
+    settled: Instant,
+}
+
+type SharedTraffic = Arc<std::sync::Mutex<ProxyTraffic>>;
+
+/// Held for one proxied request; dropping it (answered, or abandoned when
+/// node A gives up on the connection) settles the request.
+struct InFlightRequest(SharedTraffic);
+
+impl InFlightRequest {
+    fn enter(traffic: &SharedTraffic) -> Self {
+        let mut held = traffic.lock().expect("proxy traffic");
+        held.requests += 1;
+        held.in_flight += 1;
+        drop(held);
+        Self(Arc::clone(traffic))
+    }
+}
+
+impl Drop for InFlightRequest {
+    fn drop(&mut self) {
+        let mut held = self.0.lock().expect("proxy traffic");
+        held.in_flight -= 1;
+        held.settled = Instant::now();
+    }
+}
+
 #[derive(Clone)]
 struct ActivityProxyState {
     mode: Arc<AtomicU8>,
-    requests: Arc<AtomicU64>,
+    traffic: SharedTraffic,
     /// Node B's own answers to the last replayed-proof burst, as (status,
     /// peer-auth refusal class).
     replayed: ReplayedAnswers,
@@ -218,7 +258,7 @@ async fn activity_proxy(
     State(state): State<ActivityProxyState>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    state.requests.fetch_add(1, Ordering::AcqRel);
+    let _in_flight = InFlightRequest::enter(&state.traffic);
     let mode = state.mode.load(Ordering::Acquire);
     match mode {
         HTTP_ERROR => {
@@ -390,7 +430,7 @@ fn response(status: StatusCode, headers: HeaderMap, body: Vec<u8>) -> Response<B
 
 struct ActivityProxy {
     mode: Arc<AtomicU8>,
-    requests: Arc<AtomicU64>,
+    traffic: SharedTraffic,
     replayed: ReplayedAnswers,
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -399,12 +439,16 @@ struct ActivityProxy {
 impl ActivityProxy {
     async fn start(listener: TcpListener, target_port: u16) -> Self {
         let mode = Arc::new(AtomicU8::new(FORWARD));
-        let requests = Arc::new(AtomicU64::new(0));
+        let traffic = Arc::new(std::sync::Mutex::new(ProxyTraffic {
+            requests: 0,
+            in_flight: 0,
+            settled: Instant::now(),
+        }));
         let replayed = Arc::new(std::sync::Mutex::new(Vec::new()));
         let shutdown = CancellationToken::new();
         let state = ActivityProxyState {
             mode: Arc::clone(&mode),
-            requests: Arc::clone(&requests),
+            traffic: Arc::clone(&traffic),
             replayed: Arc::clone(&replayed),
             target: format!("http://127.0.0.1:{target_port}"),
             client: reqwest::Client::builder()
@@ -427,7 +471,7 @@ impl ActivityProxy {
         });
         Self {
             mode,
-            requests,
+            traffic,
             replayed,
             shutdown,
             task,
@@ -439,7 +483,55 @@ impl ActivityProxy {
     }
 
     fn request_count(&self) -> u64 {
-        self.requests.load(Ordering::Acquire)
+        self.traffic.lock().expect("proxy traffic").requests
+    }
+
+    /// Wait until node A's shared peer wave has expired, and return the
+    /// request count a measured wave starts from.
+    ///
+    /// The wave is process-wide by design: node A's own background readers
+    /// share it too (the retired-engine analysis reconciler reads every
+    /// peer's engine digest through it every 30 seconds). A background wave
+    /// that settles just before a measured read legitimately serves that read
+    /// from its snapshot, which made the read look like zero physical
+    /// requests, and one led in a forged proxy mode moved node B's refusal
+    /// counters before the test read its baseline. A sleep measured from the
+    /// test's own last action cannot see either. Measure the expiry from the
+    /// last request anyone on node A sent instead: nothing in flight, and
+    /// nothing settled for longer than the reuse interval. Every measured
+    /// wave is then still asserted exactly from the returned count; a
+    /// background reader that arrives after this point is one more reader of
+    /// that same single wave.
+    async fn expired_wave(&self) -> u64 {
+        let deadline = Instant::now() + QUIET_WAVE_BOUND;
+        let entered = self.request_count();
+        loop {
+            let (requests, wait) = {
+                let held = self.traffic.lock().expect("proxy traffic");
+                let idle = held.settled.elapsed();
+                let wait = if held.in_flight > 0 {
+                    Some(Duration::from_millis(100))
+                } else {
+                    SHARED_WAVE_EXPIRY.checked_sub(idle)
+                };
+                (held.requests, wait)
+            };
+            let Some(wait) = wait.filter(|wait| !wait.is_zero()) else {
+                if requests != entered {
+                    eprintln!(
+                        "another node A reader led {} shared Activity wave request(s) \
+                         while the test waited for expiry",
+                        requests - entered
+                    );
+                }
+                return requests;
+            };
+            assert!(
+                Instant::now() < deadline,
+                "node A's shared Activity wave never stayed idle for {SHARED_WAVE_EXPIRY:?}"
+            );
+            tokio::time::sleep(wait).await;
+        }
     }
 
     fn replayed_answers(&self) -> Vec<(StatusCode, Option<String>)> {
@@ -638,6 +730,70 @@ async fn wait_for_fragment_index(
     }
 }
 
+async fn prepare_fragment_index_on_voter(
+    client: &reqwest::Client,
+    daemon: &mut Daemon,
+    base: &str,
+    token: &str,
+    item_id: i64,
+    file_id: i64,
+) {
+    let request = client
+        .post(format!("{base}/api/v1/files/{file_id}/analysis"))
+        .bearer_auth(token)
+        .json(&json!({"components":["fragment_index"]}))
+        .send()
+        .await
+        .expect("request analysis on the playback voter");
+    assert_eq!(request.status(), StatusCode::ACCEPTED);
+    let request = request
+        .json::<Value>()
+        .await
+        .expect("analysis acknowledgement");
+    let job_id = request["request_id"].as_str().expect("analysis request id");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        daemon.assert_running("waiting for an index on the playback voter");
+        let job = client
+            .get(format!("{base}/api/v1/analysis/jobs/{job_id}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("read the targeted analysis job")
+            .error_for_status()
+            .expect("analysis job status")
+            .json::<Value>()
+            .await
+            .expect("analysis job JSON");
+        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+            let item = client
+                .get(format!("{base}/api/v1/items/{item_id}"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("read indexed item on the playback voter")
+                .error_for_status()
+                .expect("indexed item status")
+                .json::<Value>()
+                .await
+                .expect("indexed item JSON");
+            if item["files"].as_array().is_some_and(|files| {
+                files
+                    .iter()
+                    .any(|file| file["id"] == file_id && file["vod_index_status"] == "indexed")
+            }) {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "file {file_id} never became indexed on the playback voter: {job}\n{}",
+            daemon.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn wait_for_file_id(
     client: &reqwest::Client,
     daemon: &mut Daemon,
@@ -801,6 +957,56 @@ fn peer_activity_temporarily_unavailable(detail: &Value, node_id: &str) -> bool 
             .any(|delivery| delivery["node_id"] == node_id)
 }
 
+async fn set_analysis_paused(client: &reqwest::Client, base: &str, token: &str, paused: bool) {
+    let response = client
+        .post(format!("{base}/api/v1/cluster/jobs/pause"))
+        .bearer_auth(token)
+        .json(&json!({"group": "analysis", "paused": paused}))
+        .send()
+        .await
+        .expect("set background analysis pause");
+    assert!(
+        response.status().is_success(),
+        "setting analysis pause to {paused} failed: {}",
+        response.text().await.unwrap_or_default()
+    );
+}
+
+/// Node B's receiver-guard counters as a forged proxy mode's measured wave
+/// starts from them: `(wave start, auth refusals, key-lookup refusals)`.
+///
+/// The counters are read after node A's shared wave has expired, and kept
+/// only if no node A reader started a wave while they were read; a wave led
+/// in the forged mode moves them on its own. Every request counted before
+/// the returned start had settled before the counters were read.
+async fn receiver_guard_baselines(
+    client: &reqwest::Client,
+    b_base: &str,
+    proxy: &ActivityProxy,
+) -> (u64, u64, u64) {
+    // Background readers arrive every 30 seconds; three disturbed reads in a
+    // row would be a reader this test does not know about.
+    for _ in 0..3 {
+        let wave = proxy.expired_wave().await;
+        let auth = metric_value(
+            client,
+            b_base,
+            "plurx_cluster_activity_auth_admission_refusals_total",
+        )
+        .await;
+        let key = metric_value(
+            client,
+            b_base,
+            "plurx_cluster_activity_key_lookup_refusals_total",
+        )
+        .await;
+        if proxy.request_count() == wave {
+            return (wave, auth, key);
+        }
+    }
+    panic!("a node A peer wave started during every receiver-guard baseline read");
+}
+
 async fn metric_value(client: &reqwest::Client, base: &str, name: &str) -> u64 {
     let body = client
         .get(format!("{base}/metrics"))
@@ -956,18 +1162,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
 
     // The fixture needs media delivery, so keep background analysis from
     // taking admission capacity for the newly scanned file.
-    let paused = client
-        .post(format!("{a_base}/api/v1/cluster/jobs/pause"))
-        .bearer_auth(&token)
-        .json(&json!({"group": "analysis", "paused": true}))
-        .send()
-        .await
-        .expect("pause background analysis");
-    assert!(
-        paused.status().is_success(),
-        "pausing background analysis failed: {}",
-        paused.text().await.unwrap_or_default()
-    );
+    set_analysis_paused(&client, &a_base, &token, true).await;
 
     let library = client
         .post(format!("{a_base}/api/v1/libraries"))
@@ -1017,10 +1212,25 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
 
     wait_for_remote_file(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
 
+    // VOD deliberately refuses to start until this prerequisite is durable,
+    // and the prerequisite is node B's own. The indexing lease is
+    // cluster-wide, so the publication can be node A's; node B then holds no
+    // exact index attested against its own source object, refuses VOD with
+    // `vod_index_pending` while it queues that preparation, and falls back to
+    // live-HLS recovery, a different transport from the one measured here
+    // (rolling copy planning, which a host without a statically linked
+    // FFprobe refuses with a 500). Complete the exact index on the voter that
+    // serves the playback, as the create-path proof does.
+    wait_ready(&client, &mut node_b, b_http_port).await;
+    // The admin request is normal-priority analysis and cannot run while its
+    // group is paused. Restore the pause before starting either delivery.
+    set_analysis_paused(&client, &a_base, &token, false).await;
+    prepare_fragment_index_on_voter(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
+    set_analysis_paused(&client, &a_base, &token, true).await;
+
     // Complete the short direct read before a rolling HLS start can reserve
     // the bounded media capacity. Activity keeps the real direct delivery
     // visible while the following HLS session is active.
-    wait_ready(&client, &mut node_b, b_http_port).await;
     let direct = client
         .get(format!("{b_base}/api/v1/files/{file_id}/direct"))
         .bearer_auth(&token)
@@ -1202,8 +1412,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     // callers to share exactly one physical request on the successful wave.
     let privacy_deadline = Instant::now() + Duration::from_secs(12);
     let (admin_view, household_view) = loop {
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        let before_privacy_wave = proxy.request_count();
+        let before_privacy_wave = proxy.expired_wave().await;
         let (admin_view, household_view) = tokio::join!(
             activity_detail(&client, &a_base, &token),
             activity_detail(&client, &a_base, &household),
@@ -1296,8 +1505,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     .await;
     let mut zero_request_waves = Vec::new();
     let burst = loop {
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        let before_burst = proxy.request_count();
+        let before_burst = proxy.expired_wave().await;
         let burst = futures_util::future::join_all(
             (0..8).map(|_| activity_detail(&client, &a_base, &token)),
         )
@@ -1385,11 +1593,10 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     );
 
     // Summary and detail are two views of one process-wide peer wave. Expire
-    // the preceding burst deliberately: response shaping and the receiver
-    // metric reads above are outside the peer cache, so their wall-clock cost
-    // must not decide whether this assertion starts from a live snapshot.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let before_views = proxy.request_count();
+    // every preceding wave deliberately, the burst's and any node A
+    // background reader's: neither may decide whether this assertion starts
+    // from a live snapshot.
+    let before_views = proxy.expired_wave().await;
     let (summary, detail) = tokio::join!(
         async {
             client
@@ -1465,8 +1672,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
 
     // A later view beyond the completed-result TTL starts exactly one new
     // fanout. The paused-time unit pins the exact boundary itself.
-    let after_views = proxy.request_count();
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let after_views = proxy.expired_wave().await;
     let _ = activity_detail(&client, &a_base, &token).await;
     assert_eq!(proxy.request_count(), after_views + 1);
 
@@ -1478,20 +1684,14 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     // legacy per-sender Activity guard is no longer on this route, so its
     // counter does not move, and a replay never reaches the key-lookup guard.
     proxy.set(REPLAYED_PROOF_BURST);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let auth_before = metric_value(
-        &client,
-        &b_base,
-        "plurx_cluster_activity_auth_admission_refusals_total",
-    )
-    .await;
-    let key_before = metric_value(
-        &client,
-        &b_base,
-        "plurx_cluster_activity_key_lookup_refusals_total",
-    )
-    .await;
+    let (replay_wave, auth_before, key_before) =
+        receiver_guard_baselines(&client, &b_base, &proxy).await;
     let replay_refused = activity_detail(&client, &a_base, &token).await;
+    assert_eq!(
+        proxy.request_count(),
+        replay_wave + 1,
+        "the replay read was not one fresh peer wave"
+    );
     assert!(
         replay_refused["activity_nodes"]
             .as_array()
@@ -1534,25 +1734,13 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     // misses and drive the separate global guard. They cannot reach the
     // verified-sender authority guard.
     proxy.set(KEY_LOOKUP_BURST);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let auth_before = metric_value(
-        &client,
-        &b_base,
-        "plurx_cluster_activity_auth_admission_refusals_total",
-    )
-    .await;
-    let key_before = metric_value(
-        &client,
-        &b_base,
-        "plurx_cluster_activity_key_lookup_refusals_total",
-    )
-    .await;
-    let key_wave = proxy.request_count();
+    let (key_wave, auth_before, key_before) =
+        receiver_guard_baselines(&client, &b_base, &proxy).await;
     let key_refused = activity_detail(&client, &a_base, &token).await;
     assert_eq!(
         proxy.request_count(),
         key_wave + 1,
-        "the cold-key check needs one fresh peer wave: {key_refused}"
+        "the forged cold-key read was not one fresh peer wave: {key_refused}"
     );
     assert!(key_refused["activity_nodes"]
         .as_array()
@@ -1580,8 +1768,9 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     );
 
     proxy.set(HTTP_ERROR);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let http_error_wave = proxy.expired_wave().await;
     let http_error = activity_detail(&client, &a_base, &token).await;
+    assert_eq!(proxy.request_count(), http_error_wave + 1);
     assert!(http_error["activity_nodes"]
         .as_array()
         .expect("activity nodes")
@@ -1594,10 +1783,11 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .all(|delivery| delivery["node_id"] != remote_node));
 
     proxy.set(HUNG);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let hung_wave = proxy.expired_wave().await;
     let started = Instant::now();
     let timed_out = activity_detail(&client, &a_base, &token).await;
     let elapsed = started.elapsed();
+    assert_eq!(proxy.request_count(), hung_wave + 1);
     assert!(
         elapsed >= Duration::from_millis(1_500),
         "hung peer returned too early: {elapsed:?}"

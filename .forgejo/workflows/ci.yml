@@ -2321,7 +2321,7 @@ jobs:
             clients/android/app/build/outputs/apk/debug/app-debug.apk
             clients/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 2
 
   android_device:
     name: Android instrumented UI tests

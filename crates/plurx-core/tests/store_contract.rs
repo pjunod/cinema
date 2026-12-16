@@ -632,6 +632,7 @@ const MEDIA_METHODS: &[&str] = &[
     "merge_file_probe_hevc_scan",
     "merge_file_probe_content_encoding",
     "merge_file_probe_dv_levels",
+    "files_missing_audio_equivalence",
     "files_missing_dv_levels",
     "files_missing_probe",
     "library_file_paths",
@@ -811,6 +812,8 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "probe_can_preempt_title",
     "active_dv_levels_job",
     "publish_dv_levels_job",
+    "active_audio_equivalence_job",
+    "publish_audio_equivalence_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
     // and digest-addressed curve tables, the generation rebind, retention
     // and the Developer card's counts, on every backend in
@@ -23707,7 +23710,13 @@ fn contract_inventory_matches_every_store_method() {
     // stale-verdict sweep reopens once it can no longer measure (upkeep ends
     // a removed node's). Exercised on both backends by
     // stale_sweep_reopen_waits_for_its_node_without_lapsing.
-    assert_eq!(declared.len(), 690, "review the Store method count");
+    // 690 -> 693: the audio equivalence pass pages its sources
+    // (`files_missing_audio_equivalence`, MEDIA_METHODS) and reads and
+    // publishes its job under the claim (`active_audio_equivalence_job`,
+    // `publish_audio_equivalence_job`, BACKGROUND_JOB_METHODS). Covered on
+    // both backends by
+    // dv_title_probe_provenance::audio_equivalence_jobs_page_claim_once_and_fence_publication.
+    assert_eq!(declared.len(), 693, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

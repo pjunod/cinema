@@ -132,6 +132,7 @@ fn the_dolby_tonemapx_builder_is_the_shipped_string() {
 
 pub(super) fn file(hdr: Option<&str>) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,

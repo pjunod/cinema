@@ -291,13 +291,20 @@ impl CustodyJournal {
     #[cfg(target_os = "linux")]
     pub(crate) fn take_recovery_candidates(
         &self,
+        indexed_quarantine: bool,
     ) -> Vec<(
         recovery::RetainedSImportClaim,
         recovery::PositivePreviousOwnerExit,
     )> {
         self.recovery_candidates
             .lock()
-            .map(|mut candidates| std::mem::take(&mut *candidates))
+            .map(|mut candidates| {
+                candidates
+                    .extract_if(.., |(claim, _)| {
+                        claim.is_indexed_quarantine() == indexed_quarantine
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
     #[cfg(target_os = "linux")]

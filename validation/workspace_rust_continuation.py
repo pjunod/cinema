@@ -525,6 +525,16 @@ COVERAGE_WORKFLOW_BASES = {
     'd27393ed212aee7f238aa697c45ed7aeb4c5af41ddf23670f95fb32dae2c3297': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Only the Android APK upload retention changes from 8f69132b. Forgejo
+    # rounds one requested day down to zero, stranding queued consumers.
+    'da4b0a9860008594c501770dd0372741927fd0590117af86723ab447882f3efe': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # Main's APK retention workflow (da4b0a98 above) plus the promotion's
+    # clustered VOD build and explicit server path.
+    'f15a7491fadeaee891be886844f6e612b0cf78fe070968208e163aa98268e3dc': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 

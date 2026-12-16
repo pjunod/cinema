@@ -2638,6 +2638,7 @@ fn selected_audio_delivery(
     let selected = selected_copy_audio(file, audio_index);
     plurx_core::playback::audio::resolve_program_audio(
         &file.audio_streams,
+        &file.audio_equivalence,
         selected,
         &claim.profile(),
         route,
@@ -10353,6 +10354,7 @@ mod source_copy_head_tests {
     use crate::transcode::source_playback::{CopyHeadRefusal, CopyHeadRefusalClass};
     fn file() -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             id: 1,
             item_id: 1,
             path: "/source".into(),
