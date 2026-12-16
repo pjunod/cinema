@@ -312,6 +312,16 @@ JVM_PLAYBACK_INDEX_READINESS_FILES = {
 }
 
 
+# #2591 changes the Node VOD readiness test only. The JVM classpath's
+# named fixture data is unchanged between the two reviewed playback trees.
+JVM_PLAYBACK_VOD_READINESS_TREES = ('35c5d98f2df255a3e1d3b3501f6de3ee5a999809',
+                                    'cd950f433da8af75b805de31361df9f3ef7c5a25')
+JVM_PLAYBACK_VOD_READINESS_FILES = {
+    'network-shaping.test.js': (
+        'b88f8d11e820c1c356a2030fa00f3a3ffead743f1ff063ddd0f33042b3ce8133',
+        'da742b06b4a5a90daf1837d256669551d30be871cd63f4de18dde5838e397fc8'),
+}
+
 def same_jvm_fixture_tree(prior, candidate, path, read_source):
     trees = tree_id(prior, path), tree_id(candidate, path)
     if trees[0] == trees[1]:
@@ -326,6 +336,7 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
         JVM_PLAYBACK_DESKTOP_CHILDREN_TREES: JVM_PLAYBACK_DESKTOP_CHILDREN_FILES,
         JVM_PLAYBACK_FFMPEG_OWNERSHIP_TREES: JVM_PLAYBACK_FFMPEG_OWNERSHIP_FILES,
         JVM_PLAYBACK_INDEX_READINESS_TREES: JVM_PLAYBACK_INDEX_READINESS_FILES,
+        JVM_PLAYBACK_VOD_READINESS_TREES: JVM_PLAYBACK_VOD_READINESS_FILES,
     }.get(trees)
     if reviewed_files is not None:
         return all(tuple(hashlib.sha256(raw).hexdigest() if raw is not None else None

@@ -259,6 +259,15 @@ class NativeJvmResourceCommentCase(unittest.TestCase):
                         accepted)
 
 
+    def test_vod_node_only_change_retains_jvm_fixture_bytes(self):
+        prior = 'c9c4badb71f0ce5d384842d1b70b806e5f316f16'
+        candidate = '557926fe95fe52f7b0d164001577270ddc923eaa'
+        fixture = 'tests/playback'
+        self.assertTrue(native.same_jvm_fixture_tree(prior, candidate, fixture, retention.git_bytes))
+        self.assertFalse(native.same_jvm_fixture_tree(prior, candidate, fixture, lambda *_: b'different Node source'))
+        self.assertFalse(native.same_jvm_fixture_tree(candidate, prior, fixture, retention.git_bytes))
+
+
 class NativeWorkflowScopeCase(unittest.TestCase):
     def test_unrelated_rust_job_and_exact_descriptor_preserve_native_scopes(self):
         changed = WORKFLOW.replace('      promotion_pr:', native.RUST_DESCRIPTOR_INPUT + '      promotion_pr:')
