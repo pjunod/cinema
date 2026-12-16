@@ -66,8 +66,12 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
     }
 }
 
+pub(crate) fn sqlite_schema_present(conn: &rusqlite::Connection) -> Result<bool, StoreError> {
+    Ok(version(&rows(conn)?)?.is_some())
+}
+
 pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    if version(&rows(conn)?)? != Some(1) {
+    if !sqlite_schema_present(conn)? {
         return Err(StoreError::Migration("apply index schema missing".into()));
     }
     let count: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;

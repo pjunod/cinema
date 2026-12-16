@@ -3256,7 +3256,7 @@ impl RealSourceStartFixture {
             .await
             .expect("publish the real fixture roster");
         assert!(membership
-            .observe_source_admission_members()
+            .observe_source_authority()
             .await
             .expect("read the fresh fixture roster")
             .is_some());
@@ -3722,7 +3722,7 @@ async fn build_real_source_start_fixture_with_custody(
     let direct_runtime = if custody {
         eprintln!("real Source HTTP fixture: before original custody startup");
         Some(
-            crate::resource_runtime::open_before_cleanup(&mut selected, &config)
+            crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
                 .await
                 .expect("production direct custody startup")
                 .expect("Linux direct custody runtime"),

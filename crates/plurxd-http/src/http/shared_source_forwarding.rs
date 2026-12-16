@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{FutureExt, StreamExt};
-use plurx_core::{cluster::membership::ActivityPeer, playback_principal::PlaybackPrincipal};
+use plurx_core::{cluster::membership_types::ActivityPeer, playback_principal::PlaybackPrincipal};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
@@ -574,6 +574,7 @@ pub(super) enum CustodyAction {
     Ack { receipt: DriverClosureReceipt },
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Debug))]
 #[serde(rename_all = "snake_case")]
 pub(super) enum CustodyReply {
     Registered,
@@ -903,24 +904,28 @@ async fn custody(
 /// Tests observe this ACK rather than send another for the same receipt,
 /// which would race a second settlement at the owner.
 #[cfg(test)]
-pub(super) fn test_monitored_ack(
-    state: &AppState,
+pub(super) fn test_monitored_ack<'a>(
+    state: &'a AppState,
     incarnation: Uuid,
-) -> impl std::future::Future<Output = (DriverClosureReceipt, ForwardIngress)> + '_ {
+    ledger: &plurx_core::sharing_ingress_custody::IngressCustodyState,
+) -> impl std::future::Future<Output = (DriverClosureReceipt, ForwardIngress)> + 'a {
     let registry = &state.source_http_starts.forwarding;
     let held = registry
         .held
         .lock()
         .expect("actual outer registration")
         .iter()
-        // A later Status or End on another connection holds its own
-        // obligation for the same incarnation; only the Start driver
-        // registered before the owner restarted.
-        .find(|held| {
+        // A later request can hold another obligation for this incarnation.
+        // Select the exact driver registered in the original owner ledger.
+        .filter(|held| {
             held.authority.incarnation_id == incarnation && held.registered.load(Ordering::Acquire)
         })
+        .find(|held| {
+            super::ingress::registration(&held.ingress)
+                .is_ok_and(|registration| ledger.open().any(|slot| slot == &registration))
+        })
         .cloned()
-        .expect("live registered driver obligation");
+        .expect("the live driver has an exact registered ledger slot");
     async move {
         let receipt = held.obligation.joined().await;
         while registry
@@ -1793,7 +1798,7 @@ async fn authenticate(
     headers: &HeaderMap,
     path: &'static str,
     body: &[u8],
-) -> Result<plurx_core::cluster::membership::InternalPeerAuth, ApiError> {
+) -> Result<plurx_core::cluster::membership_types::InternalPeerAuth, ApiError> {
     let auth = crate::http::peer_transport::exact_auth_from_headers(headers)
         .ok_or(ApiError::Unauthorized)?;
     if body.len() > MAX_WIRE_BYTES
@@ -1817,7 +1822,7 @@ async fn authenticate(
 }
 async fn signed(
     state: &AppState,
-    auth: &plurx_core::cluster::membership::InternalPeerAuth,
+    auth: &plurx_core::cluster::membership_types::InternalPeerAuth,
     path: &'static str,
     status: StatusCode,
     body: Vec<u8>,

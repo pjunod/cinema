@@ -133,9 +133,10 @@ pub(crate) use s4_test_tempdir::test_tempdir;
 #[cfg(test)]
 pub(crate) use s4_test_tempdir::test_tracing_default;
 
-#[cfg(any(test, feature = "test-support"))]
+// The replicated startup fixtures exist only in cluster builds.
+#[cfg(all(any(test, feature = "test-support"), feature = "cluster"))]
 use plurx_core as observer_core;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "cluster"))]
 #[allow(dead_code)]
 #[path = "../../plurx-core/tests/fixtures/startup_observer.rs"]
 mod sharing_fixture_clock;

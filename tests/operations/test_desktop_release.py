@@ -133,6 +133,34 @@ class DesktopReleaseCase(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/desktop-qualification.yml", workflow)
         self.assertIn("      candidate_sha: ${{ github.sha }}", workflow)
 
+    def test_release_daemon_builds_keep_existing_cluster_capability(self):
+        workflow = (ROOT / ".github/workflows/github-release.yml").read_text()
+        resolve_clause = next(
+            line.strip() for line in workflow.splitlines()
+            if line.strip().startswith("plurxd_features=")
+        )
+        manifest = self.root / "crates/plurxd/Cargo.toml"
+        manifest.parent.mkdir(parents=True)
+        for content, expected in [
+            ('[package]\nname = "plurxd"\n', ""),
+            ('[features]\ndefault = []\ncluster = []\n', "plurxd/cluster"),
+        ]:
+            with self.subTest(features=expected):
+                manifest.write_text(content)
+                result = subprocess.run(
+                    ["bash", "-ec", resolve_clause + '\nprintf "%s" "$plurxd_features"'],
+                    cwd=self.root, capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(result.stdout, expected)
+        commands = [
+            line for line in workflow.splitlines()
+            if "cargo " in line and " -p plurxd " in line and " --release " in line
+        ]
+        self.assertEqual(len(commands), 3)
+        self.assertTrue(all('"${features[@]}"' in line for line in commands))
+        self.assertEqual(workflow.count("PLURXD_FEATURES: ${{ needs.resolve.outputs.plurxd_features }}"), 3)
+        self.assertIn("--env PLURXD_FEATURES", workflow)
+
     def test_manifest_is_complete_and_binds_distinct_source_and_packaging(self):
         value = self.generate()
         self.assertEqual(len(value["artifacts"]), 9)

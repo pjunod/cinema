@@ -1753,7 +1753,7 @@ pub(crate) use background_artifact::{
 // split: begin vod-plan
 #[path = "vod/index_refusal.rs"]
 pub mod index_refusal;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "cluster"))]
 #[path = "vod/tests/source_store.rs"]
 pub mod source_store;
 

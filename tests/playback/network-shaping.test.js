@@ -2928,6 +2928,7 @@ test("encoded-only qualification does not wait for an impossible copy fragment i
     ["unknown.mp4", {id: 4}],
   ]);
   assert.deepEqual(lab.fragmentIndexTargets(files, ["encoded.mp4"]), []);
+  assert.deepEqual(lab.fragmentIndexTargets(files, []).map(file => file.id), [2, 3]);
   assert.deepEqual(lab.fragmentIndexTargets(files, ["encoded.mp4", "avc.mp4", "hevc.mp4"])
     .map(file => file.id), [2, 3]);
   assert.throws(() => lab.fragmentIndexTargets(files, ["unknown.mp4"]), /video codec/);

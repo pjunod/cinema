@@ -129,6 +129,10 @@ from = "crates/plurxd/src/wal_offline_tests.rs"
 to = "crates/plurxd-cluster/src/wal_offline_tests.rs"
 
 [[moves]]
+from = "crates/plurxd/src/wal_cluster.rs"
+to = "crates/plurxd-cluster/src/wal_cluster.rs"
+
+[[moves]]
 from = "crates/plurxd/src/playback_control.rs"
 to = "crates/plurxd-playback/src/playback_control.rs"
 

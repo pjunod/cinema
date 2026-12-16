@@ -38,7 +38,10 @@ impl SubtitleWorkerFixture {
         node_id: &str,
         server_name: &str,
     ) -> Self {
-        let cluster = Cluster::compose(ClusterParts::standalone(), None);
+        let cluster = Cluster::compose(
+            ClusterParts::standalone(),
+            &plurx_core::store::AppliedView::authority(Arc::clone(&store)),
+        );
         let authority = Arc::new(cluster.jobs().clone());
         let runtime_cache_dir = root.join("runtime");
         let transcode = Arc::new(

@@ -19,10 +19,12 @@ use plurx_core::store::{PublicationFence, PublicationStore, Store};
 /// `plurxd refresh-metadata` on a learner from taking the cluster-wide artwork
 /// lease away from the voters, and is never used to grant anything a live
 /// check would deny.
-pub struct AdmittedRoleJobAuthority(plurx_core::cluster::membership::ClusterRole);
+#[allow(dead_code)] // Shared by the cluster harness, which uses different Cargo features.
+pub struct AdmittedRoleJobAuthority(plurx_core::cluster::membership_types::ClusterRole);
 
 impl AdmittedRoleJobAuthority {
-    pub fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {
+    #[allow(dead_code)] // Only the clustered maintenance command constructs this authority.
+    pub fn new(role: plurx_core::cluster::membership_types::ClusterRole) -> Self {
         Self(role)
     }
 }
@@ -346,7 +348,7 @@ pub async fn claim_cluster_job(
 
 #[cfg(test)]
 mod tests {
-    use plurx_core::cluster::membership::ClusterRole;
+    use plurx_core::cluster::membership_types::ClusterRole;
 
     use super::*;
 
