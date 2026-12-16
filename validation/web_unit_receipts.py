@@ -57,7 +57,12 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # cluster-wal-check at `-p plurxd-cluster --lib`; no web command changes.
 # HTTP extraction changes only the package for 64 cluster-wal-check tests.
 # Only build stamp comments changed in the Makefile.
-MAKEFILE_SHA256 = 'e98980ec3e02e4faa4659e6297a0328e1fe70f06f4bd9075a287c7fcf130215b'
+# Playback info adds its page-model Node test to web-unit-check and the
+# separate playback-info-browser-check target, whose fixture lives in a
+# private mktemp directory.
+# Playback info also runs android-test's Kotlin compiler out of process (one
+# GRADLE_OPTS line); no web command changes.
+MAKEFILE_SHA256 = '30f710a7a65a328768103cb5b5f1f0d5b1fd5b06bc8d1b45043f4ecfe252a5ce'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

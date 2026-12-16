@@ -17,6 +17,348 @@ async fn original(root: &Path) -> (Arc<NodeResourceRuntime>, CopyVodOwner, Owned
     let preparation = NodeResourceRuntime::fixture_copy_original_preparation(&owner);
     (runtime, owner, preparation)
 }
+#[cfg(target_arch = "x86_64")]
+const MAX_NATIVE_COPY_TEST_FILE: usize = 4 * 1024 * 1024;
+
+#[cfg(target_arch = "x86_64")]
+async fn native_copy_fixture(
+    root: &Path,
+    delegated: &Path,
+    limits: crate::process::containment::NativeDomainLimits,
+    publish: bool,
+) -> (Arc<NodeResourceRuntime>, CopyVodOwner, OwnedPreparation) {
+    use crate::adaptive_resources::runtime::planning_probe::FixedPlanningEngineAttestation;
+    use crate::source_identity::SourceIdentity;
+
+    let (mut runtime, mut request) = if publish {
+        let (runtime, mut request) =
+            super::physical_tests::positive_publication_request(root).await;
+        request.output.response_memory_bytes =
+            crate::adaptive_resources::runtime::finite_vod::FiniteResponseBuffer::required_partition_bytes(
+                MAX_NATIVE_COPY_TEST_FILE, 2,
+            ).expect("charge the published init and media responses");
+        (runtime, request)
+    } else {
+        NodeResourceRuntime::fixture_actual_copy_request(root, false).await
+    };
+    Arc::get_mut(&mut runtime)
+        .expect("unshared startup runtime")
+        .configure_finite_native_root(Some(delegated.to_owned()), Some(limits))
+        .expect("actual delegated parent and leaf");
+    let binary = request.command.program();
+    let report = crate::testfixtures::run(std::process::Command::new("ldd").arg(binary));
+    let report = std::str::from_utf8(&report).expect("actual loader dependencies");
+    assert!(!report.contains("not found"), "{report}");
+    let mut paths = vec![binary.to_owned()];
+    for line in report.lines() {
+        let field = line.split_once("=>").map_or(line, |(_, resolved)| resolved);
+        if let Some(path) = field
+            .split_whitespace()
+            .next()
+            .filter(|path| path.starts_with('/'))
+        {
+            paths.push(
+                Path::new(path)
+                    .canonicalize()
+                    .expect("actual loader object"),
+            );
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    let objects = paths
+        .into_iter()
+        .map(|path| {
+            let identity =
+                SourceIdentity::from_metadata(&path.metadata().expect("loader identity"));
+            let version = identity.render_s1();
+            (
+                path,
+                version
+                    .strip_prefix("s1:")
+                    .expect("source version")
+                    .to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let reporter = std::path::PathBuf::from(crate::testfixtures::ffprobe());
+    let reporter = if reporter.components().count() == 1 {
+        std::env::split_paths(&std::env::var_os("PATH").expect("fixture PATH"))
+            .map(|directory| directory.join(&reporter))
+            .find(|path| path.is_file())
+            .expect("installed fixture FFprobe")
+    } else {
+        reporter
+    };
+    let mut engine = FixedPlanningEngineAttestation::fixture_for_copy_selector(
+        request.command.executable(),
+        reporter.canonicalize().expect("canonical FFprobe"),
+        objects,
+    );
+    let before = runtime.accounting().unwrap().used;
+    let (handles, memory) = runtime
+        .select_copy_native_resources(&mut request.command, &engine)
+        .expect("charge native handles and memory for the actual FFmpeg");
+    engine.fixture_swap_executables();
+    assert_eq!(
+        runtime.select_copy_native_resources(&mut request.command, &engine),
+        None,
+        "FFprobe cannot attest the FFmpeg loader inventory"
+    );
+    assert!(
+        request.command.native_engine.is_none(),
+        "ineligible reselection clears the previous native plan"
+    );
+    engine.fixture_swap_executables();
+    assert_eq!(
+        runtime.select_copy_native_resources(&mut request.command, &engine),
+        Some((handles, memory)),
+        "fresh eligible selection restores the same resource charge"
+    );
+    assert!(handles > 0 && memory > limits.memory_bytes());
+    assert_eq!(runtime.accounting().unwrap().used, before);
+    let copy_memory = runtime.copy_vod_known_memory_bytes(&request).unwrap();
+    let Metric::Known(resources) = &mut request.demand.resources else {
+        panic!("bounded copy inventory");
+    };
+    resources.handles = u64::from(request.output.live_handles) + 9 + handles;
+    resources.peak_memory_bytes = copy_memory + memory;
+    let charged = *resources;
+    request.demand.limit_epoch = runtime
+        .refresh_admission_capacity(deadline())
+        .await
+        .expect("real node capacity and task observation");
+    let owner = runtime
+        .prepare_copy_vod(request, deadline())
+        .await
+        .expect("contained copy R");
+    let charged_now = runtime.accounting().unwrap();
+    assert_eq!(charged_now.used, charged);
+    assert_eq!(charged_now.unknown_peak_producers, 0);
+    assert_eq!(charged_now.unknown_task_peak_producers, 0);
+    let preparation = NodeResourceRuntime::fixture_copy_original_preparation(&owner);
+    {
+        let bundle = preparation.state.lock().await;
+        let root = bundle.roles[0]
+            .members
+            .iter()
+            .find(|member| member.kind == crate::resource_custody::MemberKind::Root)
+            .expect("original typed root");
+        assert!(
+            matches!(&root.recovery, crate::resource_custody::RecoveryMethod::LiveOnly { reason }
+            if reason == v2::FINITE_NATIVE_LIVE_ONLY_REASON)
+        );
+    }
+    (runtime, owner, preparation)
+}
+
+#[cfg(target_arch = "x86_64")]
+enum NativeCopyTrial {
+    RefuseAfterSetup,
+    CancelRootOnly,
+    Publish,
+}
+
+#[cfg(target_arch = "x86_64")]
+async fn native_copy_trial(trial: NativeCopyTrial) {
+    use crate::adaptive_resources::physical_graph::finite_native::REFUSE_AFTER_NATIVE_SETUP;
+    use crate::process::containment::NativeDomainLimits;
+    let delegated = std::path::PathBuf::from(
+        std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("isolated finite cgroup"),
+    );
+    let children = || {
+        std::fs::read_dir(&delegated)
+            .expect("original delegated root")
+            .map(|entry| entry.expect("delegated root entry").path())
+            .filter(|path| {
+                path.is_dir()
+                    && path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("plurx-")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(children().is_empty());
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/finite-vod-fixtures");
+    std::fs::create_dir_all(&parent).expect("repo-local native fixture parent");
+    let root = tempfile::tempdir_in(parent.canonicalize().unwrap()).expect("actual copy root");
+    let limits = NativeDomainLimits::new(128 * 1024 * 1024, 16).expect("copy leaf limits");
+    let publish = matches!(trial, NativeCopyTrial::Publish);
+    let (runtime, mut owner, preparation) =
+        native_copy_fixture(root.path(), &delegated, limits, publish).await;
+    assert!(children().is_empty(), "projection leaves no native owner");
+    if matches!(trial, NativeCopyTrial::RefuseAfterSetup) {
+        let error = REFUSE_AFTER_NATIVE_SETUP
+            .scope((), owner.start(deadline()))
+            .await
+            .expect_err("refuse before clone");
+        assert_eq!(
+            error.into_io_error().to_string(),
+            "fixture refusal after original native domain setup"
+        );
+        assert!(
+            children().is_empty(),
+            "failed setup removed the original leaf"
+        );
+    } else {
+        if publish {
+            // Create the native factory first (that refreshes capacity), then
+            // let the observation go stale. start() reuses the factory, so
+            // only its own refresh before native entry can pass the
+            // freshness check, as for every copy after the first.
+            owner
+                .prepare_inputs(deadline())
+                .await
+                .expect("original copy inputs and native factory");
+            tokio::time::sleep(
+                crate::adaptive_resources::finalization_support::FRESH_FOR
+                    + std::time::Duration::from_millis(250),
+            )
+            .await;
+            owner.start(deadline()).await.expect("sealed copy starts");
+        } else {
+            cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::RootRegistered).await;
+        }
+        let leaves = children();
+        let [leaf] = leaves.as_slice() else {
+            panic!("expected one original native copy leaf, got {leaves:?}");
+        };
+        for (name, ceiling) in [
+            ("memory.max", limits.memory_bytes()),
+            ("pids.max", u64::from(limits.tasks())),
+        ] {
+            let actual =
+                std::fs::read_to_string(leaf.join(name)).expect("kernel enforcement interface");
+            assert_eq!(actual.trim().parse::<u64>().unwrap(), ceiling, "{name}");
+        }
+    }
+    let before_close = runtime.accounting().unwrap();
+    if publish {
+        let terminal = owner
+            .wait_producer_result(deadline())
+            .await
+            .expect("original parser result");
+        assert!(terminal.completed && terminal.segments > 0, "{terminal:?}");
+        // New copy readers can enter while this original R is still active.
+        // Joining the producer keeps R held and fences further reader entry.
+        assert_native_copy_output(&owner, terminal.segments).await;
+        let joined = tokio::time::timeout_at(deadline().into(), owner.stop_producer(false))
+            .await
+            .expect("original producer join deadline")
+            .expect("original producer joined with its checked native close");
+        assert_eq!(
+            joined, terminal,
+            "the contained FFmpeg must also exit successfully"
+        );
+        assert!(
+            children().is_empty(),
+            "joined native producer closes its leaf"
+        );
+        assert_eq!(runtime.accounting().unwrap().used, before_close.used);
+    }
+    let mut ticket = owner
+        .prepare_retirement(!publish, deadline())
+        .await
+        .expect("same original root or preclone setup close");
+    if matches!(trial, NativeCopyTrial::RefuseAfterSetup) {
+        let bundle = preparation.state.lock().await;
+        let role = &bundle.roles[0];
+        let copy = role
+            .copy_vod
+            .as_ref()
+            .expect("original preclone copy owner");
+        let proof = copy
+            .never_root_closure
+            .as_ref()
+            .expect("original no-root proof");
+        assert!(proof.native_setup_closed() && role.armed.contains(&copy.root_member));
+    }
+    assert!(
+        children().is_empty(),
+        "native leaf removed before settlement"
+    );
+    assert_eq!(runtime.accounting().unwrap().used, before_close.used);
+    drop((owner, preparation));
+    ticket
+        .finish_retirement(deadline())
+        .await
+        .expect("same original typed close and refund");
+    let after = runtime.accounting().unwrap();
+    let support = after
+        .native_factory_support
+        .expect("standing reaper stays charged");
+    assert_eq!(after.held, 0);
+    assert_eq!(after.used.processes, 0);
+    assert_eq!(after.used.peak_memory_bytes, support.requested_bytes);
+    assert_eq!(after.used.handles, support.handles);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_copy_root_only_cancel_closes_enforced_leaf_and_refunds() {
+    native_copy_trial(NativeCopyTrial::CancelRootOnly).await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_copy_preclone_refusal_closes_exact_original_arm_and_refunds() {
+    native_copy_trial(NativeCopyTrial::RefuseAfterSetup).await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_copy_publishes_valid_media_and_refunds_after_leaf_close() {
+    native_copy_trial(NativeCopyTrial::Publish).await;
+}
+
+#[cfg(target_arch = "x86_64")]
+async fn assert_native_copy_output(owner: &CopyVodOwner, expected_segments: u64) {
+    use crate::adaptive_resources::runtime::copy_vod::CopyFile;
+    use crate::fmp4::{FragmentReader, Unit, VideoCodec};
+
+    let output = owner.output();
+    let segments = output
+        .produced_segment_lengths()
+        .await
+        .expect("journaled segment inventory");
+    assert_eq!(segments.len() as u64, expected_segments);
+    let (index, length) = segments[0];
+    let init = output
+        .read_all_bounded(CopyFile::Init, 64 * 1024, deadline())
+        .await
+        .expect("read original init")
+        .expect("published init");
+    let media = output
+        .read_all_bounded(
+            CopyFile::Segment(index),
+            MAX_NATIVE_COPY_TEST_FILE,
+            deadline(),
+        )
+        .await
+        .expect("read original media")
+        .expect("published media");
+    assert_eq!(media.len() as u64, length);
+    let mut reader = FragmentReader::new();
+    reader.push(init.as_ref());
+    let Some(Unit::Init(init)) = reader.next_unit().expect("valid published init") else {
+        panic!("first published object must initialize fMP4");
+    };
+    assert_eq!(
+        init.video().and_then(|track| track.codec),
+        Some(VideoCodec::H264)
+    );
+    reader.push(media.as_ref());
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("valid published media") else {
+        panic!("first published media contains no fMP4 fragment");
+    };
+    assert!(fragment.video_duration(&init) > 0 && !fragment.mdat_payload.is_empty());
+}
+
 async fn cancel_actual_start(
     runtime: &NodeResourceRuntime,
     owner: &mut CopyVodOwner,
@@ -441,7 +783,7 @@ async fn retire_with_retained_aliases<L>(
 // R1 + R22 S0: real acquired V3 prefix, original root never entered.
 #[tokio::test]
 async fn copy_partial_prefix_before_root_closes_exact_head_and_waits_last_original_alias() {
-    let root = tempfile::tempdir().expect("actual prefix fixture");
+    let root = crate::test_tempdir().expect("actual prefix fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     original_prefix(&runtime, &mut owner, &preparation).await;
     {
@@ -457,7 +799,7 @@ async fn copy_partial_prefix_before_root_closes_exact_head_and_waits_last_origin
 // R6 + R22 S2: cancel at the real source-acquisition observation boundary.
 #[tokio::test]
 async fn copy_root_only_cancellation_reconciles_original_source_observations_before_close() {
-    let root = tempfile::tempdir().expect("actual root-only fixture");
+    let root = crate::test_tempdir().expect("actual root-only fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::RootRegistered).await;
     {
@@ -484,7 +826,7 @@ async fn copy_root_only_cancellation_reconciles_original_source_observations_bef
 // R7/U3 + R22 S2: the actual journal Arm is committed but no task registered.
 #[tokio::test]
 async fn copy_armed_uninvoked_task_uses_actual_root_only_witness_and_typed_never_acquired() {
-    let root = tempfile::tempdir().expect("actual armed copy task fixture");
+    let root = crate::test_tempdir().expect("actual armed copy task fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskArmed).await;
     {
@@ -503,7 +845,7 @@ async fn copy_armed_uninvoked_task_uses_actual_root_only_witness_and_typed_never
 // This deliberate negative fault is not a valid profile or native-peak claim.
 #[tokio::test]
 async fn copy_post_root_actual_parser_budget_refusal_preserves_root_and_refunds_after_close() {
-    let root = tempfile::tempdir().expect("actual post-root parser budget fixture");
+    let root = crate::test_tempdir().expect("actual post-root parser budget fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskArmed).await;
     let charge = runtime.accounting().expect("original full R").used;
@@ -565,7 +907,7 @@ async fn copy_post_root_actual_parser_budget_refusal_preserves_root_and_refunds_
 async fn copy_cancelled_start_at_original_members_lock_joins_same_never_entered_task() {
     use std::future::Future;
     use std::task::Poll;
-    let root = tempfile::tempdir().expect("actual start-latch mutex fixture");
+    let root = crate::test_tempdir().expect("actual start-latch mutex fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskObserved).await;
     let charge = runtime.accounting().expect("original full R").used;
@@ -650,7 +992,7 @@ async fn copy_cancelled_start_at_original_members_lock_joins_same_never_entered_
 
 // R12/R13 + R22 S3: pending or not-yet-issued ORIGINAL named observation.
 async fn registered_unreleased(stage: CopyStartFixtureStage) {
-    let root = tempfile::tempdir().expect("actual registered unreleased copy fixture");
+    let root = crate::test_tempdir().expect("actual registered unreleased copy fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, stage).await;
     {
@@ -687,7 +1029,7 @@ async fn copy_registered_parser_replays_pending_same_named_observation_before_cl
 // R10/R11 + R22 S3: positive NeverEntered comes from the real parked task.
 #[tokio::test]
 async fn copy_unsent_observed_parser_naturally_joins_as_never_entered_without_default_summary() {
-    let root = tempfile::tempdir().expect("actual unsent original parser fixture");
+    let root = crate::test_tempdir().expect("actual unsent original parser fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskObserved).await;
     let original = {
@@ -714,7 +1056,7 @@ async fn copy_unsent_observed_parser_naturally_joins_as_never_entered_without_de
 // R14: corrupt only the retained delivery bit; never construct a terminal or witness.
 #[tokio::test]
 async fn copy_original_never_entered_with_inconsistent_delivery_bit_is_sticky_held_not_refunded() {
-    let root = tempfile::tempdir().expect("actual terminal mismatch fixture");
+    let root = crate::test_tempdir().expect("actual terminal mismatch fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskObserved).await;
     let charge = runtime.accounting().expect("original held charge").used;
@@ -796,7 +1138,7 @@ async fn copy_original_never_entered_with_inconsistent_delivery_bit_is_sticky_he
 #[tokio::test]
 async fn copy_cancelled_cleanup_after_acquisition_replay_keeps_same_original_task_and_observation()
 {
-    let root = tempfile::tempdir().expect("actual cleanup replay fixture");
+    let root = crate::test_tempdir().expect("actual cleanup replay fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(
         &runtime,
@@ -839,7 +1181,7 @@ async fn copy_cancelled_cleanup_after_acquisition_replay_keeps_same_original_tas
 // retained; no app/response-close DTO or commit-unknown result is invented.
 #[tokio::test]
 async fn copy_cancelled_close_before_ticket_exposure_retains_same_receipt_and_last_alias_barrier() {
-    let root = tempfile::tempdir().expect("actual close ticket handoff fixture");
+    let root = crate::test_tempdir().expect("actual close ticket handoff fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskArmed).await;
     let output = owner.output();
@@ -861,7 +1203,7 @@ async fn copy_cancelled_close_before_ticket_exposure_retains_same_receipt_and_la
 // treated as gone after the actual acquired sources, child and output prefix close.
 #[tokio::test]
 async fn copy_native_ticket_precedes_original_metadata_client_and_last_slot_destruction() {
-    let root = tempfile::tempdir().expect("actual copy actor partition fixture");
+    let root = crate::test_tempdir().expect("actual copy actor partition fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     let charge = runtime.accounting().expect("actual full R").used;
     let output = owner.output();
@@ -984,7 +1326,7 @@ async fn copy_native_ticket_precedes_original_metadata_client_and_last_slot_dest
 // Its generic error provenance alone cannot prove that cleanup returned R.
 #[tokio::test]
 async fn copy_constructor_refusal_before_budget_install_closes_same_charged_bundle() {
-    let root = tempfile::tempdir().expect("actual empty-copy constructor rollback");
+    let root = crate::test_tempdir().expect("actual empty-copy constructor rollback");
     let (runtime, mut request) =
         NodeResourceRuntime::fixture_actual_copy_request(root.path(), false).await;
     let baseline = runtime
@@ -1102,7 +1444,7 @@ async fn copy_constructor_refusal_before_budget_install_closes_same_charged_bund
 // original graph absence witness became the retained physical receipt.
 #[tokio::test]
 async fn copy_unaccepted_cached_receipt_replays_after_cancelled_finalizer_clears_budget() {
-    let root = tempfile::tempdir().expect("actual rejected-copy receipt replay");
+    let root = crate::test_tempdir().expect("actual rejected-copy receipt replay");
     let (runtime, request) =
         NodeResourceRuntime::fixture_actual_copy_request(root.path(), true).await;
     let mut owner = runtime
@@ -1252,7 +1594,7 @@ async fn retained_copy_close_operation(preparation: &OwnedPreparation) -> Uuid {
 
 #[tokio::test]
 async fn copy_live_close_ticket_excludes_maintenance_and_repeated_preparation() {
-    let root = tempfile::tempdir().expect("actual live close custody fixture");
+    let root = crate::test_tempdir().expect("actual live close custody fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskArmed).await;
     let charge = runtime.accounting().expect("actual original R").used;
@@ -1333,7 +1675,7 @@ async fn copy_live_close_ticket_excludes_maintenance_and_repeated_preparation() 
 
 #[tokio::test]
 async fn copy_lost_close_ticket_requests_original_repair_while_owner_remains_alive() {
-    let root = tempfile::tempdir().expect("actual lost ticket live owner fixture");
+    let root = crate::test_tempdir().expect("actual lost ticket live owner fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskArmed).await;
     let charge = runtime.accounting().expect("actual original R").used;
@@ -1375,7 +1717,7 @@ async fn copy_lost_close_ticket_requests_original_repair_while_owner_remains_ali
 
 #[tokio::test]
 async fn copy_cancelled_close_before_ticket_exposure_hands_original_custody_to_maintenance() {
-    let root = tempfile::tempdir().expect("actual pre-exposure repair fixture");
+    let root = crate::test_tempdir().expect("actual pre-exposure repair fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskArmed).await;
     let charge = runtime.accounting().expect("actual original R").used;
@@ -1427,7 +1769,7 @@ async fn copy_cancelled_close_before_ticket_exposure_hands_original_custody_to_m
 // launcher queues a Hold, which cleanup must retry under that captured ID.
 #[tokio::test]
 async fn copy_root_arm_then_real_deadline_replays_original_hold_and_closes_acquired_prefix() {
-    let root = tempfile::tempdir().expect("actual armed root deadline fixture");
+    let root = crate::test_tempdir().expect("actual armed root deadline fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     original_prefix(&runtime, &mut owner, &preparation).await;
     let until = Instant::now() + Duration::from_secs(2);
@@ -1465,7 +1807,7 @@ async fn original_launcher_uncertainty(
     use crate::adaptive_resources::runtime::copy_vod::CopyPipeCommand;
     use crate::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable;
     use sha2::{Digest, Sha256};
-    let root = tempfile::tempdir().expect("actual uncertain original launcher fixture");
+    let root = crate::test_tempdir().expect("actual uncertain original launcher fixture");
     let (runtime, mut request) =
         NodeResourceRuntime::fixture_actual_copy_request(root.path(), false).await;
     let binary = super::physical_tests::epipe_ignoring_executable(root.path());
@@ -1632,7 +1974,7 @@ async fn copy_original_post_std_spawn_registration_error_keeps_genuine_child_and
 #[tokio::test]
 async fn copy_cancelled_settlement_reply_after_real_commit_reuses_same_ticket_operation_and_receipt(
 ) {
-    let root = tempfile::tempdir().expect("actual copy committed-reply fixture");
+    let root = crate::test_tempdir().expect("actual copy committed-reply fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskObserved).await;
     let charge = runtime.accounting().expect("same actual R charge").used;
@@ -1752,7 +2094,7 @@ async fn copy_cancelled_settlement_reply_after_real_commit_reuses_same_ticket_op
 // R19: checked source parents and original process proof already exist; retry
 // must read committed metadata, never fstat/reopen a closed original File.
 async fn cancellation_after_native_close(stage: CopyStartFixtureStage, task_acquired: bool) {
-    let root = tempfile::tempdir().expect("actual post-native cleanup retry fixture");
+    let root = crate::test_tempdir().expect("actual post-native cleanup retry fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, stage).await;
     let original = {
@@ -1880,7 +2222,7 @@ async fn copy_joined_cleanup_cancelled_after_parent_close_reuses_original_acknow
 async fn copy_never_root_witness_is_stored_before_cancellable_contended_bundle_handoff() {
     use std::future::Future;
     use std::task::Poll;
-    let root = tempfile::tempdir().expect("actual one-shot no-root handoff fixture");
+    let root = crate::test_tempdir().expect("actual one-shot no-root handoff fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     original_prefix(&runtime, &mut owner, &preparation).await;
     let graph = {
@@ -1970,7 +2312,7 @@ async fn copy_never_root_witness_is_stored_before_cancellable_contended_bundle_h
 // observed the reply. Explicit storage-Unknown is a separate unforced case.
 #[tokio::test]
 async fn copy_pending_original_source_observation_replays_before_any_parent_or_root_close() {
-    let root = tempfile::tempdir().expect("actual pending source-root fixture");
+    let root = crate::test_tempdir().expect("actual pending source-root fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(
         &runtime,
@@ -2010,7 +2352,7 @@ async fn copy_pending_original_source_observation_replays_before_any_parent_or_r
 // retry the SAME owner/settlement ID; no native handle or command is replaced.
 #[tokio::test]
 async fn copy_full_preflight_rejection_retains_original_witnesses_and_same_settlement_for_retry() {
-    let root = tempfile::tempdir().expect("actual copy preflight rejection fixture");
+    let root = crate::test_tempdir().expect("actual copy preflight rejection fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskObserved).await;
     let charge = runtime.accounting().expect("same original R").used;
@@ -2135,7 +2477,7 @@ async fn copy_full_preflight_rejection_retains_original_witnesses_and_same_settl
 // C1: unlike the deadline case, these actual refusals occur inside the
 // selected native launcher AFTER committed Arm and the invoked bookkeeping.
 async fn copy_post_arm_native_admission_refusal(epoch_change: bool) {
-    let root = tempfile::tempdir().expect("actual post-Arm refusal fixture");
+    let root = crate::test_tempdir().expect("actual post-Arm refusal fixture");
     let (runtime, request) =
         NodeResourceRuntime::fixture_actual_copy_request(root.path(), false).await;
     let capacity = request.demand.resources;
@@ -2211,7 +2553,7 @@ async fn copy_post_arm_actual_epoch_refusal_closes_same_never_root_and_refunds()
 async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadline() {
     use crate::adaptive_resources::runtime::copy_vod::CopyPipeCommand;
     use crate::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable;
-    let root = tempfile::tempdir().expect("actual full-window fixture");
+    let root = crate::test_tempdir().expect("actual full-window fixture");
     let (runtime, mut request) =
         NodeResourceRuntime::fixture_actual_copy_request(root.path(), false).await;
     // Eight genuine source iterations exceed the valid minimum five-file
@@ -2429,7 +2771,7 @@ fn output_member_from_role(role: &OwnedRole) -> Uuid {
 }
 
 async fn copy_post_mint_source_fact_collision(root_only: bool) {
-    let root = tempfile::tempdir().expect("actual post-mint collision fixture");
+    let root = crate::test_tempdir().expect("actual post-mint collision fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(
         &runtime,
@@ -2550,7 +2892,7 @@ async fn copy_post_mint_joined_fact_identity_error_is_permanent_and_retains_proo
 // the SAME physical graph still owns the actual registered writer/JoinHandle.
 #[tokio::test]
 async fn copy_runtime_missing_task_with_actual_registered_writer_is_sticky_held() {
-    let root = tempfile::tempdir().expect("actual registered writer selector-loss fixture");
+    let root = crate::test_tempdir().expect("actual registered writer selector-loss fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     cancel_actual_start(&runtime, &mut owner, CopyStartFixtureStage::TaskRegistered).await;
     let charge = runtime.accounting().expect("same original R").used;
@@ -2655,7 +2997,7 @@ async fn copy_runtime_missing_task_with_actual_registered_writer_is_sticky_held(
 // Both operations enter through the actual runtime APIs and retain their real
 // acknowledged owners; the fixture never fabricates readiness or a close fact.
 async fn missing_registered_native_io_keeps_original_charge(publication: bool) {
-    let root = tempfile::tempdir().expect("actual original native IO custody fixture");
+    let root = crate::test_tempdir().expect("actual original native IO custody fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     original_prefix(&runtime, &mut owner, &preparation).await;
     let member = output_member(&preparation).await;
@@ -2763,7 +3105,7 @@ enum SlotWaiter {
 async fn producer_waits_for_reader_held_io_slot(waiter: SlotWaiter) {
     use super::super::native_result_fixture::{Gate, Kind};
     use v2::scratch::OutputKey;
-    let root = tempfile::tempdir().expect("actual reader/producer slot fixture");
+    let root = crate::test_tempdir().expect("actual reader/producer slot fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     original_prefix(&runtime, &mut owner, &preparation).await;
     let member = output_member(&preparation).await;
@@ -3172,7 +3514,7 @@ async fn publish_synced_segment(
 #[tokio::test]
 async fn copy_concurrent_readers_wait_for_io_slot_and_asset_stays_healthy() {
     use v2::scratch::OutputKey;
-    let root = tempfile::tempdir().expect("actual concurrent reader fixture");
+    let root = crate::test_tempdir().expect("actual concurrent reader fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     original_prefix(&runtime, &mut owner, &preparation).await;
     let member = output_member(&preparation).await;
@@ -3315,7 +3657,7 @@ const PROMPT: Duration = Duration::from_secs(5);
 #[tokio::test]
 async fn copy_reader_dropped_mid_read_does_not_stall_a_streaming_reader() {
     use v2::scratch::OutputKey;
-    let root = tempfile::tempdir().expect("actual dropped reader fixture");
+    let root = crate::test_tempdir().expect("actual dropped reader fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     original_prefix(&runtime, &mut owner, &preparation).await;
     let member = output_member(&preparation).await;
@@ -3417,7 +3759,7 @@ async fn copy_reader_dropped_mid_read_does_not_stall_a_streaming_reader() {
 #[tokio::test]
 async fn copy_reader_dropped_mid_read_does_not_stall_the_producer_publication() {
     use v2::scratch::OutputKey;
-    let root = tempfile::tempdir().expect("actual dropped reader producer fixture");
+    let root = crate::test_tempdir().expect("actual dropped reader producer fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     original_prefix(&runtime, &mut owner, &preparation).await;
     let member = output_member(&preparation).await;
@@ -3476,7 +3818,7 @@ async fn copy_reader_dropped_mid_read_does_not_stall_the_producer_publication() 
 #[tokio::test]
 async fn copy_fold_refused_change_is_never_journaled_and_keeps_the_fold() {
     use v2::scratch::{AssetEventV1, AssetIoV1, ByteRangeV1, OutputKey};
-    let root = tempfile::tempdir().expect("actual refused change fixture");
+    let root = crate::test_tempdir().expect("actual refused change fixture");
     let (runtime, mut owner, preparation) = original(root.path()).await;
     original_prefix(&runtime, &mut owner, &preparation).await;
     let member = output_member(&preparation).await;
@@ -3581,7 +3923,7 @@ mod syscall_failures {
         if let Some(root) = std::env::var_os(env) {
             return Some(root.into());
         }
-        let root = tempfile::tempdir().expect("isolated original root errno fixture");
+        let root = crate::test_tempdir().expect("isolated original root errno fixture");
         let output =
             std::process::Command::new(std::env::current_exe().expect("same test harness"))
                 .args(["--exact", test, "--nocapture"])
@@ -3950,7 +4292,7 @@ int main(void) { alarm(20); for (;;) pause(); }
     async fn copy_entered_parser_join_cancellation_preserves_same_task_until_original_eof() {
         use crate::adaptive_resources::physical_graph::copy_vod::CopyStartDisposition;
         use std::os::unix::process::ExitStatusExt;
-        let root = tempfile::tempdir().expect("actual entered-join cancellation fixture");
+        let root = crate::test_tempdir().expect("actual entered-join cancellation fixture");
         let (runtime, owner, preparation, graph, child) = pausing_root(root.path(), true).await;
         let charge = runtime.accounting().expect("same original full R").used;
         let ids = original_ids(&preparation).await;
@@ -4094,7 +4436,7 @@ int main(void) { alarm(20); for (;;) pause(); }
     #[tokio::test]
     async fn copy_entered_source_close_worker_cancellation_keeps_original_native_result_and_r() {
         use super::super::super::native_result_fixture::{Gate, Kind};
-        let root = tempfile::tempdir().expect("actual source-close result fixture");
+        let root = crate::test_tempdir().expect("actual source-close result fixture");
         let (runtime, mut owner, preparation) = original(root.path()).await;
         original_prefix(&runtime, &mut owner, &preparation).await;
         let charge = runtime.accounting().unwrap().used;
@@ -4168,7 +4510,7 @@ int main(void) { alarm(20); for (;;) pause(); }
     #[tokio::test]
     async fn copy_entered_bootstrap_root_worker_cancellation_keeps_original_fd_result_and_r() {
         use super::super::super::native_result_fixture::{Gate, Kind};
-        let root = tempfile::tempdir().expect("actual root-open result fixture");
+        let root = crate::test_tempdir().expect("actual root-open result fixture");
         let (runtime, mut owner, preparation) = original(root.path()).await;
         owner
             .prepare_inputs(deadline())
@@ -4325,7 +4667,7 @@ int main(void) { alarm(20); for (;;) pause(); }
 
     async fn entered_bootstrap_step_cancellation(child: bool) {
         use super::super::super::native_result_fixture::{Gate, Kind};
-        let root = tempfile::tempdir().expect("actual entered bootstrap step fixture");
+        let root = crate::test_tempdir().expect("actual entered bootstrap step fixture");
         let (runtime, mut owner, preparation) = original(root.path()).await;
         owner
             .prepare_inputs(deadline())
@@ -4488,7 +4830,7 @@ int main(void) { alarm(20); for (;;) pause(); }
 
     async fn entered_publication_or_sync_cancellation(sync: bool) {
         use super::super::super::native_result_fixture::{Gate, Kind};
-        let root = tempfile::tempdir().expect("actual entered native output fixture");
+        let root = crate::test_tempdir().expect("actual entered native output fixture");
         // The original pre-R ELF actually enters as the owned root. Root-only
         // cleanup waits that same Child before joining the retained IO job;
         // never-root cleanup would only refuse the pending asset job.
@@ -4644,7 +4986,7 @@ int main(void) { alarm(20); for (;;) pause(); }
     #[tokio::test]
     async fn copy_entered_retirement_action_results_survive_each_cancelled_original_join() {
         use super::super::super::native_result_fixture::{Gate, Kind};
-        let root = tempfile::tempdir().expect("actual retirement action sweep");
+        let root = crate::test_tempdir().expect("actual retirement action sweep");
         let (runtime, mut owner, preparation) = original(root.path()).await;
         original_prefix(&runtime, &mut owner, &preparation).await;
         let member = output_member(&preparation).await;
@@ -4744,7 +5086,7 @@ int main(void) { alarm(20); for (;;) pause(); }
     async fn copy_entered_live_removal_join_cancellation_replays_same_original_unlink_and_observe()
     {
         use super::super::super::native_result_fixture::{Gate, Kind};
-        let root = tempfile::tempdir().expect("actual live prefix unlink result");
+        let root = crate::test_tempdir().expect("actual live prefix unlink result");
         let (runtime, mut owner, preparation) = original(root.path()).await;
         original_prefix(&runtime, &mut owner, &preparation).await;
         let member = output_member(&preparation).await;

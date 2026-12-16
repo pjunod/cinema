@@ -66,6 +66,8 @@ player obeys, subtitles and overlays, layouts and themes.
 | [ANDROID-DOUBLE-BACK-IMPLEMENTATION-HANDOFF.md](ANDROID-DOUBLE-BACK-IMPLEMENTATION-HANDOFF.md) | Sol's build and delivery contract: recover the rebased candidate, finish the Media3 lint opt-in, preserve six regressions, validate, and prepare review and landing evidence. | open |
 | [ANDROID-DOUBLE-BACK-STATUS.md](ANDROID-DOUBLE-BACK-STATUS.md) | Current branch, milestones, validation, review, PR, and physical acceptance for the Android double-Back fix. | open |
 | [PLAYBACK-INFO-PER-SHOT-L1-DECISION.md](PLAYBACK-INFO-PER-SHOT-L1-DECISION.md) | Whether Playback info should show the current shot's L1 brightness, with the measured per-shot storage and wire cost; decided no. | done |
+| [PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) | What do the playback info screens hold and how do they look on each of the six surfaces? The design the owner accepted on 2026-12-12, with renderings and the repairs it depends on. | live |
+| [PLAYBACK-INFO-IMPLEMENTATION.md](PLAYBACK-INFO-IMPLEMENTATION.md) | Which task builds which part of that design, which files each task owns, and the check that closes each milestone. | open |
 | [PLAYBACK-INFO-REDESIGN.md](PLAYBACK-INFO-REDESIGN.md) | Playback info hierarchy, measurement semantics and qualification. | open |
 | [PLAYBACK-INFO-DV-PROVENANCE-PLAN.md](PLAYBACK-INFO-DV-PROVENANCE-PLAN.md) | Playback info rows for Dolby Vision metadata provenance and the display target a stream was mapped for. | open |
 | [PLAYBACK-INFO-DIMENSIONS-STATUS.md](PLAYBACK-INFO-DIMENSIONS-STATUS.md) | Live build ledger for frame, aspect and provenance repairs across web, Apple and Android. | live |

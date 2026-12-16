@@ -1183,7 +1183,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_fence_failure_passes_only_when_the_object_could_not_be_read() {
-        let dir = tempfile::tempdir().expect("fence directory");
+        let dir = crate::test_tempdir().expect("fence directory");
         let path = dir.path().join("source.mkv");
         std::fs::write(&path, filler(4096)).expect("source");
         let file = sampled_file(path.clone());
@@ -1308,6 +1308,7 @@ mod tests {
             .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
             .unwrap_or(0);
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 41,
             item_id: 7,

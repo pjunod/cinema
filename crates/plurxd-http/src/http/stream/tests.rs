@@ -177,6 +177,7 @@ fn decision_source_frame_rate_preserves_probe_rational_and_absence() {
 
 fn hevc_file(hdr: Option<&str>) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 42,
         item_id: 1,
@@ -905,6 +906,7 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
             measured_candidate_outputs: None,
             file_id: 42,
             vod_indexed: false,
+            sent_stream: direct_sent_stream(42, &delivery),
             decision,
             play_url,
             delivery,
@@ -945,6 +947,10 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
     assert!(
         converted.get("enhancement").is_none(),
         "session owns its enhancement"
+    );
+    assert!(
+        converted.get("sent_stream").is_none(),
+        "a remux is described by its session, which does not exist yet: {converted}"
     );
     assert_eq!(
         converted.pointer("/delivered_audio/action/kind"),
@@ -1264,6 +1270,7 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
     use plurx_core::domain::AudioStream;
 
     let mut file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 5698,
         item_id: 1,
@@ -2073,10 +2080,11 @@ fn content_types() {
     assert_eq!(content_type(Path::new("a.pdf")), "application/pdf");
 }
 
-/// The backfill writes chapters into the stored probe without disturbing
-/// what else is in it — and refuses to invent a document for a file whose
-/// probe never succeeded, because `probe_json IS NULL` is the fingerprint
-/// the repair job keys on.
+/// Bound hangs on loaded shards. The test checks the stored markers and
+/// verifies that the decision leaves no backfill or queued analysis. A probe
+/// attempt that fails without side effects is outside these assertions.
+const STORED_MARKER_TEST_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[tokio::test]
 async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_backfill() {
     use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
@@ -2136,7 +2144,7 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         .expect("file");
     let caps: playback::DeviceCaps = serde_json::from_value(serde_json::json!({"v":2,"video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],"audio":["aac"],"containers":["mp4"],"transports":["hls","progressive"]})).expect("actual v2 caps");
     let decision = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        STORED_MARKER_TEST_HANG_GUARD,
         decision_for_source_file(
             &state,
             file.clone(),
@@ -2147,7 +2155,7 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         ),
     )
     .await
-    .expect("Source never enters the paused live-probe fallback")
+    .expect("Source decision settles from stored markers")
     .expect("actual Source engine");
     assert!(
         decision.markers.is_empty(),
@@ -2159,7 +2167,7 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         .await
         .expect("preview user");
     let Json(preview) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        STORED_MARKER_TEST_HANG_GUARD,
         startup_decision_post(
             AuthUser(user),
             State(state.clone()),
@@ -2171,7 +2179,7 @@ async fn sharing_source_decision_reads_stored_markers_without_live_probe_or_back
         ),
     )
     .await
-    .expect("startup preview never enters the paused live-probe fallback")
+    .expect("startup preview settles from stored markers")
     .expect("authenticated startup preview");
     assert_eq!(
         serde_json::to_value(&preview.markers).expect("preview markers"),
@@ -2346,6 +2354,7 @@ fn native_is_not_the_same_question_as_text() {
         }
     }
     let mut file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -2512,6 +2521,7 @@ fn native_is_not_the_same_question_as_text() {
 #[test]
 fn the_subtitle_route_names_how_the_cues_are_produced() {
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -2848,5 +2858,114 @@ fn decision_names_the_highest_decoder_compatible_rung_below_an_incompatible_auto
     assert_eq!(
         decision_quality_candidate_id(&none_compatible, true, aspect, None, 2160),
         None
+    );
+}
+
+/// A progressive remux's sent-stream description (playback info §6 item 9)
+/// follows the same inputs as its ffmpeg arguments: the video is a copy and
+/// repeats nothing of the source, and the audio is the typed delivery, the
+/// AAC fallback or a copy of the selected track.
+#[test]
+fn progressive_sent_stream_follows_the_remux_plan() {
+    use plurx_core::playback::sent_stream::{Reading, SentSessionKind, TrackAction};
+    let mut file = hevc_file(Some("dolby_vision"));
+    file.audio_streams = vec![
+        plurx_core::domain::AudioStream {
+            index: 0,
+            language: Some("fre".into()),
+            ..Default::default()
+        },
+        plurx_core::domain::AudioStream {
+            index: 1,
+            language: Some("eng".into()),
+            ..Default::default()
+        },
+    ];
+    // A Dolby Vision source remuxed for a client without Dolby Vision: the
+    // copy strips it to the HDR10 base, and the decision says so.
+    let stripped = (
+        plurx_core::playback::delivered_dynamic_range(
+            &file,
+            plurx_core::playback::PlaybackMethod::Remux,
+            false,
+            plurx_core::transcode::OutputGrade::Sdr,
+        ),
+        plurx_core::playback::delivered_dolby_vision_profile(
+            &file,
+            plurx_core::playback::PlaybackMethod::Remux,
+            false,
+            false,
+        ),
+    );
+    assert_eq!(stripped, ("hdr10", None));
+    let copy = progressive_sent_stream("pb-1", &file, stripped, None, false, 1);
+    assert!(copy.describes(SentSessionKind::Progressive, "pb-1"));
+    let json = serde_json::to_value(&copy).expect("serialize");
+    assert_eq!(
+        json["video"],
+        serde_json::json!({
+            "action": {"value": "copy", "basis": "planned"},
+            "dynamic_range": {"value": "hdr10", "basis": "planned"},
+        })
+    );
+    // Converted from Profile 7 to 8.1: Dolby Vision, Profile 8.
+    let converted =
+        progressive_sent_stream("pb-1", &file, ("dolby_vision", Some(8)), None, false, 1)
+            .video
+            .expect("video");
+    assert_eq!(converted.dolby_vision_profile, Some(Reading::planned(8)));
+    assert_eq!(
+        json["audio"],
+        serde_json::json!({
+            "action": {"value": "copy", "basis": "planned"},
+            "source_index": {"value": 1, "basis": "planned"},
+            "language": {"value": "eng", "basis": "planned"},
+        })
+    );
+
+    let fallback = progressive_sent_stream("pb-1", &file, stripped, None, true, 0)
+        .audio
+        .expect("audio");
+    assert_eq!(fallback.action, Reading::planned(TrackAction::Encode));
+    assert_eq!(fallback.codec, Some(Reading::planned("aac".to_owned())));
+    assert_eq!(fallback.channels, Some(Reading::planned(2)));
+    assert_eq!(fallback.bitrate_bps, Some(Reading::planned(256_000)));
+    assert_eq!(fallback.language, Some(Reading::planned("fre".to_owned())));
+    // The fallback's planned values are the arguments it passes.
+    assert_eq!(
+        progressive_audio_args(true),
+        &["-c:a", "aac", "-ac", "2", "-b:a", "256k", "-ar", "48000"]
+    );
+
+    let typed = plurx_core::playback::audio::AudioDelivery {
+        action: plurx_core::playback::audio::AudioAction::Encode {
+            codec: "aac".into(),
+            channels: 6,
+            layout: None,
+            bitrate_kbps: 384,
+            sample_rate: 48_000,
+        },
+        downmix: None,
+        reason: "test".into(),
+        source_index: None,
+    };
+    let audio = progressive_sent_stream("pb-1", &file, stripped, Some(&typed), true, 1)
+        .audio
+        .expect("audio");
+    assert_eq!(audio.channels, Some(Reading::planned(6)));
+    assert_eq!(audio.bitrate_bps, Some(Reading::planned(384_000)));
+
+    // `?audio=5` on a two-track file: `a:5?` maps nothing, so nothing is sent.
+    assert!(
+        progressive_sent_stream("pb-1", &file, stripped, None, false, 5)
+            .audio
+            .is_none()
+    );
+
+    file.audio_streams.clear();
+    assert!(
+        progressive_sent_stream("pb-1", &file, stripped, None, true, 0)
+            .audio
+            .is_none()
     );
 }

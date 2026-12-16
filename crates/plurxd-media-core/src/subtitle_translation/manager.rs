@@ -5,7 +5,7 @@ use plurx_core::store::{
     background_jobs::{
         CandidateQuery, ClaimJob, EnqueueJob, JobKind, JobPayload, JobRequest, JobSettlement,
     },
-    subtitle_translation::{RangeRecipe, SourceRevision, TranslationProfile},
+    subtitle_translation::{RangeRecipe, SourceProofKind, SourceRevision, TranslationProfile},
     subtitle_translation_mutation::{TranslationAction, TranslationMutation},
     Store,
 };
@@ -13,7 +13,10 @@ use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-async fn read(store: &dyn Store, query: TranslationQuery) -> Result<Vec<Value>, StoreError> {
+pub(super) async fn read(
+    store: &dyn Store,
+    query: TranslationQuery,
+) -> Result<Vec<Value>, StoreError> {
     tokio::time::timeout(
         Duration::from_secs(2),
         store.read_subtitle_translation(TranslationRead {
@@ -26,7 +29,7 @@ async fn read(store: &dyn Store, query: TranslationQuery) -> Result<Vec<Value>, 
     .map_err(|_| StoreError::Task("worker_observation_unavailable".into()))?
 }
 
-fn number(v: &Value) -> Option<i64> {
+pub(super) fn number(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_str()?.parse().ok())
 }
 fn demand_wants(d: &Value, core: i64, width: i64) -> bool {
@@ -111,14 +114,49 @@ async fn speech_demand(
     .then_some(SpeechDemand::Finish))
 }
 
-/// Whether this node's current boot holds the source binding the store
-/// requires before it accepts this operation's published cues.
-async fn bound_this_boot(
+/// The revision key and proof of the source binding this node's current boot
+/// holds for the operation's epoch, which the store requires before it
+/// accepts the operation's published cues.
+pub(super) async fn this_boot_binding(
     store: &dyn Store,
     boot: super::WorkerBoot<'_>,
     asset_id: &str,
     operation_id: &str,
     epoch: i64,
+) -> Result<Option<(String, SourceProofKind)>, StoreError> {
+    Ok(read(
+        store,
+        TranslationQuery::SourceBinding {
+            asset_id: asset_id.into(),
+            node_id: boot.node_id.to_owned(),
+        },
+    )
+    .await?
+    .iter()
+    .find(|b| {
+        b["operation_id"] == operation_id
+            && number(&b["operation_epoch"]) == Some(epoch)
+            && b["boot_id"] == boot.boot_id
+            && b["preparation_ready"] == true
+    })
+    .and_then(|b| {
+        Some((
+            b["source_sha256"].as_str()?.to_owned(),
+            serde_json::from_value(b["source_proof_kind"].clone()).ok()?,
+        ))
+    }))
+}
+
+/// Whether this boot bound the operation's current epoch to its own
+/// node-local proof keyed by `key`, ready or not. A retried preparation
+/// clears readiness but keeps the binding it is about to replace.
+async fn this_boot_bound(
+    store: &dyn Store,
+    boot: super::WorkerBoot<'_>,
+    asset_id: &str,
+    operation_id: &str,
+    epoch: i64,
+    key: &str,
 ) -> Result<bool, StoreError> {
     Ok(read(
         store,
@@ -133,8 +171,25 @@ async fn bound_this_boot(
         b["operation_id"] == operation_id
             && number(&b["operation_epoch"]) == Some(epoch)
             && b["boot_id"] == boot.boot_id
-            && b["preparation_ready"] == true
+            && b["source_sha256"] == key
+            && b["source_proof_kind"] == "local"
     }))
+}
+
+/// Whether this node's current boot holds the source binding the store
+/// requires before it accepts this operation's published cues.
+async fn bound_this_boot(
+    store: &dyn Store,
+    boot: super::WorkerBoot<'_>,
+    asset_id: &str,
+    operation_id: &str,
+    epoch: i64,
+) -> Result<bool, StoreError> {
+    Ok(
+        this_boot_binding(store, boot, asset_id, operation_id, epoch)
+            .await?
+            .is_some(),
+    )
 }
 
 /// Existing signed node observations decide availability; no new liveness timer.
@@ -434,22 +489,22 @@ async fn schedule(state: &Manager<'_>) -> Result<bool, StoreError> {
         else {
             continue;
         };
-        let binding = op["asset_id"]
-            .as_str()
-            .zip(state.worker.models.translation.cached(&file).await);
-        let (asset, held) = match binding {
-            Some((asset, held))
-                if bound_this_boot(
-                    state.worker.store.as_ref(),
-                    state.worker.boot(),
-                    asset,
-                    &operation_id,
-                    epoch,
-                )
-                .await? =>
-            {
-                (asset, held)
-            }
+        let translation = &state.worker.models.translation;
+        let binding = match op["asset_id"].as_str().zip(translation.cached(&file).await) {
+            Some((asset, held)) => this_boot_binding(
+                state.worker.store.as_ref(),
+                state.worker.boot(),
+                asset,
+                &operation_id,
+                epoch,
+            )
+            .await?
+            .filter(|(key, proof)| translation.vouches(&held, *proof, key))
+            .map(|(key, proof)| (asset, key, proof)),
+            None => None,
+        };
+        let (asset, key, proof) = match binding {
+            Some(bound) => bound,
             _ => {
                 if let Some(requested_by) = number(&op["finish_requested_by"]) {
                     // A restarted producer re-attests this operation through
@@ -466,8 +521,8 @@ async fn schedule(state: &Manager<'_>) -> Result<bool, StoreError> {
                 operation_id: operation_id.clone(),
                 operation_epoch: epoch,
                 source: source.clone(),
-                source_sha256: held.sha256().into(),
-                source_proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
+                source_sha256: key.clone(),
+                source_proof: proof,
                 profile: profile.clone(),
                 audio_index: number(&op["audio_index"])
                     .ok_or_else(|| StoreError::Task("translation audio identity".into()))?,
@@ -557,7 +612,159 @@ async fn schedule(state: &Manager<'_>) -> Result<bool, StoreError> {
     Ok(demanded)
 }
 
-async fn execute(
+/// How a preparation proves its source.
+#[derive(Debug)]
+pub(super) enum PrepareProof {
+    /// The complete content digest: the operation's asset is keyed by it, or
+    /// this boot already hashed the held object completely.
+    Content,
+    /// This boot's node-local attestation; the complete digest follows in
+    /// the background and promotes the asset.
+    Local,
+    /// The operation's provisional asset, which an earlier boot promoted:
+    /// its revision key, joined with the complete digest this boot hashed.
+    Promoted { key: String },
+    /// The operation's provisional asset was attested for another object of
+    /// this node and has been discarded; its operation re-proves in a new epoch.
+    Discarded,
+}
+
+/// Prove the preparation's source. A new operation, or one on an unpromoted
+/// provisional asset, binds a node-local attestation in milliseconds. An
+/// operation whose asset already holds a complete digest keeps proving that
+/// digest with a full hash before it binds.
+pub(super) async fn prepare_source(
+    worker: &super::LocalWorker<'_>,
+    file: &plurx_core::domain::MediaFile,
+    revision: &SourceRevision,
+    operation_id: &str,
+    fence: &JobFence,
+    admission: &crate::fragment_admission::FragmentAdmission,
+    cancel: &CancellationToken,
+) -> Result<(Arc<runtime::VerifiedSource>, PrepareProof), StoreError> {
+    let store = worker.store.as_ref();
+    let op = read(
+        store,
+        TranslationQuery::Operation {
+            operation_id: operation_id.into(),
+        },
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| StoreError::Task("translation operation identity".into()))?;
+    let asset = op["asset_id"].as_str();
+    let kind = asset.and_then(|_| {
+        serde_json::from_value::<SourceProofKind>(op["source_proof_kind"].clone()).ok()
+    });
+    let key = op["content_revision"].as_str();
+    let promoted = op["content_sha256"].as_str().is_some();
+    let needs_content = match kind {
+        Some(SourceProofKind::Sha256) => true,
+        Some(SourceProofKind::Local) => promoted,
+        None => false,
+    };
+    let translation = &worker.models.translation;
+    let held = match translation.cached(file).await {
+        Some(held) if !needs_content || held.content_sha256().is_some() => held,
+        _ => {
+            let proved = Arc::new(if needs_content {
+                runtime::verify_source(worker.execution(), file, revision, fence, admission, cancel)
+                    .await?
+            } else {
+                runtime::attest_local_source(worker.execution(), file, revision, fence, cancel)
+                    .await?
+            });
+            translation.remember(proved.clone()).await;
+            proved
+        }
+    };
+    // This boot bound the operation's provisional asset to another held
+    // object: the source changed under it. A binding of another node or boot
+    // is the store's to replace when this preparation binds.
+    let replaced_here = match (kind, key, asset) {
+        (Some(SourceProofKind::Local), Some(key), Some(asset))
+            if !promoted && !translation.vouches(&held, SourceProofKind::Local, key) =>
+        {
+            let epoch = number(&op["operation_epoch"])
+                .ok_or_else(|| StoreError::Task("translation epoch".into()))?;
+            this_boot_bound(store, worker.boot(), asset, operation_id, epoch, key).await?
+        }
+        _ => false,
+    };
+    let proof = match (kind, key, asset) {
+        (Some(SourceProofKind::Sha256), ..) => PrepareProof::Content,
+        (Some(SourceProofKind::Local), Some(key), _) if promoted => PrepareProof::Promoted {
+            key: key.to_owned(),
+        },
+        (Some(SourceProofKind::Local), _, Some(asset)) if replaced_here => {
+            discard_provisional(store, worker.boot(), asset).await?;
+            PrepareProof::Discarded
+        }
+        (Some(SourceProofKind::Local), ..) => PrepareProof::Local,
+        _ if held.content_sha256().is_some() => PrepareProof::Content,
+        _ => PrepareProof::Local,
+    };
+    Ok((held, proof))
+}
+
+/// Retire this node's provisional asset whose attested object no longer
+/// holds, and suspend its operation into a new epoch.
+pub(super) async fn discard_provisional(
+    store: &dyn Store,
+    boot: super::WorkerBoot<'_>,
+    asset_id: &str,
+) -> Result<(), StoreError> {
+    store
+        .discard_provisional_translation_sources(
+            plurx_core::store::subtitle_translation_publication::DiscardProvisionalSources {
+                node_id: boot.node_id.to_owned(),
+                boot_id: boot.boot_id.to_owned(),
+                asset_id: Some(asset_id.into()),
+                now_ms: crate::clock::clock_ms(),
+            },
+        )
+        .await
+}
+
+/// Queue background promotion of the provisional asset this preparation
+/// just bound under this boot's local key.
+async fn enqueue_promotion(
+    worker: &super::LocalWorker<'_>,
+    file: &plurx_core::domain::MediaFile,
+    operation_id: &str,
+    key: &str,
+    held: &Arc<runtime::VerifiedSource>,
+) -> Result<(), StoreError> {
+    let Some(op) = read(
+        worker.store.as_ref(),
+        TranslationQuery::Operation {
+            operation_id: operation_id.into(),
+        },
+    )
+    .await?
+    .pop() else {
+        return Ok(());
+    };
+    if let (Some(asset_id), Some(epoch)) = (op["asset_id"].as_str(), number(&op["operation_epoch"]))
+    {
+        if op["content_revision"] == key && op["content_sha256"].is_null() {
+            super::promotion::enqueue(
+                &worker.models.translation,
+                super::promotion::Promotion {
+                    asset_id: asset_id.into(),
+                    operation_id: operation_id.into(),
+                    operation_epoch: epoch,
+                    revision_key: key.into(),
+                    file: file.clone(),
+                    source: held.clone(),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn execute(
     worker: &super::LocalWorker<'_>,
     source: &JobPayload,
     fence: &JobFence,
@@ -603,30 +810,34 @@ async fn execute(
     super::selected_file_capability(worker.store.as_ref(), &file, audio_index)
         .await
         .map_err(|e| StoreError::Task(e.into()))?;
-    let held = match worker.models.translation.cached(&file).await {
-        Some(held) => held,
-        // Preparation alone verifies the source and records this boot's
-        // binding. A range never re-verifies on its own: its publication
+    let (held, proof) = match source {
+        // Preparation alone proves the source and records this boot's
+        // binding. A range never re-proves on its own: its publication
         // would be refused without that binding.
-        None if matches!(source, JobPayload::SubtitleTranslationRange { .. }) => {
-            return Err(StoreError::Task("source_unverified".into()));
+        JobPayload::SubtitleTranslationRange { .. } => {
+            match worker.models.translation.cached(&file).await {
+                Some(held) => (held, None),
+                None => return Err(StoreError::Task("source_unverified".into())),
+            }
         }
-        None => {
-            let verified = Arc::new(
-                runtime::verify_source(
-                    worker.execution(),
-                    &file,
-                    &revision,
-                    fence,
-                    admission,
-                    cancel,
-                )
-                .await?,
-            );
-            worker.models.translation.remember(verified.clone()).await;
-            verified
+        JobPayload::SubtitleTranslationPrepare { operation_id, .. } => {
+            let (held, proof) = prepare_source(
+                worker,
+                &file,
+                &revision,
+                operation_id,
+                fence,
+                admission,
+                cancel,
+            )
+            .await?;
+            (held, Some(proof))
         }
+        _ => return Ok(false),
     };
+    if matches!(proof, Some(PrepareProof::Discarded)) {
+        return Ok(false);
+    }
     if !interested(
         worker.store.as_ref(),
         source,
@@ -683,17 +894,49 @@ async fn execute(
             } else {
                 None
             };
-            fence
+            let content = || {
+                held.content_sha256()
+                    .map(str::to_owned)
+                    .ok_or_else(|| StoreError::Task("source_unverified".into()))
+            };
+            let Some(proof) = proof else {
+                return Ok(false);
+            };
+            let (key, kind, content_sha256) = match &proof {
+                PrepareProof::Content => (content()?, SourceProofKind::Sha256, None),
+                PrepareProof::Local => (held.local_key().to_owned(), SourceProofKind::Local, None),
+                PrepareProof::Promoted { key } => {
+                    (key.clone(), SourceProofKind::Local, Some(content()?))
+                }
+                PrepareProof::Discarded => return Ok(false),
+            };
+            let bound = fence
                 .bind_translation_source(
                     source.clone(),
-                    held.sha256().into(),
+                    key.clone(),
+                    kind,
+                    content_sha256,
                     artifacts::identity_key(held.identity()),
                     resolved_language,
                 )
-                .await
+                .await?;
+            if bound {
+                match proof {
+                    PrepareProof::Promoted { key } => worker.models.translation.adopt(&held, &key),
+                    PrepareProof::Local => {
+                        enqueue_promotion(worker, &file, operation_id, &key, &held).await?
+                    }
+                    PrepareProof::Content | PrepareProof::Discarded => {}
+                }
+            }
+            Ok(bound)
         }
         JobPayload::SubtitleTranslationRange { recipe, .. } => {
-            if recipe.source_sha256 != held.sha256() {
+            if !worker
+                .models
+                .translation
+                .vouches(&held, recipe.source_proof, &recipe.source_sha256)
+            {
                 return Err(StoreError::Task("source_changed".into()));
             }
             if !bound_this_boot(
@@ -777,16 +1020,44 @@ pub async fn worker_pass(
         .translation
         .maintenance_at
         .load(std::sync::atomic::Ordering::Relaxed);
+    // The first pass of each boot runs this, so provisional assets an
+    // earlier boot of this node attested retire before any new binding.
+    // Each step runs on its own: a failed one is retried next pass and
+    // never holds back the others.
     if now.saturating_sub(previous) >= 60000 {
-        state.worker.store.maintain_translation_cache(now).await?;
-        state
+        let maintained = state.worker.store.maintain_translation_cache(now).await;
+        if let Err(error) = &maintained {
+            tracing::warn!(%error, "translation cache maintenance deferred");
+        }
+        let discarded = state
             .worker
-            .models
-            .translation
-            .maintenance_at
-            .store(now, std::sync::atomic::Ordering::Relaxed);
+            .store
+            .discard_provisional_translation_sources(
+                plurx_core::store::subtitle_translation_publication::DiscardProvisionalSources {
+                    node_id: state.worker.node_id.to_owned(),
+                    boot_id: state.worker.models.boot_id.clone(),
+                    asset_id: None,
+                    now_ms: now,
+                },
+            )
+            .await;
+        if let Err(error) = &discarded {
+            tracing::warn!(%error, "earlier-boot provisional translation sources not yet retired");
+        }
+        if maintained.is_ok() && discarded.is_ok() {
+            state
+                .worker
+                .models
+                .translation
+                .maintenance_at
+                .store(now, std::sync::atomic::Ordering::Relaxed);
+        }
     }
-    let demanded = schedule(state).await?;
+    let scheduled = schedule(state).await;
+    if let Err(error) = super::promotion::pass(&state.worker).await {
+        tracing::warn!(%error, "provisional translation source promotion deferred");
+    }
+    let demanded = scheduled?;
     let authority = Arc::clone(&state.worker.authority);
     let after = state
         .worker
@@ -820,50 +1091,188 @@ pub async fn worker_pass(
         .candidate_cursor
         .write()
         .await = candidates.next;
+    // Viewer work never waits for the heavy turn, so it runs first. A
+    // requested finish queues for the next heavy turn only after every other
+    // candidate had its chance in this pass.
+    let mut finish = None;
     for candidate in candidates.jobs {
-        let source = candidate.supported_payload()?;
-        if let JobPayload::SubtitleTranslationRange {
-            recipe,
-            producer_preparation_job_id,
-            target_node_id,
-            ..
-        } = &source
-        {
-            let current = read(
-                state.worker.store.as_ref(),
-                TranslationQuery::Operation {
-                    operation_id: recipe.operation_id.clone(),
-                },
-            )
-            .await?;
-            if producer_preparation_job_id.is_empty()
-                || current.first().is_none_or(|op| {
-                    op["preparation_job_id"] != producer_preparation_job_id.as_str()
-                        || op["target_node_id"] != target_node_id.as_str()
-                        || op["cached_complete"] == true
-                        || number(&op["operation_epoch"]) != Some(recipe.operation_epoch)
-                })
-            {
-                state
+        let Some((source, demand)) =
+            ready_candidate(state, shutdown, &authority, &candidate).await?
+        else {
+            continue;
+        };
+        match demand {
+            SpeechDemand::Viewer => {
+                let Some(admission) = state
                     .worker
-                    .store
-                    .cancel_job(plurx_core::store::background_jobs::CancelJob {
-                        job_id: candidate.id.clone(),
-                        now_ms: crate::clock::clock_ms(),
-                    })
-                    .await?;
-                continue;
+                    .transcode
+                    .admit_progressive_speech(shutdown)
+                    .await
+                    .filter(|a| state.worker.transcode.speech_capacity_available(a))
+                else {
+                    continue;
+                };
+                if run_admitted(state, shutdown, &authority, &candidate, &source, admission).await?
+                {
+                    return Ok(true);
+                }
+            }
+            SpeechDemand::Finish => {
+                if finish.is_none() {
+                    finish = Some(candidate);
+                }
             }
         }
-        let selected = match &source {
-            JobPayload::SubtitleTranslationPrepare { profile, .. } => profile.clone(),
-            JobPayload::SubtitleTranslationRange { recipe, .. } => recipe.profile.clone(),
-            _ => continue,
-        };
-        if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
-            continue;
+    }
+    let Some(candidate) = finish else {
+        return Ok(demanded);
+    };
+    Ok(finish_on_heavy_turn(state, shutdown, &authority, candidate).await? || demanded)
+}
+
+/// The longest one pass waits in the heavy queue for a requested finish.
+/// The shared daemon loop also runs text translation, model passes and
+/// job retirement, so the wait yields back to it at this cadence (the idle
+/// loop's) and the next pass, a second later, queues again. Viewer demand
+/// from a peer is picked up by that pass. A finish then loses a release only
+/// if one lands in that short gap: at worst one more producer title.
+const FINISH_TURN_SLICE: Duration = Duration::from_secs(15);
+
+/// What ended a requested finish's wait for the node's heavy turn.
+enum FinishTurn {
+    /// The turn and the speech capacity it needs, ready to claim the job.
+    Granted(Box<crate::fragment_admission::FragmentAdmission>),
+    /// Live or offline demand, or too little CPU, declined the admission
+    /// (before queueing or when the turn arrived); no permit is held.
+    Declined,
+    /// Shutdown, a translation wake or the end of this pass's wait slice
+    /// came first.
+    /// The queue position is given up; the next pass queues again.
+    Interrupted,
+}
+
+/// Wait in the heavy lane's queue for a requested finish. The wait is
+/// polled here, in the pass that will use the turn, so a granted permit is
+/// never held by an owner that is not ready to run the job: whichever branch
+/// loses the race is dropped together with anything it acquired.
+async fn wait_for_finish_turn(
+    transcode: &dyn crate::fragment_admission::SubtitleCapacity,
+    shutdown: &CancellationToken,
+    wake: &tokio::sync::Notify,
+    slice_ended: impl std::future::Future<Output = ()>,
+) -> FinishTurn {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => FinishTurn::Interrupted,
+        admission = transcode.admit_background_progressive_speech_queued(shutdown) => {
+            match admission.filter(|a| transcode.speech_capacity_available(a)) {
+                Some(admission) => FinishTurn::Granted(Box::new(admission)),
+                None => FinishTurn::Declined,
+            }
         }
-        let Some(demand) = speech_demand(state.worker.store.as_ref(), &source).await? else {
+        () = wake.notified() => FinishTurn::Interrupted,
+        () = slice_ended => FinishTurn::Interrupted,
+    }
+}
+
+/// Queue a requested finish for the next heavy turn, then claim and run it.
+/// Returns whether translation should be polled again promptly.
+async fn finish_on_heavy_turn(
+    state: &Manager<'_>,
+    shutdown: &CancellationToken,
+    authority: &Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
+    candidate: plurx_core::store::background_jobs::BackgroundJob,
+) -> Result<bool, StoreError> {
+    tracing::info!(
+        job_id = %candidate.id,
+        reason = "waiting_for_heavy_turn",
+        "requested subtitle finish is queued for the next heavy turn"
+    );
+    let turn = wait_for_finish_turn(
+        state.worker.transcode,
+        shutdown,
+        &state.worker.models.translation.wake,
+        tokio::time::sleep(FINISH_TURN_SLICE),
+    )
+    .await;
+    let admission = match turn {
+        FinishTurn::Granted(admission) => admission,
+        FinishTurn::Interrupted => {
+            tracing::debug!(
+                job_id = %candidate.id,
+                "requested subtitle finish left the heavy-turn queue"
+            );
+            return Ok(true);
+        }
+        FinishTurn::Declined => {
+            tracing::info!(
+                job_id = %candidate.id,
+                reason = "heavy_turn_declined",
+                "requested subtitle finish declined its heavy turn (live or offline demand, or CPU)"
+            );
+            return Ok(false);
+        }
+    };
+    // The wait can outlast the candidate: read the job again and validate it
+    // from scratch while holding the turn, and release the turn at once if
+    // it no longer applies.
+    let fresh = state
+        .worker
+        .store
+        .background_job(&candidate.id)
+        .await?
+        .filter(|job| job.state == plurx_core::store::background_jobs::JobState::Queued);
+    let ready = match fresh {
+        Some(job) => ready_candidate(state, shutdown, authority, &job)
+            .await?
+            .map(|(source, _)| (job, source)),
+        None => None,
+    };
+    let Some((job, source)) = ready else {
+        drop(admission);
+        tracing::info!(
+            job_id = %candidate.id,
+            reason = "finish_candidate_stale",
+            "requested subtitle finish no longer applies after its heavy turn"
+        );
+        return Ok(true);
+    };
+    tracing::info!(job_id = %job.id, "requested subtitle finish claimed its heavy turn");
+    run_admitted(state, shutdown, authority, &job, &source, *admission).await
+}
+
+/// Validate one queued candidate for this node: retire it when its range or
+/// demand is gone, and confirm the verified model it needs. Returns the
+/// payload and the demand it serves when it may run now.
+async fn ready_candidate(
+    state: &Manager<'_>,
+    shutdown: &CancellationToken,
+    authority: &Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
+    candidate: &plurx_core::store::background_jobs::BackgroundJob,
+) -> Result<Option<(JobPayload, SpeechDemand)>, StoreError> {
+    let source = candidate.supported_payload()?;
+    if let JobPayload::SubtitleTranslationRange {
+        recipe,
+        producer_preparation_job_id,
+        target_node_id,
+        ..
+    } = &source
+    {
+        let current = read(
+            state.worker.store.as_ref(),
+            TranslationQuery::Operation {
+                operation_id: recipe.operation_id.clone(),
+            },
+        )
+        .await?;
+        if producer_preparation_job_id.is_empty()
+            || current.first().is_none_or(|op| {
+                op["preparation_job_id"] != producer_preparation_job_id.as_str()
+                    || op["target_node_id"] != target_node_id.as_str()
+                    || op["cached_complete"] == true
+                    || number(&op["operation_epoch"]) != Some(recipe.operation_epoch)
+            })
+        {
             state
                 .worker
                 .store
@@ -872,165 +1281,175 @@ pub async fn worker_pass(
                     now_ms: crate::clock::clock_ms(),
                 })
                 .await?;
-            continue;
-        };
-        if !super::observe_worker(&state.worker)
-            .await
-            .map_err(|_| StoreError::Task("worker_observation_unavailable".into()))?
-            .iter()
-            .any(|w| {
-                w["capabilities"].as_array().is_some_and(|c| {
-                    c.iter().any(|v| {
-                        v["status"] == "verified"
-                            && v["profile_id"].as_str() == selected.id().ok().as_deref()
-                    })
+            return Ok(None);
+        }
+    }
+    let selected = match &source {
+        JobPayload::SubtitleTranslationPrepare { profile, .. } => profile.clone(),
+        JobPayload::SubtitleTranslationRange { recipe, .. } => recipe.profile.clone(),
+        _ => return Ok(None),
+    };
+    if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
+        return Ok(None);
+    }
+    let Some(demand) = speech_demand(state.worker.store.as_ref(), &source).await? else {
+        state
+            .worker
+            .store
+            .cancel_job(plurx_core::store::background_jobs::CancelJob {
+                job_id: candidate.id.clone(),
+                now_ms: crate::clock::clock_ms(),
+            })
+            .await?;
+        return Ok(None);
+    };
+    if !super::observe_worker(&state.worker)
+        .await
+        .map_err(|_| StoreError::Task("worker_observation_unavailable".into()))?
+        .iter()
+        .any(|w| {
+            w["capabilities"].as_array().is_some_and(|c| {
+                c.iter().any(|v| {
+                    v["status"] == "verified"
+                        && v["profile_id"].as_str() == selected.id().ok().as_deref()
                 })
             })
-        {
-            if selected.model_id == "large-v3-q5_0" {
-                let spec = profile::model_spec_for(&selected)?;
-                crate::subtitle_models::self_install::ensure_speech(
-                    &crate::subtitle_models::self_install::InstallDeps {
-                        store: state.worker.store.as_ref(),
-                        subtitle_models: state.worker.models,
-                        node_id: state.worker.node_id,
-                        authority: Arc::clone(&state.worker.authority),
-                    },
-                    &spec,
-                )
-                .await?;
-            }
-            continue;
+        })
+    {
+        if selected.model_id == "large-v3-q5_0" {
+            let spec = profile::model_spec_for(&selected)?;
+            crate::subtitle_models::self_install::ensure_speech(
+                &crate::subtitle_models::self_install::InstallDeps {
+                    store: state.worker.store.as_ref(),
+                    subtitle_models: state.worker.models,
+                    node_id: state.worker.node_id,
+                    authority: Arc::clone(&state.worker.authority),
+                },
+                &spec,
+            )
+            .await?;
         }
-        let admission = match demand {
-            SpeechDemand::Viewer => {
-                state
-                    .worker
-                    .transcode
-                    .admit_progressive_speech(shutdown)
-                    .await
-            }
-            SpeechDemand::Finish => {
-                state
-                    .worker
-                    .transcode
-                    .admit_background_progressive_speech()
-                    .await
-            }
-        };
-        let Some(admission) =
-            admission.filter(|a| state.worker.transcode.speech_capacity_available(a))
-        else {
-            continue;
-        };
-        let admission = std::sync::Arc::new(admission);
-        let now = crate::clock::clock_ms();
-        let kind = source.kind();
-        let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
-            state.worker.store.as_ref(),
-            &candidate,
-            ClaimJob {
-                job_id: candidate.id.clone(),
-                expected_revision: candidate.revision,
-                node_id: state.worker.node_id.to_owned(),
-                boot_id: state.worker.models.boot_id.clone(),
-                claim_id: uuid::Uuid::new_v4().to_string(),
-                kind,
-                payload_version: 1,
-                now_ms: now,
-                dispatched_at_ms: now,
-            },
-        )
-        .await?
-        else {
-            continue;
-        };
-        let active = ActiveBackgroundJob::start(
-            Arc::clone(state.worker.store),
-            authority.clone(),
-            job.token
-                .clone()
-                .ok_or_else(|| StoreError::Task("translation claim token missing".into()))?,
-            deadline,
+        return Ok(None);
+    }
+    Ok(Some((source, demand)))
+}
+
+/// Claim an admitted candidate and run it to settlement. Returns false,
+/// releasing the admission, when the claim is refused.
+async fn run_admitted(
+    state: &Manager<'_>,
+    shutdown: &CancellationToken,
+    authority: &Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
+    candidate: &plurx_core::store::background_jobs::BackgroundJob,
+    source: &JobPayload,
+    admission: crate::fragment_admission::FragmentAdmission,
+) -> Result<bool, StoreError> {
+    let admission = std::sync::Arc::new(admission);
+    let now = crate::clock::clock_ms();
+    let kind = source.kind();
+    let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
+        state.worker.store.as_ref(),
+        candidate,
+        ClaimJob {
+            job_id: candidate.id.clone(),
+            expected_revision: candidate.revision,
+            node_id: state.worker.node_id.to_owned(),
+            boot_id: state.worker.models.boot_id.clone(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
             kind,
-        )
-        .await?;
-        let fence = active.fence();
-        let cancel = fence.loss_token().child_token();
-        let operation = plurx_core::process::bounded::cancellable(
-            cancel.clone(),
-            execute(&state.worker, &source, &fence, &cancel, &admission),
-        );
-        let operation = crate::subtitle_models::admitted_work::scope(Some(&admission), operation);
-        let operation = crate::background_jobs::budgeted(fence.source_budget(), operation);
-        tokio::pin!(operation);
-        let result = loop {
-            tokio::select! {
-                result=&mut operation=>break result,
-                ()=shutdown.cancelled()=>{cancel.cancel();break operation.await;},
-                ()=tokio::time::sleep(Duration::from_millis(250))=>{
-                    match tokio::time::timeout(Duration::from_secs(2),interested(state.worker.store.as_ref(),&source,Some(&job.id))).await{Ok(Ok(true))=>{},Ok(Ok(false))|Ok(Err(_))|Err(_)=>{cancel.cancel();let _=operation.await;break Err(StoreError::Task("demand_expired".into()));}}
-                }
+            payload_version: 1,
+            now_ms: now,
+            dispatched_at_ms: now,
+        },
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    let active = ActiveBackgroundJob::start(
+        Arc::clone(state.worker.store),
+        authority.clone(),
+        job.token
+            .clone()
+            .ok_or_else(|| StoreError::Task("translation claim token missing".into()))?,
+        deadline,
+        kind,
+    )
+    .await?;
+    let fence = active.fence();
+    let cancel = fence.loss_token().child_token();
+    let operation = plurx_core::process::bounded::cancellable(
+        cancel.clone(),
+        execute(&state.worker, source, &fence, &cancel, &admission),
+    );
+    let operation = crate::subtitle_models::admitted_work::scope(Some(&admission), operation);
+    let operation = crate::background_jobs::budgeted(fence.source_budget(), operation);
+    tokio::pin!(operation);
+    let result = loop {
+        tokio::select! {
+            result=&mut operation=>break result,
+            ()=shutdown.cancelled()=>{cancel.cancel();break operation.await;},
+            ()=tokio::time::sleep(Duration::from_millis(250))=>{
+                match tokio::time::timeout(Duration::from_secs(2),interested(state.worker.store.as_ref(),source,Some(&job.id))).await{Ok(Ok(true))=>{},Ok(Ok(false))|Ok(Err(_))|Err(_)=>{cancel.cancel();let _=operation.await;break Err(StoreError::Task("demand_expired".into()));}}
             }
-        };
-        match result {
-            Ok(true) => {}
-            Ok(false) => {
+        }
+    };
+    match result {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = fence
+                .settle(JobSettlement::Stop {
+                    error_code: "translation_publication_refused".into(),
+                })
+                .await;
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("demand_expired") {
                 let _ = fence
                     .settle(JobSettlement::Stop {
-                        error_code: "translation_publication_refused".into(),
+                        error_code: "demand_expired".into(),
+                    })
+                    .await;
+            } else if message.contains("source_unverified") {
+                // Not a range failure: this boot has no source proof for
+                // the operation. A fresh translation request prepares it.
+                let _ = fence
+                    .settle(JobSettlement::Stop {
+                        error_code: "source_unverified".into(),
+                    })
+                    .await;
+            } else if cancel.is_cancelled()
+                || shutdown.is_cancelled()
+                || message.contains("playback_capacity")
+                || message.contains("worker_interrupted")
+            {
+                let _ = fence
+                    .settle(JobSettlement::Yield {
+                        error_code: Some(
+                            if message.contains("playback") {
+                                "waiting_for_playback_capacity"
+                            } else {
+                                "worker_interrupted"
+                            }
+                            .into(),
+                        ),
+                        checkpoint: None,
+                        not_before_ms: crate::clock::clock_ms() + 1000,
+                    })
+                    .await;
+            } else {
+                let reason = safe_reason(&message);
+                let _ = fence
+                    .settle(JobSettlement::Fail {
+                        error_code: reason.into(),
                     })
                     .await;
             }
-            Err(error) => {
-                let message = error.to_string();
-                if message.contains("demand_expired") {
-                    let _ = fence
-                        .settle(JobSettlement::Stop {
-                            error_code: "demand_expired".into(),
-                        })
-                        .await;
-                } else if message.contains("source_unverified") {
-                    // Not a range failure: this boot has no source proof for
-                    // the operation. A fresh translation request prepares it.
-                    let _ = fence
-                        .settle(JobSettlement::Stop {
-                            error_code: "source_unverified".into(),
-                        })
-                        .await;
-                } else if cancel.is_cancelled()
-                    || shutdown.is_cancelled()
-                    || message.contains("playback_capacity")
-                    || message.contains("worker_interrupted")
-                {
-                    let _ = fence
-                        .settle(JobSettlement::Yield {
-                            error_code: Some(
-                                if message.contains("playback") {
-                                    "waiting_for_playback_capacity"
-                                } else {
-                                    "worker_interrupted"
-                                }
-                                .into(),
-                            ),
-                            checkpoint: None,
-                            not_before_ms: crate::clock::clock_ms() + 1000,
-                        })
-                        .await;
-                } else {
-                    let reason = safe_reason(&message);
-                    let _ = fence
-                        .settle(JobSettlement::Fail {
-                            error_code: reason.into(),
-                        })
-                        .await;
-                }
-            }
         }
-        active.finish().await;
-        return Ok(true);
     }
-    Ok(demanded)
+    active.finish().await;
+    Ok(true)
 }
 fn safe_reason(message: &str) -> &'static str {
     if message.contains("engine") {
@@ -1105,6 +1524,77 @@ mod tests {
         assert!(!demand_wants(&b, 0, 30000));
         assert!(demand_wants(&b, 4, 30000));
         assert!([&a, &b].iter().any(|d| demand_wants(d, 0, 30000)));
+    }
+
+    /// The pass's finish wait, against a real heavy lane whose producer
+    /// re-takes the slot with a single try between titles: the waiting
+    /// finish claims the released turn. A translation wake or viewer demand
+    /// ends the wait without leaving a reservation behind.
+    #[tokio::test]
+    async fn waiting_finish_claims_the_turn_a_title_retaker_releases() {
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+        use std::{future::Future, task::Poll};
+        let store: Arc<dyn Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let work = crate::test_tempdir().expect("work");
+        let manager = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        let gate = manager.background_heavy_gate();
+        let shutdown = CancellationToken::new();
+        let wake = tokio::sync::Notify::new();
+
+        let title = Arc::clone(&gate)
+            .try_acquire_owned()
+            .expect("producer's current title");
+        let mut wait = Box::pin(wait_for_finish_turn(
+            &manager,
+            &shutdown,
+            &wake,
+            std::future::pending(),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(wait.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(title);
+        assert!(
+            Arc::clone(&gate).try_acquire_owned().is_err(),
+            "the producer's next-title try loses to the waiting finish"
+        );
+        let FinishTurn::Granted(admission) = wait.await else {
+            panic!("the waiting finish claims the released turn");
+        };
+        assert!(manager.speech_capacity_available(&admission));
+        drop(admission);
+
+        let title = Arc::clone(&gate)
+            .try_acquire_owned()
+            .expect("producer's next title");
+        let mut wait = Box::pin(wait_for_finish_turn(
+            &manager,
+            &shutdown,
+            &wake,
+            std::future::pending(),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(wait.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        wake.notify_one();
+        assert!(matches!(wait.await, FinishTurn::Interrupted));
+        let viewer = wait_for_finish_turn(&manager, &shutdown, &wake, std::future::ready(()));
+        assert!(matches!(viewer.await, FinishTurn::Interrupted));
+        drop(title);
+        assert!(
+            Arc::clone(&gate).try_acquire_owned().is_ok(),
+            "an abandoned wait leaves no queued reservation"
+        );
     }
 }
 

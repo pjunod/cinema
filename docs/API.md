@@ -1781,6 +1781,8 @@ cadence.
 | PUT | `/files/{id}/audio-offset` | bearer | Deprecated. Validates and echoes `offset_ms` clamped to ±15 000; persists nothing |
 
 Both decision handlers answer the same question and return the same body.
+A direct-play decision also carries `sent_stream` (§9.7) saying the original
+file is sent unchanged.
 `POST` validates the document, marks the caps as v2, and uses the same
 decision logic.
 `force`, `audio` and `subtitle` stay on the query string in both forms,
@@ -2214,6 +2216,8 @@ alike.
 | `delivered_idle_ms` | Age of that rate. A client with a full buffer stops fetching, which is health, not a slow link — the rate keeps its last real value and this says how old it is, so a reader can tell a measurement from a memory |
 | `readrate` | Configured input pace as a multiple of realtime, so a client can say "at its limit" rather than implying the machine is the constraint. Default 4.0, admin-settable, `0` disables pacing; the first 30 s is delivered flat out so seeks stay instant |
 
+`sent_stream` describes what the remux sends; see §9.7.
+
 Entries disappear when the response body is dropped, which is the same moment
 the ffmpeg is taken down.
 
@@ -2548,13 +2552,17 @@ Registered outside the `{segment}` catch-all: a static path segment wins over
 a parameter regardless of registration order, and `status` is not a valid
 segment name anyway.
 
-The body is an **untagged** two-arm enum, so existing live clients see
-byte-for-byte the object they already consume. VOD is the primary
+The body is an **untagged** two-arm enum, so existing live clients see the
+object they already consume, with only additive optional keys such as
+`sent_stream`. VOD is the primary
 presentation, and its arm carries `producer_state`, `producer_hold`,
 `producer_decision`, `published_end_ms`, `ready_ahead_end_ms`,
 `fetched_end_ms`, `ahead_seconds`, `materialized_segments`/`_bytes`,
 `planned_segments`/`_bytes`, `working_set_bytes` and its budget, `admitted`,
-`delivered_bytes`, `delivered_bps`, `suspended`, `final`.
+`delivered_bytes`, `delivered_bps`, `suspended`, `final`, and `sent_stream`
+(§9.7), the session's description of what it sends. The rolling
+(`presentation: live-recovery`) arm carries the same `sent_stream` once the
+session has recorded its plan.
 
 Selected finite software producers also expose optional `resource_service`:
 `generation`, `phase`, `unit`, `completed`, `units_per_second`, `interval_ms`,
@@ -2737,6 +2745,121 @@ ledger work.
 Nothing that may succeed on a retry answers a 4xx other than 429, because
 clients settle any other 4xx as a final refusal and would silently cancel the
 viewer's change.
+
+### 9.7 `sent_stream` — what the server sends, on every playback response
+
+One optional object, the same type everywhere, describes what the server is
+sending for one playback session. Players draw the "Sent" (or "Planned")
+column of Playback info from it and from nothing else. It is carried by:
+
+| Response | When present | `session.kind` / `session.id` |
+|---|---|---|
+| `GET /hls/{session}/status`, VOD arm (§9.3) | Every VOD session, encode or copy | `hls` / the session id |
+| `GET /hls/{session}/status`, rolling live-recovery arm | Once the session has recorded its plan (every session a start builds) | `hls` / the session id |
+| `GET /stream/{id}/status` (§8.3) | Once the remux's plan is recorded | `progressive` / the `?stream=` id (see below) |
+| `GET /live-tv/sessions/{capability}/status` (§17.4) | Once the delivery plan exists | `live_tv` / the session id |
+| `GET`/`POST /files/{id}/decision` (§7) | Only for `delivery.mode = direct` | `direct_file` / the body's `file_id` as a decimal string |
+
+A remux or transcode decision carries none: its session does not exist yet,
+and the session's status describes it. On the HLS status the rolling arm and
+the VOD arm carry the same object; the activity listing does not.
+
+```json
+"sent_stream": {
+  "session":   {"kind": "hls", "id": "…"},
+  "rendition": "…",
+  "packaging": {"value": "hls", "basis": "planned"},
+  "container": {"value": "fmp4", "basis": "planned"},
+  "video": {
+    "action":        {"value": "encode", "basis": "planned"},
+    "codec":         {"value": "hevc", "basis": "planned"},
+    "profile":       {"value": "main10", "basis": "planned"},
+    "width":         {"value": 1920, "basis": "planned"},
+    "height":        {"value": 1080, "basis": "planned"},
+    "dynamic_range": {"value": "hdr10", "basis": "planned"},
+    "dolby_vision_profile": {"value": 8, "basis": "planned"},
+    "bitrate_bps":   {"value": 8000000, "basis": "planned"},
+    "frame_rate":    {"value": {"numerator": 24000, "denominator": 1001}, "basis": "planned"}
+  },
+  "audio": {
+    "action":       {"value": "encode", "basis": "planned"},
+    "source_index": {"value": 1, "basis": "planned"},
+    "codec":        {"value": "aac", "basis": "planned"},
+    "channels":     {"value": 2, "basis": "planned"},
+    "bitrate_bps":  {"value": 192000, "basis": "planned"},
+    "language":     {"value": "eng", "basis": "planned"}
+  }
+}
+```
+
+Rules a reader can rely on:
+
+- **Keyed.** `session` is always present, and `session.id` is always a JSON
+  string: a direct-play key is `"42"` while the decision's `file_id` is the
+  number `42`. A client discards a description whose `session` (or, within an
+  HLS session, `rendition`) is not the one it is playing, so a late answer
+  from a previous session is never drawn.
+- **The audio is the default soundtrack.** A split HLS presentation offers one
+  soundtrack per source track; `audio` describes the one the master marks
+  `DEFAULT=YES` (the requested track, otherwise the first). A player may
+  switch, so a client compares `audio.source_index` with the track it has
+  selected and drops `audio` when they differ.
+- **Progressive key.** A progressive remux is keyed by the client's
+  `?stream=` id, and a seek re-opens the remux under the same id, replacing
+  the description with the new remux's. A client that changes the audio track
+  or anything else about the remux opens it under a new id, or the status may
+  briefly describe the previous remux under the same key.
+- **Every value is optional and attributed.** Each value is
+  `{value, basis}`; `basis` is `planned` (what the server decided to produce)
+  or `sampled` (what it observed in its own output). **No producer sends a
+  sampled value today**, so every basis is `planned` and clients draw
+  "Planned"; `sampled` is reserved for output the server measures, and a
+  client draws "Sent" only when one appears.
+- **Unknown is absent.** A producer that does not know a value sends no key
+  for it, and never sends the source's value in its place.
+- **A copy is a fact, not a copy of values.** `action: copy` means the track
+  is sent as the file has it: draw the source track ("Original track") for
+  every value the copy leaves unchanged, and expect no codec, size, rate or
+  channel values for it. A video copy can still change its signalling — strip
+  Dolby Vision to its HDR10 base, convert Profile 7 to 8.1, refit it — so VOD,
+  rolling and progressive copies carry the planned `dynamic_range` and, when
+  Dolby Vision survives, `dolby_vision_profile`. Draw those instead of the source's.
+  `packaging: file` (direct play) means the whole file is sent unchanged;
+  there are no `video` or `audio` objects.
+- `source_index` and `language` identify the selected audio track, so they
+  appear for either action.
+
+Vocabularies: `packaging` `file | progressive | hls`; `container`
+`fmp4 | mpegts`; `action` `copy | encode`; codecs are ffmpeg names (`h264`,
+`hevc`, `aac`, `eac3`); `dynamic_range` `sdr | hdr10 | hlg | dolby_vision`
+(HDR10+ reads `hdr10`, as in the decision); `dolby_vision_profile` is the
+profile number the sent bytes carry; `bitrate_bps` is a target average in bits
+per second, the encoder's target rather than a measurement (under QVBR or CRF
+too).
+
+What each producer fills today:
+
+| Producer | Values | Basis |
+|---|---|---|
+| VOD encode | video codec, profile, width, height, dynamic range (the delivered grade: a Dolby Vision plan to SDR reads `sdr`, one to Profile 8.1 reads `dolby_vision` / 8), bitrate, frame rate; audio from the typed delivery | planned |
+| VOD copy | video `copy` with dynamic range and Dolby Vision profile; audio from the typed delivery, else `copy` or `encode` with codec `aac` | planned |
+| VOD split soundtrack | the default soundtrack's own recipe: `encode` AAC with channels and bitrate, or `copy` for a prepared source or TrueHD copy | planned |
+| Rolling HLS encode | video codec (the sample-entry family the master's CODECS name), width and height (the master's planned output size), dynamic range (the delivered grade, as Start reports it); audio from the typed delivery, else `encode` AAC when the producer runs the legacy AAC arguments | planned |
+| Rolling HLS copy | container `fmp4`; video `copy` with dynamic range and Dolby Vision profile (the served copy flags, as Start's badge); audio from the typed delivery, else `copy` or `encode` AAC | planned |
+| Progressive remux | video `copy` with the decision's dynamic range and Dolby Vision profile; audio from the typed delivery, the AAC 2.0 256 kb/s fallback, or `copy`; no `audio` when the requested track does not exist | planned |
+| Live TV | container; encoded video codec, plus width and height when the plan scales; encoded audio codec | planned |
+| Direct play | `packaging: file` | planned |
+
+A rolling encode omits the video bitrate and profile (the session does not
+record them), the frame rate (the session freezes the source's rate, and a
+contract that normalizes geometry may change the output's) and the container
+(a retry may change the muxer). Its audio
+is absent when the session records neither a typed delivery nor the legacy
+AAC encode. Live TV omits an encoded track's channel count (the plan holds a ceiling the
+encoder may lower), an encode's dynamic range, the frame rate (no filter fixes
+it) and an unscaled encode's frame size (the tuner's, only probed). The older
+`stream_format` object on the VOD status stays unchanged for existing
+clients.
 
 ---
 
@@ -3987,7 +4110,8 @@ them.
 `{state, channel, owner_node_id, encoder, output_height, media_sequence,
 age_seconds, idle_seconds, signal?, error?}`. `channel` carries the source
 format fields from §17.3; `encoder` and `output_height` describe plurx's
-H.264/AAC delivery stream.
+H.264/AAC delivery stream. Optional `delivery` is the full delivery plan, and
+optional `sent_stream` (§9.7) describes what the session sends.
 
 When the device exposes `/status.json` and names a busy tuner row for the
 session's virtual channel, `signal` is

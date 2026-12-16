@@ -665,8 +665,8 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
         facts = {
             "schema_version": 1,
             "source": {
-                "archive_sha256": "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140",
-                "commit": "253db2a7b0a8045c54ce68ce33d7f601229b1822",
+                "archive_sha256": "f8fefe98e57cb02b884bc67b843712071b7c652822b86786fd64da7e015e4078",
+                "commit": "7250de8375a4959ac1c25c139ce9789fdac199fb",
                 "local_patch_sha256": "467cecbbf0e70a406cb6bc47130ad49cdda2d81adcdf4d6d4e2d960c5e3b9fe8",
             },
             "executables": {
@@ -691,6 +691,26 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
             self.assertEqual(module.verify_shipping_runtime(package), facts)
             (package / "ffmpeg").write_bytes(b"changed executable")
             with self.assertRaisesRegex(ValueError, "shipping executable changed"):
+                module.verify_shipping_runtime(package)
+
+    def test_release_tag_selects_a_single_exact_jellyfin_source_pair(self):
+        module = recipe()
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            facts, _ = self.shipping_runtime_fixture(module, package)
+            capsule = package / "provenance/linux-dolby-package.json"
+            old = "8.1.3-1-bookworm"
+            with self.assertRaisesRegex(ValueError, "source union"):
+                module.verify_shipping_runtime(package, version=old)
+            facts["source"]["commit"] = "253db2a7b0a8045c54ce68ce33d7f601229b1822"
+            capsule.write_text(json.dumps(facts))
+            for version in (old, "8.1.3-2-bookworm"):
+                with self.assertRaisesRegex(ValueError, "source union"):
+                    module.verify_shipping_runtime(package, version=version)
+            facts["source"]["archive_sha256"] = "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140"
+            capsule.write_text(json.dumps(facts))
+            self.assertEqual(module.verify_shipping_runtime(package, version=old), facts)
+            with self.assertRaisesRegex(ValueError, "source union"):
                 module.verify_shipping_runtime(package)
 
     def test_shipping_runtime_binds_truehd_mat_source_offer(self):

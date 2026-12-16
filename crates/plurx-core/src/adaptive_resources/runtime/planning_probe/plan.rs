@@ -675,7 +675,7 @@ fn prepare_with_refinement(
             domain: runtime.owner.daemon_process.domain.clone(),
             locator: locator.to_owned(),
             recovery: RecoveryMethod::LiveOnly {
-                reason: "original fixed planning root requires live task custody".to_owned(),
+                reason: v2::FIXED_PLANNING_ROOT_LIVE_ONLY_REASON.to_owned(),
             },
             owned_by: None,
             depends_on: vec![],

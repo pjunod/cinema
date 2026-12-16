@@ -195,12 +195,26 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # (scripts/ci-structure-check) replaces preflight as what the compile and test jobs wait
 # on, and the promotion gate requires it too; preflight still gates promotion. Every
 # compile and test command, filter, image and bound is unchanged.
+# rust_units.py re-reviewed for the shared evidence ledger: its evidence frames, JUnit reading,
+# nextest event stream and nextest runner move unchanged into validation/evidence.py, which
+# joins this harness and the manifest's; the frame prefixes, error class and every select,
+# shard, verdict, merge-base and archive command, filter, image and bound are unchanged.
+# rust_units.py and rust-units.yml re-reviewed for the symlinked test temp root: a shard and
+# the merge-base check now name their checkout-backed temp directory through a same-disk
+# symlink alias (rust_units.py test-tmp), so Linux runs see a symlinked TMPDIR as macOS does
+# and fixtures that skip the canonical temp root fail here instead of on a developer's Mac.
+# The nextest commands, filters, image, bounds and continuation schema are unchanged.
+# rust-units.yml re-reviewed for unit shards in one-job CI Fleet Firecracker VMs: only the shard
+# job's runs-on (ci-fleet-plurx-shards-v1), its container options (7168m, no swap, 3 CPUs,
+# cpuset 0-2) and the matching first-step cgroup bounds check change, plus comments. The image,
+# every select, shard, verdict, merge-base and archive command, filter and partition are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': '73b9a3bbcc2aad573541cf6477c7942d29322f540bf791e114b3f0b4a7307e48',
- '.github/workflows/rust-units.yml': 'd3f86a4a885fb4a074aca2b7e86afe07220f882f7e8d9aef555b8e06f5e0b5d1',
+ '.github/workflows/rust-units.yml': '6b5e3d5750c74ed67ec8788e53bd4bef79e2896bd3d89c1a187bfa1269f720c6',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
- 'validation/rust_units.py': '795359f5031f4cf967a5e43549a3cbe93d3cdb5f601e35bcde197ebbde8764dd'}
+ 'validation/evidence.py': '4e1860186a6329e694f33381ac6939c78d2b5577d238d4ce38acc6376b1886d6',
+ 'validation/rust_units.py': '14f4c5627e81edf969c7433c1dc6a46d5f1329cba0dfd04a3c93824f6f2ef93a'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
@@ -217,7 +231,8 @@ RUST_INPUTS = 'validation/rust-unit-inputs.toml'
 # extends SQL, media I/O and process guard reads to their new source roots.
 # The display-target test now reads the media runtime and the VOD refusal
 # census reads daemon callers. Both are dynamic inputs only.
-RELOCATED_RUST_INPUTS_SHA256 = '7e5461d82e49836904d9b452b641091c3b76431c679a84345f6809112bbe4a2c'
+# The shared evidence ledger (validation/evidence.py) joins the manifest's harness.
+RELOCATED_RUST_INPUTS_SHA256 = '221383b3fd9b3795b83e82ae297f90ea4188c33a4494a05b0340fcfd8601b580'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

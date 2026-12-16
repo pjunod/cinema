@@ -78,6 +78,7 @@ mod tests {
     /// 8-bit depth fields over a 10-bit SPS.
     fn air() -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             id: 7020,
             item_id: 1,
             path: "/source/air.mkv".into(),

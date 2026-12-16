@@ -80,6 +80,7 @@ Maintained documents describing the current system. Everything here is
 | [ROADMAP.md](ROADMAP.md) | The phases, and what each one ends with. |
 | [RELEASING.md](RELEASING.md) | One version for the whole workspace — how it moves. |
 | [PUBLISHING.md](PUBLISHING.md) | TestFlight, the App Store, and Google Play. |
+| [ci/MOBILE-SIGNING.md](ci/MOBILE-SIGNING.md) | Recover a stalled mobile signing runner. |
 | [BENCHMARKING.md](BENCHMARKING.md) | Measuring plurx against Plex without grading different tests. |
 | [DEVELOPMENT_PIPELINE.md](DEVELOPMENT_PIPELINE.md) | Fast effort branches, deliberate qualification — how work reaches `main`. |
 | [STATUS.html](STATUS.html) | The pinned status page: what is deployed, on which nodes and clients. |

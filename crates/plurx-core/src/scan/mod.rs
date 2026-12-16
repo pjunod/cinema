@@ -6,6 +6,7 @@
 //! cheap and easy on shared storage. Probing runs sequentially for the same
 //! reason — a scan should not thrash a NAS.
 
+pub mod audio_equivalence;
 pub mod containment;
 pub mod dv_levels;
 pub mod dv_title;
@@ -2076,6 +2077,9 @@ async fn place_item(
                     .find_movies_by_directory(library.id, &directory)
                     .await?;
                 if let Some(existing) = candidates.first().cloned() {
+                    // One report per family, as for shows: a base folder and
+                    // its generated copies are one directory.
+                    let directory = crate::store::directory_family_identity(&directory);
                     return Ok(directory_placement(existing, directory, &candidates));
                 }
             }
@@ -2237,7 +2241,7 @@ async fn find_or_create_show(
 ) -> Result<(Item, Option<DuplicateDirectory>), StoreError> {
     let directory = usable_source_directory(library, parsed.source_directory.as_deref())
         .await
-        .map(|directory| crate::store::show_directory_identity(&directory))
+        .map(|directory| crate::store::directory_family_identity(&directory))
         .filter(|directory| {
             !library
                 .paths

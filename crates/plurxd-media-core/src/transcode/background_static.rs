@@ -58,21 +58,21 @@ pub(super) enum StaticPlanning {
 
 pub(super) enum StaticFinite {
     Empty,
-    Planned(crate::vodserve::StaticArtifactAdmission),
+    Planned(Box<crate::vodserve::StaticArtifactAdmission>),
     /// Core admission consumed the request without returning an original R
     /// selector. Do not repeat the claim or infer a release from this DTO.
     AdmissionUnknown {
         _cache_grant: Option<crate::playback_cache::FiniteCacheReservation>,
         _compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
     },
-    Running(crate::vodserve::StaticArtifactRun),
+    Running(Box<crate::vodserve::StaticArtifactRun>),
     Retained(Arc<crate::vodserve::retained::RetainedVodArtifact>),
     PublishedPendingExposure(Arc<crate::vodserve::retained::RetainedVodArtifact>),
     /// A definite logical refusal is sticky. Only original typed S cleanup
     /// may turn this into Closed; a later setting change cannot re-expose it.
     Refused(Arc<crate::vodserve::retained::RetainedVodArtifact>),
     Closing {
-        ticket: FiniteCloseTicket,
+        ticket: Box<FiniteCloseTicket>,
         cache_grant: Option<crate::playback_cache::FiniteCacheReservation>,
         compatibility: Option<crate::vodencode::FiniteSoftwareCompatibility>,
     },
@@ -559,7 +559,7 @@ impl TranscodeManager {
                     let old = std::mem::replace(
                         &mut *finite,
                         StaticFinite::Closing {
-                            ticket,
+                            ticket: Box::new(ticket),
                             cache_grant,
                             compatibility,
                         },
@@ -625,7 +625,7 @@ impl TranscodeManager {
                     let old = std::mem::replace(
                         &mut *finite,
                         StaticFinite::Closing {
-                            ticket,
+                            ticket: Box::new(ticket),
                             cache_grant: None,
                             compatibility: None,
                         },
@@ -942,7 +942,7 @@ impl TranscodeManager {
                 )
                 .await
                 .map_err(PreparationError::Retry)?;
-            *entry.finite.lock().await = StaticFinite::Planned(planned);
+            *entry.finite.lock().await = StaticFinite::Planned(Box::new(planned));
         }
 
         {
@@ -982,8 +982,8 @@ impl TranscodeManager {
                 else {
                     unreachable!()
                 };
-                match self.vod.admit_static_artifact(planned, deadline) {
-                    Ok(run) => *finite = StaticFinite::Running(run),
+                match self.vod.admit_static_artifact(*planned, deadline) {
+                    Ok(run) => *finite = StaticFinite::Running(Box::new(run)),
                     Err(error) => {
                         let (message, definitely_unreserved, cache_grant, compatibility) =
                             error.into_parts();

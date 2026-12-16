@@ -14,6 +14,7 @@ use std::time::Duration;
 fn media_file(path: PathBuf, codec: &str, profile: &str, duration_ms: i64) -> MediaFile {
     let metadata = std::fs::metadata(&path).expect("fixture metadata");
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,

@@ -130,10 +130,10 @@ fn macos_launcher_rebinds_legacy_media_tools_without_overwriting_custom_paths() 
             None,
             Some(String::new()),
             Some(format!(
-                "/opt/homebrew/libexec/plurx/jellyfin-ffmpeg-8.1.3-1/{tool}"
+                "/opt/homebrew/libexec/plurx/jellyfin-ffmpeg-8.1.3-2/{tool}"
             )),
             Some(format!(
-                "/usr/local/libexec/plurx/jellyfin-ffmpeg-8.1.3-1/{tool}"
+                "/usr/local/libexec/plurx/jellyfin-ffmpeg-8.1.3-2/{tool}"
             )),
             Some(format!("/fixture/runtime/versions/old/runtime/{tool}")),
         ] {
@@ -149,7 +149,7 @@ fn macos_launcher_rebinds_legacy_media_tools_without_overwriting_custom_paths() 
         for custom in [
             format!("/operator/media/{tool}"),
             format!("/opt/homebrew/bin/{tool}"),
-            format!("/operator/jellyfin-ffmpeg-8.1.3-1/{tool}"),
+            format!("/operator/jellyfin-ffmpeg-8.1.3-2/{tool}"),
             format!("/opt/homebrew/libexec/plurx/custom/{tool}"),
             "custom-tool".to_owned(),
         ] {
