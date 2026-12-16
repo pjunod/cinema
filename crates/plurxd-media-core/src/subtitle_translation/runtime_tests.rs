@@ -483,6 +483,7 @@ fn window() -> Window {
         end_ms: 1000,
         audio_index: 0,
         audio_start_samples: 0,
+        input_tolerance_samples: 1,
     }
 }
 fn reason<T>(result: Result<T, StoreError>, expected: &str) {
