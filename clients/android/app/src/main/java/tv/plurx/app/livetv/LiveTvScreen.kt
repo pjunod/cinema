@@ -81,6 +81,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
+import tv.plurx.app.ui.rememberNodeFold
 import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.TvTextButton as TextButton
 import tv.plurx.app.ui.components.RequestInitialFocus
@@ -1702,9 +1703,64 @@ private fun WideLiveTvBrowser(
         onLater = onGuideLater,
     )
 
+    // Half folded on a table: the picture above the hinge and the guide below
+    // it (docs/clients/ANDROID-FOLDABLES.md). Each arrangement below is
+    // measured by the same node, so the hinge is found whichever one shows.
+    val (foldNodeModifier, foldNode) = rememberNodeFold()
+    val tabletopPicture = liveTvTabletopPicture(foldNode)
+    if (tabletopPicture != null && foldNode?.span != null) {
+        val span = foldNode.span
+        Column(Modifier.fillMaxSize().then(foldNodeModifier)) {
+            LiveTvPicture(state, playerSurface, onFullscreen, Modifier.fillMaxWidth().height(tabletopPicture))
+            Spacer(Modifier.height(span.end - span.start + 8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    listOfNotNull(
+                        state.watching?.let { "${it.guide_number} ${it.guide_name}" },
+                        state.watching?.let { controller.airing(it, now).now?.title },
+                    ).joinToString(" · ").ifEmpty { "Guide" },
+                    style = type.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onCaptions, enabled = state.playing, compact = true) { Text("Captions", style = type.primary) }
+                TextButton(onClick = onFullscreen, enabled = state.playing, compact = true) { Text("Fullscreen", style = type.primary) }
+            }
+            if (browse == LiveTvBrowseView.Guide) {
+                LiveTvTelevisionGrid(
+                    state = state,
+                    channels = channels,
+                    now = now,
+                    guideWindowStart = guideWindowStart,
+                    paging = paging,
+                    playingChannelId = state.watching?.id,
+                    marks = dvr.marks,
+                    onAiring = selectAiring,
+                    onFuture = onDetail,
+                    guideFocusTarget = guideFocusTarget,
+                    guideAnchorTime = guideAnchorTime,
+                    onGuideNavigation = onGuideNavigation,
+                    onFocusedChannel = onFocusedChannel,
+                    onToolbarBoundary = { guideFocus.requestFocus() },
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                LiveTvOnNowList(
+                    channels = channels,
+                    controller = controller,
+                    now = now,
+                    watchingChannelId = state.watching?.id,
+                    focusedChannelId = focusedChannelId,
+                    onFocused = onFocusedChannel,
+                    onSelect = selectAiring,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
     // Lists are tall and narrow; grids are wide.
-    if (layout.presented == TvLiveLayout.GuideOverlay) {
-        Box(Modifier.fillMaxSize().background(Color.Black)) {
+    } else if (layout.presented == TvLiveLayout.GuideOverlay) {
+        Box(Modifier.fillMaxSize().then(foldNodeModifier).background(Color.Black)) {
             // The picture draws full-bleed but its focus rect stops at the top
             // of the panel. A focus target whose bounds are the whole screen
             // has no candidate below, left or right of it, so it also always
@@ -1777,7 +1833,7 @@ private fun WideLiveTvBrowser(
             }
         }
     } else if (browse == LiveTvBrowseView.Guide) {
-        Column(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().then(foldNodeModifier)) {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val previewHeight = minOf(maxWidth * 0.48f * 9f / 16f, maxHeight * 0.45f)
                 Row(
@@ -1878,7 +1934,7 @@ private fun WideLiveTvBrowser(
                 modifier = paneModifier,
             )
         }
-        BoxWithConstraints(Modifier.fillMaxSize()) {
+        BoxWithConstraints(Modifier.fillMaxSize().then(foldNodeModifier)) {
             if (maxWidth >= 840.dp || currentFormFactor() == FormFactor.Television) {
                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                     watchPane(Modifier.weight(0.59f).fillMaxHeight())
@@ -1892,6 +1948,22 @@ private fun WideLiveTvBrowser(
             }
         }
     }
+}
+
+/** Least picture height above the hinge, and least room for the guide below it. */
+internal val LiveTvTabletopMinPicture = 140.dp
+internal val LiveTvTabletopMinGuide = 180.dp
+
+/**
+ * The picture's height when Live TV is half folded on a table, or null to
+ * keep the layout the width calls for. The picture takes everything above
+ * the hinge; the guide or the On now list everything below it.
+ */
+internal fun liveTvTabletopPicture(node: tv.plurx.app.ui.NodeFold?): androidx.compose.ui.unit.Dp? {
+    val span = node?.span ?: return null
+    if (span.state != tv.plurx.app.ui.FoldState.HalfOpened || span.axis != tv.plurx.app.ui.FoldAxis.Horizontal) return null
+    if (span.start < LiveTvTabletopMinPicture || node.height - span.end < LiveTvTabletopMinGuide) return null
+    return span.start
 }
 
 /**
