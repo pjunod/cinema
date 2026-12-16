@@ -48,6 +48,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 mod bounded;
 pub mod conversion;
+pub(crate) mod indexed_avc;
 pub use bounded::GenerationMemoryLimits;
 pub mod memory_bound;
 pub mod parser_input;
@@ -410,7 +411,7 @@ where
     R: AsyncRead + Unpin,
     S: Sink,
 {
-    run_inner(src, generation, sink, session_log, None).await
+    run_inner(src, generation, sink, session_log, None, None).await
 }
 
 /// Finite parser/retention path; the caller reserves this partition separately
@@ -426,12 +427,21 @@ where
     R: AsyncRead + Unpin,
     S: Sink,
 {
-    if generation.dv_refit.is_some() {
+    if generation.index.is_some()
+        || generation.landing_clock.is_some()
+        || generation.convert_dolby_vision
+        || generation.dv_refit.is_some()
+        || generation.hdr10plus_copy.is_some()
+        || generation.retain_hevc_parameter_sets
+        || generation.encoded_audio_anchor.is_none()
+        || generation.encoded_frame_ticks.is_none()
+        || generation.identity.promotion != crate::fmp4::PromotionInputs::default()
+    {
         return Outcome::Failed(Failure::Stream(
-            "F+ conversion is outside the bounded generation profile".into(),
+            "finite generation requires ordinary encoded AVC".into(),
         ));
     }
-    run_inner(src, generation, sink, session_log, Some(limits)).await
+    run_inner(src, generation, sink, session_log, Some(limits), None).await
 }
 
 async fn run_inner<R, S>(
@@ -440,6 +450,7 @@ async fn run_inner<R, S>(
     sink: &S,
     session_log: &str,
     memory_limits: Option<GenerationMemoryLimits>,
+    indexed_bound: Option<OrdinaryGenerationMemoryBound>,
 ) -> Outcome
 where
     R: AsyncRead + Unpin,
@@ -449,19 +460,6 @@ where
         if let Err(error) = limits.validate() {
             return Outcome::Failed(Failure::Stream(error.to_string()));
         }
-    }
-    if memory_limits.is_some()
-        && (generation.index.is_some()
-            || generation.landing_clock.is_some()
-            || generation.convert_dolby_vision
-            || generation.retain_hevc_parameter_sets
-            || generation.encoded_audio_anchor.is_none()
-            || generation.encoded_frame_ticks.is_none()
-            || generation.identity.promotion != crate::fmp4::PromotionInputs::default())
-    {
-        return Outcome::Failed(Failure::Stream(
-            "finite generation requires ordinary encoded AVC".into(),
-        ));
     }
     let (landing, observed, mut buf) = if let Some(limits) = memory_limits {
         let allocated = (|| {
@@ -491,12 +489,14 @@ where
         let first = generation.plan.entry(generation.start_entry)?.start_ticks;
         Some(Hdr10PlusState::new(carriage, first))
     });
-    let memory_bound = memory_limits.is_none().then(|| {
-        OrdinaryGenerationMemoryBound::derive(
-            generation.parser_input_bytes,
-            &generation.policy,
-            generation.dv_refit.is_some() || generation.hdr10plus_copy.is_some(),
-        )
+    let memory_bound = indexed_bound.or_else(|| {
+        memory_limits.is_none().then(|| {
+            OrdinaryGenerationMemoryBound::derive(
+                generation.parser_input_bytes,
+                &generation.policy,
+                generation.dv_refit.is_some() || generation.hdr10plus_copy.is_some(),
+            )
+        })
     });
     if let Some(bound) = memory_bound {
         tracing::debug!(
@@ -534,6 +534,7 @@ where
         segmenter: None,
         produced_through: None,
         memory_bound,
+        finite_indexed: indexed_bound.is_some(),
         encoded_entry,
         encoded_init: None,
         audio_segmenter: None,
@@ -652,6 +653,7 @@ struct GenerationRun<'a, S> {
     /// The ordinary path's daemon-side partitions; the finite path is
     /// bounded by its explicit memory limits instead.
     memory_bound: Option<OrdinaryGenerationMemoryBound>,
+    finite_indexed: bool,
     encoded_entry: u32,
     encoded_init: Option<Init>,
     audio_segmenter: Option<crate::fmp4::PlannedAudioSegmenter>,
@@ -1456,7 +1458,12 @@ impl<S: Sink> GenerationRun<'_, S> {
             .take()
             .expect("the landing buffer fills only after the init");
         let placed = if let Some(limits) = self.memory_limits {
-            Segmenter::following_encoded_bounded(
+            let following = if self.finite_indexed {
+                Segmenter::following_copy_bounded
+            } else {
+                Segmenter::following_encoded_bounded
+            };
+            following(
                 init,
                 self.generation.policy,
                 u64::from(start_entry),
@@ -1655,6 +1662,14 @@ impl<S: Sink> GenerationRun<'_, S> {
         {
             return landing_failed(
                 "fitted producer ended before every indexed row was verified".into(),
+            );
+        }
+        if complete
+            && self.finite_indexed
+            && self.verify_row != self.generation.index.as_ref().map(|index| index.rows.len())
+        {
+            return landing_failed(
+                "finite indexed producer ended before every row was verified".into(),
             );
         }
         let Some(mut segmenter) = self.segmenter.take() else {

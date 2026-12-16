@@ -202,6 +202,18 @@ test("player title bar carries quality pills and the playback-method badge (synt
    await page.waitForSelector("#mq-pfacts .mq-method");
    const facts=await page.evaluate(()=>({text:document.getElementById("mq-pfacts").innerText,beside:document.getElementById("playTitle").nextElementSibling.id}));
    assert.match(facts.text,/Transcode/);assert.match(facts.text,/Dolby Vision Profile 7/);assert.match(facts.text,/4K|2160/);assert.equal(facts.beside,"mq-pfacts");
+   // The badge's taller hit area (10 px above and below) reaches no other
+   // control, and a viewer on the badge stays on it when its words change.
+   const reach=await page.evaluate(()=>{const b=document.querySelector("#mq-pfacts .mq-method").getBoundingClientRect();
+     const zone={left:b.left,right:b.right,top:b.top-10,bottom:b.bottom+10};
+     const overlaps=[...document.querySelectorAll("#modal button,#modal a[href],#modal [tabindex]")].filter(el=>!el.classList.contains("mq-method")&&el.getClientRects().length).filter(el=>{
+       const r=el.getBoundingClientRect();return r.left<zone.right&&r.right>zone.left&&r.top<zone.bottom&&r.bottom>zone.top;}).map(el=>el.id||el.className);
+     return {overlaps,above:document.elementFromPoint(b.left+b.width/2,b.top-6)?.closest(".mq-method")!=null};});
+   assert.deepEqual(reach.overlaps,[],"no neighbour lies under the badge's hit area");
+   assert.equal(reach.above,true,"the hit area is the badge's own");
+   await page.evaluate(()=>{document.querySelector("#mq-pfacts .mq-method").focus();PLAYER.reasons=["client can't decode TrueHD"];marqueePlayerFacts();});
+   assert.deepEqual(await page.evaluate(()=>[document.activeElement?.classList.contains("mq-method"),document.getElementById("mq-pfacts").innerText.includes("TrueHD")]),[true,true],"focus stays on the rebuilt badge");
+   await page.evaluate(()=>{document.activeElement.blur();PLAYER.reasons=["client can't decode Dolby Vision Profile 7"];marqueePlayerFacts();});
    await capture(page,`player-${mode}`,{layout:"marquee",theme:"marquee",appearance:mode,rendering:"tv-player chrome (title bar only)",note:"synthetic PLAYER object, no media"});
    await page.evaluate(()=>document.getElementById("player").classList.add("idle"));
    await page.waitForTimeout(400);

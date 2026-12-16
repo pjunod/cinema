@@ -349,10 +349,14 @@ Today that means three `ci-store` slots — `gha-lab1-general-01` on `lab1`,
 `gha-lab5-general-02` on `lab5` and `gha-lab2-android-01` on `lab2` — and
 one `ci-topology` slot on `gha-lab5-general-01`.
 
-Because one host may hold only one slot, the Store shard count is *bounded by*
-the number of slots rather than chosen: a surplus shard has no runner of its
-own to take and serialises behind a busy one. `make operations-check` enforces
-that bound in both directions, which is worth one worked example.
+The Store shards no longer need a slot each: `store-shards.yml` builds the
+test binary once on a `ci-nonvoter-store` slot and runs each shard in a fresh
+one-job CI Fleet Firecracker VM (2 vCPU / 5 GiB; the container gets 2 CPUs and
+3 GiB, and two whole CPUs is the floor below which a three-voter startup times
+out) on a non-voter slot that the fleet's Store policy lists. The slot's
+budget is what keeps several shards on one machine from oversubscribing it.
+The worked example below is from when the
+shard count was bounded by the slots.
 
 #### A runner is not a slot until the lane passes on it
 
@@ -453,10 +457,12 @@ qualification evidence, and `Main promotion gate` depends directly on the
 complete matrix.
 
 At least one `ci-arm64` VM must therefore remain online for self-hosted
-qualification. The ARM package row shares the `plurx-apple-silicon-heavy`
-concurrency group with Apple tests so laptop capacity is not oversubscribed;
-`queue: max` preserves every pending required job instead of replacing an
-older pending candidate.
+qualification. The ARM package row and the Apple tests run on the same laptop
+and are not serialized: Forgejo enforces a concurrency group on a run, not on
+a job, so the job-level group they used to name never held one back
+([RUST-TOOLCHAIN-IMAGE.md](ci/RUST-TOOLCHAIN-IMAGE.md)). The package build
+takes its Rust toolchain from a digest-pinned image in the fleet registry
+and downloads no compiler.
 
 Persistent lab runners verify their pinned ffmpeg, Playwright, XcodeGen, KVM,
 and cross-compiler dependencies but do not mutate themselves; Ansible remains

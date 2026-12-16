@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "jellyfin": {
-    "revision": "253db2a7b0a8045c54ce68ce33d7f601229b1822",
-    "url": "https://codeload.github.com/jellyfin/jellyfin-ffmpeg/tar.gz/253db2a7b0a8045c54ce68ce33d7f601229b1822",
-    "sha256": "2d2619b15611f4f7b7bd73074b50039f4d1c4953888ac9e19bc47d95c95f0281"
+    "revision": "7250de8375a4959ac1c25c139ce9789fdac199fb",
+    "url": "https://codeload.github.com/jellyfin/jellyfin-ffmpeg/tar.gz/7250de8375a4959ac1c25c139ce9789fdac199fb",
+    "sha256": "7367430190d99cd756470e24d9cb5f64e1f60977d226c3cbcf41c79151e20ab9"
   },
   "rpi": {
     "revision": "f60aae17021abae85b1ba9759e8b2da33f723902",

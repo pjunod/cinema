@@ -26,6 +26,7 @@ pub mod hdr10plus_rows;
 pub mod hdr_devices;
 pub mod intent;
 pub mod picture;
+pub mod sent_stream;
 use crate::transcode::OutputGrade;
 pub use audio::{resolve_audio, AudioAction, AudioDelivery, AudioRoute, AudioSink, DownmixMatrix};
 pub use caps::{
@@ -950,6 +951,7 @@ pub fn resolve_audio_for_method(
     }
     audio::resolve_program_audio(
         &file.audio_streams,
+        &file.audio_equivalence,
         selected,
         profile,
         if method == PlaybackMethod::Transcode {

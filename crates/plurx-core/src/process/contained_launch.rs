@@ -13,7 +13,7 @@ use super::containment::OwnedNativeDomain;
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -23,7 +23,9 @@ mod linux;
 mod pipes;
 mod sandbox;
 pub(super) use finite_profile::interpreter_path;
-pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile, FixedEngineCommand};
+pub(crate) use finite_profile::{
+    FiniteNativeAllowance, FiniteNativeCommand, FiniteNativeProfile, FixedEngineCommand,
+};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use finite_profile::{
     FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES,
@@ -802,6 +804,21 @@ fn launch_borrowed(
     launch_prepared(domain, EntryProgram::Finite(spec, class))
 }
 
+/// A prepared root handed to the child-owner thread for its fork only.
+struct OwnerFork<'child, 'spec>(&'child linux::PreparedChild<'spec>);
+
+// SAFETY: `PreparedChild` holds raw descriptors and pointers into argument,
+// environment, sandbox and probe data that the caller owns and keeps alive and
+// unchanged for the whole blocking `run_on_owner` call. `spawn` only reads it
+// to fork; nothing in it is tied to the thread that prepared it.
+unsafe impl Send for OwnerFork<'_, '_> {}
+
+impl OwnerFork<'_, '_> {
+    fn spawn(self, domain: BorrowedFd<'_>) -> io::Result<(libc::pid_t, OwnedFd)> {
+        self.0.spawn(domain)
+    }
+}
+
 #[allow(
     clippy::result_large_err,
     reason = "The original inline domain remains owned if any preparation fails."
@@ -856,7 +873,12 @@ fn launch_prepared(
             });
         }
     };
-    let result = child.spawn(seed.directory_fd());
+    // The root installs PDEATHSIG, which Linux binds to the forking thread:
+    // fork on the process-lifetime owner thread, never a retiring worker.
+    let fork = OwnerFork(&child);
+    let directory = seed.directory_fd();
+    let result =
+        crate::process::run_on_owner(move || fork.spawn(directory)).and_then(|spawned| spawned);
     scratch.close_uncertain |= seed.close_original().is_err();
     domain.seal_entry();
     match result {
@@ -1172,7 +1194,60 @@ mod tests {
             unsafe {
                 libc::_exit(0);
             }
+        } else if mode == "linger" {
+            use std::io::Write;
+            println!("contained-lingering");
+            std::io::stdout().flush().unwrap();
+            loop {
+                unsafe {
+                    libc::pause();
+                }
+            }
         }
+    }
+
+    #[test]
+    #[ignore = "requires explicit delegated cgroup2 root and clone3; proves the root outlives its launching thread"]
+    fn delegated_root_outlives_the_thread_that_launched_it() {
+        // PDEATHSIG follows the forking thread. A root launched from a thread
+        // that then exits (as an idle Tokio blocking worker does) must live on.
+        // Background is a production class: the root installs PDEATHSIG.
+        // The launching thread stays alive until the root has printed after
+        // exec, so PDEATHSIG is installed before that thread exits; otherwise
+        // the thread could exit first and the test would pass without the fix.
+        let (child_sender, child_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel::<()>();
+        let launcher = std::thread::spawn(move || {
+            child_sender
+                .send(delegated_child_as(
+                    "linger",
+                    64 * 1024 * 1024,
+                    8,
+                    Some(crate::process::priority::ChildClass::Background),
+                ))
+                .expect("hand the root to the test thread");
+            let _ = release_receiver.recv();
+        });
+        let mut child = child_receiver.recv().expect("launching thread");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut output = String::new();
+        while !output.contains("contained-lingering") {
+            match child.stdout().unwrap().read_to_string(&mut output) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("private output: {error}"),
+            }
+            assert!(Instant::now() < deadline, "lingering root start deadline");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(release_sender);
+        launcher.join().expect("launching thread");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            child.try_wait().unwrap(),
+            None,
+            "the root must not die with the thread that launched it"
+        );
     }
 
     #[test]
@@ -1493,6 +1568,16 @@ mod tests {
     }
 
     fn delegated_child(mode: &str, memory: u64, tasks: u32) -> OwnedContainedChild {
+        delegated_child_as(mode, memory, tasks, None)
+    }
+
+    /// `class` selects the production priority setup, which installs PDEATHSIG.
+    fn delegated_child_as(
+        mode: &str,
+        memory: u64,
+        tasks: u32,
+        class: Option<crate::process::priority::ChildClass>,
+    ) -> OwnedContainedChild {
         let root =
             std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("explicit delegated root required");
         let root = NativeDomainRoot::open(Path::new(&root)).unwrap();
@@ -1518,7 +1603,8 @@ mod tests {
                 &mode,
             ],
         );
-        match launch(domain, spec) {
+        prepare_reaper().expect("bounded reaper");
+        match launch_borrowed(domain, &spec, class) {
             Ok(child) => child,
             Err(failure) => panic!(
                 "actual delegated launch required: {}",

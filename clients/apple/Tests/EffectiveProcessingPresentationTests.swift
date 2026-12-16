@@ -249,7 +249,7 @@ final class EffectiveProcessingPresentationTests: XCTestCase {
             effectiveProcessing: nil, activeGeneration: nil, delivered: "dolby_vision"))
         let field = try XCTUnwrap(applePlaybackInfoFields.first { $0.id == "enhancement" })
         XCTAssertEqual(field.label, "Enhancement")
-        XCTAssertEqual(field.section, "NOW DECODING")
+        XCTAssertEqual(field.home, .picture)
         let ids = applePlaybackInfoFields.map(\.id)
         XCTAssertEqual(ids.firstIndex(of: "enhancement"), ids.firstIndex(of: "dynamic_range").map { $0 + 1 })
     }
@@ -283,16 +283,14 @@ final class EffectiveProcessingPresentationTests: XCTestCase {
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         let fields = try XCTUnwrap(root["fields"] as? [[String: Any]])
         let ids = fields.compactMap { $0["id"] as? String }
-        XCTAssertEqual(applePlaybackInfoFields.map(\.id), ids.filter { id in
-            applePlaybackInfoFields.contains { $0.id == id } })
+        let listed = applePlaybackInfoFields.filter { !$0.planned }
+        XCTAssertEqual(listed.map(\.id), ids)
         for id in ["dv_metadata", "display_target", "hdr10plus_metadata"] {
             let contract = try XCTUnwrap(fields.first { $0["id"] as? String == id })
             let ours = try XCTUnwrap(applePlaybackInfoFields.first { $0.id == id })
             XCTAssertEqual(ours.label, contract["label"] as? String)
-            XCTAssertEqual(ours.section, contract["section"] as? String)
+            XCTAssertEqual(ours.home.rawValue, contract["home"] as? String)
             XCTAssertEqual(ours.subRows, contract["sub_rows"] as? [String])
-            XCTAssertEqual(ours.modes.map(\.rawValue).sorted(), (contract["modes"] as? [String])?.sorted())
-            XCTAssertEqual(ours.placement == .notes, contract["placement"] as? String == "notes")
         }
         let order = applePlaybackInfoFields.map(\.id)
         let start = try XCTUnwrap(order.firstIndex(of: "enhancement"))

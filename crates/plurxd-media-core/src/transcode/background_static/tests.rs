@@ -9,6 +9,7 @@ fn fixture() -> (
     crate::media_sessions::CandidateCatalogContext,
 ) {
     let file = plurx_core::domain::MediaFile {
+        audio_equivalence: Vec::new(),
         id: 1,
         item_id: 2,
         path: "/configured/unopened.mkv".into(),

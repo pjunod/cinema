@@ -29,7 +29,7 @@ E-13ACC64C38 evidence, not re-measured.
 | --- | --- |
 | Progressive, muxed fMP4 copy | aac, ac3, eac3, mp3, flac, alac |
 | Muxed fMP4 copy with `MuxedFmp4CopyClaim` | plus TrueHD (decoder or passthrough sink) and DTS (decoder only) |
-| Split HLS (`split_soundtrack_should_copy`) | aac, ac3, eac3 after a packet proof; TrueHD through a prepared artifact; E-AC-3 JOC refused (`transcode/vod.rs`, "copied E-AC-3 JOC requires HLS channel signaling") |
+| Split HLS (`split_soundtrack_should_copy`) | aac, ac3, eac3 after a packet proof; TrueHD through a prepared artifact; E-AC-3 JOC was refused ("copied E-AC-3 JOC requires HLS channel signaling"), copied since slice 6a (3.4) |
 | Rolling HLS | aac, ac3, eac3, mp3 |
 | Encoded VOD | nothing; always AAC on the film-global lattice |
 
@@ -218,6 +218,63 @@ action variant; the split rendition and encoded VOD seal the selected index,
 so they take no companion yet. Rank 6 is today's ladder: FFmpeg's
 AC-3/E-AC-3 encoders stop at 5.1.
 
+**Built (slice 6b part 1, the equivalence fact as an input; decisions
+A-3BB547CF, revised by A-A30056E5).** Ranks 2 and 5 now have their proof:
+a measured equivalence, recorded per file as a probe-document graft
+(`plurx_audio_equivalence_v1`, `scan::audio_equivalence`). Storing it as a
+graft rather than a table gives the right invalidation for free. The
+record names both tracks by index, codec, channels and profile, and track
+indices only mean something against the probe revision they were measured
+on, so a probe republish drops the record.
+- **Measurement.** The centre channels of both tracks are decoded at 8 kHz
+  over 12 windows of 30 s, spread over 3 to 97% of the title. A coarse lag
+  comes from log-energy envelopes (±2 s, 10 ms hops), then a fine lag from
+  waveform correlation with parabolic interpolation.
+- **Verdicts.**
+  - Agreement is judged on 2 s blocks at the window's lag; a window reports
+    its worst block.
+  - A window where either track decoded short, where one side has signal
+    and the other is silent, or with a non-finite value counts against
+    equivalence. Only a window silent on both sides is no evidence.
+  - *Equivalent* needs at least 8 windows with signal, every block with
+    NCC ≥ 0.85 and a gain-matched residual ≤ −12 dB, and every lag within
+    1 ms of the median.
+  - Too few windows with signal is *inconclusive*, which is terminal for
+    the algorithm revision.
+  - Anything else is *different*.
+- **Candidates.** Same stated language, different codecs, neither
+  commentary nor description (by disposition or by title), a provable front
+  centre, and at least one carrying object audio.
+- **Consumption.**
+  - Every file read projects the graft into `MediaFile::audio_equivalence`,
+    keeping only *equivalent* pairs whose identities still match the
+    probe and whose lag is at most 10 ms.
+  - A sync offset forces an encode, so the lag is tolerated, not applied.
+  - Every `resolve_program_audio` call site therefore passes the same proof
+    from the file it already holds, and a decision and its later re-proof
+    cannot disagree.
+  - `same_program_companions` accepts a measured sibling alongside a shared
+    stream id; dispositions still exclude.
+- **Production.** A background job, `audio_equivalence_scan`, measures and
+  grafts. It is modelled on the Dolby Vision levels pass and shares its
+  maintenance lane, admission and preemption.
+  - One durable job per source generation, keyed by file, size, mtime and
+    algorithm revision.
+  - Candidates are paged by one SQL predicate (`needs_measure_sql`), which
+    also gates enqueue demand and the publication graft.
+  - The graft and the job's completion commit atomically under the claim.
+  - Each pair and window is one admitted, source-fenced FFmpeg run; a pair
+    the decoder refuses is recorded inconclusive. An accurate input
+    seek and `first_pts=0` keep the tracks on the container's timeline.
+  - Every source the pass reads gets a record, so none is selected again
+    under the same algorithm: a source with no candidate pair is recorded
+    with no pairs, and a title too short for the windows as inconclusive.
+  - A source that keeps failing is recorded as unreadable.
+- **Not yet.** Thresholds are from synthetic re-encodes and dubs. They are
+  confirmed on the library (The Wild Robot, Wicked, Bring Her Back) before
+  any change to `ALGORITHM`. The split rendition and encoded VOD still seal
+  the selected index.
+
 ### 3.3 Object audio and profiles as facts
 
 - **Probe:** `AudioStream.profile` stores ffprobe's bounded, opaque audio
@@ -244,6 +301,14 @@ AC-3/E-AC-3 encoders stop at 5.1.
   master `CHANNELS` value). `preparation.rs` admits a successor across a
   splice only when that matches; otherwise the master is reissued. Rendering
   evidence (what the TV did) stays out of byte keys.
+- **Built (F-8, object contract).** Whether a delivery carries objects is
+  derived, not stored, like `object_audio()`: `AudioDelivery::carries_objects`
+  reads the delivered stream's probe facts (a copy keeps its stream's
+  objects, an encode has none, an unknown profile counts as none). The
+  prepared-successor check compares `presentation_identity_in` (codec,
+  channels, objects), so an Atmos copy no longer splices to a plain encode
+  with the same codec and bed. No wire or byte-identity change: the source
+  and action already determine the bytes.
 - **Diagnostics:** `delivered_audio` and each client's info panel show the
   delivered essence, the reason, and the device output; badges come from the
   probe.
@@ -274,6 +339,18 @@ recorded); and a plain E-AC-3 control under the same settings. Delivered-JOC
 evidence and device-rendering evidence are recorded separately. If an
 encoder or renderer receipt cannot be obtained, the effort records the
 concrete blocker (AC-7).
+
+**Built (slice 6a, signalling).** The `dec3` extension's complexity index is
+a proved init fact (`DolbyAudioSampleEntryFacts.joc_complexity`; a JOC flag
+without an index is malformed). A copied E-AC-3 JOC soundtrack on split HLS
+is admitted with it, and the split master writes `CHANNELS="{n}/JOC"` (Apple
+HLS Authoring Specification) instead of the bed channel count; before this a
+selected Atmos E-AC-3 track failed the split generation outright. Rolling
+native split still refuses a JOC init at projection (its one rendition is an
+encode), and encoded VOD stays AAC. Not yet: `AudioDelivery` does not record
+that objects survive (3.3, F-8), so `presentation_identity` cannot refuse a
+prepared successor that drops JOC at a splice; and rank 2 still waits for the
+equivalence fact.
 
 ### 3.5 Clients and route changes [F-10]
 

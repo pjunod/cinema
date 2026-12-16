@@ -2119,7 +2119,11 @@ async fn window_trace_bound_regression() {
 
 #[cfg(all(target_os = "linux", any(test, plurx_dv_segment_probe)))]
 fn evidence_read_regression() {
-    let directory = Arc::new(tempfile::tempdir().expect("private evidence"));
+    // The probe build has no `crate::test_tempdir`; start below the
+    // canonical temp root the same way, since the no-follow walk refuses a
+    // symlinked one such as Darwin's `/var`.
+    let root = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp root");
+    let directory = Arc::new(tempfile::tempdir_in(root).expect("private evidence"));
     std::fs::create_dir(directory.path().join("rpus")).expect("RPU directory");
     let evidence = SegmentEvidence {
         held: Arc::new(
@@ -2168,6 +2172,7 @@ pub async fn physical_probe() {
         PathBuf::from(std::env::var("PLURX_DV_SEGMENT_SOURCE").expect("actual finite source"));
     let metadata = std::fs::metadata(&source_path).expect("source metadata");
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         id: 1,
         item_id: 1,
         path: source_path,
@@ -2614,7 +2619,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn evidence_reads_helper_stage_rows_and_tolerates_their_absence() {
-        let directory = tempfile::tempdir().expect("evidence");
+        let directory = crate::test_tempdir().expect("evidence");
         let path = directory.path().join("stages.tsv");
         let evidence = SegmentEvidence::from_test_directory(directory).expect("held evidence");
         assert_eq!(evidence.helper_stages(), None);
@@ -2672,6 +2677,7 @@ mod tests {
 
     fn encoded_recipe_source(hdr: bool) -> plurx_core::domain::MediaFile {
         plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,
