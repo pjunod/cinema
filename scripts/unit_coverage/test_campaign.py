@@ -227,12 +227,15 @@ class CollectorGuards(unittest.TestCase):
         plurxd = [{'name': 'plurxd', 'kind': ['bin']}] + [
             test(name, ['cluster-integration-tests'])
             for name in ('cluster_activation', 'cluster_activity', 'live_tv_two_node', 'adaptive_two_node')
-        ] + [test(name) for name in plurxd_siblings]
+        ] + [test(name, ['cluster'] if name == 'sharing_daemon_restart' else None)
+             for name in plurxd_siblings]
         return {'packages': [
-            {'name': 'plurx-core', 'targets': core, 'features': {'default': ['tls'], 'tls': [], 'extra': []}},
+            {'name': 'plurx-core', 'targets': core, 'features': {
+                'default': ['tls'], 'tls': [], 'extra': [], 'hiqlite-store': []}},
             {'name': 'plurxd', 'targets': plurxd, 'features': {
                 'default': list(plurxd_default), 'all-cluster': ['cluster-integration-tests'],
-                'cluster-integration-tests': ['plurx-core/cluster-validation']}}]}
+                'cluster': ['plurx-core/hiqlite-store'],
+                'cluster-integration-tests': ['cluster']}}]}
 
     def test_narrowed_build_omits_only_tests_the_default_features_cannot_build(self):
         narrow = campaign.Campaign.narrow_targets
@@ -266,6 +269,8 @@ class CollectorGuards(unittest.TestCase):
         self.assertEqual(narrow(self.qualification_metadata(
             plurxd_default=['all-cluster'], core_required=['tls']))[1:], ([], []))
         self.assertEqual(narrow(self.qualification_metadata(
+            core_required=['hiqlite-store'])), (targets, omitted, substitutes))
+        self.assertEqual(narrow(self.qualification_metadata(
             plurxd_default=['all-cluster'], core_required=['extra']))[1:],
             ([{'package': 'plurx-core', 'target': 'hiqlite_tls_provider', 'required_features': ['extra']}], []))
         # A selection target that is missing or ambiguous is refused, never guessed.
@@ -298,10 +303,10 @@ class CollectorGuards(unittest.TestCase):
                 collector.augmented()
             prepare.assert_not_called()
         self.assertEqual(commands[0][0], 'narrowed-default-metadata')
-        self.assertNotIn('--features', commands[0][1])
+        self.assertEqual(commands[0][1][-2:], ['--features', 'plurxd/cluster'])
         name, command = commands[1]
         self.assertEqual(name, 'narrowed-default-build')
-        self.assertNotIn('--features', command)
+        self.assertEqual(command[command.index('--features') + 1], 'plurxd/cluster')
         built = command[command.index('--locked') + 1:command.index('--no-run')]
         self.assertEqual(built, campaign.Campaign.narrow_targets(self.qualification_metadata())[0])
         self.assertNotIn('live_tv_two_node', built)

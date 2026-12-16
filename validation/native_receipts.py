@@ -133,6 +133,7 @@ BUILD_SPECS = {
     # no native recipe changes.
     # PR #2318 adds two Marquee Node tests to web-unit-check and the Marquee
     # browser journey to the browser recipe; no native recipe changes.
+    # The standalone storage and Store query changes add Rust checks.
     # The Store query-efficiency change adds the vendored writer page-cache
     # contract to cluster-wal-check; no native recipe changes.
     # plurx#1988 renames that helper to scripts/shared-image and rewords the
@@ -146,6 +147,8 @@ BUILD_SPECS = {
     # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
     # HTTP extraction changes only the package for 64 cluster-wal-check tests.
     # Only build stamp comments changed in the Makefile.
+    # The SQLite promotion adds `--features cluster` to the daemon unit recipes,
+    # which build replicated fixtures; no native recipe changes.
     # Playback info adds its page-model Node test to web-unit-check and the
     # separate playback-info-browser-check target, whose fixture lives in a
     # private mktemp directory; no native recipe changes.
@@ -153,7 +156,7 @@ BUILD_SPECS = {
     # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
     # changes.
     # The Plex source connector adds one Node test line (plex-settings.test.js).
-    'Makefile': '4472f79728cd2cb3132fd32f86617d6885aa8f43dbeb8cefd80111a6dcba530f',
+    'Makefile': '8997df2a3ce53167c12884f0a3b4d318cdf292a620f11d437715088c7a30c0ec',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -574,6 +577,12 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 CASE_RUNNER_SHA256 = 'b679c8b7d78055ffa6fcb88bb3aeb2680f7f2e32730a0934607dc6ebf567136a'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
+# PR #2449 changes the tvOS journey target's help marker, without changing
+# its command. This exact forward transition is only for original TV cases.
+CASE_MAKEFILE_TRANSITION = (
+    '8a5eeb0253926025b1293eec3b110dc57180a1a94579800afc8969f2daed73e4',
+    'c8b7851f5f11a164e6d50dd7e34c2a9cc6ccfe349c7de23c65f88f18a4196c07',
+)
 
 
 def case_input_compatibility(commit, current):
@@ -601,6 +610,8 @@ def case_input_compatibility(commit, current):
         (legacy_runner, CASE_RUNNER_SHA256),
         (CASE_PRE_TIMEOUT_RUNNER_SHA256, CASE_RUNNER_SHA256),
     }
+    allowed['Makefile'] = {CASE_MAKEFILE_TRANSITION}
+    reviewed_makefile_change = False
     for path in old.keys() - {CASE_TRANSCRIPT}:
         if old[path] == now[path]:
             continue
@@ -610,19 +621,26 @@ def case_input_compatibility(commit, current):
             ['git', 'show', source + ':' + path], timeout=10)).hexdigest()
             for source in (commit, current))
         require(pair in allowed[path], 'Unreviewed native input transition: ' + path)
+        if path == 'Makefile':
+            reviewed_makefile_change = True
         if path in FIXTURE_TRANSITIONS:
             invalidated.update(FIXTURE_TRANSITIONS[path][pair])
     for source, tree in zip((commit, current), (old, now)):
-        require((CASE_TRANSCRIPT in tree) == case_build_specs(source),
-                'Native transcript parser and runner do not match')
+        uses_transcript = case_build_specs(
+            source, allow_previous_makefile=source == commit and reviewed_makefile_change)
+        require((CASE_TRANSCRIPT in tree) == uses_transcript, 'Native transcript parser and runner do not match')
     return invalidated
 
 
-def case_build_specs(commit):
+def case_build_specs(commit, *, allow_previous_makefile=False):
     """Verify the native producer and report whether it uses the pinned parser."""
     uses_transcript = False
     for path in FAMILY_SPECS['tv_navigation']:
         data = subprocess.check_output(['git', 'show', commit + ':' + path], timeout=10)
+        if path == 'Makefile' and allow_previous_makefile:
+            require(hashlib.sha256(data).hexdigest() == CASE_MAKEFILE_TRANSITION[0],
+                    'Unreviewed previous native Makefile')
+            continue
         if path == 'scripts/apple-tv-navigation-test':
             digest = hashlib.sha256(data).hexdigest()
             if digest == CASE_RUNNER_SHA256:

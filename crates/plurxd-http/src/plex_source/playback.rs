@@ -252,7 +252,7 @@ pub(crate) fn direct_starts_measured_for_test() {
 }
 
 /// Whether every cluster member serves a Plex direct play
-/// ([`plurx_core::cluster::membership::PLEX_DIRECT_CAPABILITY`]). A test
+/// (`PLEX_DIRECT_CAPABILITY`). A test
 /// thread can stand in a member that lacks it
 /// ([`direct_members_unready_for_test`]), as the validation harness does
 /// with a process emulating the older binary.

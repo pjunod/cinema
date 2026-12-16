@@ -15,11 +15,11 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::{stream, StreamExt};
-use plurx_core::cluster::membership::{
+use plurx_core::cluster::membership_types::{
     ActivityPeer, ClusterNodeRecord, ClusterOperationCleanupOutcome, ClusterOperationLease,
     MembershipError, MembershipStatus, NodeRole, MAX_OPERATIONS_PEERS,
 };
-use plurx_core::cluster::migration::status::{
+use plurx_core::cluster::replication_status::{
     DbSnapshotMetricsSnapshot, SnapshotTransportPhase, SnapshotTransportStatus, WalRuntimeState,
     WalStatusSnapshot,
 };

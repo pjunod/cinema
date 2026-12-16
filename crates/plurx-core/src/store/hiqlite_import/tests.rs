@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn sqlite_import_projects_native_preview_v157_without_rewriting_the_backup() {
+    let provisional = crate::store::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA;
+    let current = crate::store::SqliteStore::open_migrated_through(SQLITE_SCHEMA_VERSION as usize)
+        .expect("current SQLite catalogue");
+    let identity_ddl: String = current
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='storage_identity'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("native identity schema");
+    let preview = crate::store::SqliteStore::open_migrated_through((provisional - 1) as usize)
+        .expect("pre-provisional SQLite catalogue");
+    preview
+        .execute_batch(&identity_ddl)
+        .expect("install empty preview identity");
+    preview
+        .execute(
+            "INSERT INTO settings(key,value,updated_at) VALUES (?1, 'instance-a', 1)",
+            [keys::INSTANCE_ID],
+        )
+        .expect("source instance");
+    preview
+        .pragma_update(None, "user_version", provisional)
+        .expect("stamp the native preview version");
+
+    let dir = tempfile::tempdir().expect("backup directory");
+    let path = dir.path().join("plurx.db");
+    preview
+        .execute("VACUUM INTO ?1", [path.to_str().expect("backup path")])
+        .expect("write immutable backup");
+    let checksum = sha256_file(&path).expect("backup checksum");
+    let (_, metadata) =
+        open_validated_source(&path, &checksum, provisional).expect("supported preview backup");
+    assert_eq!(metadata.schema_version, provisional);
+    assert_eq!(metadata.projection_schema_version, provisional - 1);
+    assert_eq!(
+        sha256_file(&path).expect("unchanged backup checksum"),
+        checksum
+    );
+}
+
+#[test]
 fn sqlite_import_requires_exact_close_of_a_source_only_trial_hold() {
     use crate::store::adaptive_resource_attempts::trial_domain;
 
@@ -585,9 +628,9 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // cues, progress and receipts originated in v112 and v119. Finished
     // stored tracks, server finish demand and revision exclusions arrived in v147.
     // 130 with personal access tokens and API-key end dates (SQLite v152).
-    // 131 with linked Plex accounts (SQLite v162; sealed `token`); 133 with
-    // Plex imports (v163; sealed `token_envelope`) and sessions (v164).
-    // 134 with Plex server epochs (v165).
+    // 131 with linked Plex accounts (SQLite v163; sealed `token`); 133 with
+    // Plex imports (v164; sealed `token_envelope`) and sessions (v165).
+    // 134 with Plex server epochs (v166).
     assert_eq!(names.len(), 134, "review every imported durable table");
     assert!(names.contains(&"subtitle_translation_stored_tracks"));
     assert!(!names.contains(&"subtitle_translation_source_bindings"));

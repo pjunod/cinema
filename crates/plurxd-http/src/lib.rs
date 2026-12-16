@@ -271,8 +271,9 @@ fn media_session_takeover_placement(state: &AppState) -> Box<media_sessions::Tak
 /// Routing is selected per request, so already-open keepalive connections
 /// cannot retain the pending router after activation.
 pub struct StartupObservationHttp {
+    #[cfg(feature = "cluster")]
     bind: SocketAddr,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     prebound: tokio::sync::Mutex<Option<tokio::net::TcpListener>>,
     router: Arc<std::sync::RwLock<axum::Router>>,
     tasks: tokio::sync::Mutex<Option<StartupObservationTasks>>,
@@ -287,10 +288,11 @@ struct StartupObservationTasks {
 }
 
 impl StartupObservationHttp {
-    pub fn new(bind: SocketAddr) -> Self {
+    pub fn new(_bind: SocketAddr) -> Self {
         Self {
-            bind,
-            #[cfg(test)]
+            #[cfg(feature = "cluster")]
+            bind: _bind,
+            #[cfg(any(test, feature = "test-support"))]
             prebound: tokio::sync::Mutex::new(None),
             router: Arc::new(std::sync::RwLock::new(axum::Router::new())),
             tasks: tokio::sync::Mutex::new(None),
@@ -298,8 +300,8 @@ impl StartupObservationHttp {
         }
     }
 
-    #[cfg(test)]
-    fn from_listener(listener: tokio::net::TcpListener) -> std::io::Result<Self> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_listener(listener: tokio::net::TcpListener) -> std::io::Result<Self> {
         let mut owner = Self::new(listener.local_addr()?);
         owner.prebound = tokio::sync::Mutex::new(Some(listener));
         Ok(owner)
@@ -308,8 +310,8 @@ impl StartupObservationHttp {
     /// [`Self::from_listener`] for a socket bound outside a runtime, such as
     /// the one [`owned_loopback_config`] returns. Call it inside the runtime
     /// that will serve the socket.
-    #[cfg(test)]
-    fn from_std_listener(listener: std::net::TcpListener) -> std::io::Result<Self> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_std_listener(listener: std::net::TcpListener) -> std::io::Result<Self> {
         listener.set_nonblocking(true)?;
         Self::from_listener(tokio::net::TcpListener::from_std(listener)?)
     }
@@ -328,6 +330,12 @@ impl StartupObservationHttp {
                 }
             }
         }
+    }
+
+    /// Whether clock-only observation has started on this socket.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn observing_clock(&self) -> bool {
+        self.observer().await.is_some()
     }
 
     async fn observer(&self) -> Option<crate::clock_offset::ClockObserver> {
@@ -394,10 +402,12 @@ impl StartupObservationHttp {
 }
 
 /// Seconds a client is told to wait before asking a still-starting server again.
+#[cfg(feature = "cluster")]
 const STARTUP_PENDING_RETRY_SECS: u64 = 2;
 
 /// The page a browser gets while the server is still starting: it says so and
 /// reloads itself, so a tab opened during startup lands in the app on its own.
+#[cfg(feature = "cluster")]
 const STARTUP_PENDING_HTML: &str = concat!(
     "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
@@ -421,6 +431,7 @@ const STARTUP_PENDING_HTML: &str = concat!(
 /// `/api/v1/server` was told there was no plurx server here. A 503 with
 /// Retry-After is the truthful answer, and it carries the typed code every
 /// client already dispatches on.
+#[cfg(feature = "cluster")]
 async fn startup_pending(headers: axum::http::HeaderMap) -> axum::response::Response {
     use axum::http::{header, StatusCode};
     use axum::response::IntoResponse;
@@ -450,6 +461,7 @@ async fn startup_pending(headers: axum::http::HeaderMap) -> axum::response::Resp
 /// `/readyz` keeps its own contract while pending: plain text, 503, and a
 /// one-word reason (API.md §22.1), so status tables that print the body show
 /// `starting` rather than a JSON object.
+#[cfg(feature = "cluster")]
 async fn startup_pending_readyz() -> axum::response::Response {
     use axum::http::{header, StatusCode};
     use axum::response::IntoResponse;
@@ -463,6 +475,7 @@ async fn startup_pending_readyz() -> axum::response::Response {
     )
 }
 
+#[cfg(feature = "cluster")]
 fn startup_pending_headers(mut response: axum::response::Response) -> axum::response::Response {
     use axum::http::{header, HeaderValue};
     let headers = response.headers_mut();
@@ -480,6 +493,7 @@ impl Drop for StartupObservationHttp {
     }
 }
 
+#[cfg(feature = "cluster")]
 impl cluster::StartupClock for StartupObservationHttp {
     fn start(
         &self,
@@ -497,9 +511,9 @@ impl cluster::StartupClock for StartupObservationHttp {
                     "clock observation socket already owned".into(),
                 ));
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             let prebound = self.prebound.lock().await.take();
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-support")))]
             let prebound: Option<tokio::net::TcpListener> = None;
             let listener = match prebound {
                 Some(listener) => listener,
@@ -1578,7 +1592,7 @@ fn primary_lan_address() -> Option<IpAddr> {
 /// The machine name the picker shows: the same resolution the cluster roster
 /// and `/api/v1/server` use, so a picker row and Settings name a node alike.
 fn system_hostname() -> Option<String> {
-    plurx_core::cluster::membership::system_short_hostname()
+    plurx_core::cluster::membership_types::system_short_hostname()
 }
 
 #[derive(Deserialize)]
@@ -1992,11 +2006,11 @@ pub struct Boot {
     pub catalogue: plurx_core::store::CatalogueReader,
     pub applied: plurx_core::store::AppliedView,
     pub cluster_parts: cluster::ClusterParts,
-    pub identity: plurx_core::cluster::ClusterIdentity,
+    pub identity: plurx_core::storage::LocalIdentity,
     /// Resolved before the store is handed on, so a node that cannot open its
     /// existing Trakt rows fails here rather than at the first sync.
     pub credential_key: Arc<plurx_core::secrets::CredentialKey>,
-    pub backup_source: Option<crate::cluster::BackupSource>,
+    pub backup_source: Option<crate::backup::BackupSource>,
     pub dirs: crate::state::Dirs,
     pub encoder_caps: plurx_core::transcode::EncoderCaps,
     pub system: SystemInfo,
@@ -2116,7 +2130,7 @@ pub async fn boot_observing(
     log_startup(&config, &identity);
 
     let purpose_master = Arc::clone(&credential_key);
-    let instance_id = identity.cluster_id;
+    let instance_id = identity.instance_id;
     let node_id = identity.node_id;
     let mut state = build_state(
         &config,
@@ -2527,12 +2541,12 @@ pub fn drained_a_dead_core(result: &anyhow::Result<()>) -> bool {
 /// Both identities are named because they are different things that a cluster
 /// makes it possible to confuse: `instance_id` is the logical server clients
 /// bind to, `node_id` is the process that owns the local bytes.
-fn log_startup(config: &Config, identity: &plurx_core::cluster::ClusterIdentity) {
+fn log_startup(config: &Config, identity: &plurx_core::storage::LocalIdentity) {
     tracing::info!(
         version = crate::version::SEMVER,
         build = crate::version::BUILD,
         server_name = %config.server.name,
-        instance_id = %identity.cluster_id,
+        instance_id = %identity.instance_id,
         node_id = %identity.node_id,
         data_dir = %config.storage.data_dir.display(),
         "plurxd starting"
@@ -2559,7 +2573,7 @@ fn build_state(
     node_id: String,
     cluster_id: String,
     credential_key: Arc<plurx_core::secrets::CredentialKey>,
-    backup_source: Option<crate::cluster::BackupSource>,
+    backup_source: Option<crate::backup::BackupSource>,
     cluster_parts: cluster::ClusterParts,
     catalogue: plurx_core::store::CatalogueReader,
     applied: plurx_core::store::AppliedView,

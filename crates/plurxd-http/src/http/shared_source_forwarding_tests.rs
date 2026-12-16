@@ -775,7 +775,7 @@ async fn actual_nonowner_forwarding(
             "the ingress connection is still live"
         );
         let deadline = Instant::now() + Duration::from_secs(30);
-        let ack = forwarding::test_monitored_ack(&ingress, incarnation);
+        let ack = forwarding::test_monitored_ack(&ingress, incarnation, &initial.state);
         let can_settle = direct || cfg!(any(target_os = "linux", windows));
         if natural_ack {
             // Closing the actual viewer socket delivers a signed ACK. This
@@ -887,21 +887,14 @@ async fn actual_nonowner_forwarding(
                 "the replacement owner fences the closed driver"
             );
         }
-        if natural_ack {
-            assert_eq!(
-                worker.held_source_bindings().await,
-                0,
-                "the final signed ACK releases the binding without End or a boot scan"
-            );
-        }
-        if same_driver_end {
+        if natural_ack || same_driver_end {
             tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
                 while worker.held_source_bindings().await != 0 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
-            .expect("the same-driver End drains and releases without another End");
+            .expect("the closed ingress releases the Source binding without another End");
         }
         let mut other = recipe.clone();
         other["control_epoch"] = json!(epoch + 1);

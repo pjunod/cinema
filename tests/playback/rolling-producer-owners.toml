@@ -5245,8 +5245,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/cluster_features.rs" = 1
 "crates/plurxd-http/src/http/cluster_operations.rs" = 15
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 17
-"crates/plurxd-http/src/http/desktop_control.rs" = 7
-"crates/plurxd-http/src/http/desktop_control/tests.rs" = 7
+# Native SQLite adds one bounded inventory wait.
+"crates/plurxd-http/src/http/desktop_control.rs" = 8
+# Native SQLite adds three fixture timers.
+"crates/plurxd-http/src/http/desktop_control/tests.rs" = 10
 # The existing preparation budget bounds the local accepted-platform read.
 # The private Android runway poll and timeout share the existing prime deadline
 # and are dropped on the current preparation owner's cancellation.
@@ -5339,7 +5341,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 8
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 7
 "crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 66
-"crates/plurxd-http/src/http/shared_source_superseded.rs" = 1
+# The existing reconciler sleeps one second before retrying a failed native startup scan.
+"crates/plurxd-http/src/http/shared_source_superseded.rs" = 2
 "crates/plurxd-http/src/http/sharing.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 2
