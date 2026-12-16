@@ -464,17 +464,19 @@ async fn source_copy_preadmission_fixture_with_video(
         .expect("actual Source startup coordinator"));
     eprintln!("Source fixture: Source schema prepared");
     #[cfg(target_os = "linux")]
-    let fixed_runtime =
-        if fixed_case.is_some() || (12..=20).contains(&mode) || (80..=83).contains(&mode) {
-            Some(
-                crate::resource_runtime::open_before_cleanup(&mut selected, &config)
-                    .await
-                    .expect("real Source custody startup")
-                    .expect("Linux Source runtime"),
-            )
-        } else {
-            None
-        };
+    let fixed_runtime = if fixed_case.is_some()
+        || (12..=20).contains(&mode)
+        || (80..=83).contains(&mode)
+    {
+        Some(
+            crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
+                .await
+                .expect("real Source custody startup")
+                .expect("Linux Source runtime"),
+        )
+    } else {
+        None
+    };
     #[cfg(not(target_os = "linux"))]
     assert!(
         fixed_case.is_none(),
@@ -988,7 +990,7 @@ async fn source_copy_preadmission_fixture_with_video(
         panic!("intent")
     };
     let members = membership
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("actual observation")
         .expect("actual floor");
@@ -1283,7 +1285,7 @@ async fn source_copy_preadmission_fixture_with_video(
             panic!("second intent");
         };
         let fresh_members = membership
-            .observe_source_admission_members()
+            .observe_source_authority()
             .await
             .expect("actual second members")
             .expect("actual second floor");
@@ -1459,7 +1461,7 @@ async fn source_actual_copy_attachment(
     assert_eq!(info.media_origin_seconds, 0.0);
     assert_eq!(info.encoder, "vod");
     let members = membership
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("fresh first observation")
         .expect("current floor");
@@ -1537,7 +1539,7 @@ async fn source_actual_copy_attachment(
     .expect("actual registered init readiness");
     assert!(physical.matches(assignment));
     let members = membership
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("fresh publication observation")
         .expect("current publication floor");
@@ -1715,7 +1717,7 @@ async fn source_actual_actor(
     let members = state
         .cluster
         .test_membership()
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("actual members")
         .expect("actual floor");
@@ -2077,7 +2079,7 @@ async fn source_actual_actor(
         let fresh = state
             .cluster
             .test_membership()
-            .observe_source_admission_members()
+            .observe_source_authority()
             .await
             .expect("gap members")
             .expect("gap floor");
@@ -4350,7 +4352,7 @@ impl SourceFactoryIngressFixture {
         let members = state
             .cluster
             .test_membership()
-            .observe_source_admission_members()
+            .observe_source_authority()
             .await
             .expect("fresh registration members")
             .expect("fresh registration floor");
@@ -4385,7 +4387,7 @@ impl SourceFactoryIngressFixture {
             .state
             .cluster
             .test_membership()
-            .observe_source_admission_members()
+            .observe_source_authority()
             .await
             .expect("actual ingress members")
             .expect("actual ingress floor");
@@ -4519,7 +4521,7 @@ async fn source_two_owner_generation_fixture(
     let members = state
         .cluster
         .test_membership()
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("first members")
         .expect("first floor");
@@ -4555,7 +4557,7 @@ async fn source_two_owner_generation_fixture(
     let members = state
         .cluster
         .test_membership()
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("second members")
         .expect("second floor");
@@ -4719,7 +4721,7 @@ async fn source_actual_unknown_register_reconciliation(
     let members = state
         .cluster
         .test_membership()
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("current members")
         .expect("actual floor");

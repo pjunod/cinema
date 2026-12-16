@@ -172,8 +172,11 @@ const SQLITE_SOURCES: &[(&str, &str)] = &[
         "live_tv_resource.rs",
         include_str!("sqlite/live_tv_resource.rs"),
     ),
+    ("lifecycle.rs", include_str!("sqlite/lifecycle.rs")),
     ("media.rs", include_str!("sqlite/media.rs")),
     ("mod.rs", include_str!("sqlite/mod.rs")),
+    ("native_backup.rs", include_str!("sqlite/native_backup.rs")),
+    ("native_source.rs", include_str!("sqlite/native_source.rs")),
     ("offline.rs", include_str!("sqlite/offline.rs")),
     ("outbox.rs", include_str!("sqlite/outbox.rs")),
     (

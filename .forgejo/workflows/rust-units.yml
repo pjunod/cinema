@@ -194,10 +194,10 @@ jobs:
           path: target/rust-units
       - name: Check the selector's workspace graph against cargo metadata
         run: |
-          cargo metadata --locked --format-version 1 > target/rust-units/metadata.json
+          cargo metadata --locked --format-version 1 --features plurxd/cluster > target/rust-units/metadata.json
           python3 -m validation.rust_units check-graph --metadata target/rust-units/metadata.json
       # The whole unit workspace is built so feature unification is exactly
-      # `make unit`'s (plurx-core gets hiqlite-store from plurxd); the archive
+      # `make unit`'s (which selects plurxd/cluster); the archive
       # holds only the due crates' test binaries. On the compile pool unchanged
       # crates are fresh in the persistent target directory, so this costs what
       # changed; the archive VM starts empty and builds everything.
@@ -206,7 +206,7 @@ jobs:
           filter="$(python3 -m validation.rust_units archive-filter)"
           echo "archive filterset: $filter"
           started="$(date +%s)"
-          cargo nextest archive --locked --workspace --exclude plurx-cluster-check \
+          RUST_MIN_STACK=16777216 cargo nextest archive --locked --workspace --exclude plurx-cluster-check --features plurxd/cluster \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           ls -l target/rust-units/archive.tar.zst
           # Each build measures the rule that sized it (scripts/ci-cargo-jobs). The line is
@@ -786,6 +786,9 @@ jobs:
             # unfiltered run would run everything instead.
             echo "no failing test's binary exists at the merge-base" | tee "$output"
           else
+            if grep -q '^cluster =' crates/plurxd/Cargo.toml; then
+              args+=(--features plurxd/cluster)
+            fi
             set +e
             cargo nextest run --locked --workspace --exclude plurx-cluster-check \
               --config-file "$RUST_UNITS_TOOLS/nextest.toml" --profile ci --no-fail-fast \

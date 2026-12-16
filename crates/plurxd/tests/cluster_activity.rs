@@ -98,11 +98,22 @@ struct Daemon {
 
 impl Daemon {
     fn spawn(config: &Path, log: PathBuf, hostname: &str) -> Self {
+        Self::spawn_with(config, log, hostname, |_| {})
+    }
+
+    fn spawn_with(
+        config: &Path,
+        log: PathBuf,
+        hostname: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         let output = File::create(&log).expect("daemon log");
         let errors = output.try_clone().expect("clone daemon log");
-        let child = Command::new(env!("CARGO_BIN_EXE_plurxd"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_plurxd"));
+        configure(&mut command);
+        let child = command
             .args(["--config", config.to_str().expect("config path"), "run"])
-            // Keep captured daemon diagnostics readable in CI failure output.
+            // Keep process diagnostics readable when a test fails.
             .env("NO_COLOR", "1")
             .env("PLURX_TEST_SCHEDULER_TICK_MS", "250")
             // Both daemons share one machine, so without this they would share
@@ -294,6 +305,7 @@ async fn activity_proxy(
     }
 
     if mode == KEY_LOOKUP_BURST {
+        let started = Instant::now();
         let responses = futures_util::future::join_all((0..5).map(|index| {
             let state = state.clone();
             let headers = headers.clone();
@@ -309,6 +321,28 @@ async fn activity_proxy(
             }
         }))
         .await;
+        let refusal_classes = responses
+            .iter()
+            .map(|(status, headers, _)| {
+                let class = headers
+                    .get("x-plurx-peer-auth-refusal")
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|class| {
+                        matches!(
+                            *class,
+                            "invalid_proof"
+                                | "rate_limited"
+                                | "replay_capacity"
+                                | "authority_unavailable"
+                        )
+                    });
+                (*status, class)
+            })
+            .collect::<Vec<_>>();
+        eprintln!(
+            "node B cold-key fixture refusals after {:?}: {refusal_classes:?}",
+            started.elapsed()
+        );
         assert!(responses
             .iter()
             .all(|(status, _, _)| *status == StatusCode::UNAUTHORIZED));
@@ -521,11 +555,12 @@ async fn wait_ready(client: &reqwest::Client, daemon: &mut Daemon, port: u16) {
         daemon.assert_running("waiting for readiness");
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            // The startup listener reports this exact answer before the
-            // application router is installed. Busy CI runners can still be
-            // completing runtime probes after the ordinary harness deadline.
+            // A recent startup response allows the app time to acquire serving
+            // authority after the startup listener hands off to the router.
             if deadline == ordinary_deadline
-                && last_starting.is_some_and(|at| at.elapsed() <= probe_timeout)
+                && last_starting.is_some_and(|at| {
+                    ordinary_deadline.saturating_duration_since(at) <= Duration::from_secs(5)
+                })
             {
                 deadline = started + Duration::from_secs(120);
                 continue;
@@ -551,24 +586,20 @@ async fn wait_ready(client: &reqwest::Client, daemon: &mut Daemon, port: u16) {
                     return;
                 }
                 let body = body.trim();
-                last_starting = (status == StatusCode::SERVICE_UNAVAILABLE && body == "starting")
-                    .then(Instant::now);
+                if status == StatusCode::SERVICE_UNAVAILABLE && body == "starting" {
+                    last_starting = Some(Instant::now());
+                }
                 last = format!("{status} {body}");
             }
             Ok(Err(error)) => {
-                last_starting = None;
                 last = format!("readiness request failed: {error}");
             }
             Err(_) if remaining >= probe_timeout => {
-                last_starting = None;
                 last = "readiness request timed out".to_owned();
             }
             // The harness cut this probe short to meet its own deadline.
             // A fresh startup answer may still justify the one grace period.
             Err(_) => {}
-        }
-        if deadline != ordinary_deadline && last_starting.is_none() {
-            deadline = ordinary_deadline;
         }
         tokio::time::sleep(
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
@@ -646,12 +677,13 @@ async fn wait_for_remote_file(
     }
 }
 
-fn analysis_history_has_ready_index(history: &Value, file_id: &str) -> bool {
+fn analysis_history_has_ready_index(history: &Value, request_id: &str, file_id: &str) -> bool {
     history["rows"].as_array().is_some_and(|rows| {
         rows.iter().any(|row| {
-            row["file_id"] == file_id
+            row["request_id"] == request_id
+                && row["file_id"] == file_id
                 && row["component"] == "fragment_index"
-                && row["state"] == "ready"
+                && row["request_state"] == "ready"
         })
     })
 }
@@ -661,35 +693,41 @@ async fn wait_for_fragment_index(
     daemon: &mut Daemon,
     base: &str,
     token: &str,
+    item_id: i64,
     file_id: i64,
 ) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    let file_id = file_id.to_string();
+    let url = format!("{base}/api/v1/items/{item_id}");
     loop {
-        daemon.assert_running("waiting for the durable fragment index");
-        let response = client
-            .get(format!("{base}/api/v1/analysis/jobs"))
-            .bearer_auth(token)
-            .query(&[("q", file_id.as_str()), ("state", "published")])
-            .send()
-            .await;
-        let last = match response {
-            Ok(response) if response.status().is_success() => {
-                match response.json::<Value>().await {
-                    Ok(history) if analysis_history_has_ready_index(&history, &file_id) => return,
-                    Ok(history) => history["rows"].to_string(),
-                    Err(error) => error.to_string(),
-                }
-            }
-            Ok(response) => response.status().to_string(),
-            Err(error) => error.to_string(),
-        };
+        daemon.assert_running("waiting for the published fragment index");
+        let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
-            Instant::now() < deadline,
-            "fragment index for file {file_id} was not published: {last}\n{}",
+            !remaining.is_zero(),
+            "file {file_id} did not publish a fragment index on the serving node:\n{}",
             daemon.diagnostics()
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(response) = client
+            .get(&url)
+            .bearer_auth(token)
+            .timeout(remaining.min(Duration::from_secs(5)))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+        {
+            let item = response.json::<Value>().await.unwrap_or_default();
+            if item["files"].as_array().is_some_and(|files| {
+                files.iter().any(|file| {
+                    file["id"].as_i64() == Some(file_id)
+                        && file["vod_index_status"].as_str() == Some("indexed")
+                })
+            }) {
+                return;
+            }
+        }
+        tokio::time::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
     }
 }
 
@@ -810,13 +848,7 @@ async fn wait_for_file_id(
     }
 }
 
-/// Remove terminal control sequences before matching structured log fields.
-///
-/// CI deliberately exports `CARGO_TERM_COLOR=always`, and the daemon's tracing
-/// formatter can therefore put SGR escapes around both `built` and `=1` even
-/// though stdout is redirected to a file. The message itself remains plain,
-/// so only normalize candidate lines instead of copying the whole growing log
-/// on every poll.
+/// Remove terminal control sequences from process diagnostics.
 fn strip_ansi_csi(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut plain = Vec::with_capacity(bytes.len());
@@ -858,14 +890,25 @@ fn a_ready_local_index_survives_worker_cancellation() {
 
 #[test]
 fn fragment_index_readiness_requires_the_exact_published_file() {
-    let mut history = json!({"rows": [
-        {"file_id":"11", "component":"fragment_index", "state":"ready"},
-        {"file_id":"1", "component":"skip_markers", "state":"ready"},
-        {"file_id":"1", "component":"fragment_index", "state":"running"},
-    ]});
-    assert!(!analysis_history_has_ready_index(&history, "1"));
-    history["rows"][2]["state"] = json!("ready");
-    assert!(analysis_history_has_ready_index(&history, "1"));
+    let mut history = json!({"rows": [{
+        "request_id":"current", "file_id":"1", "component":"fragment_index",
+        "request_state":"ready", "state":"cancelled"
+    }]});
+    assert!(analysis_history_has_ready_index(&history, "current", "1"));
+    assert!(!analysis_history_has_ready_index(&history, "older", "1"));
+    assert!(!analysis_history_has_ready_index(&history, "current", "11"));
+    history["rows"][0]["component"] = json!("skip_markers");
+    assert!(!analysis_history_has_ready_index(&history, "current", "1"));
+    history["rows"][0]["component"] = json!("fragment_index");
+    history["rows"][0]["state"] = json!("ready");
+    history["rows"][0]["request_state"] = json!("running");
+    assert!(!analysis_history_has_ready_index(&history, "current", "1"));
+}
+
+#[test]
+fn stripping_terminal_color_preserves_diagnostic_fields() {
+    let line = "store operation \x1b[3mreads\x1b[0m\x1b[2m=\x1b[0m1";
+    assert_eq!(strip_ansi_csi(line), "store operation reads=1");
 }
 
 fn write_av_fixture(path: &Path) {
@@ -930,6 +973,41 @@ async fn activity_detail(client: &reqwest::Client, base: &str, token: &str) -> V
     response.json().await.expect("activity detail JSON")
 }
 
+fn peer_activity_temporarily_unavailable(detail: &Value, node_id: &str) -> bool {
+    let remote = detail["activity_nodes"]
+        .as_array()
+        .expect("activity nodes")
+        .iter()
+        .find(|node| node["node_id"] == node_id);
+    let unavailable = remote.is_none_or(|node| {
+        matches!(
+            node["status"].as_str(),
+            Some("unhealthy" | "unreachable" | "timed_out" | "local_unavailable")
+        )
+    });
+    unavailable
+        && !detail["deliveries"]
+            .as_array()
+            .expect("deliveries")
+            .iter()
+            .any(|delivery| delivery["node_id"] == node_id)
+}
+
+async fn set_analysis_paused(client: &reqwest::Client, base: &str, token: &str, paused: bool) {
+    let response = client
+        .post(format!("{base}/api/v1/cluster/jobs/pause"))
+        .bearer_auth(token)
+        .json(&json!({"group": "analysis", "paused": paused}))
+        .send()
+        .await
+        .expect("set background analysis pause");
+    assert!(
+        response.status().is_success(),
+        "setting analysis pause to {paused} failed: {}",
+        response.text().await.unwrap_or_default()
+    );
+}
+
 /// Node B's receiver-guard counters as a forged proxy mode's measured wave
 /// starts from them: `(wave start, auth refusals, key-lookup refusals)`.
 ///
@@ -988,8 +1066,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
     let fixture = media.join("Cluster Activity Proof.mp4");
-    // At 2 fps, four frames are a two-second GOP. The fixture can go
-    // through rolling copy if the other voter built the fragment index.
+    // At 2 fps, four frames give rolling copy a two-second GOP.
     write_av_fixture_sized(
         &fixture,
         30,
@@ -1119,6 +1196,10 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         })
         .expect("remote node id");
 
+    // The fixture needs media delivery, so keep background analysis from
+    // taking admission capacity for the newly scanned file.
+    set_analysis_paused(&client, &a_base, &token, true).await;
+
     let library = client
         .post(format!("{a_base}/api/v1/libraries"))
         .bearer_auth(&token)
@@ -1165,10 +1246,6 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let file_id = wait_for_file_id(&client, &mut node_a, &a_base, &token, item_id).await;
     let b_base = format!("http://127.0.0.1:{b_http_port}");
 
-    // Roster membership means the join was accepted; it does not mean the new
-    // voter has already applied the schema and file rows needed by its
-    // VOD indexer. Observe the replicated file before polling the durable
-    // analysis history.
     wait_for_remote_file(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
 
     // VOD deliberately refuses to start until this prerequisite is durable,
@@ -1180,17 +1257,42 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     // (rolling copy planning, which a host without a statically linked
     // FFprobe refuses with a 500). Complete the exact index on the voter that
     // serves the playback, as the create-path proof does.
+    wait_ready(&client, &mut node_b, b_http_port).await;
+    // The admin request is normal-priority analysis and cannot run while its
+    // group is paused. Restore the pause before starting either delivery.
+    set_analysis_paused(&client, &a_base, &token, false).await;
     prepare_fragment_index_on_voter(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
+    set_analysis_paused(&client, &a_base, &token, true).await;
 
-    // The joined voter has proved its replicated file row and index, but its
-    // short-lived serving fence may still be refreshing after quorum startup.
-    // That explicit refusal is correct product behavior, so wait for the
-    // prerequisite instead of making scheduler timing decide this transport
-    // test. Any other response still fails immediately.
+    // Complete the short direct read before a rolling HLS start can reserve
+    // the bounded media capacity. Activity keeps the real direct delivery
+    // visible while the following HLS session is active.
+    let direct = client
+        .get(format!("{b_base}/api/v1/files/{file_id}/direct"))
+        .bearer_auth(&token)
+        .header("range", "bytes=0-3")
+        .send()
+        .await
+        .expect("start node B direct play");
+    let direct_status = direct.status();
+    if direct_status != StatusCode::PARTIAL_CONTENT {
+        let body = direct.text().await.unwrap_or_default();
+        panic!(
+            "node B direct range failed: {direct_status}: {body}\nnode B log:\n{}",
+            node_b.diagnostics()
+        );
+    }
+    assert_eq!(direct.bytes().await.expect("node B direct bytes").len(), 4);
+
+    // The joined voter refreshes its serving fence after quorum startup.
+    // On a capped worker HLS create can also encounter temporary CPU pressure.
+    // Follow the server's Retry-After for its typed pending reply within the
+    // same deadline used for the serving fence.
     let hls_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let hls = client
             .post(format!("{b_base}/api/v1/files/{file_id}/hls/sessions"))
+            .timeout(hls_deadline.saturating_duration_since(Instant::now()))
             .bearer_auth(&token)
             .json(&json!({"playback_id":"cluster-activity-proof","copy":true}))
             .send()
@@ -1199,6 +1301,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
                 node_b.create_request_failed("start node B HLS session", error)
             });
         let hls_status = hls.status();
+        let retry_after = positive_retry_after(hls.headers());
         let hls_body = hls
             .text()
             .await
@@ -1206,37 +1309,26 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         if hls_status.is_success() {
             break;
         }
-        let waiting_for_authority = hls_status == StatusCode::SERVICE_UNAVAILABLE
-            && hls_body.contains("local media worker has no serving authority");
-        assert!(
-            waiting_for_authority && Instant::now() < hls_deadline,
-            "HLS start failed: {hls_status}: {hls_body}\nnode A log:\n{}\nnode B log:\n{}",
-            node_a.diagnostics(),
-            node_b.diagnostics(),
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    let direct = client
-        .get(format!(
-            "{b_base}/api/v1/files/{file_id}/direct?token={token}"
-        ))
-        .header("range", "bytes=0-3")
-        .send()
-        .await
-        .expect("start node B direct play");
-    let direct_status = direct.status();
-    if direct_status != StatusCode::PARTIAL_CONTENT {
-        let direct_body = direct
-            .text()
-            .await
-            .unwrap_or_else(|error| format!("<cannot read response body: {error}>"));
-        panic!(
-            "direct play on node B failed: {direct_status}: {direct_body}\nnode A log:\n{}\n\
-             node B log:\n{}",
-            node_a.diagnostics(),
-            node_b.diagnostics(),
-        );
+        let retry_delay = if hls_status != StatusCode::SERVICE_UNAVAILABLE {
+            None
+        } else if hls_body.contains("local media worker has no serving authority") {
+            Some(Duration::from_millis(100))
+        } else if serde_json::from_str::<Value>(&hls_body)
+            .is_ok_and(|body| body["code"] == "transcode_capacity_pending")
+        {
+            retry_after
+        } else {
+            None
+        };
+        let remaining = hls_deadline.saturating_duration_since(Instant::now());
+        let Some(delay) = retry_delay.filter(|delay| *delay < remaining) else {
+            panic!(
+                "HLS start failed: {hls_status}: {hls_body}\nnode A log:\n{}\nnode B log:\n{}",
+                node_a.diagnostics(),
+                node_b.diagnostics(),
+            );
+        };
+        tokio::time::sleep(delay).await;
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1351,10 +1443,9 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .to_owned();
     // Admin and household reads share one peer wave. The roster projection is
     // still made per caller, so sharing peer data cannot leak machine names.
-    // A healthy two-voter cluster can still miss one exact two-second peer
-    // deadline when a shared CI host is saturated. Retry the whole expired
-    // cache wave, never an individual response: every attempt must still make
-    // exactly one physical request and preserve the per-caller privacy gate.
+    // A saturated CI host can miss the peer deadline before the proxy sees
+    // a request. Retry an unavailable wave as a unit and require both
+    // callers to share exactly one physical request on the successful wave.
     let privacy_deadline = Instant::now() + Duration::from_secs(12);
     let (admin_view, household_view) = loop {
         let before_privacy_wave = proxy.expired_wave().await;
@@ -1362,11 +1453,30 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             activity_detail(&client, &a_base, &token),
             activity_detail(&client, &a_base, &household),
         );
-        assert_eq!(
-            proxy.request_count() - before_privacy_wave,
-            1,
-            "admin and household readers did not share one physical peer wave"
+        let requests = proxy.request_count() - before_privacy_wave;
+        assert!(
+            requests <= 1,
+            "admin and household readers generated duplicate peer requests: {requests}"
         );
+        if requests == 0 {
+            // No new physical request: a reader either joined a peer wave that
+            // was already in flight or still cached, which answered, or the
+            // peer deadline expired before the proxy saw a request. Each
+            // caller must report one of those truthfully. The loop retries
+            // until one wave makes exactly one request.
+            let truthful = |detail: &Value| {
+                let answered = detail["activity_nodes"]
+                    .as_array()
+                    .expect("activity nodes")
+                    .iter()
+                    .any(|node| node["node_id"] == remote_node && node["status"] == "answered");
+                answered || peer_activity_temporarily_unavailable(detail, &remote_node)
+            };
+            assert!(
+                truthful(&admin_view) && truthful(&household_view),
+                "zero peer requests produced a non-truthful peer result:\nadmin: {admin_view}\nhousehold: {household_view}"
+            );
+        }
         assert!(
             admin_view.get("node_hostnames").is_some(),
             "a clustered admin read always carries its per-request hostname projection"
@@ -1385,7 +1495,8 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
                 .iter()
                 .any(|delivery| delivery["node_id"] == remote_node)
         };
-        if has_remote_delivery(&admin_view) && has_remote_delivery(&household_view) {
+        if requests == 1 && has_remote_delivery(&admin_view) && has_remote_delivery(&household_view)
+        {
             break (admin_view, household_view);
         }
         assert!(
@@ -1451,25 +1562,9 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             node_a.diagnostics(),
             node_b.diagnostics(),
         );
-        let temporarily_unavailable = burst.iter().all(|detail| {
-            let remote = detail["activity_nodes"]
-                .as_array()
-                .expect("activity nodes")
-                .iter()
-                .find(|node| node["node_id"] == remote_node);
-            let unavailable = remote.is_none_or(|node| {
-                matches!(
-                    node["status"].as_str(),
-                    Some("unhealthy" | "unreachable" | "timed_out" | "local_unavailable")
-                )
-            });
-            unavailable
-                && !detail["deliveries"]
-                    .as_array()
-                    .expect("deliveries")
-                    .iter()
-                    .any(|delivery| delivery["node_id"] == remote_node)
-        });
+        let temporarily_unavailable = burst
+            .iter()
+            .all(|detail| peer_activity_temporarily_unavailable(detail, &remote_node));
         assert!(
             temporarily_unavailable,
             "a zero-request burst reported a non-transient peer result: {peer_views:?}\n\
@@ -1554,17 +1649,6 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .json::<Value>()
         .await
         .expect("Activity summary JSON");
-    assert!(
-        summary
-            .as_array()
-            .expect("Activity summary array")
-            .iter()
-            .any(|row| row["kind"] == "stream" && row["label"] == "2 active streams"),
-        "summary lost node B's two remote-only streams: {summary}\n\
-         node A log:\n{}\nnode B log:\n{}",
-        node_a.diagnostics(),
-        node_b.diagnostics(),
-    );
     assert_eq!(
         proxy.request_count() - before_views,
         1,
@@ -1592,6 +1676,32 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             .any(|delivery| delivery["node_id"] == remote_node),
         "detail lost node B's remote-only streams on the summary-led wave: {detail}\n\
          node A log:\n{}\nnode B log:\n{}",
+        node_a.diagnostics(),
+        node_b.diagnostics(),
+    );
+    // Both views share that one wave, so the summary must count exactly the
+    // remote deliveries the detail lists. The two-stream population itself was
+    // proven above; the test keeps neither delivery fresh past that proof, so
+    // the live count here is whatever node B still serves, not a constant.
+    let remote_rows = detail["deliveries"]
+        .as_array()
+        .expect("deliveries")
+        .iter()
+        .filter(|delivery| delivery["node_id"] == remote_node)
+        .count();
+    let expected_label = if remote_rows == 1 {
+        "1 active stream".to_owned()
+    } else {
+        format!("{remote_rows} active streams")
+    };
+    assert!(
+        summary
+            .as_array()
+            .expect("Activity summary array")
+            .iter()
+            .any(|row| row["kind"] == "stream" && row["label"] == expected_label.as_str()),
+        "summary disagreed with the shared wave's {remote_rows} remote deliveries: \
+         {summary}\ndetail: {detail}\nnode A log:\n{}\nnode B log:\n{}",
         node_a.diagnostics(),
         node_b.diagnostics(),
     );
@@ -1666,7 +1776,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     assert_eq!(
         proxy.request_count(),
         key_wave + 1,
-        "the forged cold-key read was not one fresh peer wave"
+        "the forged cold-key read was not one fresh peer wave: {key_refused}"
     );
     assert!(key_refused["activity_nodes"]
         .as_array()
@@ -1682,14 +1792,15 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .await,
         auth_before
     );
+    let key_after = metric_value(
+        &client,
+        &b_base,
+        "plurx_cluster_activity_key_lookup_refusals_total",
+    )
+    .await;
     assert!(
-        metric_value(
-            &client,
-            &b_base,
-            "plurx_cluster_activity_key_lookup_refusals_total",
-        )
-        .await
-            > key_before
+        key_after > key_before,
+        "node B key-lookup refusals: before {key_before}, after {key_after}"
     );
 
     proxy.set(HTTP_ERROR);
@@ -2866,38 +2977,91 @@ fn rolling_measurement_requires_a_confirmed_generation_change() {
     }
 }
 
-/// Post one create to `base` and return the budget line of the create that
-/// succeeded. The fixture can see the joined voter's serving fence still
-/// refreshing, which answers 503 and is retried; every attempt logs its own
-/// line, so the successful create's line is the last new one.
+fn positive_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+}
+
+enum MeasuredCreate<'a> {
+    Fixed(i64, Value),
+    Rolling(std::slice::Iter<'a, (i64, i64)>),
+}
+
+/// Return the budget line for the create that succeeds. Wait for a renewed
+/// serving fence or the server's capacity retry interval within one deadline.
 async fn create_and_measure(
     client: &reqwest::Client,
     daemon: &mut Daemon,
     base: &str,
     token: &str,
-    file_id: i64,
-    body: Value,
+    mut target: MeasuredCreate<'_>,
 ) -> Result<(Value, CreateBudgetLine), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let (response, before) = loop {
+    let (response, before, body) = loop {
         daemon.assert_running("creating a measured session");
+        let (file_id, body) = match &mut target {
+            MeasuredCreate::Fixed(file_id, body) => (*file_id, body.clone()),
+            MeasuredCreate::Rolling(fixtures) => {
+                let (item_id, file_id) = *fixtures
+                    .next()
+                    .expect("measured rolling create exhausted its fresh fixtures");
+                let item = client
+                    .get(format!("{base}/api/v1/items/{item_id}"))
+                    .timeout(deadline.saturating_duration_since(Instant::now()))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .expect("read the rolling fixture")
+                    .error_for_status()
+                    .expect("the rolling fixture exists")
+                    .json::<Value>()
+                    .await
+                    .expect("rolling fixture JSON");
+                assert!(
+                    item["files"]
+                        .as_array()
+                        .is_some_and(|files| files
+                            .iter()
+                            .any(|file| file["id"].as_i64() == Some(file_id)
+                                && file["vod_index_status"] == "pending")),
+                    "rolling fixture {file_id} did not have a pending index: {item}"
+                );
+                (
+                    file_id,
+                    json!({"playback_id": format!("create-path-rolling-{file_id}"), "copy": true}),
+                )
+            }
+        };
+        // Refused creates also log Store operations. Count only the line
+        // emitted after the cursor for the request that succeeds.
         let prior = daemon.diagnostics();
+        let before = create_budget_lines(&prior).len();
         let response = client
             .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
+            .timeout(deadline.saturating_duration_since(Instant::now()))
             .bearer_auth(token)
             .json(&body)
             .send()
             .await
             .unwrap_or_else(|error| daemon.create_request_failed("measured create request", error));
         let status = response.status();
+        let retry_after = positive_retry_after(response.headers());
         let text = response.text().await.unwrap_or_default();
         if status.is_success() {
             break (
                 serde_json::from_str::<Value>(&text).expect("create response JSON"),
-                create_budget_lines(&prior).len(),
+                before,
+                body,
             );
         }
-        if body["playback_id"] == "create-path-rolling" {
+        if body["playback_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("create-path-rolling"))
+        {
             let log = daemon.diagnostics();
             if let Some(recent) = log.strip_prefix(&prior) {
                 if rolling_measurement_interrupted(status, &text, recent) {
@@ -2905,14 +3069,26 @@ async fn create_and_measure(
                 }
             }
         }
-        let retryable = status == StatusCode::SERVICE_UNAVAILABLE
-            && text.contains("local media worker has no serving authority");
-        assert!(
-            retryable && Instant::now() < deadline,
-            "measured create {body} failed: {status}: {text}\nlog:\n{}",
-            daemon.diagnostics()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let delay = if status == StatusCode::SERVICE_UNAVAILABLE {
+            serde_json::from_str::<Value>(&text).ok().and_then(|error| {
+                match error["code"].as_str() {
+                    Some("media_owner_transition") => Some(Duration::from_millis(100)),
+                    Some("transcode_capacity_pending") => retry_after,
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(delay) = delay.filter(|delay| *delay < remaining) else {
+            panic!(
+                "measured create {body} failed: {status}: {text}\nlog:\n{}",
+                daemon.diagnostics()
+            );
+        };
+        eprintln!("retrying measured create {body} after {status}: {text}");
+        tokio::time::sleep(delay).await;
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -3196,17 +3372,89 @@ async fn measure_create_shapes() -> Result<(), String> {
         indexed_file,
     )
     .await;
-    // A cluster publication can belong to the other voter. Complete the
-    // exact index on the voter that will serve the measured playback.
-    prepare_fragment_index_on_voter(
-        &client,
-        &mut node_b,
-        &b_base,
-        &token,
-        indexed_item,
-        indexed_file,
-    )
-    .await;
+    // The item badge can see an attested cluster artifact before it is
+    // available on the follower. Request analysis there and wait for its
+    // local result before measuring the first playback create.
+    let analysis = client
+        .post(format!("{b_base}/api/v1/files/{indexed_file}/analysis"))
+        .bearer_auth(&token)
+        .json(&json!({"components": ["fragment_index"]}))
+        .send()
+        .await
+        .expect("request the indexed fixture on the follower");
+    assert_eq!(analysis.status(), StatusCode::ACCEPTED);
+    let analysis = analysis
+        .json::<Value>()
+        .await
+        .expect("analysis request JSON");
+    let request_id = analysis["request_id"]
+        .as_str()
+        .expect("analysis request ID");
+    let analysis_url = format!("{b_base}/api/v1/analysis/jobs/{request_id}");
+    let item_url = format!("{b_base}/api/v1/items/{indexed_item}");
+    let history_url = format!("{b_base}/api/v1/analysis/jobs");
+    let indexed_file_id = indexed_file.to_string();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        node_b.assert_running("waiting for the follower's local fragment index");
+        let job = client
+            .get(&analysis_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("read the indexed fixture's analysis job")
+            .error_for_status()
+            .expect("the indexed fixture's analysis job exists")
+            .json::<Value>()
+            .await
+            .expect("analysis job JSON");
+        if requested_index_is_local(&job, indexed_file) {
+            let item = client
+                .get(&item_url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("read the indexed item on the follower")
+                .error_for_status()
+                .expect("indexed item status")
+                .json::<Value>()
+                .await
+                .expect("indexed item JSON");
+            let indexed = item["files"].as_array().is_some_and(|files| {
+                files.iter().any(|file| {
+                    file["id"].as_i64() == Some(indexed_file)
+                        && file["vod_index_status"] == "indexed"
+                })
+            });
+            // History's state filter follows the worker too. Search the
+            // durable request row and verify its own publication below.
+            let history = client
+                .get(&history_url)
+                .bearer_auth(&token)
+                .query(&[("q", request_id)])
+                .send()
+                .await
+                .expect("read the follower's durable analysis history")
+                .error_for_status()
+                .expect("analysis history status")
+                .json::<Value>()
+                .await
+                .expect("analysis history JSON");
+            if indexed && analysis_history_has_ready_index(&history, request_id, &indexed_file_id) {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline
+                && !matches!(
+                    job["request_state"].as_str(),
+                    Some("failed" | "cancelled" | "stale")
+                ),
+            "the follower did not receive the indexed fixture: {job}\n{}",
+            node_b.diagnostics(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     // The index-miss shape needs a title with no index when it is created.
     // Activity's pause of the analysis group is the one stop: with it stored,
@@ -3224,27 +3472,40 @@ async fn measure_create_shapes() -> Result<(), String> {
         "pausing indexing failed: {}",
         paused.text().await.unwrap_or_default()
     );
-    // A different length, so the two fixtures are different content. The
-    // encode fixture is tall enough for the transcode ladder's lowest rung
-    // (a 64-line source cannot be an encoded session); encoded VOD needs no
-    // fragment index, so it is added with the paused pass too.
-    write_av_fixture_secs(&media.join("Create Path Unindexed.mp4"), 24);
+    // A refused rolling create can start foreground indexing. Use a
+    // different file and playback ID on each retry so it still measures a
+    // viewer's first request on an index miss. Vary the duration to give
+    // each fixture distinct content from the indexed file and its peers.
+    let rolling_titles: Vec<_> = (24..30)
+        .map(|seconds| {
+            let title = format!("Create Path Unindexed {seconds}");
+            write_av_fixture_secs(&media.join(format!("{title}.mp4")), seconds);
+            title
+        })
+        .collect();
+    // The 64-line copy fixtures cannot be encoded sessions. The encode
+    // fixture fits the lowest transcode rung and needs no fragment index.
     write_av_fixture_sized(
         &media.join("Create Path Encode.mp4"),
         20,
         "426x240",
         &["libx264", "-preset", "ultrafast"],
     );
-    let (unindexed_item, unindexed_file) = wait_for_library_file(
-        &client,
-        &mut node_a,
-        &a_base,
-        &token,
-        library_id,
-        "Create Path Unindexed",
-        true,
-    )
-    .await;
+    let mut rolling_fixtures = Vec::with_capacity(rolling_titles.len());
+    for title in &rolling_titles {
+        let (item, file) = wait_for_library_file(
+            &client,
+            &mut node_a,
+            &a_base,
+            &token,
+            library_id,
+            title,
+            true,
+        )
+        .await;
+        wait_for_remote_file(&client, &mut node_b, &b_base, &token, item, file).await;
+        rolling_fixtures.push((item, file));
+    }
     let (encode_item, encode_file) = wait_for_library_file(
         &client,
         &mut node_a,
@@ -3264,15 +3525,6 @@ async fn measure_create_shapes() -> Result<(), String> {
         encode_file,
     )
     .await;
-    wait_for_remote_file(
-        &client,
-        &mut node_b,
-        &b_base,
-        &token,
-        unindexed_item,
-        unindexed_file,
-    )
-    .await;
 
     // Each create goes to node B, a follower: its Authority reads travel to
     // the leader, as on every non-leader fleet node.
@@ -3282,8 +3534,10 @@ async fn measure_create_shapes() -> Result<(), String> {
         &mut node_b,
         &b_base,
         &token,
-        indexed_file,
-        json!({"playback_id":"create-path-first","copy":true}),
+        MeasuredCreate::Fixed(
+            indexed_file,
+            json!({"playback_id":"create-path-first","copy":true}),
+        ),
     )
     .await?;
     assert_eq!(
@@ -3298,8 +3552,10 @@ async fn measure_create_shapes() -> Result<(), String> {
         &mut node_b,
         &b_base,
         &token,
-        indexed_file,
-        json!({"playback_id":"create-path-first","copy":true,"start":10.0}),
+        MeasuredCreate::Fixed(
+            indexed_file,
+            json!({"playback_id":"create-path-first","copy":true,"start":10.0}),
+        ),
     )
     .await?;
     assert_ne!(
@@ -3313,8 +3569,7 @@ async fn measure_create_shapes() -> Result<(), String> {
         &mut node_b,
         &b_base,
         &token,
-        encode_file,
-        json!({"playback_id":"create-path-encode"}),
+        MeasuredCreate::Fixed(encode_file, json!({"playback_id":"create-path-encode"})),
     )
     .await?;
     assert_eq!(
@@ -3332,8 +3587,7 @@ async fn measure_create_shapes() -> Result<(), String> {
         &mut node_b,
         &b_base,
         &token,
-        unindexed_file,
-        json!({"playback_id":"create-path-rolling","copy":true}),
+        MeasuredCreate::Rolling(rolling_fixtures.iter()),
     )
     .await?;
     assert_ne!(
@@ -3358,31 +3612,33 @@ async fn measure_create_shapes() -> Result<(), String> {
         &mut node_b,
         &b_base,
         &token,
-        encode_file,
-        json!({
-            "playback_id":"create-path-caps-intent",
-            "caps":{
-                "v":2,
-                "video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],
-                "audio":["aac"],
-                "containers":["mp4"],
-                "transports":["hls"]
-            },
-            "intent":{
-                "lifetime_id":"create-path-lifetime",
-                "recipe_revision":1,
-                "destination_revision":1,
-                "transport_revision":1,
-                "selection":{
-                    "quality":{"mode":"auto"},
-                    "codec":"auto",
-                    "dynamic_range":"auto",
-                    "audio_track":null,
-                    "audio_offset_ms":0,
-                    "subtitles":{"mode":"off"}
+        MeasuredCreate::Fixed(
+            encode_file,
+            json!({
+                "playback_id":"create-path-caps-intent",
+                "caps":{
+                    "v":2,
+                    "video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],
+                    "audio":["aac"],
+                    "containers":["mp4"],
+                    "transports":["hls"]
+                },
+                "intent":{
+                    "lifetime_id":"create-path-lifetime",
+                    "recipe_revision":1,
+                    "destination_revision":1,
+                    "transport_revision":1,
+                    "selection":{
+                        "quality":{"mode":"auto"},
+                        "codec":"auto",
+                        "dynamic_range":"auto",
+                        "audio_track":null,
+                        "audio_offset_ms":0,
+                        "subtitles":{"mode":"off"}
+                    }
                 }
-            }
-        }),
+            }),
+        ),
     )
     .await?;
     assert_eq!(
@@ -3740,12 +3996,11 @@ async fn measure_create_shapes() -> Result<(), String> {
     Ok(())
 }
 
-/// A single voter with media placement enabled publishes its local route and
-/// serves a listed segment. Qualified native workers must adopt the original
-/// attempt. Other platforms and the root-owned x86 GNU Linux runner must
-/// publish the ordinary route because that native planner cannot start there.
+/// A voter with cross-node placement enabled publishes a route that serves a
+/// real segment. Linux x86-64 GNU requires delegated whole-planner authority
+/// for adaptive Adopt, so this undelegated fixture exercises local fallback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
+async fn single_voter_create_publishes_its_local_route() {
     let Ok(ffmpeg) = std::env::var("PLURX_FFMPEG") else {
         eprintln!("SKIP: PLURX_FFMPEG is unset; the adaptive worker needs a real encoder");
         return;
@@ -3825,7 +4080,25 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     http.release();
     raft.release();
     api.release();
-    let mut node = Daemon::spawn(&config, root.path().join("node-a.log"), "plurx-node-a");
+    let needs_whole_planner = cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    ));
+    let mut node = Daemon::spawn_with(
+        &config,
+        root.path().join("node-a.log"),
+        "plurx-node-a",
+        |command| {
+            if needs_whole_planner {
+                // Use a private path outside cgroupfs so startup cannot
+                // discover delegation from the runner's own cgroup.
+                command
+                    .env("PLURX_NATIVE_CGROUP_ROOT", root.path())
+                    .env_remove("PLURX_NATIVE_CGROUP_LEAF_LIMITS");
+            }
+        },
+    );
     wait_ready(&client, &mut node, port).await;
     let base = format!("http://127.0.0.1:{port}");
     let setup = client
@@ -3858,7 +4131,7 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     let library_id = library.json::<Value>().await.expect("library JSON")["id"]
         .as_i64()
         .expect("library id");
-    let (_, file_id) = wait_for_library_file(
+    let (item_id, file_id) = wait_for_library_file(
         &client,
         &mut node,
         &base,
@@ -3869,11 +4142,12 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     )
     .await;
     // VOD refuses to start until the fixture's fragment index is durable.
-    wait_for_fragment_index(&client, &mut node, &base, &token, file_id).await;
+    wait_for_fragment_index(&client, &mut node, &base, &token, item_id, file_id).await;
 
-    // Wait for a usable local software offer for the rendition height.
-    // With no media peer probing the library roots, the playback decision
-    // supplies the source presence check before each offer.
+    // Verify worker eligibility for the rendition height. Linux needs a
+    // software offer for the adaptive path. Other platforms can offer a local
+    // hardware encoder. The playback decision supplies the source presence
+    // check that would otherwise come from a media peer.
     let node_id = client
         .get(format!("{base}/api/v1/cluster/media"))
         .bearer_auth(&token)
@@ -3889,7 +4163,7 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     let height = 240;
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        node.assert_running("waiting for the local software offer");
+        node.assert_running("waiting for the local adaptive quote");
         let decision = client
             .get(format!("{base}/api/v1/files/{file_id}/decision"))
             .bearer_auth(&token)
@@ -3915,7 +4189,7 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
             offers.iter().any(|offer| {
                 offer["node_id"] == node_id.as_str()
                     && offer["eligible"] == true
-                    && offer["encoder"] == "software"
+                    && (!cfg!(target_os = "linux") || offer["encoder"] == "software")
             })
         });
         if eligible {
@@ -3923,19 +4197,11 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         }
         assert!(
             Instant::now() < deadline,
-            "the voter never offered itself as a software worker: {offers}"
+            "the voter never offered itself as an eligible playback worker: {offers}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
-    // Adaptive preparation is Linux-only. The daemon inherits this test's
-    // effective UID, and the x86 GNU planner also refuses UID 0 at startup.
-    let ordinary = !cfg!(target_os = "linux")
-        || (cfg!(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            target_env = "gnu"
-        )) && unsafe { libc::geteuid() == 0 });
     let playback_id = "adaptive-single-voter";
     let response = client
         .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
@@ -3952,6 +4218,7 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         "adaptive create refused: {body}\nlog:\n{}",
         node.diagnostics()
     );
+    let uses_local_worker = needs_whole_planner || !cfg!(target_os = "linux");
     let started: Value = serde_json::from_str(&body).expect("start JSON");
     let session_id = started["session_id"].as_str().expect("session ID");
     let (has_attempt, adopted): (bool, bool) = {
@@ -3984,7 +4251,7 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     };
     assert_eq!(
         (has_attempt, adopted),
-        (!ordinary, !ordinary),
+        (!uses_local_worker, !uses_local_worker),
         "incorrect route for the worker's native startup prerequisites"
     );
     let playlist = started["playlist_url"].as_str().expect("playlist URL");

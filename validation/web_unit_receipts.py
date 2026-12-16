@@ -46,6 +46,7 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # library-channel-stage-browser-check target.
 # PR #2318 adds the Marquee registry and contrast Node tests to
 # web-unit-check and the Marquee browser journey to the browser recipe.
+# The standalone storage and Store query changes add Rust checks.
 # The Store query-efficiency change adds only a cluster-wal-check run.
 # plurx#1988 renames the docker-up image helper to scripts/shared-image and
 # rewords its comment; no web command changes.
@@ -57,12 +58,14 @@ CURRENT_JOB_SHA256 = '38a5236165d813454af3c297974145b18bf39a44a801308919c85a9a9b
 # cluster-wal-check at `-p plurxd-cluster --lib`; no web command changes.
 # HTTP extraction changes only the package for 64 cluster-wal-check tests.
 # Only build stamp comments changed in the Makefile.
+# The SQLite promotion adds `--features cluster` to the daemon unit recipes;
+# no web command changes.
 # Playback info adds its page-model Node test to web-unit-check and the
 # separate playback-info-browser-check target, whose fixture lives in a
 # private mktemp directory.
 # Playback info also runs android-test's Kotlin compiler out of process (one
 # GRADLE_OPTS line); no web command changes.
-MAKEFILE_SHA256 = '30f710a7a65a328768103cb5b5f1f0d5b1fd5b06bc8d1b45043f4ecfe252a5ce'
+MAKEFILE_SHA256 = 'f351dc4f876092aced271ed663b01ea1f19f65e48fd34be789db3de0be6bd563'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

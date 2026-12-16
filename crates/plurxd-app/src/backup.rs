@@ -1,18 +1,25 @@
-//! Portable cluster backup ownership and scheduling.
+//! Portable backup ownership and scheduling.
 
+#[cfg(any(feature = "cluster", test))]
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "cluster")]
 use plurx_core::cluster::migration::ClusterBackupManifest;
 use plurx_core::error::StoreError;
-use plurx_core::store::{keys, Store};
+use plurx_core::storage::{
+    backup::{NativeBackupManifest, NATIVE_BACKUP_PREFIX},
+    LocalIdentity,
+};
+use plurx_core::store::{keys, SqliteStore, Store};
 
 use crate::job_manager::JobManager;
 
 const BACKUP_RESOURCE: &str = "backup:cluster";
+#[cfg(feature = "cluster")]
 const POINTER_MAX_BYTES: u64 = 128;
 
 #[derive(Default)]
@@ -51,14 +58,62 @@ impl BackupMetrics {
     }
 }
 
+pub enum BackupSource {
+    #[cfg(feature = "cluster")]
+    Replicated(plurxd_cluster::cluster::BackupSource),
+    Native {
+        sqlite: Arc<SqliteStore>,
+        identity: LocalIdentity,
+    },
+}
+
+impl BackupSource {
+    pub fn applied_changes(&self) -> Option<crate::cluster::AppliedChanges> {
+        match self {
+            #[cfg(feature = "cluster")]
+            Self::Replicated(source) => source.applied_changes(),
+            Self::Native { .. } => None,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum BackupManifest {
+    #[cfg(feature = "cluster")]
+    Replicated(ClusterBackupManifest),
+    Native(NativeBackupManifest),
+}
+
+impl BackupManifest {
+    fn image_bytes(&self) -> u64 {
+        match self {
+            #[cfg(feature = "cluster")]
+            Self::Replicated(manifest) => manifest.image_bytes,
+            Self::Native(manifest) => manifest.image_bytes,
+        }
+    }
+
+    fn prefix(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "cluster")]
+            Self::Replicated(_) => "plurx-backup-",
+            Self::Native(_) => NATIVE_BACKUP_PREFIX,
+        }
+    }
+}
+
 pub struct BackupManager {
     store: Arc<dyn Store>,
     jobs: Arc<JobManager>,
-    source: Option<plurxd_cluster::cluster::BackupSource>,
+    source: Option<BackupSource>,
+    #[cfg(feature = "cluster")]
     data_dir: PathBuf,
     credential_key_path: PathBuf,
+    #[cfg(feature = "cluster")]
     node_id: String,
     credential_key_id: String,
+    #[cfg(feature = "cluster")]
     snapshot_timeout: Duration,
     metrics: Arc<BackupMetrics>,
     last_schedule_day: AtomicI64,
@@ -69,21 +124,26 @@ impl BackupManager {
     pub fn new(
         store: Arc<dyn Store>,
         jobs: Arc<JobManager>,
-        source: Option<plurxd_cluster::cluster::BackupSource>,
+        source: Option<BackupSource>,
         data_dir: PathBuf,
         credential_key_path: PathBuf,
         node_id: String,
         credential_key_id: String,
         snapshot_timeout: Duration,
     ) -> Arc<Self> {
+        #[cfg(not(feature = "cluster"))]
+        let _ = (data_dir, node_id, snapshot_timeout);
         Arc::new(Self {
             store,
             jobs,
             source,
+            #[cfg(feature = "cluster")]
             data_dir,
             credential_key_path,
+            #[cfg(feature = "cluster")]
             node_id,
             credential_key_id,
+            #[cfg(feature = "cluster")]
             snapshot_timeout,
             metrics: Arc::new(BackupMetrics::default()),
             last_schedule_day: AtomicI64::new(-1),
@@ -97,7 +157,7 @@ impl BackupManager {
     pub async fn build(
         &self,
         destination_override: Option<&Path>,
-    ) -> Result<Option<(PathBuf, ClusterBackupManifest)>, StoreError> {
+    ) -> Result<Option<(PathBuf, BackupManifest)>, StoreError> {
         let destination = match destination_override {
             Some(path) => path.to_path_buf(),
             None => self
@@ -123,7 +183,23 @@ impl BackupManager {
             self.metrics.skipped.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
-        let result = self.build_under_lease(source, &destination).await;
+        let result = match source {
+            #[cfg(feature = "cluster")]
+            BackupSource::Replicated(source) => self
+                .build_under_lease(source, &destination)
+                .await
+                .map(|(path, manifest)| (path, BackupManifest::Replicated(manifest))),
+            BackupSource::Native { sqlite, identity } => sqlite
+                .build_native_backup(
+                    destination.clone(),
+                    identity.clone(),
+                    self.credential_key_path.clone(),
+                    self.credential_key_id.clone(),
+                    plurxd_version::version::SEMVER.to_owned(),
+                )
+                .await
+                .map(|(path, manifest)| (path, BackupManifest::Native(manifest))),
+        };
         if let Err(error) = lease.release().await {
             tracing::warn!(target: "plurxd::backup", error = %error, "backup lease cleanup was ambiguous");
         }
@@ -132,7 +208,7 @@ impl BackupManager {
                 self.metrics.ok.fetch_add(1, Ordering::Relaxed);
                 self.metrics
                     .artifact_bytes
-                    .store(manifest.image_bytes, Ordering::Relaxed);
+                    .store(manifest.image_bytes(), Ordering::Relaxed);
                 self.metrics.last_success_seconds.store(
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -154,7 +230,7 @@ impl BackupManager {
                         14
                     }
                 };
-                if let Err(error) = prune_artifacts(&destination, keep) {
+                if let Err(error) = prune_artifacts(&destination, keep, manifest.prefix()) {
                     // Same boundary as above: pruning is maintenance after a
                     // successful publish, not part of publication itself.
                     tracing::warn!(target: "plurxd::backup", error = %error, "backup retention prune failed");
@@ -168,6 +244,7 @@ impl BackupManager {
         }
     }
 
+    #[cfg(feature = "cluster")]
     async fn build_under_lease(
         &self,
         source: &plurxd_cluster::cluster::BackupSource,
@@ -356,6 +433,7 @@ fn record_schedule_success(last_schedule_day: &AtomicI64, day: i64) {
     last_schedule_day.store(day, Ordering::Release);
 }
 
+#[cfg(any(feature = "cluster", test))]
 async fn backup_phase_before_deadline<T>(
     deadline: tokio::time::Instant,
     phase: &str,
@@ -385,6 +463,7 @@ async fn backup_phase_before_deadline<T>(
 /// or deadline refresh is allowed while the local apply queue catches up.
 /// The wait ends once this replica has applied everything it holds and at
 /// least `through`, an index a follower may not have received yet.
+#[cfg(any(feature = "cluster", test))]
 async fn wait_for_local_backup_apply<F, Fut>(
     deadline: tokio::time::Instant,
     through: u64,
@@ -414,17 +493,12 @@ pub fn parse_schedule_minute(value: &str) -> Option<u64> {
     (hour < 24 && minute < 60).then_some(hour * 60 + minute)
 }
 
-fn prune_artifacts(destination: &Path, keep: usize) -> Result<(), StoreError> {
+fn prune_artifacts(destination: &Path, keep: usize, prefix: &str) -> Result<(), StoreError> {
     let mut artifacts = std::fs::read_dir(destination)
         .map_err(|error| StoreError::Task(format!("listing backup destination: {error}")))?
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("plurx-backup-")
-        })
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
         .collect::<Vec<_>>();
     artifacts.sort_by_key(std::fs::DirEntry::file_name);
     let remove = artifacts.len().saturating_sub(keep);
@@ -444,7 +518,7 @@ mod tests {
     use super::*;
 
     use plurx_core::cluster::coordination::{StoreCoordinator, UnclusteredJobAuthority};
-    use plurx_core::cluster::membership::ClusterRole;
+    use plurx_core::cluster::membership_types::ClusterRole;
     use plurx_core::store::SqliteStore;
 
     use plurxd_base::job_lease::{acquire_cluster_job, AdmittedRoleJobAuthority};

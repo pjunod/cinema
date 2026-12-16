@@ -1,6 +1,7 @@
 """Authenticate a partial Cargo run, leaving the current Rust CI job required."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -287,41 +288,69 @@ COVERAGE_WORKFLOW_BADGE_SHA256 = 'c49f415e284ee4f0a9e8f5d2956d2772896966d11777fa
 COVERAGE_WORKFLOW_BASE = 'eb67b9d33aed92403168c6c3f9b541d1f8b4ad3f'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_SHA256 = '80e1bc8b14852e14904cc573e369b2ae03cd0dedc6b71fd9a5b9a4ec793088cb'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BADGE_SHA256 = '1b123ba2f9ad94b58fa8dae91303ea74b65e8ce7c5fdadef9694e451bf098578'
+# The coverage doctests explicitly select the previously default cluster feature.
+EXPLICIT_CLUSTER_COVERAGE_WORKFLOW_SHA256 = 'd2dadd344a5ac24eebd74dc299847c6104d3df04f1a3d9bf2780d8e3409f1d47'
 # The badge variant recognizes the dedicated Docker mount root in four
 # pre-checkout ownership guards. Persistent ownership and the execution
 # recipes are unchanged, so the verified coverage-off recipe still applies.
 DOCKER_VOLUME_OWNERSHIP_COVERAGE_WORKFLOW_SHA256 = '2e33d6ea351fe0a67d25e1a4775155fc13e1c698160a971e18a9fc518ad394bb'
+# The two reviewed coverage overlays also compose on the merged source.
+EXPLICIT_CLUSTER_DOCKER_VOLUME_COVERAGE_WORKFLOW_SHA256 = '5e47b5c0f75cb79ac2fd8bf56ef8e634431bc5b29a2ab4c5a8bf4bcbf519536c'
 # The post-merge producer enrollment leaves the coverage-off recipe intact.
 MAIN_COVERAGE_WORKFLOW_SHA256 = 'fe5b77ed7d7c4bb3036d682cc6b1448bf6a5112de2d89c693b9f8c6416b890c0'
+# The combined workflow selects cluster explicitly for the coverage doctests.
+EXPLICIT_CLUSTER_MAIN_COVERAGE_WORKFLOW_SHA256 = 'b2d6aeb30f5f2bc455e83b1abbbe80dccbdcecda2fc73c9a814b6d08b51c8c1d'
 # PR #2259 adds only the Activity browser-check step to the web browser job.
 SETTINGS_UI_COVERAGE_WORKFLOW_SHA256 = '386d748df7ce7946d34a6e497fb41f5d6b8168139b38f134ca69aa4f7c273060'
-# PR #2283 adds only the Library channel stage browser-check step to the web browser job.
+# Both changes compose without altering the reviewed coverage-off recipe.
+EXPLICIT_CLUSTER_SETTINGS_UI_COVERAGE_WORKFLOW_SHA256 = '672c1079ffcd1b978759d7d4e92b36bcf67a9fd812279e7ad8ca588c533c100a'
+# PR #2283 adds the Library channel browser check.
 LIBRARY_CHANNEL_STAGE_COVERAGE_WORKFLOW_SHA256 = '744d3b97f2b9b6f83d0a2d687e70eb1bf551289b372ec3d53b45ea97d177d3ae'
-# These reviewed changes affect freshly run package and debug fixture jobs.
-# They preserve the selected Rust and Python producers byte for byte.
+# The combined workflow also selects cluster explicitly for coverage doctests.
+EXPLICIT_CLUSTER_LIBRARY_CHANNEL_STAGE_COVERAGE_WORKFLOW_SHA256 = 'fcd6e7b84676197810b110eb5b8033bf050f8ab7873a0e934cd2ca3a3cd8a977'
+# Main's reviewed package and debug fixture variants preserve the selected producers.
 ARM_PACKAGE_WORKFLOW_SHA256 = '51a7916ffe4a9614a43193ff64c30ba2f954ddf0da2540866b9b8ee2dd114f23'
 DEBUG_SMOKE_WORKFLOW_SHA256 = '305feb208ff41b71b2b74306bcdccb0827b06b642ef9f6f3a924ea5990a4f246'
 ARM_PACKAGE_AND_DEBUG_SMOKE_WORKFLOW_SHA256 = 'e369bf3cc7dbe540a056548d8402d4dd938d165da049dce8358e23df4f881022'
+# This merged variant also explicitly selects the cluster doctest feature.
+EXPLICIT_CLUSTER_ARM_PACKAGE_AND_DEBUG_SMOKE_WORKFLOW_SHA256 = '3ddc873ffd6cc2ed777131088f7010df4bd2e674d8db973b208183d592525a53'
 # PR #2320 moves only publish_main to the single release carrier
 # (ci-nonvoter-release-amd64). The Rust and Python producers are unchanged.
 RELEASE_CARRIER_WORKFLOW_SHA256 = 'cc261d5c37f741e4b554ae218fd4cf4616e874532dde834fa682ed68f4767ab8'
+# This exact release-carrier variant builds the separately qualified VOD browser
+# fixture with cluster support and points its browser at that artifact.
+RELEASE_CARRIER_CLUSTER_VOD_WORKFLOW_SHA256 = 'fae491dc6faa506765b0c48dbedbbc457308d16ed0cffb2ce03e74094a9bd731'
 # PR #2352 changes only the deadline of the independently run web_layout job.
 WEB_RELEASE_BROWSER_BUDGET_WORKFLOW_SHA256 = '1704cca997b5e3ea685d84caa202fa23b729b6aaf858ad71eca2ca0f8460bea2'
+# The merged browser deadline and VOD fixture leave the preflight producer
+# untouched. Pin the version before the exact cluster-doctest projection.
+RELEASE_CARRIER_CLUSTER_VOD_WITH_WEB_BUDGET_WORKFLOW_SHA256 = '673ae3c915857b8065b0698414d74e8142ab646e84e5e637b38eaa5707822021'
 # The Rust job allows the full daemon suite to finish, and its official
 # partition step binds the static parser. The selected preflight is unchanged.
 OFFICIAL_DAEMON_FIXTURE_WORKFLOW_SHA256 = '74ceb09ad4ff5396a8d477d265063dd2d3a5f6249bc636d430bbaa2938e11bf8'
+# This merge also keeps the browser budget and the clustered VOD carrier.
+RELEASE_CARRIER_WITH_OFFICIAL_DAEMON_FIXTURE_WORKFLOW_SHA256 = 'e3e0260f63864c3f06708acc4a98cbc1b9848659bae446ad11cfdd43ae5b195d'
 # The separately run WAL job has more time for its cold serial compile.
 OFFICIAL_WAL_BUDGET_WORKFLOW_SHA256 = 'e6d5d74185089655820ce890621034e5eca31a8b30dea87f764f2446a2eed20f'
+# The combined workflow also keeps the release carrier and daemon fixture.
+RELEASE_CARRIER_WITH_WAL_BUDGET_WORKFLOW_SHA256 = 'e86d0c84cc80353af2898ea3f01035fa3f11879e51a953ab708f8b9dd9b90899'
 # The official daemon shards run only in the official-image execution mode.
 OFFICIAL_DAEMON_SHARDS_WORKFLOW_SHA256 = 'ff8eb04842ad47f37fcaf19e0981697ed517920720241b3d23bbfb578bc1ee5f'
+# The exact merged workflow also carries the standalone and release fixture setup.
+RELEASE_CARRIER_WITH_DAEMON_SHARDS_WORKFLOW_SHA256 = '1b48803f51a9b7420d5e5848be58426a5e404e1228f871b85cef8510332e049f'
 # Full promotion qualification uses the official partitions, its gate verifies
 # their receipts, and VOD acceptance keeps its server on custody storage. The
 # check job and the selected preflight are unchanged.
 PROMOTION_PARTITIONS_WORKFLOW_SHA256 = '1058cc93c8f8654e4e1c2c97f36a3809304802d6514e8633b600b031ab0129ae'
+# The exact merged workflow keeps the release carrier and standalone fixture
+# setup together with the promotion partitions and VOD custody storage.
+RELEASE_CARRIER_WITH_PROMOTION_PARTITIONS_WORKFLOW_SHA256 = 'e6d108ee6fc4b1fada16c43d9164e4883c3d0f39ddd48e66e42a8c15d01a674d'
 # The independent WAL job stores its fixtures on the workspace volume and the
 # independent daemon job gets a longer deadline. The continued Rust and Python
 # jobs keep their reviewed recipes.
 RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256 = 'b3ab1044856ebc1f731f4de6c28a9d0810f3172059fceea0c7846c884d9ab609'
+# The combined promotion retains both sets of reviewed workflow changes.
+RELEASE_CARRIER_WITH_CLUSTER_RESOURCES_WORKFLOW_SHA256 = '5e53d66ca632f10508177fe86ef33f99725d3fbaaf6daa0c44503ab20b02fd1c'
 # Playback info adds only the playback-info-browser-check step to the
 # independently run web_layout job. Removing that step restores the release
 # cluster resource workflow byte for byte.
@@ -356,16 +385,31 @@ COVERAGE_WORKFLOW_BASES = {
     DAEMON_RECOVERY_COVERAGE_WORKFLOW_BADGE_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    EXPLICIT_CLUSTER_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     DOCKER_VOLUME_OWNERSHIP_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    EXPLICIT_CLUSTER_DOCKER_VOLUME_COVERAGE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     MAIN_COVERAGE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    EXPLICIT_CLUSTER_MAIN_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     SETTINGS_UI_COVERAGE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    EXPLICIT_CLUSTER_SETTINGS_UI_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     LIBRARY_CHANNEL_STAGE_COVERAGE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    EXPLICIT_CLUSTER_LIBRARY_CHANNEL_STAGE_COVERAGE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     ARM_PACKAGE_WORKFLOW_SHA256: (
@@ -377,22 +421,43 @@ COVERAGE_WORKFLOW_BASES = {
     ARM_PACKAGE_AND_DEBUG_SMOKE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    EXPLICIT_CLUSTER_ARM_PACKAGE_AND_DEBUG_SMOKE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     RELEASE_CARRIER_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CARRIER_CLUSTER_VOD_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     WEB_RELEASE_BROWSER_BUDGET_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    RELEASE_CARRIER_CLUSTER_VOD_WITH_WEB_BUDGET_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     OFFICIAL_DAEMON_FIXTURE_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CARRIER_WITH_OFFICIAL_DAEMON_FIXTURE_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     OFFICIAL_WAL_BUDGET_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    RELEASE_CARRIER_WITH_WAL_BUDGET_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     OFFICIAL_DAEMON_SHARDS_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    RELEASE_CARRIER_WITH_DAEMON_SHARDS_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     PROMOTION_PARTITIONS_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CARRIER_WITH_PROMOTION_PARTITIONS_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     # Only the instrumented cluster-daemon step inherits the debug stack.
@@ -401,6 +466,11 @@ COVERAGE_WORKFLOW_BASES = {
     ),
     # Only the measured rust_coverage job installs Rust before cache setup.
     'c6f51da478066568a9145eb2432fa0e85cae982f58b6a18b3e1af8a939fc3c3c': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The SQLite promotion's merge of the plurxd split: the promotion's pinned
+    # workflow plus exactly the split's two reviewed additions above.
+    '6cc73c1b07ef0af60c1efa024b35d21b783bc1aa87215cd1c6dc4e250d8e46b5': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     RELEASE_CLUSTER_RESOURCE_WORKFLOW_SHA256: (
@@ -412,12 +482,27 @@ COVERAGE_WORKFLOW_BASES = {
     'daf73c7000869b6ae48d39721b694acdab2777488db21290007aa464b7a76f8a': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # The SQLite promotion on main's structural-gate workflow: daf73c70 plus only
+    # the promotion's VOD acceptance server build (--features cluster) and its
+    # explicit --server path.
+    '1687a6189b55cadf239c15f4750358042547ae703a94f21fdcc74742d61e441a': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    RELEASE_CARRIER_WITH_CLUSTER_RESOURCES_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     PLAYBACK_INFO_BROWSER_WORKFLOW_SHA256: (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     # The crate split's measured rust_coverage workflow (c6f51da4 above) plus
     # only Playback info's playback-info-browser-check step in web_layout.
     PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256: (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The SQLite promotion on main's Playback info workflow: main's recipe plus
+    # only the promotion's VOD acceptance server build (--features cluster)
+    # and its explicit --server path.
+    'a957b673579c04e0ed3469d024fdae756bd4e2800b3361e0f5c1ed0ae6b1ed4a': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
     # #2548 and #2540 landed together: the structure-gated workflow (daf73c70
@@ -435,21 +520,73 @@ COVERAGE_WORKFLOW_BASES = {
     '8f69132baecf34f77c9326655ad623a107287c612409496d439489fbc898e0bf': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Main's reviewed carrier workflow (8f69132b above) plus the standalone
+    # promotion's clustered VOD acceptance build and explicit server path.
+    'd27393ed212aee7f238aa697c45ed7aeb4c5af41ddf23670f95fb32dae2c3297': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     # Only the Android APK upload retention changes from 8f69132b. Forgejo
     # rounds one requested day down to zero, stranding queued consumers.
     'da4b0a9860008594c501770dd0372741927fd0590117af86723ab447882f3efe': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Main's APK retention workflow (da4b0a98 above) plus the promotion's
+    # clustered VOD build and explicit server path.
+    'f15a7491fadeaee891be886844f6e612b0cf78fe070968208e163aa98268e3dc': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 
+# The standalone default requires explicitly opting back into cluster doctests.
+# Only this exact coverage step may project onto an already pinned workflow.
+CLUSTER_DOCTEST_FEATURE = b' --features plurxd/cluster'
+EXPLICIT_CLUSTER_DOCTEST_STEP = (
+    b'      - name: Run the non-coverage Rust qualification checks\n'
+    b"        if: needs.scope.outputs.measure_coverage == 'true'\n"
+    b'        run: |\n'
+    b'          make fmt-check spike-lock-check lint test-socket-permission-check\n'
+    b'          cargo test --doc --workspace --locked --exclude plurx-cluster-check'
+    + CLUSTER_DOCTEST_FEATURE + b' --no-fail-fast\n'
+)
+
+
+def without_full_rust_fixture_storage(raw):
+    # These steps belong to the full-suite fallback. The selected Rust
+    # continuation and its preflight run the same commands as before.
+    start = b'      - name: Prepare durable storage for Rust fixtures\n'
+    if start not in raw:
+        return raw
+    end = b'      - name: Run the non-coverage Rust qualification checks\n'
+    check = job_body(raw, 'check', 'cluster_store_legacy')
+    _, opening, remainder = check.partition(start)
+    steps, closing, _ = remainder.partition(end)
+    added = opening + steps
+    receipts.require(opening and closing and raw.count(start) == 1
+                     and hashlib.sha256(added).hexdigest()
+                     == '5e3c23133454c3eb7f3c4c9b1c9daf8b20f16ae893997c2f753472fa4518873d',
+                     'Unreviewed ordinary source-gate continuation workflow fixture storage')
+    original = (
+        b'      - name: Run format, Clippy, unit, and SQLite contracts\n'
+        b"        if: ${{ !matrix.partition && inputs.workspace_rust_evidence == ''"
+        b" && needs.scope.outputs.measure_coverage != 'true' }}\n"
+        b'        run: make ci-rust-gate\n'
+    )
+    return raw.replace(added, original, 1)
+
+
 def continuation_preflight_recipe(raw):
-    raw = mirror_guard.historical_recipe(raw)
+    raw = without_full_rust_fixture_storage(mirror_guard.historical_recipe(raw))
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
         return raw
-    import hashlib
     from validation import source_gate_repair as continuation
     workflow_digest = hashlib.sha256(raw).hexdigest()
+    if workflow_digest not in COVERAGE_WORKFLOW_BASES and raw.count(EXPLICIT_CLUSTER_DOCTEST_STEP) == 1:
+        implicit_step = EXPLICIT_CLUSTER_DOCTEST_STEP.replace(CLUSTER_DOCTEST_FEATURE, b'', 1)
+        implicit_workflow = raw.replace(EXPLICIT_CLUSTER_DOCTEST_STEP, implicit_step, 1)
+        implicit_digest = hashlib.sha256(implicit_workflow).hexdigest()
+        if implicit_digest in COVERAGE_WORKFLOW_BASES:
+            workflow_digest = implicit_digest
     if workflow_digest in COVERAGE_WORKFLOW_BASES:
         baseline, baseline_digest = COVERAGE_WORKFLOW_BASES[workflow_digest]
         raw = retention.git_bytes(baseline, '.github/workflows/ci.yml')
@@ -499,7 +636,6 @@ def selected_preflight_projection(raw):
 
 def source_gate_workflow_compatible(before, after):
     try:
-        import hashlib
         from validation import source_gate_repair as continuation
         before = mirror_guard.historical_recipe(before)
         after = mirror_guard.historical_recipe(after)

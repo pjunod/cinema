@@ -11,8 +11,8 @@ use axum::{
     Json, Router,
 };
 use plurx_core::cluster::{
-    membership::MembershipStatus,
-    migration::status::{ReplicationBackend, ReplicationHealth},
+    membership_types::MembershipStatus,
+    replication_status::{ReplicationBackend, ReplicationHealth},
 };
 use plurx_desktop_control::protocol::{
     ChildrenReapedV1, DaemonIdentityV1, Operation, ShutdownCommitRequestV1, ShutdownCommittedV1,
@@ -28,21 +28,89 @@ use crate::{
     desktop_control::{
         process_generation, random_capability, DesktopServer, NativeDesktopControl, Peer,
     },
+    http::error::ApiError,
     serving_fence::{
         OwnedWorkInventory, OwnedWorkUnknown, PlannedOutageFenceToken, RestartDrainStatus,
     },
     state::AppState,
 };
+use plurxd_cluster::cluster::NativeDesktopOutage;
 
 const PREPARATION_MS: u64 = 60_000;
 const UPGRADE_DRAIN: Duration = Duration::from_secs(30);
 const OUTAGE_RELEASE_WAIT: Duration = Duration::from_secs(2);
 const OUTAGE_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
+const NATIVE_OUTAGE_INVENTORY_TIMEOUT: Duration = Duration::from_secs(2);
 const UPGRADE_DRAIN_POLL: Duration = Duration::from_millis(200);
 
 pub struct DesktopControl {
     native: NativeDesktopControl,
     operation: tokio::sync::Mutex<Option<Preparation>>,
+}
+
+enum ShutdownOwner {
+    Native(NativeDesktopOutage),
+    Replicated(Box<PlannedOutageLeaseGuard>),
+}
+
+impl ShutdownOwner {
+    async fn adaptive_inventory_is_clear(
+        &self,
+        state: &AppState,
+        token: PlannedOutageFenceToken,
+    ) -> Result<(), ApiError> {
+        let native = match self {
+            Self::Native(native) => native,
+            Self::Replicated(lease) => {
+                return cluster_operations::require_adaptive_outage_zero(
+                    state,
+                    lease.claim(),
+                    token,
+                )
+                .await;
+            }
+        };
+        let operations = state.cluster.operations();
+        let expired = || {
+            ApiError::typed(
+                StatusCode::CONFLICT,
+                "restart_preparation_expired",
+                "The exact native shutdown preparation is no longer current. Prepare again.",
+            )
+        };
+        if !operations.outage_is_current(token).await
+            || !operations
+                .native_desktop_outage()
+                .is_some_and(|current| current.boot_id() == native.boot_id())
+        {
+            return Err(expired());
+        }
+        let clear = tokio::time::timeout(
+            NATIVE_OUTAGE_INVENTORY_TIMEOUT,
+            native.adaptive_inventory_is_empty(&state.node_id),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| {
+            ApiError::typed(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "adaptive_outage_inventory_unavailable",
+                "The native adaptive cleanup inventory could not be verified. Prepare again.",
+            )
+        })?;
+        if !operations.outage_is_current(token).await {
+            return Err(expired());
+        }
+        if !clear {
+            return Err(ApiError::typed(
+                StatusCode::CONFLICT,
+                "adaptive_outage_cleanup_pending",
+                "Adaptive attempts retain durable cleanup debt. Wait for their original owners to close them.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct Preparation {
@@ -51,7 +119,7 @@ struct Preparation {
     capability: String,
     expires: u64,
     token: PlannedOutageFenceToken,
-    lease: Option<PlannedOutageLeaseGuard>,
+    owner: Option<ShutdownOwner>,
     committed: bool,
     _background_pause_expiry: Option<tokio_util::sync::DropGuard>,
     // A preparation can only be exercised by its original OS process. Saved
@@ -313,7 +381,7 @@ async fn prepare_owned(
         ));
     }
     if let Some(old) = operation.take() {
-        if let Some(lease) = old.lease {
+        if let Some(ShutdownOwner::Replicated(lease)) = old.owner {
             if tokio::time::timeout(OUTAGE_RELEASE_WAIT, lease.release())
                 .await
                 .is_err()
@@ -330,7 +398,15 @@ async fn prepare_owned(
                 .await;
         }
     }
-    current_topology(&state).await?;
+    if !state.cluster.operations().ready() {
+        return Err(unsafe_shutdown(
+            "local serving authority is unavailable; use administrator maintenance",
+        ));
+    }
+    let native = state.cluster.operations().native_desktop_outage();
+    if native.is_none() {
+        current_topology(&state).await?;
+    }
     let upgrading = request.operation == Operation::Upgrade;
     if !upgrading {
         let (active, owned, drain) =
@@ -352,46 +428,58 @@ async fn prepare_owned(
             "first-run shutdown requires verified native-owner authority",
         ));
     }
-    let (mut lease, evidence) = tokio::time::timeout(
-        OUTAGE_PREFLIGHT_TIMEOUT,
-        cluster_operations::acquire_planned_outage_preflight(
-            &state,
+    let (mut owner, expires, generation) = if let Some(native) = native {
+        let generation = format!("native:{}", native.boot_id());
+        (
+            ShutdownOwner::Native(native),
+            unix_ms().saturating_add(PREPARATION_MS),
+            generation,
+        )
+    } else {
+        let (lease, evidence) = tokio::time::timeout(
+            OUTAGE_PREFLIGHT_TIMEOUT,
+            cluster_operations::acquire_planned_outage_preflight(
+                &state,
+                &state.node_id,
+                Duration::from_millis(PREPARATION_MS),
+                PlannedOutageOperation::Restart,
+            ),
+        )
+        .await
+        .map_err(|_| unsafe_shutdown("Timed out reserving a restart window with the cluster."))?
+        .map_err(|error| unsafe_shutdown(error.refusal_text()))?;
+        let prospective = upgrading
+            .then(|| cluster_operations::desktop_upgrade_preflight(&evidence, &state.node_id));
+        check_topology(
+            &evidence.membership,
+            prospective.as_ref().unwrap_or(&evidence.verdict),
             &state.node_id,
-            Duration::from_millis(PREPARATION_MS),
-            PlannedOutageOperation::Restart,
-        ),
-    )
-    .await
-    .map_err(|_| unsafe_shutdown("Timed out reserving a restart window with the cluster."))?
-    .map_err(|error| unsafe_shutdown(error.refusal_text()))?;
-    let prospective =
-        upgrading.then(|| cluster_operations::desktop_upgrade_preflight(&evidence, &state.node_id));
-    if let Err(error) = check_topology(
-        &evidence.membership,
-        prospective.as_ref().unwrap_or(&evidence.verdict),
-        &state.node_id,
-    ) {
-        drop(lease);
-        return Err(error);
-    }
-    let expires = unix_ms().saturating_add(PREPARATION_MS).min(
-        lease
-            .claim()
-            .preparation_expiry_unix_ms(Duration::from_millis(PREPARATION_MS))
-            .unwrap_or(0),
-    );
+        )?;
+        let expires = unix_ms().saturating_add(PREPARATION_MS).min(
+            lease
+                .claim()
+                .preparation_expiry_unix_ms(Duration::from_millis(PREPARATION_MS))
+                .unwrap_or(0),
+        );
+        (
+            ShutdownOwner::Replicated(Box::new(lease)),
+            expires,
+            topology_generation(&evidence.membership),
+        )
+    };
     let Some(token) = state
         .cluster
         .operations()
         .prepare_desktop_fence(expires)
         .await
     else {
-        drop(lease);
         return Err(unsafe_shutdown(
             "another local planned outage already owns admissions",
         ));
     };
-    lease.arm_local_fence(token);
+    if let ShutdownOwner::Replicated(lease) = &mut owner {
+        lease.arm_local_fence(token);
+    }
     let background_pause = upgrading.then(|| state.transcode.pause_background_for_upgrade());
     if upgrading {
         tracing::info!(
@@ -408,27 +496,34 @@ async fn prepare_owned(
     };
     let result = async {
         if drain_budget.is_zero() {
-            return Err(unsafe_shutdown("The cluster restart reservation expired before there was time to drain the server."));
+            return Err(unsafe_shutdown(
+                "The shutdown preparation expired before there was time to drain the server.",
+            ));
         }
-        wait_for_desktop_drain(&state, &lease, token, drain_budget, upgrading).await?;
-        if !upgrading {
-            return Ok(evidence);
+        wait_for_desktop_drain(&state, &owner, token, drain_budget, upgrading).await?;
+        if upgrading && matches!(&owner, ShutdownOwner::Replicated(_)) {
+            let fresh = cluster_operations::recheck_desktop_preparation(&state, token)
+                .await
+                .map_err(|error| unsafe_shutdown(error.refusal_text()))?;
+            check_topology(&fresh.membership, &fresh.verdict, &state.node_id)?;
+            return Ok(topology_generation(&fresh.membership));
         }
-        let fresh = cluster_operations::recheck_desktop_preparation(&state, token)
-            .await
-            .map_err(|error| unsafe_shutdown(error.refusal_text()))?;
-        check_topology(&fresh.membership, &fresh.verdict, &state.node_id)?;
-        Ok(fresh)
+        Ok(generation)
     }
     .await;
-    let evidence = match result {
-        Ok(evidence) => evidence,
+    let generation = match result {
+        Ok(generation) => generation,
         Err(error) => {
-            drop(lease);
+            if matches!(&owner, ShutdownOwner::Native(_)) {
+                state
+                    .cluster
+                    .operations()
+                    .cancel_outage_fence(token, 0)
+                    .await;
+            }
             return Err(error);
         }
     };
-    let generation = topology_generation(&evidence.membership);
     let capability = random_capability();
     let response = ShutdownPreparedV1 {
         schema_version: 1,
@@ -457,7 +552,7 @@ async fn prepare_owned(
         capability,
         expires,
         token,
-        lease: Some(lease),
+        owner: Some(owner),
         committed: false,
         _background_pause_expiry: background_pause_expiry,
         peer,
@@ -467,7 +562,7 @@ async fn prepare_owned(
 
 async fn wait_for_desktop_drain(
     state: &AppState,
-    lease: &PlannedOutageLeaseGuard,
+    owner: &ShutdownOwner,
     token: PlannedOutageFenceToken,
     budget: Duration,
     upgrading: bool,
@@ -492,9 +587,7 @@ async fn wait_for_desktop_drain(
         .await
         .map_err(|_| unsafe_shutdown("Timed out reading which server work was still active."))?;
         let blocked = if drain.drained && active.total() == 0 && owned.is_empty() {
-            match cluster_operations::require_adaptive_outage_zero(state, lease.claim(), token)
-                .await
-            {
+            match owner.adaptive_inventory_is_clear(state, token).await {
                 Ok(()) => return Ok(()),
                 Err(error)
                     if upgrading && error.code() == Some("adaptive_outage_cleanup_pending") =>
@@ -702,34 +795,45 @@ async fn commit_owned(
     if prepared.committed {
         return Err(unsafe_shutdown("shutdown is already committed"));
     }
-    // Reassert the exact original claim, retaining its original deadline.
-    // The membership anti-replay receipt rejects a claim cancelled through
-    // another administrator route; a token alone cannot outlive that lease.
-    let lease = prepared
-        .lease
+    let owner = prepared
+        .owner
         .as_ref()
-        .ok_or_else(|| unsafe_shutdown("the replicated preparation owner is missing"))?;
-    state
-        .cluster
-        .operations()
-        .commit_outage_claim(lease.claim())
-        .await
-        .map_err(|_| {
-            unsafe_shutdown("the exact replicated preparation was cancelled or superseded")
-        })?;
-    current_topology(&state).await?;
-    let evidence = cluster_operations::recheck_desktop_preparation(&state, prepared.token)
-        .await
-        .map_err(|_| unsafe_shutdown("fresh cluster verdict is unavailable"))?;
-    check_topology(&evidence.membership, &evidence.verdict, &state.node_id)?;
-    if topology_generation(&evidence.membership) != prepared.generation {
-        return Err(unsafe_shutdown(
-            "topology or protocol generation changed; prepare again",
-        ));
+        .ok_or_else(|| unsafe_shutdown("the shutdown preparation owner is missing"))?;
+    match owner {
+        ShutdownOwner::Native(_) => {
+            // Drain callers before waiting on blocking SQLite operations.
+            let (active, owned, drain) =
+                cluster_operations::local_media_drain_snapshot_with_sessions(&state).await;
+            if active.total() != 0 || !owned.is_empty() || !drain.drained {
+                return Err(drain_blocker(active, owned, drain));
+            }
+        }
+        ShutdownOwner::Replicated(lease) => {
+            // Reassert the exact original claim and deadline before checking
+            // topology. A cancelled claim cannot authorize the final drain.
+            state
+                .cluster
+                .operations()
+                .commit_outage_claim(lease.claim())
+                .await
+                .map_err(|_| {
+                    unsafe_shutdown("the exact replicated preparation was cancelled or superseded")
+                })?;
+            current_topology(&state).await?;
+            let evidence = cluster_operations::recheck_desktop_preparation(&state, prepared.token)
+                .await
+                .map_err(|_| unsafe_shutdown("fresh cluster verdict is unavailable"))?;
+            check_topology(&evidence.membership, &evidence.verdict, &state.node_id)?;
+            if topology_generation(&evidence.membership) != prepared.generation {
+                return Err(unsafe_shutdown(
+                    "topology or protocol generation changed; prepare again",
+                ));
+            }
+        }
     }
-    // Preparation's earlier zero is not final-commit evidence. Read again
-    // from the first page under the same original lease and live local token.
-    cluster_operations::require_adaptive_outage_zero(&state, lease.claim(), prepared.token)
+    // An earlier empty page cannot authorize final commitment.
+    owner
+        .adaptive_inventory_is_clear(&state, prepared.token)
         .await
         .map_err(|error| unsafe_shutdown(error.refusal_text()))?;
     let (active, owned, drain) =
@@ -749,7 +853,7 @@ async fn commit_owned(
         ));
     }
     prepared.committed = true;
-    if let Some(lease) = prepared.lease.take() {
+    if let Some(ShutdownOwner::Replicated(lease)) = prepared.owner.take() {
         lease.disarm();
     }
     state.shutdown.cancel();
@@ -775,7 +879,7 @@ async fn cancel(
         return Err(unsafe_shutdown("committed shutdown cannot be cancelled"));
     }
     let prepared = operation.take().expect("validated preparation");
-    if let Some(lease) = prepared.lease {
+    if let Some(ShutdownOwner::Replicated(lease)) = prepared.owner {
         // The exact preparation can no longer commit. Normally the cluster
         // releases it here. On timeout, Drop retains the fence while cleanup
         // resolves the replicated outcome.
@@ -907,7 +1011,7 @@ fn topology_allowed(
         && status.capacity.non_voting_replicas == 0
         && status.nodes.len() == 1
         && local.is_voter
-        && local.role == plurx_core::cluster::membership::NodeRole::Voter;
+        && local.role == plurx_core::cluster::membership_types::NodeRole::Voter;
     if sole_voter || (rolling_safe && candidate == Some(node)) {
         Ok(())
     } else {

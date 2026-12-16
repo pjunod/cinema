@@ -42,6 +42,18 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
     daemon_inventory = sorted(f"daemon::case_{index}" for index in range(30))
     daemon_ignored = {daemon_inventory[0]}
 
+    def test_compile_stack_does_not_change_the_partition_test_stack(self):
+        environment = {"RUST_MIN_STACK": "8388608", "TMPDIR": "/checkout/test-scratch"}
+        error = CalledProcessError(1, ["cargo", "test"])
+        with patch.dict("os.environ", environment, clear=True), \
+                patch.object(release.workspace.subprocess, "run", side_effect=error) as compile_run:
+            with self.assertRaises(CalledProcessError):
+                release.workspace.compiled_targets()
+            self.assertIn("--no-run", compile_run.call_args.args[0])
+            self.assertEqual(compile_run.call_args.kwargs["env"],
+                             {**environment, "RUST_MIN_STACK": "16777216"})
+            self.assertEqual(dict(release.os.environ), environment)
+
     def daemon_cases(self, name):
         assigned = release.daemon_assignment(self.daemon_inventory, name)
         return {"inventory": self.daemon_inventory, "ignored": sorted(self.daemon_ignored),

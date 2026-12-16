@@ -1257,14 +1257,34 @@ impl SourceViewerActor {
     pub fn deadline_refusal_for_test(&self, stalled: bool) -> LiveRefusal {
         self.deadline_refusal(stalled)
     }
-    /// Wait for settlement without requesting it.
+    /// Wait for the first settlement report without requesting it.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn settled_for_test(&self) -> Result<(), SourceWorkerError> {
+        self.wait_for_settlement_for_test(false).await
+    }
+    /// Wait for the original owner to finish its settlement retries.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn final_settlement_for_test(&self) -> Result<(), SourceWorkerError> {
+        self.wait_for_settlement_for_test(true).await
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    async fn wait_for_settlement_for_test(
+        &self,
+        require_finished: bool,
+    ) -> Result<(), SourceWorkerError> {
         loop {
             let notification = self.0.changed.notified();
             tokio::pin!(notification);
             notification.as_mut().enable();
-            if let Some(result) = self.0.state.lock().expect("Source worker state").settled {
+            let settlement = {
+                let state = self.0.state.lock().expect("Source worker state");
+                if require_finished && !state.finished {
+                    None
+                } else {
+                    state.settled
+                }
+            };
+            if let Some(result) = settlement {
                 return result;
             }
             notification.await;
@@ -1903,7 +1923,8 @@ impl SourceViewerActor {
         // Couple delivery liveness to current Source authority; the response
         // token is checked again immediately before its Local VOD touch.
         let renewal = self.0.gate.renew_with(&self.0.assignment, &proof);
-        #[cfg(any(test, feature = "test-support"))]
+        // The replicated validation scope exists only in cluster builds.
+        #[cfg(all(any(test, feature = "test-support"), feature = "cluster"))]
         let renewal =
             plurx_core::store::HiqliteAuthStore::validation_scope_resource_renewal(renewal);
         let route = renewal.await?;

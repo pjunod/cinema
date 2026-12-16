@@ -1,6 +1,4 @@
 //! Server-only Source identity and capacity handles. None is wire authority.
-// Source admission always requires the actual replicated member observation.
-// Bare Core preserves its SQLite/type surface, but cannot construct a proof.
 #[cfg(feature = "hiqlite-store")]
 pub use crate::cluster::membership::{
     MembershipError as SourceAdmissionError, SourceAdmissionMembers,
@@ -10,38 +8,137 @@ pub type SourceAdmissionError = crate::error::StoreError;
 #[cfg(not(feature = "hiqlite-store"))]
 #[derive(Clone)]
 pub enum SourceAdmissionMembers {}
-#[cfg(not(feature = "hiqlite-store"))]
-impl SourceAdmissionMembers {
-    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
-        match *self {}
+
+/// A Source write checks the authority of the Store that produced its proof.
+#[derive(Clone)]
+pub enum SourceAuthority {
+    #[cfg(feature = "hiqlite-store")]
+    Replicated(SourceAdmissionMembers),
+    Local(LocalSourceAuthority),
+}
+
+/// Minted only by the native directory owner. This handle cannot be decoded
+/// from a request, and every committing guard checks its persisted identity.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalSourceAuthority {
+    pub(crate) node_id: String,
+    pub(crate) boot_id: Uuid,
+    pub(crate) master_fingerprint: String,
+    pub(crate) generation: String,
+}
+
+impl LocalSourceAuthority {
+    pub fn boot_id(&self) -> Uuid {
+        self.boot_id
     }
 
-    pub fn write_guard(
+    pub(crate) fn matches_master(&self, key: &crate::secrets::CredentialKey) -> bool {
+        self.master_fingerprint == key.sharing_purpose_master_fingerprint()
+    }
+
+    fn encoded(&self) -> String {
+        serde_json::json!([
+            self.node_id,
+            self.boot_id,
+            self.master_fingerprint,
+            self.generation
+        ])
+        .to_string()
+    }
+
+    pub(crate) fn predicate(encoded: &str) -> String {
+        format!("EXISTS(SELECT 1 FROM sharing_source_local_authority a JOIN storage_identity s ON s.singleton=1 AND s.node_id=a.node_id AND s.generation=a.generation WHERE a.singleton=1 AND json_array(a.node_id,a.boot_id,a.master_fingerprint,a.generation)={encoded})")
+    }
+
+    pub(crate) fn literal_predicate(&self) -> String {
+        // The transaction binder scans dollar parameters, including inside
+        // strings. Hex encoding keeps opaque identity data out of that grammar.
+        Self::predicate(&format!("CAST(X'{}' AS TEXT)", hex::encode(self.encoded())))
+    }
+}
+
+impl SourceAuthority {
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Local(local) => local
+                .node_id
+                .capacity()
+                .checked_add(local.master_fingerprint.capacity())?
+                .checked_add(local.generation.capacity()),
+            #[cfg(feature = "hiqlite-store")]
+            Self::Replicated(members) => members.requested_heap_bytes(),
+        }
+    }
+
+    pub(crate) fn local(&self) -> Option<&LocalSourceAuthority> {
+        match self {
+            Self::Local(local) => Some(local),
+            #[cfg(feature = "hiqlite-store")]
+            Self::Replicated(_) => None,
+        }
+    }
+
+    pub(crate) fn write_guard(
         &self,
-        _now_ms: i64,
-        _members_parameter: usize,
-        _cutoff_parameter: usize,
-        _observed_at_parameter: usize,
+        now_ms: i64,
+        authority: usize,
+        cutoff: usize,
+        observed: usize,
     ) -> Result<(String, String, i64, i64), SourceAdmissionError> {
-        match *self {}
+        match self {
+            Self::Local(local) => Ok((
+                format!(
+                    "({}) AND ${cutoff}=${observed} AND ${observed}>0",
+                    LocalSourceAuthority::predicate(&format!("${authority}"))
+                ),
+                local.encoded(),
+                now_ms,
+                now_ms,
+            )),
+            #[cfg(feature = "hiqlite-store")]
+            Self::Replicated(members) => members.write_guard(now_ms, authority, cutoff, observed),
+        }
     }
-    pub(crate) fn actual_local_raft_id(&self) -> u64 {
-        match *self {}
-    }
+
     pub(crate) fn route_read_guard(
         &self,
-        _now_ms: i64,
+        now_ms: i64,
     ) -> Result<(String, String, i64, i64), SourceAdmissionError> {
-        match *self {}
+        match self {
+            Self::Local(_) => self.write_guard(now_ms, 1, 2, 3),
+            #[cfg(feature = "hiqlite-store")]
+            Self::Replicated(members) => members.route_read_guard(now_ms),
+        }
     }
-    pub(crate) fn route_read_heartbeats_current(_: i64, _: i64, _: i64) -> bool {
-        false
+
+    pub(crate) fn compatible_retained_authority(&self, fresh: &Self) -> bool {
+        match (self.local(), fresh.local()) {
+            (Some(old), Some(fresh)) => old == fresh,
+            (None, None) => true,
+            _ => false,
+        }
     }
-    pub(crate) fn refreshed_after_heartbeat(&self, _fresh: &Self) -> bool {
-        match *self {}
+
+    pub(crate) fn same_preparation_floor(&self, fresh: &Self) -> bool {
+        match (self, fresh) {
+            (Self::Local(old), Self::Local(fresh)) => old == fresh,
+            #[cfg(feature = "hiqlite-store")]
+            (Self::Replicated(old), Self::Replicated(fresh)) => old.same_preparation_floor(fresh),
+            #[cfg(feature = "hiqlite-store")]
+            _ => false,
+        }
     }
-    pub(crate) fn same_preparation_floor(&self, _fresh: &Self) -> bool {
-        match *self {}
+
+    pub(crate) fn refreshed_after_heartbeat(&self, fresh: &Self) -> bool {
+        #[cfg(not(feature = "hiqlite-store"))]
+        let _ = fresh;
+        match (self, fresh) {
+            #[cfg(feature = "hiqlite-store")]
+            (Self::Replicated(old), Self::Replicated(fresh)) => {
+                old.refreshed_after_heartbeat(fresh)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -268,7 +365,7 @@ pub struct SourceDispatchAssignment {
     pub(crate) binding: SourceBindingHandle,
     pub(crate) owner_node_id: String,
     pub(crate) dispatch_generation: i64,
-    pub(crate) members: SourceAdmissionMembers,
+    pub(crate) members: SourceAuthority,
 }
 impl SourceDispatchAssignment {
     /// Dynamic heap capacities owned by this assignment and its nested
@@ -358,7 +455,7 @@ pub(crate) fn custody_identity_fields(values: [String; 15]) -> String {
 pub struct SourceIngressAdmissionPermission {
     pub(crate) assignment: SourceDispatchAssignment,
     pub(crate) registry_boot_id: Uuid,
-    pub(crate) members: SourceAdmissionMembers,
+    pub(crate) members: SourceAuthority,
 }
 impl SourceIngressAdmissionPermission {
     /// Dynamic heap capacities retained by this ingress capability, including
@@ -485,11 +582,11 @@ impl SourcePreparationScope {
 /// advanced the same complete membership floor.
 pub struct SourcePreparationRefresh {
     pub(crate) scope: SourcePreparationScope,
-    previous: Option<SourceAdmissionMembers>,
+    previous: Option<SourceAuthority>,
     attempts: u8,
 }
 impl SourcePreparationRefresh {
-    pub(crate) fn begin(&mut self, members: &SourceAdmissionMembers) -> bool {
+    pub(crate) fn begin(&mut self, members: &SourceAuthority) -> bool {
         if self.attempts >= 4
             || !self
                 .scope
@@ -510,7 +607,7 @@ impl SourcePreparationRefresh {
         self.previous = None;
         true
     }
-    pub(crate) fn refused(&mut self, members: &SourceAdmissionMembers) {
+    pub(crate) fn refused(&mut self, members: &SourceAuthority) {
         self.previous = Some(members.clone());
     }
 }
@@ -690,7 +787,7 @@ mod association_tests {
             binding,
             owner_node_id: "node".into(),
             dispatch_generation: 1,
-            members,
+            members: SourceAuthority::Replicated(members),
         };
         let mut other = assignment.clone();
         other.owner_node_id.push('2');
