@@ -72,10 +72,13 @@ impl HistoryBasis {
 pub(in crate::adaptive_resources::runtime) fn history_basis(
     request: &SoftwareVodRequest,
 ) -> Option<HistoryBasis> {
+    let super::PumpMode::Encoded(encoded) = &request.producer.mode else {
+        return None;
+    };
     let mut epoch = Sha256::new();
     epoch.update(b"plurx-finite-software-runtime-v1");
     epoch.update(request.command.executable().sha256());
-    text(&mut epoch, &request.producer.encoded_process);
+    text(&mut epoch, &encoded.process);
     number(&mut epoch, request.demand.limit_epoch);
     let demand = match request.demand.resources {
         Metric::Known(value) => value,
@@ -98,17 +101,13 @@ pub(in crate::adaptive_resources::runtime) fn history_basis(
 
     let mut workload = Sha256::new();
     workload.update(b"plurx-finite-software-workload-v1");
-    serde_json::to_writer(HashWriter(&mut workload), &request.producer.plan).ok()?;
-    number(&mut workload, u64::from(request.producer.start_entry));
-    number(&mut workload, u64::from(request.producer.frame_ticks));
-    number(
-        &mut workload,
-        request.producer.audio_anchor.unwrap_or(u64::MAX),
-    );
-    number(
-        &mut workload,
-        request.producer.video_origin.unwrap_or(u64::MAX),
-    );
+    serde_json::to_writer(HashWriter(&mut workload), &encoded.plan).ok()?;
+    number(&mut workload, u64::from(encoded.start_entry));
+    number(&mut workload, u64::from(encoded.frame_ticks));
+    number(&mut workload, encoded.audio_anchor);
+    // The encoded software command has no reconstructed video origin. Keep
+    // its original absent-origin sentinel in the existing history namespace.
+    number(&mut workload, u64::MAX);
     for argument in request.command.args() {
         text(&mut workload, argument);
     }

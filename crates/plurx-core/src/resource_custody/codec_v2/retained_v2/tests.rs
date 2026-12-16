@@ -158,6 +158,7 @@ fn fixture() -> (Manifest, RetainedAssetsV2, FrozenScratchV3) {
         },
         reader_ids: vec![],
         reconciliation: Reconciliation::LiveOwned,
+        indexed_output: None,
     };
     (manifest, custody, full)
 }
@@ -203,4 +204,137 @@ fn retained_v2_rejects_processing_tax_and_keeps_v1_transfer_tag() {
             serde_json::to_string(scratch).unwrap()
         )
     );
+}
+
+fn indexed_custody() -> RetainedAssetsV2 {
+    let (_, mut custody, _) = fixture();
+    let TransferIdentity::ScratchAssetsV3 { plan, .. } = &mut custody.transfer.identity else {
+        unreachable!();
+    };
+    plan.outputs = scratch::OutputNamesV1 {
+        init: true,
+        first_segment: 0,
+        segment_end_exclusive: 1,
+        naming: scratch::OutputNamingV1::FiniteVodMetadataV2 {
+            encoded_process: false,
+        },
+    };
+    plan.generation_epoch = 1;
+    custody.generation_epoch = 1;
+    custody.record_indexed_output([9; 32], [10; 32]).unwrap();
+    custody
+}
+
+#[test]
+fn indexed_output_wire_rejects_missing_version_mode_and_swapped_context() {
+    let custody = indexed_custody();
+    let json = codec::encode(&custody).unwrap();
+    assert_eq!(
+        decode_retained_assets(&json).unwrap(),
+        RetainedAssetsDocument::V2(custody.clone())
+    );
+
+    let reject = |changed: &RetainedAssetsV2| {
+        assert!(decode_retained_assets(&codec::encode(changed).unwrap()).is_err());
+    };
+    let mut changed = custody.clone();
+    changed.indexed_output = None;
+    reject(&changed);
+    let mut null: serde_json::Value = serde_json::from_str(&json).unwrap();
+    null["indexed_output"] = serde_json::Value::Null;
+    assert!(decode_retained_assets(&null.to_string()).is_err());
+
+    changed = custody.clone();
+    changed.indexed_output.as_mut().unwrap().version = 2;
+    reject(&changed);
+    changed = custody.clone();
+    changed.indexed_output.as_mut().unwrap().command_binding = [7; 32];
+    reject(&changed);
+    changed = custody.clone();
+    changed.indexed_output.as_mut().unwrap().output_sha256 = [8; 32];
+    reject(&changed);
+    changed = custody.clone();
+    let TransferIdentity::ScratchAssetsV3 { snapshot, .. } = &mut changed.transfer.identity else {
+        unreachable!();
+    };
+    snapshot.inventory_sha256 = hex::encode([2; 32]);
+    reject(&changed);
+    changed = custody.clone();
+    let TransferIdentity::ScratchAssetsV3 { plan, .. } = &mut changed.transfer.identity else {
+        unreachable!();
+    };
+    plan.outputs.naming = scratch::OutputNamingV1::FiniteVodMetadataV2 {
+        encoded_process: true,
+    };
+    reject(&changed);
+    changed = custody;
+    let TransferIdentity::ScratchAssetsV3 { plan, .. } = &mut changed.transfer.identity else {
+        unreachable!();
+    };
+    plan.outputs.segment_end_exclusive = 2;
+    reject(&changed);
+}
+
+#[test]
+fn indexed_output_keeps_legacy_v2_wire_bytes_and_old_readers_fail_closed() {
+    // The V2 wire layout before indexed evidence was added.
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyV2 {
+        version: u32,
+        asset_id: Id,
+        rendition_id: String,
+        generation_epoch: u64,
+        producer_obligation_id: Id,
+        producer_graph_id: Id,
+        transfer_operation_id: Id,
+        target_obligation_id: Id,
+        target_graph_id: Id,
+        target_owner_id: Id,
+        transfer: MemberTransfer,
+        reader_ids: Vec<Id>,
+        reconciliation: Reconciliation,
+    }
+    let (_, mut encoded, _) = fixture();
+    let TransferIdentity::ScratchAssetsV3 { plan, .. } = &mut encoded.transfer.identity else {
+        unreachable!();
+    };
+    plan.outputs.naming = scratch::OutputNamingV1::FiniteVodMetadataV2 {
+        encoded_process: true,
+    };
+    let encoded_json = codec::encode(&encoded).unwrap();
+    let original: LegacyV2 = codec::decode(&encoded_json).unwrap();
+    assert_eq!(codec::encode(&original).unwrap(), encoded_json);
+    assert_eq!(
+        decode_retained_assets(&encoded_json).unwrap(),
+        RetainedAssetsDocument::V2(encoded)
+    );
+    assert!(codec::decode::<LegacyV2>(&codec::encode(&indexed_custody()).unwrap()).is_err());
+}
+
+#[test]
+fn indexed_output_rejects_resealed_binding_from_another_command() {
+    let custody = indexed_custody();
+    let mut producer = crate::resource_custody::codec_v2::tests::fixture();
+    producer.graph_id = custody.producer_graph_id;
+    for member in &mut producer.members {
+        match member {
+            MemberPlan::SourceV1 { source, .. } => {
+                source.source_association.recipe_source_binding = hex::encode([9; 32]);
+            }
+            MemberPlan::VodOutputTaskV1 { task, .. } => {
+                task.graph_id = producer.graph_id;
+                task.asset_id = custody.asset_id;
+                task.generation_epoch = custody.generation_epoch;
+                task.source_association.recipe_source_binding = hex::encode([9; 32]);
+            }
+            _ => {}
+        }
+    }
+    custody.validate_indexed_output_source(&producer).unwrap();
+    let mut replaced = custody;
+    replaced.indexed_output = None;
+    replaced.record_indexed_output([17; 32], [10; 32]).unwrap();
+    assert!(replaced.validate_indexed_output().is_ok());
+    assert!(replaced.validate_indexed_output_source(&producer).is_err());
 }

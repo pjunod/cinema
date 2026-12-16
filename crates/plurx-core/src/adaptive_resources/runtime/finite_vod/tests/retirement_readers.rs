@@ -2,7 +2,10 @@
 //! original operation and supplies no replacement close or refund proof.
 use super::*;
 use crate::adaptive_resources::runtime::finite_vod::{
-    cleanup_tests::{original_software_fixture_selected, original_software_fixture_with_producer},
+    cleanup_tests::{
+        original_indexed_native_request, original_software_fixture_selected,
+        original_software_fixture_with_producer,
+    },
     FiniteCloseIdentity, FiniteCloseWorkspace, FiniteFile, FiniteOutput, FiniteReader,
     FiniteResponseBuffer, FiniteVodError, FiniteWriterOutcome, SoftwareAvcPumpPlan,
     SoftwareVodEvent, SoftwareVodOwner,
@@ -119,6 +122,566 @@ fn native_children(root: &std::path::Path) -> usize {
         .filter_map(Result::ok)
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("plurx-"))
         .count()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_indexed_avc_publishes_and_refunds_same_output_role() {
+    let delegated = std::path::PathBuf::from(
+        std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("explicit isolated finite root"),
+    );
+    assert_eq!(native_children(&delegated), 0);
+    let parent =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/finite-vod-fixtures");
+    std::fs::create_dir_all(&parent).unwrap();
+    let root = FixtureRoot(tempfile::tempdir_in(parent.canonicalize().unwrap()).unwrap());
+    let (runtime, retained) = produce_native_indexed_s(root.path(), &delegated).await;
+    let mut ticket = retained
+        .prepare_eviction(deadline())
+        .await
+        .expect("same indexed output eviction");
+    drop(retained);
+    ticket
+        .finish_retirement(deadline())
+        .await
+        .expect("same indexed role refunds");
+    let accounting = runtime.accounting().unwrap();
+    let support = accounting
+        .native_factory_support
+        .expect("standing support remains charged");
+    assert_eq!(accounting.used.peak_memory_bytes, support.requested_bytes);
+    assert_eq!(accounting.used.handles, support.handles);
+    assert_eq!(accounting.held, 0);
+    assert_eq!(native_children(&delegated), 0);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn indexed_original_r_collector_closes_after_alias_and_gate_release() {
+    use crate::adaptive_resources::runtime::ordinary_finite_collector::{
+        BuildGateDirectory, CoreServicePort, OrdinaryFinalizerLifecycle,
+    };
+    use crate::{adaptive_resources::AdmissionRefusal, process::observation::Metric};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Progress {
+        ticket: Notify,
+        application_released: Notify,
+        completed: Notify,
+        release_work: Notify,
+    }
+
+    async fn service(port: CoreServicePort, progress: Arc<Progress>) {
+        let Some(work) = port.wait_work().await else {
+            return;
+        };
+        port.prepare_original_ticket(&work, deadline())
+            .await
+            .unwrap();
+        progress.ticket.notify_one();
+        port.wait_application_release(&work, deadline())
+            .await
+            .unwrap();
+        progress.application_released.notify_one();
+        let _guard = port.gate(&work).unwrap().lock_owned().await;
+        port.finish_retirement(&work, deadline()).await.unwrap();
+        port.complete(&work).unwrap();
+        progress.completed.notify_one();
+        tokio::time::timeout_at(deadline().into(), progress.release_work.notified())
+            .await
+            .unwrap();
+        drop(work);
+        assert!(
+            port.wait_work().await.is_none(),
+            "one original close per slot"
+        );
+    }
+
+    let delegated = std::path::PathBuf::from(
+        std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("explicit isolated finite root"),
+    );
+    let parent =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/finite-vod-fixtures");
+    std::fs::create_dir_all(&parent).unwrap();
+    let root = FixtureRoot(tempfile::tempdir_in(parent.canonicalize().unwrap()).unwrap());
+    let (runtime, mut request) = original_indexed_native_request(root.path(), &delegated);
+    let empty = runtime.accounting().unwrap().used;
+    let key = request.rendition_id.clone();
+    let directory = BuildGateDirectory::default();
+    let progress = Arc::new(Progress::default());
+    let mut lifecycle = OrdinaryFinalizerLifecycle::new(directory.clone());
+    let client = lifecycle
+        .start(&runtime, Arc::clone(&progress), service, deadline())
+        .await
+        .expect("original real collector support");
+    let baseline = runtime.accounting().unwrap();
+    assert_eq!(baseline.held, 0);
+    let Metric::Known(resources) = request.demand.resources else {
+        panic!("known indexed fixture demand");
+    };
+    runtime
+        .update_capacity(
+            baseline.limit_epoch.checked_add(1).unwrap(),
+            Metric::Known(baseline.used.checked_add(resources).unwrap()),
+        )
+        .expect("owned fixture cap includes original support and R");
+    request.demand.limit_epoch = runtime.accounting().unwrap().limit_epoch;
+
+    let unbound_root = root.path().join("unbound-case");
+    std::fs::create_dir(&unbound_root).unwrap();
+    let (unused_runtime, wrong_request) =
+        original_indexed_native_request(&unbound_root, &delegated);
+    let wrong = client.reserve("wrong-rendition").unwrap();
+    let refusal = runtime
+        .prepare_collected_software_vod(wrong_request, &wrong, deadline())
+        .err()
+        .expect("mismatched collector key");
+    assert!(refusal.definitely_before_reservation());
+    assert_eq!(
+        refusal.admission_refusal(),
+        Some(AdmissionRefusal::InvalidBundle)
+    );
+    wrong.cancel_unbound().expect("no grant attempted");
+    drop(wrong);
+    Arc::try_unwrap(unused_runtime)
+        .ok()
+        .unwrap()
+        .drain()
+        .unwrap();
+
+    assert_eq!(runtime.accounting().unwrap().used, baseline.used);
+    assert_eq!(runtime.accounting().unwrap().held, 0);
+
+    let gate = directory.gate(&key).unwrap();
+    let gate_guard = gate.lock_owned().await;
+    let slot = client.reserve(&key).unwrap();
+    let owner = runtime
+        .prepare_collected_software_vod(request, &slot, deadline())
+        .expect("same directory key synchronously owns one original R");
+    let charged = runtime.accounting().unwrap();
+    assert_eq!(charged.held, 1);
+    assert_eq!(charged.used, baseline.used.checked_add(resources).unwrap());
+    assert!(
+        slot.grant(&runtime).is_err(),
+        "original grant latch rejects reuse"
+    );
+    let alias = owner.output();
+    drop((owner, slot));
+    tokio::time::timeout_at(deadline().into(), progress.ticket.notified())
+        .await
+        .unwrap();
+    assert!(
+        client.reserve(&key).is_err(),
+        "original work still owns the key"
+    );
+    assert_eq!(runtime.accounting().unwrap().used, charged.used);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            progress.application_released.notified(),
+        )
+        .await
+        .is_err(),
+        "the retained output alias blocks application release"
+    );
+    drop(alias);
+    tokio::time::timeout_at(deadline().into(), progress.application_released.notified())
+        .await
+        .unwrap();
+    assert_eq!(runtime.accounting().unwrap().used, charged.used);
+    assert_eq!(runtime.accounting().unwrap().held, 1);
+    assert!(
+        client.reserve(&key).is_err(),
+        "original gate has not released"
+    );
+
+    drop(gate_guard);
+    tokio::time::timeout_at(deadline().into(), progress.completed.notified())
+        .await
+        .unwrap();
+    assert_eq!(runtime.accounting().unwrap().used, baseline.used);
+    assert_eq!(runtime.accounting().unwrap().held, 0);
+    assert!(client.reserve(&key).is_err(), "completion still holds work");
+    progress.release_work.notify_one();
+    let next = tokio::time::timeout_at(deadline().into(), async {
+        loop {
+            match client.reserve(&key) {
+                Ok(slot) => break slot,
+                Err(AdmissionRefusal::LedgerFull) => tokio::task::yield_now().await,
+                Err(error) => panic!("collector unexpectedly unavailable: {error:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    next.cancel_unbound().unwrap();
+    drop((next, client));
+    lifecycle.shutdown(deadline()).await.unwrap();
+    drop(lifecycle);
+    assert_eq!(runtime.accounting().unwrap().used, empty);
+    assert!(runtime
+        .accounting()
+        .unwrap()
+        .native_factory_support
+        .is_none());
+    assert_eq!(native_children(&delegated), 0);
+    Arc::try_unwrap(runtime).ok().unwrap().drain().unwrap();
+}
+
+#[cfg(target_arch = "x86_64")]
+async fn produce_native_indexed_s(
+    root: &std::path::Path,
+    delegated: &std::path::Path,
+) -> (Arc<NodeResourceRuntime>, FiniteOutput) {
+    use sha2::{Digest, Sha256};
+    use v2::scratch::indexed_recovery::{indexed_output_commitment, IndexedFileDigest};
+
+    let (runtime, request) = original_indexed_native_request(root, delegated);
+    let binding = request
+        .command
+        .indexed_binding()
+        .expect("approved command binding");
+    let mut owner = runtime
+        .prepare_software_vod(request, deadline())
+        .expect("original indexed R");
+    owner
+        .prepare(deadline())
+        .await
+        .expect("original source and native factory");
+    let mut events = owner.take_events().unwrap();
+    owner
+        .start(deadline())
+        .await
+        .expect("actual contained indexed copy");
+    assert_eq!(native_children(delegated), 1);
+    let output = owner.output();
+    assert!(!output.has_encoded_process_metadata());
+    let initialized = tokio::time::timeout_at(deadline().into(), events.recv())
+        .await
+        .unwrap();
+    let Some(SoftwareVodEvent::Initialized(identity)) = initialized else {
+        panic!("expected a verified indexed init");
+    };
+    assert!(identity.promotion.indexed_hdr10_metadata);
+    assert_eq!(identity.promotion.requested_heap_bytes(), Some(0));
+    assert_eq!(identity.muxer_init, identity.served_init);
+    let materialized = tokio::time::timeout_at(deadline().into(), events.recv())
+        .await
+        .unwrap();
+    let Some(SoftwareVodEvent::Materialized {
+        entry: 0,
+        bytes,
+        digest,
+    }) = materialized
+    else {
+        panic!("expected materialized entry zero");
+    };
+    let init = read_indexed_fixture_file(&output, FiniteFile::Init).await;
+    assert_eq!(
+        hex::encode(Sha256::digest(init.as_ref())),
+        identity.served_init
+    );
+    let init_digest = IndexedFileDigest::from_bytes(init.as_ref());
+    let segment = read_indexed_fixture_file(&output, FiniteFile::Segment(0)).await;
+    assert_eq!(segment.len() as u64, bytes);
+    assert_eq!(<[u8; 32]>::from(Sha256::digest(segment.as_ref())), digest);
+    let mut reader = crate::fmp4::FragmentReader::new();
+    reader.push(init.as_ref());
+    reader.push(segment.as_ref());
+    drop(init);
+    let Some(crate::fmp4::Unit::Init(init)) = reader.next_unit().unwrap() else {
+        panic!("expected actual native AVC init");
+    };
+    assert_eq!(
+        init.video().unwrap().codec,
+        Some(crate::fmp4::VideoCodec::H264)
+    );
+    assert!(matches!(
+        reader.next_unit().unwrap(),
+        Some(crate::fmp4::Unit::Fragment(_))
+    ));
+    let segment_digest = IndexedFileDigest {
+        len: bytes,
+        sha256: digest,
+    };
+    drop(segment);
+    let metadata = read_indexed_fixture_file(&output, FiniteFile::IdentityMetadata).await;
+    let expected = indexed_output_commitment(
+        binding,
+        init_digest,
+        IndexedFileDigest::from_bytes(metadata.as_ref()),
+        segment_digest,
+    );
+    drop(metadata);
+
+    let completion = owner
+        .join_producer()
+        .await
+        .expect("same indexed writer/root join");
+    assert_eq!(completion.parent_sources_closed, 2);
+    assert!(completion
+        .root_status
+        .expect("actual indexed producer status")
+        .success());
+    let writer = completion.writer.expect("actual indexed writer result");
+    assert_eq!(writer.outcome, FiniteWriterOutcome::Ran);
+    assert!(writer.completed_output);
+    assert_eq!(writer.indexed_output, Some(expected));
+    assert_eq!(native_children(delegated), 0);
+    assert_eq!(runtime.accounting().unwrap().used.processes, 1);
+
+    let retained = owner
+        .retire_output(deadline())
+        .await
+        .expect("same indexed output holds S");
+    assert_eq!(runtime.accounting().unwrap().used.processes, 0);
+    {
+        let database = rusqlite::Connection::open_with_flags(
+            root.join("resource-custody").join("obligations.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("read only the committed fixture journal");
+        let json: String = database
+            .query_row(
+                "SELECT custody_json FROM retained_asset_owners WHERE rendition_id=?1",
+                ["original-finite"],
+                |row| row.get(0),
+            )
+            .expect("committed original R to S row");
+        let v2::RetainedAssetsDocument::V2(custody) = v2::decode_retained_assets(&json).unwrap()
+        else {
+            panic!("expected the finite V3 scratch custody row");
+        };
+        assert_eq!(
+            custody.indexed_output_commitment(),
+            Some((binding, expected))
+        );
+    }
+    (runtime, retained)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires isolated finite delegated cgroup v2, clone3, Landlock ABI6 and native FFmpeg"]
+async fn bounded_native_indexed_s_quarantine_closes_without_adopt() {
+    use crate::adaptive_resources::runtime::finite_vod::RetainedExitOriginal;
+    use crate::adaptive_resources::runtime::operations::finite_retained_exit::RetainedExitRecord;
+    use crate::resource_custody::InstallationContext;
+
+    const PREVIOUS_OWNER_DIR: &str = "PLURX_TEST_INDEXED_QUARANTINE_PREVIOUS_OWNER_DIR";
+    let delegated = std::path::PathBuf::from(
+        std::env::var_os("PLURX_TEST_FINITE_NATIVE_ROOT").expect("explicit isolated finite root"),
+    );
+    if let Some(root) = std::env::var_os(PREVIOUS_OWNER_DIR) {
+        let (runtime, output) =
+            produce_native_indexed_s(std::path::Path::new(&root), &delegated).await;
+        drop(output);
+        let selection = select_indexed_s_for_exit(&runtime);
+        assert!(matches!(
+            &selection.original,
+            RetainedExitOriginal::Book { .. }
+        ));
+        runtime
+            .finish_retained_shutdown(&mut RetainedExitRecord::new(selection), deadline())
+            .await
+            .expect("previous owner parks the original S through checked closure");
+        return;
+    }
+
+    let parent =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/finite-vod-fixtures");
+    std::fs::create_dir_all(&parent).unwrap();
+    let root = FixtureRoot(tempfile::tempdir_in(parent.canonicalize().unwrap()).unwrap());
+    let test = format!(
+        "{}::bounded_native_indexed_s_quarantine_closes_without_adopt",
+        module_path!().split_once("::").unwrap().1,
+    );
+    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", &test])
+        .env(PREVIOUS_OWNER_DIR, root.path())
+        .output()
+        .await
+        .expect("actual previous daemon process");
+    assert!(
+        child.status.success(),
+        "previous owner failed:\n{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr),
+    );
+
+    let native_child = root.path().join("renditions/original-finite");
+    let read_retained_row =
+        || {
+            let database = rusqlite::Connection::open_with_flags(
+                root.path().join("resource-custody/obligations.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let record = database.query_row(
+            "SELECT s.custody_json, o.sequence, m.identity_json FROM retained_asset_owners s
+             JOIN obligations o ON o.obligation_id=s.obligation_id
+             JOIN members m ON m.obligation_id=s.obligation_id WHERE s.rendition_id=?1",
+            ["original-finite"],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)),
+        ).unwrap();
+            let holders: i64 = database
+                .query_row("SELECT COUNT(*) FROM recovered_s_holders", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(holders, 0);
+            record
+        };
+    let original_row = read_retained_row();
+    let current = super::super::daemon_owner(
+        "finite-cleanup-node".into(),
+        "finite-cleanup-cluster".into(),
+    );
+    let runtime = Arc::new(
+        NodeResourceRuntime::open_with_rendition_root(
+            super::super::tests::options(root.path(), current, InstallationContext::Existing),
+            root.path().join("renditions"),
+        )
+        .expect("normal startup leaves quarantined native IO pending"),
+    );
+    assert!(runtime.recovered_s.lock().unwrap().is_empty());
+    assert!(runtime.recovered_adoptions.lock().unwrap().is_empty());
+    assert!(runtime.has_unreconciled_custody());
+    assert!(runtime
+        .protected_paths()
+        .any(|path| path == native_child.as_path()));
+    let original_charge = runtime.accounting().unwrap();
+    assert_eq!(original_charge.unknown_held, 1);
+    assert_ne!(original_charge.used, ResourceVector::default());
+
+    // Only this fixture opts in while owning the checked close below.
+    runtime.begin_indexed_retained_s_quarantine().unwrap();
+    runtime.reconcile_startup_recovery().await.unwrap();
+    assert!(runtime.recovered_adoptions.lock().unwrap().is_empty());
+    let imported = {
+        let owners = runtime.recovered_s.lock().unwrap();
+        assert_eq!(owners.len(), 1);
+        Arc::clone(owners.values().next().unwrap())
+    };
+    assert!(imported.claim().is_indexed_quarantine());
+    assert!(imported.claim().take_target_for_runtime().is_err());
+    assert!(imported.directories.lock().unwrap().is_some());
+    let source = &imported.claim().media_sources()[0];
+    assert!(runtime
+        .recovered_software_output(
+            "original-finite",
+            &source.media_file_id,
+            &source.object_version,
+            1,
+        )
+        .await
+        .is_err());
+
+    let (command, producer, fresh_source) =
+        crate::adaptive_resources::runtime::finite_vod::cleanup_tests::fresh_indexed_verification_profile(root.path());
+    let verify = |cutoff| {
+        runtime.verify_quarantined_indexed_s(
+            "original-finite",
+            &command,
+            &producer,
+            &fresh_source,
+            cutoff,
+        )
+    };
+    assert!(verify(Instant::now()).is_err());
+    verify(deadline()).expect("actual indexed bytes match original durable evidence");
+
+    {
+        // A same-inode, same-length change passes the original metadata
+        // checks but cannot pass the stored aggregate commitment.
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(native_child.join(crate::fmp4::segment_name(0)))
+            .unwrap();
+        let offset = file.metadata().unwrap().len() - 1;
+        let mut original = [0u8];
+        assert_eq!(file.read_at(&mut original, offset).unwrap(), 1);
+        assert_eq!(file.write_at(&[original[0] ^ 1], offset).unwrap(), 1);
+        file.sync_data().unwrap();
+        assert!(verify(deadline()).is_err());
+        assert_eq!(file.write_at(&original, offset).unwrap(), 1);
+        file.sync_data().unwrap();
+    }
+    verify(deadline()).expect("checked verification can retry after a byte mismatch");
+
+    let selection = select_indexed_s_for_exit(&runtime);
+    let RetainedExitOriginal::Imported { owner } = &selection.original else {
+        panic!("only the imported unadopted owner can close");
+    };
+    assert!(Arc::ptr_eq(owner, &imported));
+    let head = selection.identity;
+    let closed = runtime
+        .finish_retained_shutdown(&mut RetainedExitRecord::new(selection), deadline())
+        .await
+        .expect("same imported directory pair closes without adoption");
+    assert!(closed.identity == head);
+    assert!(imported.directories.lock().unwrap().is_none());
+    assert_eq!(read_retained_row(), original_row);
+    let after_close = runtime.accounting().unwrap();
+    assert_eq!(after_close.used, original_charge.used);
+    assert_eq!(after_close.unknown_held, original_charge.unknown_held);
+    assert!(runtime
+        .protected_paths()
+        .any(|path| path == native_child.as_path()));
+    assert!(runtime
+        .require_no_recovered_output_conflict("original-finite")
+        .is_err());
+    assert!(runtime.has_unreconciled_custody());
+    assert!(native_child.is_dir());
+}
+
+#[cfg(target_arch = "x86_64")]
+fn select_indexed_s_for_exit(
+    runtime: &NodeResourceRuntime,
+) -> crate::adaptive_resources::runtime::finite_vod::RetainedExitSelection {
+    runtime.begin_finite_shutdown_exit().unwrap();
+    let mut selection = None;
+    runtime
+        .visit_retained_shutdown(
+            |_| false,
+            |next| {
+                assert!(selection.replace(next).is_none());
+                Ok(())
+            },
+        )
+        .unwrap();
+    selection.expect("original S is discoverable by the checked shutdown visitor")
+}
+
+#[cfg(target_arch = "x86_64")]
+async fn read_indexed_fixture_file(
+    output: &FiniteOutput,
+    file: FiniteFile,
+) -> FiniteResponseBuffer {
+    let len = output
+        .file_len(file)
+        .await
+        .unwrap()
+        .expect("actually published file");
+    let reader = output
+        .prepare_reader(file, 0, len, len, deadline())
+        .await
+        .unwrap();
+    let mut buffer = output
+        .allocate_response_buffer(len.try_into().unwrap(), deadline())
+        .await
+        .unwrap();
+    while let Some(chunk) = reader.next_chunk(deadline()).await.unwrap() {
+        buffer.try_extend_from_slice(chunk.as_ref()).unwrap();
+    }
+    reader.close(deadline()).await.unwrap();
+    assert_eq!(buffer.len() as u64, len);
+    buffer
 }
 
 #[cfg(target_arch = "x86_64")]
