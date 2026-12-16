@@ -2127,6 +2127,7 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         bytes = bytes.checked_add(requested_vec_bytes(sinks)?)?;
         for sink in sinks {
             let plurx_core::playback::AudioSink {
+                limits: _,
                 codec,
                 max_channels: _,
                 passthrough: _,
@@ -2135,7 +2136,8 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
             } = sink;
             bytes = bytes
                 .checked_add(codec.capacity())?
-                .checked_add(requested_vec_bytes(sample_rates_hz)?)?;
+                .checked_add(requested_vec_bytes(sample_rates_hz)?)?
+                .checked_add(sink.limits_heap_bytes()?)?;
         }
     }
     for values in [containers, transports, subtitle_overlays] {

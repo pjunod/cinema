@@ -278,6 +278,9 @@ impl DeviceProfile {
         };
         // A sink that lists no rates is the flat `achannels` ceiling: no
         // decoder or route evidence beyond a channel count.
+        if sink.limits.is_some() {
+            return sink.source_path(stream).is_some();
+        }
         if sink.sample_rates_hz.is_empty() {
             return self.allows_audio(&stream.codec) && channels <= sink.max_channels;
         }
@@ -285,6 +288,7 @@ impl DeviceProfile {
             return true;
         }
         sink.passthrough
+            && sink.generic_receiver_accepts(stream)
             && channels <= sink.max_channels
             && stream.sample_rate.is_some_and(|rate| {
                 u32::try_from(rate)

@@ -2970,6 +2970,7 @@ async fn continuous_worker_roles_resolve_video_only_and_one_cpu_soundtrack() {
         v: 2,
         audio: vec!["aac".into()],
         audio_sinks: vec![plurx_core::playback::AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 2,

@@ -549,6 +549,7 @@ impl DeviceCaps {
                 .into_iter()
                 .flat_map(|max_channels| {
                     legacy.audio_codecs.iter().map(move |codec| AudioSink {
+                        limits: None,
                         evidence: None,
                         codec: codec.clone(),
                         max_channels,
@@ -676,6 +677,7 @@ impl DeviceCaps {
                 || !sink.passthrough
                 || sink.sample_rates_hz.is_empty()
                 || sink.evidence.is_some()
+                || sink.limits.is_some()
         }) {
             return Err(
                 "hls_audio_sinks requires a supported passthrough codec and source sample rates",
@@ -714,6 +716,7 @@ impl DeviceCaps {
             Some(_) => return Err("audio_sink_version is not supported"),
         };
         for sink in &self.audio_sinks {
+            sink.validate_limits()?;
             let Some(evidence) = sink.evidence else {
                 if versioned {
                     return Err("audio_sinks entries require evidence under audio_sink_version");

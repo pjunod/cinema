@@ -3,6 +3,7 @@ package tv.plurx.app.player
 import tv.plurx.app.data.AudioSinkClaim
 import tv.plurx.app.data.CreateSessionReq
 import tv.plurx.app.data.ReopenReason
+import tv.plurx.app.data.canonicalPaths
 import tv.plurx.app.data.withAudioClaim
 
 /**
@@ -58,7 +59,7 @@ internal class AudioRouteReopenState {
     fun decide(session: String?, installed: List<AudioSinkClaim>?, current: List<AudioSinkClaim>): Attempt? {
         if (inFlight != null || session == null || installed == null) return null
         if (!differs(installed, current)) return null
-        val attempt = Attempt(session, current)
+        val attempt = Attempt(session, current.canonicalPaths())
         if (attempt == refused) return null
         inFlight = attempt
         return attempt
@@ -97,7 +98,8 @@ internal class AudioRouteReopenState {
         const val QUIET_MS = 750L
 
         /** The installed session was created for a different canonical claim than the route now makes. */
-        fun differs(installed: List<AudioSinkClaim>, current: List<AudioSinkClaim>): Boolean = installed != current
+        fun differs(installed: List<AudioSinkClaim>, current: List<AudioSinkClaim>): Boolean =
+            installed.canonicalPaths() != current.canonicalPaths()
     }
 }
 
