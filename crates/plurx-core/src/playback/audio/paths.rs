@@ -169,6 +169,18 @@ impl AudioSink {
                 return Err("invalid or duplicate audio path");
             }
         }
+        // The fallback encoder preserves mono and otherwise can always
+        // reduce to stereo. Both outputs use the canonical 48 kHz clock.
+        if self.codec.trim().eq_ignore_ascii_case("aac")
+            && ![Layout::Mono, Layout::Stereo].iter().all(|layout| {
+                limits
+                    .paths
+                    .iter()
+                    .any(|p| p.layout == *layout && p.sample_rate_hz == super::AUDIO_SAMPLE_RATE)
+            })
+        {
+            return Err("detailed AAC requires mono and stereo at 48 kHz");
+        }
         Ok(())
     }
 
@@ -182,6 +194,10 @@ impl AudioSink {
     pub(in crate::playback) fn source_path(&self, s: &AudioStream) -> Option<PathKind> {
         let f = SourceFormat::from_stream(s)?;
         let rate = u32::try_from(s.sample_rate?).ok()?;
+        self.format_path(f, rate)
+    }
+
+    pub(super) fn format_path(&self, f: SourceFormat, rate: u32) -> Option<PathKind> {
         self.limits
             .as_ref()?
             .paths
@@ -262,6 +278,62 @@ mod tests {
                 .contains(reason.unwrap_or("no single audio path")),
             "{delivery:?}"
         );
+    }
+
+    #[test]
+    fn sealed_copy_requires_the_original_path_on_replay() {
+        let s = source("DTS", "5.1", 6, 48000);
+        let mut claim = AudioClaim::for_muxed_copy(&caps(), Some(&s), 0)
+            .unwrap()
+            .unwrap();
+        let route = claim.muxed_copy_route();
+        assert!(claim.valid_snapshot());
+        claim.sinks[0].limits = None;
+        assert!(!claim.valid_snapshot());
+        claim.sinks.clear();
+        claim.decoders.clear();
+        assert!(resolve_audio(Some(&s), &claim.profile(), route, 0).transcodes());
+    }
+
+    #[test]
+    fn detailed_truehd_receiver_needs_no_local_decoder() {
+        let mut c = caps();
+        c.audio = vec!["aac".into()];
+        c.hls_truehd_sample_entry = Some("mlpa".into());
+        let sink = &mut c.audio_sinks[0];
+        sink.codec = "truehd".into();
+        let e = sink.evidence.as_mut().unwrap();
+        e.decode = false;
+        e.offload = false;
+        let paths = &mut sink.limits.as_mut().unwrap().paths;
+        paths.truncate(1);
+        paths[0].profile = SourceProfile::Truehd;
+        let mut s = source("TrueHD", "5.1", 6, 48000);
+        s.codec = "truehd".into();
+        let claim = AudioClaim::from_caps(&c).unwrap().unwrap();
+        assert!(claim.admits_split_truehd(&s, 0));
+        s.profile = Some("Dolby TrueHD + Dolby Atmos".into());
+        assert!(!claim.admits_split_truehd(&s, 0));
+    }
+
+    #[test]
+    fn detailed_aac_cannot_exclude_the_fallback_clock_or_mono() {
+        let mut c = caps();
+        let sink = &mut c.audio_sinks[0];
+        sink.codec = "aac".into();
+        let paths = &mut sink.limits.as_mut().unwrap().paths;
+        paths.truncate(1);
+        paths[0].profile = SourceProfile::AacLc;
+        paths[0].layout = Layout::Stereo;
+        assert!(sink.validate_limits().is_err());
+        let paths = &mut sink.limits.as_mut().unwrap().paths;
+        paths.push(AudioPath {
+            layout: Layout::Mono,
+            ..paths[0]
+        });
+        assert!(sink.validate_limits().is_ok());
+        sink.limits.as_mut().unwrap().paths[0].sample_rate_hz = 44100;
+        assert!(sink.validate_limits().is_err());
     }
 
     #[test]

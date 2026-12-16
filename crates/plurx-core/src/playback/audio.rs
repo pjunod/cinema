@@ -98,6 +98,9 @@ impl AudioClaim {
                 caps.audio
                     .iter()
                     .any(|codec| codec.trim().eq_ignore_ascii_case("truehd"))
+                    || caps.audio_sinks.iter().any(|sink| {
+                        sink.limits.is_some() && sink.codec.trim().eq_ignore_ascii_case("truehd")
+                    })
             }),
             muxed_copy: None,
         }))
@@ -196,8 +199,25 @@ impl AudioClaim {
     }
 
     pub fn valid_snapshot(&self) -> bool {
-        self.muxed_copy.is_none_or(|claim| claim.index >= 0)
-            && self.decoders.len() <= 6
+        self.muxed_copy.is_none_or(|claim| {
+            let detailed = self
+                .sinks
+                .iter()
+                .find(|s| s.codec == claim.codec.codec() && s.limits.is_some());
+            claim.index >= 0
+                && match (claim.format, detailed) {
+                    (None, None) => true,
+                    (Some(f), Some(sink)) => {
+                        f.profile.codec() == claim.codec.codec()
+                            && Some(i64::from(f.layout.channels())) == claim.channels
+                            && claim
+                                .sample_rate
+                                .and_then(|r| u32::try_from(r).ok())
+                                .is_some_and(|rate| sink.format_path(f, rate).is_some())
+                    }
+                    _ => false,
+                }
+        }) && self.decoders.len() <= 6
             && self.decoders.iter().all(|codec| {
                 matches!(
                     codec.as_str(),
@@ -1025,7 +1045,7 @@ pub fn resolve_audio(
                 }))
     });
     let legacy_codec = legacy_claim || explicit_sink.is_none();
-    let qualified_muxed_copy = matches!(route, AudioRoute::MuxedFmp4Copy(claim) if claim.matches(source) && (detailed.is_none() || (path.is_some() && claim.format.is_some())));
+    let qualified_muxed_copy = matches!(route, AudioRoute::MuxedFmp4Copy(claim) if claim.matches(source) && (if detailed.is_some() { path.is_some() && claim.format.is_some() } else { claim.format.is_none() }));
     let normal_copy = route_admits_copy(route, &codec)
         && (sink_admits
             || (legacy_codec
