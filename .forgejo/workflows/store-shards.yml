@@ -86,7 +86,7 @@ jobs:
             store-contract-export/rustc-vv.txt
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 2
       - name: Bound persistent BuildKit state
         if: always() && steps.buildx-cache.outputs.local == 'true'
         env:

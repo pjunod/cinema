@@ -302,6 +302,18 @@ test deliberately_skipped ... ignored
             with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
                 proof.selected_preflight_projection(changed)
 
+    def test_apk_retention_preserves_reviewed_preflight(self):
+        path = '.forgejo/workflows/ci.yml'
+        before = proof.retention.git_bytes('0f2c51078801934fc751ecf5d202a12691ffe753', path)
+        marker = b'          name: android-tv-instrumentation-apks\n'
+        prefix, upload, rest = before.partition(marker)
+        self.assertTrue(upload)
+        step, boundary, tail = rest.partition(b'\n  android_device:')
+        self.assertEqual(step.count(b'retention-days: 1\n'), 1)
+        after = prefix + upload + step.replace(b'retention-days: 1\n', b'retention-days: 2\n') + boundary + tail
+        self.assertEqual(proof.selected_preflight_projection(after),
+                         proof.selected_preflight_projection(before))
+
     def test_combined_structure_gate_and_playback_info_workflow_is_only_both_reviewed_changes(self):
         import hashlib
         path = '.forgejo/workflows/ci.yml'
