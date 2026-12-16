@@ -3,10 +3,13 @@ package tv.plurx.app.ui
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.ItemDetail
+import tv.plurx.app.livetv.liveTvHoldsPicture
 import tv.plurx.app.livetv.liveTvTabletopPicture
 
 class WindowFoldTest {
@@ -142,5 +145,19 @@ class WindowFoldTest {
         // A single old page never fills a pair.
         assertNull(renderedFor(RenderedSpread(pair, Result.success(listOf("p2"))), pair))
         assertNull(renderedFor<String>(null, pair))
+    }
+
+    @Test
+    fun liveTvKeepsTheTabletopPictureWhileAChannelTunes() {
+        // Playing, and a refresh while playing.
+        assertTrue(liveTvHoldsPicture(playing = true, busy = false, watching = true))
+        assertTrue(liveTvHoldsPicture(playing = true, busy = true, watching = true))
+        // Replacing one channel with another, or a first tune: busy, watching, not yet playing.
+        assertTrue(liveTvHoldsPicture(playing = false, busy = true, watching = true))
+        // Loading the lineup: busy with nothing watched.
+        assertFalse(liveTvHoldsPicture(playing = false, busy = true, watching = false))
+        // Stopped, or failed (busy cleared).
+        assertFalse(liveTvHoldsPicture(playing = false, busy = false, watching = false))
+        assertFalse(liveTvHoldsPicture(playing = false, busy = false, watching = true))
     }
 }

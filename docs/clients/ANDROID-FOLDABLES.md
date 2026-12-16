@@ -84,15 +84,37 @@ viewer's preferences (`playerCompanion`).
 
 ## 4. Live TV
 
-Half folded with a horizontal hinge while a channel plays, the screen goes
-edge to edge: the picture takes the whole area above the hinge, and below it
-sit the browser's toolbar (with Back, since the top bar is gone; Leave, Stop,
-On now, Guide, Recordings, Favorites, Search, Layout, More), the watched
-channel with Captions, and the guide or On now list. Tabletop wins over full
-screen: full screen is remembered and returns on unfolding, Back in tabletop
-leaves Live TV as the browser's Back does, and the full-screen input adapter
-and immersive overlay do not apply. Choosing the playing channel in tabletop
-does nothing rather than go full screen.
+Half folded with a horizontal hinge while a channel plays or tunes, the
+screen goes edge to edge: the picture takes the whole area above the hinge,
+and below it sit the browser's toolbar on one row (Leave, Stop, On now, Guide,
+Recordings, Favorites, Search, Layout, More; the status line is dropped), the
+watched channel with Captions, and the guide or On now list.
+
+`liveTvHoldsPicture(playing, busy, watching)` decides whether Live TV holds
+the picture area: while a channel plays, and while one tunes, first or in
+place of another (busy with a channel being watched). A channel change from
+the guide below the hinge therefore keeps tabletop, with the picture area
+black and the "Starting …" message in it until the new channel attaches.
+Loading the lineup (busy, nothing watched), a stop and a failure (both clear
+`busy` and `watching`) give up the area, and the browser returns.
+
+Tabletop wins over full screen: full screen is remembered and returns on
+unfolding, and the full-screen input adapter and immersive overlay do not
+apply. Choosing the playing channel in tabletop does nothing rather than go
+full screen. There is no separate Back button: the top bar's Back only
+navigates away (Live TV then stops unless something retains it), Leave stops
+the channel and navigates away, and the system Back gesture still does the
+former. Stream info, which full screen's controls offer elsewhere, is in the
+toolbar's More, and opens as the bottom sheet; info open in full screen stays
+open as that sheet when the device folds and returns to the full-screen panel
+on unfolding. The sheet's Pin sets full screen with the strip pinned, which
+tabletop ignores until the device unfolds. Captions open as the same dialog
+in every arrangement. Full screen's own More menu is closed on entering
+tabletop, since nothing would draw it.
+
+The Guide's channel column (‹ Now › wrapping, names clipped under their
+numbers) looks the same on main's flat Guide at this width: it uses the
+television grid metrics. That is pre-existing and not changed here.
 
 Unlike the library player, Live TV's arrangements each compose their own
 `PlayerView` (`LiveTvPlayerSurface`), so a posture change builds a new view on

@@ -262,7 +262,6 @@ private fun renderPdfPage(renderer: PdfRenderer, pageIndex: Int): Bitmap {
     }
 }
 
-/** How a spread sits around the hinge. */
 /** Pages rendered for one spread. */
 internal data class RenderedSpread<B>(val spread: ReaderSpread, val pages: Result<List<B>>)
 
@@ -270,6 +269,7 @@ internal data class RenderedSpread<B>(val spread: ReaderSpread, val pages: Resul
 internal fun <B> renderedFor(rendered: RenderedSpread<B>?, spread: ReaderSpread?): Result<List<B>>? =
     rendered?.takeIf { spread != null && it.spread == spread && it.pages.getOrNull()?.size.let { size -> size == null || size == spread.pages.size } }?.pages
 
+/** How a spread sits around the hinge. */
 internal enum class SpreadLayout {
     /** No hinge: one page, full width, scrolled, as the reader always drew it. */
     Single,

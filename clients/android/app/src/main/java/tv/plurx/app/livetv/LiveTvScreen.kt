@@ -201,8 +201,14 @@ fun LiveTvScreen(
     // top bar and of full screen, which comes back on unfolding
     // (docs/clients/ANDROID-FOLDABLES.md §4).
     val (screenNodeModifier, screenNode) = rememberNodeFold()
-    val tabletopPicture = if (wideBrowser && !television && !isInPip && state.playing) liveTvTabletopPicture(screenNode) else null
+    val tabletopPicture = if (wideBrowser && !television && !isInPip && liveTvHoldsPicture(state.playing, state.busy, state.watching != null)) {
+        liveTvTabletopPicture(screenNode)
+    } else null
     val tabletop = tabletopPicture != null
+    // Full screen's More menu is not drawn in tabletop. Left open, it would
+    // hold the remote and the idle timer with nothing on screen, and come
+    // back on unfolding.
+    LaunchedEffect(tabletop) { if (tabletop) showingMore = false }
     tv.plurx.app.ui.ImmersiveSurface(active = fullscreen || isInPip || tabletop)
     // `backFocus` is attached to the phone nav bar's Back button, which no
     // longer exists on television. Asking for it there is a silent no-op that
@@ -646,7 +652,7 @@ fun LiveTvScreen(
         if (wideBrowser && (!fullscreen || tabletop) && !isInPip) {
             WideLiveTvBrowser(
                 tabletopPicture = tabletopPicture,
-                onBack = onBack,
+                onInfo = if (tabletop) ({ showingInfo = true }) else null,
                 state = state,
                 controller = controller,
                 channels = visible,
@@ -1159,7 +1165,8 @@ fun LiveTvScreen(
         }
     }
     LaunchedEffect(controller.player) { showingCaptions = false }
-    if (showingInfo && !fullscreen && liveInfo != null) {
+    // In tabletop the remembered full screen is not drawn, so info is the sheet.
+    if (showingInfo && (!fullscreen || tabletop) && liveInfo != null) {
         ModalBottomSheet(
             onDismissRequest = { showingInfo = false },
             containerColor = tv.plurx.app.ui.theme.VideoChrome.background,
@@ -1490,8 +1497,8 @@ private fun WideLiveTvBrowser(
     onManual: (String, Long, Long, String) -> Unit,
     /** Half folded on a table: the picture's height above the hinge (LiveTvScreen). */
     tabletopPicture: androidx.compose.ui.unit.Dp? = null,
-    /** Tabletop has no top bar: its Back sits in this toolbar. */
-    onBack: (() -> Unit)? = null,
+    /** Tabletop: stream info, which full screen offers elsewhere, joins More. */
+    onInfo: (() -> Unit)? = null,
 ) {
     var layoutOpen by remember { mutableStateOf(false) }
     var moreOpen by remember { mutableStateOf(false) }
@@ -1531,7 +1538,19 @@ private fun WideLiveTvBrowser(
     // Tabletop: the picture fills the half above the hinge, the same player
     // drawn by one more host (LiveTvPlayerSurface); everything else is below.
     if (tabletopPicture != null) {
-        Box(Modifier.fillMaxWidth().height(tabletopPicture).background(Color.Black)) { playerSurface() }
+        Box(Modifier.fillMaxWidth().height(tabletopPicture).background(Color.Black)) {
+            playerSurface()
+            // A channel change keeps tabletop: the picture area waits, black,
+            // with what is starting, until the new channel attaches.
+            if (!state.playing) {
+                Text(
+                    state.message,
+                    color = Color.White,
+                    style = type.primary,
+                    modifier = Modifier.align(Alignment.Center).padding(16.dp),
+                )
+            }
+        }
         LocalWindowFold.current?.let { fold ->
             val density = androidx.compose.ui.platform.LocalDensity.current
             Spacer(Modifier.height(with(density) { (fold.bottom - fold.top).toDp() } + 8.dp))
@@ -1553,9 +1572,6 @@ private fun WideLiveTvBrowser(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        if (tabletopPicture != null && onBack != null) {
-            TextButton(onClick = onBack, compact = true) { Text("‹ Back", style = type.primary) }
-        }
         // Leaving and stopping are basic controls, so they lead the row
         // rather than closing out the More menu.
         TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag("live-tv-leave")) {
@@ -1579,7 +1595,8 @@ private fun WideLiveTvBrowser(
             onBrowse(LiveTvBrowseView.Guide)
         }
         LiveTvSegment("Recordings", recordingsOpen) { onRecordings(true) }
-        Text(
+        // Tabletop drops the status line so the toolbar keeps to one row.
+        if (tabletopPicture == null) Text(
             buildString {
                 val shown = channels.size
                 val total = state.channels.size
@@ -1638,6 +1655,12 @@ private fun WideLiveTvBrowser(
                     DropdownMenuItem(
                         text = { Text("Captions") },
                         onClick = { moreOpen = false; onCaptions() },
+                    )
+                }
+                if (state.playing && onInfo != null) {
+                    DropdownMenuItem(
+                        text = { Text("Stream info") },
+                        onClick = { moreOpen = false; onInfo() },
                     )
                 }
                 DropdownMenuItem(
@@ -1977,6 +2000,15 @@ private fun WideLiveTvBrowser(
         }
     }
 }
+
+/**
+ * Whether Live TV holds the picture area: while a channel plays, and while
+ * one is tuning in place of another or for the first time (busy with a
+ * channel being watched). Not while the lineup loads, after a stop or after
+ * a failure, which clear `busy` and `watching`.
+ */
+internal fun liveTvHoldsPicture(playing: Boolean, busy: Boolean, watching: Boolean): Boolean =
+    playing || busy && watching
 
 /** Least picture height above the hinge, and least room for the guide below it. */
 internal val LiveTvTabletopMinPicture = 140.dp
