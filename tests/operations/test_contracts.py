@@ -4186,6 +4186,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("type=gha,mode=max,scope=cluster-store-build", build)
         share = workflow_step_blocks(build_job)["Share the Store test binary with the shards"]
         self.assertIn("name: store-contract-binary", share)
+        self.assertRegex(share, r"(?m)^          retention-days: 2$")
         # The aggregate collects `cluster-store-shard-*`; the binary must not match.
         self.assertFalse("store-contract-binary".startswith("cluster-store-shard-"))
         fetch = workflow_step_blocks(shard)["Fetch the shared Store test binary"]
@@ -4541,6 +4542,8 @@ assert.equal(context.ACT_TIMER, null);
         apk_build = jobs["android_apks"]
         self.assertIn("run: make android-instrumentation-build", apk_build)
         self.assertIn("name: android-tv-instrumentation-apks", apk_build)
+        upload = workflow_step_blocks(apk_build)["Upload app and test APKs"]
+        self.assertRegex(upload, r"(?m)^          retention-days: 2$")
         self.assertIn("name: android-tv-instrumentation-apks", android_device)
         self.assertIn('ANDROID_ADB_SERVER_PORT: "5138"', android_device)
         self.assertEqual(android_device.count("emulator-port: 5584"), 2)
