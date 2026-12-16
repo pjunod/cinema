@@ -39,11 +39,12 @@ list. `adb shell wm density <n>` reproduces the old relaunch on any device.
 
 ## 3. The player
 
-`player/PlayerStage.kt` decides one of three arrangements. The video surface
-is composed once in every arrangement; only its padding changes, so a posture
-change or the panel toggle moves and resizes the existing `PlayerView` and
-never recreates the view, the surface, the player or the session, and never
-re-decides quality. The playback info panel's refit (`playbackInfoPictureInsets`)
+`player/PlayerStage.kt` decides one of three arrangements, for the library
+player and for downloads (`OfflinePlayerScreen`, which has no companion
+panel). In the library player the video surface is composed once in every
+arrangement; only its padding changes, so a posture change or the panel
+toggle moves and resizes the existing `PlayerView` and never recreates the
+view, the surface, the player or the session, and never re-decides quality. The playback info panel's refit (`playbackInfoPictureInsets`)
 combines with it: each side gives up the larger inset.
 
 | Stage | When | Layout |
@@ -58,6 +59,22 @@ the input contract's inline chrome already describes: idle and a tap on the
 picture do nothing, and Back leaves at once instead of hiding first
 (`dockedOutcome`).
 
+Visibility is state, not a moment: what is on screen is the viewer's chrome
+request or the docked stage (`DockedChrome`), read through a `State`, so a
+timer or callback started before a fold sees the stage as it is now. The idle
+timer does not run while docked (`idleHideArmed`); undocking shows the overlay
+chrome and the timer hides it again.
+
+The docked transport grows with its dock (`transportScale`): from today's
+size at 200 dp of dock to the approved 96 dp play and 68 dp skips at 400 dp,
+limited by the width five buttons need. On a table the dock also offers Next
+episode, found by the lookup autoplay uses; a film or a last episode gets none.
+
+Each player builds its media session with its own id. Moving to the next
+video composes the next player before the last is disposed, and two sessions
+with Media3's default empty id cannot coexist: on main, autoplay of the next
+episode crashed the app.
+
 The companion panel's right column is the season (read through the same item
 reads the next-episode lookup uses); a film, an audiobook or a failed read
 shows the overview the player already holds, so it is never empty. Choosing
@@ -67,12 +84,20 @@ viewer's preferences (`playerCompanion`).
 
 ## 4. Live TV
 
-Half folded with a horizontal hinge, `WideLiveTvBrowser` draws the picture
-above the hinge and the guide (or the On now list) below it, with the
-watched channel, Captions and Fullscreen on one row. The tuner session and the
-player are untouched; like every Live TV arrangement, the new host builds its
-own `PlayerView` for the same player (`LiveTvPlayerSurface`), so nothing is
-retuned and no second tuner lease is taken.
+Half folded with a horizontal hinge while a channel plays, the screen goes
+edge to edge: the picture takes the whole area above the hinge, and below it
+sit the browser's toolbar (with Back, since the top bar is gone; Leave, Stop,
+On now, Guide, Recordings, Favorites, Search, Layout, More), the watched
+channel with Captions, and the guide or On now list. Tabletop wins over full
+screen: full screen is remembered and returns on unfolding, Back in tabletop
+leaves Live TV as the browser's Back does, and the full-screen input adapter
+and immersive overlay do not apply. Choosing the playing channel in tabletop
+does nothing rather than go full screen.
+
+Unlike the library player, Live TV's arrangements each compose their own
+`PlayerView` (`LiveTvPlayerSurface`), so a posture change builds a new view on
+the same ExoPlayer: the view is recreated, the player, the tuner session and
+the lease are not, and nothing is retuned.
 
 ## 5. The series page
 
@@ -83,7 +108,8 @@ right of it, each in its own list. Either side narrower than its least width
 rail the left side of an 852 dp screen is about 218 dp, so Meridian keeps one
 column. A television never splits. Every section and action of the single
 column is still drawn; companion-remote keys scroll the pane they are in
-(`detailRemoteTarget`).
+(`detailRemoteTarget`). Seasons, or any poster children, fill the right pane
+as a grid of 132 dp posters (`detailChildColumns`).
 
 ## 6. The PDF reader
 
@@ -93,7 +119,9 @@ stands alone across both sides and its portrait partner alone on its own
 side, so the pairing after it does not shift (`readerSpread`). Each page fits
 whole on its side; one pinch zooms and pans the spread, 1x to 4x. Pages are
 rendered one at a time under the existing render lock with the same bitmap
-bounds. Without a hinge the reader is unchanged.
+bounds, and travel with the spread they were rendered for
+(`RenderedSpread`): while a page turn renders, the old bitmaps are never drawn
+under the new spread's layout or label. Without a hinge the reader is unchanged.
 
 ## 7. What an emulator cannot show
 
