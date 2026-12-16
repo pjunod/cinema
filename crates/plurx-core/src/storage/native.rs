@@ -491,7 +491,7 @@ mod tests {
                 .sqlite
                 .sharing_sealed_census()
                 .await
-                .unwrap()
+                .expect("read native sharing credential census")
                 .sealed_rows(),
             0
         );
@@ -500,7 +500,7 @@ mod tests {
                 .sqlite
                 .sealed_trakt_row_census()
                 .await
-                .unwrap()
+                .expect("read native Trakt credential census")
                 .sealed_rows(),
             0
         );
