@@ -1,14 +1,16 @@
 # Audio: pass through when possible, best supported quality otherwise, on every transport
 
-**Status** Proposal, revised after review R-A5127D4B round 1 · **Date** 2026-12-05 · **Effort** E-7C1CCB6AAD
-(umbrella; slice E-13ACC64C38 owns draft PR #2267) · **Author** Claude (Fable)
+**Status** In progress · Review R-A5127D4B round 2 · Updated 2026-12-15 · Effort E-7C1CCB6AAD
 
-This is a plan, not an implementation. It extends
-[AUDIO-RESOLVED-INDEPENDENTLY.md](AUDIO-RESOLVED-INDEPENDENTLY.md), which
-stays the design of record for what already landed (M1–M5). Nothing here has
-been built or tested. The survey behind section 2 was read from main at
-`7d0ccbebd` and from `4239cc93f` (#2267); device behaviour is quoted from the
-E-13ACC64C38 evidence, not re-measured.
+The [original audio design](AUDIO-RESOLVED-INDEPENDENTLY.md) covers M1–M5.
+The versioned claim and shared resolver landed in #2321. Split JOC
+signalling (#2410), object-aware prepared switches (#2411) and measured
+sibling selection (#2419) also landed. The [carrier matrix](AUDIO-CARRIER-QUALIFICATION.md)
+tracks outstanding player qualification. Encoded VOD companions and
+profile-specific sink limits below are design requirements still to build.
+
+Section 2 records the original survey at `7d0ccbebd` and `4239cc93f` (#2267).
+Device observations there come from sibling E-13ACC64C38.
 
 ## 1. Required behaviour (owner, 2026-12-05)
 
@@ -123,14 +125,25 @@ qualification; the receipt is decoded or passed-through output with correct
 grouping, master signalling, seeks and picture mode, checked on actual
 packets. Unqualified cells stay refused and fall back.
 
-**Encoded VOD [F-3].** The encoded window keeps its canonical producer,
-`EncodedSplitV1` sealing and the muxed AAC lattice as its fallback. A
-non-AAC soundtrack is added as a **versioned companion rendition**: its own
-verified packet (or derivative) index mapped onto the same video
-presentation clock, with independently keyed init and segments. It never
-reuses the film-global 1024-sample cuts, preroll or producer keys, so a cold
-seek cannot hit a stale AAC entry. Tests: overlapping windows, first and
-last samples, producer restart, remote replay and reuse of a legacy cache.
+**Encoded VOD [F-3, F-12].** Keep the canonical producer, `EncodedSplitV1`
+sealing and muxed AAC fallback. Use that producer only when it emits the
+selected audio essence with the required packet timing. Every other selection
+needs a versioned companion rendition, including untouched AAC. For example,
+a 44.1 kHz AAC-LC copy cannot inherit the canonical 48 kHz encoder's
+1024-sample cuts or preroll.
+
+Map the companion's verified packet or derivative index onto the video
+presentation clock. Preserve its own priming, packet boundaries and end trim.
+Key init and segments independently by source generation, selected track,
+rendition version, recipe and index identity. A legacy cache hit may serve
+only the canonical fallback. Until a companion is available, report the
+actual fallback and its reason.
+
+Force video encoding with subtitle burn and compare a copied 44.1 kHz AAC
+track against split copy. Check packet hashes and first and last presentation
+times across overlapping windows, cold and warm seeks, producer restart and
+remote replay. Repeat with 48 kHz source AAC whose priming differs from the
+encoder's. Seed a legacy cache and verify both the copy and canonical fallback.
 
 **Sync offset [F-4].** A non-zero `audio_offset_ms` stays an encode on the
 existing filter path (`transcode/mod.rs`: silence for positive, trim and
@@ -292,6 +305,22 @@ on, so a probe republish drops the record.
   answer. Without the version, documents keep their current fields, meaning
   and serialized bytes. The muxed-HLS `hls_audio_sinks` claim keeps its own
   shape until the claim fields collapse.
+- **Profile and path limits [F-13], required before merging the claim fields.**
+  Version the detailed claim separately from v2. For each codec and profile,
+  report independent tuples of path (local decode, hardware offload or
+  receiver passthrough), accepted layouts, sample rates and object support.
+  Match the complete source against one tuple on the current route. Never
+  combine a decoder's layout with a receiver's rate. A sample entry proves
+  carriage only. Unknown profiles and missing evidence grant no new copy
+  capability. Keep existing v2 and unversioned readers compatible, with no
+  inference of HD passthrough from generic DTS. Include the canonical tuples
+  in the route comparison and replace them on route change.
+  Test DTS core and DTS-HD MA at identical 5.1 and 48 kHz. Only a receiver
+  claiming MA may take the full MA bitstream. A core-only receiver needs
+  verified core extraction or the next ranked fallback. Independently test
+  a local MA decoder at 7.1 and 96 kHz with a stereo output, a 48 kHz-only
+  offload path and a 5.1 receiver. Remove each path in turn and verify the
+  reason, delivered format and route reopen. Repeat with unknown profile.
 - **Decision and identity [F-8]:** `AudioDelivery` records essence
   provenance and whether objects survive. Byte identity includes everything
   that changes bytes. Decoder compatibility for prepared handoffs is
@@ -336,7 +365,10 @@ extension and `dec3` complexity; HLS `CHANNELS` matching it; sustained
 audible playback and a seek; the device's own indication (U7 input/render
 mode; Sonos app Now Playing "Dolby Atmos", with the Apple TV audio settings
 recorded); and a plain E-AC-3 control under the same settings. Delivered-JOC
-evidence and device-rendering evidence are recorded separately. If an
+evidence and device-rendering evidence are recorded separately.
+When both encoder chains are available, compare the same source excerpt
+with matched layout, bitrate and playback settings. Retain each chain’s
+packet, signalling, seek and rendering results per setup. If an
 encoder or renderer receipt cannot be obtained, the effort records the
 concrete blocker (AC-7).
 
@@ -347,10 +379,9 @@ is admitted with it, and the split master writes `CHANNELS="{n}/JOC"` (Apple
 HLS Authoring Specification) instead of the bed channel count; before this a
 selected Atmos E-AC-3 track failed the split generation outright. Rolling
 native split still refuses a JOC init at projection (its one rendition is an
-encode), and encoded VOD stays AAC. Not yet: `AudioDelivery` does not record
-that objects survive (3.3, F-8), so `presentation_identity` cannot refuse a
-prepared successor that drops JOC at a splice; and rank 2 still waits for the
-equivalence fact.
+encode), and encoded VOD stays AAC. #2411 protects the object contract across
+prepared switches. #2419 supplies measured sibling evidence where companion
+copy is supported. A failed measurement leaves the selected program in place.
 
 ### 3.5 Clients and route changes [F-10]
 
