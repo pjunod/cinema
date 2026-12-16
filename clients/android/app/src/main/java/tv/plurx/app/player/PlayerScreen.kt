@@ -953,6 +953,7 @@ private fun PlayerContent(
     } ?: PlayerStage.Overlay
     val companionHidden = stage !is PlayerStage.Companion && stage !is PlayerStage.Tabletop && stageNode != null &&
         companionFits(stageNode.width, stageNode.height, videoAspectRatio, television, isInPip, plan.isAudioOnly)
+    // A docked transport is always shown: dockedOutcome never hides it.
     LaunchedEffect(stage.docked) { if (stage.docked) controlsVisible = true }
     // The panel, its quality chip, and the wait overlay consume session status.
     // Prepared replacement is also checked by the controller itself.
@@ -1807,7 +1808,7 @@ private fun PlayerContent(
                 onDismiss = { enhancementJob = null },
             )
         }
-        if (playbackTransportOnScreen(isInPip, controlsVisible || stage.docked, panel, blockingFault != null)) {
+        if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null)) {
             Controls(
                 modifier = stage.controlsModifier(),
                 docked = stage.docked,

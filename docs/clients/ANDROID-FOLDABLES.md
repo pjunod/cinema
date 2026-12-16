@@ -1,5 +1,7 @@
 # Cinema for Android on foldables
 
+**Status:** built; phone acceptance open · **Written:** 2026-12-16
+
 How the Android app uses a foldable's hinge, and why folding never restarts
 playback. Built 2026-12-16 for the Pixel 10 Pro Fold (inner screen
 2076 x 2152 px, about 852 x 883 dp); every rule below is decided from the
