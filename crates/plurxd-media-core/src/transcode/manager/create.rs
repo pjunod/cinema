@@ -5321,6 +5321,16 @@ impl TranscodeManager {
                 req.vod_copy_layout,
                 Some(VodCopyLayout::PendingEncodedV1 | VodCopyLayout::EncodedCompanionV1 { .. })
             );
+        // No amount of waiting can admit the independent copy worker
+        // below its fixed floor. Avoid the packet census and init wait.
+        // Recovery requires one child and will refuse this empty set.
+        if encoded
+            && crate::vodencode::source_copy_policy(self.store.as_ref())
+                .await
+                .is_none_or(|(_, budget)| budget < crate::vodencode::SOURCE_COPY_CPU_THREADS)
+        {
+            return Ok(Vec::new());
+        }
         if !encoded && (encoding.is_some() || !split_copy_eligible(req, file)) {
             return Ok(Vec::new());
         }

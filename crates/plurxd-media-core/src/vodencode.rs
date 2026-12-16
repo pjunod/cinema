@@ -1563,7 +1563,9 @@ impl EncodePermit {
 /// The node's pool policy for a Source copy: hardware cap and software
 /// budget, defaulted exactly as encoder admission defaults them. A read that
 /// fails or outlives its bound closes admission.
-async fn source_copy_policy(store: &dyn plurx_core::store::Store) -> Option<(usize, usize)> {
+pub(crate) async fn source_copy_policy(
+    store: &dyn plurx_core::store::Store,
+) -> Option<(usize, usize)> {
     let Ok(Ok((hardware, software))) = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         plurx_core::resource_settings::admission_pair(store),

@@ -1661,6 +1661,13 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         )
         .await
         .expect("attested source metadata");
+    // The video encoder and the independent copy worker run together.
+    // A small runner's automatic two-thread pool can admit only the
+    // video. Use the split admission fixture's budget for both roles.
+    store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "8")
+        .await
+        .expect("video and soundtrack budget");
     let runtime = crate::test_runtime::for_finite_serving().await;
     let manager = TranscodeManager::new(
         Arc::clone(&store),
@@ -1677,9 +1684,12 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
     ));
     // The daemon's global playback budget over the renditions it serves.
     if let Some(runtime) = &runtime {
-        manager.vod.register_playback_cache(
-            &runtime.playback_budget(store, vec![base.path().join("manager").join("renditions")]),
-        );
+        manager
+            .vod
+            .register_playback_cache(&runtime.playback_budget(
+                Arc::clone(&store),
+                vec![base.path().join("manager").join("renditions")],
+            ));
     }
     let mut req = SessionRequest {
         split_audio: true,
@@ -1878,6 +1888,33 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         .await
         .is_none_or(|p| matches!(p.result, Ok(None))));
     manager.stop_session(&fallback.session_id, "fallback").await;
+
+    if rate == 44100 {
+        store
+            .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "2")
+            .await
+            .expect("small software pool");
+        req.audio_offset_ms = 0;
+        req.request_id = Some("small-pool".into());
+        let small = Box::pin(create_local_vod(&manager, &req, "small"))
+            .await
+            .expect("the video still fits");
+        assert!(matches!(
+            small.vod_copy_layout,
+            Some(VodCopyLayout::EncodedSplitV1 { .. } | VodCopyLayout::EncodedMuxed)
+        ));
+        assert!(small
+            .audio_delivery
+            .as_ref()
+            .expect("small pool AAC")
+            .transcodes());
+        manager.stop_session(&small.session_id, "small").await;
+        req.vod_copy_layout = start.vod_copy_layout.clone();
+        req.request_id = Some("small-pool-recovery".into());
+        assert!(Box::pin(create_local_vod(&manager, &req, "small-replay"))
+            .await
+            .is_err());
+    }
 }
 
 #[tokio::test]
