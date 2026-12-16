@@ -131,13 +131,14 @@ fn copied_aac_native_clock_keeps_packet_hashes_and_restart_boundaries() {
     init.tracks[0].timescale = 44100;
     let mut plan = crate::transcode::vod_shared_audio_plan(4100, 160);
     plan.timescale = 44100;
-    let last = plan.entries.last_mut().unwrap();
+    let last = plan.entries.last_mut().expect("last interval");
     last.duration_ticks = last.duration_ticks.div_ceil(1024) * 1024;
     let count = (last.end_ticks() / 1024) as u32;
     let packets = (0..count)
         .map(|i| (Sha256::digest(i.to_be_bytes()).into(), 4))
         .collect();
-    let source = crate::transcode::VodSourceAudio::at_rate("aac", 2, 44100, 0, packets).unwrap();
+    let source = crate::transcode::VodSourceAudio::at_rate("aac", 2, 44100, 0, packets)
+        .expect("native AAC proof");
     let start = plan.entries[1].start_ticks / 1024;
     let mut full = PlannedAudioSegmenter::with_source_copy(
         init.clone(),
@@ -145,8 +146,10 @@ fn copied_aac_native_clock_keeps_packet_hashes_and_restart_boundaries() {
         0,
         Some(source.clone()),
     )
-    .unwrap();
-    let segments = full.push(shared_audio_fragment(0, count, None)).unwrap();
+    .expect("initial segmenter");
+    let segments = full
+        .push(shared_audio_fragment(0, count, None))
+        .expect("segment all packets");
     assert!(full.complete());
     let mut restart = PlannedAudioSegmenter::with_source_copy(
         init.clone(),
@@ -154,14 +157,14 @@ fn copied_aac_native_clock_keeps_packet_hashes_and_restart_boundaries() {
         1,
         Some(source.clone()),
     )
-    .unwrap();
+    .expect("restart segmenter");
     let resumed = restart
         .push(shared_audio_fragment(
             start as u32,
             count - start as u32,
             None,
         ))
-        .unwrap();
+        .expect("segment suffix");
     for (a, b) in segments[1..].iter().zip(&resumed) {
         assert_eq!(a.segment.bytes, b.segment.bytes);
         assert_eq!(
@@ -172,7 +175,7 @@ fn copied_aac_native_clock_keeps_packet_hashes_and_restart_boundaries() {
     assert!(restart.complete());
     let mut bad =
         PlannedAudioSegmenter::with_source_copy(init.clone(), plan.clone(), 0, Some(source))
-            .unwrap();
+            .expect("tamper control");
     let mut edited = shared_audio_fragment(0, count, None);
     edited.bytes[1] ^= 1;
     assert!(bad.push(edited).is_err());

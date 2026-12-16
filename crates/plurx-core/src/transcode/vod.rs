@@ -2578,7 +2578,7 @@ mod tests {
                 fragments: 1,
             });
         }
-        let grid = VodFrameGrid::new(24, 1).unwrap();
+        let grid = VodFrameGrid::new(24, 1).expect("24 fps grid");
         let mut recipe = VodSharedAudioRecipe {
             audio_index: 1,
             audio_offset_ms: 0,
@@ -2589,8 +2589,12 @@ mod tests {
             digest: "d".repeat(64),
         };
         let mut other = recipe.clone();
-        other.align_to_copy_video(&video, 12000, grid).unwrap();
-        recipe.align_to_encoded_video(&video, 12000, grid).unwrap();
+        other
+            .align_to_copy_video(&video, 12000, grid)
+            .expect("copy alignment");
+        recipe
+            .align_to_encoded_video(&video, 12000, grid)
+            .expect("encoded alignment");
         let plan = recipe.plan(12000);
         assert_eq!(plan.timescale, 44100);
         assert_eq!(plan.entries[1].start_ticks, 258 * 1024);
@@ -2602,7 +2606,9 @@ mod tests {
         video.entries[0].duration_ticks -= 1;
         video.entries[1].start_ticks -= 1;
         video.entries[1].duration_ticks += 1;
-        changed.align_to_encoded_video(&video, 12000, grid).unwrap();
+        changed
+            .align_to_encoded_video(&video, 12000, grid)
+            .expect("changed alignment");
         assert_eq!(changed.plan(12000), plan);
         assert_ne!(changed.digest(), recipe.digest());
     }

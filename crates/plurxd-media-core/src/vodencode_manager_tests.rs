@@ -1596,7 +1596,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         ])
         .arg(&raw)
         .output()
-        .unwrap();
+        .expect("launch source encoder");
     assert!(
         output.status.success(),
         "{}",
@@ -1608,7 +1608,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         .args(["1280", "720"])
         .arg(&authored)
         .status()
-        .unwrap()
+        .expect("author PGS")
         .success());
     // Remux complete elementary access units. The direct MKV may
     // carry encoder delay and a partial final sample on recent FFmpeg.
@@ -1620,7 +1620,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         .args(["-map", "0:a", "-c", "copy", "-f", muxer])
         .arg(&elementary)
         .status()
-        .unwrap()
+        .expect("extract complete packets")
         .success());
     assert!(std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
         .args(["-v", "error", "-nostdin", "-i"])
@@ -1632,7 +1632,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         .args(["-map", "0:v", "-map", "1:a", "-map", "2:s", "-c", "copy"])
         .arg(&source)
         .status()
-        .unwrap()
+        .expect("mux subtitle fixture")
         .success());
     let probe = plurx_core::scan::probe::probe(&source)
         .await
@@ -1707,7 +1707,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         ..reopen_request(file_id, "encoded-manager", "unused", "unused")
     };
 
-    let claim = req.audio_claim.as_mut().unwrap();
+    let claim = req.audio_claim.as_mut().expect("canonical claim");
     if rate == 44100 {
         claim.sinks[0].sample_rates_hz.insert(0, 44100);
     }
@@ -1735,17 +1735,21 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         )
     };
     assert!(soundtrack.source_copy);
-    assert!(!start.audio_delivery.as_ref().unwrap().transcodes());
+    assert!(!start
+        .audio_delivery
+        .as_ref()
+        .expect("published delivery")
+        .transcodes());
     let deadline = Instant::now() + Duration::from_secs(30);
     let master = manager
         .vod_continuous_master_before(&start.session_id, deadline)
         .await
-        .unwrap()
+        .expect("master owner")
         .result
-        .unwrap()
-        .unwrap()
+        .expect("master result")
+        .expect("split master")
         .master_text()
-        .unwrap();
+        .expect("master text");
     assert!(master.contains(entry), "{master}");
     if codec != "aac" {
         assert!(master.contains("CHANNELS=\"6\""), "{master}");
@@ -1760,11 +1764,11 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
             deadline,
         )
         .await
-        .unwrap()
+        .expect("playlist owner")
         .result
-        .unwrap()
-        .unwrap();
-    let playlist = String::from_utf8(playlist).unwrap();
+        .expect("playlist result")
+        .expect("audio playlist");
+    let playlist = String::from_utf8(playlist).expect("playlist UTF-8");
     assert!(playlist.contains(&format!("init/{}.mp4", soundtrack.init_id)));
     let mut reader = FragmentReader::new();
     let mut packets = Vec::new();
@@ -1773,7 +1777,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         playlist
             .lines()
             .filter(|l| l.ends_with(".m4s"))
-            .map(|line| line.rsplit('/').next().unwrap().to_owned()),
+            .map(|line| line.rsplit('/').next().expect("media object").to_owned()),
     ) {
         let request = crate::vodserve::ChildMediaRequest {
             role: "audio".into(),
@@ -1789,18 +1793,22 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         let mut ready = manager
             .vod_child_segment_before(&start.session_id, &request, deadline)
             .await
-            .unwrap()
+            .expect("child owner")
             .result
-            .unwrap()
-            .unwrap();
+            .expect("media result")
+            .expect("published object");
         reader.push(
             &ready
                 .file
                 .read_all_bounded(ready.len, deadline)
                 .await
-                .unwrap(),
+                .expect("read child bytes"),
         );
-        match reader.next_unit().unwrap().unwrap() {
+        match reader
+            .next_unit()
+            .expect("parse media")
+            .expect("one media unit")
+        {
             Unit::Init(init) => assert_eq!(init.tracks[0].timescale, rate),
             Unit::Trailer => panic!("unexpected trailer"),
             Unit::Fragment(fragment) => {
@@ -1808,7 +1816,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
                 assert_eq!(track.base_decode_time, next);
                 next += track.duration();
                 for (_, packet) in fragment.samples_with_bytes(track.track_id) {
-                    packets.extend_from_slice(packet.unwrap())
+                    packets.extend_from_slice(packet.expect("packet payload"))
                 }
             }
         }
@@ -1819,7 +1827,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
         .arg(&source)
         .args(["-map", "0:a:0", "-c", "copy", "-f", "data", "pipe:1"])
         .output()
-        .unwrap();
+        .expect("demux source");
     assert!(original.status.success() && !packets.is_empty());
     assert!(
         packets == original.stdout,
@@ -1834,7 +1842,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
     replay.vod_copy_layout = start.vod_copy_layout.clone();
     let warm = Box::pin(create_local_vod(&manager, &replay, "warm"))
         .await
-        .unwrap();
+        .expect("warm recovery");
     assert_eq!(warm.vod_copy_layout, start.vod_copy_layout);
     manager.stop_session(&warm.session_id, "warm").await;
     replay.request_id = Some("changed-native".into());
@@ -1850,12 +1858,16 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
     req.audio_offset_ms = 100;
     let fallback = Box::pin(create_local_vod(&manager, &req, "fallback"))
         .await
-        .unwrap();
+        .expect("canonical fallback");
     assert!(matches!(
         fallback.vod_copy_layout,
         Some(VodCopyLayout::EncodedSplitV1 { .. } | VodCopyLayout::EncodedMuxed)
     ));
-    assert!(fallback.audio_delivery.as_ref().unwrap().transcodes());
+    assert!(fallback
+        .audio_delivery
+        .as_ref()
+        .expect("fallback delivery")
+        .transcodes());
     assert!(manager
         .vod_child_playlist_before(
             &fallback.session_id,

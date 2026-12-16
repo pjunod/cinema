@@ -251,7 +251,7 @@ mod tests {
                 {"path":"offload","profile":"dts_hd_ma","layout":"7.1","sample_rate_hz":48000,"objects":false},
                 {"path":"decode","profile":"dts_hd_ma","layout":"7.1","sample_rate_hz":96000,"objects":true}
             ]}}]
-        })).unwrap()
+        })).expect("deserialize route")
     }
     fn source(profile: &str, layout: &str, channels: i64, rate: i64) -> AudioStream {
         AudioStream {
@@ -266,10 +266,12 @@ mod tests {
     fn check(c: &DeviceCaps, s: &AudioStream, reason: Option<&str>) {
         let profile = DeviceProfile::from_caps_v2(c);
         assert_eq!(profile.allows_audio_stream(s), reason.is_some());
-        let claim = AudioClaim::for_muxed_copy(c, Some(s), 0).unwrap().unwrap();
+        let claim = AudioClaim::for_muxed_copy(c, Some(s), 0)
+            .expect("valid caps")
+            .expect("muxed claim");
         assert!(claim.valid_snapshot());
-        let bytes = serde_json::to_vec(&claim).unwrap();
-        let replay: AudioClaim = serde_json::from_slice(&bytes).unwrap();
+        let bytes = serde_json::to_vec(&claim).expect("serialize claim");
+        let replay: AudioClaim = serde_json::from_slice(&bytes).expect("read sealed claim");
         let delivery = resolve_audio(Some(s), &replay.profile(), replay.muxed_copy_route(), 0);
         assert_eq!(delivery.transcodes(), reason.is_none(), "{delivery:?}");
         assert!(
@@ -284,8 +286,8 @@ mod tests {
     fn sealed_copy_requires_the_original_path_on_replay() {
         let s = source("DTS", "5.1", 6, 48000);
         let mut claim = AudioClaim::for_muxed_copy(&caps(), Some(&s), 0)
-            .unwrap()
-            .unwrap();
+            .expect("valid route")
+            .expect("sealed route");
         let route = claim.muxed_copy_route();
         assert!(claim.valid_snapshot());
         claim.sinks[0].limits = None;
@@ -302,15 +304,17 @@ mod tests {
         c.hls_truehd_sample_entry = Some("mlpa".into());
         let sink = &mut c.audio_sinks[0];
         sink.codec = "truehd".into();
-        let e = sink.evidence.as_mut().unwrap();
+        let e = sink.evidence.as_mut().expect("v2 evidence");
         e.decode = false;
         e.offload = false;
-        let paths = &mut sink.limits.as_mut().unwrap().paths;
+        let paths = &mut sink.limits.as_mut().expect("receiver limits").paths;
         paths.truncate(1);
         paths[0].profile = SourceProfile::Truehd;
         let mut s = source("TrueHD", "5.1", 6, 48000);
         s.codec = "truehd".into();
-        let claim = AudioClaim::from_caps(&c).unwrap().unwrap();
+        let claim = AudioClaim::from_caps(&c)
+            .expect("valid receiver")
+            .expect("TrueHD claim");
         assert!(claim.admits_split_truehd(&s, 0));
         s.profile = Some("Dolby TrueHD + Dolby Atmos".into());
         assert!(!claim.admits_split_truehd(&s, 0));
@@ -321,18 +325,18 @@ mod tests {
         let mut c = caps();
         let sink = &mut c.audio_sinks[0];
         sink.codec = "aac".into();
-        let paths = &mut sink.limits.as_mut().unwrap().paths;
+        let paths = &mut sink.limits.as_mut().expect("AAC limits").paths;
         paths.truncate(1);
         paths[0].profile = SourceProfile::AacLc;
         paths[0].layout = Layout::Stereo;
         assert!(sink.validate_limits().is_err());
-        let paths = &mut sink.limits.as_mut().unwrap().paths;
+        let paths = &mut sink.limits.as_mut().expect("AAC limits").paths;
         paths.push(AudioPath {
             layout: Layout::Mono,
             ..paths[0]
         });
         assert!(sink.validate_limits().is_ok());
-        sink.limits.as_mut().unwrap().paths[0].sample_rate_hz = 44100;
+        sink.limits.as_mut().expect("AAC limits").paths[0].sample_rate_hz = 44100;
         assert!(sink.validate_limits().is_err());
     }
 
@@ -347,9 +351,10 @@ mod tests {
         check(&c, &source("DTS", "5.1(side)", 6, 48000), None);
         check(&c, &source("DTS-HD MA", "5.1", 6, 96000), None);
         let frozen = AudioClaim::for_muxed_copy(&c, Some(&core), 0)
-            .unwrap()
-            .unwrap();
-        c.audio_sinks[0].limits.as_mut().unwrap().paths[0].profile = SourceProfile::DtsHdMa;
+            .expect("valid DTS route")
+            .expect("DTS claim");
+        c.audio_sinks[0].limits.as_mut().expect("DTS paths").paths[0].profile =
+            SourceProfile::DtsHdMa;
         check(&c, &ma, Some("receiver"));
         assert!(resolve_audio(
             Some(&ma),
@@ -379,33 +384,51 @@ mod tests {
             removed.audio_sinks[0]
                 .limits
                 .as_mut()
-                .unwrap()
+                .expect("route limits")
                 .paths
                 .remove(i);
             check(&removed, s, None);
         }
-        c.audio_sinks[0].limits.as_mut().unwrap().paths.remove(0);
+        c.audio_sinks[0]
+            .limits
+            .as_mut()
+            .expect("route limits")
+            .paths
+            .remove(0);
         c.audio_sinks[0].max_channels = 2;
         c.audio_sinks[0].passthrough = false;
-        c.audio_sinks[0].evidence.as_mut().unwrap().passthrough = false;
+        c.audio_sinks[0]
+            .evidence
+            .as_mut()
+            .expect("route evidence")
+            .passthrough = false;
         check(&c, &local, Some("local decode"));
     }
 
     #[test]
     fn path_claims_are_bounded_canonical_and_absent_on_legacy_wire() {
         let mut c = caps();
-        let claim = AudioClaim::from_caps(&c).unwrap();
-        c.audio_sinks[0].limits.as_mut().unwrap().paths.reverse();
-        assert_eq!(claim, AudioClaim::from_caps(&c).unwrap());
-        let l = c.audio_sinks[0].limits.as_mut().unwrap();
+        let claim = AudioClaim::from_caps(&c).expect("valid claim");
+        c.audio_sinks[0]
+            .limits
+            .as_mut()
+            .expect("route limits")
+            .paths
+            .reverse();
+        assert_eq!(claim, AudioClaim::from_caps(&c).expect("reordered claim"));
+        let l = c.audio_sinks[0].limits.as_mut().expect("route limits");
         l.paths.push(l.paths[0]);
         assert!(c.validate_audio_sinks().is_err());
         let mut c = caps();
-        c.audio_sinks[0].limits.as_mut().unwrap().version = 2;
+        c.audio_sinks[0]
+            .limits
+            .as_mut()
+            .expect("route limits")
+            .version = 2;
         assert!(c.validate_audio_sinks().is_err());
         c.audio_sinks[0].limits = None;
         assert!(!serde_json::to_string(&c.audio_sinks[0])
-            .unwrap()
+            .expect("serialize legacy sink")
             .contains("limits"));
         c.audio.clear();
         let profile = DeviceProfile::from_caps_v2(&c);
