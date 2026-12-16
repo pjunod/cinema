@@ -776,6 +776,14 @@ class CompileWorkflowContractTests(unittest.TestCase):
     def test_workspace_receipts_do_not_use_the_fallback_compiler_cache(self):
         step = self.compile.split("        id: compiler-cache\n", 1)[1].split("        run: |", 1)[0]
         self.assertIn("inputs.units_scope != 'workspace' && steps.cargo-cache.outputs.compiler-cache-dir", step)
+        cache = self.compile.split("        uses: ./.github/actions/cargo-cache\n", 1)[1].split("      - ", 1)[0]
+        self.assertIn("compiler-cache: ${{ inputs.units_scope != 'workspace' }}", cache)
+
+    def test_evidence_workflows_never_opt_in_to_the_compiler_cache(self):
+        # Their checks refuse RUSTC_WRAPPER (require_unmodified_cargo_environment).
+        for name in ("ci.yml", "rust-units.yml", "main-fast-lane.yml", "store-shards.yml"):
+            text = (ROOT / ".forgejo/workflows" / name).read_text()
+            self.assertNotIn("compiler-cache:", text, name)
 
     def test_the_check_publishes_a_receipt_for_every_unit_crate_under_the_lanes_name(self):
         published = re.findall(r"name: rust-units-([a-z0-9-]+)-\$\{\{ steps\.units\.outputs\.key_", self.compile)
