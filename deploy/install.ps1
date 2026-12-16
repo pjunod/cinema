@@ -21,7 +21,7 @@
 
 .PARAMETER Binary
   A prebuilt plurxd.exe, or the plurxd-windows-x86_64.zip release archive.
-  Without it the script runs `cargo build --locked --release -p plurxd`.
+  Without it the script runs `cargo build --locked --release -p plurxd --features cluster`.
 
 .PARAMETER InstallDir
   Where plurxd.exe lives. Default: C:\Program Files\plurx
@@ -118,7 +118,7 @@ function Resolve-Binary {
   }
   Say "building plurxd (release, --locked) in $root"
   Push-Location $root
-  try { Invoke-Step 'cargo' @('build', '--locked', '--release', '-p', 'plurxd') }
+  try { Invoke-Step 'cargo' @('build', '--locked', '--release', '-p', 'plurxd', '--features', 'cluster') }
   finally { Pop-Location }
   $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
   $built = Join-Path $targetDir 'release\plurxd.exe'

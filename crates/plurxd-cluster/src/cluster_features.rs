@@ -592,6 +592,7 @@ fn admission_slot(path: AdmissionPath, dimension: AdmissionDimension, unknown: b
 /// Count one local start refused by admission. `unknown` is true when the
 /// node could not measure that dimension's ceiling (the #2186 shape), false
 /// when a known ceiling or the request's own size refused it.
+#[cfg(any(target_os = "linux", test))]
 pub fn record_admission_refusal(path: AdmissionPath, dimension: AdmissionDimension, unknown: bool) {
     ADMISSION_REFUSALS[admission_slot(path, dimension, unknown)].fetch_add(1, Ordering::Relaxed);
     ADMISSION_WINDOW.record_at(unix_now());
@@ -631,6 +632,7 @@ pub struct RefusalWindow {
 }
 
 impl AdmissionWindow {
+    #[cfg(any(target_os = "linux", test))]
     pub fn record_at(&self, now_unix: i64) {
         let minute = u64::try_from(now_unix).unwrap_or(0) / BUCKET_SECONDS;
         let Ok(mut buckets) = self.buckets.lock() else {
@@ -693,6 +695,7 @@ pub fn admission_refusal_count(
 /// untyped) on a node with an Unknown ceiling is the first Unknown
 /// dimension; every other typed refusal (unavailable, full, stale, ...) is
 /// the ledger itself.
+#[cfg(any(target_os = "linux", test))]
 pub fn classify_ledger_refusal(
     refusal: Option<plurx_core::adaptive_resources::AdmissionRefusal>,
     capacity: Option<&plurx_core::adaptive_resources::ResourceCapacity>,
@@ -767,6 +770,7 @@ pub struct NodeAdmission {
 
 /// A short code-written sentence naming why a node cannot admit, for a
 /// refusal's `detail`: `memory capacity unknown`, or the ledger.
+#[cfg(target_os = "linux")]
 pub fn admission_detail(admission: &NodeAdmission) -> String {
     if admission.unknown_dimensions.is_empty() {
         "resource ledger unreadable".to_owned()

@@ -1,18 +1,23 @@
 //! Desired storage identities settle atomically once their stored holders are safe.
+#[cfg(any(test, feature = "hiqlite-store"))]
 use std::sync::LazyLock;
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 use crate::error::StoreError;
 
 pub(crate) const SQLITE_INTRODUCED_SCHEMA: i64 = 131;
 pub(crate) const SCHEMA: &str = include_str!("storage_domain_pending.sql");
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN \
     ('background_storage_domain_pending','background_storage_domains_live',\
     'background_storage_domain_changed_roots','background_storage_domain_disturbed',\
     'background_storage_domain_holders','background_storage_domain_affected_jobs',\
     'background_storage_domains_apply','background_storage_domain_pending_schema') \
     AND sql IS NOT NULL ORDER BY name";
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const MARKER_SQL: &str = "SELECT count(*) AS count FROM background_storage_domain_pending_schema WHERE singleton=1 AND version=1";
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn statements() -> Vec<String> {
     SCHEMA
         .split("-- next statement")
@@ -22,6 +27,7 @@ pub(crate) fn statements() -> Vec<String> {
         .collect()
 }
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError> {
     let mut query = conn.prepare(SHAPE_SQL)?;
     let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -31,6 +37,7 @@ fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError
 
 /// Views depend on the full queue catalogue, so derive the exact shape from
 /// a freshly migrated SQLite catalogue rather than a partial fixture.
+#[cfg(any(test, feature = "hiqlite-store"))]
 static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
     // The shape this extension installs: the catalogue before the
     // source-lease expand rewrote it (`source_leases::accepts_extension_shape`
@@ -43,6 +50,7 @@ static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
 
 /// An entirely absent extension can be installed; every nonempty partial or
 /// incompatible shape is refused, including objects left without a marker.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreError> {
     if shape.is_empty() {
         Ok(None)

@@ -2,6 +2,9 @@
 // clippy.toml.
 // Typed cluster capabilities deepen the existing source-worker Send proof.
 // Keep the proof enforced; allow the compiler to traverse the full type graph.
+// The daemon unit harness uses replicated fixtures. Standalone is tested
+// through the actual default binary in tests/standalone_startup.rs.
+#![cfg(not(all(test, not(feature = "cluster"))))]
 #![recursion_limit = "256"]
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![cfg_attr(plurx_dv_segment_probe, allow(dead_code))]
@@ -15,6 +18,7 @@ pub(crate) use plurxd_media_core::dv_tools;
 pub(crate) use plurxd_media_core::ffmpeg;
 pub(crate) use plurxd_media_core::ffmpeg_support;
 mod resource_runtime;
+mod startup_store;
 mod storage_startup;
 use storage_startup::{
     canonicalize_configured_dir, canonicalize_storage_roots, create_dirs_for_config_with_runtime,
@@ -41,22 +45,27 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+#[cfg(any(feature = "cluster", test))]
 use plurx_core::cluster::coordination::StoreCoordinator;
-use plurx_core::cluster::migration::{
-    connect_activated_store, select_daemon_store_observing, SelectedBackend,
-};
+#[cfg(feature = "cluster")]
+use plurx_core::cluster::migration::connect_activated_store;
 use plurx_core::config::Config;
 #[cfg(test)]
 use plurx_core::config::StorageConfig;
+#[cfg(any(feature = "cluster", test))]
 use plurx_core::domain::LibraryKind;
+#[cfg(any(feature = "cluster", test))]
 use plurx_core::metadata::{self, AniListClient, TmdbClient};
+use plurx_core::store::keys;
 #[cfg(test)]
 use plurx_core::store::SqliteStore;
-use plurx_core::store::{keys, Store};
+#[cfg(any(feature = "cluster", test))]
+use plurx_core::store::Store;
 use sha2::{Digest, Sha256};
 use std::io::IsTerminal;
 use tracing_subscriber::EnvFilter;
 
+#[cfg(any(feature = "cluster", test))]
 use crate::job_lease::acquire_cluster_job;
 use plurxd_media_core::system_info::SystemInfo;
 
@@ -78,7 +87,7 @@ pub(crate) use s4_test_tempdir::test_tempdir;
 )]
 mod owned_loopback;
 #[cfg(test)]
-pub(crate) use owned_loopback::owned_cluster_config;
+pub(crate) use owned_loopback::{owned_cluster_config, owned_loopback_config};
 
 #[cfg(test)]
 #[path = "../../plurxd-media-core/src/test_files.rs"]
@@ -319,7 +328,7 @@ enum Command {
         #[command(subcommand)]
         command: ClusterCommand,
     },
-    /// Verify or restore a portable cluster archive while the daemon is stopped.
+    /// Verify or restore a portable backup while the daemon is stopped.
     Restore {
         /// Existing portable backup directory.
         #[arg(long)]
@@ -554,13 +563,19 @@ async fn daemon_run() -> anyhow::Result<anyhow::Result<()>> {
         println!("{}", crate::version::SOURCE_COMMIT);
         return Ok(Ok(()));
     }
-    let config = Config::load(cli.config.as_deref()).context("loading configuration")?;
-    Ok(dispatch(
-        cli.command.unwrap_or(Command::Run),
-        config,
-        cli.config.as_deref(),
-    )
-    .await)
+    let command = cli.command.unwrap_or(Command::Run);
+    let config = Config::load_base(cli.config.as_deref()).context("loading configuration")?;
+    match &command {
+        Command::Run => {}
+        #[cfg(windows)]
+        Command::Service {
+            command: WindowsServiceCommand::Run,
+        } => {}
+        _ => config
+            .validate_cluster_runtime()
+            .context("loading configuration")?,
+    }
+    Ok(dispatch(command, config, cli.config.as_deref()).await)
 }
 
 /// The deliberate panic behind `plurxd diagnostic-panic`. Its own function, and
@@ -582,9 +597,7 @@ async fn dispatch(
     #[cfg(not(windows))]
     let _ = config_path;
     match &command {
-        Command::Run => {
-            canonicalize_storage_roots(&mut config)?;
-        }
+        Command::Run => {}
         #[cfg(windows)]
         Command::Service { .. } => {}
         Command::ResetPassword { .. } => {
@@ -673,44 +686,86 @@ async fn dispatch(
             credential_key,
             advertise_host,
         } => {
-            if verify {
-                if data_dir.is_some() || !remap.is_empty() || advertise_host.is_some() {
-                    anyhow::bail!(
-                        "--verify cannot be combined with --data-dir, --remap, or --advertise-host"
+            use plurx_core::storage::backup::{
+                is_native_backup_artifact, restore_native_backup_artifact,
+                verify_native_backup_artifact,
+            };
+            if is_native_backup_artifact(&archive)? {
+                anyhow::ensure!(remap.is_empty() && advertise_host.is_none() && credential_key.is_none(),
+                    "native restore uses the archived key and does not accept --remap, --advertise-host, or --credential-key");
+                if verify {
+                    anyhow::ensure!(
+                        data_dir.is_none(),
+                        "--verify cannot be combined with --data-dir"
                     );
+                    let report = verify_native_backup_artifact(&archive)?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    config.storage.data_dir =
+                        data_dir.context("--data-dir is required unless --verify is used")?;
+                    anyhow::ensure!(
+                        !config.cluster.requests_cluster(),
+                        "native backup restore requires standalone configuration"
+                    );
+                    let configured_key = &config.cluster.credential_key_file;
+                    let key_target = (!configured_key.as_os_str().is_empty())
+                        .then_some(configured_key.as_path());
+                    let report = restore_native_backup_artifact(
+                        &archive,
+                        &config.storage.data_dir,
+                        key_target,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
                 }
-                let report = plurx_core::cluster::migration::verify_cluster_backup_archive(
-                    &archive,
-                    credential_key.as_deref(),
-                )?;
-                println!("{}", serde_json::to_string_pretty(&report)?);
-                Ok(())
-            } else {
-                let data_dir = data_dir.ok_or_else(|| {
-                    anyhow::anyhow!("--data-dir is required unless --verify is used")
-                })?;
-                config.storage.data_dir = data_dir;
-                if let Some(host) = advertise_host {
-                    config.cluster.advertise_host = host;
+                return Ok(());
+            }
+            #[cfg(not(feature = "cluster"))]
+            anyhow::bail!(
+                "verifying or restoring a cluster backup requires a cluster-enabled plurxd build"
+            );
+
+            #[cfg(feature = "cluster")]
+            {
+                if verify {
+                    if data_dir.is_some() || !remap.is_empty() || advertise_host.is_some() {
+                        anyhow::bail!(
+                            "--verify cannot be combined with --data-dir, --remap, or --advertise-host"
+                        );
+                    }
+                    let report = plurx_core::cluster::migration::verify_cluster_backup_archive(
+                        &archive,
+                        credential_key.as_deref(),
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    Ok(())
+                } else {
+                    let data_dir = data_dir.ok_or_else(|| {
+                        anyhow::anyhow!("--data-dir is required unless --verify is used")
+                    })?;
+                    config.storage.data_dir = data_dir;
+                    if let Some(host) = advertise_host {
+                        config.cluster.advertise_host = host;
+                    }
+                    let remaps = parse_restore_remaps(&remap)?;
+                    let report = plurx_core::cluster::migration::restore_cluster_backup_archive(
+                        &archive,
+                        &config,
+                        &remaps,
+                        credential_key.as_deref(),
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    eprintln!(
+                        "restore created a fenced first voter; before directing clients here, \
+                         rejoin every surviving old member with a join token issued by this voter: \
+                         stop the node, create a new empty data directory owned by the service user, \
+                         copy plurx.toml and nothing else into it, move the old directory aside as \
+                         a retired copy and put the new one at the configured path, write a fresh \
+                         join token where join_token_file points, and start the node"
+                    );
+                    Ok(())
                 }
-                let remaps = parse_restore_remaps(&remap)?;
-                let report = plurx_core::cluster::migration::restore_cluster_backup_archive(
-                    &archive,
-                    &config,
-                    &remaps,
-                    credential_key.as_deref(),
-                )
-                .await?;
-                println!("{}", serde_json::to_string_pretty(&report)?);
-                eprintln!(
-                    "restore created a fenced first voter; before directing clients here, \
-                     rejoin every surviving old member with a join token issued by this voter: \
-                     stop the node, create a new empty data directory owned by the service user, \
-                     copy plurx.toml and nothing else into it, move the old directory aside as \
-                     a retired copy and put the new one at the configured path, write a fresh \
-                     join token where join_token_file points, and start the node"
-                );
-                Ok(())
             }
         }
         Command::Wal { command } => crate::wal_cli::run(command, &config).await,
@@ -746,6 +801,7 @@ async fn media_runtime_identity() -> MediaRuntimeIdentity {
     }
 }
 
+#[cfg(feature = "cluster")]
 fn parse_restore_remaps(values: &[String]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
     values
         .iter()
@@ -1244,9 +1300,17 @@ async fn bounded_cli_response(
     Ok(body)
 }
 
+#[cfg(not(feature = "cluster"))]
+async fn refresh_metadata(_config: &mut Config, _library_id: Option<i64>) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "refresh-metadata connects to a running replicated store and requires a cluster-enabled plurxd build"
+    )
+}
+
 /// Re-fetch provider-backed metadata through the activated replicated store.
 /// The command refuses a legacy-only data directory because only `run` owns
 /// the one-time import and activation sequence.
+#[cfg(feature = "cluster")]
 async fn refresh_metadata(config: &mut Config, library_id: Option<i64>) -> anyhow::Result<()> {
     // Maintenance must resolve and validate exactly the same storage topology
     // as daemon startup. This remains non-destructive: scratch cleanup is
@@ -1287,11 +1351,13 @@ async fn refresh_metadata(config: &mut Config, library_id: Option<i64>) -> anyho
 /// with two runs of fourteen spaces in it, from continuation lines that had
 /// lost their trailing `\`. Nothing could assert on it while it was inline, so
 /// nothing did; [`the_cluster_refusals_read_as_sentences`] asserts on it here.
+#[cfg(any(feature = "cluster", test))]
 const ARTWORK_PASS_UNAVAILABLE: &str =
     "the artwork provider pass is not available on this node: it is either active on \
      another cluster node, or this node was admitted as a learner and never runs \
      cluster-wide provider work";
 
+#[cfg(any(feature = "cluster", test))]
 async fn refresh_metadata_with_store(
     store: Arc<dyn Store>,
     artwork_dir: &std::path::Path,
@@ -1405,7 +1471,9 @@ async fn configure_source_access_roots(
     source_custody::configure_access_roots(&owned, &tools)
 }
 
-async fn run(config: Config) -> anyhow::Result<()> {
+async fn run(mut config: Config) -> anyhow::Result<()> {
+    startup_store::validate_runtime_config(&config)?;
+    canonicalize_storage_roots(&mut config)?;
     let logs = init_logging();
     // After the subscriber and before the first task: a panic reported before
     // there is anywhere to report it to reaches only stderr.
@@ -1422,8 +1490,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let desktop = desktop_control::DesktopControl::from_environment()?;
 
     let observation = Arc::new(StartupObservationHttp::new(config.server.bind));
-    let clock_observer = cluster::StartupClockAdapter(observation.as_ref());
-    let mut selected = match select_daemon_store_observing(&config, Some(&clock_observer)).await {
+    let mut selected = match startup_store::StartupStore::open(&config, &observation).await {
         Ok(selected) => selected,
         Err(error) => {
             observation.stop_and_drain().await;
@@ -1432,19 +1499,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
             });
         }
     };
-    // Which backend is serving is not otherwise observable. A recovery boot
-    // binds and serves normally on unreplicated SQLite, so a persistently
-    // failing activation otherwise looks only like a flapping container, with
-    // nothing saying which boots were replicated and which were not.
-    match selected.backend {
-        SelectedBackend::Replicated => {
-            tracing::info!(target: "plurx::cluster", "durable state: replicated store");
-        }
-        SelectedBackend::SqliteRecovery => tracing::warn!(target: "plurx::cluster",
-            "durable state: unreplicated SQLite, recovering from an interrupted activation; \
-             this boot is not replicated and the next restart retries the import"
-        ),
-    }
+    selected.log_backend();
     trigger_shutdown_registration_failpoint("after-store-activation");
 
     let serving = async {
@@ -1457,16 +1512,21 @@ async fn run(config: Config) -> anyhow::Result<()> {
             tracing::info!("shutdown signal received during store activation; not serving");
             return Ok(());
         }
-        let source_layout_ready = Box::pin(selected.prepare_source_schema_before_serving())
+        let startup_store::PreparedStore {
+            source_layout_ready,
+            store,
+            cluster_parts,
+            catalogue,
+            applied,
+            identity,
+            credential_key,
+            backup_source,
+        } = Box::pin(selected.prepare())
             .await
-            .context("qualifying Source schema before serving")?;
+            .context("preparing storage for serving")?;
         if !source_layout_ready {
-            tracing::info!(target:"plurx::sharing","Source schema readiness pending; Local serving continues");
+            tracing::info!(target:"plurx::sharing","Source schema readiness pending");
         }
-        let store = Arc::clone(&selected.store);
-        let cluster_parts = cluster::ClusterParts::of(&selected);
-        let catalogue = selected.catalogue_reader();
-        let applied = selected.applied_view();
         let resource_runtime =
             resource_runtime::open_before_cleanup(&mut selected, &config).await?;
         let dirs = create_dirs_for_config_with_runtime(&config, resource_runtime.as_deref())?;
@@ -1480,7 +1540,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         let probed = tokio::select! {
             biased;
             () = shutdown.clone().signalled() => None,
-            probed = probe_system(&config, &store, &selected.identity.node_id, &dirs.transcode, &dirs.runtime_cache) => Some(probed?),
+            probed = probe_system(&config, &store, &identity.node_id, &dirs.transcode, &dirs.runtime_cache) => Some(probed?),
         };
         let Some((encoder_caps, system)) = probed else {
             tracing::info!("shutdown signal received during system probing; not serving");
@@ -1493,9 +1553,9 @@ async fn run(config: Config) -> anyhow::Result<()> {
             cluster_parts,
             catalogue,
             applied,
-            identity: selected.identity.clone(),
-            credential_key: Arc::clone(&selected.credential_key),
-            backup_source: selected.local_client().map(crate::cluster::backup_source),
+            identity,
+            credential_key,
+            backup_source,
             dirs,
             encoder_caps,
             system,
@@ -1528,16 +1588,16 @@ async fn run(config: Config) -> anyhow::Result<()> {
     // bounded: neither may hold the process open past 30 s.
     let shutdown = if native_commit || drained_a_dead_core(&result) {
         match tokio::time::timeout(Duration::from_secs(30), selected.shutdown()).await {
-            Ok(result) => result.context("stopping local Hiqlite voter"),
+            Ok(result) => result.context("closing the selected store"),
             Err(_) => Err(anyhow::anyhow!(
-                "local Hiqlite store close timed out after 30 s during a bounded shutdown"
+                "store close timed out after 30 s during a bounded shutdown"
             )),
         }
     } else {
         selected
             .shutdown()
             .await
-            .context("stopping local Hiqlite voter")
+            .context("closing the selected store")
     };
     // Nothing this process started may outlive it, whoever stopped it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2390,6 +2450,7 @@ mod media_io_guard_tests;
 #[cfg(test)]
 mod startup_tests;
 
+#[cfg(any(feature = "cluster", test))]
 pub(crate) use plurxd_base::job_lease;
 pub(crate) use plurxd_cluster::cluster;
 pub(crate) use plurxd_cluster::wal_cli;

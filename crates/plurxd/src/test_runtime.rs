@@ -38,9 +38,10 @@ impl RealRuntime {
         let mut selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
             .await
             .expect("actual selected local voter");
-        let custody = crate::resource_runtime::open_before_cleanup(&mut selected, &config)
-            .await
-            .and_then(|runtime| runtime.context("custody runtime unavailable"));
+        let custody =
+            crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
+                .await
+                .and_then(|runtime| runtime.context("custody runtime unavailable"));
         let runtime = match custody {
             Ok(runtime) => runtime,
             Err(error) => {

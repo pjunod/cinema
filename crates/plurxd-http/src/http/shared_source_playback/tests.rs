@@ -1880,10 +1880,13 @@ async fn sharing_source_live_refusals_retry_while_they_pass_and_end_only_when_th
         owned.actor.retirement_requested_for_test(),
         "a dead copy's actor is retired"
     );
-    tokio::time::timeout(Duration::from_secs(20), owned.actor.settled_for_test())
-        .await
-        .expect("a dead copy's actor settles promptly")
-        .expect("settled cleanly");
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        owned.actor.final_settlement_for_test(),
+    )
+    .await
+    .expect("a dead copy's actor settles promptly")
+    .expect("settled cleanly");
     let answer = status().await;
     assert_eq!(answer.status(), StatusCode::OK, "the terminal projection");
     assert!(!answer
@@ -2177,10 +2180,13 @@ async fn sharing_source_a_stuck_producer_retires_its_owner_and_a_slow_one_does_n
         !LiveSourceSession::is_retry(session.status(&fixture).await).await,
         "a stuck producer's session is never answered as a retry"
     );
-    tokio::time::timeout(Duration::from_secs(20), owned.actor.settled_for_test())
-        .await
-        .expect("the stuck owner settles")
-        .expect("settled cleanly");
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        owned.actor.final_settlement_for_test(),
+    )
+    .await
+    .expect("the stuck owner settles")
+    .expect("settled cleanly");
     session.stop().await;
     fixture.shutdown().await;
 }
@@ -2382,10 +2388,13 @@ async fn sharing_source_direct_status_retries_what_passes_and_retires_over_what_
         owned.actor.retirement_requested_for_test(),
         "the terminal direct refusal retires the owner"
     );
-    tokio::time::timeout(Duration::from_secs(20), owned.actor.settled_for_test())
-        .await
-        .expect("the retired direct owner settles")
-        .expect("settled cleanly");
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        owned.actor.final_settlement_for_test(),
+    )
+    .await
+    .expect("the retired direct owner settles")
+    .expect("settled cleanly");
     let answer = session.status(&fixture).await;
     assert_eq!(answer.status(), StatusCode::OK, "the terminal projection");
     let body = axum::body::to_bytes(answer.into_body(), 64 * 1024)
@@ -3144,7 +3153,7 @@ async fn sharing_source_bound_invocation_projects_the_complete_start_response() 
         .state
         .cluster
         .test_membership()
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("member observation")
         .expect("member floor");
@@ -3591,7 +3600,7 @@ async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
                         .state
                         .cluster
                         .test_membership()
-                        .observe_source_admission_members(),
+                        .observe_source_authority(),
                 )
                 .await;
                 panic!("actual Source resource {resource} h2={h2} refused: {status}; body={}; retained={retained:?}; current_member_floor={:?}",

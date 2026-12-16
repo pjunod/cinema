@@ -1894,19 +1894,43 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the empty native identity extension from a historical Store fixture.
+pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("native identity ordinal");
+    if version != 162 {
+        return;
+    }
+    within_fixture_savepoint(conn, || {
+        let identities: i64 = conn
+            .query_row("SELECT count(*) FROM storage_identity", [], |r| r.get(0))
+            .expect("native identity row count");
+        assert_eq!(
+            identities, 0,
+            "historical fixture must not discard a native identity"
+        );
+        conn.execute_batch("DROP TABLE storage_identity; PRAGMA user_version=161;")
+            .expect("rewind the unused native identity extension");
+    });
+}
+
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: DVR paging (v161), dispatch (v160), the
-    // Activity later-run indexes (v159), then terminal history sweep version 2
-    // (v158), then provisional subtitle source proofs (v157), then F+
-    // retention by key (v156), then the terminal history sweep (v155), then the
-    // apply-path indexes (v154), then per-job required resources (v153), then
-    // access tokens (v152), then the title Prepare request (v151), then the
-    // AI authority overlay and older ones.
+    // Rewind appended extensions in reverse order: native identity (v162)
+    // is the newest, then DVR paging (v161) and dispatch (v160), the Activity
+    // later-run indexes (v159), then terminal history sweep version 2 (v158),
+    // then provisional subtitle source proofs (v157), then F+ retention by key
+    // (v156), then the terminal history sweep (v155), then the apply-path
+    // indexes (v154), then per-job required resources (v153), then access
+    // tokens (v152), then the title Prepare request (v151), then the AI
+    // authority overlay and older ones. Keep the lease rewind inside the same
+    // savepoint.
     // The v152 ordinal with the per-job view exists only inside this
     // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
+        rewind_empty_native_identity_to_v161(conn);
         rewind_dispatch_to_v159(conn);
         rewind_later_run_indexes_to_v158(conn);
         rewind_history_sweep_v2_to_v157(conn);
@@ -1917,8 +1941,6 @@ fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
         rewind_job_resources_to_v152(conn);
         rewind_empty_access_tokens_to_v151(conn);
         rewind_title_v4_to_v150(conn);
-    });
-    within_fixture_savepoint(conn, || {
         // The lease rewind also removes the v148 AI overlay. Keep the
         // intermediate ordinals inside this transaction.
         rewind_ai_authority_to_v144(conn);

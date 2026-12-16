@@ -55,8 +55,23 @@ pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreErro
     ))
 }
 
+/// Whether SQLite has the complete dispatch catalogue (`true`) or none of it
+/// (`false`). A partial or altered catalogue is refused.
+pub(crate) fn installed_sqlite(conn: &rusqlite::Connection) -> Result<bool, StoreError> {
+    let actual = shape(conn)?;
+    if installed(&actual)? {
+        verify_sqlite(conn)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[cfg(feature = "hiqlite-store")]
 pub(crate) fn installed_hiqlite(actual: &[(String, String)]) -> Result<bool, StoreError> {
+    installed(actual)
+}
+
+fn installed(actual: &[(String, String)]) -> Result<bool, StoreError> {
     if actual == EXPECTED.as_slice() {
         return Ok(true);
     }

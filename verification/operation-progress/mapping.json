@@ -680,10 +680,10 @@
       {
         "table": "same-file dependency of release, start_with_policy: job_lease.rs fn new",
         "source": "crates/plurxd-base/src/job_lease.rs",
-        "anchor": "pub fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {",
+        "anchor": "pub fn new(role: plurx_core::cluster::membership_types::ClusterRole) -> Self {",
         "scope": "item",
         "item": "impl AdmittedRoleJobAuthority > fn new",
-        "item_sha256": "e7ed09b221614d507a6f4fd41693dd171059d468ff3f37c6c6d9fabfb4a91f86"
+        "item_sha256": "cf17a7f783a6127c96a2eafa659189339d7c026c18213ea544a2fb15343a7052"
       },
       {
         "table": "same-file dependency of ActiveJobLease, release, start_with_policy: job_lease.rs fn revoke",
