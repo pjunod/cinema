@@ -83,7 +83,7 @@ Plus two areas outside `crates/`:
 Hardware acceleration is its own story (§4 D8) because most of it is *not*
 Unix-specific: encoder families live in `plurx-core/src/transcode/encoder.rs`
 as ffmpeg argument builders, detection is `ffmpeg -encoders` at startup, and
-admission is gated by the boot probes (`plurxd/src/pipeprobe.rs`,
+admission is gated by the boot probes (`plurxd-media/src/pipeprobe.rs`,
 `plurxd/src/ffmpeg.rs`) — all of which run anywhere ffmpeg runs.
 
 ## 4. Decisions

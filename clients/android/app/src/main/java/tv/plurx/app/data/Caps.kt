@@ -28,7 +28,8 @@ internal data class CapabilitySnapshot(
     val audioOutputRoute: AudioOutputRoute?,
 )
 
-data class AudioOutputDevice(val id: Int, val type: Int)
+/** [channels] is the largest channel count the platform reports for the device, 0 when it reports none. */
+data class AudioOutputDevice(val id: Int, val type: Int, val channels: Int = 0)
 data class AudioOutputRoute(val devices: Set<AudioOutputDevice>) {
     val present: Boolean get() = devices.isNotEmpty()
 }
@@ -87,11 +88,7 @@ object Caps {
         } catch (_: Exception) {
             emptyArray()
         }
-        val decoderMimes = buildSet {
-            codecs.forEach { info ->
-                if (!info.isEncoder) info.supportedTypes.forEach { add(it.lowercase()) }
-            }
-        }
+        val decoderMimes = decoderMimes(codecs)
         val videoLimits = videoDecoderLimits(codecs).toMutableList()
         // AVC decoding is mandatory on Android. If a vendor registry is
         // temporarily unreadable, retain that baseline conservatively instead
@@ -172,6 +169,27 @@ object Caps {
         )
     }
 
+    /**
+     * The canonical audio claim for the route as it is now: the same
+     * [audioSinkClaims] the decision document carries, so an unchanged route
+     * gives an equal claim and a playing session can be compared with it.
+     */
+    internal suspend fun currentAudioSinkClaims(context: Context): List<AudioSinkClaim> =
+        withContext(Dispatchers.IO) {
+            val codecs = try {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            } catch (_: Exception) {
+                emptyArray()
+            }
+            audioSinkClaims(decoderMimes(codecs), sinkEncodings(context), liveSinkFacts(context).aacChannels)
+        }
+
+    private fun decoderMimes(codecs: Array<MediaCodecInfo>): Set<String> = buildSet {
+        codecs.forEach { info ->
+            if (!info.isEncoder) info.supportedTypes.forEach { add(it.lowercase()) }
+        }
+    }
+
     /** The active media route on API 33+, with the available outputs as the older fallback. */
     internal fun audioOutputRoute(context: Context): AudioOutputRoute? = try {
         val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -185,7 +203,7 @@ object Caps {
         } else {
             manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
         }
-        AudioOutputRoute(devices.mapTo(mutableSetOf()) { AudioOutputDevice(it.id, it.type) })
+        AudioOutputRoute(devices.mapTo(mutableSetOf()) { AudioOutputDevice(it.id, it.type, it.channelCounts.maxOrNull() ?: 0) })
     } catch (_: Exception) {
         // A failed route query is unknown, not proof that the output vanished.
         null
@@ -289,61 +307,155 @@ object Caps {
                     val admits = media3Admits(info, advertisedType, capabilities, hardware)
                     val sizes = VIDEO_PROBE_SIZES.filter { hardware || it.second <= SOFTWARE_VIDEO_MAX_HEIGHT }
                     val levels = capabilities.profileLevels.toList()
-                    // Preserve unknown profile as unknown, with no new geometry claim.
+                    // Preserve unknown profile as unknown. The measured rectangle
+                    // is still a geometry claim: without its width the server
+                    // reads any width as admissible at this height.
                     if (levels.isEmpty()) {
-                        val height = sizes.firstOrNull { (width, height) ->
+                        val size = sizes.firstOrNull { (width, height) ->
                             runCatching { video.areSizeAndRateSupported(width, height, 30.0) }.getOrDefault(false) &&
                                 admits(width, height, 30.0)
-                        }?.second ?: return@typeLoop
-                        add(VideoDecoderLimit(codec, height, hardware))
+                        } ?: return@typeLoop
+                        add(VideoDecoderLimit(codec, size.second, hardware,
+                            maxWidth = widestAdmittedWidth(video, null, size, 30.0, admits)))
                     }
                     levels.forEach levelLoop@{ level ->
                         val profile = videoProfileName(codec, level.profile)
                         val profileVideo = runCatching {
                             MediaCodecInfo.CodecCapabilities.createFromProfileLevel(advertisedType, level.profile, level.level)
                                 ?.videoCapabilities
+                        }.getOrNull() ?: runCatching {
+                            // Some platform builds have no synthetic capabilities for
+                            // constrained AVC constants. The parent profile at the
+                            // same level has the same coded-size and cadence limits;
+                            // decoder admission still uses the actual component.
+                            val levelProfile = when (profile) {
+                                "constrainedbaseline" -> MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
+                                "constrainedhigh" -> MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                                else -> return@runCatching null
+                            }
+                            MediaCodecInfo.CodecCapabilities.createFromProfileLevel(advertisedType, levelProfile, level.level)
+                                ?.videoCapabilities
                         }.getOrNull()
-                        val size = sizes.firstOrNull { (width, height) ->
-                            runCatching {
-                                video.areSizeAndRateSupported(width, height, 30.0) &&
-                                    (profileVideo?.areSizeAndRateSupported(width, height, 30.0) ?: (profile == null)) &&
-                                    admits(width, height, 30.0)
-                            }.getOrDefault(false)
-                        } ?: return@levelLoop
+                        fun supports(size: Pair<Int, Int>, cadence: Double): Boolean = runCatching {
+                            val (width, height) = size
+                            video.areSizeAndRateSupported(width, height, cadence) &&
+                                (profileVideo?.areSizeAndRateSupported(width, height, cadence) ?: (profile == null)) &&
+                                admits(width, height, cadence)
+                        }.getOrDefault(false)
+                        val primary = sizes.firstOrNull { supports(it, 30.0) } ?: return@levelLoop
+                        val constrainedAvc = profile == "constrainedbaseline" || profile == "constrainedhigh"
                         // Unlike a successful query at one cadence, the platform
                         // ranges supply an advertised maximum for this rectangle.
                         // Intersect the component and profile-level envelopes, lower
                         // that to the highest rate Media3's selector admits, then
                         // round downward to a rational and verify that exact tuple.
-                        val rate = if (profile != null && profileVideo != null) {
-                            runCatching {
-                                val upper = highestAcceptedRate(minOf(
-                                    video.getSupportedFrameRatesFor(size.first, size.second).upper,
-                                    profileVideo.getSupportedFrameRatesFor(size.first, size.second).upper,
-                                )) { rate -> admits(size.first, size.second, rate) }
-                                if (!upper.isFinite() || upper <= 0.0 || upper > 1000.0) {
-                                    null
-                                } else {
-                                    val numerator = kotlin.math.floor(upper * 1000.0).toInt()
-                                    val cadence = numerator / 1000.0
-                                    DecoderFrameRate(numerator, 1000).takeIf {
-                                        numerator > 0 &&
-                                            video.areSizeAndRateSupported(size.first, size.second, cadence) &&
-                                            profileVideo.areSizeAndRateSupported(size.first, size.second, cadence) &&
-                                            admits(size.first, size.second, cadence)
+                        fun measuredRate(size: Pair<Int, Int>): DecoderFrameRate? =
+                            if (profile != null && profileVideo != null) {
+                                runCatching {
+                                    val upper = highestAcceptedRate(minOf(
+                                        video.getSupportedFrameRatesFor(size.first, size.second).upper,
+                                        profileVideo.getSupportedFrameRatesFor(size.first, size.second).upper,
+                                    )) { rate -> admits(size.first, size.second, rate) }
+                                    measuredDecoderFrameRate(upper, constrainedAvc) { cadence ->
+                                        supports(size, cadence)
+                                    }
+                                }.getOrNull()
+                            } else { null }
+                        fun limitFor(size: Pair<Int, Int>, rate: DecoderFrameRate?): VideoDecoderLimit =
+                            VideoDecoderLimit(
+                                codec = codec, maxHeight = size.second, hardwareAccelerated = hardware,
+                                profiles = profile?.let(::listOf).orEmpty(),
+                                maxWidth = widestAdmittedWidth(video, profileVideo, size,
+                                    rate?.let { it.numerator.toDouble() / it.denominator } ?: 30.0, admits),
+                                maxFrameRate = rate,
+                            )
+                        // The width is measured for every level, mapped profile or
+                        // not, rate or not: it bounds the rectangle this decoder
+                        // admits (a 1920x1080 Constrained High level must not admit
+                        // a 2592x1080 scope rung). Only the rate depends on a
+                        // mapped profile.
+                        val primaryRate = measuredRate(primary)
+                        add(limitFor(primary, primaryRate))
+                        if (constrainedAvc) {
+                            // Coded size and cadence trade off inside a profile level.
+                            // Keep the widest verified raster for each common fast rate
+                            // when the primary rectangle cannot carry that rate.
+                            val primaryCadence = primaryRate?.let { it.numerator.toDouble() / it.denominator }
+                                ?: 30.0
+                            fasterConstrainedAvcSizes(sizes, primary, primaryCadence, ::supports)
+                                .forEach { size ->
+                                    measuredRate(size)?.let { rate ->
+                                        if (rate.numerator.toDouble() / rate.denominator > primaryCadence) {
+                                            add(limitFor(size, rate))
+                                        }
                                     }
                                 }
-                            }.getOrNull()
-                        } else { null }
-                        add(VideoDecoderLimit(
-                            codec = codec, maxHeight = size.second, hardwareAccelerated = hardware,
-                            profiles = profile?.let(::listOf).orEmpty(),
-                            maxWidth = size.first.takeIf { rate != null }, maxFrameRate = rate,
-                        ))
+                        }
                     }
                 }
             }
         }
+
+    internal fun measuredDecoderFrameRate(
+        upper: Double,
+        retainStandardCadences: Boolean,
+        supports: (Double) -> Boolean,
+    ): DecoderFrameRate? {
+        if (!upper.isFinite() || upper <= 0.0 || upper > 1000.0) return null
+        val floor = DecoderFrameRate(kotlin.math.floor(upper * 1000.0).toInt(), 1000)
+        val standard = if (retainStandardCadences) {
+            // Rounding 60000/1001 to thousandths understates a decoder
+            // whose exact limit is the broadcast cadence.
+            listOf(DecoderFrameRate(60_000, 1001), DecoderFrameRate(30_000, 1001), DecoderFrameRate(24_000, 1001))
+        } else {
+            emptyList()
+        }
+        return (standard + floor)
+            .filter { it.numerator > 0 && supports(it.numerator.toDouble() / it.denominator) }
+            .maxByOrNull { it.numerator.toDouble() / it.denominator }
+    }
+
+    internal fun fasterConstrainedAvcSizes(
+        sizes: List<Pair<Int, Int>>,
+        primary: Pair<Int, Int>,
+        primaryCadence: Double,
+        supports: (Pair<Int, Int>, Double) -> Boolean,
+    ): List<Pair<Int, Int>> =
+        listOf(60.0, 60_000.0 / 1001, 50.0)
+            .filter { it > primaryCadence }
+            .mapNotNull { cadence ->
+                sizes.firstOrNull { it.second < primary.second && supports(it, cadence) }
+            }
+            .distinct()
+
+    /**
+     * The widest coded width this component (and profile level) decodes at the
+     * measured height and cadence. The probe sizes are 16:9, so their width
+     * understates a decoder that also opens 2048x1080 or 4096x2160; the
+     * platform's width range at that height, verified by the same checks the
+     * probe used, is the claim. Any doubt keeps the probe's own width.
+     */
+    private fun widestAdmittedWidth(
+        video: MediaCodecInfo.VideoCapabilities,
+        profileVideo: MediaCodecInfo.VideoCapabilities?,
+        size: Pair<Int, Int>,
+        cadence: Double,
+        admits: (Int, Int, Double) -> Boolean,
+    ): Int = runCatching {
+        val (probeWidth, height) = size
+        val upper = minOf(
+            video.getSupportedWidthsFor(height).upper,
+            profileVideo?.getSupportedWidthsFor(height)?.upper ?: Int.MAX_VALUE,
+        )
+        val alignment = video.widthAlignment.coerceAtLeast(1)
+        val width = upper - upper % alignment
+        width.takeIf {
+            it > probeWidth &&
+                video.areSizeAndRateSupported(it, height, cadence) &&
+                (profileVideo?.areSizeAndRateSupported(it, height, cadence) ?: true) &&
+                admits(it, height, cadence)
+        }
+    }.getOrNull() ?: size.first
 
     /**
      * Media3's verdict on a rectangle and rate for this component
@@ -372,11 +484,13 @@ object Caps {
     }
 
     /** Unmapped profiles remain absent instead of becoming a blanket main claim. */
-    private fun videoProfileName(codec: String, profile: Int): String? = when (codec) {
+    internal fun videoProfileName(codec: String, profile: Int): String? = when (codec) {
         "h264" -> when (profile) {
             MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline -> "baseline"
+            MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline -> "constrainedbaseline"
             MediaCodecInfo.CodecProfileLevel.AVCProfileMain -> "main"
             MediaCodecInfo.CodecProfileLevel.AVCProfileHigh -> "high"
+            MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedHigh -> "constrainedhigh"
             else -> null
         }
         "hevc" -> when (profile) {

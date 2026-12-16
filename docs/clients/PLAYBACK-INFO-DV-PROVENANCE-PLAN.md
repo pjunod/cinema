@@ -1,7 +1,7 @@
 # Playback info — Dolby Vision metadata and display target rows
 
-**Status:** proposed — not started; awaiting owner go-ahead · **Written:**
-2026-11-23 · **Owner:** Claude · **Source baseline:** `5980910`
+**Status:** landed in #1916 on 2026-11-26; the §5.5 per-shot decision is
+still open · **Written:** 2026-11-23 · **Owner:** Claude · **Source baseline:** `5980910`
 
 Companion to [PLAYBACK-INFO-REDESIGN.md](PLAYBACK-INFO-REDESIGN.md) (the panel's
 hierarchy and measurement rules) and

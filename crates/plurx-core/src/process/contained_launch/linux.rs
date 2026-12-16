@@ -41,6 +41,7 @@ pub(super) struct PreparedChild<'spec> {
     input: RawFd,
     finite_inputs: [RawFd; 2],
     input_count: usize,
+    inherit_executable: bool,
     output: RawFd,
     errors: RawFd,
     error_writer: RawFd,
@@ -48,6 +49,8 @@ pub(super) struct PreparedChild<'spec> {
     environment: Vec<*const libc::c_char>,
     sandbox: Option<&'spec super::sandbox::PreparedSandbox>,
     priority: Option<LinuxChildPriority>,
+    #[cfg(target_arch = "x86_64")]
+    fixed_probe: Option<&'spec crate::process::fixed_probe::NativeFixedProbe>,
 }
 
 impl<'spec> PreparedChild<'spec> {
@@ -70,6 +73,7 @@ impl<'spec> PreparedChild<'spec> {
             executable: scratch.copy(spec.executable.as_raw_fd())?,
             finite_inputs,
             input_count: spec.finite_inputs.len(),
+            inherit_executable: spec.inherit_executable,
             input: scratch.copy(spec.input.as_raw_fd())?,
             output: scratch.copy(scratch.pipe_fd(1)?)?,
             errors: scratch.copy(scratch.pipe_fd(3)?)?,
@@ -78,6 +82,35 @@ impl<'spec> PreparedChild<'spec> {
             environment,
             sandbox: spec.sandbox.as_ref(),
             priority: class.map(|class| LinuxChildPriority::new(class.policy())),
+            #[cfg(target_arch = "x86_64")]
+            fixed_probe: None,
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn new_fixed_probe(
+        probe: &'spec crate::process::fixed_probe::NativeFixedProbe,
+        scratch: &mut super::LaunchScratch,
+    ) -> io::Result<Self> {
+        let null = scratch.copy(probe.null_fd())?;
+        Ok(Self {
+            executable: -1,
+            input: null,
+            finite_inputs: [-1; 2],
+            input_count: 0,
+            inherit_executable: false,
+            output: scratch.copy(scratch.pipe_fd(1)?)?,
+            errors: if probe.has_stderr_pipe() {
+                scratch.copy(scratch.pipe_fd(3)?)?
+            } else {
+                null
+            },
+            error_writer: scratch.copy(scratch.pipe_fd(5)?)?,
+            arguments: Vec::new(),
+            environment: Vec::new(),
+            sandbox: None,
+            priority: Some(LinuxChildPriority::new(probe.class().policy())),
+            fixed_probe: Some(probe),
         })
     }
 
@@ -213,11 +246,26 @@ impl<'spec> PreparedChild<'spec> {
                 unsafe { fail(error_fd, 8) }
             }
         }
-        if self.input_count != 0 && unsafe { libc::dup3(self.executable, 9, 0) } < 0 {
+        if self.inherit_executable
+            && self.input_count != 0
+            && unsafe { libc::dup3(self.executable, 9, 0) } < 0
+        {
             unsafe { fail(error_fd, 9) }
         }
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
             unsafe { fail(error_fd, 5) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(probe) = self.fixed_probe {
+            let errno = probe
+                .execute_in_domain()
+                .err()
+                .and_then(|error| error.raw_os_error())
+                .unwrap_or(libc::EIO);
+            unsafe {
+                *libc::__errno_location() = errno;
+                fail(error_fd, 11)
+            }
         }
         if let Some(sandbox) = self.sandbox {
             if !unsafe { sandbox.apply() } {

@@ -234,6 +234,11 @@ before that transaction; an uncommitted orphan cannot become a current result.
 The queue bounds active work, request receipts and attempt history. Its SQL
 contract and numerical limits live in
 [`background_jobs.rs`](../crates/plurx-core/src/store/background_jobs.rs).
+The [admission controller](../crates/plurxd-admission/src/background_jobs.rs)
+owns claim renewal and the job fence. Its [source read budget](../crates/plurxd-admission/src/background_jobs/source.rs)
+tracks how many bytes each lease owner can still spend. The
+[daemon adapter](../crates/plurxd/src/background_jobs.rs) exposes the controller
+alongside analysis reconciliation.
 Idle consumers poll with local jitter and make no empty-queue writes. Metrics
 read cached observations; Activity exposes paged work and attempt history.
 Developer prerequisites are advisory and never veto saving enable preferences.
@@ -501,7 +506,7 @@ Discovery and internal peer addresses stay unchanged. See
 There is no WebSocket or SSE push channel. Most client state is polled, while
 the playback-control exchange is a bounded long poll the server may hold for
 `` `EXCHANGE_DEADLINE` = 4 `` seconds, defined in
-[`playback_control.rs`](../crates/plurxd/src/playback_control.rs); a prepared
+[`playback_control.rs`](../crates/plurxd-playback/src/playback_control.rs); a prepared
 server decision therefore arrives on a held client request. [API.md](API.md)
 §10 specifies its cadence and floor. Two things this design called for are not
 built: an OpenAPI description (the routes were meant to generate one and do
@@ -551,7 +556,7 @@ source of truth for "how does this file play," not two.
 | Discovery | mDNS `_plurx._tcp` + Plex GDM responder | LAN only |
 | Passwords / tokens | Argon2id (at rest) · SHA-256 (token lookup) | §5 |
 | Observability | `tracing` + Prometheus exporter | REQ-OPS-1 |
-| Web app | embedded static app, `` `WEB_ASSETS` = 106 `` files, no bundler or framework | [shell layout](clients/WEB-SHELL-LAYOUT.md), [source table](../crates/plurxd/src/http/web.rs) |
+| Web app | embedded static app, `` `WEB_ASSETS` = 107 `` files, no bundler or framework | [shell layout](clients/WEB-SHELL-LAYOUT.md), [source table](../crates/plurxd/src/http/web.rs) |
 | Avoided | sled (stalled), rocksdb (C++ dep), external DBs, ffmpeg linking | — |
 
 The web app is a deliberate non-choice: a hand-written shell loads the checked

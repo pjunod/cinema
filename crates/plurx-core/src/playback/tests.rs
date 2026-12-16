@@ -3,6 +3,7 @@ use crate::domain::{AudioStream, DolbyVisionFacts, MediaFile};
 
 fn file(container: &str, vcodec: &str, acodec: &str) -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -82,6 +83,35 @@ fn with_audio(mut f: MediaFile, channels: i64, rate: Option<i64>) -> MediaFile {
     f.audio_streams[0].channels = Some(channels);
     f.audio_streams[0].sample_rate = rate;
     f
+}
+
+/// A direct play hands the client the source file, so playback info must
+/// report the selected stream copied untouched — never the encode or the
+/// AC-3 companion a progressive remux of the same file would have chosen.
+#[test]
+fn a_direct_play_reports_the_untouched_selected_audio() {
+    let rendered = RenderCaps::proven(true);
+    let tv = claimed_profile(
+        r#"{"v":2,"video":[{"codec":"hevc"}],"audio":["aac","ac3","eac3","truehd"],
+                "containers":["mkv"],
+                "audio_sinks":[
+                  {"codec":"ac3","max_channels":6,"passthrough":true,"sample_rates_hz":[48000]},
+                  {"codec":"eac3","max_channels":8,"passthrough":true,"sample_rates_hz":[48000]}]}"#,
+    );
+    let d = decide(
+        &with_audio(file("mkv", "hevc", "truehd"), 8, Some(48_000)),
+        &tv,
+        &rendered,
+    );
+    assert_eq!(d.method, PlaybackMethod::DirectPlay, "{:?}", d.reasons);
+    assert_eq!(
+        d.delivered_audio.action,
+        audio::AudioAction::Copy {
+            codec: "truehd".to_owned(),
+            channels: 8
+        }
+    );
+    assert_eq!(d.delivered_audio.source_index, None);
 }
 
 /// The first clients to send `audio_sinks` must not lose a direct play

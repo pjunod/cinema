@@ -233,8 +233,8 @@ jobs:
           while IFS= read -r path; do
             case "$path" in
               crates/plurx-worker-control/*|verification/worker-control/*|\
-              crates/plurxd/src/library_work.rs|crates/plurxd/src/library_work/env.rs|\
-              crates/plurxd/Cargo.toml|\
+              crates/plurxd-app/src/library_work.rs|crates/plurxd-app/src/library_work/env.rs|\
+              crates/plurxd/Cargo.toml|crates/plurxd-app/Cargo.toml|\
               Cargo.toml|Cargo.lock|rust-toolchain.toml|\
               scripts/check-worker-control|validation/worker_control_resume.py|\
               .forgejo/workflows/main-fast-lane.yml)
@@ -307,11 +307,46 @@ jobs:
           owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
+  # The structural subset of preflight (image toolchain, runner roster) in
+  # seconds, so the compile surfaces start beside preflight's long Python,
+  # Node and formal suites instead of after them. The promotion gate still
+  # requires preflight, and requires this too, so neither can be skipped past.
+  structure:
+    name: structural gate
+    needs: scope
+    if: github.server_url != 'https://github.com'
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check the image toolchain and runner roster
+        run: scripts/ci-structure-check
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
   preflight:
     name: fast policy and contract preflight
     needs: scope
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.lane_requested == 'true' && needs.scope.outputs.preflight == 'true')
-    # History and bounded TLC share this job; use high-cpu general workers.
+    # Bounded TLC runs in this job; use high-cpu general workers. The
+    # corrective-history audit is not here: paperwork runs it on every push,
+    # on the merge with the base branch, in about fifteen seconds
+    # (docs/ci/PAPERWORK.md), and scripts/land runs it again on the exact
+    # landing commit.
     runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
@@ -323,8 +358,8 @@ jobs:
       run:
         shell: bash
     # A cold continuation can run the full unit set when older receipts cannot
-    # authenticate. History alone took seven minutes in run 6234; allow the
-    # remaining contracts and receipt publication to finish on a busy runner.
+    # authenticate; allow the contracts and receipt publication to finish on a
+    # busy runner.
     timeout-minutes: 30
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -353,13 +388,6 @@ jobs:
           path: .main-preflight-receipts/receipt.json
           if-no-files-found: error
           retention-days: 90
-      # Fails only on gaps this pull request introduces; gaps already on the
-      # base branch are printed as a labelled report and need a follow-up
-      # there (docs/ci/CI-THROUGHPUT.md). ci.yml keeps the full audit.
-      - name: Audit corrective-history evidence
-        env:
-          PLURX_HISTORY_MERGE_TARGET: origin/${{ github.event.pull_request.base.ref }}
-        run: make history-check
       # docs/ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md §3.1: the pull
       # request's `Regression-Test:` lines, judged in the tree the merge will
       # produce. The body and title are payload data on the `pull_request`
@@ -475,14 +503,13 @@ jobs:
 
   rust_compile:
     name: fast Rust gate
-    needs: [scope, preflight]
-    # Cheap gate: every ready push. A requested run still waits for its
-    # preflight to pass before allocating this job.
+    needs: [scope, structure]
+    # Cheap gate: every ready push. It waits only for the structural gate;
+    # preflight's long suites run beside it and the promotion gate requires them.
     if: >-
       github.server_url != 'https://github.com' && (
       !cancelled() && needs.scope.result == 'success' &&
-      (needs.preflight.result == 'success' ||
-       (needs.scope.outputs.lane_requested != 'true' && needs.preflight.result == 'skipped')) &&
+      needs.structure.result == 'success' &&
       (needs.scope.outputs.rust == 'true') )
     # The nonvoter compile pool, in the pinned rust-gate image: no per-run apt
     # or toolchain downloads. The container's limits are the job's bound on
@@ -579,12 +606,12 @@ jobs:
   # The merge-base check classifies failures for diagnosis.
   rust_units:
     name: Rust unit tests
-    needs: [scope, preflight]
-    # Requested lane only: its preflight ran and passed.
+    needs: [scope, structure]
+    # Requested lane only, once the structural gate passed.
     if: >-
       github.server_url != 'https://github.com' && (
       !cancelled() && needs.scope.result == 'success' &&
-      needs.scope.outputs.lane_requested == 'true' && needs.preflight.result == 'success' &&
+      needs.scope.outputs.lane_requested == 'true' && needs.structure.result == 'success' &&
       (needs.scope.outputs.rust_units == 'true') )
     uses: ./.forgejo/workflows/rust-units.yml
     with:
@@ -593,14 +620,13 @@ jobs:
 
   web_compile:
     name: fast web syntax gate
-    needs: [scope, preflight]
-    # Cheap gate: every ready push. A requested run still waits for its
-    # preflight to pass before allocating this job.
+    needs: [scope, structure]
+    # Cheap gate: every ready push. It waits only for the structural gate;
+    # preflight's long suites run beside it and the promotion gate requires them.
     if: >-
       github.server_url != 'https://github.com' && (
       !cancelled() && needs.scope.result == 'success' &&
-      (needs.preflight.result == 'success' ||
-       (needs.scope.outputs.lane_requested != 'true' && needs.preflight.result == 'skipped')) &&
+      needs.structure.result == 'success' &&
       (needs.scope.outputs.web_layout == 'true') )
     runs-on: [self-hosted, Linux, X64, lab, general]
     container:
@@ -667,12 +693,12 @@ jobs:
 
   apple_compile:
     name: Apple compile and native TV navigation
-    needs: [scope, preflight]
-    # Requested lane only: its preflight ran and passed.
+    needs: [scope, structure]
+    # Requested lane only, once the structural gate passed.
     if: >-
       github.server_url != 'https://github.com' && (
       !cancelled() && needs.scope.result == 'success' &&
-      needs.scope.outputs.lane_requested == 'true' && needs.preflight.result == 'success' &&
+      needs.scope.outputs.lane_requested == 'true' && needs.structure.result == 'success' &&
       (needs.scope.outputs.apple == 'true' || needs.scope.outputs.desktop_macos == 'true') )
     runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]
     # 32 native journeys take 81-163 s each (about 60 min, up to 87) after the compile.
@@ -760,14 +786,13 @@ jobs:
 
   android_compile:
     name: fast Android compile
-    needs: [scope, preflight]
-    # Cheap gate: every ready push. A requested run still waits for its
-    # preflight to pass before allocating this job.
+    needs: [scope, structure]
+    # Cheap gate: every ready push. It waits only for the structural gate;
+    # preflight's long suites run beside it and the promotion gate requires them.
     if: >-
       github.server_url != 'https://github.com' && (
       !cancelled() && needs.scope.result == 'success' &&
-      (needs.preflight.result == 'success' ||
-       (needs.scope.outputs.lane_requested != 'true' && needs.preflight.result == 'skipped')) &&
+      needs.structure.result == 'success' &&
       (needs.scope.outputs.android_jvm == 'true') )
     runs-on: [self-hosted, Linux, X64, lab, android-kvm]
     timeout-minutes: 10
@@ -814,6 +839,7 @@ jobs:
     needs:
       - paperwork
       - scope
+      - structure
       - preflight
       - worker_control_proof
       - rust_compile
@@ -837,6 +863,7 @@ jobs:
         env:
           PAPERWORK_RESULT: ${{ needs.paperwork.result }}
           SCOPE_RESULT: ${{ needs.scope.result }}
+          STRUCTURE_RESULT: ${{ needs.structure.result }}
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           WORKER_CONTROL_RESULT: ${{ needs.worker_control_proof.result }}
           RUST_RESULT: ${{ needs.rust_compile.result }}
@@ -853,6 +880,11 @@ jobs:
           fi
           if [ "$SCOPE_RESULT" != success ]; then
             echo "Required scope did not pass: $SCOPE_RESULT"; exit 1
+          fi
+          # The compile surfaces wait only for the structural gate; a skipped
+          # one below would otherwise hide its failure.
+          if [ "$STRUCTURE_RESULT" != success ]; then
+            echo "Required structural gate did not pass: $STRUCTURE_RESULT"; exit 1
           fi
           if [ "$PREFLIGHT_RESULT" != success ]; then
             echo "Required preflight did not pass: $PREFLIGHT_RESULT"; exit 1

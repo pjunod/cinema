@@ -163,7 +163,29 @@ class API:
     def get(self, path, query=None):
         return bounded_json(self.bytes(path, query))
 
+    def forgejo_run_jobs(self, path, run_id):
+        # Forgejo returns the complete job array for this endpoint. Page and
+        # limit are ignored, so paging can reject or duplicate valid jobs.
+        jobs = self.get(path)
+        require(isinstance(jobs, list) and len(jobs) <= MAX_PAGES * 50,
+                "Invalid Forgejo run jobs inventory")
+        ids, scopes = set(), set()
+        for job in jobs:
+            require(isinstance(job, dict), "Invalid Forgejo run job")
+            job_id = positive(job.get("id"))
+            require(positive(job.get("run_id")) == run_id and job_id not in ids,
+                    "Foreign or duplicate Forgejo run job")
+            ids.add(job_id)
+            scopes.add((positive(job.get("repo_id")), positive(job.get("owner_id"))))
+        require(len(scopes) <= 1, "Mixed repository in Forgejo run jobs inventory")
+        return jobs
+
     def pages(self, path, query=None, field=None):
+        if "/api/v1/repos/" in self.root:
+            match = re.fullmatch(r"/actions/runs/([1-9][0-9]*)/jobs", path)
+            if match:
+                require(not query and field is None, "Forgejo run jobs require an unfiltered array")
+                return self.forgejo_run_jobs(path, int(match[1]))
         if ('/api/v1/repos/' in self.root
                 and re.fullmatch(r'/issues/[1-9][0-9]*/comments', path)):
             require(field is None, 'Issue comments require an unwrapped list')

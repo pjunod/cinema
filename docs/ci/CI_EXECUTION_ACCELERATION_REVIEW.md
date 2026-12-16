@@ -95,7 +95,8 @@ not GitHub artifacts. This also removes two jobs from the graph.
 
 ### B3. The "no build labels on production voters" invariant is probably violated today — audit first
 
-All four plurx nodes (media1, lab6, lab4, lab3) are production voters, and the
+(2026-12-07: lab3 has since been confirmed as the non-voting learner; the
+voters are media1, lab6 and lab4.) All four plurx nodes (media1, lab6, lab4, lab3) are production voters, and the
 runner inventory includes media1 with its own standalone play. The heavy
 jobs select on generic labels (`general`, `high-cpu`) across the 19-runner
 fleet. If any voter currently carries those labels, the plan's invariant is

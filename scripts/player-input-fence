@@ -143,6 +143,12 @@ WEB_REGIONS = (
         "Catalog owns Escape for its phone library sheet.",
     ),
     (
+        WEB / "layouts/marquee.js",
+        "// marquee-sheet-key-adapter:begin",
+        "// marquee-sheet-key-adapter:end",
+        "Marquee owns Escape for its phone Libraries sheet; no playback or remote keys.",
+    ),
+    (
         WEB / "layouts/theater.js",
         "function theaterWireOnce(){",
         "// ---- registration",

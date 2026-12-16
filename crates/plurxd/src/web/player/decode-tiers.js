@@ -244,19 +244,26 @@ function browserOutputChannelsCached(){
 }
 try{
   if(navigator.mediaDevices&&navigator.mediaDevices.addEventListener){
-    navigator.mediaDevices.addEventListener("devicechange",()=>{ BROWSER_OUTPUT_CHANNELS=null; });
+    navigator.mediaDevices.addEventListener("devicechange",()=>{
+      BROWSER_OUTPUT_CHANNELS=null;
+      scheduleAudioRouteCheck();
+    });
   }
 }catch(e){}
 // The route claim the server negotiates audio from (AUDIO-RESOLVED-
 // INDEPENDENTLY.md §3.1). A browser decodes every codec it lists itself and
 // never passes a bitstream through, so each decoded codec reaches exactly the
 // output's channel count, and the browser resamples anything it decodes. Only
-// codecs the server's negotiation understands are claimed.
+// codecs the server's negotiation understands are claimed. The evidence is the
+// versioned claim (`audio_sink_version` 2, AUDIO-TRANSPORT-PARITY-PLAN.md
+// §3.3): decode only, no offload, no passthrough, and no object audio, because
+// MSE renders every codec to PCM.
 function browserAudioSinks(acodec, outputChannels){
   const raw=Math.floor(Number(outputChannels));
   const channels=Number.isFinite(raw)?Math.min(8,Math.max(2,raw)):2;
   return String(acodec||"").split(",").filter(codec=>["aac","mp3","flac","ac3","eac3"].includes(codec))
-    .map(codec=>({codec, max_channels:channels, passthrough:false, sample_rates_hz:[44100,48000]}));
+    .map(codec=>({codec, max_channels:channels, passthrough:false, sample_rates_hz:[44100,48000],
+      evidence:{decode:true, offload:false, passthrough:false, objects:false}}));
 }
 function buildPlayCaps(hevc){
   let v=null; try{ v=document.createElement("video"); }catch(e){}
@@ -278,9 +285,8 @@ function buildPlayCaps(hevc){
   if(can('audio/flac')||mse('audio/mp4; codecs="flac"')) ac.push("flac");
   if(can('audio/mp4; codecs="ac-3"')) ac.push("ac3");    // Safari: "maybe"; most others ""
   if(can('audio/mp4; codecs="ec-3"')) ac.push("eac3");
-  // Asked once here because the SERVER only ever hears the boot-time answer —
-  // it rides in CAPS_Q and there is no way to re-tell it mid-session. The badge
-  // re-asks per render via the same displayIsHdr(); see its comment.
+  // A newly admitted playback uses the current display answer. An admitted
+  // session keeps the capability snapshot it negotiated at startup.
   const hdrDisplay=displayIsHdr();
   const hdr=hdrDisplay && (vc.includes("hevc")||vc.includes("av1"));
   // Dolby Vision, asked separately from HDR because the two answers differ
@@ -434,7 +440,10 @@ function capsDocument(c, limits){
     ...(c.dv?{dv_transport:"progressive"}:{}),
     display:{hdr:!!c.hdrDisplay, dolby_vision:dvProfiles.length>0},
     // Absent is the legacy audio contract, so an empty claim is not sent.
-    ...(Array.isArray(c.audioSinks)&&c.audioSinks.length?{audio_sinks:c.audioSinks.slice(0,16)}:{}),
+    // Every sink carries evidence (browserAudioSinks), so the claim is the
+    // versioned one; the server refuses evidence without the version.
+    ...(Array.isArray(c.audioSinks)&&c.audioSinks.length
+      ?{audio_sinks:c.audioSinks.slice(0,16),audio_sink_version:2}:{}),
     ...(c.maxheight?{max_height:c.maxheight}:{}),
     // The identity is the MAP KEY in localStorage, so the entries have to be
     // rebuilt with it inlined — the obvious `Object.values()` would send a
@@ -501,17 +510,23 @@ function hdrDisplayPeakCaps(){
   }catch(e){return {};}
 }
 function currentCapsDocument(incumbent=null){
+  const retained=incumbent?.capsSnapshot;
+  // Play can arrive before the browser dispatches its media-query change.
+  if(typeof retained?.display?.hdr!=="boolean"&&typeof window!=="undefined"
+    &&typeof window.matchMedia==="function"&&displayIsHdr()!==!!PLAY_CAPS.hdrDisplay){
+    rebuildPlayCapsForDisplay();
+  }
   const sinks=browserAudioSinks(PLAY_CAPS.acodec, browserOutputChannelsCached());
-  const caps=capsDocument(sinks.length?Object.assign({}, PLAY_CAPS, {audioSinks:sinks}):PLAY_CAPS,
-    decodeLimits());
-  // Re-decisions for an admitted playback keep its original peak, including
-  // Unknown. Geometry/decoder refreshes must not change the rendering target.
-  const retained=incumbent&&incumbent.capsSnapshot;
+  const deliveryCaps=sinks.length?{...PLAY_CAPS,audioSinks:sinks}:{...PLAY_CAPS};
+  // A re-decision keeps the admitted display and its HEVC PQ claim together.
+  // Decoder and geometry refreshes can still describe the current browser.
+  if(typeof retained?.display?.hdr==="boolean"){
+    deliveryCaps.hdrDisplay=retained.display.hdr;
+    deliveryCaps.hdr10t=retained.display.hdr&&retained.video?.some(
+      entry=>entry.codec==="hevc"&&entry.present?.includes("pq"))?1:0;
+  }
+  const caps=capsDocument(deliveryCaps,decodeLimits());
   const peak=retained?(retained.display||{}):hdrDisplayPeakCaps();
-  // The HDR display claim is part of the rendering target too: the browser can
-  // change its answer mid-playback (a window moved to another monitor), and a
-  // seek must not switch the admitted session between tone-mapped and HDR.
-  if(retained&&typeof retained.display?.hdr==="boolean") caps.display.hdr=retained.display.hdr;
   if(peak.max_nits!=null&&peak.peak_source!=null){
     Object.assign(caps.display,{max_nits:peak.max_nits,peak_source:peak.peak_source});
   }
@@ -652,7 +667,7 @@ const PLAY_CAPS_READY=(async()=>{
 
 // The display half of the claims, re-asked when the browser changes its mind.
 //
-// `(dynamic-range: high)` is not a constant for the page. Chrome on Linux
+// The video and page dynamic-range queries can differ and can change. Chrome on Linux
 // (Wayland) answers false until its GPU process has started and true a few
 // seconds later, so a plurx tab restored with the browser booted claiming an
 // SDR screen and every session it started was tone-mapped to SDR on an HDR
@@ -672,13 +687,16 @@ function rebuildPlayCapsForDisplay(){
 }
 function watchDisplayDynamicRange(){
   try{
-    const query=window.matchMedia&&window.matchMedia("(dynamic-range: high)");
-    if(!query||typeof query.addEventListener!=="function") return false;
-    query.addEventListener("change",()=>{
-      if(!!query.matches!==!!PLAY_CAPS.hdrDisplay) rebuildPlayCapsForDisplay();
-    });
+    const queries=["(video-dynamic-range: high)","(dynamic-range: high)"]
+      .map(feature=>window.matchMedia?.(feature))
+      .filter(query=>typeof query?.addEventListener==="function");
+    if(!queries.length) return false;
+    const update=()=>{
+      if(displayIsHdr()!==!!PLAY_CAPS.hdrDisplay) rebuildPlayCapsForDisplay();
+    };
+    for(const query of queries) query.addEventListener("change",update);
     // The answer may already have changed while MediaCapabilities was probing.
-    if(!!query.matches!==!!PLAY_CAPS.hdrDisplay) rebuildPlayCapsForDisplay();
+    update();
     return true;
   }catch(e){ return false; }
 }
@@ -886,6 +904,7 @@ async function play(fileId, title, resumeMs, knownDurMs, meta, reservedOpenAttem
   if(!decided) return;
   const prepared=preparePlayOutgoing(attempt,decided.decision,decided.selection);
   const openedPlayer=PLAYER=buildPlayer(attempt,decided,prepared);
+  if(typeof playbackInfoPlayerAttached==="function") playbackInfoPlayerAttached();
   const openIsAttached=()=>attempt.openIsCurrent()&&PLAYER===openedPlayer
     &&PLAYER.openToken===attempt.openAttempt.token;
   const initialAudio=presentPlayerChrome(attempt,decided,prepared,openIsAttached);
@@ -923,10 +942,12 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
     const wanted=PLAYER;
     const latest=samePlaybackFile(wanted,fileId,meta);
     const retry={fileId,title,knownDurMs,meta,predecessor,
-      resumeMs:latest&&wanted.controlSeek?Math.round(wanted.controlSeek.targetMs):resumeMs,
+      resumeMs:!retryIntent?.freshControl&&latest&&wanted.controlSeek
+        ?Math.round(wanted.controlSeek.targetMs):resumeMs,
       wantsPlayback:fullIntent.wantsPlayback,
       selection:latest?playbackSelection(wanted,meta.fileContext||fileId):attempt.selection,
       audioOffsetMs:latest?(wanted.aoffset||0):attempt.sessionAudioOffset,
+      freshControl:!!retryIntent?.freshControl,
       peakIncumbent:attempt.peakIncumbent};
     play.failedPreparation=retry;
     if(play.pendingIntent===fullIntent)play.pendingIntent=null;
@@ -1018,20 +1039,21 @@ function capturePlayInputs(fileId,meta,retryIntent){
         priorKbps:PLAYER.priorKbps})
     : null;
   const continuingPlayback=!!(samePlaybackFile(PLAYER,fileId,meta));
-  // File identity survives Close, but its admitted display peak belongs only
-  // to the open presentation. An explicit retry carries its own snapshot.
+  // File identity survives Close. The admitted display and decoder
+  // presentation claims belong to the open presentation or its retry.
   const peakIncumbent=retryIntent?.peakIncumbent||(continuingPlayback
     &&document.getElementById("modal")?.classList.contains("open")
-    ?{capsSnapshot:{display:{...(PLAYER.capsSnapshot?.display||{})}}}:null);
-  const carriedSeek=retryIntent?.controlSeek||(continuingPlayback&&PLAYER.controlSeek);
+    ?{capsSnapshot:PLAYER.capsSnapshot||{display:{}}}:null);
+  const continuingControl=continuingPlayback&&!retryIntent?.freshControl;
+  const carriedSeek=retryIntent?.controlSeek||(continuingControl&&PLAYER.controlSeek);
   const replacementControlSeek=carriedSeek
     ? Object.assign({},carriedSeek,{executed:false,frameFloor:0,audioPositionMs:null})
     : null;
-  const replacementControlSequenceFloor=continuingPlayback
+  const replacementControlSequenceFloor=continuingControl
     ? Math.max(Number(PLAYER.controlSequenceFloor)||0,
         Number(PLAYER.controlReporter&&PLAYER.controlReporter.sequence)||0)
     : 0;
-  const replacementControlIntentGeneration=continuingPlayback
+  const replacementControlIntentGeneration=continuingControl
     ? (PLAYER.controlIntentGeneration||0) : 0;
   // The track choice this playback runs with: the detail screen's pickers on a
   // cold start, what is already playing on an internal reopen.
@@ -1218,6 +1240,9 @@ function buildPlayer(attempt,decided,prepared){
     refusedOriginal:false,
     aoffset:sessionAudioOffset, declared:decision.declared_offset_ms||0,
     reasons:(decision.reasons||[]), title, meta:meta||null, decodeRescued:false,
+    // What the server says it sends for a direct play (API §9.7); Playback
+    // info binds it to this file before reading it.
+    decisionSentStream:decision.sent_stream||null,
     // The one automatic session-open claim; see claimAutoFallback.
     autoFallbackInFlight:false,
     learnedLimit:learnedLimitView,
@@ -1508,7 +1533,7 @@ function finishPlayAttach(attempt,prepared,openedPlayer,openIsAttached){
   video.addEventListener("loadedmetadata", probeDecode, {once:true});
   armHitchDetector(video);
   armPlaybackSampling(video,openedPlayer);
-  video.onended=()=>{ handleEnded(fileId).catch(()=>{}); };
+  video.onended=()=>{ handleEnded(fileId,video).catch(()=>{}); };
   pbTick(); pbSyncPlayIcon();   // seed the transport (total time, play icon) at once
   playerActivity();
   fullIntent.afterSubtitleBurnRemoval?.(openedPlayer);
@@ -1541,6 +1566,58 @@ function restartPendingPlaybackOpen(p,reason,reopenPositionSec=null){
   play(p.fileId,p.title||"",Math.round(position*1000),p.knownDur||0,p.meta);
   return true;
 }
+// An output-route change (AUDIO-TRANSPORT-PARITY-PLAN.md §3.5). The browser
+// reports `devicechange` in bursts (a Bluetooth or HDMI sink announces itself
+// several times), so the claim is read once the devices have been quiet for a
+// second, and a reopen happens only when the canonical claim differs from the
+// one the running session was opened with (its caps snapshot). The decision is
+// PlaybackPolicy.audioRouteReopenAction; this is only its state and timer.
+const AUDIO_ROUTE_QUIET_MS=1000;
+let AUDIO_ROUTE_TIMER=null;
+function scheduleAudioRouteCheck(){
+  if(AUDIO_ROUTE_TIMER!==null) clearTimeout(AUDIO_ROUTE_TIMER);
+  AUDIO_ROUTE_TIMER=setTimeout(()=>{
+    AUDIO_ROUTE_TIMER=null;
+    if(typeof PLAYER!=="undefined"&&PLAYER) checkAudioRoute(PLAYER);
+  },AUDIO_ROUTE_QUIET_MS);
+}
+// At most one route reopen is in flight per player; when it settles the claims
+// are compared again. A refused reopen is not retried for the same session and
+// claim. The successor carries the new claim, keeps position and the selected
+// tracks, and the incumbent retires only once it has started.
+async function checkAudioRoute(p){
+  if(!p||PLAYER!==p||p.mediaAttachment?.naturalEndMs!=null) return false;
+  const state=p.audioRoute||(p.audioRoute={inFlight:false,refused:null});
+  const current=browserAudioSinks(PLAY_CAPS.acodec, browserOutputChannelsCached());
+  const incumbent=p.capsSnapshot||null, sessionId=p.sessionId||null;
+  const pendingOpen=!!(p.pendingOpenAttempt&&PLAY_OPEN_GATE.current(p.pendingOpenAttempt));
+  const decision=PlaybackPolicy.audioRouteReopenAction({pendingOpen,sessionId,method:p.method,
+    copyHls:!!p.copyHls,installedSinks:incumbent&&incumbent.audio_sinks,currentSinks:current,
+    inFlight:state.inFlight,refused:state.refused});
+  if(decision.action==="restart_open") return restartPendingPlaybackOpen(p,"audio-route");
+  if(decision.action!=="reopen") return false;
+  state.inFlight=true;
+  // Every create sends the player's caps snapshot, so the successor's claim is
+  // the snapshot with only its audio claim replaced; video and display stay as
+  // the session was admitted with.
+  const claimed=incumbent?{...incumbent,audio_sinks:current,audio_sink_version:2}:null;
+  if(claimed) p.capsSnapshot=claimed;
+  let attached=false;
+  try{
+    attached=!!await requestPlaybackMediaChange(p,{method:p.method,copyHls:!!p.copyHls,
+      routeReopen:true,previousSessionId:sessionId,reason:"audio-route"});
+  }catch(e){ attached=false; }
+  finally{ state.inFlight=false; }
+  if(PLAYER!==p) return attached;
+  if(attached){ state.refused=null; }
+  else{
+    state.refused=decision.key;
+    // The incumbent still plays under the claim it was opened with. A session
+    // that replaced it meanwhile was created with `claimed` and keeps it.
+    if(p.sessionId===sessionId&&p.capsSnapshot===claimed) p.capsSnapshot=incumbent;
+  }
+  return checkAudioRoute(p).then(()=>attached);
+}
 // Desired media is not the media currently attached. Keep the entire pending
 // route until it attaches; a newer seek/track command inherits it even on VOD.
 // Each execution snapshots options before its await and owns its own response.
@@ -1565,10 +1642,16 @@ async function executePlaybackMediaChange(p,change){
   const live=()=>streamIsCurrent()&&p.pendingMediaChange===change;
   const preparation=beginPlaybackPreparation(live);
   const method=p.burnedSub!=null?'transcode':change.method;
-  const opts=method==='transcode'?PlaybackPolicy.stallReopenSessionOptions({
+  const stallOpts=method==='transcode'?PlaybackPolicy.stallReopenSessionOptions({
     options:transcodeOpts(pos,audio,change.height),forceReopen:!!change.forceReopen,
     method,sessionId:change.previousSessionId||p.sessionId,
     cause:change.recoveryCause||"unknown"}):null;
+  // A route reopen names the session it replaces on either server-session
+  // route (transcode, copy-video HLS); checkAudioRoute is its only caller.
+  const routeOpts=change.routeReopen?PlaybackPolicy.routeReopenSessionOptions({
+    options:{},sessionId:change.previousSessionId||p.sessionId,method,
+    copyHls:!!change.copyHls}):null;
+  const opts=stallOpts&&routeOpts?Object.assign(stallOpts,routeOpts):stallOpts;
   if(opts&&change.candidateId) Object.assign(opts,{candidate_id:change.candidateId});
   if(opts&&change.splitAudio===false) opts.split_audio=false;
   newAttempt(change.reason||"stream-change");
@@ -1615,7 +1698,7 @@ async function executePlaybackMediaChange(p,change){
     }else if(change.copyHls||playbackFileContextForPlayer(p).source_ref.kind!=="local"){
       // A Shared file has no progressive remux: every other route change of a
       // Shared direct play (an audio switch, a quality move) is Copy HLS.
-      if(!await startCopyHls(v,pos,live,null,preparation,()=>retirePlaybackPredecessor(p),change.splitAudio)) return false;
+      if(!await startCopyHls(v,pos,live,null,preparation,()=>retirePlaybackPredecessor(p),change.splitAudio,routeOpts)) return false;
     }else{
       retirePlaybackPredecessor(p);
       teardownHls(); resetMediaSource(v); clearSubs(v);
@@ -1687,7 +1770,7 @@ async function executePlaybackMediaChange(p,change){
 // `live` (optional) is re-checked after the await: a seek or audio switch that
 // has since been superseded must not attach, or two hls.js instances end up
 // pulling two server sessions at once. Returns false when it bailed.
-async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeAttach, splitAudio){
+async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeAttach, splitAudio, reopenOptions=null){
   const aidx=selectedAudioIndex(PLAYER);
   const src=PLAYER.source||{}, track=PLAYER.audio&&PLAYER.audio[PLAYER.curAudio];
   const codec=track&&track.codec;
@@ -1709,7 +1792,9 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
       preserve_dolby_vision:!!PLAYER.preserveDolbyVision,start:startSec||0,audio:aidx,
       audio_offset_ms:PLAYER.aoffset||0,
       ...(splitAudio===false?{split_audio:false}:
-        !native&&!hevcCopy&&!PLAYER.preserveDolbyVision&&(PLAYER.audio||[]).length>1?{split_audio:true}:{})};
+        !native&&!hevcCopy&&!PLAYER.preserveDolbyVision&&(PLAYER.audio||[]).length>1?{split_audio:true}:{}),
+      // A typed reopen (route) names the session this one replaces.
+      ...(reopenOptions||{})};
     // `vod_index_pending` has a better answer than waiting on this path — the
     // progressive remux below — so it is answered locally instead of retried.
     const retry={context:playbackCreateRetryContext(),preparation,
@@ -1766,7 +1851,9 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
       detail:"the HLS index is still building — remuxing without segmentation"});
     resetMediaSource(v);
     if(live && !live()) return false;
-    const player=PLAYER,attachment=beginPlaybackMediaAttachment(player,{sourceVideo:true});
+    const player=PLAYER;
+    player.started=false;
+    const attachment=beginPlaybackMediaAttachment(player,{sourceVideo:true});
     v.onloadedmetadata=()=>{if(!attachment.current())return;v.onloadedmetadata=null;applyPlaybackAttachmentPosition(v,player,attachment,0);};
     setPlaybackMediaSource(v,remuxUrl(context,aidx,from));
     markPlaybackControlSeekExecuted(PLAYER,from);
@@ -1781,6 +1868,8 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
   }
   PLAYER.method='remux'; PLAYER.copyHls=true;
   if(beforeAttach)beforeAttach();
+  // The successor owns its own first presentation and supply-stall clock.
+  PLAYER.started=false;
   armStall(attachSession(v, PLAYER, info, startSec));
   return true;
 }

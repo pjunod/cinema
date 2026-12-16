@@ -430,11 +430,21 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         var displayCaps = caps
         displayCaps.display = DisplayCaps(hdr: true, dolbyVision: true)
         var seeks: [Int] = []
-        var selectedAudioItems: [AVPlayerItem] = []
+        var reconciledSubtitleItems: [AVPlayerItem] = []
+        var preferredAudioPreparations = 0
         var requests = 0
         var selection = PlayerController.MediaSelectionPreparation()
-        selection.audio = { _, item in { selectedAudioItems.append(item) } }
-        selection.native = { _, _, _ in .init(hasSubtitleOptions: false, apply: { true }) }
+        // HLS startup audio belongs to the server; native subtitle selection runs on both items.
+        selection.audio = { _, _ in
+            preferredAudioPreparations += 1
+            return nil
+        }
+        selection.native = { _, _, item in
+            .init(hasSubtitleOptions: false, apply: {
+                reconciledSubtitleItems.append(item)
+                return true
+            })
+        }
         let controller = PlayerController(
             requestPlaybackDecision: { _, _, _, _ in (decision, displayCaps) },
             mediaSelectionPreparation: selection,
@@ -472,11 +482,14 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                             code: AVError.Code.noCompatibleAlternatesForExternalDisplay.rawValue)
         NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: failed,
                                         userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: error])
-        try await waitUntil("display retry applied the replacement tracks") { selectedAudioItems.count == 2 }
+        try await waitUntil("display retry applied subtitle selection to the replacement") {
+            reconciledSubtitleItems.count == 2
+        }
         XCTAssertEqual(requests, 2)
         XCTAssertEqual(seeks, [90_000, 90_000])
-        XCTAssertTrue(selectedAudioItems.first === failed)
-        XCTAssertTrue(selectedAudioItems.last === controller.player.currentItem)
+        XCTAssertTrue(reconciledSubtitleItems.first === failed)
+        XCTAssertTrue(reconciledSubtitleItems.last === controller.player.currentItem)
+        XCTAssertEqual(preferredAudioPreparations, 0)
         XCTAssertFalse(controller.player.currentItem === failed)
     }
     #endif
@@ -1803,6 +1816,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         let seekEntered = expectation(description: "native seek suspended")
         let deadlineEntered = expectation(description: "seek deadline suspended")
         var finishSeek: CheckedContinuation<Bool, Never>?
+        var armedInitialDeadline = false
         var fireDeadline: CheckedContinuation<Void, Error>?
         var preparation = PlayerController.MediaSelectionPreparation()
         preparation.audio = { _, _ in nil }
@@ -1816,6 +1830,13 @@ final class PlayerOperationOwnershipTests: XCTestCase {
                 }
             },
             waitNativeSeekDeadline: {
+                // Recovery prepares a replacement item with its own bounded seek.
+                // Only the initial stalled seek uses the manually fired deadline.
+                guard !armedInitialDeadline else {
+                    try await Task.sleep(for: .seconds(PlayerController.seekPresentationDeadlineSeconds))
+                    return
+                }
+                armedInitialDeadline = true
                 try await withCheckedThrowingContinuation {
                     fireDeadline = $0
                     deadlineEntered.fulfill()
@@ -1826,6 +1847,7 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         defer {
             controller.stop()
             finishSeek?.resume(returning: false)
+            fireDeadline?.resume(throwing: CancellationError())
         }
         let model = AppModel()
         controller.startOffline(model: model, item: offlineItem(path: path))
@@ -1833,7 +1855,9 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         let predecessor = try XCTUnwrap(controller.player.currentItem)
         controller.seek(toMs: 2_000)
         await fulfillment(of: [seekEntered, deadlineEntered], timeout: 3)
-        try XCTUnwrap(fireDeadline).resume()
+        let initialDeadline = try XCTUnwrap(fireDeadline)
+        fireDeadline = nil
+        initialDeadline.resume()
         try await waitUntil("native seek repair attached a fresh item") {
             controller.player.currentItem !== predecessor
         }

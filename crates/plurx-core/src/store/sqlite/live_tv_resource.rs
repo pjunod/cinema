@@ -1,17 +1,24 @@
 use super::SqliteStore;
 use crate::error::StoreError;
-use crate::live_tv_resource::{Backend, Snapshot, Statement, Value, SNAPSHOT_SQL};
+use crate::live_tv_resource::{snapshot_sql, Backend, LedgerSnapshot, Statement, Value};
 use async_trait::async_trait;
 
 #[async_trait]
 impl Backend for SqliteStore {
-    async fn read_ledger(&self, user_id: i64, key: &str, now: i64) -> Result<Snapshot, StoreError> {
+    async fn read_ledger(
+        &self,
+        user_id: i64,
+        key: &str,
+        now: i64,
+        check_trial: bool,
+    ) -> Result<LedgerSnapshot, StoreError> {
         let key = key.to_owned();
         self.with_conn(move |conn| {
-            let payload: String =
-                conn.query_row(SNAPSHOT_SQL, rusqlite::params![user_id, key, now], |row| {
-                    row.get(0)
-                })?;
+            let payload: String = conn.query_row(
+                snapshot_sql(check_trial).as_ref(),
+                rusqlite::params![user_id, key, now],
+                |row| row.get(0),
+            )?;
             serde_json::from_str(&payload)
                 .map_err(|e| StoreError::Database(format!("reading Live TV authority: {e}")))
         })
@@ -50,7 +57,7 @@ mod tests {
     use super::*;
     use crate::live_tv_resource::{
         Command, Ingest, LiveTvResourceStore, Outcome, Record, Reserve, Start, StartPhase, Worker,
-        HISTORY_MS,
+        HISTORY_MS, LEASE_MS,
     };
     use crate::store::SettingsStore;
     fn worker(node: &str) -> Worker {
@@ -188,6 +195,81 @@ mod tests {
             Outcome::Applied
         );
     }
+    #[tokio::test]
+    async fn viewer_reconciliation_clears_only_its_exact_expired_transport_receipt() {
+        let store = store().await;
+        let id = "9eb79ce39f9f416faf36f2ca2148475b";
+        let owner = worker("owner");
+        let reserve = Command::Reserve(Reserve {
+            start: start("11111111111111111111111111111111", "2.1"),
+            ingest_id: id.into(),
+            worker: owner.clone(),
+            limit: 1,
+        });
+        let start = admitted(
+            store
+                .live_tv_resource_command(reserve, 1000)
+                .await
+                .expect("original viewer Reserve committed"),
+        );
+        let epoch = start.epoch;
+        let receipt_owner = owner.clone();
+        let read_rows =
+            move |conn: &rusqlite::Connection| -> Result<Vec<String>, crate::error::StoreError> {
+                let mut statement = conn.prepare(
+                    "SELECT worker_boot_id FROM dvr_capture_custody_transports
+                 WHERE ingest_id=?1 ORDER BY worker_boot_id",
+                )?;
+                let rows = statement.query_map([id], |row| row.get(0))?;
+                Ok(rows.collect::<Result<Vec<String>, _>>()?)
+            };
+        store
+            .with_conn(move |conn| {
+                // Represent a capture that shared this ingest and a distinct old
+                // incarnation with unknown physical custody.
+                for boot in [receipt_owner.boot_id.as_str(), "different-boot"] {
+                    conn.execute(
+                        "INSERT INTO dvr_capture_custody_transports
+                      (ingest_id, ingest_epoch, worker_node_id, worker_boot_id)
+                      VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![id, epoch, receipt_owner.node_id, boot],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("install exact durable receipts");
+        assert_eq!(
+            store
+                .with_conn(read_rows)
+                .await
+                .expect("read held receipts")
+                .len(),
+            2
+        );
+
+        assert_eq!(
+            store
+                .live_tv_resource_command(
+                    Command::ReconcileUnopenedViewer {
+                        ingest_id: id.into(),
+                        worker: owner
+                    },
+                    1000 + LEASE_MS + 1,
+                )
+                .await
+                .expect("expired ingest reconciled"),
+            Outcome::Absent
+        );
+        assert_eq!(
+            store
+                .with_conn(read_rows)
+                .await
+                .expect("read remaining custody"),
+            vec!["different-boot".to_owned()],
+        );
+    }
+
     #[tokio::test]
     async fn ticket_retirement_survives_history_gc_without_legacy_fallback() {
         let store = store().await;

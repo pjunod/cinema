@@ -35,7 +35,7 @@ def fixture_bundle(directory):
     (directory / "whisper-cli").chmod(0o755)
     for source, name in [("licenses/whisper.cpp.LICENSE.txt", "whisper.cpp.LICENSE.txt"),
                          ("licenses/whisper-models.LICENSE.txt", "whisper-models.LICENSE.txt"),
-                         ("crates/plurxd/src/subtitle_models/self-test.wav", "self-test.wav")]:
+                         ("crates/plurxd-media-core/src/subtitle_models/self-test.wav", "self-test.wav")]:
         shutil.copyfile(ROOT / source, directory / name)
     facts = {key: TOOL.PIN[key] for key in ["version", "adapter_contract", "source_commit", "source_archive_sha256", "build_options"]}
     facts.update(platform="macos-arm64", binary_sha256=TOOL.digest(directory / "whisper-cli"),
@@ -325,7 +325,7 @@ class SubtitleEnginePackageCase(unittest.TestCase):
         self.assertFalse((self.root / "output").exists())
 
     def test_catalog_pins_immutable_models_and_explicit_supported_languages(self):
-        catalog = json.loads((ROOT / "crates/plurxd/src/subtitle_models/catalog.json").read_text())
+        catalog = json.loads((ROOT / "crates/plurxd-media-core/src/subtitle_models/catalog.json").read_text())
         self.assertEqual(catalog["adapter_contract"], TOOL.PIN["adapter_contract"])
         expected = {"base.en": (147964211, "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"),
                     "base": (147951465, "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"),
@@ -345,7 +345,7 @@ class SubtitleEnginePackageCase(unittest.TestCase):
             self.assertNotIn("*", item["languages"])
 
     def test_speech_fixture_requires_recognizable_words_and_valid_timing(self):
-        provenance = json.loads((ROOT / "crates/plurxd/src/subtitle_models/self-test.provenance.json").read_text())
+        provenance = json.loads((ROOT / "crates/plurxd-http/src/subtitle_models/self-test.provenance.json").read_text())
         self.assertEqual(TOOL.digest(self.package / "self-test.wav"), provenance["sha256"])
         self.assertEqual(SMOKE.check_output("WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nAsk what you can do for your country.\n"), 1)
         for text in ["", "WEBVTT\n", "WEBVTT\n\n00:00:00.000 --> 00:00:10.000\nSilence.\n",

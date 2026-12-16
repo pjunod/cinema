@@ -62,8 +62,11 @@ that breaks one is refused, and the session serves muxed.
    `STABLE-RENDITION-ID` is `a{source audio index}` and unique. This is a
    client contract: the web player switches in place by it
    (`P/web/player/audio-sync.js`).
-4. **Names and languages.** NAME is unique within the group. It is the title,
-   else the language, else `Track N`; a collision appends ` (N)`. LANGUAGE goes
+4. **Names and languages.** NAME is unique within the group. It reads
+   language, then the track title when it adds something, then the
+   rendition's own codec and channel layout, joined by ` · `
+   ("English · Commentary · AAC 2.0"); with none of those known it is
+   `Track N`, and a collision appends ` (N)`. LANGUAGE goes
    through the subtitle normaliser (`language_tag`), so audio and subtitles
    agree.
 5. **Bandwidth.** BANDWIDTH is the video peak plus the largest audio peak, or
@@ -72,7 +75,9 @@ that breaks one is refused, and the session serves muxed.
 6. **Codecs and channels.** CODECS is the video codec followed by the distinct
    audio codecs, and it and CHANNELS come from the verified inits. Only AAC
    init facts exist today, so a non-AAC audio rendition is refused, and S3 adds
-   AC-3 and E-AC-3 facts. Native keeps its `hvc1.`→`hev1.` and `dvh1.`→`dvhe.`
+   AC-3 and E-AC-3 facts. A copied E-AC-3 JOC rendition writes
+   `CHANNELS="{complexity}/JOC"` from its `dec3` complexity index instead of
+   the bed channel count (Apple HLS Authoring Specification). Native keeps its `hvc1.`→`hev1.` and `dvh1.`→`dvhe.`
    rewrites, pinned in the table test.
 7. **VIDEO-RANGE.** An absent VIDEO-RANGE means SDR, so the range is always
    written from a proved fact:

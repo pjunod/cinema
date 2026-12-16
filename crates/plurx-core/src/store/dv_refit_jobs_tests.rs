@@ -6,13 +6,27 @@ fn refit_schema_installs_whole_and_refuses_a_partial_shape() {
     conn.execute_batch(DEPENDENCIES).expect("dependencies");
     assert_eq!(version(&rows(&conn).expect("rows")).expect("absent"), None);
     conn.execute_batch(SCHEMA).expect("install");
+    assert_eq!(version(&rows(&conn).expect("rows")).expect("v1"), Some(1));
+    assert!(verify_sqlite(&conn).is_err(), "v1 is not current");
+    conn.execute_batch(MIGRATION_V2).expect("upgrade");
     verify_sqlite(&conn).expect("complete");
     #[cfg(feature = "hiqlite-store")]
-    for sql in statements() {
-        conn.execute_batch(&sql)
-            .expect("idempotent replica statement");
+    for (from, migrations) in [(None, vec![]), (Some(1), vec![SCHEMA])] {
+        // A replica installs or upgrades to the same catalogue SQLite has.
+        let replica = rusqlite::Connection::open_in_memory().expect("replica");
+        replica.execute_batch(DEPENDENCIES).expect("dependencies");
+        for migration in migrations {
+            replica.execute_batch(migration).expect("older generation");
+        }
+        for sql in migration_statements(from) {
+            replica.execute_batch(&sql).expect("replica statement");
+        }
+        verify_sqlite(&replica).expect("replica is current");
+        assert_eq!(
+            rows(&conn).expect("SQLite shape"),
+            rows(&replica).expect("replica shape")
+        );
     }
-    verify_sqlite(&conn).expect("same schema");
     conn.execute_batch("DROP TRIGGER background_dv_refit_terminal")
         .expect("partial fixture");
     assert!(verify_sqlite(&conn).is_err());
@@ -22,11 +36,12 @@ fn refit_schema_installs_whole_and_refuses_a_partial_shape() {
 fn a_migrated_catalogue_carries_the_exact_extension() {
     let conn = rusqlite::Connection::open_in_memory().expect("catalogue");
     super::super::sqlite::SqliteStore::migrate(&conn).expect("migrate");
-    verify_sqlite(&conn).expect("v134 installs the F+ extension");
+    verify_sqlite(&conn).expect("v134 and v156 install the F+ extension");
     assert_eq!(
         super::super::sqlite::MIGRATIONS[SQLITE_INTRODUCED_SCHEMA as usize - 1],
         SCHEMA
     );
+    assert_eq!(super::super::sqlite::MIGRATIONS[156 - 1], MIGRATION_V2);
 }
 
 #[test]
@@ -237,4 +252,201 @@ fn a_changed_source_supersedes_its_jobs_and_keeps_nothing() {
     );
     conn.execute("DELETE FROM files WHERE id=1", [])
         .expect("file deleted");
+}
+
+const NOW_MS: i64 = 1_000_000_000_000;
+
+/// Five files, each with a current curve table and tables superseded just
+/// past, exactly at and just inside the seven-day retention, and long ago,
+/// three scenes each; plus scenes whose table row is gone.
+fn seed_curve_tables(conn: &rusqlite::Connection) {
+    conn.execute_batch("INSERT INTO libraries(id,name,kind,paths) VALUES(1,'l','movies','[]');")
+        .expect("library");
+    let superseded = [
+        None,
+        Some(NOW_MS - RETAIN_SUPERSEDED_MS - 1),
+        Some(NOW_MS - RETAIN_SUPERSEDED_MS),
+        Some(NOW_MS - RETAIN_SUPERSEDED_MS + 1),
+        Some(NOW_MS - 4 * RETAIN_SUPERSEDED_MS),
+    ];
+    for file in 1..=5_i64 {
+        conn.execute(
+            "INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(?1,1,'movie','t','t')",
+            [file],
+        )
+        .expect("item");
+        conn.execute(
+            "INSERT INTO files(id,item_id,path,size,mtime) VALUES(?1,?1,'/f'||?1,10,1)",
+            [file],
+        )
+        .expect("file");
+        for (table, at) in superseded.iter().enumerate() {
+            let digest = format!("{:x}", file * 16 + table as i64).repeat(64)[..64].to_owned();
+            conn.execute(
+                "INSERT INTO background_dv_refit_titles(file_id,curve_digest,job_id,source_size,source_mtime,video_index,
+                   probe_revision,helper_identity,fit_version,verdict,reason,gain,scene_count,frames,created_at_ms,superseded_at_ms)
+                 VALUES(?1,?2,'job',10,1,0,1,?3,'v','identity','r',NULL,3,30,1,?4)",
+                rusqlite::params![file, digest, "a".repeat(64), at],
+            )
+            .expect("title");
+            for scene in 0..3 {
+                conn.execute(
+                    "INSERT INTO background_dv_refit_scenes(file_id,curve_digest,scene_index,first_frame,frames,first_pts,end_pts,
+                       time_base,coefficients,reason,identity_error,fitted_error,gain)
+                     VALUES(?1,?2,?3,?3*10,10,?3*10,?3*10+10,'1/24000',NULL,'r','0e0',NULL,NULL)",
+                    rusqlite::params![file, digest, scene],
+                )
+                .expect("scene");
+            }
+        }
+        conn.execute(
+            "INSERT INTO background_dv_refit_scenes(file_id,curve_digest,scene_index,first_frame,frames,first_pts,end_pts,
+               time_base,coefficients,reason,identity_error,fitted_error,gain)
+             VALUES(?1,?2,0,0,10,0,10,'1/24000',NULL,'r','0e0',NULL,NULL)",
+            rusqlite::params![file, "e".repeat(64)],
+        )
+        .expect("scene without a table");
+    }
+}
+
+/// Every stored curve row, in a stable order.
+fn curve_rows(conn: &rusqlite::Connection) -> Vec<String> {
+    let mut rows = Vec::new();
+    for sql in [
+        "SELECT json_array(file_id,curve_digest,job_id,superseded_at_ms,scene_count) FROM background_dv_refit_titles ORDER BY file_id,curve_digest",
+        "SELECT json_array(file_id,curve_digest,scene_index,first_frame,frames) FROM background_dv_refit_scenes ORDER BY file_id,curve_digest,scene_index",
+    ] {
+        let mut query = conn.prepare(sql).expect("curve rows");
+        rows.extend(
+            query
+                .query_map([], |row| row.get::<_, String>(0))
+                .expect("rows")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("curve row"),
+        );
+    }
+    rows
+}
+
+fn command(conn: &rusqlite::Connection, id: &str, operation: &str, request: &str, result: &str) {
+    conn.execute(
+        "INSERT INTO background_job_commands(id,operation,request_json,result_json) VALUES(?1,?2,?3,?4)",
+        rusqlite::params![id, operation, request, result],
+    )
+    .unwrap_or_else(|error| panic!("{operation}: {error}"));
+}
+
+/// The version-2 prune and publish leave exactly the rows version 1 left:
+/// the same tables and scenes go at the same retention boundary, and the
+/// published table replaces the file's current one the same way.
+#[test]
+fn version_two_retention_deletes_the_rows_version_one_did() {
+    let v1 = super::super::sqlite::SqliteStore::open_migrated_through(155).expect("v155");
+    assert_eq!(version(&rows(&v1).expect("rows")).expect("v1"), Some(1));
+    let v2 = super::super::sqlite::SqliteStore::open_migrated_through(156).expect("v156");
+    verify_sqlite(&v2).expect("v2");
+    for conn in [&v1, &v2] {
+        seed_curve_tables(conn);
+    }
+    let seeded = curve_rows(&v1);
+    assert_eq!(seeded, curve_rows(&v2));
+    let prune = serde_json::json!({"now_ms": NOW_MS}).to_string();
+    let publish = serde_json::json!({
+        "now_ms": NOW_MS + 1,
+        "token": {"job_id": "job-new"},
+        "title": {
+            "file_id": 2, "curve_digest": "f".repeat(64), "source_size": 10, "source_mtime": 1,
+            "video_index": 0, "probe_revision": 1, "helper_identity": "a".repeat(64),
+            "fit_version": "v", "verdict": "identity", "reason": "r", "gain": null,
+            "scene_count": 1, "frames": 10,
+        },
+        "scenes": [{"first_frame": 0, "frames": 10, "first_pts": 0, "end_pts": 10,
+            "time_base": "1/24000", "reason": "r", "identity_error": "0e0"}],
+    })
+    .to_string();
+    let published =
+        serde_json::json!({"outcome": "published", "job_id": "job-new", "result_ref": "ref"})
+            .to_string();
+    for conn in [&v1, &v2] {
+        command(conn, "prune", "prune_dv_refit", &prune, "{}");
+    }
+    let pruned = curve_rows(&v1);
+    assert_eq!(pruned, curve_rows(&v2), "prune");
+    assert!(
+        pruned.len() < seeded.len() && pruned.len() > 5 * 4,
+        "the fixture expires some tables and keeps others"
+    );
+    // Republish after another week: the previous current table is
+    // superseded, and everything already past the retention goes.
+    let later = publish.replace(
+        &format!("\"now_ms\":{}", NOW_MS + 1),
+        &format!("\"now_ms\":{}", NOW_MS + 2 * RETAIN_SUPERSEDED_MS),
+    );
+    assert_ne!(later, publish);
+    for conn in [&v1, &v2] {
+        command(conn, "publish", "publish_dv_refit", &publish, &published);
+        command(
+            conn,
+            "publish-later",
+            "publish_dv_refit",
+            &later,
+            &published,
+        );
+    }
+    assert_eq!(curve_rows(&v1), curve_rows(&v2), "publish");
+    assert!(curve_rows(&v2).len() < pruned.len());
+}
+
+/// Planner statistics are node-local; the scene deletes seek the scene key
+/// from the expired tables whatever they say.
+#[test]
+fn expired_scenes_are_deleted_by_key_under_any_statistics() {
+    use super::super::apply_indexes::tests::{
+        assert_no, current, plan, trigger_statements, with_stats,
+    };
+    const PRODUCTION: &str = "
+     ('background_dv_refit_scenes',NULL,'53000'),
+     ('background_dv_refit_scenes','sqlite_autoindex_background_dv_refit_scenes_1','53000 1300 1300 1'),
+     ('background_dv_refit_titles',NULL,'42'),
+     ('background_dv_refit_titles','sqlite_autoindex_background_dv_refit_titles_1','42 2 1')";
+    // Scenes 25 times fewer than the production copy holds, each table
+    // looking a third of them, and far more tables than scenes: a probe by
+    // `(file_id, curve_digest) IN (...)` scans every scene under these.
+    const ADVERSARIAL: &str = "
+     ('background_dv_refit_scenes',NULL,'2120'),
+     ('background_dv_refit_scenes','sqlite_autoindex_background_dv_refit_scenes_1','2120 707 707 1'),
+     ('background_dv_refit_titles',NULL,'100000'),
+     ('background_dv_refit_titles','sqlite_autoindex_background_dv_refit_titles_1','100000 1 1')";
+    let conn = current();
+    for (stats, rows) in [
+        ("no statistics", ""),
+        ("production", PRODUCTION),
+        ("adversarial", ADVERSARIAL),
+    ] {
+        if !rows.is_empty() {
+            with_stats(&conn, rows);
+        }
+        for trigger in ["background_dv_refit_prune", "background_dv_refit_publish"] {
+            let statements = trigger_statements(&conn, trigger);
+            let expired: Vec<_> = statements
+                .iter()
+                .filter(|sql| {
+                    sql.starts_with("DELETE FROM background_dv_refit_scenes")
+                        && sql.contains("superseded_at_ms")
+                })
+                .collect();
+            assert_eq!(expired.len(), 1, "{trigger}: {statements:#?}");
+            let detail = plan(&conn, expired[0]);
+            assert!(
+                detail.contains("SEARCH background_dv_refit_scenes USING INTEGER PRIMARY KEY (rowid=?)")
+                    && detail.contains("SEARCH scene USING COVERING INDEX sqlite_autoindex_background_dv_refit_scenes_1 (file_id=? AND curve_digest=?)"),
+                "{stats}: {trigger} does not reach expired scenes by key:\n{detail}"
+            );
+            assert_no(
+                &detail,
+                &format!("{stats}: {trigger}"),
+                &["SCAN background_dv_refit_scenes", "SCAN scene", "AUTOMATIC"],
+            );
+        }
+    }
 }

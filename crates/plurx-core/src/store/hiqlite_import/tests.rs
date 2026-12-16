@@ -1,6 +1,72 @@
 use super::*;
 
 #[test]
+fn sqlite_import_projects_native_preview_v157_without_rewriting_the_backup() {
+    let provisional = crate::store::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA;
+    let current = crate::store::SqliteStore::open_migrated_through(SQLITE_SCHEMA_VERSION as usize)
+        .expect("current SQLite catalogue");
+    let identity_ddl: String = current
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='storage_identity'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("native identity schema");
+    let preview = crate::store::SqliteStore::open_migrated_through((provisional - 1) as usize)
+        .expect("pre-provisional SQLite catalogue");
+    preview
+        .execute_batch(&identity_ddl)
+        .expect("install empty preview identity");
+    preview
+        .execute(
+            "INSERT INTO settings(key,value,updated_at) VALUES (?1, 'instance-a', 1)",
+            [keys::INSTANCE_ID],
+        )
+        .expect("source instance");
+    preview
+        .pragma_update(None, "user_version", provisional)
+        .expect("stamp the native preview version");
+
+    let dir = tempfile::tempdir().expect("backup directory");
+    let path = dir.path().join("plurx.db");
+    preview
+        .execute("VACUUM INTO ?1", [path.to_str().expect("backup path")])
+        .expect("write immutable backup");
+    let checksum = sha256_file(&path).expect("backup checksum");
+    let (_, metadata) =
+        open_validated_source(&path, &checksum, provisional).expect("supported preview backup");
+    assert_eq!(metadata.schema_version, provisional);
+    assert_eq!(metadata.projection_schema_version, provisional - 1);
+    assert_eq!(
+        sha256_file(&path).expect("unchanged backup checksum"),
+        checksum
+    );
+}
+
+#[test]
+fn sqlite_import_requires_exact_close_of_a_source_only_trial_hold() {
+    use crate::store::adaptive_resource_attempts::trial_domain;
+
+    let source = Connection::open_in_memory().expect("source");
+    trial_domain::install_sqlite(&source).expect("trial sidecar");
+    assert!(!verify_source_dvr_custody(&source).expect("empty trial sidecar"));
+    // The attempt and its lease are absent. A surviving hold is still
+    // ownership evidence until the original physical close is recorded.
+    source
+        .execute(
+            "INSERT INTO adaptive_trial_domain_holds VALUES (?1, ?2)",
+            ("source_io:shared", "closed-or-expired-request"),
+        )
+        .expect("source-only custody");
+    let error = verify_source_dvr_custody(&source).expect_err("source domain is still held");
+    assert!(error.to_string().contains("adaptive trial domain custody"));
+    source
+        .execute("DELETE FROM adaptive_trial_domain_holds", [])
+        .expect("fixture settlement");
+    assert!(!verify_source_dvr_custody(&source).expect("settled trial sidecar"));
+}
+
+#[test]
 fn sqlite_import_refuses_each_populated_m7_table() {
     let source = Connection::open_in_memory().expect("source");
     verify_source_m7_history(&source).expect("backup before M7");
@@ -494,6 +560,8 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     assert!(names.contains(&"access_tokens_personal"));
     assert!(names.contains(&"access_tokens_key_expiry"));
     assert!(!names.contains(&"access_tokens_schema"));
+    // Apply-path indexes carry no data; their marker is installed, not imported.
+    assert!(!names.contains(&"apply_indexes_schema"));
     // SQLite v122 preserves source reservations, suspended work and its
     // service credits; v133 replaces the two v1 owner tables with leases.
     assert!(!names.contains(&"foreground_source_owners"));

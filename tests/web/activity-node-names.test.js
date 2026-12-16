@@ -20,8 +20,10 @@
 //     cluster path and "Technical details";
 //   * the Jobs workspace became Work, with Load more instead of cursor paging,
 //     so the pager cases and the per-job inspector's fetch races were dropped;
-//   * "Targeted scan" labelling, the "Source capacity unknown" sentence and
-//     the durable-reason source-recovery sentence no longer exist.
+//   * "Targeted scan" and "Source capacity unknown" came back as a job's kind
+//     label and the Readers section's unknown state; uncollected leases open
+//     in place, each with its job state, folder and lapse. The durable-reason
+//     source-recovery sentence no longer exists.
 
 const assert = require("node:assert/strict");
 const {test} = require("node:test");
@@ -591,6 +593,26 @@ test("a queued scan that cannot start names its reason and a way to fix it", () 
   assert.match(item.acts, /href="#\/settings\/libraries">Review library locations/);
 });
 
+// The renderings draw each "Review …" control as a button and each "… →" as a
+// link. A ghost link in noirr's accent red read as an error message.
+test("the way to fix a blocked scan is drawn as a button, not a red link", () => {
+  const h = load(baseDetail({scans: [queuedScan("movies", "root missing")]}));
+  assert.match(attention(h)[0].acts, /<a class="act-btn" href="#\/settings\/libraries">Review library locations<\/a>/);
+  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../../crates/plurxd/src/web/app.css"), "utf8");
+  assert.match(css, /#activity-root button,#activity-root a\.act-btn\{/, "Review links share the Activity button style");
+});
+
+// Running and in-use bars use the fixed status blue (decision A-735A9253): in
+// a red-accent theme an accent-coloured usage bar reads as a failure.
+test("node capacity and route bars use the status blue, not the theme accent", () => {
+  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../../crates/plurxd/src/web/app.css"), "utf8");
+  for (const bar of [".act-bar i", ".act-mini .rb i", ".act-routebars .rb i"]) {
+    const rule = css.match(new RegExp(bar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\{[^}]*\\}"));
+    assert.ok(rule, `${bar} has a rule`);
+    assert.match(rule[0], /background:var\(--act-busy\)/, `${bar} fills with --act-busy`);
+  }
+});
+
 test("in a cluster the blocked scan is this node's observation, not a promise", () => {
   const h = load(baseDetail({clustered: true, node_hostnames: {[NODE_A]: "lab1"}, local_node_id: NODE_A, scans: [queuedScan("movies", "root missing")]}));
   assert.equal(attention(h)[0].t, "movies scan is blocked on lab1");
@@ -646,12 +668,13 @@ test("source-root lease keys render as library paths", () => {
   assert.match(html, /Movies/);
   assert.match(html, /\/mnt\/movies/);
   assert.doesNotMatch(html, /source_io:root\/1\/2F/);
-  const settingsCard = h.run(`analysisSourceHolders(${j({source_io_holders: [holder], source_capacity: {roots}, node_hostnames: {[NODE_A]: "alpha"}, now_ms: Date.now()})})`);
-  assert.match(settingsCard, /Movies · \/mnt\/movies/);
-  assert.doesNotMatch(settingsCard, /source_io:root\/1\/2F/);
-  const fallback = h.run(`analysisSourceHolders(${j({source_io_holders: [holder], source_capacity: {roots: []}, now_ms: Date.now()})})`);
-  assert.match(fallback, /Source root/);
-  assert.doesNotMatch(fallback, /source_io:root\/1\/2F/);
+  // The uncollected-lease detail names the folder the same way.
+  const leases = h.run(`activityLeasesHtml(ACTIVITY_DATA.detail, ${j([{...holder, origin_job_kind: "library_scan", origin_job_state: "succeeded"}])})`);
+  assert.match(leases, /Movies · \/mnt\/movies/);
+  assert.match(leases, /succeeded/, "the job's own state");
+  assert.match(leases, /ago/, "how long ago the lease lapsed");
+  assert.doesNotMatch(leases, /source_io:root\/1\/2F/);
+  assert.equal(h.run(`analysisSourceResourceLabel(${j(key)}, [])`), "Source root");
 });
 
 test("the Now tab renders for an administrator", () => {
@@ -681,6 +704,16 @@ test("a source lease long past its expiry is flagged once the sweep is overdue, 
   assert.equal(leases(sourceObservation([sourceHolder({active_occupancy: false, lease_expires_at_ms: observed - 180000})], {now_ms: observed})), 1, "a lease past its grace no longer counts but still shows the sweep is not running");
 });
 
+test("a missing reader observation reads as source capacity unknown, not as free folders", () => {
+  const h = load(baseDetail({local_node_id: NODE_A, analysis: undefined}));
+  h.run("ACTIVITY_UI.open.add('node:" + NODE_A + "')");
+  const html = nodesHtml(h);
+  assert.match(html, /Source capacity unknown/);
+  const fresh = load(baseDetail({local_node_id: NODE_A, analysis: sourceObservation([], {source_capacity: {roots: [{root_id: 1, library_name: "Movies", root_path: "/mnt/movies", readers: 2}]}})}));
+  fresh.run("ACTIVITY_UI.open.add('node:" + NODE_A + "')");
+  assert.doesNotMatch(nodesHtml(fresh), /Source capacity unknown/);
+});
+
 test("a missing, unavailable or stale reader observation raises no lease warning, and members never see one", () => {
   const leases = (analysis, me) => {
     const h = loadActivity({me});
@@ -706,4 +739,46 @@ test("direct play stops by its own stop id, and a row with no stop handle has no
   }
   const none = stream({}, { method: "direct", session_id: null, stop_kind: null, stop_id: null, node_id: NODE_A });
   assert.doesNotMatch(none, /activityStopStream\(/, "nothing to stop it by, so no Stop");
+});
+
+// ---- what idle background work does next ---------------------------------------
+
+// The standalone idle rendering: "Nothing running or queued. Next library check
+// in 38 min · next look for new files to analyze in 12 min." The second time is
+// the server's (detail.analysis.discovery.next_ms, by the scheduler's own rule)
+// and belongs to this node, so a cluster leaves it out.
+test("an idle server says when it next checks libraries and looks for new files", () => {
+  const idleDetail = (over) => baseDetail(Object.assign({deliveries: [],
+    // The server's clock is 5 min behind the browser's; the time left is
+    // counted from the server's, so the sentence still says 12 min.
+    analysis: {now_ms: Date.now() - 5 * 60000, discovery: {every_mins: 15, last_ms: Date.now() - 8 * 60000,
+      next_ms: Date.now() - 5 * 60000 + 12 * 60000 + 5000}}}, over));
+  const overview = {groups: [], blocked: [], running: []};
+  const idleText = (h) => h.run("activityBackgroundHtml(ACTIVITY_DATA.detail)").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  const h = load(idleDetail({}), {overview});
+  h.run(`LIBS_CACHE = [{id: 1, scan_interval_mins: 60, last_scan_at: ${NOW} - 22 * 60 + 30}]`);
+  assert.match(idleText(h), /Nothing running or queued\. Next library check in 38 min · next look for new files to analyze in 12 min\./);
+
+  const paused = load(idleDetail({analysis: {paused: true, discovery: {every_mins: 15, last_ms: null, next_ms: null}}}), {overview});
+  paused.run("LIBS_CACHE = []");
+  assert.match(idleText(paused), /Nothing running or queued\.\s*$/, "nothing scheduled: no promise of a next time");
+  assert.doesNotMatch(idleText(paused), /next look|library check/);
+
+  // The pass is stamped only when it examined a file: a time already past
+  // (nothing to index yet) promises nothing.
+  const stale = load(idleDetail({analysis: {now_ms: Date.now(), discovery: {every_mins: 15, last_ms: null, next_ms: Date.now()}}}), {overview});
+  stale.run("LIBS_CACHE = []");
+  assert.doesNotMatch(idleText(stale), /new files to analyze/, "no standing 'due now'");
+
+  const cluster = load(idleDetail({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "lab1"}}), {overview});
+  cluster.run("LIBS_CACHE = []");
+  assert.doesNotMatch(idleText(cluster), /new files to analyze/, "one node's pass is not the cluster's");
+});
+
+test("the new-rows marker carries a key, so it never replaces the held list it sits above", () => {
+  const h = load(baseDetail({}), {});
+  const marker = h.run(`activityNewMarker("work", 2)`);
+  assert.match(marker, /data-key="new:work"/);
+  assert.match(marker, />2 new</);
+  assert.equal(h.run(`activityNewMarker("work", 0)`), "");
 });

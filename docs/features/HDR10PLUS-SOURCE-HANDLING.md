@@ -164,15 +164,17 @@ HDR10+ display tone-maps each shot from that shot's own statistics.
 
 - **Strip copies** (the usual route for a Dolby Vision title on a non-DV
   client): a session for a display with no known peak pins the current scan
-  (`hdr10plus_copy_serving.rs`). The local index pass builds a second
-  stripped copy carrying it, with the F+ refit's machinery: the exact source
-  packet origin, the rewrite placed on that clock, and raw-fragment proofs.
-  A VOD copy generation lands like a fitted one, so each candidate row is
-  rewritten on its own clock and must reproduce the index's sizes. The
-  carrying copy is served only from its own local index; until that exists
-  the session gets the plain strip copy and waits on nothing. Analysis, the
-  shared v3 index and the cluster cache refuse or skip it, because they
-  write no post-muxer rewrite.
+  (`hdr10plus_copy_serving.rs`). The cluster queue worker builds a second
+  stripped copy carrying it: discovery enqueues the copy's identity, and the
+  worker passes the store to the attested builder, with the F+ refit's
+  machinery: the exact source packet origin, the rewrite placed on that
+  clock, and raw-fragment proofs. A VOD copy generation lands like a fitted
+  one, so each candidate row is rewritten on its own clock and must
+  reproduce the index's sizes. The viewer-demand path
+  (`CopyIndexDemand::local`) still refuses it, so until the worker has built
+  it the session gets the plain strip copy and waits on nothing. The shared
+  v3 index and the plain cluster cache skip it, because they write no
+  post-muxer rewrite.
 
 **Rolling copies** (Linux, where the picture clock runs). A rolling copy
 restarts its timestamps at zero in every FFmpeg process, so the copy alone

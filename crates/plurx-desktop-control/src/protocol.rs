@@ -248,4 +248,24 @@ pub struct ShutdownReceiptV1 {
     pub http_drained: bool,
     pub store_closed: bool,
     pub exit_class: ExitClass,
+    /// Present only when a child outlived the daemon's reap, which makes the
+    /// exit unclean; a controller from before the field refuses that receipt
+    /// too, so older controllers keep reading every clean one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_reaped: Option<ChildrenReapedV1>,
+}
+/// The daemon's account of its descendants at exit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChildrenReapedV1 {
+    /// Processes found still running at shutdown and signalled.
+    pub ended: u32,
+    /// Those that were still running when the daemon gave up on them.
+    pub survivors: Vec<NamedProcessV1>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NamedProcessV1 {
+    pub pid: u32,
+    pub name: String,
 }

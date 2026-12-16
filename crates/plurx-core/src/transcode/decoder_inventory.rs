@@ -116,46 +116,95 @@ pub enum RequestProbeStatus {
     Operational,
 }
 
+// These are the planar formats observed after hwdownload. They are the
+// transfer values carried by the canonical operational capability rows.
+const REQUEST_DECODE_CLASSES: [(u8, &str); 2] = [(8, "yuv420p"), (10, "yuv420p10le")];
+
+/// The optional startup V4L2 measurements used by the private planner worker.
+/// The fixed shape cannot represent unknown or duplicate depth/format pairs.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationalRequestClasses {
+    main: bool,
+    main10: bool,
+}
+
+impl OperationalRequestClasses {
+    #[doc(hidden)]
+    pub fn capabilities(self) -> Vec<super::DecodeCapability> {
+        REQUEST_DECODE_CLASSES
+            .into_iter()
+            .zip([self.main, self.main10])
+            .filter(|(_, operational)| *operational)
+            .map(|((depth, format), _)| operational_request_capability(depth, format))
+            .collect()
+    }
+}
+
+fn operational_request_capability(bit_depth: u8, transfer_format: &str) -> super::DecodeCapability {
+    use super::{CapabilityStatus, DecodeCapability, DecodeSurfaceContract, FrameDomain};
+    DecodeCapability {
+        backend: DecodeBackend::V4l2Request,
+        codec: "hevc".into(),
+        profile: Some(if bit_depth == 10 { "main 10" } else { "main" }.into()),
+        pixel_format: Some(transfer_format.to_owned()),
+        bit_depth: Some(bit_depth),
+        dynamic_range: None,
+        max_width: None,
+        max_height: None,
+        max_pixel_rate: None,
+        surface: Some(
+            DecodeSurfaceContract::new(
+                FrameDomain::DrmPrime,
+                Some(transfer_format.to_owned()),
+                FrameDomain::SystemMemory,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .expect("bounded request transfer format"),
+        ),
+        status: CapabilityStatus::Operational,
+    }
+}
+
 impl MeasuredDecoders {
+    /// Project the exact measured rows, refusing an unexpected transfer class
+    /// or repeated row rather than silently changing the decoder choice.
+    #[doc(hidden)]
+    pub fn operational_request_classes(&self) -> Option<OperationalRequestClasses> {
+        let mut classes = [false; REQUEST_DECODE_CLASSES.len()];
+        let mut previous = None;
+        for probe in self
+            .v4l2_request
+            .iter()
+            .filter(|probe| probe.status == RequestProbeStatus::Operational)
+        {
+            let index = REQUEST_DECODE_CLASSES.iter().position(|&(depth, format)| {
+                probe.bit_depth == depth && probe.transfer_format == format
+            })?;
+            if previous.is_some_and(|previous| previous >= index) {
+                return None;
+            }
+            classes[index] = true;
+            previous = Some(index);
+        }
+        Some(OperationalRequestClasses {
+            main: classes[0],
+            main10: classes[1],
+        })
+    }
+
     /// Operational media-class rows only. Missing dimensions and cadence
     /// deliberately do not pretend that a tiny clip qualified throughput.
     pub fn operational_request_capabilities(&self) -> Vec<super::DecodeCapability> {
-        use super::{CapabilityStatus, DecodeCapability, DecodeSurfaceContract, FrameDomain};
         self.v4l2_request
             .iter()
             .filter(|probe| probe.status == RequestProbeStatus::Operational)
-            .map(|probe| DecodeCapability {
-                backend: DecodeBackend::V4l2Request,
-                codec: "hevc".into(),
-                profile: Some(
-                    if probe.bit_depth == 10 {
-                        "main 10"
-                    } else {
-                        "main"
-                    }
-                    .into(),
-                ),
-                pixel_format: Some(probe.transfer_format.clone()),
-                bit_depth: Some(probe.bit_depth),
-                dynamic_range: None,
-                max_width: None,
-                max_height: None,
-                max_pixel_rate: None,
-                surface: Some(
-                    DecodeSurfaceContract::new(
-                        FrameDomain::DrmPrime,
-                        Some(probe.transfer_format.clone()),
-                        FrameDomain::SystemMemory,
-                        None,
-                        None,
-                        None,
-                        None,
-                        false,
-                    )
-                    .expect("bounded request transfer format"),
-                ),
-                status: CapabilityStatus::Operational,
-            })
+            .map(|probe| operational_request_capability(probe.bit_depth, &probe.transfer_format))
             .collect()
     }
 
@@ -644,7 +693,7 @@ async fn measure_request_decode(
     scratch: &std::path::Path,
     measured: &mut MeasuredDecoders,
 ) {
-    measured.v4l2_request = [(8, "yuv420p"), (10, "yuv420p10le")]
+    measured.v4l2_request = REQUEST_DECODE_CLASSES
         .into_iter()
         .map(|(bit_depth, transfer_format)| RequestDecodeProbe {
             bit_depth,
@@ -652,10 +701,7 @@ async fn measure_request_decode(
             status: RequestProbeStatus::Unmeasured,
         })
         .collect();
-    for (row, (depth, format)) in [(8, "yuv420p"), (10, "yuv420p10le")]
-        .into_iter()
-        .enumerate()
-    {
+    for (row, (depth, format)) in REQUEST_DECODE_CLASSES.into_iter().enumerate() {
         let clip = ProbeClip(scratch.join(format!(
             "decoder-probe-request-{depth}-{}.mkv",
             uuid::Uuid::new_v4().simple()
@@ -868,6 +914,52 @@ mod tests {
                 assert!(!request_probe_succeeded(&invalid, progress, format, true), "invalid swfmt {swfmt:?}");
             }
         }
+    }
+
+    #[test]
+    fn planner_worker_request_classes_round_trip_only_exact_operational_rows() {
+        let mut inventory = MeasuredDecoders {
+            v4l2_request: REQUEST_DECODE_CLASSES
+                .into_iter()
+                .map(|(bit_depth, transfer_format)| RequestDecodeProbe {
+                    bit_depth,
+                    transfer_format: transfer_format.into(),
+                    status: RequestProbeStatus::Operational,
+                })
+                .collect(),
+            ..MeasuredDecoders::default()
+        };
+        for (status8, status10) in [
+            (
+                RequestProbeStatus::Operational,
+                RequestProbeStatus::Operational,
+            ),
+            (RequestProbeStatus::Failed, RequestProbeStatus::Operational),
+            (
+                RequestProbeStatus::Operational,
+                RequestProbeStatus::ClipUnavailable,
+            ),
+        ] {
+            inventory.v4l2_request[0].status = status8;
+            inventory.v4l2_request[1].status = status10;
+            let classes = inventory
+                .operational_request_classes()
+                .expect("exact operational classes");
+            let encoded = serde_json::to_vec(&classes).expect("operational classes encode");
+            let decoded: OperationalRequestClasses =
+                serde_json::from_slice(&encoded).expect("operational classes decode");
+            assert_eq!(
+                decoded.capabilities(),
+                inventory.operational_request_capabilities()
+            );
+        }
+
+        inventory.v4l2_request[0].transfer_format = "yuv420p10le".into();
+        assert!(inventory.operational_request_classes().is_none());
+        inventory.v4l2_request[0].transfer_format = "yuv420p".into();
+        let duplicate = inventory.v4l2_request[0].clone();
+        inventory.v4l2_request.push(duplicate);
+        assert!(inventory.operational_request_classes().is_none());
     }
 
     #[test]

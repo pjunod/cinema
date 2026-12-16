@@ -295,7 +295,9 @@ impl VodFrameGrid {
         u64::from(self.frames_per_segment) * u64::from(self.denominator)
     }
 
-    fn duration_ticks(self, duration_ms: i64) -> u64 {
+    /// End of the last advertised video frame, in ticks of this grid.
+    /// Computing the boundary does not require building segment entries.
+    pub fn duration_ticks(self, duration_ms: i64) -> u64 {
         let frames = (duration_ms.max(0) as u64)
             .saturating_mul(u64::from(self.numerator))
             .div_ceil(1_000 * u64::from(self.denominator));
@@ -629,6 +631,7 @@ impl VodSharedAudioRendition {
             facts: VodAudioSampleEntryFacts {
                 codec: "mlpa",
                 channels,
+                joc_complexity: None,
                 sample_rate: 48_000,
                 samples_per_frame: 40,
             },
@@ -1011,6 +1014,7 @@ impl VodPresentationFamily {
                     language: source.language.clone(),
                     default: true,
                     channels: Some(audio.facts.channels),
+                    joc_complexity: audio.facts.joc_complexity,
                     codec: audio.facts.codec.to_owned(),
                     budget: Some(budget.split_budget()),
                 }]
@@ -1290,6 +1294,7 @@ impl VodSplitCopyFamily {
                 language: track.language.clone(),
                 default: track.source_index == default_source_index,
                 channels: Some(track.audio.facts.channels),
+                joc_complexity: track.audio.facts.joc_complexity,
                 codec: track.audio.facts.codec.to_owned(),
                 budget: Some(budgets[track.audio.rendition_id.as_str()].split_budget()),
             })
@@ -1356,6 +1361,8 @@ impl AudioClock {
 pub struct VodAudioSampleEntryFacts {
     pub codec: &'static str,
     pub channels: u16,
+    /// A copied E-AC-3 JOC soundtrack's complexity index, proved by its init.
+    pub joc_complexity: Option<u8>,
     pub sample_rate: u32,
     pub samples_per_frame: u16,
 }
@@ -1524,6 +1531,21 @@ impl VodSharedAudioRecipe {
         self.source_copy.as_ref()
     }
 
+    /// Ordinal of the source audio stream this soundtrack carries (`a:N`).
+    pub fn audio_index(&self) -> i64 {
+        self.audio_index
+    }
+
+    /// Channel count of the AAC encode. A source copy keeps the source's.
+    pub fn audio_channels(&self) -> u32 {
+        self.audio_channels
+    }
+
+    /// Target bitrate of the AAC encode, kb/s. A source copy has none.
+    pub fn audio_bitrate_kbps(&self) -> u32 {
+        self.audio_bitrate_kbps
+    }
+
     pub fn is_source_copy(&self) -> bool {
         self.source_copy.is_some()
     }
@@ -1629,19 +1651,16 @@ impl VodSharedAudioRecipe {
         init: &crate::fmp4::Init,
     ) -> Result<VodAudioSampleEntryFacts, crate::fmp4::Fmp4Error> {
         if let Some(source) = &self.source_copy {
-            let (codec, channels) = match source.codec {
+            // A copied JOC stream keeps its objects: the split master signals
+            // them as `CHANNELS="{complexity}/JOC"` from this proved fact.
+            let (codec, channels, joc_complexity) = match source.codec {
                 SourceAudioCodec::Aac => {
                     let facts = crate::fmp4::aac_lc_sample_entry_facts(init)?;
-                    (facts.codec, facts.channels)
+                    (facts.codec, facts.channels, None)
                 }
                 SourceAudioCodec::Ac3 | SourceAudioCodec::Eac3 => {
                     let facts = crate::fmp4::dolby_audio_sample_entry_facts(init)?;
-                    if facts.joc {
-                        return Err(crate::fmp4::Fmp4Error::Unsupported(
-                            "copied E-AC-3 JOC requires HLS channel signaling".into(),
-                        ));
-                    }
-                    (facts.codec, facts.channels)
+                    (facts.codec, facts.channels, facts.joc_complexity)
                 }
             };
             let expected_codec = match source.codec {
@@ -1661,6 +1680,7 @@ impl VodSharedAudioRecipe {
             return Ok(VodAudioSampleEntryFacts {
                 codec,
                 channels,
+                joc_complexity,
                 sample_rate: VOD_AUDIO_RATE,
                 samples_per_frame: source.packet_ticks() as u16,
             });
@@ -1674,6 +1694,7 @@ impl VodSharedAudioRecipe {
         Ok(VodAudioSampleEntryFacts {
             codec: facts.codec,
             channels: facts.channels,
+            joc_complexity: None,
             sample_rate: facts.sample_rate,
             samples_per_frame: facts.samples_per_frame,
         })
@@ -2074,6 +2095,7 @@ pub fn vod_pipe_args_with_source_clock(
         args.extend(["-tag:v".to_owned(), VOD_HEVC_SAMPLE_ENTRY.to_owned()]);
     }
     let reorder = reorder
+        && media.video_sample_envelope != super::VideoSampleEnvelope::AvcConstrainedBaseline
         && args
             .windows(2)
             .any(|pair| pair[0] == "-c:v" && pair[1] == "libx264");
@@ -2443,6 +2465,81 @@ pub fn vod_completed_reconstructed_pipe_args(
 mod tests {
     use super::*;
 
+    /// A real ffmpeg E-AC-3 5.1 init, with the `dec3` JOC extension
+    /// (flag_ec3_extension_type_a, complexity_index_type_a) appended the way
+    /// an Atmos source carries it. Every ancestor box grows by those bytes.
+    fn eac3_init(joc_complexity: Option<u8>) -> crate::fmp4::Init {
+        use crate::testfixtures::{ffmpeg, require_ffmpeg, run};
+        require_ffmpeg();
+        let mut bytes = run(std::process::Command::new(ffmpeg()).args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=5.1",
+            "-t",
+            "0.2",
+            "-c:a",
+            "eac3",
+            // As the copy muxers write it: no encoder-priming edit list.
+            "-use_editlist",
+            "0",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]));
+        let tag = |bytes: &[u8], name: &[u8; 4]| {
+            let at = bytes.windows(4).position(|w| w == name).expect("box tag");
+            at - 4
+        };
+        if let Some(complexity) = joc_complexity {
+            let dec3 = tag(&bytes, b"dec3");
+            let size = u32::from_be_bytes(bytes[dec3..dec3 + 4].try_into().expect("size")) as usize;
+            bytes.splice(dec3 + size..dec3 + size, [1, complexity]);
+            for name in [
+                b"dec3", b"ec-3", b"stsd", b"stbl", b"minf", b"mdia", b"trak", b"moov",
+            ] {
+                let at = tag(&bytes, name);
+                let grown = u32::from_be_bytes(bytes[at..at + 4].try_into().expect("size")) + 2;
+                bytes[at..at + 4].copy_from_slice(&grown.to_be_bytes());
+            }
+        }
+        let mut reader = crate::fmp4::FragmentReader::new();
+        reader.push(&bytes);
+        match reader.next_unit().expect("JOC init parses") {
+            Some(crate::fmp4::Unit::Init(init)) => init,
+            other => panic!("expected an init, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_copied_joc_soundtrack_is_admitted_with_its_complexity_index() {
+        let recipe = VodSharedAudioRecipe {
+            audio_index: 1,
+            audio_offset_ms: 0,
+            audio_channels: 6,
+            audio_bitrate_kbps: 640,
+            alignment: None,
+            source_copy: VodSourceAudio::new("eac3", 6, 0, vec![([0; 32], 1_536)]),
+            digest: "d".repeat(64),
+        };
+        let joc = recipe
+            .verify_init(&eac3_init(Some(16)))
+            .expect("a copied E-AC-3 JOC soundtrack keeps its objects");
+        assert_eq!(
+            (joc.codec, joc.channels, joc.joc_complexity),
+            ("ec-3", 6, Some(16))
+        );
+        let plain = recipe
+            .verify_init(&eac3_init(None))
+            .expect("a channel-based E-AC-3 copy");
+        assert_eq!(plain.joc_complexity, None);
+    }
+
     #[test]
     fn split_soundtrack_uses_nearest_aac_frames_on_the_indexed_video_timeline() {
         let mut video = SegmentPlan {
@@ -2666,6 +2763,7 @@ mod tests {
 
     fn encoded_recipe_source(hdr: bool) -> MediaFile {
         MediaFile {
+            audio_equivalence: Vec::new(),
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,
@@ -3413,6 +3511,95 @@ mod tests {
     }
 
     #[test]
+    fn constrained_avc_emitted_init_matches_selected_profile() {
+        use crate::fmp4::{copy_video_sample_entry_facts, FragmentReader, Unit, VideoCodec};
+        use crate::transcode::*;
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().expect("fixture directory");
+        let input = temp.path().join("source.mkv");
+        let generated = Command::new(crate::testfixtures::ffmpeg())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=640x360:r=24:d=1",
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "pools=none:frame-threads=1:log-level=error",
+            ])
+            .arg(&input)
+            .output()
+            .expect("ffmpeg fixture process");
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let (source, ordinary, mut execution, _, capabilities) = encoded_recipe_fixture(false);
+        execution.source_path = input;
+        let facts = DecodeFacts::from_ffprobe_json(
+            &serde_json::json!({"streams":[{
+                "index":0,"codec_type":"video","codec_name":"hevc","profile":"Main",
+                "width":640,"height":360,"pix_fmt":"yuv420p","avg_frame_rate":"24/1",
+                "r_frame_rate":"24/1","sample_aspect_ratio":"1:1","field_order":"progressive",
+                "color_transfer":"bt709","disposition":{"attached_pic":0}
+            }]}),
+            DecodeSourceIdentity::from_sha256("a".repeat(64)).expect("source identity"),
+        )
+        .expect("decoder facts");
+        let mut options = ordinary.options().clone();
+        options.video_sample_envelope = VideoSampleEnvelope::AvcConstrainedBaseline;
+        let policy = DecodePolicySnapshot::new(DecodePlanPolicy::Legacy, None);
+        let plan = resolve_transcode(
+            &TranscodeRequest::new(Encoder::Software, options).with_normalized_geometry(),
+            &facts,
+            &capabilities,
+            &policy,
+            &AttemptRestrictions::none(),
+        )
+        .expect("constrained AVC plan");
+        assert_eq!(
+            plan.output_contract().output_profile(),
+            Some("constrainedbaseline")
+        );
+        assert_ne!(plan.plan_digest(), ordinary.plan_digest());
+        let grid = VodFrameGrid::new(24, 1).expect("grid");
+        let args = vod_pipe_args_with_reorder(&source, &plan, &execution, grid, 1.0, true);
+        assert!(!args.windows(2).any(|pair| pair == ["-bf", "2"]));
+        let output = Command::new(crate::testfixtures::ffmpeg())
+            .args(args)
+            .output()
+            .expect("production AVC encode");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut reader = FragmentReader::new();
+        reader.push(&output.stdout);
+        let Some(Unit::Init(init)) = reader.next_unit().expect("parse emitted init") else {
+            panic!("production output must begin with init");
+        };
+        let avc = copy_video_sample_entry_facts(&init).expect("valid AVC sample entry");
+        assert_eq!(avc.codec, VideoCodec::H264);
+        assert_eq!(avc.profile_idc, 66);
+        assert_ne!(
+            avc.avc_profile_compatibility.expect("AVC constraint flags") & 0x40,
+            0,
+            "the SPS should declare its Baseline constraints"
+        );
+        assert!(
+            avc.level_idc < 40,
+            "the small rendition should signal a lower level: {avc:?}"
+        );
+    }
+
+    #[test]
     fn encoded_vod_hevc_sample_entry_matches_the_hls_parameter_set_contract() {
         for hdr in [false, true] {
             let (source, plan, execution, _, _) = encoded_recipe_fixture(hdr);
@@ -3543,6 +3730,10 @@ mod tests {
         assert_eq!(routed_plan.plan_digest(), continuous_plan.plan_digest());
         let mut audio_source = source.clone();
         audio_source.audio_streams.push(crate::domain::AudioStream {
+            stream_id: None,
+            commentary: false,
+            descriptions: false,
+            profile: None,
             index: 0,
             codec: "aac".into(),
             channels: Some(2),
@@ -3730,6 +3921,7 @@ mod tests {
             facts: VodAudioSampleEntryFacts {
                 codec: "mp4a.40.2",
                 channels: 2,
+                joc_complexity: None,
                 sample_rate: 48_000,
                 samples_per_frame: 1_024,
             },
@@ -3865,7 +4057,7 @@ mod tests {
         assert_eq!(master.matches("#EXT-X-MEDIA:TYPE=AUDIO").count(), 1);
         assert_eq!(master.matches("AUDIO=\"audio\"").count(), 2);
         assert_eq!(master.matches("VIDEO-RANGE=SDR").count(), 2);
-        assert!(master.contains("NAME=\"eng\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\""));
+        assert!(master.contains("NAME=\"English · AAC 2.0\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\""));
         assert!(master.contains("BANDWIDTH=4192000,AVERAGE-BANDWIDTH=3160000"));
         assert!(master.contains("BANDWIDTH=8192000,AVERAGE-BANDWIDTH=6160000"));
         assert!(master.contains("FRAME-RATE=23.976,CODECS=\"avc1.640032,mp4a.40.2\""));
@@ -3992,6 +4184,13 @@ mod tests {
             .all(|entry| { entry.start_ticks % 1_001 == 0 && entry.duration_ticks % 1_001 == 0 }));
         assert_eq!(plan.target_duration, 3);
         assert!(plan.entries[0].est_bytes >= 250_000);
+        for duration in [-1, 0, 1, 1_999, 2_000, 4_300, 96_000] {
+            let plan = grid.plan(duration, 0);
+            assert_eq!(
+                grid.duration_ticks(duration),
+                plan.entries.last().map_or(0, PlanEntry::end_ticks)
+            );
+        }
     }
 
     #[test]
@@ -4066,6 +4265,7 @@ mod tests {
             facts: VodAudioSampleEntryFacts {
                 codec: "mp4a.40.2",
                 channels,
+                joc_complexity: None,
                 sample_rate: 48_000,
                 samples_per_frame: 1_024,
             },
@@ -4127,8 +4327,8 @@ mod tests {
         let master = family.master_playlist(&video, &audio, 1).expect("master");
         let expected = format!(
             "#EXTM3U\n#EXT-X-VERSION:7\n\
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\",URI=\"audio/{d}/index.m3u8\"\n\
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Francais\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a2\",URI=\"audio/{f}/index.m3u8\"\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English · AAC 2.0\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\",URI=\"audio/{d}/index.m3u8\"\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"French · Francais · AAC 2.0\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a2\",URI=\"audio/{f}/index.m3u8\"\n\
 #EXT-X-STREAM-INF:BANDWIDTH=8250000,AVERAGE-BANDWIDTH=6160000,RESOLUTION=1920x1080,FRAME-RATE=23.976,CODECS=\"avc1.640028,mp4a.40.2\",VIDEO-RANGE=SDR,AUDIO=\"audio\"\n\
 video/{a}/index.m3u8\n",
             d = "d".repeat(64),
@@ -4158,8 +4358,8 @@ video/{a}/index.m3u8\n",
                 .replace("DEFAULT=NO", "DEFAULT=_")
         };
         assert_eq!(strip(&eng), strip(&fre));
-        assert!(eng.contains("NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES"));
-        assert!(fre.contains("NAME=\"Francais\",LANGUAGE=\"fr\",DEFAULT=YES"));
+        assert!(eng.contains("NAME=\"English · AAC 2.0\",LANGUAGE=\"en\",DEFAULT=YES"));
+        assert!(fre.contains("NAME=\"French · Francais · AAC 2.0\",LANGUAGE=\"fr\",DEFAULT=YES"));
         let other = VodSplitCopyFamily::new(
             split_video(),
             family.soundtracks().iter().rev().cloned().collect(),
@@ -4241,8 +4441,9 @@ video/{a}/index.m3u8\n",
         .expect("family");
         let (video, audio) = split_budgets();
         let master = family.master_playlist(&video, &audio, 1).expect("master");
-        assert!(master.contains("NAME=\"Say 'hi'  now\",LANGUAGE=\"eng-US\",DEFAULT=YES"));
-        assert!(master.contains("NAME=\"Plain\",DEFAULT=NO"));
+        assert!(master
+            .contains("NAME=\"eng-US · Say 'hi'  now · AAC 2.0\",LANGUAGE=\"eng-US\",DEFAULT=YES"));
+        assert!(master.contains("NAME=\"Plain · AAC 2.0\",DEFAULT=NO"));
         assert!(!master.contains("LANGUAGE=\"\""));
         assert_eq!(master.lines().count(), 6);
     }

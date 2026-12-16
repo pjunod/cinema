@@ -164,7 +164,7 @@ fn bootstrap_package_with_origin(
                 .write_json(RESTORE_RUNNING, &restore_running)?;
             store.save(&j)?;
             crate::transaction::stop_clean(&old, &store, &mut j)?;
-            let install_lock = crate::launch_lock::acquire(&old, true)?;
+            let install_lock = crate::launch_lock::acquire_for_installation(&old)?;
             if !supervisor::observe(&old)?.stopped() {
                 return Err(invalid(
                     "external service launch raced bootstrap; installation refused",

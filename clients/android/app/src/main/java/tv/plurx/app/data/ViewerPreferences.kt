@@ -4,7 +4,8 @@ enum class ThemeId(val storageValue: String, val label: String) {
     Classic("classic", "Classic"),
     Terminal("terminal", "Terminal"),
     Noirr("noirr", "noirr"),
-    Meridian("meridian", "Meridian");
+    Meridian("meridian", "Meridian"),
+    Marquee("marquee", "Marquee");
 
     companion object {
         fun fromStorage(value: String?): ThemeId = entries.firstOrNull {
@@ -14,7 +15,7 @@ enum class ThemeId(val storageValue: String, val label: String) {
 }
 
 enum class ViewerLayout(val storageValue: String, val label: String) {
-    Standard("standard", "Standard"), Meridian("meridian", "Meridian");
+    Standard("standard", "Standard"), Meridian("meridian", "Meridian"), Marquee("marquee", "Marquee");
     companion object {
         fun fromStorage(value: String?): ViewerLayout = entries.firstOrNull { it.storageValue == value } ?: Standard
     }

@@ -1,7 +1,6 @@
 # Adaptive playback resources — implementation and evidence ledger
 
-**Status:** open · implementation active · updated 2026-11-20.
-Draft effort #1248; release qualification and deployment remain open.
+**Status:** open · PR #1248 landed · qualification active · updated 2026-12-14.
 
 [Plan](ADAPTIVE-PLAYBACK-RESOURCE-PLAN.md) ·
 [finite delivery](ADAPTIVE-PLAYBACK-DELIVERY.md) ·
@@ -11,6 +10,24 @@ Draft effort #1248; release qualification and deployment remain open.
 [attempt root](ADAPTIVE-PLAYBACK-ATTEMPT-ROOT.md) ·
 [retained exit](ADAPTIVE-PLAYBACK-RETAINED-EXIT.md) ·
 [capture](ADAPTIVE-PLAYBACK-CAPTURE-CUSTODY.md).
+
+## 2026-12-14 — restart closure of aborted planning probes
+
+A daemon that aborted mid-probe left a LiveOnly planning P and its Prepared M
+held, and startup refused forever. Journal open now settles that P/M family
+when a later same-boot PID 1 daemon recorded the same PID namespace token as
+the original PID 1 owner
+([custody doc](ADAPTIVE-RESOURCE-CUSTODY.md#restart-closure-of-fixed-planning-graphs--pid-namespace-extinction)).
+Other LiveOnly roots remain unsupported for restart. Regressions:
+`transaction::typed::tests::planning::namespace_extinction`,
+`planning_exit::tests`, and the codec scope/audit tests.
+
+## 2026-11-29 onward — landing and remaining qualification
+
+PR #1248 landed on main as `f85911a8a9f9`. The dated qualification entries
+since then (Linux two-node replays, native trial and DVR ordering, bounded
+planning, make-before-break handoffs, ordinary VOD memory bounds) are in
+[ADAPTIVE-PLAYBACK-RESOURCE-STATUS_LOG.md](ADAPTIVE-PLAYBACK-RESOURCE-STATUS_LOG.md).
 
 ## 2026-11-20 continuation — singleton capture ordering and service observations
 

@@ -8,18 +8,41 @@ use super::video_splice::{
 };
 use super::{
     be_u32, classify, copy_box_end, copy_video_sample_entry_facts,
-    declare_hevc_parameter_sets_in_band, dolby_vision_record, find_child, has_leading_picture,
-    hevc_hdr10_sample_entry_facts, hevc_nal_type, hvcc_nal_arrays, hvcc_parameter_set_nals,
-    locate_configuring_hvcc, malformed, rewrite_video_samples, sei_number, shrink_box,
-    validate_hevc_sample_description_reference, visit_length_prefixed_hevc_nals,
+    declare_hevc_parameter_sets_in_band, dolby_vision_record, find_child, first_video_sample,
+    has_leading_picture, hevc_hdr10_sample_entry_facts, hevc_nal_type, hvcc_nal_arrays,
+    hvcc_parameter_set_nals, locate_configuring_hvcc, malformed, rewrite_video_samples, sei_number,
+    shrink_box, validate_hevc_sample_description_reference, visit_length_prefixed_hevc_nals,
     without_trailing_zero_bytes, Fmp4Error, Fragment, HvcCLocation, Init, Sample, Track,
     VideoCodec,
 };
 
-/// One fixed clear Main10 Profile 8.1 video initialization. Every new
-/// coded video sequence repeats its producer's original parameter sets.
+enum InBandVideoRange {
+    Profile81,
+    Hdr10 { ordinary: Init },
+}
+
+impl InBandVideoRange {
+    fn configuration<'a>(
+        &self,
+        init: &'a Init,
+    ) -> Result<([&'a [u8]; 3], HvcCLocation), Fmp4Error> {
+        match self {
+            Self::Profile81 => splice_configuration(init),
+            Self::Hdr10 { .. } => {
+                if dolby_vision_record(init)?.is_some() {
+                    return Err(unsupported("HDR10 splice cannot declare Dolby Vision"));
+                }
+                hevc_splice_configuration(init)
+            }
+        }
+    }
+}
+
+/// One fixed Main10 video initialization. Every new coded video sequence
+/// repeats its producer's original parameter sets in band.
 pub struct SpliceVideoFormat {
     init: Init,
+    range: InBandVideoRange,
     hevc_level_idc: u8,
     static_metadata: BTreeMap<u16, Vec<u8>>,
 }
@@ -190,14 +213,13 @@ fn write_splice_parameter_sets(
 
 impl Hdr10SpliceFormat {
     pub fn new(ordinary: &Init, producer: &Init) -> Result<Self, Fmp4Error> {
-        for init in [ordinary, producer] {
-            if copy_video_sample_entry_facts(init)?.sample_entry != *b"hvc1"
-                || dolby_vision_record(init)?.is_some()
-            {
-                return Err(unsupported(
-                    "HDR10 splice needs clear hvc1 without Dolby Vision",
-                ));
-            }
+        if copy_video_sample_entry_facts(producer)?.sample_entry != *b"hvc1"
+            || dolby_vision_record(ordinary)?.is_some()
+            || dolby_vision_record(producer)?.is_some()
+        {
+            return Err(unsupported(
+                "HDR10 splice needs a clear HEVC copy and a clear hvc1 producer",
+            ));
         }
         if hevc_hdr10_sample_entry_facts(ordinary)? != hevc_hdr10_sample_entry_facts(producer)? {
             return Err(unsupported(
@@ -245,7 +267,7 @@ impl Hdr10SpliceFormat {
         sequence: u32,
     ) -> Result<Fragment, Fmp4Error> {
         let (parameter_sets, location) = hevc_splice_configuration(producer)?;
-        let slice_pps_id = check_parameter_links(parameter_sets)?;
+        let [_, _, slice_pps_id] = check_parameter_links(parameter_sets)?;
         let mut normalized = producer.clone();
         let output = self.init.video().expect("validated HDR10 splice video");
         set_splice_timescale(&mut normalized, &location, output.timescale)?;
@@ -383,7 +405,30 @@ impl SpliceVideoFormat {
     /// Pin the public sample entry before exposing any segments. The ordinary
     /// rendition supplies its HEVC envelope and existing Dolby signaling.
     pub fn new(ordinary: &Init, timescale: u32) -> Result<Self, Fmp4Error> {
-        let (parameter_sets, location) = splice_configuration(ordinary)?;
+        Self::with_range(ordinary, timescale, InBandVideoRange::Profile81)
+    }
+
+    /// Retain the ordinary clock and one HEV1 init for a clear HDR10 timeline.
+    pub fn new_hdr10(ordinary: &Init) -> Result<Self, Fmp4Error> {
+        let timescale = ordinary
+            .video()
+            .ok_or_else(|| unsupported("HDR10 splice has no ordinary video"))?
+            .timescale;
+        Self::with_range(
+            ordinary,
+            timescale,
+            InBandVideoRange::Hdr10 {
+                ordinary: ordinary.clone(),
+            },
+        )
+    }
+
+    fn with_range(
+        ordinary: &Init,
+        timescale: u32,
+        range: InBandVideoRange,
+    ) -> Result<Self, Fmp4Error> {
+        let (parameter_sets, location) = range.configuration(ordinary)?;
         check_parameter_links(parameter_sets)?;
         if timescale == 0 {
             return malformed("splice output clock is zero");
@@ -394,9 +439,12 @@ impl SpliceVideoFormat {
         declare_hevc_parameter_sets_in_band(&mut init)?;
         require_plain_hls_brand(&init)?;
         let arrays = location.payload.start + 22;
-        let static_sei = retained_static_sei(&init.bytes[location.payload.clone()])?;
-        let removed = location.payload.end - arrays - static_sei.len();
-        init.bytes.splice(arrays..location.payload.end, static_sei);
+        let kept_arrays = splice_init_arrays(
+            &init.bytes[location.payload.clone()],
+            matches!(range, InBandVideoRange::Hdr10 { .. }),
+        )?;
+        let removed = location.payload.end - arrays - kept_arrays.len();
+        init.bytes.splice(arrays..location.payload.end, kept_arrays);
         for at in location.ancestors.iter().copied() {
             shrink_box(&mut init.bytes, at, removed)?;
         }
@@ -411,6 +459,7 @@ impl SpliceVideoFormat {
         set_splice_timescale(&mut init, &location, timescale)?;
         Ok(Self {
             init,
+            range,
             hevc_level_idc,
             static_metadata,
         })
@@ -418,6 +467,17 @@ impl SpliceVideoFormat {
 
     pub fn init(&self) -> &Init {
         &self.init
+    }
+
+    pub fn is_clear_hdr10(&self) -> bool {
+        self.ordinary_hdr10_init().is_some()
+    }
+
+    pub fn ordinary_hdr10_init(&self) -> Option<&Init> {
+        match &self.range {
+            InBandVideoRange::Hdr10 { ordinary } => Some(ordinary),
+            InBandVideoRange::Profile81 => None,
+        }
     }
 
     /// General HEVC level in the initialization the viewer already opened.
@@ -428,17 +488,79 @@ impl SpliceVideoFormat {
     /// Returning to the ordinary encoder needs an IDR and no leading
     /// presentation pictures, including the leading pictures IDR_W_RADL allows.
     pub fn admits_ordinary_return(&self, fragment: &Fragment) -> bool {
-        classify(fragment, &self.init) == super::CutClass::CleanIdr
-            && self
-                .init
-                .video()
-                .and_then(|track| fragment.track(track.id))
-                .is_some_and(|track| !has_leading_picture(track))
+        if !admits_hdr10_splice_return(&self.init, fragment) {
+            return false;
+        }
+        self.ordinary_hdr10_init()
+            .is_none_or(|ordinary| self.verifies_hdr10_ordinary_opening(ordinary, fragment))
+    }
+
+    /// The ordinary HDR10 track is copied byte for byte. A decoder coming
+    /// back from the private encoder must find the original parameter sets
+    /// before decoding the first ordinary picture, even after an owner change.
+    fn verifies_hdr10_ordinary_opening(&self, ordinary: &Init, fragment: &Fragment) -> bool {
+        let Some(track) = ordinary.video() else {
+            return false;
+        };
+        let Some(sample) = fragment
+            .track(track.id)
+            .and_then(|track| track.samples().next())
+        else {
+            return false;
+        };
+        let Some(bytes) = first_video_sample(fragment, track) else {
+            return false;
+        };
+        let mut next_parameter_set = Some(32);
+        let readable = visit_length_prefixed_hevc_nals(bytes, 4, |_, kind| {
+            if let Some(kind @ 32..=34) = kind {
+                // An ordinary decoder could already have these dependencies.
+                // At a return they must be present in dependency order.
+                next_parameter_set = (next_parameter_set == Some(kind)).then_some(kind + 1);
+            }
+        });
+        readable.is_ok()
+            && next_parameter_set == Some(35)
+            && validate_hevc_sample_description_reference(ordinary, fragment).is_ok()
+            && self.admit(ordinary).is_ok_and(|rendition| {
+                rendition
+                    .verify_sample(bytes, sample, SpliceBoundary::ProducerChange)
+                    .is_ok()
+            })
+    }
+
+    /// An enhanced segment cannot discard ordinary definitions that a
+    /// subsequent picture might need. The return restores the init's three
+    /// definitions, so only those may occur in the replaced segment.
+    pub fn verify_hdr10_ordinary_replacement(&self, fragment: &Fragment) -> Result<(), Fmp4Error> {
+        let ordinary = self
+            .ordinary_hdr10_init()
+            .ok_or_else(|| unsupported("HDR10 splice has no ordinary configuration"))?;
+        let track = ordinary
+            .video()
+            .ok_or_else(|| unsupported("HDR10 splice has no ordinary video"))?;
+        validate_hevc_sample_description_reference(ordinary, fragment)?;
+        let (sets, _) = self.range.configuration(ordinary)?;
+        for (_, bytes) in fragment.samples_with_bytes(track.id) {
+            let bytes = bytes.ok_or_else(|| unsupported("ordinary HDR10 sample has no bytes"))?;
+            let mut changed = false;
+            visit_length_prefixed_hevc_nals(bytes, 4, |framed, kind| {
+                if let Some(kind @ 32..=34) = kind {
+                    changed |= !same_parameter_set(&framed[4..], sets[usize::from(kind - 32)]);
+                }
+            })?;
+            if changed {
+                return Err(unsupported(
+                    "HDR10 splice would remove different ordinary parameter sets",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Establish that both renditions can declare the same sample entry.
     pub fn admit<'a>(&'a self, producer: &'a Init) -> Result<SpliceVideoRendition<'a>, Fmp4Error> {
-        let (parameter_sets, location) = splice_configuration(producer)?;
+        let (parameter_sets, location) = self.range.configuration(producer)?;
         let public = locate_configuring_hvcc(&self.init.bytes)?
             .ok_or_else(|| unsupported("splice output has no HEVC configuration"))?;
         let source_config = &producer.bytes[location.payload.clone()];
@@ -466,9 +588,17 @@ impl SpliceVideoFormat {
         {
             return Err(unsupported("splice producer changes HDR10 static metadata"));
         }
-        let slice_pps_id = check_parameter_links(parameter_sets)?;
+        let parameter_ids = check_parameter_links(parameter_sets)?;
+        if let Some(ordinary) = self.ordinary_hdr10_init() {
+            let (ordinary_sets, _) = self.range.configuration(ordinary)?;
+            if parameter_ids != check_parameter_links(ordinary_sets)? {
+                return Err(unsupported(
+                    "HDR10 splice producer changes which parameter sets are active",
+                ));
+            }
+        }
         Ok(SpliceVideoRendition {
-            slice_pps_id,
+            slice_pps_id: parameter_ids[2],
             format: self,
             producer,
             parameter_sets,
@@ -642,7 +772,7 @@ impl<'a> SpliceVideoRendition<'a> {
                 }
                 kind @ 32..=34 => {
                     let expected = self.parameter_sets[usize::from(kind - 32)];
-                    if without_trailing_zero_bytes(nal) != without_trailing_zero_bytes(expected) {
+                    if !same_parameter_set(nal, expected) {
                         failure.get_or_insert("splice sample repeats different parameter sets");
                     } else if first_vcl.is_some() {
                         failure
@@ -659,6 +789,9 @@ impl<'a> SpliceVideoRendition<'a> {
                     }
                     aud_len = framed.len();
                     return;
+                }
+                62 | 63 if self.format.is_clear_hdr10() => {
+                    failure.get_or_insert("HDR10 splice sample carries Dolby Vision metadata");
                 }
                 // EOB cannot end a continuing rendition.
                 37 => {
@@ -890,22 +1023,27 @@ fn hvcc_arrays(record: &[u8]) -> impl Iterator<Item = (u8, &[u8], &[u8])> {
     })
 }
 
-fn retained_static_sei(record: &[u8]) -> Result<Vec<u8>, Fmp4Error> {
-    let mut preserved = Vec::new();
-    for (kind, _, framed) in hvcc_arrays(record) {
-        if kind == 39 {
-            preserved.push(framed);
+fn splice_init_arrays(record: &[u8], keep_parameters: bool) -> Result<Vec<u8>, Fmp4Error> {
+    let mut arrays = vec![0];
+    for kind in [32, 33, 34, 39] {
+        if kind != 39 && !keep_parameters {
+            continue;
         }
-    }
-
-    let count = u16::try_from(preserved.len())
-        .map_err(|_| unsupported("splice init carries too many SEIs"))?;
-    let mut arrays = vec![u8::from(count != 0)];
-    if count != 0 {
-        arrays.push(39);
+        let units: Vec<_> = hvcc_arrays(record)
+            .filter_map(|(array_type, _, framed)| (array_type == kind).then_some(framed))
+            .collect();
+        if units.is_empty() {
+            continue;
+        }
+        let count = u16::try_from(units.len())
+            .map_err(|_| unsupported("splice init carries too many NAL units"))?;
+        arrays[0] += 1;
+        // A HEV1 reader can use these initial definitions. The stream can
+        // carry additional definitions, so array_completeness stays clear.
+        arrays.push(kind);
         arrays.extend_from_slice(&count.to_be_bytes());
-        for nal in preserved {
-            arrays.extend_from_slice(nal);
+        for unit in units {
+            arrays.extend_from_slice(unit);
         }
     }
     Ok(arrays)
@@ -991,7 +1129,11 @@ fn parse_sei(
     malformed("truncated splice SEI")
 }
 
-fn check_parameter_links([vps, sps, pps]: [&[u8]; 3]) -> Result<u32, Fmp4Error> {
+fn same_parameter_set(first: &[u8], second: &[u8]) -> bool {
+    without_trailing_zero_bytes(first) == without_trailing_zero_bytes(second)
+}
+
+fn check_parameter_links([vps, sps, pps]: [&[u8]; 3]) -> Result<[u32; 3], Fmp4Error> {
     let vps_id = SliceBits::new(&vps[2..]).read(4);
     let mut sps = SliceBits::new(&sps[2..]);
     if vps_id.is_none() || sps.read(4) != vps_id || sps.read(3) != Some(0) {
@@ -1008,10 +1150,11 @@ fn check_parameter_links([vps, sps, pps]: [&[u8]; 3]) -> Result<u32, Fmp4Error> 
     let sps_id = sps.ue().filter(|id| *id <= 15);
     let mut pps = SliceBits::new(&pps[2..]);
     let pps_id = pps.ue().filter(|id| *id <= 63);
-    if sps_id.is_none() || pps.ue() != sps_id {
-        return malformed("splice PPS does not resolve to its SPS");
+    let pps_sps_id = pps.ue();
+    match (vps_id, sps_id, pps_id) {
+        (Some(vps), Some(sps), Some(pps)) if pps_sps_id == Some(sps) => Ok([vps, sps, pps]),
+        _ => malformed("splice PPS does not resolve to its SPS"),
     }
-    pps_id.ok_or_else(|| unsupported("splice PPS id is invalid"))
 }
 
 /// `(bit_depth, chroma_format_idc)` from an AVC SPS NAL (header byte
@@ -1393,6 +1536,75 @@ mod hdr10_sei_tests {
             normalized.tracks[0].base_decode_time,
             opening.tracks[0].base_decode_time
         );
+    }
+
+    #[test]
+    fn hdr10_in_band_return_requires_the_ordinary_idrs_own_parameter_sets() {
+        let mut ordinary = copy_init();
+        super::super::remove_dolby_vision_record(&mut ordinary).expect("clear HDR10");
+        let format = SpliceVideoFormat::new_hdr10(&ordinary).expect("HDR10 HEV1 init");
+        let (sets, _) = hevc_splice_configuration(&ordinary).expect("ordinary configuration");
+        let (published_sets, location) =
+            hevc_splice_configuration(format.init()).expect("published ordinary configuration");
+        assert_eq!(sets, published_sets);
+        let record = &format.init().bytes[location.payload];
+        let mut arrays = 23;
+        for expected in [32, 33, 34] {
+            assert_eq!(record[arrays], expected, "parameter arrays are incomplete");
+            assert_eq!(&record[arrays + 1..arrays + 3], &[0, 1]);
+            let length = u16::from_be_bytes([record[arrays + 3], record[arrays + 4]]);
+            arrays += 5 + usize::from(length);
+        }
+
+        let complete = copy_fragment(&ordinary, None);
+        assert!(format.admits_ordinary_return(&complete));
+        let mut incomplete = complete.clone();
+        let track = ordinary.video().expect("ordinary video track");
+        rewrite_video_samples(&mut incomplete, &ordinary.tracks, track.id, |bytes| {
+            let mut retained = Vec::new();
+            visit_length_prefixed_hevc_nals(bytes, 4, |nal, kind| {
+                if kind != Some(34) {
+                    retained.extend_from_slice(nal);
+                }
+            })?;
+            Ok(retained)
+        })
+        .expect("remove the opening PPS");
+        assert!(admits_hdr10_splice_return(format.init(), &incomplete));
+        assert!(!format.admits_ordinary_return(&incomplete));
+
+        let mut reversed = complete.clone();
+        rewrite_video_samples(&mut reversed, &ordinary.tracks, track.id, |bytes| {
+            let mut reordered = Vec::new();
+            visit_length_prefixed_hevc_nals(bytes, 4, |nal, kind| match kind {
+                Some(32) => {
+                    reordered.extend(framed(
+                        &sets
+                            .iter()
+                            .rev()
+                            .map(|set| set.to_vec())
+                            .collect::<Vec<_>>(),
+                    ));
+                }
+                Some(33..=34) => {}
+                _ => reordered.extend_from_slice(nal),
+            })?;
+            Ok(reordered)
+        })
+        .expect("reverse the opening parameter sets");
+        assert!(admits_hdr10_splice_return(format.init(), &reversed));
+        assert!(!format.admits_ordinary_return(&reversed));
+
+        let mut other_vps = sets[0].to_vec();
+        *other_vps.last_mut().expect("VPS byte") ^= 1;
+        let redefined = copy_fragment(&ordinary, Some(other_vps));
+        assert!(!format.admits_ordinary_return(&redefined));
+        format
+            .verify_hdr10_ordinary_replacement(&complete)
+            .expect("original repeated sets");
+        assert!(format
+            .verify_hdr10_ordinary_replacement(&redefined)
+            .is_err());
     }
 
     #[test]

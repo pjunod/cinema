@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
 use super::hiqlite::{database_error, HiqliteAuthStore};
-use super::{keys, MediaStore, SettingsStore, SQLITE_SCHEMA_VERSION};
+use super::{keys, MediaStore, SettingsStore, SqliteImportTableDigest, SQLITE_SCHEMA_VERSION};
 use crate::cluster::migration::HIQLITE_WAL_USABLE_PAYLOAD_BYTES;
 use crate::error::StoreError;
 use crate::secrets::SealedSecret;
@@ -75,14 +75,6 @@ const IMPORT_CHUNK_ROWS: i64 = 16;
 /// pages are consistent reads that never enter a Raft transaction, so the WAL
 /// payload cap does not apply to them.
 const PARITY_PAGE_ROWS: i64 = 64;
-
-/// Ordered evidence that one durable SQLite table exactly matches Hiqlite.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SqliteImportTableDigest {
-    pub table: String,
-    pub row_count: u64,
-    pub sha256: String,
-}
 
 /// Evidence emitted only after every imported table and derived index passes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,10 +174,12 @@ impl OrderedRowsHasher {
 struct SourceMetadata {
     backup_sha256: String,
     schema_version: i64,
+    projection_schema_version: i64,
     instance_id: String,
     instance_updated_at: i64,
     hardware_provenance: bool,
     software_provenance: bool,
+    empty_modern_dvr_custody: bool,
 }
 
 enum SourceChunk {
@@ -957,6 +951,8 @@ const TABLES: &[TablePlan] = &[
             "created_at_ms",
             "last_read_at_ms",
             "retired_at_ms",
+            "source_proof_kind",
+            "promoted_sha256",
         ],
         order_by: "id",
         minimum_schema: 112,
@@ -2970,7 +2966,7 @@ impl HiqliteAuthStore {
     ) -> Result<SqliteImportReport, StoreError> {
         let (source, metadata) =
             SourceReader::open(backup_path, expected_sha256, expected_schema_version).await?;
-        let schema_version = metadata.schema_version;
+        let schema_version = metadata.projection_schema_version;
         self.refuse_unsealed_source_credentials(&source, schema_version)
             .await?;
         self.verify_empty_import_target().await?;
@@ -3045,6 +3041,36 @@ impl HiqliteAuthStore {
                     )
                     .await?;
             }
+        }
+
+        use super::adaptive_resource_attempts::dvr_capture_custody as custody;
+        if metadata.empty_modern_dvr_custody {
+            // The verified source proved zero outstanding grants. The incoming
+            // target was empty; these rows were minted by the import triggers.
+            self.client()
+                .txn(
+                    "import_sqlite_backup_inner",
+                    [
+                        (
+                            "DELETE FROM dvr_capture_custody_grants WHERE true",
+                            params!(),
+                        ),
+                        (
+                            "DELETE FROM dvr_capture_custody_transports WHERE true",
+                            params!(),
+                        ),
+                    ],
+                )
+                .await?
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(database_error)?;
+        } else {
+            // Legacy backing rows cannot account for superseded physical
+            // epochs. Preserve their unknown owners separately.
+            self.client()
+                .execute("import_sqlite_backup_inner", custody::SEED, params!())
+                .await?;
         }
 
         // This CAS counter is derived coordination state, not application
@@ -3133,6 +3159,17 @@ impl HiqliteAuthStore {
                 )
                 .await?;
         }
+        if schema_version >= super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA {
+            // A provisional proof holds only on the node and boot that attested
+            // it, and source bindings are never imported. Retire every unpromoted
+            // provisional asset after parity, exactly as discarding a dead boot
+            // does, so the imported cluster re-proves its source.
+            for sql in super::subtitle_translation_publication::RETIRE_IMPORTED_PROVISIONAL {
+                self.client()
+                    .execute("import_sqlite_backup_inner", *sql, params!())
+                    .await?;
+            }
+        }
         if schema_version < super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
             // A read-only backup predates the SQLite migration that ended legacy
             // speech jobs. Apply the same transition after verifying copied rows.
@@ -3151,7 +3188,7 @@ impl HiqliteAuthStore {
             self.client().execute("import_sqlite_backup_inner", "UPDATE item_identity_watermark SET importing=0 WHERE singleton=1 AND importing=1",params!()).await?;
         }
         Ok(SqliteImportReport {
-            source_schema_version: schema_version,
+            source_schema_version: metadata.schema_version,
             backup_sha256: metadata.backup_sha256,
             imported_rows,
             search_rows,
@@ -3230,6 +3267,23 @@ impl HiqliteAuthStore {
                     table.name
                 )));
             }
+        }
+        let custody = self
+            .target_count(
+                super::adaptive_resource_attempts::dvr_capture_custody::TABLE,
+                None,
+            )
+            .await?;
+        let transport_custody = self
+            .target_count(
+                super::adaptive_resource_attempts::dvr_capture_custody::TRANSPORT_TABLE,
+                None,
+            )
+            .await?;
+        if custody != 0 || transport_custody != 0 {
+            return Err(import_error(
+                "Hiqlite import target is not fresh: DVR capture custody remains unresolved",
+            ));
         }
         let guards = self.target_count("offline_lease_guards", None).await?;
         if guards != 0 {
@@ -3566,8 +3620,43 @@ fn open_validated_source(
         )));
     }
     verify_source(&source)?;
+    let provisional_version = super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA;
+    let projection_schema_version = if schema_version == provisional_version
+        && super::SqliteStore::is_native_preview_v157(&source)?
+    {
+        // Preserve the immutable source and report its actual version. The
+        // preview has the v156 source columns and no provisional proofs.
+        provisional_version - 1
+    } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION
+        && super::SqliteStore::is_native_preview_v158(&source)?
+    {
+        // The private native v158 has the published v157 proofs, the version-1
+        // history sweep and no later-run indexes: project it as v157.
+        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        schema_version - 1
+    } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION
+        && super::SqliteStore::is_native_preview_v160(&source)?
+    {
+        // The private native v160 has the published v159 indexes and no
+        // command dispatch catalogue: project it as v159.
+        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        schema_version - 1
+    } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION
+        && super::SqliteStore::is_native_preview_v161(&source)?
+    {
+        // The private native v161 has the published v160 dispatch catalogue
+        // and no DVR airing page index: project it as v160.
+        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        schema_version - 1
+    } else {
+        if schema_version >= provisional_version {
+            super::subtitle_translation_schema::verify_sqlite(&source)?;
+        }
+        schema_version
+    };
     verify_source_dv_recovery_guards(&source, schema_version)?;
     verify_source_m7_history(&source)?;
+    let empty_modern_dvr_custody = verify_source_dvr_custody(&source)?;
     let (instance_id, instance_updated_at) = source
         .query_row(
             "SELECT value, updated_at FROM settings WHERE key = ?1",
@@ -3584,12 +3673,55 @@ fn open_validated_source(
         SourceMetadata {
             backup_sha256: actual_sha256,
             schema_version,
+            projection_schema_version,
             instance_id,
             instance_updated_at,
             hardware_provenance,
             software_provenance,
+            empty_modern_dvr_custody,
         },
     ))
+}
+
+fn verify_source_dvr_custody(source: &Connection) -> Result<bool, StoreError> {
+    use super::adaptive_resource_attempts::{dvr_capture_custody as custody, trial_domain};
+
+    let catalogue = custody::sqlite_catalog(source)?;
+    let modern = !catalogue.is_empty();
+    if modern {
+        if !custody::catalog_is_exact(&catalogue) {
+            return Err(import_error(
+                "SQLite backup has an unrecognized DVR capture custody catalogue",
+            ));
+        }
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM {}) OR EXISTS(SELECT 1 FROM {})",
+            custody::TABLE,
+            custody::TRANSPORT_TABLE
+        );
+        if source.query_row(&sql, [], |row| row.get::<_, bool>(0))? {
+            return Err(import_error(
+                "SQLite backup retains unresolved DVR capture custody that logical import cannot transfer",
+            ));
+        }
+    }
+    let mut statement = source.prepare(trial_domain::CATALOG_SQL)?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let catalogue = rows.collect::<Result<Vec<_>, _>>()?;
+    if !catalogue.is_empty() {
+        if !trial_domain::catalog_is_exact(&catalogue) {
+            return Err(import_error(
+                "SQLite backup has an unrecognized adaptive trial catalogue",
+            ));
+        }
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {})", trial_domain::TABLE);
+        if source.query_row(&sql, [], |row| row.get::<_, bool>(0))? {
+            return Err(import_error(
+                "SQLite backup retains unresolved adaptive trial domain custody that logical import cannot transfer",
+            ));
+        }
+    }
+    Ok(modern)
 }
 
 fn source_capacity_provenance(source: &Connection) -> Result<(bool, bool), StoreError> {
@@ -4024,6 +4156,17 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
                 // it could advance an otherwise fenced binding during import.
                 "NULL".to_owned()
             } else if table.name == "subtitle_translation_demands" && *column == "continuity_id" && schema_version < 119 {
+                "NULL".to_owned()
+            } else if table.name == "subtitle_translation_assets"
+                && *column == "source_proof_kind"
+                && schema_version < super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA
+            {
+                // Every asset before the provisional proof carried a full digest.
+                "'sha256'".to_owned()
+            } else if table.name == "subtitle_translation_assets"
+                && *column == "promoted_sha256"
+                && schema_version < super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA
+            {
                 "NULL".to_owned()
             } else if table.name == "watch_state" && *column == "manual_revision" && schema_version < 101 {
                 "0".to_owned()

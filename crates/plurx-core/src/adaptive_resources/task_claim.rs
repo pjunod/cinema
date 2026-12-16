@@ -49,6 +49,7 @@ impl TaskClaim {
 pub(crate) struct ContainedProducerBound {
     leaf: NativeDomainLimits,
     parent: NativeDomainLimits,
+    planning: bool,
 }
 
 impl ContainedProducerBound {
@@ -60,7 +61,27 @@ impl ContainedProducerBound {
         )
     )]
     pub(crate) fn new(leaf: NativeDomainLimits, parent: NativeDomainLimits) -> Self {
-        Self { leaf, parent }
+        Self {
+            leaf,
+            parent,
+            planning: false,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn for_fixed_planning(
+        limits: NativeDomainLimits,
+        parent: NativeDomainLimits,
+    ) -> Self {
+        Self {
+            leaf: limits,
+            parent,
+            planning: true,
+        }
+    }
+
+    pub(crate) fn is_fixed_planning(self) -> bool {
+        self.planning
     }
 
     pub(crate) fn memory_bytes(self) -> u64 {

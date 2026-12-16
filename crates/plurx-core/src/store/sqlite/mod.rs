@@ -28,8 +28,11 @@ mod jellyfin_login;
 mod jellyfin_play;
 mod library;
 mod library_channels;
+mod lifecycle;
 mod live_tv_resource;
 mod media;
+mod native_backup;
+mod native_source;
 mod offline;
 mod outbox;
 mod playback_handoffs;
@@ -48,7 +51,11 @@ mod watch;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "fixtures")]
+use std::sync::Mutex;
+
+use lifecycle::{ConnectionGuard, ConnectionLifecycle, ConnectionSlot};
 
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -128,6 +135,13 @@ const _: () = assert!(
     ),
     "background_jobs::ENCODED_OUTPUT_SQLITE_SCHEMA does not name its migration"
 );
+const _: () = assert!(
+    migration_is(
+        super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA,
+        super::subtitle_translation_schema::PROVISIONAL_MIGRATION
+    ),
+    "subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA does not name its migration"
+);
 
 /// First SQLite schemas containing the continuous-quality tables: the
 /// cancellation receipts and preparation owners, then the parent-fenced
@@ -146,6 +160,64 @@ const _: () = assert!(
     migration_is(QUALITY_LEDGER_SQLITE_SCHEMA, super::quality_ledger::SCHEMA),
     "QUALITY_LEDGER_SQLITE_SCHEMA does not name its migration"
 );
+
+pub(crate) const PRE_PROMOTION_NATIVE_AUTHORITY_VERSION: i64 = 152;
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION: i64 = 153;
+pub(super) const JOB_RESOURCES_VERSION: i64 = 153;
+const APPLY_INDEXES_VERSION: i64 = 154;
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION: i64 = APPLY_INDEXES_VERSION;
+const ANALYSIS_HISTORY_SWEEP_VERSION: i64 = 155;
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION: i64 =
+    ANALYSIS_HISTORY_SWEEP_VERSION;
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION: i64 =
+    super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA;
+const HISTORY_SWEEP_V2_VERSION: i64 = 158;
+const LATER_RUN_INDEXES_VERSION: i64 = 159;
+/// The private native v158 carried the identity table, with the history sweep
+/// still at version 1, before published main took v158 and v159.
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION: i64 = HISTORY_SWEEP_V2_VERSION;
+const BACKGROUND_DISPATCH_VERSION: i64 = 160;
+/// The private native v160 carried the identity table before published main
+/// took v160 for command dispatch.
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION: i64 = BACKGROUND_DISPATCH_VERSION;
+const DVR_AIRING_INDEX_VERSION: i64 = 161;
+/// The private native v161 carried the identity table before published main
+/// took v161 for the DVR airing page index.
+pub(crate) const PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION: i64 = DVR_AIRING_INDEX_VERSION;
+const NATIVE_AUTHORITY_VERSION: i64 = 162;
+const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
+const _: () = assert!(migration_is(
+    JOB_RESOURCES_VERSION,
+    super::source_leases::JOB_RESOURCES_MIGRATION
+));
+const _: () = assert!(migration_is(
+    APPLY_INDEXES_VERSION,
+    super::apply_indexes::SCHEMA
+));
+const _: () = assert!(migration_is(
+    ANALYSIS_HISTORY_SWEEP_VERSION,
+    super::analysis_history_sweep::SCHEMA
+));
+const _: () = assert!(migration_is(
+    HISTORY_SWEEP_V2_VERSION,
+    super::analysis_history_sweep::MIGRATION_V2
+));
+const _: () = assert!(migration_is(
+    LATER_RUN_INDEXES_VERSION,
+    super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA
+));
+const _: () = assert!(migration_is(
+    BACKGROUND_DISPATCH_VERSION,
+    super::background_job_dispatch::SCHEMA
+));
+const _: () = assert!(migration_is(
+    DVR_AIRING_INDEX_VERSION,
+    crate::dvr::DVR_RECORDING_AIRING_INDEX
+));
+const _: () = assert!(migration_is(
+    NATIVE_AUTHORITY_VERSION,
+    NATIVE_AUTHORITY_SCHEMA
+));
 
 /// Ordered, append-only migration list. `PRAGMA user_version` tracks the last
 /// applied index + 1. Never edit an entry that has shipped — append instead.
@@ -1410,6 +1482,30 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::dv_title_jobs::MIGRATION_V4,
     // v152: personal access tokens and API-key end dates.
     super::access_tokens::SCHEMA,
+    // v153: a job's required resources are searched per job, not rebuilt for
+    // every job on each correlated background-job write.
+    super::source_leases::JOB_RESOURCES_MIGRATION,
+    // v154: indexes for lookups that replicated applies make on every node.
+    super::apply_indexes::SCHEMA,
+    // v155: terminal analysis history is swept a window at a time behind a
+    // replicated cursor, not rescanned on every terminal transition.
+    super::analysis_history_sweep::SCHEMA,
+    // v156: F+ curve retention drives from the expired tables, by key.
+    super::dv_refit_jobs::MIGRATION_V2,
+    // v157: AI subtitles bind a node-local provisional source proof that a
+    // later complete content digest promotes.
+    super::subtitle_translation_schema::PROVISIONAL_MIGRATION,
+    // v158: the terminal history sweep carries the whole retention rule; the
+    // hourly prune that ranked all terminal history is gone.
+    super::analysis_history_sweep::MIGRATION_V2,
+    // v159: indexes for the Activity view's later-run lookups.
+    super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
+    // v160: dispatch background commands to their own family tables.
+    super::background_job_dispatch::SCHEMA,
+    // v161: seek the cursor in newest-airing DVR recording pages.
+    crate::dvr::DVR_RECORDING_AIRING_INDEX,
+    // v162: database identity and generation bound by the native storage manifest.
+    NATIVE_AUTHORITY_SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -1525,6 +1621,8 @@ const FILE_COLS: &str = concat!(
      dv_profile, dv_level, dv_bl_compat_id, dv_el_present, dv_rpu_present, \
      video_codec_tag, field_order, \
      max_cll, max_fall, mastering_max_luminance, luminance_source, ",
+    crate::scan::audio_equivalence::file_graft_projection!(),
+    ", ",
     super::downloaded_subtitles::file_track_projection!()
 );
 
@@ -1569,9 +1667,11 @@ fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
         max_fall: row.get(28)?,
         mastering_max_luminance: row.get(29)?,
         luminance_source: row.get(30)?,
+        audio_equivalence: Vec::new(),
     }
-    .with_downloaded_subtitles(&row.get::<_, String>(31)?)
-    .map_err(|e| conversion_err(31, format!("downloaded_subtitles: {e}")))
+    .with_audio_equivalence(row.get::<_, Option<String>>(31)?.as_deref())
+    .with_downloaded_subtitles(&row.get::<_, String>(32)?)
+    .map_err(|e| conversion_err(32, format!("downloaded_subtitles: {e}")))
 }
 
 const REMOTE_SCHEMA: &str = r#"CREATE TABLE remote_schema (singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL CHECK(version=1)) STRICT;
@@ -1594,7 +1694,9 @@ fn user_from_row(row: &Row<'_>) -> rusqlite::Result<User> {
 }
 
 pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+    lifecycle: Arc<ConnectionLifecycle>,
+    source_authority: std::sync::OnceLock<crate::sharing_source_sessions::LocalSourceAuthority>,
+    conn: Arc<RetainedConnection>,
     /// Dedicated read-only connections, for file-backed stores.
     ///
     /// Serializing writes through the one guarded connection is right;
@@ -1622,14 +1724,32 @@ pub struct SqliteStore {
     settings_reads: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
+/// Connection work owns this shared state, including after its async caller
+/// was cancelled. The opaque owner is dropped only after the connection.
+/// Storage runtimes can retain their own lifetime authority without teaching
+/// the SQLite backend anything about a directory, deployment mode or Raft.
+struct RetainedConnection {
+    connection: ConnectionSlot,
+    _lifetime_guard: Option<Arc<dyn Send + Sync>>,
+}
+
+impl std::ops::Deref for RetainedConnection {
+    type Target = ConnectionSlot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.connection
+    }
+}
+
 pub use housekeeping::prometheus_sqlite_health;
 
 /// A few read-only connections picked round-robin. Opened READ_ONLY so a
 /// routing mistake is a loud error instead of a write sneaking around the
 /// writer's serialization.
 struct ReadPool {
-    conns: Vec<Mutex<Connection>>,
+    conns: Vec<ConnectionSlot>,
     next: AtomicUsize,
+    _lifetime_guard: Option<Arc<dyn Send + Sync>>,
 }
 
 /// Two: enough that a settings read and a metadata read can overlap, few
@@ -1666,19 +1786,44 @@ impl SqliteStore {
         path: &Path,
         read_connections: usize,
     ) -> Result<Self, StoreError> {
+        Self::open_retaining(path, read_connections, None)
+    }
+
+    /// Retain a caller-owned lifetime capability in every writer, reader and
+    /// queued blocking operation. The guard contains no backend policy here.
+    pub(crate) fn open_with_lifetime_guard(
+        path: &Path,
+        guard: Arc<dyn Send + Sync>,
+    ) -> Result<Self, StoreError> {
+        Self::open_retaining(path, READ_CONNS, Some(guard))
+    }
+
+    fn open_retaining(
+        path: &Path,
+        read_connections: usize,
+        guard: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<Self, StoreError> {
+        let lifecycle = Arc::new(ConnectionLifecycle::default());
         let conn = Connection::open(path)?;
-        housekeeping::boot_integrity_check(&conn, path, housekeeping::BOOT_CHECK_BUDGET)?;
-        let mut store = Self::init(conn)?;
+        housekeeping::boot_integrity_check(
+            &conn,
+            path,
+            housekeeping::BOOT_CHECK_BUDGET,
+            guard.as_ref().map(Arc::downgrade),
+            Arc::downgrade(&lifecycle),
+        )?;
+        let mut store = Self::init_retaining(conn, guard.clone(), lifecycle)?;
         store.path = Some(Arc::new(path.to_owned()));
         // After init: the writer has migrated, so the schema the readers see
         // is the one this binary expects.
         let mut conns = Vec::with_capacity(read_connections.max(1));
         for _ in 0..read_connections.max(1) {
-            conns.push(Mutex::new(housekeeping::open_reader(path)?));
+            conns.push(ConnectionSlot::new(housekeeping::open_reader(path)?));
         }
         store.reads = Some(Arc::new(ReadPool {
             conns,
             next: AtomicUsize::new(0),
+            _lifetime_guard: guard,
         }));
         Ok(store)
     }
@@ -1707,6 +1852,14 @@ impl SqliteStore {
     }
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
+        Self::init_retaining(conn, None, Arc::new(ConnectionLifecycle::default()))
+    }
+
+    fn init_retaining(
+        conn: Connection,
+        guard: Option<Arc<dyn Send + Sync>>,
+        lifecycle: Arc<ConnectionLifecycle>,
+    ) -> Result<Self, StoreError> {
         housekeeping::configure_writer(&conn)?;
         Self::migrate(&conn)?;
         // D3t: planning keys outside `playback.*`/`transcode.*` move the
@@ -1721,9 +1874,14 @@ impl SqliteStore {
         super::hdr10plus_generated::install_sqlite(&conn)?;
         Self::backfill_hdr_format(&conn)?;
         Ok(SqliteStore {
-            conn: Arc::new(Mutex::new(conn)),
+            lifecycle,
+            conn: Arc::new(RetainedConnection {
+                connection: ConnectionSlot::new(conn),
+                _lifetime_guard: guard,
+            }),
             reads: None,
             token_activity: Arc::default(),
+            source_authority: std::sync::OnceLock::new(),
             path: None,
             #[cfg(feature = "fixtures")]
             settings_reads: Arc::default(),
@@ -1900,6 +2058,74 @@ impl SqliteStore {
         )?)
     }
 
+    fn later_run_index_count(conn: &Connection) -> Result<i64, StoreError> {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' \
+             AND name IN ('background_jobs_later_run', 'analysis_requests_later_run')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn native_authority_schema_exists(conn: &Connection) -> Result<bool, StoreError> {
+        let shape: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT type, sql FROM sqlite_schema WHERE name = 'storage_identity' COLLATE NOCASE",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match shape {
+            None => Ok(false),
+            Some((kind, Some(sql)))
+                if kind == "table" && sql == NATIVE_AUTHORITY_SCHEMA.trim_end_matches(';') =>
+            {
+                Ok(true)
+            }
+            Some(_) => Err(StoreError::Migration(
+                "incompatible native storage identity schema".into(),
+            )),
+        }
+    }
+
+    /// Both preview native and published SQLite used v157 for different schema additions.
+    pub(super) fn is_native_preview_v157(conn: &Connection) -> Result<bool, StoreError> {
+        Ok(Self::native_authority_schema_exists(conn)?
+            && super::subtitle_translation_schema::sqlite_has_finish_shape(conn)?)
+    }
+
+    /// The private native v158 put the identity table at the ordinal
+    /// published main later gave history sweep version 2.
+    pub(super) fn is_native_preview_v158(conn: &Connection) -> Result<bool, StoreError> {
+        Ok(Self::native_authority_schema_exists(conn)?
+            && super::analysis_history_sweep::sqlite_version(conn)? == Some(1))
+    }
+
+    /// The private native v160 put the identity table at the ordinal
+    /// published main later gave command dispatch. Refuses a partial
+    /// dispatch catalogue rather than treating it as either shape.
+    pub(super) fn is_native_preview_v160(conn: &Connection) -> Result<bool, StoreError> {
+        Ok(Self::native_authority_schema_exists(conn)?
+            && !super::background_job_dispatch::installed_sqlite(conn)?)
+    }
+
+    /// The private native v161 put the identity table at the ordinal
+    /// published main later gave the DVR airing page index.
+    pub(super) fn is_native_preview_v161(conn: &Connection) -> Result<bool, StoreError> {
+        Ok(Self::native_authority_schema_exists(conn)?
+            && super::background_job_dispatch::installed_sqlite(conn)?
+            && !Self::dvr_airing_index_exists(conn)?)
+    }
+
+    fn dvr_airing_index_exists(conn: &Connection) -> Result<bool, StoreError> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' \
+             AND name = 'dvr_recordings_airing_page')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Apply one migration step and stamp its `user_version` in the same
     /// transaction. Dropping the uncommitted transaction on any error rolls
     /// the DDL and the marker back together. A step whose shape a published
@@ -1957,13 +2183,102 @@ impl SqliteStore {
             if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
                 super::subtitle_translation_schema::verify_finish_predecessor(&tx)?;
             }
+            if version == super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA {
+                super::subtitle_translation_schema::verify_provisional_predecessor(&tx)?;
+            }
             if version == 148 && !Self::contracted_source_lease_schema_matches(&tx, false)? {
                 return Err(StoreError::Migration(
                     "incompatible source lease AI authority predecessor".into(),
                 ));
             }
-            tx.execute_batch(sql)
-                .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
+            if version == JOB_RESOURCES_VERSION {
+                // The overlay applies only to the exact AI-authority lease
+                // catalogue. Verify its predecessor before touching the schema.
+                if !Self::contracted_source_lease_schema_matches(&tx, true)? {
+                    return Err(StoreError::Migration(
+                        "source lease AI authority schema is incomplete".into(),
+                    ));
+                }
+                if super::source_leases::job_resources_installed(&catalogue(&tx)?)? {
+                    return Err(StoreError::Migration(
+                        "incompatible per-job required resources predecessor".into(),
+                    ));
+                }
+                let predecessor: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                if predecessor == PRE_PROMOTION_NATIVE_AUTHORITY_VERSION
+                    && Self::native_authority_schema_exists(&tx)?
+                    && !super::access_tokens::sqlite_schema_present(&tx)?
+                {
+                    // The private v152 shipped the identity table at the
+                    // ordinal reserved for the access-token extension.
+                    tx.execute_batch(super::access_tokens::SCHEMA)?;
+                }
+                super::access_tokens::verify_sqlite(&tx)?;
+            }
+            if matches!(
+                version,
+                APPLY_INDEXES_VERSION | ANALYSIS_HISTORY_SWEEP_VERSION | NATIVE_AUTHORITY_VERSION
+            ) {
+                if !super::source_leases::job_resources_installed(&catalogue(&tx)?)? {
+                    return Err(StoreError::Migration(
+                        "per-job required resources view is missing".into(),
+                    ));
+                }
+                super::access_tokens::verify_sqlite(&tx)?;
+            }
+            if matches!(
+                version,
+                ANALYSIS_HISTORY_SWEEP_VERSION | NATIVE_AUTHORITY_VERSION
+            ) {
+                super::apply_indexes::verify_sqlite(&tx)?;
+            }
+            if version == HISTORY_SWEEP_V2_VERSION {
+                // The first step after v157 refuses a missing provisional
+                // proof catalogue before any later step can commit.
+                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+            }
+            if version == HISTORY_SWEEP_V2_VERSION
+                && super::analysis_history_sweep::sqlite_version(&tx)? != Some(1)
+            {
+                return Err(StoreError::Migration(
+                    "terminal history sweep version 2 needs version 1 installed".into(),
+                ));
+            }
+            if version == ANALYSIS_HISTORY_SWEEP_VERSION
+                && super::analysis_history_sweep::sqlite_version(&tx)?.is_some()
+            {
+                return Err(StoreError::Migration(
+                    "incompatible terminal history sweep predecessor".into(),
+                ));
+            }
+            let native_already_installed = if version == NATIVE_AUTHORITY_VERSION {
+                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+                // Published v158 and v159 precede the identity table; a
+                // private native predecessor must have replayed both.
+                super::analysis_history_sweep::verify_sqlite(&tx)?;
+                if Self::later_run_index_count(&tx)? != 2 {
+                    return Err(StoreError::Migration(
+                        "Activity later-run indexes are missing".into(),
+                    ));
+                }
+                // Published v160 precedes the identity table as well; a
+                // private native v160 must have replayed it completely.
+                super::background_job_dispatch::verify_sqlite(&tx)?;
+                // Published v161 precedes it too; a private native v161 must
+                // have replayed the DVR airing page index.
+                if !Self::dvr_airing_index_exists(&tx)? {
+                    return Err(StoreError::Migration(
+                        "DVR airing page index is missing".into(),
+                    ));
+                }
+                Self::native_authority_schema_exists(&tx)?
+            } else {
+                false
+            };
+            if !native_already_installed {
+                tx.execute_batch(sql)
+                    .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
+            }
             if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
                 tx.execute(
                     super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS,
@@ -1973,6 +2288,24 @@ impl SqliteStore {
         }
         if version == 133 {
             super::delegation::verify_sqlite(&tx)?;
+        }
+        if version == APPLY_INDEXES_VERSION {
+            super::apply_indexes::verify_sqlite(&tx)?;
+        }
+        if version == ANALYSIS_HISTORY_SWEEP_VERSION
+            && super::analysis_history_sweep::sqlite_version(&tx)? != Some(1)
+        {
+            return Err(StoreError::Migration(
+                "terminal history sweep version 1 missing".into(),
+            ));
+        }
+        if version == HISTORY_SWEEP_V2_VERSION {
+            super::analysis_history_sweep::verify_sqlite(&tx)?;
+        }
+        if version == LATER_RUN_INDEXES_VERSION && Self::later_run_index_count(&tx)? != 2 {
+            return Err(StoreError::Migration(
+                "Activity later-run indexes are missing".into(),
+            ));
         }
         // Foreign keys are OFF for the step (see the caller), so integrity is
         // checked here, before the step can commit.
@@ -2004,6 +2337,10 @@ impl SqliteStore {
     }
 
     pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
+        Self::migrate_schema(conn, true)
+    }
+
+    fn migrate_schema(conn: &Connection, initialize_instance: bool) -> Result<(), StoreError> {
         let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let target = SQLITE_SCHEMA_VERSION;
         if current > target {
@@ -2027,6 +2364,72 @@ impl SqliteStore {
         // table is genuinely there.
         let current = if current == 45 && !Self::fragment_index_outcomes_table_exists(conn)? {
             44
+        } else if current == 145 && Self::native_authority_schema_exists(conn)? {
+            // Native development builds installed the identity table at v145.
+            // Replay the published v145 only while its predecessor viewer is
+            // still installed. A restart after replay sees the published viewer
+            // at the same marker. The current schema keeps the original binding.
+            use super::background_job_turns as turns;
+            if turns::accepts_catalog(&turns::catalog(conn)?, turns::LIVE_TITLES)? {
+                144
+            } else {
+                turns::verify_catalog(conn, turns::CURRENT)?;
+                current
+            }
+        } else if current == PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION
+            && Self::native_authority_schema_exists(conn)?
+            && !super::source_leases::job_resources_installed(&catalogue(conn)?)?
+        {
+            // The private v153 carried the identity and access tokens, but
+            // predates the published v153 per-job view. Replay the published
+            // step without disturbing the original native binding.
+            JOB_RESOURCES_VERSION - 1
+        } else if current == PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION
+            && Self::native_authority_schema_exists(conn)?
+            && !super::apply_indexes::sqlite_schema_present(conn)?
+        {
+            // The private v154 carried native identity and per-job resources.
+            // Install the published v154 indexes before preserving the native binding.
+            APPLY_INDEXES_VERSION - 1
+        } else if current == ANALYSIS_HISTORY_SWEEP_VERSION {
+            if super::analysis_history_sweep::sqlite_version(conn)?.is_some() {
+                current
+            } else if Self::native_authority_schema_exists(conn)? {
+                // The prior native candidate used v155 for its identity table.
+                // Replay the published history sweep with the native row intact.
+                APPLY_INDEXES_VERSION
+            } else {
+                return Err(StoreError::Migration(
+                    "terminal history sweep schema missing".into(),
+                ));
+            }
+        } else if current == PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION
+            && Self::is_native_preview_v157(conn)?
+        {
+            // The private native v157 preview predates the published provisional
+            // proof migration. Replay it with the original identity row intact.
+            current - 1
+        } else if current == PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION
+            && Self::is_native_preview_v158(conn)?
+        {
+            // The private native v158 carried the identity table before
+            // published main took v158 (history sweep version 2) and v159
+            // (later-run indexes). Replay both with the identity row intact.
+            current - 1
+        } else if current == PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION
+            && Self::is_native_preview_v160(conn)?
+        {
+            // The private native v160 carried the identity table before
+            // published main took v160 (command dispatch). Replay it with
+            // the identity row intact; v162 then keeps the original binding.
+            current - 1
+        } else if current == PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION
+            && Self::is_native_preview_v161(conn)?
+        {
+            // The private native v161 carried the identity table before
+            // published main took v161 (DVR airing page index). Replay it
+            // with the identity row intact; v162 keeps the original binding.
+            current - 1
         } else {
             current
         };
@@ -2075,6 +2478,11 @@ impl SqliteStore {
                 "source lease AI authority schema is incomplete".into(),
             ));
         }
+        if !super::source_leases::job_resources_installed(&catalogue(conn)?)? {
+            return Err(StoreError::Migration(
+                "per-job required resources view is missing".into(),
+            ));
+        }
         super::ai_subtitle_compat::verify_sqlite(conn)?;
         super::subtitle_managed_schema::verify_sqlite(conn)?;
         super::subtitle_translation_schema::verify_sqlite(conn)?;
@@ -2082,6 +2490,8 @@ impl SqliteStore {
         super::resource_settings_schema::install_sqlite(conn)?;
         super::adaptive_resource_attempts::schema::install_sqlite_checked(conn)?;
         super::adaptive_resource_attempts::source_scope::install_sqlite(conn)?;
+        super::adaptive_resource_attempts::trial_domain::install_sqlite(conn)?;
+        super::adaptive_resource_attempts::dvr_capture_custody::install_sqlite(conn)?;
         super::encoded_output_publications::install_sqlite(conn)?;
         background_jobs::install_enhancement_admin_priority_schema(conn)?;
         super::library_curation_schema::verify_sqlite(conn)?;
@@ -2090,12 +2500,20 @@ impl SqliteStore {
         super::shared_caption_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
         super::access_tokens::verify_sqlite(conn)?;
+        super::apply_indexes::verify_sqlite(conn)?;
+        super::analysis_history_sweep::verify_sqlite(conn)?;
+        super::background_job_dispatch::verify_sqlite(conn)?;
         super::delegation::verify_sqlite(conn)?;
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;
         super::analysis_source_scope::verify_sqlite(conn)?;
         super::dv_m7_attempts::verify_sqlite(conn)?;
         super::dv_m7_outcomes::verify_sqlite(conn)?;
+        if !Self::native_authority_schema_exists(conn)? {
+            return Err(StoreError::Migration(
+                "missing native storage identity schema".into(),
+            ));
+        }
 
         // First startup: mint the permanent instance id.
         let existing: Option<String> = conn
@@ -2105,7 +2523,7 @@ impl SqliteStore {
                 |row| row.get(0),
             )
             .optional()?;
-        if existing.is_none() {
+        if initialize_instance && existing.is_none() {
             let id = uuid::Uuid::new_v4().to_string();
             conn.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)",
@@ -2186,9 +2604,11 @@ impl SqliteStore {
         F: FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
         T: Send + 'static,
     {
+        let operation = self.lifecycle.admit()?;
         let conn = Arc::clone(&self.conn);
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
+            let _operation = operation;
             let guard = housekeeping::lock_or_recover(
                 &conn,
                 housekeeping::Pool::Writer,
@@ -2198,6 +2618,46 @@ impl SqliteStore {
         })
         .await
         .map_err(|e| StoreError::Task(e.to_string()))?
+    }
+
+    /// Wait for already admitted blocking readers and writers without closing
+    /// SQLite. Callers must first fence and drain any work that can issue the
+    /// operations they need to account for.
+    pub async fn wait_for_pending_operations(&self) {
+        self.lifecycle.wait_idle().await;
+    }
+
+    /// Stop new SQL, drain already admitted blocking readers/writers, and
+    /// explicitly close every SQLite connection. Retained Store handles refuse
+    /// further work. Cancellation of this waiter does not cancel its close
+    /// owner or release the runtime's retained lifetime capability.
+    pub async fn close(&self) -> Result<(), StoreError> {
+        self.lifecycle.begin_close();
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let conn = Arc::clone(&self.conn);
+        let reads = self.reads.clone();
+        // Wait outside the blocking pool. Admitted SQL may still be queued
+        // there; close waiters must not occupy the workers that drain it.
+        tokio::spawn(async move {
+            lifecycle.wait_idle().await;
+            tokio::task::spawn_blocking(move || {
+                let _owner = lifecycle
+                    .close_owner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(reads) = reads {
+                    for reader in &reads.conns {
+                        reader.close()?;
+                    }
+                }
+                conn.connection.close()?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| StoreError::Task(error.to_string()))?
+        })
+        .await
+        .map_err(|error| StoreError::Task(error.to_string()))?
     }
 
     /// Execute a durable job publication only while its exact lease token is
@@ -2323,8 +2783,10 @@ impl SqliteStore {
         let Some(pool) = self.reads.clone() else {
             return self.with_conn(f).await;
         };
+        let operation = self.lifecycle.admit()?;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
+            let _operation = operation;
             let idx = pool.next.fetch_add(1, Ordering::Relaxed) % pool.conns.len();
             let guard = housekeeping::lock_or_recover(
                 &pool.conns[idx],

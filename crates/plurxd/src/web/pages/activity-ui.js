@@ -17,11 +17,16 @@ const ACTIVITY_UI={
   tab:"now",
   open:new Set(),          // keys of rows whose detail is open, on every tab
   selected:new Set(),      // Work rows ticked for a bulk action
-  work:{group:"all",state:"active",node:"",by:"",q:"",limit:50},
+  // `cause` narrows the failed list to one failure cause ({group, code}); it is
+  // a filter like the others, kept until it is removed or another group or
+  // state is picked.
+  work:{group:"all",state:"active",node:"",by:"",q:"",cause:null,limit:50},
   starts:{outcome:"all",slow:false,q:"",route:"",node:""},
   scope:"",                // "Show" select in the header: "" is all nodes
   paused:false,            // "Pause updates": the page stops polling
   frozen:new Map(),        // list key -> row order held while the pointer is in it
+  more:new Map(),          // opened recording key -> pages of its timeline asked for
+  reassign:false,          // Repairs: also move requests whose node is offline
 };
 
 // Every row that can open has a key; the key is the store's entry. A row that
@@ -85,15 +90,32 @@ function activityMorph(from,to){
   if(a instanceof HTMLTextAreaElement)return;
   activityMorphChildren(a,b);
 }
+// Position matching never pairs nodes of different kinds: an optional keyed
+// sibling (the "N new" marker, the bulk bar) and the whitespace around it can
+// come or go, and pairing what follows by bare position would replace the
+// table after it, under the operator's pointer and focus.
+function activityMorphKeyed(n){return n.nodeType===1&&!!n.dataset.key;}
 function activityMorphChildren(a,b){
   const keyed=new Map();
-  for(const child of a.childNodes)if(child.nodeType===1&&child.dataset.key)keyed.set(child.dataset.key,child);
+  for(const child of a.childNodes)if(activityMorphKeyed(child))keyed.set(child.dataset.key,child);
   let cursor=a.firstChild;
   for(const next of [...b.childNodes]){
     const key=next.nodeType===1?next.dataset.key:null;
     let match=null;
     if(key){match=keyed.get(key)||null;if(match)keyed.delete(key);}
-    else if(cursor&&!(cursor.nodeType===1&&cursor.dataset.key))match=cursor;
+    else{
+      // Old keyed nodes are matched by key or dropped at the end, never by position.
+      while(cursor&&activityMorphKeyed(cursor))cursor=cursor.nextSibling;
+      if(next.nodeType===1){
+        // An element passes stray old text to reach the next unkeyed element.
+        let probe=cursor;
+        while(probe&&(probe.nodeType!==1||activityMorphKeyed(probe)))probe=probe.nextSibling;
+        if(probe&&probe.nodeName===next.nodeName){
+          while(cursor!==probe){const skipped=cursor;cursor=cursor.nextSibling;if(!activityMorphKeyed(skipped))skipped.remove();}
+          match=cursor;
+        }
+      }else if(cursor&&cursor.nodeType===next.nodeType)match=cursor;
+    }
     if(match){
       if(match!==cursor)a.insertBefore(match,cursor);
       else cursor=cursor.nextSibling;
@@ -135,8 +157,11 @@ function activityListLeave(el){
 function activityHoldAttrs(list){
   return `data-hold="${esc(list)}" onpointerenter="activityListEnter(this)" onpointerleave="activityListLeave(this)" onfocusin="activityListEnter(this)" onfocusout="setTimeout(()=>activityListLeave(this))"`;
 }
+// The marker carries a key: activityMorph matches unkeyed children by position,
+// so an unkeyed marker appearing above a held table would be matched against
+// the table and replace it, pulling the rows out from under the pointer.
 function activityNewMarker(list,fresh){
-  return fresh?`<button class="activity-new" onclick="activityRelease(${esc(JSON.stringify(list))})">${fresh} new</button>`:"";
+  return fresh?`<button class="activity-new" data-key="${esc("new:"+list)}" onclick="activityRelease(${esc(JSON.stringify(list))})">${fresh} new</button>`:"";
 }
 
 // ---- the shared row vocabulary ---------------------------------------------

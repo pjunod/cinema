@@ -156,6 +156,15 @@ impl SourceContractCluster {
             .expect("started fixture client")
             .clone()
     }
+    pub(super) async fn voter_stores(&self) -> [(String, Arc<dyn Store>); 3] {
+        let members = self.members.lock().await;
+        assert_eq!(members.len(), 3);
+        std::array::from_fn(|index| {
+            let member = &members[index];
+            (member.identity.node_id.clone(), Arc::clone(&member.store))
+        })
+    }
+
     pub(super) async fn open_store(&self) -> HiqliteAuthStore {
         HiqliteAuthStore::open(
             self.client(),

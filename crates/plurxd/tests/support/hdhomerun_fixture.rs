@@ -43,6 +43,7 @@ pub(crate) fn private_ipv4() -> String {
 struct TunerState {
     address: String,
     opens: Arc<AtomicU64>,
+    closed: Arc<AtomicU64>,
     encoder: PathBuf,
     on_open: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -123,7 +124,9 @@ async fn stream(State(state): State<TunerState>) -> Result<Body, StatusCode> {
         .take()
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     tokio::spawn(async move {
-        let _ = child.wait().await;
+        if child.wait().await.is_ok() {
+            state.closed.fetch_add(1, Ordering::AcqRel);
+        }
     });
     Ok(Body::from_stream(ReaderStream::new(stdout)))
 }
@@ -133,10 +136,12 @@ pub(crate) async fn serve_fixture_device(
     encoder: PathBuf,
     opens: Arc<AtomicU64>,
     on_open: Option<Arc<dyn Fn() + Send + Sync>>,
-) {
+) -> Arc<AtomicU64> {
+    let closed = Arc::new(AtomicU64::new(0));
     let state = TunerState {
         address,
         opens,
+        closed: Arc::clone(&closed),
         encoder,
         on_open,
     };
@@ -159,4 +164,5 @@ pub(crate) async fn serve_fixture_device(
             let _ = axum::serve(listener, app).await;
         });
     }
+    closed
 }

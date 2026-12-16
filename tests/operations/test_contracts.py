@@ -182,6 +182,22 @@ def workflow_step_literal(step: str, key: str) -> list[str]:
 
 
 class OperationsContractCase(unittest.TestCase):
+    def assert_wal_run_uses_workspace_scratch(self, step: str) -> None:
+        self.assertIn("        shell: bash\n", step)
+        self.assertEqual(
+            [line for line in workflow_step_literal(step, "run") if not line.lstrip().startswith("#")],
+            [
+                "set -euo pipefail",
+                'workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"',
+                'wal_scratch="$(mktemp -d -- "$workspace/.plurx-cluster-wal.XXXXXXXX")"',
+                'export TMPDIR="$wal_scratch"',
+                """trap 'rm -rf --one-file-system -- "$wal_scratch"' EXIT""",
+                'if [ "$RETAIN_WAL_UNITS" = true ]; then',
+                "  python3 -m validation.qualification_unit_continuation --compile-units wal",
+                "else", "  make cluster-wal-check", "fi",
+            ],
+        )
+
     def test_public_oracle_fetch_keeps_deadline_checksum_and_size_bounds(self):
         import hashlib
         provision = runpy.run_path(str(ROOT / "scripts/provision-hiqlite-upstream"))
@@ -238,7 +254,7 @@ class OperationsContractCase(unittest.TestCase):
             self.assertEqual(list(Path(temporary).iterdir()), [])
 
     def test_decoder_artifact_hash_opens_once_and_enforces_the_stream_ceiling(self):
-        source = read("crates/plurxd/src/decoder_health.rs")
+        source = read("crates/plurxd-media/src/decoder_health.rs")
         digest = source.split("async fn file_digest", 1)[1].split(
             "async fn run", 1
         )[0]
@@ -270,7 +286,7 @@ class OperationsContractCase(unittest.TestCase):
         self.assertEqual(checkout_count, credential_drop_count)
 
     def test_live_tv_ffmpeg_clears_inherited_environment(self):
-        live_tv = read("crates/plurxd/src/live_tv.rs")
+        live_tv = read("crates/plurxd-media-core/src/live_tv.rs")
         command = live_tv.split("fn live_ffmpeg_command(", 1)[1].split(
             "fn live_probe_args", 1
         )[0]
@@ -478,8 +494,13 @@ class OperationsContractCase(unittest.TestCase):
             script,
         )
         self.assertNotIn('if activity_poll_paused and name != "settings":', script)
-        self.assertIn('if name == "analysis":', script)
-        self.assertIn("if (PAGE_TIMER) clearInterval(PAGE_TIMER);", script)
+        # The legacy Analysis URL runs the canonical Activity Work view.
+        # It must wait for that route's retained page poll and its responses.
+        self.assertIn('activity_view = name in {"activity", "analysis"}', script)
+        self.assertIn('location.hash === "#/activity"', script)
+        self.assertIn('ACTIVITY_UI.work.group === "analysis"', script)
+        self.assertIn("window.__plurxActivityCaptureTick === true", script)
+        self.assertIn("!ACTIVITY_DATA.workBusy && !ACTIVITY_ANALYSIS.busy", script)
         self.assertIn("if (ACT_TIMER) clearInterval(ACT_TIMER);", script)
         player_open = script.index(
             'if route.get("player"):', script.index("def capture_route")
@@ -519,19 +540,21 @@ class OperationsContractCase(unittest.TestCase):
             counted(
                 "analysis",
                 {},
-                ["GET /api/v1/analysis/summary"] * 2
-                + ["GET /api/v1/analysis/jobs"] * 2,
+                ["GET /api/v1/activity/detail"] * 3
+                + ["GET /api/v1/cluster/jobs/overview"] * 2
+                + ["GET /api/v1/cluster/jobs"],
             ),
             {
-                "GET /api/v1/analysis/jobs": 2,
-                "GET /api/v1/analysis/summary": 2,
+                "GET /api/v1/activity/detail": 3,
+                "GET /api/v1/cluster/jobs/overview": 2,
+                "GET /api/v1/cluster/jobs": 1,
             },
         )
 
     def test_ui_baseline_pins_vod_index_status_before_seeding_libraries(self):
         script = read("scripts/ui-baseline")
         seed = script.index("    def seed(self):")
-        pinned = script.index('"vod_index_mins": 0', seed)
+        pinned = script.index('"/cluster/jobs/pause"', seed)
         libraries = script.index("for name, kind, share in LIBRARIES:", seed)
 
         self.assertLess(pinned, libraries)
@@ -692,15 +715,17 @@ assert.equal(context.ACT_TIMER, null);
         fail = contract["Fail"]
         root_attach = contract["RetryableRootAttach"]
 
-        self.assertIn("releaseSession(PLAYER.sessionId);", script)
         self.assertIn(
             'call == "GET /api/v1/files/<id>/direct"',
             script,
         )
-        cleanup = script.index(
-            "releaseSession(PLAYER.sessionId);", script.index("def capture_route")
-        )
-        self.assertNotIn("closePlayer();", script[cleanup : cleanup + 500])
+        capture = script[script.index("def capture_route") : script.index("def context_prefs")]
+        interceptor = capture.index('"**/api/v1/items/*/progress"')
+        report = capture.index('page.evaluate("() => reportProgress(PLAYER.fileId)")')
+        cleanup = capture.index("return closePlayer({routeLeave:true});")
+        self.assertLess(interceptor, report)
+        self.assertLess(report, cleanup)
+        self.assertLess(cleanup, capture.index("page.close()", cleanup))
         self.assertIn("class RetryableRootAttach(Fail):", script)
         self.assertIn("except PlaywrightTimeoutError as error:", script)
         self.assertIn("attempts = 2", script)
@@ -731,6 +756,19 @@ assert.equal(context.ACT_TIMER, null);
 
         self.assertRegex(profile, r"(?m)^debug = 0$")
 
+    def test_dev_and_test_builds_share_dependency_artifacts(self):
+        # Dependencies match the test profile's debug = 0 in development
+        # builds too, so the two profiles reuse one compiled copy of each.
+        import tomllib
+
+        profiles = tomllib.loads(read("Cargo.toml"))["profile"]
+        self.assertEqual(profiles["dev"]["package"]["*"], {"debug": 0})
+        self.assertEqual(profiles["test"], {"debug": 0})
+        self.assertNotIn("debug", profiles.get("dev", {}))
+        # The recovery harness keeps dependency line tables for diagnosis.
+        self.assertEqual(profiles["transport-recovery"]["package"]["*"], {"debug": 1})
+
+    def test_hiqlite_spike_omits_debug_information(self):
         spike = read("spikes/hiqlite-m0/Cargo.toml")
         for name in ("dev", "test"):
             with self.subTest(workspace="hiqlite-m0", profile=name):
@@ -834,8 +872,8 @@ assert.equal(context.ACT_TIMER, null);
         (stubs / "python3").write_text(
             "#!/bin/sh\n"
             'case "$*" in\n'
-            '  *"fleet-image pull"*) printf "%s" "${STUB_SHARED_IMAGE:-}" ;;\n'
-            f'  *"fleet-image push"*) printf "%s" "$PLURX_IMAGE" > "{directory / "fleet-image-push-ran"}" ;;\n'
+            '  *"shared-image pull"*) printf "%s" "${STUB_SHARED_IMAGE:-}" ;;\n'
+            f'  *"shared-image push"*) printf "%s" "$PLURX_IMAGE" > "{directory / "shared-image-push-ran"}" ;;\n'
             f'  *docker-hardware*) printf "%s" "$3" > "{directory / 'hardware-output-path'}"; '
             f'echo docker-compose.yml; exit {hardware_exit} ;;\n'
             f'  *--emit-start-period*) printf derived > "{derive_marker}"; echo 2535s ;;\n'
@@ -962,7 +1000,7 @@ assert.equal(context.ACT_TIMER, null);
         # The period that was proved is the period that gets applied.
         self.assertEqual(up_marker.read_text(encoding="utf-8"), "2535s")
         # Nothing to share (no registry, dirty tree or pinned image): no push.
-        self.assertFalse((up_marker.parent / "fleet-image-push-ran").exists())
+        self.assertFalse((up_marker.parent / "shared-image-push-ran").exists())
 
         # No node had shared this clean commit: build, then share it.
         code, _, _, _, up_marker, _ = self._run_rollout_recipe(
@@ -973,7 +1011,7 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertEqual(code, 0)
         self.assertTrue(up_marker.exists())
-        self.assertTrue((up_marker.parent / "fleet-image-push-ran").exists())
+        self.assertTrue((up_marker.parent / "shared-image-push-ran").exists())
 
     def test_docker_up_starts_a_shared_commit_image_without_building(self):
         # Another node already built this commit: the source deploy must not
@@ -984,7 +1022,7 @@ assert.equal(context.ACT_TIMER, null);
             for line in make_dry_run_commands("docker-up")
             if "docker compose up -d --build" in line
         ][0]
-        pull = rollout.index("fleet-image pull")
+        pull = rollout.index("shared-image pull")
         # After the hardware overlay, so a Pi or override image is seen; before
         # the proof, so the shared image is what gets proved.
         self.assertGreater(pull, rollout.index("docker-hardware"))
@@ -995,7 +1033,7 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertLess(
             rollout.index("docker compose up -d --build"),
-            rollout.index("fleet-image push"),
+            rollout.index("shared-image push"),
         )
 
         code, _, derive_marker, proof_marker, up_marker, image_marker = (
@@ -1011,7 +1049,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(proof_marker.read_text(encoding="utf-8"), "2535s")
         self.assertEqual(up_marker.read_text(encoding="utf-8"), "2535s")
         self.assertEqual(image_marker.read_text(encoding="utf-8"), shared)
-        self.assertFalse((up_marker.parent / "fleet-image-push-ran").exists())
+        self.assertFalse((up_marker.parent / "shared-image-push-ran").exists())
 
         # A refused proof still leaves the running container alone.
         code, _, _, _, up_marker, _ = self._run_rollout_recipe(
@@ -1464,7 +1502,8 @@ assert.equal(context.ACT_TIMER, null);
             "SOURCE_DATE_EPOCH=${{ needs.resolve.outputs.source_date_epoch }}", release
         )
 
-        build_rs = read("crates/plurxd/build.rs")
+        # The source date is stamped by the build stamp crate split out of plurxd.
+        build_rs = read("crates/plurxd-version/build.rs")
         self.assertIn("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH", build_rs)
         self.assertIn('std::env::var("SOURCE_DATE_EPOCH")', build_rs)
 
@@ -1535,7 +1574,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(unpinned, [], "a base image is not pinned by digest")
         self.assertIn(
             "FROM rust:1-bookworm@sha256:"
-            "93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build",
+            "93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS build-toolchain\n",
             dockerfile,
         )
         self.assertIn(
@@ -1545,40 +1584,48 @@ assert.equal(context.ACT_TIMER, null);
             dockerfile,
         )
 
-    def test_release_build_stage_installs_its_pinned_toolchain_before_the_source(self):
-        # The `build` stage starts from a floating-version rust image, so the
-        # first cargo that sees rust-toolchain.toml makes rustup download the
-        # pinned compiler and components from static.rust-lang.org. When that
-        # happened inside the compile RUN it recurred on every source change,
-        # and one network blip failed `package and smoke (arm64)` (run 9051).
-        # The download must live in a layer keyed only on rust-toolchain.toml,
-        # and nothing after it may fetch silently.
+    def test_release_build_takes_its_pinned_toolchain_from_a_stage_of_its_own(self):
+        # The base is a floating-version rust image, so the first cargo that
+        # sees rust-toolchain.toml makes rustup download the pinned compiler
+        # and components from static.rust-lang.org. Inside the compile RUN
+        # that recurred on every source change (run 9051). In a layer of the
+        # `build` stage it recurred whenever a runner's builder had lost the
+        # layer, which on the arm64 packaging guest was every job: four of
+        # six `package and smoke (arm64)` jobs failed there on 2026-12-13/14.
+        # The download therefore lives in a stage that sees nothing but
+        # rust-toolchain.toml, so that CI can substitute a published image
+        # for it, and nothing after it may fetch silently.
         dockerfile = read("Dockerfile")
-        build = dockerfile.split(" AS build\n", 1)[1].split("\nFROM ", 1)[0]
-        copy_toolchain = build.index("COPY rust-toolchain.toml ./")
+        toolchain = dockerfile.split(" AS build-toolchain\n", 1)[1].split("\nFROM ", 1)[0]
         toolchain_install = "RUN rustup toolchain install --profile minimal --no-self-update"
-        install = build.index(toolchain_install)
-        no_auto = build.index("ENV RUSTUP_AUTO_INSTALL=0")
-        copy_source = build.index("\nCOPY . .\n")
-        self.assertLess(copy_toolchain, install)
-        self.assertLess(install, no_auto)
-        self.assertLess(no_auto, copy_source)
-        # Every ARG and ENV of the stage carries per-commit values (the build
-        # SHA, ref and SOURCE_DATE_EPOCH CI passes), and BuildKit invalidates
-        # every instruction after a changed one. The toolchain layer has to
-        # come before all of them, or each commit downloads it again.
-        first_arg_or_env = min(
-            build.index(marker) for marker in ("\nARG ", "\nENV ") if marker in build
-        )
-        self.assertLess(install, first_arg_or_env)
-        self.assertLess(build.index("ENV PLURX_BUILD_SHA"), copy_source)
-        # The layer verifies the installed compiler against the channel the
-        # file names, so the version is stated once.
-        self.assertIn("rust-toolchain.toml)", build[install:no_auto])
+        self.assertLess(toolchain.index("COPY rust-toolchain.toml ./"), toolchain.index(toolchain_install))
+        # The stage is the image's whole recipe: no per-commit ARG or ENV, and
+        # no other file of the tree.
+        self.assertNotRegex(toolchain, r"(?m)^(ARG|ENV) ")
+        self.assertEqual(re.findall(r"(?m)^(?:COPY|ADD) .*$", toolchain), ["COPY rust-toolchain.toml ./"])
+        # It verifies the installed compiler against the channel the file
+        # names, so the version is stated once.
+        self.assertIn("rust-toolchain.toml)", toolchain.split(toolchain_install, 1)[1])
         self.assertRegex(
             (ROOT / "rust-toolchain.toml").read_text(),
             r'(?m)^channel = "\d+\.\d+\.\d+"$',
         )
+        self.assertIn("\nFROM build-toolchain AS build\n", dockerfile)
+        build = dockerfile.split(" AS build\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertNotIn("rustup toolchain install", build)
+        no_auto = build.index("ENV RUSTUP_AUTO_INSTALL=0")
+        # Whatever stands in for the stage must carry this checkout's
+        # compiler; the build says so offline before the source arrives.
+        verify = build.index("RUN rustc --version | grep -F")
+        copy_source = build.index("\nCOPY . .\n")
+        self.assertLess(no_auto, build.index("COPY rust-toolchain.toml ./"))
+        self.assertLess(build.index("COPY rust-toolchain.toml ./"), verify)
+        self.assertIn("docs/ci/RUST-TOOLCHAIN-IMAGE.md", build[verify:copy_source])
+        # Every ARG of the stage carries per-commit values (the build SHA, ref
+        # and SOURCE_DATE_EPOCH CI passes), and BuildKit invalidates every
+        # instruction after a changed one. The check comes before all of them.
+        self.assertLess(verify, build.index("\nARG "))
+        self.assertLess(build.index("ENV PLURX_BUILD_SHA"), copy_source)
         with tempfile.TemporaryDirectory() as scratch:
             output = Path(scratch) / "Dockerfile.binaries"
             subprocess.run(
@@ -1590,9 +1637,13 @@ assert.equal(context.ACT_TIMER, null);
                 check=True,
             )
             derived = output.read_text()
+        # The binary export keeps the stage and its pin, so the job that
+        # builds it can name the published image for the same Dockerfile.
         self.assertIn("RUSTUP_AUTO_INSTALL=0", derived)
-        self.assertIn("COPY rust-toolchain.toml ./", derived)
+        self.assertIn(" AS build-toolchain\n", derived)
         self.assertIn(toolchain_install, derived)
+        self.assertIn("\nFROM build-toolchain AS build\n", derived)
+        self.assertRegex(derived, r"(?m)^# build-toolchain-image: noirr/plurx-rust-toolchain@sha256:[0-9a-f]{64}$")
 
     def test_base_image_pin_drift_is_reported_weekly_and_gates_nothing(self):
         # A pin nobody looks at is a stale pin. The weekly dependency audit is
@@ -1727,6 +1778,34 @@ assert.equal(context.ACT_TIMER, null);
         bind_step = ci_package_steps["Bind the binary set to this candidate tree"]
         self.assertIn("file: Dockerfile.binaries", compile_step)
         self.assertIn("target: release-binaries", compile_step)
+        # The compile never runs the toolchain stage: the published image is
+        # named once, by the script that reads the Dockerfile's pin, and the
+        # registry login and the image's own recipe record come first.
+        self.assertIn(
+            "          build-contexts: |\n"
+            "            build-toolchain=docker-image://${{ steps.binary-build.outputs.toolchain_image }}\n",
+            compile_step,
+        )
+        derive = ci_package_steps["Derive the binary-only Bookworm build"]
+        # Assigned, not expanded inside `echo`: a refused pin fails this step
+        # with the script's message, not the next one on an empty reference.
+        self.assertIn("          set -euo pipefail\n", derive)
+        self.assertIn(
+            '          toolchain_image="$(scripts/rust-toolchain-image reference "$REGISTRY")"\n'
+            '          echo "toolchain_image=$toolchain_image" >> "$GITHUB_OUTPUT"\n',
+            derive,
+        )
+        self.assertNotRegex(ci_package, r"plurx-rust-toolchain@sha256:")
+        names = list(ci_package_steps)
+        login = names.index("Authenticate the builds to the private fleet registry")
+        stamp = names.index("Require the toolchain image published from this tree")
+        self.assertLess(login, stamp)
+        self.assertLess(stamp, names.index("Compile and export the exact candidate binaries"))
+        self.assertEqual(ci_package.count("docker/login-action@"), 1)
+        self.assertIn(
+            "| scripts/rust-toolchain-image require-published",
+            ci_package_steps["Require the toolchain image published from this tree"],
+        )
         self.assertIn("scripts/release-package-candidate", bind_step)
         self.assertIn("binary-export release-bin", bind_step)
         self.assertIn("for name in plurxd plurx-cluster-check", bind_step)
@@ -2142,10 +2221,15 @@ assert.equal(context.ACT_TIMER, null);
         vod_web = workflow.split("\n  vod_web:", 1)[1].split(
             "\n  web_layout:", 1
         )[0]
-        self.assertIn("needs: [scope, preflight, web_layout]", vod_web)
+        # A capacity edge: both Chromium gates pin the same four cores.
+        self.assertIn("needs: [scope, structure, web_layout]", vod_web)
+        self.assertIn("--cpuset-cpus 0-3", vod_web)
+        self.assertIn("--cpuset-cpus 0-3", web_layout)
         self.assertNotIn("group: plurx-browser-heavy", web_layout)
         self.assertNotIn("group: plurx-browser-heavy", vod_web)
         self.assertIn("--case suspend-resume", vod_web)
+        self.assertIn("cargo build --locked -p plurxd --features cluster", vod_web)
+        self.assertIn('--server "${CARGO_TARGET_DIR:-target}/debug/plurxd"', vod_web)
         self.assertIn("docs/streaming/VOD-STEADY-ACCEPTANCE-HANDOFF.md", vod_web)
         self.assertIn(
             "if: needs.scope.outputs.release_build == 'true' || "
@@ -2338,7 +2422,7 @@ assert.equal(context.ACT_TIMER, null);
 
         package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         self.assertNotIn("needs: check", package)
-        self.assertIn("needs: [scope, preflight]", package)
+        self.assertIn("needs: [scope, structure]", package)
 
         preflight = workflow_job_blocks(".forgejo/workflows/ci.yml")["preflight"]
         operations_run = workflow_step_blocks(preflight)["Check CI, deploy, and shipping contracts"]
@@ -2480,6 +2564,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("timeout-minutes: 240", measure)
         self.assertIn("needs.scope.outputs.measure_coverage == 'true'", measure)
         self.assertIn("scripts/unit-coverage --qualification", measure)
+        # Coverage selects the cache on the host before launching the pinned image.
+        self.assertLess(measure.index("rust-toolchain@"), measure.index("uses: ./.github/actions/cargo-cache"))
         self.assertIn('lane: coverage', measure)
         image_digest = re.search(r"plurx-ci@sha256:[0-9a-f]{64}", jobs["check"])[0]
         self.assertIn(image_digest, measure)
@@ -2591,9 +2677,23 @@ assert.equal(context.ACT_TIMER, null);
         for path in (".forgejo/workflows/ci.yml", ".forgejo/workflows/main-fast-lane.yml"):
             self.assertNotIn("compile_only", read(path), "main qualification has no task-unit bypass")
 
+    def test_final_ci_gates_require_the_structural_gate(self):
+        # Jobs that start on `structure` are skipped when it fails, and these
+        # gates accept skipped jobs, so each must name it and require success.
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        for name in ("publish_main", "pr_gate", "badge"):
+            with self.subTest(job=name):
+                job = jobs[name]
+                self.assertIn("      - structure\n", job)
+                self.assertIn("STRUCTURE_RESULT: ${{ needs.structure.result }}", job)
+        for name in ("publish_main", "pr_gate"):
+            self.assertIn('if [ "$STRUCTURE_RESULT" != success ]; then', jobs[name])
+        self.assertIn('"$PREFLIGHT_RESULT" "$STRUCTURE_RESULT"', jobs["badge"])
+
     def test_native_macos_tray_is_independent_of_retained_mobile_evidence(self):
         def enabled(expression, *, apple, desktop, retained, tv_adopted=False, native_adopted=False,
-                    preflight="success", requested=True, scope_success=True, cancelled=False):
+                    preflight="success", structure="success", requested=True, scope_success=True,
+                    cancelled=False):
             values = {"apple": apple, "desktop_macos": desktop, "retain_apple": retained,
                       "lane_requested": requested}
             expression = re.sub(
@@ -2605,6 +2705,7 @@ assert.equal(context.ACT_TIMER, null);
             expression = re.sub(r"needs\.preflight\.result == '(success|skipped)'",
                                 lambda match: str(preflight == match[1]), expression)
             expression = expression.replace("needs.scope.result == 'success'", str(scope_success))
+            expression = expression.replace("needs.structure.result == 'success'", str(structure == "success"))
             expression = expression.replace("needs.preflight.outputs.apple_native_retained != 'true'",
                                             str(not native_adopted))
             expression = expression.replace("!cancelled()", str(not cancelled))
@@ -2642,16 +2743,17 @@ assert.equal(context.ACT_TIMER, null);
                 self.assertFalse(enabled(workflow_step_scalar(desktop, "if"),
                                          apple=True, desktop=False, retained=False))
                 if path.endswith("main-fast-lane.yml"):
-                    self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
-                                             preflight="failure"))
-                    self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
-                                             preflight="skipped"))
+                    # The macOS job waits only for the structural gate (preflight
+                    # still gates promotion), and never runs when it did not pass.
+                    for structure in ("failure", "skipped"):
+                        self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
+                                                 structure=structure))
                     # Apple is a requested-lane job (docs/ci/REQUESTED-LANE.md):
                     # a cheap push run never allocates the macOS runner.
                     self.assertFalse(enabled(condition, apple=True, desktop=True, retained=False,
                                              requested=False))
                     self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
-                                             preflight="skipped", requested=False))
+                                             structure="skipped", requested=False))
                     self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
                                              cancelled=True))
                     receipts = steps["Authenticate compatible original native test receipts"]
@@ -2864,7 +2966,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(workflow_step_scalar(
             full_compile_steps["Compile every Rust target without executing tests"], "run"
         ), "make effort-rust-check")
-        self.assertRegex(full_jobs["check"], r"(?m)^    timeout-minutes: 180$")
+        self.assertRegex(full_jobs["check"], r"(?m)^    timeout-minutes: 240$")
         fast_jobs = workflow_job_blocks(".forgejo/workflows/main-fast-lane.yml")
         # Main must also finish the cold full-unit fallback when prior receipts
         # cannot authenticate; effort retains its separate finite budget.
@@ -2962,7 +3064,9 @@ assert.equal(context.ACT_TIMER, null);
             "make fast-rust-gate",
         )
         gate = makefile.split("\nfast-rust-gate:", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets -- -D warnings", gate)
+        self.assertIn("$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings", gate)
+        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster -- -D warnings", gate)
+        self.assertIn("standalone-graph-check", gate)
         self.assertIn("$(MAKE) hiqlite-vendor-clippy", gate)
         self.assertNotIn("check --workspace", gate)
         # Full-suite execution belongs to manual CI. Exact step/command lists
@@ -3155,11 +3259,7 @@ assert.equal(context.ACT_TIMER, null);
             )
             self.assertIn("scripts/require-test-count", command)
         wal_run = workflow_step_blocks(jobs["cluster_wal"])["Run exact Hiqlite and WAL recovery regressions"]
-        self.assertEqual(workflow_step_literal(wal_run, "run"), [
-            'if [ "$RETAIN_WAL_UNITS" = true ]; then',
-            "  python3 -m validation.qualification_unit_continuation --compile-units wal",
-            "else", "  make cluster-wal-check", "fi",
-        ])
+        self.assert_wal_run_uses_workspace_scratch(wal_run)
         self.assertIn("RETAIN_WAL_UNITS: ${{ needs.scope.outputs.retain_wal_units }}", wal_run)
         self.assertIn("PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}", wal_run)
         wal_commands = make_dry_run_commands("cluster-wal-check")
@@ -3327,16 +3427,6 @@ assert.equal(context.ACT_TIMER, null);
             "slow_public_probe_cannot_discard_completed_private_transport",
             "identity_mismatch_discards_peer_local_state",
             "public_transport_fallback_requires_matching_observer_identity",
-            "unresolved_exact_release_keeps_admissions_fenced_past_the_lease_deadline",
-            "restart_cancellation_cannot_clear_a_maintenance_owned_fence",
-            "delayed_same_owner_cleanup_cannot_clear_a_successor_generation",
-            "overlapping_cleanup_tokens_are_resolved_independently",
-            "confirmed_release_resolves_latch_but_preserves_timed_fence",
-            "confirmed_current_restart_cancel_resolves_a_preexisting_exact_latch",
-            "confirmed_current_restart_cancel_resolves_an_expired_exact_latch",
-            "confirmed_maintenance_exit_resolves_an_expired_exact_latch",
-            "confirmed_maintenance_exit_preserves_a_restart_owned_latch",
-            "stuck_restart_admission_cannot_outlive_the_exact_fence",
             "mutation_preflight_ages_local_transport_across_peer_collection",
             "restart_preparation_claims_and_releases_the_replicated_outage_slot",
             "cancelled_waiter_keeps_the_serialized_operation_gate_with_its_owner",
@@ -3357,11 +3447,27 @@ assert.equal(context.ACT_TIMER, null);
             "stuck_automatic_activation_does_not_block_membership_refresh_or_shutdown",
             "automatic_activation_checks_the_permanent_marker_before_taking_the_gate",
         )
-        for test_name in daemon_transport_tests:
+        serving_fence_tests = (
+            "unresolved_exact_release_keeps_admissions_fenced_past_the_lease_deadline",
+            "restart_cancellation_cannot_clear_a_maintenance_owned_fence",
+            "delayed_same_owner_cleanup_cannot_clear_a_successor_generation",
+            "overlapping_cleanup_tokens_are_resolved_independently",
+            "confirmed_release_resolves_latch_but_preserves_timed_fence",
+            "confirmed_current_restart_cancel_resolves_a_preexisting_exact_latch",
+            "confirmed_current_restart_cancel_resolves_an_expired_exact_latch",
+            "confirmed_maintenance_exit_resolves_an_expired_exact_latch",
+            "confirmed_maintenance_exit_preserves_a_restart_owned_latch",
+            "stuck_restart_admission_cannot_outlive_the_exact_fence",
+        )
+        for test_name in daemon_transport_tests + serving_fence_tests:
             matching = [command for command in wal_commands if test_name in command]
             self.assertEqual(len(matching), 1, test_name)
             command = matching[0]
-            self.assertIn("cargo test --locked -p plurxd --bin plurxd", command)
+            if test_name in serving_fence_tests:
+                self.assertIn("cargo test --locked -p plurxd-cluster --features cluster --lib", command)
+                self.assertIn(f"serving_fence::tests::{test_name}", command)
+            else:
+                self.assertIn("cargo test --locked -p plurxd-http --features cluster --lib", command)
             self.assertIn("-- --exact", command)
 
         core_snapshot_tests = (
@@ -3607,7 +3713,11 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn("--memory 20g --memory-swap 20g --cpus 4", options)
         self.assertIn("--cpuset-cpus 0-3 --pids-limit 4096", options)
-        run = workflow_step_blocks(job)["Run real-daemon activation and activity contracts"]
+        self.assertIn("      PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe", job)
+        steps = workflow_step_blocks(job)
+        media_tools = workflow_step_literal(steps["Verify the cluster fixture media tools"], "run")
+        self.assertIn('test -x "$PLURX_BOUND_FFPROBE"', media_tools)
+        run = steps["Run real-daemon activation and activity contracts"]
         self.assertEqual(workflow_step_scalar(run, "shell"), "bash")
         commands = workflow_step_literal(run, "run")
         self.assertIn('workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"', commands)
@@ -3616,6 +3726,20 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("""read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")""", commands)
         self.assertIn("  ef53|58465342|9123683e|2fc12fc1) ;;", commands)
         self.assertEqual(commands[-1], 'TMPDIR="$scratch" make cluster-daemon-check')
+
+    def test_debug_fixture_checks_use_the_rust_test_stack(self):
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        full_test = jobs["check"]
+        stack = re.search(r'RUST_MIN_STACK: "[0-9]+"', full_test).group()
+        steps = (
+            ("cluster_daemon", "Run real-daemon activation and activity contracts"),
+            ("cluster_daemon", "Run real-daemon contracts with coverage"),
+            ("web_layout", "Check every affected web layout"),
+        )
+        for job, name in steps:
+            run = workflow_step_blocks(jobs[job])[name]
+            self.assertIn(stack, run)
+        self.assertNotIn("RUST_MIN_STACK", jobs["package_smoke"])
 
     def test_release_package_smoke_binds_the_host_identity_its_unit_binds(self):
         # v0.9.1's Linux packages failed their install smoke because plurxd,
@@ -3643,7 +3767,14 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn('    env:\n      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n', header)
         self.assertIn('      RUST_MIN_STACK: "8388608"\n', header)
-        self.assertRegex(header, r"(?m)^    timeout-minutes: 180$")
+        self.assertRegex(header, r"(?m)^    timeout-minutes: 240$")
+        official_partition = workflow_step_blocks(job)["Run an official Rust partition"]
+        self.assertIn("          PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe", official_partition)
+        self.assertIn('          test -x "$PLURX_BOUND_FFPROBE"', official_partition)
+        self.assertIn(
+            '          python3 -m validation.workspace_rust_partitions --run "$PARTITION"',
+            official_partition,
+        )
         self.assertIn(
             FLEET_REGISTRY_EXPR + "/noirr/plurx-ci@sha256:"
             "6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d",
@@ -3654,6 +3785,15 @@ assert.equal(context.ACT_TIMER, null);
                 "Run format, Clippy, unit, and SQLite contracts"], "run"),
             "make ci-rust-gate",
         )
+        steps = workflow_step_blocks(job)
+        fixtures = steps["Prepare durable storage for Rust fixtures"]
+        full_suite = steps["Run format, Clippy, unit, and SQLite contracts"]
+        cleanup = steps["Remove temporary Rust fixture storage"]
+        self.assertEqual(workflow_step_scalar(fixtures, "if"), workflow_step_scalar(full_suite, "if"))
+        self.assertIn('mktemp -d -- "$GITHUB_WORKSPACE/.plurx-rust.', fixtures)
+        self.assertIn("require_custody_filesystem(sys.argv[1])", fixtures)
+        self.assertIn("TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}", full_suite)
+        self.assertIn("always() && steps.rust-fixture-storage.outputs.path != ''", cleanup)
         self.assertNotIn("codegen-units", job)
         self.assertNotIn("CARGO_PROFILE_", job)
         self.assertNotIn("continue-on-error", job)
@@ -3666,12 +3806,13 @@ assert.equal(context.ACT_TIMER, null);
             self.assertEqual((row["os"], row["arch"]), ("Linux", "X64"))
             # Every heavy slot also serves the bounded compile pool.
             self.assertIn("ci-nonvoter-compile-amd64", row["labels"])
-        # Exactly one heavy worker shares the Store role, on lab1.
-        primary = [row for row in carriers if "ci-nonvoter-store" in row["labels"]]
-        self.assertEqual(len(primary), 1, "one capacity-one worker must share heavy and Store roles")
-        self.assertEqual(primary[0]["host"], "lab1", "the heavy Store worker is bound to its verified physical nonvoter")
-        self.assertEqual(set(primary[0]["labels"]),
-                         {"ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus"})
+        # Exactly one release carrier, on lab1, which also carries Store and incus.
+        release = [row for row in fleet["runners"] if "ci-nonvoter-release-amd64" in row["labels"]]
+        self.assertEqual(len(release), 1, "exactly one fixed build host may carry the release label")
+        self.assertEqual(release[0]["host"], "lab1", "the release worker is bound to its verified physical nonvoter")
+        self.assertEqual(set(release[0]["labels"]),
+                         {"ci-nonvoter-release-amd64", "ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64",
+                          "ci-nonvoter-store", "incus"})
         compile_pool = [row for row in fleet["runners"] if "ci-nonvoter-compile-amd64" in row["labels"]]
         self.assertIn("lab5", {row["host"] for row in compile_pool})
         self.assertTrue(all(row["host"] not in fleet["voter_hosts"] for row in compile_pool))
@@ -3687,7 +3828,8 @@ assert.equal(context.ACT_TIMER, null);
         # Unit fixtures exercise the new aliases' affirmative host boundary;
         # they are not enrollment evidence for an actually registered worker.
         heavy = {"name": "fixture-heavy", "host": "lab1", "os": "Linux", "arch": "X64",
-                 "labels": ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus"],
+                 "labels": ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store", "incus",
+                            "ci-nonvoter-release-amd64"],
                  "implicit_labels": False}
         compile_carrier = {"name": "fixture-compile", "host": "lab5", "os": "Linux", "arch": "X64",
                            "labels": ["ci-nonvoter-compile-amd64"], "implicit_labels": False}
@@ -3706,9 +3848,40 @@ assert.equal(context.ACT_TIMER, null);
             with self.subTest(heavy=first["host"], store=second["host"]), self.assertRaises(AssertionError):
                 check_carriers(first, second)
 
+    def test_every_publishing_job_runs_on_the_one_release_host(self):
+        # A release image must not change build host with queue order. The
+        # heavy test pool may span hosts, so the publishing jobs that ran on
+        # heavy ask for the release label instead, and exactly one rostered
+        # runner carries it. Publishers on the general pools are not pinned yet.
+        release = ("ci-nonvoter-release-amd64",)
+        publishing = {
+            (".forgejo/workflows/ci.yml", "publish_main"),
+            (".forgejo/workflows/publish-release.yml", "image"),
+            (".forgejo/workflows/media-runtime.yml", "platform"),
+            (".forgejo/workflows/linux-player-apt.yml", "package"),
+            (".forgejo/workflows/linux-player-apt.yml", "release"),
+            (".forgejo/workflows/linux-player-jellyfin-apt.yml", "release"),
+        }
+        asking = set()
+        for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
+            relative = path.relative_to(ROOT).as_posix()
+            if "\njobs:\n" not in read(relative):
+                continue
+            for name, block in workflow_job_blocks(relative).items():
+                label_sets = self_hosted_label_sets(block)
+                if any(release[0] in labels for labels in label_sets):
+                    asking.add((relative, name))
+                if (relative, name) in publishing:
+                    with self.subTest(workflow=relative, job=name):
+                        amd64 = [labels for labels in label_sets if "ARM64" not in labels]
+                        self.assertEqual(amd64, [release])
+        self.assertEqual(asking, publishing)
+        carriers = [row for row in runner_fleet()["runners"] if release[0] in row["labels"]]
+        self.assertEqual([row["name"] for row in carriers], ["gha-lab1-plurx-heavy-01"])
+
     def test_web_layout_budget_covers_cold_build_and_all_browser_stages(self):
         job = workflow_job_blocks(".forgejo/workflows/ci.yml")["web_layout"]
-        self.assertRegex(job, r"(?m)^    timeout-minutes: 45$")
+        self.assertRegex(job, r"(?m)^    timeout-minutes: 75$")
         steps = workflow_step_blocks(job)
         required = (
             ("Check every affected web layout", "make ui-check"),
@@ -3734,10 +3907,10 @@ assert.equal(context.ACT_TIMER, null);
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         package = jobs["package_smoke"]
         self.assertIn("timeout-minutes: ${{ matrix.timeout_minutes }}", package)
-        self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +concurrency_group: [^\n]+\n +timeout_minutes: 90$")
-        self.assertRegex(package, r"(?m)^ +\- arch: arm64\n +concurrency_group: [^\n]+\n +timeout_minutes: 150$")
+        self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +timeout_minutes: 90$")
+        self.assertRegex(package, r"(?m)^ +\- arch: arm64\n +timeout_minutes: 150$")
         self.assertEqual(re.findall(r"(?m)^ +timeout_minutes: (\d+)$", package), ["90", "150"])
-        for name, minutes in (("preflight", 30), ("check", 180), ("cluster_store_legacy", 150), ("cluster_wal", 60)):
+        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_store_legacy", 150), ("cluster_wal", 90)):
             with self.subTest(job=name):
                 self.assertRegex(jobs[name], rf"(?m)^    timeout-minutes: {minutes}$")
                 # The serial Store suite is not a compiler lane; the full unit
@@ -3766,7 +3939,10 @@ assert.equal(context.ACT_TIMER, null);
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
         matrices = [json.loads(value) for value in re.findall(r"rust_matrix=([^']+)", scope)]
-        self.assertEqual(matrices, [{"partition": ["core", "store", "daemon"]}, {"include": [{}]}])
+        self.assertEqual(matrices, [
+            {"partition": ["core", "store", "daemon-0", "daemon-1", "daemon-2"]},
+            {"include": [{}]},
+        ])
         check = jobs["check"]
         self.assertIn("name: Rust unit and SQLite contracts", check)
         self.assertIn("matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}", check)
@@ -3776,7 +3952,9 @@ assert.equal(context.ACT_TIMER, null);
         stock = (*heavy, "ci-nonvoter-compile-amd64")
         for mode, partition, expected in (("official-image", "core", heavy),
                                           ("official-image", "store", heavy),
-                                          ("official-image", "daemon", stock),
+                                          ("official-image", "daemon-0", stock),
+                                          ("official-image", "daemon-1", stock),
+                                          ("official-image", "daemon-2", stock),
                                           ("official-image", "future", stock),
                                           ("legacy", None, stock), ("accelerated", None, stock)):
             with self.subTest(mode=mode, partition=partition):
@@ -3792,6 +3970,74 @@ assert.equal(context.ACT_TIMER, null);
                       steps["Validate HDR measurement colour conversion"])
         self.assertEqual(workflow_step_scalar(steps["Run an official Rust partition"], "if"),
                          "matrix.partition")
+
+    def test_full_promotion_qualification_partitions_rust_like_main(self):
+        # One unpartitioned workspace job exceeds the runners' 180-minute cap.
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
+        self.assertIn("WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}", scope)
+        self.assertIn("rust_partitions: ${{ steps.execution_mode.outputs.rust_partitions }}", jobs["scope"])
+        lines = textwrap.dedent(scope.split("run: |\n", 1)[1]).splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith('if [ "$MEASURE_COVERAGE" != true ]'))
+        end = next(i for i in range(start, len(lines)) if lines[i] == "fi")
+        selection = "\n".join(lines[start:end + 1])
+        partitioned = {"partition": ["core", "store", "daemon-0", "daemon-1", "daemon-2"]}
+        whole = {"include": [{}]}
+        for mode, coverage, evidence, expected in (
+                ("official-image", "false", "", partitioned),
+                ("official-image", "true", "", whole),
+                ("promotion", "false", "", partitioned),
+                ("promotion", "true", "", whole),
+                ("promotion", "false", '{"sha256":"x"}', whole),
+                ("legacy", "false", "", whole),
+                ("accelerated", "false", "", whole)):
+            with self.subTest(mode=mode, coverage=coverage, evidence=bool(evidence)):
+                with tempfile.TemporaryDirectory() as directory:
+                    output = Path(directory) / "output"
+                    subprocess.run(["bash", "-euo", "pipefail", "-c", selection], check=True, env={
+                        "PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output), "mode": mode,
+                        "MEASURE_COVERAGE": coverage, "WORKSPACE_RUST_EVIDENCE": evidence})
+                    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(json.loads(values["rust_matrix"]), expected)
+                self.assertEqual(values["rust_partitions"], "true" if expected == partitioned else "false")
+
+        gate = workflow_step_blocks(jobs["pr_gate"])
+        condition = "needs.scope.outputs.rust_partitions == 'true' && needs.check.result == 'success'"
+        download = gate["Download exact workspace Rust partition receipts"]
+        self.assertEqual(workflow_step_scalar(download, "if"), condition)
+        self.assertIn("pattern: official-rust-*", download)
+        self.assertIn("path: target/validation/promotion-rust", download)
+        verify = gate["Require all official workspace Rust partitions"]
+        self.assertEqual(workflow_step_scalar(verify, "if"), condition)
+        self.assertIn("python3 -m validation.workspace_rust_partitions --verify target/validation/promotion-rust",
+                      verify)
+        order = list(gate)
+        self.assertLess(order.index("Require all official workspace Rust partitions"),
+                        order.index("Write the exact-tree effort qualification record"))
+
+    def test_workflow_mapping_keys_are_separated_from_expressions(self):
+        # YAML needs a space after a mapping key's colon; `KEY:${{` makes the
+        # whole workflow unloadable, and no YAML parser runs in this suite.
+        glued = re.compile(r'^\s*-?\s*[A-Za-z0-9_.-]+:\$\{\{', re.M)
+        for path in sorted(Path('.forgejo/workflows').glob('*.yml')):
+            with self.subTest(path=str(path)):
+                self.assertEqual(glued.findall(path.read_text()), [])
+
+    def test_vod_acceptance_runs_its_server_on_custody_storage(self):
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        steps = workflow_step_blocks(jobs["vod_web"])
+        prepare = steps["Prepare durable storage for the server under test"]
+        self.assertIn('workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"', prepare)
+        self.assertIn('mktemp -d -- "$workspace/.plurx-vod.XXXXXXXX"', prepare)
+        self.assertIn("require_custody_filesystem", prepare)
+        self.assertIn("TMPDIR: ${{ steps.vod-storage.outputs.path }}", steps["Run VOD browser acceptance"])
+        self.assertEqual(workflow_step_scalar(steps["Remove temporary VOD server storage"], "if"),
+                         "always() && steps.vod-storage.outputs.path != ''")
+        order = list(steps)
+        self.assertLess(order.index("Prepare durable storage for the server under test"),
+                        order.index("Run VOD browser acceptance"))
+        self.assertLess(order.index("Run VOD browser acceptance"),
+                        order.index("Remove temporary VOD server storage"))
 
     def test_full_store_verdict_requires_exact_shard_union_and_lineage(self):
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
@@ -3824,7 +4070,8 @@ assert.equal(context.ACT_TIMER, null);
         ):
             self.assertIn(condition, scope)
         lineage = shard_jobs["lineage"]
-        self.assertIn("needs: shard", lineage)
+        # Lineage reads nothing from the shards, so it must not wait for them.
+        self.assertNotIn("needs:", lineage)
         self.assertIn("inputs.execution-mode == 'official-image'", lineage)
         self.assertEqual(self_hosted_label_sets(lineage), [("ci-nonvoter-store",)])
         self.assertIn("inputs.execution-mode == 'promotion'", lineage)
@@ -3910,16 +4157,14 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn(
             "github.event.inputs", shards.split("\njobs:\n", 1)[1]
         )
-        # One shard per `ci-store` slot, every one selecting the same label set
-        # that already schedules the legacy lane and the weekly backstop. A
-        # shard with a runner class of its own is what produced
-        # `ci-store-shard-1`, a label the fleet has never carried and which
-        # would have queued every pull request forever the moment this path
-        # became required.
-        self.assertEqual(
-            [("ci-nonvoter-store",)],
-            self_hosted_label_sets(shard),
-        )
+        # The binary is built once on the Store build carriers; the shards run
+        # in one-job CI Fleet VMs, all selecting the same label
+        # (a per-shard runner class is what once produced `ci-store-shard-1`, a
+        # label no runner carried).
+        build_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["build"]
+        self.assertEqual([("ci-nonvoter-store",)], self_hosted_label_sets(build_job))
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", shard)
+        self.assertIn("    needs: build\n", shard)
         self.assertIn("fail-fast: false", shard)
         # The count lives in one place and both invocations read it. The matrix
         # is the only unavoidable second mention — a matrix cannot be built
@@ -3953,8 +4198,7 @@ assert.equal(context.ACT_TIMER, null);
         # No step may carry a literal count beside the one `env` declaration.
         self.assertNotRegex(shard, r"--shard-count \d")
 
-        build = workflow_step_blocks(shard)["Build the exact Store test binary"]
-        self.assertEqual(workflow_step_scalar(build, "continue-on-error"), "true")
+        build = workflow_step_blocks(build_job)["Build the exact Store test binary"]
         self.assertIn(
             "uses: https://github.com/docker/build-push-action@"
             "10e90e3645eae34f1e60eeb005ba3a3d33f178e8",
@@ -3964,9 +4208,16 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("target: store-contract-binary", build)
         self.assertIn("platforms: linux/amd64", build)
         self.assertIn("outputs: type=local,dest=store-contract-export", build)
-        self.assertIn("type=gha,scope=cluster-store-shard-{0}", build)
-        self.assertIn("type=gha,mode=max,scope=cluster-store-shard-{0}", build)
-
+        self.assertIn("type=gha,scope=cluster-store-build", build)
+        self.assertIn("type=gha,mode=max,scope=cluster-store-build", build)
+        share = workflow_step_blocks(build_job)["Share the Store test binary with the shards"]
+        self.assertIn("name: store-contract-binary", share)
+        self.assertRegex(share, r"(?m)^          retention-days: 2$")
+        # The aggregate collects `cluster-store-shard-*`; the binary must not match.
+        self.assertFalse("store-contract-binary".startswith("cluster-store-shard-"))
+        fetch = workflow_step_blocks(shard)["Fetch the shared Store test binary"]
+        self.assertEqual(workflow_step_scalar(fetch, "continue-on-error"), "true")
+        self.assertIn("name: store-contract-binary", fetch)
         shard_steps = workflow_step_blocks(shard)
         run = shard_steps["Run the assigned Store tests once"]
         self.assertEqual(workflow_step_scalar(run, "continue-on-error"), "true")
@@ -4063,7 +4314,7 @@ assert.equal(context.ACT_TIMER, null);
     def test_amd_publisher_bounds_and_binds_all_four_actual_builds(self):
         publisher = workflow_job_blocks(".forgejo/workflows/publish-release.yml")["image"]
         header, steps = publisher.split("    steps:\n", 1)
-        self.assertIn('runs_on: \'["ci-nonvoter-heavy-amd64"]\'', header)
+        self.assertIn('runs_on: \'["ci-nonvoter-release-amd64"]\'', header)
         self.assertIn('runs_on: \'["self-hosted", "Linux", "ARM64", "lab", "release-arm64"]\'', header)
         self.assertTrue(steps.startswith("      - name: Verify effective nonvoter resource bounds\n"))
         guard = workflow_step_blocks(publisher)["Bound the AMD publisher builder before compilation"]
@@ -4088,7 +4339,7 @@ assert.equal(context.ACT_TIMER, null);
     def test_amd_media_runtime_bounds_and_binds_both_actual_builds(self):
         publisher = workflow_job_blocks(".forgejo/workflows/media-runtime.yml")["platform"]
         header, steps = publisher.split("    steps:\n", 1)
-        self.assertIn('runs_on: \'["ci-nonvoter-heavy-amd64"]\'', header)
+        self.assertIn('runs_on: \'["ci-nonvoter-release-amd64"]\'', header)
         self.assertIn('runs_on: \'["self-hosted", "Linux", "ARM64", "lab", "release-arm64"]\'', header)
         self.assertTrue(steps.startswith("      - name: Verify effective nonvoter resource bounds\n"))
         guard = workflow_step_blocks(publisher)["Bound the AMD media builder before compilation"]
@@ -4114,7 +4365,7 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_manual_main_publisher_binds_its_actual_docker_build(self):
         publisher = workflow_job_blocks(".forgejo/workflows/ci.yml")["publish_main"]
-        self.assertIn("    runs-on: [ci-nonvoter-heavy-amd64]", publisher)
+        self.assertIn("    runs-on: [ci-nonvoter-release-amd64]", publisher)
         self.assertTrue(publisher.split("    steps:\n", 1)[1].startswith(
             "      - name: Verify effective nonvoter resource bounds\n"))
         guard = workflow_step_blocks(publisher)["Bound the main publisher builder before compilation"]
@@ -4165,7 +4416,18 @@ assert.equal(context.ACT_TIMER, null);
             self.assertEqual(re.findall(r"(?m)^          builder: ([^\n]+)$", step),
                              ["${{ steps.buildx-cache.outputs.builder-name }}"])
 
-    def test_required_arm_package_is_native_and_serialized_with_apple(self):
+    def test_arm_package_serializes_cargo_in_binary_export(self):
+        package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
+        matrix = package.split("    steps:\n", 1)[0]
+        amd64, arm64 = matrix.split("- arch: arm64", 1)
+        self.assertIn('compile_build_arg: ""', amd64)
+        self.assertIn("compile_build_arg: CARGO_BUILD_JOBS=1", arm64)
+        build = workflow_step_blocks(package)["Compile and export the exact candidate binaries"]
+        self.assertIn("target: release-binaries", build)
+        self.assertIn("build-args: |\n            ${{ matrix.compile_build_arg }}", build)
+        self.assertIn("ARG CARGO_BUILD_JOBS", read("Dockerfile"))
+
+    def test_required_arm_package_is_native_and_names_no_job_level_group(self):
         workflow = read(".forgejo/workflows/ci.yml")
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         package = jobs["package_smoke"]
@@ -4216,15 +4478,17 @@ assert.equal(context.ACT_TIMER, null);
         )
         self.assertIn("package_smoke", workflow_job_needs(pr_gate))
         self.assertNotIn("native_arm_shadow", jobs)
-        self.assertIn("plurx-apple-silicon-heavy", package)
-        self.assertIn("plurx-apple-silicon-heavy", apple)
-        self.assertIn("cancel-in-progress: false", package)
-        self.assertIn("cancel-in-progress: false", apple)
-        # Forgejo supports the standard concurrency group and cancellation
-        # policy, but rejects the non-standard `queue` mapping key during
-        # workflow schema validation before a runner can start.
-        self.assertNotIn("queue:", package)
-        self.assertNotIn("queue:", apple)
+        # Forgejo keeps a concurrency group per run, never per job. The
+        # `plurx-apple-silicon-heavy` group these jobs named was accepted and
+        # ordered nothing: in six runs of 2026-12-13/14 `apple` and the arm64
+        # package row received their tasks in the same second. A guard that
+        # does not hold is not restored; the non-standard `queue` key was
+        # rejected by workflow schema validation and stays out too.
+        for name in ("package_smoke", "apple", "android_device"):
+            with self.subTest(job=name):
+                self.assertNotRegex(jobs[name], r"(?m)^    concurrency:")
+                self.assertNotIn("concurrency_group", jobs[name])
+                self.assertNotIn("queue:", jobs[name])
 
     def test_ci_caches_are_keyed_to_what_they_cache(self):
         workflow = read(".forgejo/workflows/ci.yml")
@@ -4304,6 +4568,8 @@ assert.equal(context.ACT_TIMER, null);
         apk_build = jobs["android_apks"]
         self.assertIn("run: make android-instrumentation-build", apk_build)
         self.assertIn("name: android-tv-instrumentation-apks", apk_build)
+        upload = workflow_step_blocks(apk_build)["Upload app and test APKs"]
+        self.assertRegex(upload, r"(?m)^          retention-days: 2$")
         self.assertIn("name: android-tv-instrumentation-apks", android_device)
         self.assertIn('ANDROID_ADB_SERVER_PORT: "5138"', android_device)
         self.assertEqual(android_device.count("emulator-port: 5584"), 2)
@@ -4427,13 +4693,9 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("if: always()", store)
         self.assertIn("if: always()", topology)
         wal_run = workflow_step_blocks(wal)["Run exact Hiqlite and WAL recovery regressions"]
-        self.assertEqual(workflow_step_literal(wal_run, "run"), [
-            'if [ "$RETAIN_WAL_UNITS" = true ]; then',
-            "  python3 -m validation.qualification_unit_continuation --compile-units wal",
-            "else", "  make cluster-wal-check", "fi",
-        ])
+        self.assert_wal_run_uses_workspace_scratch(wal_run)
         self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', daemon)
-        self.assertIn("name: Verify the cluster fixture generator", daemon)
+        self.assertIn("name: Verify the cluster fixture media tools", daemon)
         self.assertIn("command -v ffmpeg", daemon)
         self.assertNotIn("spikes/hiqlite-m0/target", workflow)
         self.assertIn("name: cluster-topology-semantic", topology)
@@ -4570,11 +4832,11 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn("uses: ./.github/actions/cargo-cache-finalize", job)
         self.assertEqual(
             workflow_job_needs(voter),
-            ("scope", "preflight", "cluster_transport_recovery_contracts"),
+            ("scope", "structure", "cluster_transport_recovery_contracts"),
         )
         self.assertEqual(
             workflow_job_needs(learner),
-            ("scope", "preflight", "cluster_transport_recovery_contracts"),
+            ("scope", "structure", "cluster_transport_recovery_contracts"),
         )
         self.assertNotIn("cluster_transport_recovery_learner", voter)
         self.assertNotIn("cluster_transport_recovery_voter", learner)
@@ -4696,7 +4958,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertLess(preflight.index('Restore attributable main Python successes'),
                         preflight.index('Publish preflight attempt-start journal'))
         self.assertLess(preflight.index('Publish preflight attempt-start journal'),
-                        preflight.index('Audit corrective-history evidence'))
+                        preflight.index('Check validation catalog and static contracts'))
 
     def test_workflow_cancellation_preserves_qualification_and_python_receipts(self):
         workflow = read(".forgejo/workflows/ci.yml")
@@ -5013,7 +5275,7 @@ assert.equal(context.ACT_TIMER, null);
                 budget = {"ci": 30, "effort-ci": 30, "main-fast-lane": 30}[workflow]
                 self.assertIn(f"timeout-minutes: {budget}", preflight)
                 for command in (
-                    "make history-check",
+                    *(() if workflow == "main-fast-lane" else ("make history-check",)),
                     "make validation-lint",
                     "python3 -m validation.python_unit_receipts run"
                     if workflow == "effort-ci" else
@@ -5060,7 +5322,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("COVERAGE_TEST_RESULT: ${{ needs.rust_coverage_report.result }}", publish)
         scope_steps = workflow_step_blocks(jobs["scope"])
         self.assertIn(
-            'if [ "$mode" = official-image ] && [ "$MEASURE_COVERAGE" != true ]; then',
+            'if [ "$MEASURE_COVERAGE" != true ] && { [ "$mode" = official-image ] ||',
             scope_steps["Resolve the fail-safe execution rollout mode"],
         )
         publish_steps = workflow_step_blocks(publish)
@@ -5225,7 +5487,7 @@ assert.equal(context.ACT_TIMER, null);
                 elif path == ".forgejo/workflows/ci.yml" and name == "package_smoke":
                     expected = "    runs-on: ${{ fromJSON(matrix.runs_on) }}"
                 elif path == ".forgejo/workflows/ci.yml" and name == "publish_main":
-                    expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
+                    expected = "    runs-on: [ci-nonvoter-release-amd64]"
                 elif (
                     path == ".forgejo/workflows/ci.yml"
                     and name == "cluster_store_legacy"
@@ -5233,7 +5495,12 @@ assert.equal(context.ACT_TIMER, null);
                     expected = ci_store
                 elif (
                     path == ".forgejo/workflows/store-shards.yml"
-                    and name in {"shard", "lineage"}
+                    and name == "shard"
+                ):
+                    expected = "    runs-on: [ci-fleet-plurx-store-v1]"
+                elif (
+                    path == ".forgejo/workflows/store-shards.yml"
+                    and name in {"build", "lineage"}
                 ):
                     # Every shard selects the one label set, inline, exactly as
                     # the legacy lane and the weekly backstop do. Reading it
@@ -5309,7 +5576,7 @@ assert.equal(context.ACT_TIMER, null);
                     )
                     self.assertEqual(
                         {
-                            ("ci-nonvoter-heavy-amd64",),
+                            ("ci-nonvoter-release-amd64",),
                             ("self-hosted", "Linux", "ARM64", "lab", "release-arm64"),
                         },
                         set(self_hosted_label_sets(block)),
@@ -5409,6 +5676,17 @@ assert.equal(context.ACT_TIMER, null);
             self.assertNotIn(label, labels_in_use)
             labels_in_use.add(label)
             ephemeral[key] = profile
+        # A scaler pool's labels are carried by no rostered runner: ci-fleet's AWS overflow
+        # scaler launches a VM for each job that asks. Only the job the pool names may ask, and
+        # that job must keep a rostered route for when the scaler is not to be used.
+        scaler = {}
+        for pool in runner_fleet_module.scaler_pools(runner_fleet()):
+            labels = tuple(pool["labels"])
+            self.assertNotIn(labels, scaler)
+            self.assertFalse([runner for runner, carried in runners if set(labels) & carried])
+            scaler[labels] = (pool["workflow"], pool["job"])
+        self.assertEqual(set(scaler), set(runner_fleet_module.SCALER_LABEL_SETS))
+        seen_scaler = set()
 
         workflow_paths = sorted(
             path.relative_to(ROOT).as_posix()
@@ -5427,12 +5705,25 @@ assert.equal(context.ACT_TIMER, null);
                 profile = ephemeral.get((path, name))
                 if profile:
                     seen_ephemeral.add((path, name))
+                    main_only = "github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main'"
                     declaration = f"[{profile['label']}]"
                     self.assertEqual(re.findall(r"(?m)^ +runs-on: (.+)$", block),
                                      [declaration])
                     ephemeral_declarations.append(declaration)
-                    main_only = "github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main'"
-                    if profile.get("trust") == "same_repository":
+                    # A reusable workflow trusted as this repository's own branches runs
+                    # for pull requests through its callers; it needs no switch or pin.
+                    pull_request_job = (profile.get("trust") == "same_repository"
+                                        and re.search(r"(?m)^  workflow_call:", workflow) is not None)
+                    if pull_request_job:
+                        self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
+                        # Its runs come from pull requests and their callers, never from
+                        # a target-branch trigger that would run a fork's code as ours.
+                        callers = [other for other in all_workflow_paths()
+                                   if re.search(r"(?m)^ +uses: \./" + re.escape(path) + r"\s*$", other.read_text())]
+                        self.assertTrue(callers, f"{path} has no caller")
+                        for text in [workflow, *(other.read_text() for other in callers)]:
+                            self.assertNotRegex(text, r"(?m)^  pull_request_target:")
+                    elif profile.get("trust") == "same_repository":
                         # Trusted as this repository's own branches are: a dispatch on
                         # main that takes inputs, with no content pin or switch.
                         self.assertFalse({"commit_variable", "switch_variable"} & set(profile))
@@ -5456,9 +5747,19 @@ assert.equal(context.ACT_TIMER, null);
                                  else f"vars.{profile['switch_variable']} == '{profile['switch_value']}'")
                         expected = f"{main_only} && {route}"
                         self.assertEqual(re.findall(r"(?m)^    if: (.+)$", block), [f"${{{{ {expected} }}}}"])
-                for labels in self_hosted_label_sets(block):
+                routes = self_hosted_label_sets(block)
+                for labels in routes:
                     parsed.append(labels)
                     selections += 1
+                    if labels in scaler:
+                        # Not a subtest: a borrowed scaler label must stop the whole check.
+                        self.assertEqual(scaler[labels], (path, name),
+                                         f"{path}:{name} selects {list(labels)}, which only a "
+                                         "scaler-launched VM carries and another job owns")
+                        self.assertTrue([other for other in routes if other not in scaler],
+                                        f"{path}:{name} has no rostered route beside the scaler's")
+                        seen_scaler.add(labels)
+                        continue
                     with self.subTest(path=path, job=name, labels=labels):
                         self.assertTrue(
                             [
@@ -5497,6 +5798,29 @@ assert.equal(context.ACT_TIMER, null);
         # loop above passing vacuously.
         self.assertGreater(selections, 20)
         self.assertEqual(seen_ephemeral, set(ephemeral))
+        self.assertEqual(seen_scaler, set(scaler))
+
+    def test_a_scaler_pool_label_serves_only_the_job_its_pool_names(self):
+        pool = runner_fleet_module.scaler_pools(runner_fleet())[0]
+        original_read = read
+
+        def add_job(path):
+            workflow = original_read(path)
+            if path == pool["workflow"]:
+                sibling = f'\n  borrower:\n    runs-on: [{pool["labels"][0]}]\n'
+                workflow = workflow.replace("\njobs:\n", "\njobs:" + sibling, 1)
+            return workflow
+
+        with mock.patch(f"{__name__}.read", side_effect=add_job):
+            with self.assertRaisesRegex(AssertionError, "another job owns"):
+                self.test_every_self_hosted_runs_on_is_satisfiable_by_a_rostered_runner()
+        for broken in ({**pool, "labels": ["ci-nonvoter-compile-amd64"]}, {**pool, "labels": []},
+                       {**pool, "job": ""}, {key: pool[key] for key in pool if key != "workflow"},
+                       {**pool, "max_vms": 2}):
+            with self.subTest(pool=broken), self.assertRaises(ValueError):
+                runner_fleet_module.scaler_pools({"scaler_pools": [broken]})
+        with self.assertRaises(ValueError):
+            runner_fleet_module.scaler_pools({"scaler_pools": [pool, pool]})
 
     def test_an_ephemeral_selector_cannot_be_reused_by_a_quoted_job(self):
         profile = next(profile for profile in runner_fleet()["ephemeral_jobs"]
@@ -5533,7 +5857,14 @@ assert.equal(context.ACT_TIMER, null);
                 # `gha-<host>-<role>-<NN>`. The host is in the name, so a
                 # runner cannot be filed under the wrong machine and quietly
                 # buy a second slot for its host.
-                self.assertEqual(runner["name"].split("-")[1], runner["host"])
+                # One legacy registration kept its name after moving to a
+                # voter. Pin both its physical host and its limited labels.
+                if runner["name"] == "gha-lab3-effort-compile-01":
+                    self.assertEqual(runner["host"], "media1")
+                    self.assertEqual(runner["labels"], ["lab", "baremetal", "ubuntu-26.04"])
+                else:
+                    self.assertEqual(runner["name"].split("-")[1], runner["host"])
+                self.assertNotEqual(runner["host"], "lab3")
                 self.assertIn(runner["os"], {"Linux", "macOS"})
                 self.assertIn(runner["arch"], {"X64", "ARM64"})
                 for implicit in ("self-hosted", runner["os"], runner["arch"]):
@@ -5561,17 +5892,14 @@ assert.equal(context.ACT_TIMER, null);
                     f"{label} is assigned to a production plurx voter",
                 )
 
-        # The Store fan-out is only as parallel as the fleet. One host holds at
-        # most one slot, so a surplus shard cannot be given a runner of its
-        # own: it serialises behind a busy one and buys a more complicated
-        # failure and no wall time. This is the check that caught a three-shard
-        # matrix on 2026-09-02 after `gha-lab2-android-01` lost `ci-store` for
-        # failing the lane on an unwritable Cargo home.
-        self.assertGreaterEqual(
-            len([r for r in runners if "ci-nonvoter-store" in r["labels"]]),
-            store_shard_count(),
-            "the Store shard count exceeds the number of ci-nonvoter-store slots",
-        )
+        # Store shards run replicated hiqlite clusters, so no persistent runner may take
+        # one: they ask only for CI Fleet's ephemeral label, whose policy lists non-voter
+        # slots whose budgets keep co-located shards from oversubscribing a host.
+        store_shard_job = workflow_job_blocks(".forgejo/workflows/store-shards.yml")["shard"]
+        self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", store_shard_job)
+        self.assertFalse([r["name"] for r in runners if "ci-fleet-plurx-store-v1" in r["labels"]])
+        self.assertIn("ci-fleet-plurx-store-v1",
+                      {profile["label"] for profile in fleet.get("ephemeral_jobs", [])})
 
     def test_root_job_containers_restore_persistent_workspace_ownership(self):
         # A CI Fleet job's VM is fresh, but its Cargo cache disk is not.
@@ -5621,8 +5949,14 @@ assert.equal(context.ACT_TIMER, null);
             image,
             "^" + re.escape(FLEET_REGISTRY_EXPR) + r"/noirr/plurx-ci@sha256:[0-9a-f]{64}$",
         )
+        # The shards run in CI Fleet VMs sized to them; every general job
+        # keeps the general-job cap in the same image.
         self.assertEqual(
-            "--memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096", expected.group(2)
+            "--memory 7168m --memory-swap 7168m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096",
+            expected.group(2),
+        )
+        general_container = expected.group(0).replace(
+            expected.group(2), "--memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096"
         )
         # The only general-lane jobs outside the image, each with the reason
         # it is outside. A job leaves this table by entering the image;
@@ -5656,7 +5990,8 @@ assert.equal(context.ACT_TIMER, null);
             if re.fullmatch(r"\[[^\]]+\]", value):
                 return [tuple(part.strip().strip("\"'") for part in value[1:-1].split(","))]
             if (value == "${{ fromJSON(matrix.runs_on) }}"
-                    or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)):
+                    or runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch("    runs-on: " + value)
+                    or runner_fleet_module.ARCHIVE_RUNS_ON.fullmatch("    runs-on: " + value)):
                 found = runner_fleet_module.workflow_label_sets(block)
             elif value == "${{ matrix.runner }}":
                 found = [(name,) for name in re.findall(r"(?m)^ +runner: (\S+)$", block)]
@@ -5691,7 +6026,7 @@ assert.equal(context.ACT_TIMER, null);
                         seen.add((relative, name))
                         self.assertNotIn(image, header, "this job entered the image; drop its row")
                         continue
-                    self.assertIn(expected.group(0), header)
+                    self.assertIn(general_container, header)
                     self.assertEqual(1, len(re.findall(r"(?m)^    container:", block)))
                     # The image is the environment: nothing a job needs is
                     # downloaded into it per run.
@@ -5714,8 +6049,10 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(1, len(digests), "the workflows pin more than one plurx-ci digest")
         for job in ("paperwork", "scope", "preflight", "web_compile", "promotion_gate"):
             self.assertIn((".forgejo/workflows/main-fast-lane.yml", job), inside)
-        for job in ("select", "shard", "verdict", "gate"):
+        # The shard job, in its CI Fleet VM, is the source of `image` above.
+        for job in ("select", "verdict", "gate"):
             self.assertIn((".forgejo/workflows/rust-units.yml", job), inside)
+        self.assertNotIn((".forgejo/workflows/rust-units.yml", "shard"), inside)
 
         # The image has one definition and one publication path: the `ci`
         # stage, built and pushed by ci-image.yml, which then runs both
@@ -5800,7 +6137,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("        shell: bash\n", publish)
         probe = image_jobs["probe"]
         self.assertIn("      image: ${{ needs.publish.outputs.image }}\n", probe)
-        self.assertIn("      options: " + expected.group(2) + "\n", probe)
+        self.assertIn("      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096\n", probe)
         self.assertIn("    defaults:\n      run:\n        shell: bash\n", probe)
         self.assertIn("          fetch-depth: 0\n", probe)
         self.assertIn("python3 scripts/provision-hiqlite-upstream", probe)
@@ -6173,6 +6510,10 @@ assert.equal(context.ACT_TIMER, null);
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         checked = set()
         for name, block in jobs.items():
+            # Only job containers execute native dependency actions. The coverage
+            # host passes the same image to scripts/unit-coverage instead.
+            if not re.search(r"(?m)^    container:", block):
+                continue
             if "/noirr/plurx-ci@sha256:" not in block:
                 continue
             # The image is also the environment of the general lane's policy,
@@ -6330,6 +6671,9 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("--publish 127.0.0.1:0:32400", drill)
         self.assertIn("--user 0:0", drill)
         self.assertIn("plurxd cluster backup", drill)
+        self.assertIn("plurx-native-backup-*)", drill)
+        self.assertIn('test "$backup_backend" = sqlite', drill)
+        self.assertIn('test "$backup_instance" = "$instance_source"', drill)
         self.assertIn("--token-file /tmp/restore-smoke.token", drill)
         self.assertIn("umask 077", drill)
         self.assertNotIn("--token ", drill)
@@ -6399,8 +6743,8 @@ assert.equal(context.ACT_TIMER, null);
                     if "--token-file" not in args or delivered != TOKENS["admin"]:
                         sys.exit(2)
                     print('{{"status": "ok", "path": '
-                          '"/var/lib/plurx/backups/plurx-backup-20260926T000000Z-stub",'
-                          ' "manifest": {{"cluster_id": "stub"}}}}')
+                          '"/var/lib/plurx/backups/plurx-native-backup-20260926T000000Z-stub",'
+                          ' "manifest": {{"storage_backend": "sqlite", "instance_id": "stub-instance"}}}}')
                 elif verb == "run" and "--data-dir" in args:
                     marker = state / "restored"
                     if marker.exists():

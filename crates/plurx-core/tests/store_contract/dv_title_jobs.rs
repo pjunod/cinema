@@ -258,6 +258,95 @@ async fn title_publication_is_atomic_idempotent_and_never_self_enqueues() {
     })
     .await;
 }
+#[tokio::test]
+async fn maintenance_title_scan_waits_for_a_pending_index_pass_of_the_same_file() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let indexed = seed(&store, "title-waits-for-index").await;
+        let other = seed(&store, "title-without-index").await;
+        let pending = |store: Arc<dyn Store>, scanner: String| async move {
+            store
+                .dv_title_demands(&scanner, 0, 1_000)
+                .await
+                .expect("demands")
+                .into_iter()
+                .map(|demand| demand.file_id)
+                .collect::<Vec<_>>()
+        };
+        let before = pending(Arc::clone(&store), scanner.clone()).await;
+        assert!(
+            before.contains(&indexed.id) && before.contains(&other.id),
+            "{backend}"
+        );
+        store
+            .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+                request_id: "title-ride-index".into(),
+                file_id: indexed.id,
+                source_size: indexed.size,
+                source_mtime: indexed.mtime,
+                component: "fragment_index".into(),
+                pipeline_version: "b".repeat(64),
+                video_identity: String::new(),
+                requested_generation: "title-ride".into(),
+                priority: "normal".into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: "title-node".into(),
+                not_before_ms: 1_000,
+                created_at_ms: 1_000,
+            })
+            .await
+            .expect("enqueue index pass");
+        let during = pending(Arc::clone(&store), scanner.clone()).await;
+        assert!(
+            !during.contains(&indexed.id),
+            "{backend}: the index pass's ride reads this title; a maintenance scan must wait"
+        );
+        assert!(
+            during.contains(&other.id),
+            "{backend}: other titles are unaffected"
+        );
+        let stale = store
+            .dv_title_demands(&scanner, 0, 1_000 + 86_400_001)
+            .await
+            .expect("demands a day later")
+            .into_iter()
+            .map(|demand| demand.file_id)
+            .collect::<Vec<_>>();
+        assert!(
+            stale.contains(&indexed.id),
+            "{backend}: a pass queued for a day no longer holds the scan back"
+        );
+        let backed_off = seed(&store, "title-index-in-backoff").await;
+        store
+            .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+                request_id: "title-ride-index-backoff".into(),
+                file_id: backed_off.id,
+                source_size: backed_off.size,
+                source_mtime: backed_off.mtime,
+                component: "fragment_index".into(),
+                pipeline_version: "b".repeat(64),
+                video_identity: String::new(),
+                requested_generation: "title-ride".into(),
+                priority: "normal".into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: "title-node".into(),
+                not_before_ms: 600_000,
+                created_at_ms: 1_000,
+            })
+            .await
+            .expect("enqueue backed-off pass");
+        assert!(
+            pending(Arc::clone(&store), scanner.clone())
+                .await
+                .contains(&backed_off.id),
+            "{backend}: a pass in retry backoff does not read now; the scan may"
+        );
+    })
+    .await;
+}
+
 async fn demand_for(store: &Arc<dyn Store>, file: i64, scanner: &str) -> i64 {
     demand(store, file, scanner).await.probe_revision
 }
@@ -1102,6 +1191,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_goes_stale_with_its_identi
             measured_at_ms: 2_000,
             windows: Vec::new(),
             derived_from: None,
+            refused: None,
         };
         let value = serde_json::to_value(&verdict).expect("verdict");
         // Another source generation never receives this verdict.
@@ -2055,7 +2145,9 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
             request: recipe.clone(),
             measure_if_missing: false,
             now_ms,
-            deadline_ms: now_ms + 120_000,
+            purpose: FelHeadPurpose::Viewer {
+                deadline_ms: now_ms + 120_000,
+            },
         };
         assert!(
             !store
@@ -2241,120 +2333,389 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
     .await;
 }
 
-/// A pre-v4 verdict row (no encoder class) is listed only under its exact
-/// v3 backend identity and only for the title's current source; carrying it
-/// over stores a v4 row that answers the same request and retires exactly the
-/// row it came from, so the next listing is empty while another node's
-/// pre-v4 row stays for that node to carry over.
+/// The stale-verdict sweep's reopen is this node's maintenance work: a
+/// `fel_requalification` waiter with no deadline. On 2026-12-10 every
+/// 30-minute sweep reopen on one live node lapsed unclaimed behind the
+/// per-root reader cap. It now waits for a reader as long as it takes, and
+/// only its target claims it. It is paused like any maintenance, a viewer
+/// may join it, and it ends when its target leaves the cluster or can no
+/// longer measure, or when the scanner changes.
 #[tokio::test]
-async fn an_exact_pre_v4_fel_verdict_is_carried_over_once() {
+async fn stale_sweep_reopen_waits_for_its_node_without_lapsing() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let file = seed_playback(&store, "title-fel-durable").await;
+        let (settled, ordinary) = active(&store, file.id, &scanner, 1_000).await;
+        let recipe = playback_recipe(&settled);
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&settled, &ordinary, &scanner, 1_001))
+                .await
+                .expect("settle original title scan"),
+            JobPublishOutcome::Published { .. }
+        ));
+        let request = |node: &str, now_ms: i64, purpose: FelHeadPurpose| FelHeadRequest {
+            file_id: file.id,
+            node: node.into(),
+            scanner_digest: scanner.clone(),
+            request: recipe.clone(),
+            measure_if_missing: true,
+            now_ms,
+            purpose,
+        };
+        let try_claim = |id: String, node: &'static str, now_ms: i64| {
+            let store = store.clone();
+            async move {
+                let job = store.background_job(&id).await.expect("job").expect("job");
+                let outcome = store
+                    .claim_job(ClaimJob {
+                        job_id: id,
+                        expected_revision: job.revision,
+                        node_id: node.into(),
+                        boot_id: uuid::Uuid::new_v4().to_string(),
+                        claim_id: uuid::Uuid::new_v4().to_string(),
+                        kind: JobKind::DvTitleScan,
+                        payload_version: 1,
+                        now_ms,
+                        dispatched_at_ms: now_ms,
+                    })
+                    .await
+                    .expect("authoritative claim");
+                matches!(outcome, ClaimOutcome::Claimed { .. })
+            }
+        };
+        let open_job = |now_ms: i64| {
+            let store = store.clone();
+            let scanner = scanner.clone();
+            async move {
+                store
+                    .dv_title_demand_for_file(&scanner, 1, file.id, now_ms)
+                    .await
+                    .expect("read the title")
+                    .filter(|demand| demand.active_job_id.is_some())
+            }
+        };
+        let sweep = request("title-node", 1_002, FelHeadPurpose::Requalification);
+        assert!(
+            store
+                .request_dv_fel_head(sweep.clone())
+                .await
+                .expect("sweep reopen"),
+            "{backend}"
+        );
+        assert!(!store
+            .request_dv_fel_head(sweep)
+            .await
+            .expect("deduplicated sweep reopen"));
+
+        // Well past any viewer deadline, and after queue upkeep has run.
+        let later = 1_002 + 6 * 60 * 60 * 1000;
+        store.maintain_jobs(later).await.expect("queue upkeep");
+        let open = open_job(later).await.expect("the reopen has not lapsed");
+        assert_eq!(
+            open.fel_head_target.as_deref(),
+            Some("title-node"),
+            "{backend}"
+        );
+        assert_eq!(
+            open.fel_head_recipe.as_deref(),
+            Some(recipe.identity.as_str())
+        );
+        let id = open.active_job_id.clone().expect("queued sweep job");
+
+        // Maintenance, not a viewer: a pause holds it, and only its target
+        // may take it.
+        store
+            .put_setting("jobs.paused.all", "true")
+            .await
+            .expect("pause background work");
+        assert!(
+            !try_claim(id.clone(), "title-node", later).await,
+            "{backend}: a paused sweep reopen was claimed"
+        );
+        store
+            .put_setting("jobs.paused.all", "false")
+            .await
+            .expect("resume background work");
+        assert!(
+            !try_claim(id.clone(), "other-node", later).await,
+            "{backend}"
+        );
+
+        // A viewer joins the queued reopen and is served first; when the
+        // viewer lapses the reopen is this node's again.
+        assert!(
+            store
+                .request_dv_fel_head(request(
+                    "viewer-node",
+                    later,
+                    FelHeadPurpose::Viewer {
+                        deadline_ms: later + 60_000
+                    },
+                ))
+                .await
+                .expect("viewer joins the sweep reopen"),
+            "{backend}"
+        );
+        let joined = open_job(later).await.expect("joined title");
+        assert_eq!(joined.fel_head_target.as_deref(), Some("viewer-node"));
+        assert_eq!(joined.active_job_id.as_deref(), Some(id.as_str()));
+        assert!(
+            !try_claim(id.clone(), "title-node", later).await,
+            "{backend}: the sweep's node took a job a viewer is waiting on"
+        );
+        store
+            .maintain_jobs(later + 60_001)
+            .await
+            .expect("viewer lapses");
+        let resumed = open_job(later + 60_002).await.expect("still open");
+        assert_eq!(resumed.fel_head_target.as_deref(), Some("title-node"));
+        assert_eq!(
+            store
+                .background_job(&id)
+                .await
+                .expect("job")
+                .expect("job")
+                .state,
+            JobState::Queued,
+            "{backend}"
+        );
+
+        // The target leaves the cluster: upkeep ends its reopen and the
+        // title settles again.
+        let gone = later + 120_000;
+        assert!(try_claim(id.clone(), "title-node", gone).await, "{backend}");
+        store
+            .put_setting("internal.cluster_job_owner_removed.title-node", "1")
+            .await
+            .expect("remove the target node");
+        store.maintain_jobs(gone + 1).await.expect("queue upkeep");
+        assert!(
+            matches!(
+                store
+                    .background_job(&id)
+                    .await
+                    .expect("job")
+                    .expect("job")
+                    .state,
+                JobState::Cancelling | JobState::Cancelled
+            ),
+            "{backend}"
+        );
+
+        // A node that can no longer measure ends its own reopen.
+        let mut retire_at = gone + 24 * 60 * 60 * 1000;
+        store.maintain_jobs(retire_at).await.expect("settle");
+        assert!(
+            store
+                .request_dv_fel_head(request(
+                    "node-b",
+                    retire_at,
+                    FelHeadPurpose::Requalification
+                ))
+                .await
+                .expect("node-b reopen"),
+            "{backend}"
+        );
+        let node_b_job = open_job(retire_at)
+            .await
+            .expect("node-b reopen")
+            .active_job_id
+            .expect("node-b job");
+        retire_at += 1;
+        assert_eq!(
+            store
+                .retire_dv_fel_requalification("node-b", retire_at, 16)
+                .await
+                .expect("retire node-b"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .background_job(&node_b_job)
+                .await
+                .expect("job")
+                .expect("job")
+                .state,
+            JobState::Cancelled,
+            "{backend}"
+        );
+
+        // A queued sweep reopen never holds back a scanner change.
+        retire_at += 1;
+        assert!(store
+            .request_dv_fel_head(request(
+                "node-c",
+                retire_at,
+                FelHeadPurpose::Requalification
+            ))
+            .await
+            .expect("node-c reopen"));
+        let node_c = open_job(retire_at).await.expect("node-c reopen");
+        assert!(
+            store
+                .bind_dv_title_demand(node_c.probe_revision, &"b".repeat(64), 2, retire_at + 1)
+                .await
+                .expect("bind a new scanner")
+                .is_some(),
+            "{backend}: a sweep reopen held the scanner back"
+        );
+        assert_eq!(
+            store
+                .background_job(node_c.active_job_id.as_deref().expect("node-c job"))
+                .await
+                .expect("job")
+                .expect("job")
+                .state,
+            JobState::Cancelled,
+            "{backend}: the old scanner's reopen survived the change"
+        );
+    })
+    .await;
+}
+
+/// An older binary's claim gate reads a requalification-only job as
+/// unrestricted and would measure its own recipe in the target's place. The
+/// sweep therefore asks only once every node still in the cluster proves,
+/// in its current heartbeat, that it honours the target.
+#[tokio::test]
+async fn stale_sweep_asks_only_once_every_node_honours_its_target() {
+    let directory = tempfile::tempdir().expect("contract directory");
+    let path = directory.path().join("plurx.db");
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open(&path).expect("store"));
+    let scanner = "a".repeat(64);
+    let file = seed_playback(&store, "title-fel-rollout").await;
+    let (settled, ordinary) = active(&store, file.id, &scanner, 1_000).await;
+    let recipe = playback_recipe(&settled);
+    assert!(matches!(
+        store
+            .publish_dv_title_job(publication(&settled, &ordinary, &scanner, 1_001))
+            .await
+            .expect("settle original title scan"),
+        JobPublishOutcome::Published { .. }
+    ));
+    let request = |now_ms: i64, purpose: FelHeadPurpose| FelHeadRequest {
+        file_id: file.id,
+        node: "title-node".into(),
+        scanner_digest: scanner.clone(),
+        request: recipe.clone(),
+        measure_if_missing: true,
+        now_ms,
+        purpose,
+    };
+    let raw = rusqlite::Connection::open(&path).expect("raw handle");
+    raw.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    raw.execute_batch(
+        "CREATE TABLE cluster_nodes(node_id TEXT PRIMARY KEY,last_seen_at INTEGER,removed_at INTEGER);
+         CREATE TABLE cluster_node_capabilities(node_id TEXT,capability TEXT,last_seen_at INTEGER,
+           PRIMARY KEY(node_id,capability));
+         INSERT INTO cluster_nodes VALUES('title-node',50,NULL),('old-node',60,NULL),('gone-node',10,20);",
+    )
+    .expect("a cluster roster");
+    let prove = |node: &str, seen: i64| {
+        raw.execute(
+            "INSERT OR REPLACE INTO cluster_node_capabilities VALUES(?1,?2,?3)",
+            rusqlite::params![node, FEL_REQUALIFICATION_CAPABILITY, seen],
+        )
+        .expect("heartbeat proof");
+    };
+    prove("title-node", 50);
+    // old-node's proof is from an earlier heartbeat, not its current binary.
+    prove("old-node", 59);
+    assert!(!store
+        .request_dv_fel_head(request(1_002, FelHeadPurpose::Requalification))
+        .await
+        .expect("refused while a node runs an older binary"));
+    // A removed node is not asked. The refusal opened nothing, so the title
+    // is still settled and can be reopened.
+    prove("old-node", 60);
+    assert!(store
+        .request_dv_fel_head(request(1_003, FelHeadPurpose::Requalification))
+        .await
+        .expect("admitted once every node proves it"));
+    drop(directory);
+}
+
+/// Retiring pre-v4 FEL state removes, a bounded page of titles at a time,
+/// every verdict row with no encoder class and the v1 verdict, and keeps v4
+/// rows answering their requests. A title that held a verdict keeps an
+/// (emptied) variants object, its once-qualified mark. Repeating it is a
+/// no-op.
+#[tokio::test]
+async fn pre_v4_fel_verdicts_are_retired_in_bounded_pages() {
     use plurx_core::transcode::dv_fel_qualification as q;
     for_each_backend(|store, backend| async move {
         let scanner = "a".repeat(64);
         let file = seed_playback(&store, "title-fel-legacy").await;
         let demand = demand(&store, file.id, &scanner).await;
-        let legacy_backend = "c".repeat(64);
-        let mut request = playback_recipe(&demand);
-        request = q::FelRecipeRequest::new(
-            legacy_backend.clone(),
+        let request = playback_recipe(&demand);
+        let pre_v4_request = q::FelRecipeRequest::new(
+            "c".repeat(64),
             request.source_size,
             request.source_mtime,
             request.envelope,
             request.output,
         );
-        let legacy = q::FelRecipeVerdict {
+        let pre_v4 = q::FelRecipeVerdict {
+            verdict: q::FelVerdict::unmeasurable(
+                pre_v4_request.identity.clone(),
+                file.size,
+                file.mtime,
+                900,
+            ),
+            request: pre_v4_request,
+            encoder: None,
+        };
+        let current = q::FelRecipeVerdict {
             verdict: q::FelVerdict::unmeasurable(
                 request.identity.clone(),
                 file.size,
                 file.mtime,
                 1_000,
             ),
-            request,
-            encoder: None,
+            request: request.clone(),
+            encoder: Some(encoder_class()),
         };
+        for row in [&pre_v4, &current] {
+            assert!(store
+                .put_dv_fel_verdict(
+                    file.id,
+                    file.size,
+                    file.mtime,
+                    &serde_json::to_value(row).expect("row")
+                )
+                .await
+                .expect("store row"));
+        }
+        // A second title holds only a v1 verdict.
+        let v1_file = seed_playback(&store, "title-fel-v1").await;
+        let v1 = q::FelVerdict::unmeasurable("d".repeat(64), v1_file.size, v1_file.mtime, 800);
         assert!(store
             .put_dv_fel_verdict(
-                file.id,
-                file.size,
-                file.mtime,
-                &serde_json::to_value(&legacy).expect("legacy")
+                v1_file.id,
+                v1_file.size,
+                v1_file.mtime,
+                &serde_json::to_value(&v1).expect("v1")
             )
             .await
-            .expect("pre-v4 row"));
-        // Another node's pre-v4 row, under its own v3 identity.
-        let other_backend = "e".repeat(64);
-        let other_request = q::FelRecipeRequest::new(
-            other_backend.clone(),
-            legacy.request.source_size,
-            legacy.request.source_mtime,
-            legacy.request.envelope,
-            legacy.request.output,
-        );
-        let other = q::FelRecipeVerdict {
-            verdict: q::FelVerdict::unmeasurable(
-                other_request.identity.clone(),
-                file.size,
-                file.mtime,
-                900,
-            ),
-            request: other_request,
-            encoder: None,
-        };
-        assert!(store
-            .put_dv_fel_verdict(
-                file.id,
-                file.size,
-                file.mtime,
-                &serde_json::to_value(&other).expect("other legacy")
-            )
-            .await
-            .expect("other node's pre-v4 row"));
+            .expect("store v1"));
+        assert!(store.retire_obsolete_dv_fel(0).await.is_err(), "{backend}");
         assert_eq!(
-            store
-                .dv_fel_legacy_verdicts(&legacy_backend, 8)
-                .await
-                .expect("legacy"),
-            vec![(file.id, legacy.clone())],
+            store.retire_obsolete_dv_fel(1).await.expect("page"),
+            1,
             "{backend}"
         );
-        assert!(
-            store
-                .dv_fel_legacy_verdicts(&"d".repeat(64), 8)
-                .await
-                .expect("another configuration")
-                .is_empty(),
-            "{backend}"
-        );
-        assert!(store
-            .dv_fel_legacy_verdicts(&legacy_backend, 0)
-            .await
-            .is_err());
-        let carried =
-            q::carried_from_v3(&legacy, "b".repeat(64), encoder_class()).expect("exact pre-v4 row");
-        assert!(store
-            .put_dv_fel_verdict(
-                file.id,
-                file.size,
-                file.mtime,
-                &serde_json::to_value(&carried).expect("carried")
-            )
-            .await
-            .expect("carry over"));
-        assert!(
-            store
-                .dv_fel_legacy_verdicts(&legacy_backend, 8)
-                .await
-                .expect("retired")
-                .is_empty(),
-            "{backend}"
-        );
-        // Only the carried row is retired: the other node can still carry its own.
         assert_eq!(
-            store
-                .dv_fel_legacy_verdicts(&other_backend, 8)
-                .await
-                .expect("kept"),
-            vec![(file.id, other.clone())],
+            store.retire_obsolete_dv_fel(8).await.expect("page"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store.retire_obsolete_dv_fel(8).await.expect("drained"),
+            0,
             "{backend}"
         );
         let stored = store
@@ -2362,9 +2723,30 @@ async fn an_exact_pre_v4_fel_verdict_is_carried_over_once() {
             .await
             .expect("probe")
             .expect("probe");
+        let document: serde_json::Value = serde_json::from_str(&stored).expect("json");
+        let variants = document["plurx_dv_fel_variants_v3"]
+            .as_object()
+            .expect("variants");
         assert_eq!(
-            q::verdict_for(Some(&stored), &carried.request),
-            q::VerdictState::Current(carried.verdict.clone()),
+            variants.keys().collect::<Vec<_>>(),
+            vec![&current.request.identity],
+            "{backend}"
+        );
+        assert_eq!(
+            q::verdict_for(Some(&stored), &current.request),
+            q::VerdictState::Current(current.verdict.clone()),
+            "{backend}"
+        );
+        let stored = store
+            .get_file_probe_json(v1_file.id)
+            .await
+            .expect("probe")
+            .expect("probe");
+        let document: serde_json::Value = serde_json::from_str(&stored).expect("json");
+        assert!(document.get(q::PROBE_KEY).is_none(), "{backend}");
+        assert_eq!(
+            document["plurx_dv_fel_variants_v3"],
+            serde_json::json!({}),
             "{backend}"
         );
     })

@@ -154,7 +154,7 @@ ANDROID_JVM_PATHS = (
 # the `web.experience` point's compiled surface, minus prose.
 WEB_LAYOUT_PATHS = (
     "brand/tokens.css",
-    "crates/plurxd/src/http/web.rs",
+    "crates/plurxd-http/src/http/web.rs",
     "crates/plurxd/src/web/**",
     "scripts/contrast-*",
     "scripts/control-reporter-browser-check",
@@ -240,6 +240,7 @@ RELEASE_BUILD_PATHS = (
     "**/build.rs",
     # build.rs includes these with #[path]; `**/build.rs` alone misses them.
     "crates/plurxd/build_support/**",
+    "crates/plurxd-version/build_support/**",
     "Dockerfile",
     "Dockerfile.media-runtime",
     "scripts/media-runtime",
@@ -253,6 +254,10 @@ RELEASE_BUILD_PATHS = (
     "vendor/bitvec_helpers/**",
     "crates/plurx-core/tests/fixtures/dv-synthetic/**",
     "rust-toolchain.toml",
+    # package-smoke resolves its toolchain build context with this script
+    # and refuses an image the script says was built from another recipe.
+    "scripts/rust-toolchain-image",
+    ".forgejo/workflows/rust-toolchain-image.yml",
     # Copied into the runtime-assets stage that package-smoke builds.
     "scripts/build-static-ffprobe",
     "scripts/ci-buildkit-prune",

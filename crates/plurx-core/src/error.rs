@@ -48,6 +48,22 @@ pub enum StoreError {
     },
 }
 
+#[cfg(not(feature = "hiqlite-store"))]
+impl StoreError {
+    /// The native SQLite store has no replicated consensus wait whose
+    /// expiration can leave a write committed behind the returned error.
+    pub fn is_commit_unknown(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(all(test, not(feature = "hiqlite-store")))]
+#[test]
+fn standalone_database_error_does_not_report_an_unknown_commit() {
+    let error = StoreError::Database("replicated store operation timed out".into());
+    assert!(!error.is_commit_unknown());
+}
+
 /// Reason an exact analysis enqueue could neither insert nor join a request.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum AnalysisAdmissionRefusal {
@@ -63,6 +79,10 @@ pub enum AnalysisAdmissionRefusal {
     StateChanged,
     #[error("no matching analysis generation is available to join")]
     GenerationConflict,
+    /// The analysis group, or all background work, is draining: queued work
+    /// continues and new requests are declined. A viewer's is never declined.
+    #[error("Analysis is draining: queued work continues, new requests are declined")]
+    Draining,
 }
 
 impl From<rusqlite::Error> for StoreError {

@@ -1321,7 +1321,7 @@ test("Developer holds three switches; everything else keeps its saves in its own
     "saveRollingRetention", "saveContentEncoding", "saveSdrMasterCodecs"])
     assert.equal(shippedDeclares(gone), false, `${gone} was removed: its feature is always on`);
   const unverified = panels.developerPanel({...settings, hevc_unverified_copy:true,
-    hevc_header_trace_available:false, vod_index_cluster_cache:false, vod_index_mins:0}, readiness);
+    hevc_header_trace_available:false, vod_index_mins:15}, readiness);
   assert.match(unverified, /TOG:hevc-unverified\|[^|]*\|[^|]*\|checked=true\|/);
   assert.match(unverified, /FOOT:saveHevcCopy/);
   assert.doesNotMatch(unverified, /Leaves Developer when/);
@@ -1362,7 +1362,7 @@ test("Developer holds three switches; everything else keeps its saves in its own
   // Neither the unseen schema report nor an unmet queue reading may remove
   // the switch or force a saved cluster/backfill choice off.
   const unmet = {items:[
-    {id:"subtitle_cluster_sources",requirements:[{id:"analysis_queue",status:"unmet",evidence:"Queue is off."}]},
+    {id:"subtitle_cluster_sources",requirements:[{id:"reachable_peer",status:"unmet",evidence:"No peer answered."}]},
     {id:"subtitle_backfill",requirements:[{id:"backfill_lease",status:"unobservable",evidence:"No holder between passes."}]},
   ]};
   const optedInSettings = {...settings,subtitle_cluster_sources:true,subtitle_backfill:true};
@@ -1372,10 +1372,10 @@ test("Developer holds three switches; everything else keeps its saves in its own
   // The chip counts only what was reported, and the server's evidence is
   // shown verbatim beside the requirement it belongs to.
   assert.match(optedIn, /data-clchip="subcluster"[^>]*><span class="clchip warn">0 of 1 checks<\/span>/);
-  assert.match(optedIn, /<b>Analysis queue is enabled<\/b> <span>— Queue is off\.<\/span>/);
+  assert.match(optedIn, /<b>A media peer is reachable<\/b> <span>— No peer answered\.<\/span>/);
   assert.match(optedIn, /TOG:subbackfill\|[^|]*\|[^|]*\|checked=true/);
   assert.match(optedIn, /FOOT:saveSubtitleBackfill/);
-  assert.match(optedIn, /Queue is off\./);
+  assert.match(optedIn, /No peer answered\./);
   assert.match(optedIn, /No holder between passes\./);
   for (const id of ["backfill_lease","backfill_enqueued","backfill_remaining","backfill_bytes"])
     assert.match(optedIn,new RegExp(`data-devstat="subtitle_backfill:${id}"`));
@@ -1386,7 +1386,7 @@ test("Developer holds three switches; everything else keeps its saves in its own
   // Libraries beside the roots it names.
   assert.doesNotMatch(html, /Durable cluster work|Shared storage budgets|storageDomains/);
   assert.match(shippedSource("librariesPanel"), /\$\{storageDomainsCard\(\)\}/, "Libraries owns the storage-domain editor");
-  assert.match(shippedSource("analysisSettingsPanel"), /togRow\("an-enabled"/, "Analysis keeps the analysis-worker switch");
+  assert.doesNotMatch(shippedSource("analysisSettingsPanel"), /togRow\("an-enabled"/, "Activity's pause is the only analysis control");
   assert.match(shippedSource("maintenanceBody"), /"cache_produce_mins"/, "Maintenance keeps the pre-transcoding cadence");
   for (const id of ["pcpv1", "dvlr", "dvrenabled", "lcenabled", "lcsubjectenabled", "ca-enabled", "dvwin", "durable-analysis", "durable-pretranscode"])
     assert.ok(!html.includes(`TOG:${id}|`), `Developer no longer owns ${id}`);
@@ -1484,7 +1484,7 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
   const document={getElementById:id=>nodes.get(id)};
   const api=async (_path,request)=>{writes.push(request.body);return request.body;};
   const save=new Function("document","api",
-    `const DEVELOPER_READINESS={items:[{id:"subtitle_cluster_sources",requirements:[{id:"analysis_queue",status:"unmet"}]},
+    `const DEVELOPER_READINESS={items:[{id:"subtitle_cluster_sources",requirements:[{id:"reachable_peer",status:"unmet"}]},
        {id:"cluster_clock",requirements:[{id:"coverage",status:"unmet"}]}]};
      const cacheSettings=value=>value,toast=()=>{},setCardSaved=()=>{};
      const clusterSettingsSection=d=>\`cluster: \${JSON.stringify(d.settings)}\`;
@@ -1509,14 +1509,14 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
 });
 
 test("server guidance sends disabled Live TV features to their current settings", () => {
-  const sourceRoot = path.resolve(__dirname, "../../crates/plurxd/src");
-  for (const file of ["http/dvr.rs", "http/library_channels.rs", "channel_subjects.rs"]) {
+  const sourceRoot = path.resolve(__dirname, "../../crates/plurxd-http/src");
+  for (const file of ["http/dvr.rs", "http/library_channels.rs", "http/channel_subjects.rs"]) {
     const source = fs.readFileSync(path.join(sourceRoot, file), "utf8");
     assert.match(source, /Settings → Live TV/, `${file} names the current destination`);
     assert.doesNotMatch(source, /Settings → Developer|Developer settings|use Developer recovery|Run the Developer readiness check/,
       `${file} must not send an operator to the retired destination`);
   }
-  for (const file of ["http/live_tv.rs", "live_tv.rs"]) {
+  for (const file of ["http/live_tv.rs", "../../plurxd-media-core/src/live_tv.rs"]) {
     const source = fs.readFileSync(path.join(sourceRoot, file), "utf8");
     assert.match(source, /Live TV is disabled[^"\n]*Settings → Live TV/,
       `${file} sends enablement to the Live TV section, where the switch lives`);
@@ -2198,7 +2198,7 @@ test("password reset is a form with a confirm field, not two prompt() dialogs", 
 });
 
 test("the viewer's four appearance choices share one popover", () => {
-  assert.equal((SHIPPED_UI.match(/id="lookmenu"/g) || []).length, 4, "one menu per layout chrome");
+  assert.equal((SHIPPED_UI.match(/id="lookmenu"/g) || []).length, 5, "one menu per layout chrome");
   assert.equal((SHIPPED_UI.match(/id="thememenu"|id="appmenu"|id="sizemenu"/g) || []).length, 0);
   const menu = shippedSource("lookMenuHtml");
   assert.match(menu, /themeMenuHtml\(\)/); assert.match(menu, /appMenuHtml\(\)/); assert.match(menu, /sizeMenuHtml\(\)/);
@@ -2304,7 +2304,7 @@ test("Default plus a typed value sends {null, null}", async () => {
 
 test("the version stamp dates a release by its source date, not a compile time", () => {
   // built_at is SOURCE_DATE_EPOCH, else the commit time, else the compile
-  // clock (crates/plurxd/build_support/source_date.rs). For an exact-tag
+  // clock (crates/plurxd-version/build_support/source_date.rs). For an exact-tag
   // release it is the tagged commit's date, so the label must not say "built".
   const make = (server) => new Function("SERVER",
     `${shippedSource("sourceDateLabel")}\n${shippedSource("buildLabel")}\nreturn buildLabel;`)(server);
@@ -2672,7 +2672,7 @@ test("Source launch verification is gone from the System page while its endpoint
   // Owner decision 2026-12-04: removed from Settings → System, not moved to
   // Developer. The read-only endpoint and its Prometheus metric remain.
   assert.doesNotMatch(SHIPPED_UI, /Source launch verification|sourceLaunch|source-launch|reloadSourceLaunch|SETTINGS_SOURCE_LAUNCH_EPOCH/);
-  const routes = fs.readFileSync(path.join(__dirname, "..", "..", "crates", "plurxd", "src", "http", "mod.rs"), "utf8");
+  const routes = fs.readFileSync(path.join(__dirname, "..", "..", "crates", "plurxd-http", "src", "http", "mod.rs"), "utf8");
   assert.match(routes, /\.route\("\/developer\/source-launch", get\(developer::source_launch\)\)/);
 });
 

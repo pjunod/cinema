@@ -615,7 +615,7 @@ fn perform_update(i: &InstallationV1, store: &TransactionStore, j: &mut JournalV
         None
     };
     transaction::stop_clean(i, store, j)?;
-    let install_lock = crate::launch_lock::acquire(i, true)?;
+    let install_lock = crate::launch_lock::acquire_for_installation(i)?;
     if !supervisor::observe(i)?.stopped() {
         return Err(Error::new(
             ErrorCode::PolicyConflict,
@@ -834,7 +834,7 @@ pub fn recover(i: &InstallationV1, id: &str) -> Result<()> {
             result
         }
         Phase::Installing if i.method == InstallMethod::MacosNative && j.rollback == update::Rollback::BinaryCompatible => {
-            let _install_lock = crate::launch_lock::acquire(i, true)?;
+            let _install_lock = crate::launch_lock::acquire_for_installation(i)?;
             if !supervisor::observe(i)?.stopped() { return Err(Error::new(ErrorCode::RecoveryRequired, "cannot restore a runtime while a daemon or wrapper process exists")); }
             let old: InstallationV1 = store.dir(id)?.json("installation-before.json")?;
             old.validate()?;

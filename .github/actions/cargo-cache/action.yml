@@ -19,6 +19,14 @@ inputs:
     description: Maximum Cargo bytes retained across every toolchain on this runner.
     required: false
     default: "30"
+  compiler-cache:
+    description: >-
+      "true" to share a bounded sccache directory across this runner's lanes,
+      whether or not the target fits on the runner cache. Lanes whose builds
+      become adoptable or qualification evidence leave it "false": their
+      checks refuse RUSTC_WRAPPER (docs/ci/RUST-UNIT-DEV-CHECKS.md).
+    required: false
+    default: "false"
 
 outputs:
   local:
@@ -27,6 +35,14 @@ outputs:
   target-dir:
     description: Absolute Cargo target directory selected for this lane.
     value: ${{ steps.configure.outputs.target_dir }}
+  compiler-cache-dir:
+    description: >-
+      Runner-local sccache directory shared by this runner's opted-in lanes,
+      empty unless compiler-cache is "true" and the cache is persistent.
+    value: ${{ steps.configure.outputs.compiler_cache_dir }}
+  compiler-cache-gb:
+    description: The sccache size bound, in GiB, when compiler-cache-dir is set.
+    value: ${{ steps.configure.outputs.compiler_cache_gb }}
   cache-root:
     description: Canonical persistent Cargo root, empty for hosted jobs.
     value: ${{ steps.configure.outputs.cache_root }}
@@ -47,6 +63,7 @@ runs:
         CACHE_BUDGET_GB: ${{ inputs.budget-gb }}
         DISK_GB: ${{ inputs.disk-gb }}
         CACHE_LANE: ${{ inputs.lane }}
+        COMPILER_CACHE: ${{ inputs.compiler-cache }}
       run: |
         set -euo pipefail
         # First, and before the cache mode is even chosen. A runner that
@@ -93,6 +110,12 @@ runs:
           echo "::error::Cargo cache lane must be filesystem-safe"
           exit 1
         }
+        case "$CACHE_LANE" in
+          cargo-home|sccache)
+            echo "::error::Cargo cache lane name $CACHE_LANE is reserved"
+            exit 1
+            ;;
+        esac
         # Where the cache lives follows the RUNNER, not a rollout flag.
         #
         # This gate used to also require an explicit non-voter scheduling
@@ -124,8 +147,10 @@ runs:
         # those self-hosted jobs on a bounded local cache by selecting a
         # job-scoped root inside the workspace. Propagate the effective value
         # so the post-job finalizer validates the same filesystem namespace.
+        durable_cache=true
         if [ -n "${RUNNER_TOOL_CACHE:-}" ] \
           && [ ! -d "$RUNNER_TOOL_CACHE" ]; then
+          durable_cache=false
           RUNNER_TOOL_CACHE="$GITHUB_WORKSPACE/.runner-tool-cache"
           mkdir -p "$RUNNER_TOOL_CACHE"
           export RUNNER_TOOL_CACHE
@@ -135,6 +160,7 @@ runs:
           || [ -z "${RUNNER_TOOL_CACHE:-}" ]; then
           target_dir="$GITHUB_WORKSPACE/target"
           echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
+          echo 'Cargo target cache: workspace (runner tool cache unavailable)'
           echo "local=false" >> "$GITHUB_OUTPUT"
           echo "target_dir=$target_dir" >> "$GITHUB_OUTPUT"
           echo "cache_root=" >> "$GITHUB_OUTPUT"
@@ -201,10 +227,92 @@ runs:
           echo "::error::Could not read available disk space for $target_dir"
           exit 1
         }
+        target_persistent=true
         if (( target_available_kib / 1024 / 1024 < required_disk_gb )); then
+          target_persistent=false
+          echo "Cargo target cache: workspace (runner cache has $((target_available_kib / 1024 / 1024)) GiB free, needs ${required_disk_gb} GiB)"
           target_dir="$GITHUB_WORKSPACE/target"
           mkdir -p -- "$target_dir"
           "$GITHUB_WORKSPACE/scripts/ci-require-disk" "$target_dir" "$required_disk_gb"
+        else
+          contents=$(find "$target_dir" -mindepth 1 -maxdepth 1 -name .rustc_info.json -print -quit)
+          if [ -z "$contents" ]; then
+            echo "Cargo target cache: runner-local, empty"
+          else
+            echo "Cargo target cache: runner-local, populated"
+          fi
+        fi
+        # One sccache directory per runner root and toolchain, beside the lane
+        # targets, so a crate one job compiled is a hit for a later job with
+        # the same flags and Cargo home. It must never cost this lane its
+        # target: the pruner deletes lane targets before sccache, so sccache
+        # is sized to fit what both of the pruner's rules leave over --
+        #   budget: the budget less everything else under this runner root,
+        #           less what this lane's target may still grow to (a full
+        #           debug tree is 21 GiB);
+        #   disk:   free space less the pruner's floor, and less this job's
+        #           own requirement when its target stays on this disk --
+        # and at most 10 GiB. sccache evicts by itself within that size.
+        compiler_cache_max_gb=10
+        if [ "$durable_cache" = true ] && [ "${COMPILER_CACHE:-false}" = true ]; then
+          compiler_cache_dir="$cache_root/sccache"
+          [ ! -L "$compiler_cache_dir" ] || {
+            echo "::error::refusing symbolic-link compiler cache: $compiler_cache_dir"
+            exit 1
+          }
+          mkdir -p -- "$compiler_cache_dir"
+          size_kib() {
+            local value
+            value=$(du -sk "$1" 2>/dev/null | awk 'NR == 1 { print $1 }') || value=0
+            [[ "$value" =~ ^[0-9]+$ ]] || value=0
+            echo "$value"
+          }
+          gib_kib=$((1024 * 1024))
+          compiler_used_kib=$(size_kib "$compiler_cache_dir")
+          runner_root=$(dirname -- "$cache_root")
+          other_kib=$(( $(size_kib "$runner_root") - compiler_used_kib ))
+          # Match ci-cache-prune's one budget across the runner's UIDs.
+          for sibling in "${runner_root%-uid*}"-uid*; do
+            [ -d "$sibling" ] && [ ! -L "$sibling" ] && [ "$sibling" != "$runner_root" ] || continue
+            [[ "${sibling##*-uid}" =~ ^[0-9]+$ ]] || continue
+            if ! used=$(du -sk "$sibling" 2>/dev/null | awk 'NR == 1 { print $1 }') ||
+                ! [[ "$used" =~ ^[0-9]+$ ]]; then
+              other_kib=$(( CACHE_BUDGET_GB * gib_kib ))
+              break
+            fi
+            other_kib=$(( other_kib + used ))
+          done
+          lane_reserve_kib=0
+          if [ "$target_persistent" = true ]; then
+            lane_reserve_kib=$(( 21 * gib_kib - $(size_kib "$target_dir") ))
+            (( lane_reserve_kib > 0 )) || lane_reserve_kib=0
+          fi
+          by_budget_kib=$(( CACHE_BUDGET_GB * gib_kib - other_kib - lane_reserve_kib ))
+          read -r disk_total_kib disk_free_kib < <(df -Pk "$compiler_cache_dir" | awk 'NR == 2 { print $2, $4 }')
+          [[ "$disk_total_kib" =~ ^[0-9]+$ && "$disk_free_kib" =~ ^[0-9]+$ ]] || {
+            disk_total_kib=0
+            disk_free_kib=0
+          }
+          # scripts/ci-cache-prune's floor: 20% of the filesystem, at least
+          # min(10 GiB, 25%), at most 40 GiB.
+          floor_kib=$(( (disk_total_kib + 4) / 5 ))
+          minimum_floor_kib=$(( 10 * gib_kib ))
+          (( minimum_floor_kib <= (disk_total_kib + 3) / 4 )) || minimum_floor_kib=$(( (disk_total_kib + 3) / 4 ))
+          (( floor_kib >= minimum_floor_kib )) || floor_kib=$minimum_floor_kib
+          (( floor_kib <= 40 * gib_kib )) || floor_kib=$(( 40 * gib_kib ))
+          by_disk_kib=$(( disk_free_kib + compiler_used_kib - floor_kib ))
+          if [ "$target_persistent" = true ]; then
+            by_disk_kib=$(( by_disk_kib - required_disk_gb * gib_kib ))
+          fi
+          compiler_cache_gb=$compiler_cache_max_gb
+          (( compiler_cache_gb <= by_budget_kib / gib_kib )) || compiler_cache_gb=$(( by_budget_kib / gib_kib ))
+          (( compiler_cache_gb <= by_disk_kib / gib_kib )) || compiler_cache_gb=$(( by_disk_kib / gib_kib ))
+          if (( compiler_cache_gb >= 1 )); then
+            echo "compiler_cache_dir=$compiler_cache_dir" >> "$GITHUB_OUTPUT"
+            echo "compiler_cache_gb=$compiler_cache_gb" >> "$GITHUB_OUTPUT"
+          else
+            echo "Cargo compiler cache: none (the runner cache budget or disk has no room)"
+          fi
         fi
         {
           echo "CARGO_HOME=$cargo_home"

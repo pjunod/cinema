@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
@@ -27,6 +28,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -37,6 +39,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import tv.plurx.app.data.offline.OfflineDownloads
 import tv.plurx.app.ui.currentFormFactor
 import tv.plurx.app.ui.components.TvButton
@@ -59,7 +62,12 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
     var durationMs by remember { mutableLongStateOf(record?.durationMs ?: 0L) }
     var isPlaying by remember { mutableStateOf(true) }
     var infoOpen by remember { mutableStateOf(false) }
-    var infoMode by remember { mutableStateOf(PlaybackStatsMode.Standard) }
+    // Pinned from the panel for this playback only; the offline player keeps no stored setting.
+    var stripPinned by remember { mutableStateOf(false) }
+    var infoNavigator by remember { mutableStateOf(PlaybackInfoNavigator()) }
+    var firstFrame by remember(player) { mutableStateOf(false) }
+    var playbackState by remember(player) { mutableIntStateOf(Player.STATE_IDLE) }
+    val openedAtMs = remember(player) { android.os.SystemClock.elapsedRealtime() }
     var repeatCount by remember { mutableIntStateOf(0) }
     var lastInteraction by remember { mutableLongStateOf(0L) }
     var lastFocusedControl by rememberSaveable { mutableStateOf(PlayerControlId.PlayPause) }
@@ -78,7 +86,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
 
     fun inputState(): PlayerInputState = when {
         failure != null -> PlayerInputState.Failed
-        infoOpen && infoMode != PlaybackStatsMode.Mini -> PlayerInputState.Info
+        infoOpen -> PlayerInputState.Info
         // Chrome-hidden first: the timeline flag is cleared by a focus
         // callback that may not have arrived yet. See PlayerScreen.
         !controlsVisible -> PlayerInputState.Hidden
@@ -169,7 +177,6 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
                 true
             }
             PlayerInputOutcome.Hide -> {
-                if (infoOpen && infoMode == PlaybackStatsMode.Mini) infoOpen = false
                 controlsVisible = false
                 focusAfterComposition = null
                 true
@@ -248,6 +255,14 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
             }
+
+            override fun onPlaybackStateChanged(state: Int) {
+                playbackState = state
+            }
+
+            override fun onRenderedFirstFrame() {
+                firstFrame = true
+            }
         }
         player.addListener(listener)
         onDispose {
@@ -281,7 +296,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
     }
 
     LaunchedEffect(lastInteraction, isPlaying, infoOpen, pendingMs, failure) {
-        if (isPlaying && (!infoOpen || infoMode == PlaybackStatsMode.Mini) && pendingMs == null && failure == null) {
+        if (isPlaying && !infoOpen && pendingMs == null && failure == null) {
             delay(PlayerInputPolicy.HIDE_AFTER_MS)
             applyOutcome(
                 PlayerInputPolicy.route(playerSurface, inputState(), PlayerContractInput.Idle),
@@ -310,9 +325,18 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
                 applyOutcome(outcome, input)
             },
     ) {
+        val infoSurface = rememberInfoSurface()
+        val panelOpen = infoOpen && failure == null
+        val captionInsets = playbackInfoCaptionInsets(panelOpen, infoSurface)
         AndroidView(
             factory = { PlayerView(it).apply { useController = false; this.player = player } },
-            modifier = Modifier.fillMaxSize(),
+            update = { view ->
+                // The television panel covers the trailing 40%; captions move clear of it.
+                val end = (captionInsets.calculateEndPadding(LayoutDirection.Ltr).value * view.resources.displayMetrics.density).roundToInt()
+                view.subtitleView?.let { if (it.paddingEnd != end) it.setPaddingRelative(0, 0, end, 0) }
+            },
+            // The phone sheet leaves the picture clear; the picture refits above it.
+            modifier = Modifier.fillMaxSize().padding(playbackInfoPictureInsets(panelOpen, infoSurface)),
         )
         if (failure == null) {
             Box(
@@ -328,7 +352,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
                     },
             )
         }
-        if (controlsVisible && (!infoOpen || infoMode == PlaybackStatsMode.Mini) && failure == null) {
+        if (controlsVisible && !infoOpen && failure == null) {
             Controls(
                 title = record?.title ?: "Downloaded video",
                 subtitle = record?.context,
@@ -357,29 +381,61 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
                 onScrubEnd = { pendingMs?.let(player::seekTo); pendingMs = null; poke() },
                 onTracks = null,
                 onSettings = null,
-                onInfo = { infoOpen = true },
+                onInfo = {
+                    infoNavigator = PlaybackInfoNavigator(InfoPage.Overview)
+                    infoOpen = true
+                },
                 onPip = null,
             )
         }
-        if (infoOpen && failure == null) {
-            PlaybackInfoOverlay(
-                details = PlaybackInfoDetails(
+        val info = if (failure == null && (infoOpen || stripPinned)) {
+            val startingMs = (android.os.SystemClock.elapsedRealtime() - openedAtMs).takeIf { !firstFrame }
+            val readings = pictureReadings(player.videoSize)
+            buildPlaybackInfo(
+                PlaybackInfoDetails(
+                    kind = SessionKind.Offline,
                     title = record?.title ?: "Downloaded video",
-                    fileId = record?.fileId ?: 0,
-                    delivery = "Downloaded",
+                    phase = when {
+                        !firstFrame -> InfoPhase.Starting
+                        playbackState == Player.STATE_ENDED -> InfoPhase.Ended
+                        playbackState == Player.STATE_BUFFERING -> InfoPhase.Buffering
+                        isPlaying -> InfoPhase.Playing
+                        else -> InfoPhase.Paused
+                    },
+                    startingElapsedMs = startingMs,
+                    fileId = record?.fileId,
                     position = "${formatTime(positionMs)} / ${formatTime(durationMs)}",
-                    clientLoadedSeconds = (player.bufferedPosition - player.currentPosition)
-                        .coerceAtLeast(0) / 1_000.0,
-                    decodeResolution = player.videoSize.takeIf { it.width > 0 && it.height > 0 }
-                        ?.let { "${it.width}×${it.height}" },
+                    clientLoadedSeconds = (player.bufferedPosition - player.currentPosition).coerceAtLeast(0) / 1_000.0,
+                    playerSize = readings.playerSize,
+                    streamPixelAspect = readings.streamPixelAspect,
+                    playerAudio = player.audioFormat?.let(::audioLabel) ?: record?.audioLabel,
+                    subtitles = if (record?.subtitleIndex == null) "Off" else record.subtitleLabel,
+                    subtitlesShownBy = record?.subtitleIndex?.let { "Drawn by this device" },
+                    frames = videoFramesSummary(player),
+                    decoder = player.videoFormat?.let { it.codecs ?: it.sampleMimeType },
                     streamRate = player.videoFormat?.bitrate?.takeIf { it > 0 }?.toLong()?.let(::formatBitrate),
-                    playerState = playerStateLabel(player),
+                    build = "${tv.plurx.app.BuildConfig.VERSION_NAME} (${tv.plurx.app.BuildConfig.VERSION_CODE})",
                     transport = "Offline Media3 cache",
                 ),
-                reasons = emptyList(),
-                mode = infoMode,
-                onMode = { infoMode = it },
-                onDismiss = { infoOpen = false; poke(); requestFocus(PlayerControlId.Info) },
+            )
+        } else null
+        if (panelOpen && info != null) {
+            PlaybackInfoHost(
+                info = info,
+                navigator = infoNavigator,
+                onClose = { infoOpen = false; poke(); requestFocus(PlayerControlId.Info) },
+                surface = infoSurface,
+                stripPinned = stripPinned,
+                onToggleStrip = { stripPinned = !stripPinned },
+                onPin = { stripPinned = true; infoOpen = false; poke(); requestFocus(PlayerControlId.Info) },
+            )
+        }
+        if (info != null && stripPinned && !(panelOpen && infoSurface != InfoSurface.Television)) {
+            PlaybackStatsStrip(
+                info = info,
+                surface = infoSurface,
+                onExpand = { infoNavigator = PlaybackInfoNavigator(InfoPage.Overview); infoOpen = true },
+                onClose = { stripPinned = false },
             )
         }
         failure?.let { message ->

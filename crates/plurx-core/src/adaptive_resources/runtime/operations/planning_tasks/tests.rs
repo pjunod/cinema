@@ -107,6 +107,7 @@ fn fixture_request(
         .unwrap(),
         selected_stream: ProbeStreamSelection::FirstPlayable,
         purpose: AdmittedProbePurpose::Decoder,
+        prearm_hevc_configuration: false,
         work: crate::process::ChildWork::background("planning ownership fixture"),
         ffmpeg_program,
         application_metadata_bytes: 4096,
@@ -115,7 +116,7 @@ fn fixture_request(
 
 #[tokio::test]
 async fn uncertain_planning_repeats_one_durable_hold_and_keeps_p_and_m_charged() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let (runtime, owner) = prepared(root.path()).await;
     let charge = runtime.accounting().unwrap().used;
     {
@@ -164,7 +165,7 @@ async fn uncertain_planning_repeats_one_durable_hold_and_keeps_p_and_m_charged()
 
 #[tokio::test]
 async fn incomplete_planning_cannot_refund_one_missing_native_closure() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let (runtime, owner) = prepared(root.path()).await;
     let charge = runtime.accounting().unwrap().used;
     let sequence = {
@@ -191,7 +192,7 @@ async fn incomplete_planning_cannot_refund_one_missing_native_closure() {
 
 #[tokio::test]
 async fn expired_planning_lock_preserves_original_observation_and_settlement_ids() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let (runtime, owner) = prepared(root.path()).await;
     let charge = runtime.accounting().unwrap().used;
     let mut bundle = owner.state.lock().await;
@@ -270,7 +271,7 @@ async fn assert_only_m_survives(runtime: &NodeResourceRuntime, owner: &OwnedPrep
 
 #[tokio::test]
 async fn never_entered_planning_resolves_original_dropped_prepare_and_refunds_only_p() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let (runtime, owner) = prepared_config(root.path(), false).await;
     let (prepare_operation, settle_operation) = {
         let bundle = owner.state.lock().await;
@@ -309,7 +310,7 @@ async fn never_entered_planning_resolves_original_dropped_prepare_and_refunds_on
 
 #[tokio::test]
 async fn never_entered_planning_closes_original_opened_parent_before_p_refund() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     std::fs::write(root.path().join("never-opened.mp4"), b"same held source").unwrap();
     let (runtime, owner) = prepared(root.path()).await;
     runtime
@@ -336,7 +337,7 @@ async fn never_entered_planning_closes_original_opened_parent_before_p_refund() 
 
 #[tokio::test]
 async fn never_entered_planning_closes_original_parent_even_when_scanner_observation_was_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let path = root.path().join("never-opened.mp4");
     std::fs::write(&path, b"first").unwrap();
     let (runtime, owner) = prepared(root.path()).await;
@@ -357,7 +358,7 @@ async fn never_entered_planning_closes_original_parent_even_when_scanner_observa
 
 #[tokio::test]
 async fn expired_or_stale_planning_prepare_cannot_generically_refund_p_before_m() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let (runtime, owner) = prepared_config(root.path(), false).await;
     let charged = runtime.accounting().unwrap().used;
     assert!(matches!(
@@ -413,7 +414,7 @@ pub(in crate::adaptive_resources::runtime::operations) mod stages;
 
 #[tokio::test]
 async fn never_entered_book_conflict_holds_ledger_and_journal_without_refund() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let (runtime, owner) = prepared(root.path()).await;
     let charge = runtime.accounting().unwrap().used;
     let binding = {
@@ -473,7 +474,7 @@ mod native_custody;
 
 #[tokio::test]
 async fn v7_original_planning_prepare_persists_p_and_metadata_claim_before_native_entry() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let (runtime, owner) = prepared(root.path()).await;
     let journal =
         rusqlite::Connection::open(root.path().join("resource-custody/obligations.sqlite3"))
@@ -515,7 +516,7 @@ async fn v7_original_planning_prepare_persists_p_and_metadata_claim_before_nativ
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn roster_hiccup_keeps_an_accepted_continuous_cutoff_attachable_to_planning() {
-    let root = tempfile::tempdir().expect("real P fixture");
+    let root = crate::test_tempdir().expect("real P fixture");
     std::fs::write(
         root.path().join("never-opened.mp4"),
         b"same retained source",
@@ -573,7 +574,7 @@ enum EntryFence {
 }
 
 async fn registered_planning_entry_respects_original_fence(fence: EntryFence) {
-    let root = tempfile::tempdir().expect("real registered P entry fixture");
+    let root = crate::test_tempdir().expect("real registered P entry fixture");
     std::fs::write(
         root.path().join("never-opened.mp4"),
         b"same retained source",

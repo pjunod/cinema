@@ -387,6 +387,9 @@ async fn original_copy_task(
         )
         .await;
         if !matches!(&outcome, Outcome::Completed(_)) {
+            // The terminal summary below keeps only `completed`; this is the
+            // one place the parser/sink reason still exists.
+            tracing::error!(session = %work.diagnostic_id, ?outcome, "selected copy parser failed");
             // Failure-only fixture diagnostics preserve the real parser/sink
             // outcome before its public terminal projection discards details.
             #[cfg(all(test, feature = "fixtures"))]
@@ -784,30 +787,35 @@ impl SealedPhysicalGraph {
             || owned.job.is_none()
             || owned.pipes_claimed
             || owned.child.stdin.is_some()
-            || owned.child.stdout.is_none()
-            || owned.child.stderr.is_none()
+            || (!owned.unclaimed_pipes_closed
+                && (owned.child.stdout.is_none() || owned.child.stderr.is_none()))
         {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "original copy root or unclaimed pipes remain unresolved",
             ));
         }
-        let stdout = owned
-            .child
-            .stdout
-            .take()
-            .expect("validated original stdout");
-        let stderr = owned
-            .child
-            .stderr
-            .take()
-            .expect("validated original stderr");
-        let stdout_close = super::finite_pipes::close_unclaimed_stdout(stdout);
-        let stderr_close = super::finite_pipes::close_unclaimed_stderr(stderr);
-        if let Err(error) = stdout_close.and(stderr_close) {
-            members.copy_hold = Some(CopyTaskHoldReason::PipeCloseFailed);
-            return Err(error);
+        if !owned.unclaimed_pipes_closed {
+            let stdout = owned
+                .child
+                .stdout
+                .take()
+                .expect("validated original stdout");
+            let stderr = owned
+                .child
+                .stderr
+                .take()
+                .expect("validated original stderr");
+            let stdout_close = super::finite_pipes::close_unclaimed_stdout(stdout);
+            let stderr_close = super::finite_pipes::close_unclaimed_stderr(stderr);
+            if let Err(error) = stdout_close.and(stderr_close) {
+                members.copy_hold = Some(CopyTaskHoldReason::PipeCloseFailed);
+                return Err(error);
+            }
+            owned.unclaimed_pipes_closed = true;
         }
+        #[cfg(target_os = "linux")]
+        super::finite_native::close_original_root(&mut members, root.index)?;
         let image = image.take().expect("validated original fixed copy image");
         let closure = CopyRootOnlyClosure {
             binding: self.custody.binding,
@@ -909,6 +917,8 @@ impl SealedPhysicalGraph {
                 return Err(io::Error::other("copy process closure uncertainty held"));
             }
         };
+        #[cfg(target_os = "linux")]
+        super::finite_native::close_original_root(&mut members, selected_root.index)?;
         let record = members.writers[0]
             .copy
             .as_ref()

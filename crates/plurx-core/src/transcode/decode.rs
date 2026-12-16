@@ -22,7 +22,13 @@ use crate::domain::{
     ContinuationDecodeRestriction, DecodeRestrictionError, DolbyVisionFacts, MediaFile, ScanType,
 };
 
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+mod resolved_worker_wire;
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+mod worker_wire;
+
 const MAX_FACT_TOKEN_BYTES: usize = 128;
+const MAX_METADATA_TEXT_BYTES: usize = 512;
 const MAX_DECODER_NAME_BYTES: usize = 128;
 
 /// Stable revision of the explicit legacy-preference extraction.
@@ -805,7 +811,6 @@ fn validated_optional_text(
     value: Option<&str>,
     field: &'static str,
 ) -> Result<Option<String>, PlanError> {
-    const MAX_METADATA_TEXT_BYTES: usize = 512;
     let Some(value) = value else {
         return Ok(None);
     };
@@ -1022,31 +1027,7 @@ impl DecodeFacts {
             catalog.and_then(|metadata| metadata.mastering_max_luminance),
             "mastering luminance",
         )?;
-        let digest_input = FactsDigest {
-            input_video_stream,
-            codec: &codec,
-            profile: &profile,
-            pixel_format: &pixel_format,
-            chroma_sampling: &chroma_sampling,
-            width,
-            height,
-            frame_rate,
-            field_order: &field_order,
-            bit_depth,
-            color_range: &color_range,
-            color_space: &color_space,
-            color_transfer: &color_transfer,
-            color_primaries: &color_primaries,
-            dynamic_range,
-            hdr_format: &hdr_format,
-            dolby_vision,
-            max_cll,
-            mastering_max_luminance,
-        };
-        let encoded = serde_json::to_vec(&digest_input)
-            .map_err(|_| PlanError::InvalidFact("serialization"))?;
-        let facts_digest = hex::encode(Sha256::digest(encoded));
-        Ok(Self {
+        let mut facts = Self {
             input_video_stream,
             selection_provenance,
             codec,
@@ -1074,8 +1055,37 @@ impl DecodeFacts {
             mastering_max_luminance,
             source_identity,
             binding: PlanSourceBinding::CatalogRow,
-            facts_digest,
-        })
+            facts_digest: String::new(),
+        };
+        facts.facts_digest = facts.base_digest()?;
+        Ok(facts)
+    }
+
+    fn base_digest(&self) -> Result<String, PlanError> {
+        let digest_input = FactsDigest {
+            input_video_stream: self.input_video_stream,
+            codec: &self.codec,
+            profile: &self.profile,
+            pixel_format: &self.pixel_format,
+            chroma_sampling: &self.chroma_sampling,
+            width: self.width,
+            height: self.height,
+            frame_rate: self.frame_rate,
+            field_order: &self.field_order,
+            bit_depth: self.bit_depth,
+            color_range: &self.color_range,
+            color_space: &self.color_space,
+            color_transfer: &self.color_transfer,
+            color_primaries: &self.color_primaries,
+            dynamic_range: self.dynamic_range,
+            hdr_format: &self.hdr_format,
+            dolby_vision: self.dolby_vision,
+            max_cll: self.max_cll,
+            mastering_max_luminance: self.mastering_max_luminance,
+        };
+        let encoded = serde_json::to_vec(&digest_input)
+            .map_err(|_| PlanError::InvalidFact("serialization"))?;
+        Ok(hex::encode(Sha256::digest(encoded)))
     }
 
     pub fn input_video_stream(&self) -> u32 {
@@ -1165,20 +1175,36 @@ impl DecodeFacts {
         {
             return self;
         }
+        if Self::hevc_configuration_is_progressive(document, self.input_video_stream) {
+            return self.mark_hevc_progressive();
+        }
+        self
+    }
+
+    pub(crate) fn hevc_configuration_is_progressive(document: &Value, absolute: u32) -> bool {
         let Some(streams) = document.get("streams").and_then(Value::as_array) else {
-            return self;
+            return false;
         };
         let mut selected = streams.iter().filter(|stream| {
-            stream_index(stream) == Some(self.input_video_stream)
+            stream_index(stream) == Some(absolute)
                 && stream.get("codec_type").and_then(Value::as_str) == Some("video")
         });
         let Some(stream) = selected.next() else {
-            return self;
+            return false;
         };
-        if selected.next().is_some() || !super::hevc_scan::progressive_configuration(stream) {
-            return self;
+        selected.next().is_none() && super::hevc_scan::progressive_configuration(stream)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn with_verified_hevc_configuration(self, absolute: u32) -> Self {
+        if absolute == self.input_video_stream
+            && self.codec() == Some("hevc")
+            && self.scan_type() == ScanType::Unknown
+            && self.field_order().is_none_or(|order| order == "unknown")
+        {
+            return self.mark_hevc_progressive();
         }
-        self.mark_hevc_progressive()
+        self
     }
 
     /// Apply a verdict that [`Self::with_hevc_scan_metadata`] reached on an
@@ -1222,10 +1248,7 @@ impl DecodeFacts {
 
     fn mark_hevc_progressive(mut self) -> Self {
         self.hevc_progressive_constraint = true;
-        let encoded =
-            serde_json::to_vec(&(self.facts_digest.as_str(), "hevc_progressive_frame_only_v1"))
-                .expect("HEVC scan evidence serialization is infallible");
-        self.facts_digest = hex::encode(Sha256::digest(encoded));
+        self.facts_digest = hevc_progressive_digest(&self.facts_digest);
         self
     }
 
@@ -1239,9 +1262,7 @@ impl DecodeFacts {
     /// that verdict as the final digest member without reserializing facts.
     pub fn with_interlace_verdict(mut self, verdict: InterlaceVerdict) -> Self {
         self.interlace_verdict = verdict;
-        let encoded = serde_json::to_vec(&(self.facts_digest.as_str(), verdict))
-            .expect("interlace verdict serialization is infallible");
-        self.facts_digest = hex::encode(Sha256::digest(encoded));
+        self.facts_digest = interlace_digest(&self.facts_digest, verdict);
         self
     }
 
@@ -1350,6 +1371,18 @@ impl DecodeFacts {
     pub fn facts_digest(&self) -> &str {
         &self.facts_digest
     }
+}
+
+fn hevc_progressive_digest(digest: &str) -> String {
+    let encoded = serde_json::to_vec(&(digest, "hevc_progressive_frame_only_v1"))
+        .expect("HEVC scan evidence serialization is infallible");
+    hex::encode(Sha256::digest(encoded))
+}
+
+fn interlace_digest(digest: &str, verdict: InterlaceVerdict) -> String {
+    let encoded = serde_json::to_vec(&(digest, verdict))
+        .expect("interlace verdict serialization is infallible");
+    hex::encode(Sha256::digest(encoded))
 }
 
 fn parse_luminance(stream: &Value) -> (Option<u32>, Option<u32>) {
@@ -2248,6 +2281,54 @@ impl AttemptRestrictions {
 pub enum VideoSampleEnvelope {
     EncoderDefault,
     ContinuousAvcHigh50,
+    AvcConstrainedBaseline,
+}
+
+impl VideoSampleEnvelope {
+    pub(super) fn avc_output_profile(self) -> Option<&'static str> {
+        match self {
+            Self::AvcConstrainedBaseline => Some("constrainedbaseline"),
+            Self::ContinuousAvcHigh50 => Some("high"),
+            Self::EncoderDefault => None,
+        }
+    }
+}
+
+fn validate_constrained_baseline(
+    request: &TranscodeRequest,
+    facts: &DecodeFacts,
+    geometry: Option<(u32, u32)>,
+    deinterlace: Deinterlace,
+) -> Result<(), PlanError> {
+    let refused = PlanError::InvalidMediaOption("constrained_baseline_video_envelope");
+    let (width, height) = geometry.ok_or(PlanError::InvalidFact("output_geometry"))?;
+    let rate = facts
+        .frame_rate()
+        .value()
+        .ok_or(PlanError::InvalidFact("frame_rate"))?;
+    let width_mbs = u64::from(width.div_ceil(16));
+    let height_mbs = u64::from(height.div_ceil(16));
+    let frame_mbs = width_mbs * height_mbs;
+    // Level 4.0 VCL limits, with the ordinary encoder's 1.5x peak and
+    // two-second VBV. Admission uses the same effective raster and exact
+    // cadence as the output contract.
+    if request.encoder != Encoder::Software
+        || !request.normalized_geometry
+        || request.rate_profile.is_some()
+        || request.options.output_codec == Some(super::VideoCodec::Hevc)
+        || request.options.pipeline.output_grade() != OutputGrade::Sdr
+        || request.options.effective_rate_control != EffectiveRateControl::Vbr
+        || deinterlace != Deinterlace::None
+        || facts.frame_rate().provenance() == FrameRateProvenance::Nominal
+        || frame_mbs > 8192
+        || width_mbs * width_mbs > 8 * 8192
+        || height_mbs * height_mbs > 8 * 8192
+        || frame_mbs * u64::from(rate.numerator()) > 245_760 * u64::from(rate.denominator())
+        || request.options.video_bitrate_kbps > 12_500
+    {
+        return Err(refused);
+    }
+    Ok(())
 }
 
 /// Level 5.0 frame-size and macroblock-rate limits, using the exact rational
@@ -3049,6 +3130,14 @@ impl ResolvedTranscode {
             .is_some_and(DynamicRangeClass::is_hdr)
     }
 
+    /// HDR input delivered as SDR: the picture is tone-mapped, whichever
+    /// graph does it (zscale, libplacebo, tonemapx, VA-API, QSV, CUDA, OpenCL
+    /// or Metal). Only some of those expose an explicit peak option; this
+    /// fact does not depend on one.
+    pub fn tone_maps_to_sdr(&self) -> bool {
+        self.input_is_hdr() && self.output_contract().output_grade() == OutputGrade::Sdr
+    }
+
     pub fn routing_dynamic_range(&self) -> Option<&str> {
         self.routing_dynamic_range.as_deref()
     }
@@ -3185,11 +3274,17 @@ impl ResolvedTranscode {
         let options = &self.options;
         // Preserve established standalone artifact keys. The new explicit
         // envelope has its own semantic namespace and never aliases them.
-        if options.video_sample_envelope == VideoSampleEnvelope::ContinuousAvcHigh50 {
-            feed(
-                "video_sample_envelope",
-                b"continuous-avc-high50-bt709-colr-v4",
-            );
+        match options.video_sample_envelope {
+            VideoSampleEnvelope::EncoderDefault => {}
+            VideoSampleEnvelope::ContinuousAvcHigh50 => {
+                feed(
+                    "video_sample_envelope",
+                    b"continuous-avc-high50-bt709-colr-v4",
+                );
+            }
+            VideoSampleEnvelope::AvcConstrainedBaseline => {
+                feed("video_sample_envelope", b"avc-constrained-baseline-v1");
+            }
         }
 
         feed("height", options.target_height.to_string().as_bytes());
@@ -3964,6 +4059,9 @@ pub fn resolve_transcode(
             return Err(PlanError::IncompatibleRenderer);
         }
     }
+    if options.video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline {
+        validate_constrained_baseline(request, facts, effective_geometry, deinterlace)?;
+    }
     if options.video_sample_envelope == VideoSampleEnvelope::ContinuousAvcHigh50 {
         let (width, height) =
             effective_geometry.ok_or(PlanError::InvalidFact("output_geometry"))?;
@@ -4013,11 +4111,14 @@ pub fn resolve_transcode(
                 Some("main".to_owned())
             }
             OutputGrade::Hdr10 => Some("main10".to_owned()),
+            OutputGrade::Sdr if options.video_sample_envelope.avc_output_profile().is_some() => {
+                options
+                    .video_sample_envelope
+                    .avc_output_profile()
+                    .map(str::to_owned)
+            }
             OutputGrade::Sdr
-                if request.encoder == Encoder::Software
-                    || request.rate_profile.is_some()
-                    || options.video_sample_envelope
-                        == VideoSampleEnvelope::ContinuousAvcHigh50 =>
+                if request.encoder == Encoder::Software || request.rate_profile.is_some() =>
             {
                 Some("high".to_owned())
             }

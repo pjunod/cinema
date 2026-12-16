@@ -4,6 +4,7 @@ use crate::domain::MediaFile;
 
 fn hevc_dv() -> MediaFile {
     MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -32,6 +33,45 @@ fn hevc_dv() -> MediaFile {
         audio_offset_ms: 0,
         probed: true,
         dolby_vision: crate::domain::DolbyVisionFacts::default(),
+    }
+}
+
+#[test]
+fn shared_index_fingerprint_argv_preserves_previous_recipes() {
+    let mut avc = hevc_dv();
+    avc.video_codec = Some("h264".into());
+    avc.hdr = None;
+    avc.hdr_format = None;
+    let hevc = hevc_dv();
+    let ordinary = CopyVideoOptions::new(false, false);
+    let retained = CopyVideoOptions::new(true, true).with_parameter_set_retention(true);
+    let refit = ordinary
+        .with_dolby_vision_conversion(true)
+        .with_dolby_vision_refit(Some([1; 32]));
+    let generated = ordinary.with_hdr10plus_generated(Some([2; 32]));
+    assert!(refit.dolby_vision_refit().is_some());
+    assert!(generated.hdr10plus_generated().is_some());
+    let landing_revision = format!(
+        "--plurx-copy-landing-clock={}",
+        crate::segplan::COPY_LANDING_CLOCK_REVISION
+    );
+    for (source, options, had_landing_revision) in [
+        (&avc, ordinary, true),
+        (&hevc, ordinary, true),
+        (&hevc, retained, true),
+        (&hevc, refit, false),
+        (&hevc, generated, false),
+    ] {
+        let mut original = copy_video_args(source, options);
+        if had_landing_revision {
+            original.push(landing_revision.clone());
+        }
+        let shared = indexed_copy_video_args(source, options);
+        assert_eq!(shared, original);
+        assert_eq!(
+            crate::segplan::argv_fingerprint(&shared),
+            crate::segplan::argv_fingerprint(&original),
+        );
     }
 }
 
@@ -1310,6 +1350,7 @@ fn measured_audio_offset_keeps_encode_filters_and_omits_packet_filter_without_co
         .any(|pair| pair == ["-af", "atrim=start=0.250,asetpts=PTS-STARTPTS"]));
     assert!(!encoded.contains(&"-bsf:a".into()));
     let silent = crate::playback::audio::AudioDelivery {
+        source_index: None,
         action: crate::playback::audio::AudioAction::None,
         downmix: None,
         reason: "fixture".into(),
@@ -1348,6 +1389,7 @@ fn measured_offset_uses_resolved_audio_delivery_instead_of_legacy_encode_hint() 
     });
     let video = CopyVideoOptions::new(false, false);
     let copied = AudioDelivery {
+        source_index: None,
         action: AudioAction::Copy {
             codec: "aac".into(),
             channels: 2,
@@ -1369,6 +1411,7 @@ fn measured_offset_uses_resolved_audio_delivery_instead_of_legacy_encode_hint() 
     assert!(copied_args.contains(&"-bsf:a".into()));
     assert!(!copied_args.contains(&"-af".into()));
     let encoded = AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "aac".into(),
             channels: 2,

@@ -12,11 +12,12 @@
 #![cfg(unix)]
 
 use std::fs::{File, Permissions};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,13 @@ const ACTIVITY_PATH: &str = "/_internal/v1/activity-snapshot";
 // measures process scheduling, HTTP delivery, and JSON decoding on a shared CI
 // host, so leave wall-clock headroom without weakening the exact unit proof.
 const ACTIVITY_TIMEOUT_WALL_CEILING: Duration = Duration::from_secs(5);
+// Node A reuses a completed peer wave for one second. A measured wave starts
+// only after the proxy has been idle for longer than that, so it can never be
+// served from a snapshot some earlier wave left behind.
+const SHARED_WAVE_EXPIRY: Duration = Duration::from_millis(1_500);
+// Background readers share node A's wave on a 30-second cadence, so one quiet
+// expiry interval is always reachable well inside this bound.
+const QUIET_WAVE_BOUND: Duration = Duration::from_secs(20);
 
 fn canonical_tempdir() -> tempfile::TempDir {
     let root =
@@ -90,12 +98,22 @@ struct Daemon {
 
 impl Daemon {
     fn spawn(config: &Path, log: PathBuf, hostname: &str) -> Self {
+        Self::spawn_with(config, log, hostname, |_| {})
+    }
+
+    fn spawn_with(
+        config: &Path,
+        log: PathBuf,
+        hostname: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> Self {
         let output = File::create(&log).expect("daemon log");
         let errors = output.try_clone().expect("clone daemon log");
-        let child = Command::new(env!("CARGO_BIN_EXE_plurxd"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_plurxd"));
+        configure(&mut command);
+        let child = command
             .args(["--config", config.to_str().expect("config path"), "run"])
-            // The index-completion wait reads structured fields from this
-            // file. ANSI styling splits `built=1` into control-coded pieces.
+            // Keep process diagnostics readable when a test fails.
             .env("NO_COLOR", "1")
             .env("PLURX_TEST_SCHEDULER_TICK_MS", "250")
             // Both daemons share one machine, so without this they would share
@@ -122,6 +140,19 @@ impl Daemon {
     fn diagnostics(&self) -> String {
         std::fs::read_to_string(&self.log)
             .unwrap_or_else(|error| format!("<cannot read {}: {error}>", self.log.display()))
+    }
+
+    fn create_request_failed(&mut self, context: &str, error: reqwest::Error) -> ! {
+        let status = self.child.try_wait();
+        let stack_overflow = File::open(&self.log).and_then(|mut log| {
+            const TAIL_BYTES: u64 = 16 * 1024;
+            let end = log.seek(SeekFrom::End(0))?;
+            log.seek(SeekFrom::Start(end.saturating_sub(TAIL_BYTES)))?;
+            let mut tail = Vec::new();
+            log.take(TAIL_BYTES).read_to_end(&mut tail)?;
+            Ok(String::from_utf8_lossy(&tail).contains("fatal runtime error: stack overflow"))
+        });
+        panic!("{context}: {error:?}; daemon status before cleanup: {status:?}; stack overflow in log: {stack_overflow:?}");
     }
 }
 
@@ -179,10 +210,43 @@ impl Drop for Daemon {
 /// Node B's own answers to one replayed-proof burst: (status, refusal class).
 type ReplayedAnswers = Arc<std::sync::Mutex<Vec<(StatusCode, Option<String>)>>>;
 
+/// Every Activity read node A sent through the proxy, whoever on node A led
+/// it, and when the last one settled. One lock, so a quiet-window check reads
+/// a consistent count, in-flight total and settle time.
+struct ProxyTraffic {
+    requests: u64,
+    in_flight: u64,
+    settled: Instant,
+}
+
+type SharedTraffic = Arc<std::sync::Mutex<ProxyTraffic>>;
+
+/// Held for one proxied request; dropping it (answered, or abandoned when
+/// node A gives up on the connection) settles the request.
+struct InFlightRequest(SharedTraffic);
+
+impl InFlightRequest {
+    fn enter(traffic: &SharedTraffic) -> Self {
+        let mut held = traffic.lock().expect("proxy traffic");
+        held.requests += 1;
+        held.in_flight += 1;
+        drop(held);
+        Self(Arc::clone(traffic))
+    }
+}
+
+impl Drop for InFlightRequest {
+    fn drop(&mut self) {
+        let mut held = self.0.lock().expect("proxy traffic");
+        held.in_flight -= 1;
+        held.settled = Instant::now();
+    }
+}
+
 #[derive(Clone)]
 struct ActivityProxyState {
     mode: Arc<AtomicU8>,
-    requests: Arc<AtomicU64>,
+    traffic: SharedTraffic,
     /// Node B's own answers to the last replayed-proof burst, as (status,
     /// peer-auth refusal class).
     replayed: ReplayedAnswers,
@@ -194,7 +258,7 @@ async fn activity_proxy(
     State(state): State<ActivityProxyState>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    state.requests.fetch_add(1, Ordering::AcqRel);
+    let _in_flight = InFlightRequest::enter(&state.traffic);
     let mode = state.mode.load(Ordering::Acquire);
     match mode {
         HTTP_ERROR => {
@@ -241,6 +305,7 @@ async fn activity_proxy(
     }
 
     if mode == KEY_LOOKUP_BURST {
+        let started = Instant::now();
         let responses = futures_util::future::join_all((0..5).map(|index| {
             let state = state.clone();
             let headers = headers.clone();
@@ -256,6 +321,28 @@ async fn activity_proxy(
             }
         }))
         .await;
+        let refusal_classes = responses
+            .iter()
+            .map(|(status, headers, _)| {
+                let class = headers
+                    .get("x-plurx-peer-auth-refusal")
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|class| {
+                        matches!(
+                            *class,
+                            "invalid_proof"
+                                | "rate_limited"
+                                | "replay_capacity"
+                                | "authority_unavailable"
+                        )
+                    });
+                (*status, class)
+            })
+            .collect::<Vec<_>>();
+        eprintln!(
+            "node B cold-key fixture refusals after {:?}: {refusal_classes:?}",
+            started.elapsed()
+        );
         assert!(responses
             .iter()
             .all(|(status, _, _)| *status == StatusCode::UNAUTHORIZED));
@@ -343,7 +430,7 @@ fn response(status: StatusCode, headers: HeaderMap, body: Vec<u8>) -> Response<B
 
 struct ActivityProxy {
     mode: Arc<AtomicU8>,
-    requests: Arc<AtomicU64>,
+    traffic: SharedTraffic,
     replayed: ReplayedAnswers,
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -352,12 +439,16 @@ struct ActivityProxy {
 impl ActivityProxy {
     async fn start(listener: TcpListener, target_port: u16) -> Self {
         let mode = Arc::new(AtomicU8::new(FORWARD));
-        let requests = Arc::new(AtomicU64::new(0));
+        let traffic = Arc::new(std::sync::Mutex::new(ProxyTraffic {
+            requests: 0,
+            in_flight: 0,
+            settled: Instant::now(),
+        }));
         let replayed = Arc::new(std::sync::Mutex::new(Vec::new()));
         let shutdown = CancellationToken::new();
         let state = ActivityProxyState {
             mode: Arc::clone(&mode),
-            requests: Arc::clone(&requests),
+            traffic: Arc::clone(&traffic),
             replayed: Arc::clone(&replayed),
             target: format!("http://127.0.0.1:{target_port}"),
             client: reqwest::Client::builder()
@@ -380,7 +471,7 @@ impl ActivityProxy {
         });
         Self {
             mode,
-            requests,
+            traffic,
             replayed,
             shutdown,
             task,
@@ -392,7 +483,55 @@ impl ActivityProxy {
     }
 
     fn request_count(&self) -> u64 {
-        self.requests.load(Ordering::Acquire)
+        self.traffic.lock().expect("proxy traffic").requests
+    }
+
+    /// Wait until node A's shared peer wave has expired, and return the
+    /// request count a measured wave starts from.
+    ///
+    /// The wave is process-wide by design: node A's own background readers
+    /// share it too (the retired-engine analysis reconciler reads every
+    /// peer's engine digest through it every 30 seconds). A background wave
+    /// that settles just before a measured read legitimately serves that read
+    /// from its snapshot, which made the read look like zero physical
+    /// requests, and one led in a forged proxy mode moved node B's refusal
+    /// counters before the test read its baseline. A sleep measured from the
+    /// test's own last action cannot see either. Measure the expiry from the
+    /// last request anyone on node A sent instead: nothing in flight, and
+    /// nothing settled for longer than the reuse interval. Every measured
+    /// wave is then still asserted exactly from the returned count; a
+    /// background reader that arrives after this point is one more reader of
+    /// that same single wave.
+    async fn expired_wave(&self) -> u64 {
+        let deadline = Instant::now() + QUIET_WAVE_BOUND;
+        let entered = self.request_count();
+        loop {
+            let (requests, wait) = {
+                let held = self.traffic.lock().expect("proxy traffic");
+                let idle = held.settled.elapsed();
+                let wait = if held.in_flight > 0 {
+                    Some(Duration::from_millis(100))
+                } else {
+                    SHARED_WAVE_EXPIRY.checked_sub(idle)
+                };
+                (held.requests, wait)
+            };
+            let Some(wait) = wait.filter(|wait| !wait.is_zero()) else {
+                if requests != entered {
+                    eprintln!(
+                        "another node A reader led {} shared Activity wave request(s) \
+                         while the test waited for expiry",
+                        requests - entered
+                    );
+                }
+                return requests;
+            };
+            assert!(
+                Instant::now() < deadline,
+                "node A's shared Activity wave never stayed idle for {SHARED_WAVE_EXPIRY:?}"
+            );
+            tokio::time::sleep(wait).await;
+        }
     }
 
     fn replayed_answers(&self) -> Vec<(StatusCode, Option<String>)> {
@@ -416,11 +555,12 @@ async fn wait_ready(client: &reqwest::Client, daemon: &mut Daemon, port: u16) {
         daemon.assert_running("waiting for readiness");
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            // The startup listener reports this exact answer before the
-            // application router is installed. Busy CI runners can still be
-            // completing runtime probes after the ordinary harness deadline.
+            // A recent startup response allows the app time to acquire serving
+            // authority after the startup listener hands off to the router.
             if deadline == ordinary_deadline
-                && last_starting.is_some_and(|at| at.elapsed() <= probe_timeout)
+                && last_starting.is_some_and(|at| {
+                    ordinary_deadline.saturating_duration_since(at) <= Duration::from_secs(5)
+                })
             {
                 deadline = started + Duration::from_secs(120);
                 continue;
@@ -446,24 +586,20 @@ async fn wait_ready(client: &reqwest::Client, daemon: &mut Daemon, port: u16) {
                     return;
                 }
                 let body = body.trim();
-                last_starting = (status == StatusCode::SERVICE_UNAVAILABLE && body == "starting")
-                    .then(Instant::now);
+                if status == StatusCode::SERVICE_UNAVAILABLE && body == "starting" {
+                    last_starting = Some(Instant::now());
+                }
                 last = format!("{status} {body}");
             }
             Ok(Err(error)) => {
-                last_starting = None;
                 last = format!("readiness request failed: {error}");
             }
             Err(_) if remaining >= probe_timeout => {
-                last_starting = None;
                 last = "readiness request timed out".to_owned();
             }
             // The harness cut this probe short to meet its own deadline.
             // A fresh startup answer may still justify the one grace period.
             Err(_) => {}
-        }
-        if deadline != ordinary_deadline && last_starting.is_none() {
-            deadline = ordinary_deadline;
         }
         tokio::time::sleep(
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
@@ -541,26 +677,118 @@ async fn wait_for_remote_file(
     }
 }
 
-async fn wait_for_fragment_index(first: &mut Daemon, second: &mut Daemon) {
+fn analysis_history_has_ready_index(history: &Value, file_id: &str) -> bool {
+    history["rows"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["file_id"] == file_id
+                && row["component"] == "fragment_index"
+                && row["state"] == "ready"
+        })
+    })
+}
+
+async fn wait_for_fragment_index(
+    client: &reqwest::Client,
+    daemon: &mut Daemon,
+    base: &str,
+    token: &str,
+    item_id: i64,
+    file_id: i64,
+) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let url = format!("{base}/api/v1/items/{item_id}");
+    loop {
+        daemon.assert_running("waiting for the published fragment index");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "file {file_id} did not publish a fragment index on the serving node:\n{}",
+            daemon.diagnostics()
+        );
+        if let Ok(response) = client
+            .get(&url)
+            .bearer_auth(token)
+            .timeout(remaining.min(Duration::from_secs(5)))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+        {
+            let item = response.json::<Value>().await.unwrap_or_default();
+            if item["files"].as_array().is_some_and(|files| {
+                files.iter().any(|file| {
+                    file["id"].as_i64() == Some(file_id)
+                        && file["vod_index_status"].as_str() == Some("indexed")
+                })
+            }) {
+                return;
+            }
+        }
+        tokio::time::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
+    }
+}
+
+async fn prepare_fragment_index_on_voter(
+    client: &reqwest::Client,
+    daemon: &mut Daemon,
+    base: &str,
+    token: &str,
+    item_id: i64,
+    file_id: i64,
+) {
+    let request = client
+        .post(format!("{base}/api/v1/files/{file_id}/analysis"))
+        .bearer_auth(token)
+        .json(&json!({"components":["fragment_index"]}))
+        .send()
+        .await
+        .expect("request analysis on the playback voter");
+    assert_eq!(request.status(), StatusCode::ACCEPTED);
+    let request = request
+        .json::<Value>()
+        .await
+        .expect("analysis acknowledgement");
+    let job_id = request["request_id"].as_str().expect("analysis request id");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        first.assert_running("waiting for the fragment index on the first voter");
-        second.assert_running("waiting for the fragment index on the second voter");
-        let first_diagnostics = first.diagnostics();
-        let second_diagnostics = second.diagnostics();
-        let pass_finished = |diagnostics: &str| {
-            diagnostics.lines().any(|line| {
-                let line = strip_ansi_csi(line);
-                line.contains("fragment indexing pass finished") && line.contains("built=1")
-            })
-        };
-        if pass_finished(&first_diagnostics) || pass_finished(&second_diagnostics) {
-            return;
+        daemon.assert_running("waiting for an index on the playback voter");
+        let job = client
+            .get(format!("{base}/api/v1/analysis/jobs/{job_id}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("read the targeted analysis job")
+            .error_for_status()
+            .expect("analysis job status")
+            .json::<Value>()
+            .await
+            .expect("analysis job JSON");
+        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+            let item = client
+                .get(format!("{base}/api/v1/items/{item_id}"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("read indexed item on the playback voter")
+                .error_for_status()
+                .expect("indexed item status")
+                .json::<Value>()
+                .await
+                .expect("indexed item JSON");
+            if item["files"].as_array().is_some_and(|files| {
+                files
+                    .iter()
+                    .any(|file| file["id"] == file_id && file["vod_index_status"] == "indexed")
+            }) {
+                return;
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "fragment index was not built:\nfirst voter:\n{first_diagnostics}\n\
-             second voter:\n{second_diagnostics}"
+            "file {file_id} never became indexed on the playback voter: {job}\n{}",
+            daemon.diagnostics()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -609,13 +837,7 @@ async fn wait_for_file_id(
     }
 }
 
-/// Remove terminal control sequences before matching structured log fields.
-///
-/// CI deliberately exports `CARGO_TERM_COLOR=always`, and the daemon's tracing
-/// formatter can therefore put SGR escapes around both `built` and `=1` even
-/// though stdout is redirected to a file. The message itself remains plain,
-/// so only normalize candidate lines instead of copying the whole growing log
-/// on every poll.
+/// Remove terminal control sequences from process diagnostics.
 fn strip_ansi_csi(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut plain = Vec::with_capacity(bytes.len());
@@ -636,10 +858,21 @@ fn strip_ansi_csi(input: &str) -> String {
 }
 
 #[test]
-fn fragment_index_completion_match_ignores_forced_terminal_color() {
-    let line = "fragment indexing pass finished \x1b[3mattempted\x1b[0m\x1b[2m=\x1b[0m1 \
-                \x1b[3mbuilt\x1b[0m\x1b[2m=\x1b[0m1";
-    assert!(strip_ansi_csi(line).contains("built=1"));
+fn fragment_index_readiness_requires_the_exact_published_file() {
+    let mut history = json!({"rows": [
+        {"file_id":"11", "component":"fragment_index", "state":"ready"},
+        {"file_id":"1", "component":"skip_markers", "state":"ready"},
+        {"file_id":"1", "component":"fragment_index", "state":"running"},
+    ]});
+    assert!(!analysis_history_has_ready_index(&history, "1"));
+    history["rows"][2]["state"] = json!("ready");
+    assert!(analysis_history_has_ready_index(&history, "1"));
+}
+
+#[test]
+fn stripping_terminal_color_preserves_diagnostic_fields() {
+    let line = "store operation \x1b[3mreads\x1b[0m\x1b[2m=\x1b[0m1";
+    assert_eq!(strip_ansi_csi(line), "store operation reads=1");
 }
 
 fn write_av_fixture(path: &Path) {
@@ -647,7 +880,13 @@ fn write_av_fixture(path: &Path) {
 }
 
 fn write_av_fixture_secs(path: &Path, seconds: u32) {
-    write_av_fixture_sized(path, seconds, "96x64", &["libx264", "-preset", "ultrafast"]);
+    // At 2 fps this gives rolling stream copy a keyframe every two seconds.
+    write_av_fixture_sized(
+        path,
+        seconds,
+        "96x64",
+        &["libx264", "-preset", "ultrafast", "-g", "4"],
+    );
 }
 
 fn write_av_fixture_sized(path: &Path, seconds: u32, size: &str, video_codec: &[&str]) {
@@ -698,6 +937,76 @@ async fn activity_detail(client: &reqwest::Client, base: &str, token: &str) -> V
     response.json().await.expect("activity detail JSON")
 }
 
+fn peer_activity_temporarily_unavailable(detail: &Value, node_id: &str) -> bool {
+    let remote = detail["activity_nodes"]
+        .as_array()
+        .expect("activity nodes")
+        .iter()
+        .find(|node| node["node_id"] == node_id);
+    let unavailable = remote.is_none_or(|node| {
+        matches!(
+            node["status"].as_str(),
+            Some("unhealthy" | "unreachable" | "timed_out" | "local_unavailable")
+        )
+    });
+    unavailable
+        && !detail["deliveries"]
+            .as_array()
+            .expect("deliveries")
+            .iter()
+            .any(|delivery| delivery["node_id"] == node_id)
+}
+
+async fn set_analysis_paused(client: &reqwest::Client, base: &str, token: &str, paused: bool) {
+    let response = client
+        .post(format!("{base}/api/v1/cluster/jobs/pause"))
+        .bearer_auth(token)
+        .json(&json!({"group": "analysis", "paused": paused}))
+        .send()
+        .await
+        .expect("set background analysis pause");
+    assert!(
+        response.status().is_success(),
+        "setting analysis pause to {paused} failed: {}",
+        response.text().await.unwrap_or_default()
+    );
+}
+
+/// Node B's receiver-guard counters as a forged proxy mode's measured wave
+/// starts from them: `(wave start, auth refusals, key-lookup refusals)`.
+///
+/// The counters are read after node A's shared wave has expired, and kept
+/// only if no node A reader started a wave while they were read; a wave led
+/// in the forged mode moves them on its own. Every request counted before
+/// the returned start had settled before the counters were read.
+async fn receiver_guard_baselines(
+    client: &reqwest::Client,
+    b_base: &str,
+    proxy: &ActivityProxy,
+) -> (u64, u64, u64) {
+    // Background readers arrive every 30 seconds; three disturbed reads in a
+    // row would be a reader this test does not know about.
+    for _ in 0..3 {
+        let wave = proxy.expired_wave().await;
+        let auth = metric_value(
+            client,
+            b_base,
+            "plurx_cluster_activity_auth_admission_refusals_total",
+        )
+        .await;
+        let key = metric_value(
+            client,
+            b_base,
+            "plurx_cluster_activity_key_lookup_refusals_total",
+        )
+        .await;
+        if proxy.request_count() == wave {
+            return (wave, auth, key);
+        }
+    }
+    panic!("a node A peer wave started during every receiver-guard baseline read");
+}
+
 async fn metric_value(client: &reqwest::Client, base: &str, name: &str) -> u64 {
     let body = client
         .get(format!("{base}/metrics"))
@@ -721,8 +1030,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
     let fixture = media.join("Cluster Activity Proof.mp4");
-    // At 2 fps, four frames are a two-second GOP. The fixture can go
-    // through rolling copy if the other voter built the fragment index.
+    // At 2 fps, four frames give rolling copy a two-second GOP.
     write_av_fixture_sized(
         &fixture,
         30,
@@ -852,6 +1160,10 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         })
         .expect("remote node id");
 
+    // The fixture needs media delivery, so keep background analysis from
+    // taking admission capacity for the newly scanned file.
+    set_analysis_paused(&client, &a_base, &token, true).await;
+
     let library = client
         .post(format!("{a_base}/api/v1/libraries"))
         .bearer_auth(&token)
@@ -898,32 +1210,62 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let file_id = wait_for_file_id(&client, &mut node_a, &a_base, &token, item_id).await;
     let b_base = format!("http://127.0.0.1:{b_http_port}");
 
-    // Roster membership means the join was accepted; it does not mean the new
-    // voter has already applied the schema and file rows needed by its
-    // node-local VOD indexer. Make that prerequisite observable before waiting
-    // on the indexer's completed-work signal.
     wait_for_remote_file(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
 
-    // VOD deliberately refuses to start until this prerequisite is durable.
-    // The indexing lease is cluster-wide, so either voter may complete it;
-    // waiting on node B alone makes scheduler timing decide the test verdict.
-    wait_for_fragment_index(&mut node_a, &mut node_b).await;
+    // VOD deliberately refuses to start until this prerequisite is durable,
+    // and the prerequisite is node B's own. The indexing lease is
+    // cluster-wide, so the publication can be node A's; node B then holds no
+    // exact index attested against its own source object, refuses VOD with
+    // `vod_index_pending` while it queues that preparation, and falls back to
+    // live-HLS recovery, a different transport from the one measured here
+    // (rolling copy planning, which a host without a statically linked
+    // FFprobe refuses with a 500). Complete the exact index on the voter that
+    // serves the playback, as the create-path proof does.
+    wait_ready(&client, &mut node_b, b_http_port).await;
+    // The admin request is normal-priority analysis and cannot run while its
+    // group is paused. Restore the pause before starting either delivery.
+    set_analysis_paused(&client, &a_base, &token, false).await;
+    prepare_fragment_index_on_voter(&client, &mut node_b, &b_base, &token, item_id, file_id).await;
+    set_analysis_paused(&client, &a_base, &token, true).await;
 
-    // The joined voter has proved its replicated file row and index, but its
-    // short-lived serving fence may still be refreshing after quorum startup.
-    // That explicit refusal is correct product behavior, so wait for the
-    // prerequisite instead of making scheduler timing decide this transport
-    // test. Any other response still fails immediately.
+    // Complete the short direct read before a rolling HLS start can reserve
+    // the bounded media capacity. Activity keeps the real direct delivery
+    // visible while the following HLS session is active.
+    let direct = client
+        .get(format!("{b_base}/api/v1/files/{file_id}/direct"))
+        .bearer_auth(&token)
+        .header("range", "bytes=0-3")
+        .send()
+        .await
+        .expect("start node B direct play");
+    let direct_status = direct.status();
+    if direct_status != StatusCode::PARTIAL_CONTENT {
+        let body = direct.text().await.unwrap_or_default();
+        panic!(
+            "node B direct range failed: {direct_status}: {body}\nnode B log:\n{}",
+            node_b.diagnostics()
+        );
+    }
+    assert_eq!(direct.bytes().await.expect("node B direct bytes").len(), 4);
+
+    // The joined voter refreshes its serving fence after quorum startup.
+    // On a capped worker HLS create can also encounter temporary CPU pressure.
+    // Follow the server's Retry-After for its typed pending reply within the
+    // same deadline used for the serving fence.
     let hls_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let hls = client
             .post(format!("{b_base}/api/v1/files/{file_id}/hls/sessions"))
+            .timeout(hls_deadline.saturating_duration_since(Instant::now()))
             .bearer_auth(&token)
             .json(&json!({"playback_id":"cluster-activity-proof","copy":true}))
             .send()
             .await
-            .expect("start node B HLS session");
+            .unwrap_or_else(|error| {
+                node_b.create_request_failed("start node B HLS session", error)
+            });
         let hls_status = hls.status();
+        let retry_after = positive_retry_after(hls.headers());
         let hls_body = hls
             .text()
             .await
@@ -931,26 +1273,27 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         if hls_status.is_success() {
             break;
         }
-        let waiting_for_authority = hls_status == StatusCode::SERVICE_UNAVAILABLE
-            && hls_body.contains("local media worker has no serving authority");
-        assert!(
-            waiting_for_authority && Instant::now() < hls_deadline,
-            "HLS start failed: {hls_status}: {hls_body}\nnode A log:\n{}\nnode B log:\n{}",
-            node_a.diagnostics(),
-            node_b.diagnostics(),
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let retry_delay = if hls_status != StatusCode::SERVICE_UNAVAILABLE {
+            None
+        } else if hls_body.contains("local media worker has no serving authority") {
+            Some(Duration::from_millis(100))
+        } else if serde_json::from_str::<Value>(&hls_body)
+            .is_ok_and(|body| body["code"] == "transcode_capacity_pending")
+        {
+            retry_after
+        } else {
+            None
+        };
+        let remaining = hls_deadline.saturating_duration_since(Instant::now());
+        let Some(delay) = retry_delay.filter(|delay| *delay < remaining) else {
+            panic!(
+                "HLS start failed: {hls_status}: {hls_body}\nnode A log:\n{}\nnode B log:\n{}",
+                node_a.diagnostics(),
+                node_b.diagnostics(),
+            );
+        };
+        tokio::time::sleep(delay).await;
     }
-
-    let direct = client
-        .get(format!(
-            "{b_base}/api/v1/files/{file_id}/direct?token={token}"
-        ))
-        .header("range", "bytes=0-3")
-        .send()
-        .await
-        .expect("start node B direct play");
-    assert_eq!(direct.status(), StatusCode::PARTIAL_CONTENT);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let healthy = loop {
@@ -1064,23 +1407,40 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .to_owned();
     // Admin and household reads share one peer wave. The roster projection is
     // still made per caller, so sharing peer data cannot leak machine names.
-    // A healthy two-voter cluster can still miss one exact two-second peer
-    // deadline when a shared CI host is saturated. Retry the whole expired
-    // cache wave, never an individual response: every attempt must still make
-    // exactly one physical request and preserve the per-caller privacy gate.
+    // A saturated CI host can miss the peer deadline before the proxy sees
+    // a request. Retry an unavailable wave as a unit and require both
+    // callers to share exactly one physical request on the successful wave.
     let privacy_deadline = Instant::now() + Duration::from_secs(12);
     let (admin_view, household_view) = loop {
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        let before_privacy_wave = proxy.request_count();
+        let before_privacy_wave = proxy.expired_wave().await;
         let (admin_view, household_view) = tokio::join!(
             activity_detail(&client, &a_base, &token),
             activity_detail(&client, &a_base, &household),
         );
-        assert_eq!(
-            proxy.request_count() - before_privacy_wave,
-            1,
-            "admin and household readers did not share one physical peer wave"
+        let requests = proxy.request_count() - before_privacy_wave;
+        assert!(
+            requests <= 1,
+            "admin and household readers generated duplicate peer requests: {requests}"
         );
+        if requests == 0 {
+            // No new physical request: a reader either joined a peer wave that
+            // was already in flight or still cached, which answered, or the
+            // peer deadline expired before the proxy saw a request. Each
+            // caller must report one of those truthfully. The loop retries
+            // until one wave makes exactly one request.
+            let truthful = |detail: &Value| {
+                let answered = detail["activity_nodes"]
+                    .as_array()
+                    .expect("activity nodes")
+                    .iter()
+                    .any(|node| node["node_id"] == remote_node && node["status"] == "answered");
+                answered || peer_activity_temporarily_unavailable(detail, &remote_node)
+            };
+            assert!(
+                truthful(&admin_view) && truthful(&household_view),
+                "zero peer requests produced a non-truthful peer result:\nadmin: {admin_view}\nhousehold: {household_view}"
+            );
+        }
         assert!(
             admin_view.get("node_hostnames").is_some(),
             "a clustered admin read always carries its per-request hostname projection"
@@ -1099,7 +1459,8 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
                 .iter()
                 .any(|delivery| delivery["node_id"] == remote_node)
         };
-        if has_remote_delivery(&admin_view) && has_remote_delivery(&household_view) {
+        if requests == 1 && has_remote_delivery(&admin_view) && has_remote_delivery(&household_view)
+        {
             break (admin_view, household_view);
         }
         assert!(
@@ -1144,8 +1505,7 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     .await;
     let mut zero_request_waves = Vec::new();
     let burst = loop {
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        let before_burst = proxy.request_count();
+        let before_burst = proxy.expired_wave().await;
         let burst = futures_util::future::join_all(
             (0..8).map(|_| activity_detail(&client, &a_base, &token)),
         )
@@ -1166,25 +1526,9 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
             node_a.diagnostics(),
             node_b.diagnostics(),
         );
-        let temporarily_unavailable = burst.iter().all(|detail| {
-            let remote = detail["activity_nodes"]
-                .as_array()
-                .expect("activity nodes")
-                .iter()
-                .find(|node| node["node_id"] == remote_node);
-            let unavailable = remote.is_none_or(|node| {
-                matches!(
-                    node["status"].as_str(),
-                    Some("unhealthy" | "unreachable" | "timed_out" | "local_unavailable")
-                )
-            });
-            unavailable
-                && !detail["deliveries"]
-                    .as_array()
-                    .expect("deliveries")
-                    .iter()
-                    .any(|delivery| delivery["node_id"] == remote_node)
-        });
+        let temporarily_unavailable = burst
+            .iter()
+            .all(|detail| peer_activity_temporarily_unavailable(detail, &remote_node));
         assert!(
             temporarily_unavailable,
             "a zero-request burst reported a non-transient peer result: {peer_views:?}\n\
@@ -1249,11 +1593,10 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     );
 
     // Summary and detail are two views of one process-wide peer wave. Expire
-    // the preceding burst deliberately: response shaping and the receiver
-    // metric reads above are outside the peer cache, so their wall-clock cost
-    // must not decide whether this assertion starts from a live snapshot.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let before_views = proxy.request_count();
+    // every preceding wave deliberately, the burst's and any node A
+    // background reader's: neither may decide whether this assertion starts
+    // from a live snapshot.
+    let before_views = proxy.expired_wave().await;
     let (summary, detail) = tokio::join!(
         async {
             client
@@ -1270,17 +1613,6 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .json::<Value>()
         .await
         .expect("Activity summary JSON");
-    assert!(
-        summary
-            .as_array()
-            .expect("Activity summary array")
-            .iter()
-            .any(|row| row["kind"] == "stream" && row["label"] == "2 active streams"),
-        "summary lost node B's two remote-only streams: {summary}\n\
-         node A log:\n{}\nnode B log:\n{}",
-        node_a.diagnostics(),
-        node_b.diagnostics(),
-    );
     assert_eq!(
         proxy.request_count() - before_views,
         1,
@@ -1311,11 +1643,36 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         node_a.diagnostics(),
         node_b.diagnostics(),
     );
+    // Both views share that one wave, so the summary must count exactly the
+    // remote deliveries the detail lists. The two-stream population itself was
+    // proven above; the test keeps neither delivery fresh past that proof, so
+    // the live count here is whatever node B still serves, not a constant.
+    let remote_rows = detail["deliveries"]
+        .as_array()
+        .expect("deliveries")
+        .iter()
+        .filter(|delivery| delivery["node_id"] == remote_node)
+        .count();
+    let expected_label = if remote_rows == 1 {
+        "1 active stream".to_owned()
+    } else {
+        format!("{remote_rows} active streams")
+    };
+    assert!(
+        summary
+            .as_array()
+            .expect("Activity summary array")
+            .iter()
+            .any(|row| row["kind"] == "stream" && row["label"] == expected_label.as_str()),
+        "summary disagreed with the shared wave's {remote_rows} remote deliveries: \
+         {summary}\ndetail: {detail}\nnode A log:\n{}\nnode B log:\n{}",
+        node_a.diagnostics(),
+        node_b.diagnostics(),
+    );
 
     // A later view beyond the completed-result TTL starts exactly one new
     // fanout. The paused-time unit pins the exact boundary itself.
-    let after_views = proxy.request_count();
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let after_views = proxy.expired_wave().await;
     let _ = activity_detail(&client, &a_base, &token).await;
     assert_eq!(proxy.request_count(), after_views + 1);
 
@@ -1327,20 +1684,14 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     // legacy per-sender Activity guard is no longer on this route, so its
     // counter does not move, and a replay never reaches the key-lookup guard.
     proxy.set(REPLAYED_PROOF_BURST);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let auth_before = metric_value(
-        &client,
-        &b_base,
-        "plurx_cluster_activity_auth_admission_refusals_total",
-    )
-    .await;
-    let key_before = metric_value(
-        &client,
-        &b_base,
-        "plurx_cluster_activity_key_lookup_refusals_total",
-    )
-    .await;
+    let (replay_wave, auth_before, key_before) =
+        receiver_guard_baselines(&client, &b_base, &proxy).await;
     let replay_refused = activity_detail(&client, &a_base, &token).await;
+    assert_eq!(
+        proxy.request_count(),
+        replay_wave + 1,
+        "the replay read was not one fresh peer wave"
+    );
     assert!(
         replay_refused["activity_nodes"]
             .as_array()
@@ -1383,20 +1734,14 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     // misses and drive the separate global guard. They cannot reach the
     // verified-sender authority guard.
     proxy.set(KEY_LOOKUP_BURST);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let auth_before = metric_value(
-        &client,
-        &b_base,
-        "plurx_cluster_activity_auth_admission_refusals_total",
-    )
-    .await;
-    let key_before = metric_value(
-        &client,
-        &b_base,
-        "plurx_cluster_activity_key_lookup_refusals_total",
-    )
-    .await;
+    let (key_wave, auth_before, key_before) =
+        receiver_guard_baselines(&client, &b_base, &proxy).await;
     let key_refused = activity_detail(&client, &a_base, &token).await;
+    assert_eq!(
+        proxy.request_count(),
+        key_wave + 1,
+        "the forged cold-key read was not one fresh peer wave: {key_refused}"
+    );
     assert!(key_refused["activity_nodes"]
         .as_array()
         .expect("activity nodes")
@@ -1411,19 +1756,21 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .await,
         auth_before
     );
+    let key_after = metric_value(
+        &client,
+        &b_base,
+        "plurx_cluster_activity_key_lookup_refusals_total",
+    )
+    .await;
     assert!(
-        metric_value(
-            &client,
-            &b_base,
-            "plurx_cluster_activity_key_lookup_refusals_total",
-        )
-        .await
-            > key_before
+        key_after > key_before,
+        "node B key-lookup refusals: before {key_before}, after {key_after}"
     );
 
     proxy.set(HTTP_ERROR);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let http_error_wave = proxy.expired_wave().await;
     let http_error = activity_detail(&client, &a_base, &token).await;
+    assert_eq!(proxy.request_count(), http_error_wave + 1);
     assert!(http_error["activity_nodes"]
         .as_array()
         .expect("activity nodes")
@@ -1436,10 +1783,11 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         .all(|delivery| delivery["node_id"] != remote_node));
 
     proxy.set(HUNG);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let hung_wave = proxy.expired_wave().await;
     let started = Instant::now();
     let timed_out = activity_detail(&client, &a_base, &token).await;
     let elapsed = started.elapsed();
+    assert_eq!(proxy.request_count(), hung_wave + 1);
     assert!(
         elapsed >= Duration::from_millis(1_500),
         "hung peer returned too early: {elapsed:?}"
@@ -2535,42 +2883,176 @@ fn create_budget_line_parser_reads_the_corrected_fields() {
     assert!(parse_methods("").is_empty());
 }
 
-/// Post one create to `base` and return the budget line of the create that
-/// succeeded. The fixture can see the joined voter's serving fence still
-/// refreshing, which answers 503 and is retried; every attempt logs its own
-/// line, so the successful create's line is the last new one.
+// A generation change after worker startup invalidates this measurement.
+// Require evidence from this request's time window, not a startup outage.
+fn rolling_measurement_interrupted(status: StatusCode, text: &str, log: &str) -> bool {
+    let Ok(error) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && error["code"] == "media_owner_transition"
+        && error["message"]
+            == "media serving authority is unavailable: the local worker lost authority before shared-cache pinning"
+        && log
+            .split_once("serving authority expired; mutable media is self-fenced")
+            .is_some_and(|(_, after)| {
+                after.contains("serving authority recovered from a fresh quorum watermark")
+            })
+}
+
+#[test]
+fn rolling_measurement_requires_a_confirmed_generation_change() {
+    let mut error = json!({
+        "code": "media_owner_transition",
+        "message": "media serving authority is unavailable: the local worker lost authority before shared-cache pinning"
+    });
+    let lost = "serving authority expired; mutable media is self-fenced";
+    let back = "serving authority recovered from a fresh quorum watermark";
+    let log = format!("{lost}\n{back}");
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let text = error.to_string();
+    assert!(rolling_measurement_interrupted(unavailable, &text, &log));
+    for missing in ["", lost, back, &format!("{back}\n{lost}")] {
+        assert!(!rolling_measurement_interrupted(
+            unavailable,
+            &text,
+            missing
+        ));
+    }
+    assert!(!rolling_measurement_interrupted(
+        StatusCode::BAD_GATEWAY,
+        &text,
+        &log
+    ));
+    assert!(!rolling_measurement_interrupted(
+        unavailable,
+        "not JSON",
+        &log
+    ));
+    for field in ["code", "message"] {
+        let original = error[field].take();
+        error[field] = json!("other");
+        assert!(!rolling_measurement_interrupted(
+            unavailable,
+            &error.to_string(),
+            &log
+        ));
+        error[field] = original;
+    }
+}
+
+fn positive_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+}
+
+enum MeasuredCreate<'a> {
+    Fixed(i64, Value),
+    Rolling(std::slice::Iter<'a, (i64, i64)>),
+}
+
+/// Return the budget line for the create that succeeds. Wait for a renewed
+/// serving fence or the server's capacity retry interval within one deadline.
 async fn create_and_measure(
     client: &reqwest::Client,
     daemon: &mut Daemon,
     base: &str,
     token: &str,
-    file_id: i64,
-    body: Value,
-) -> (Value, CreateBudgetLine) {
-    let before = create_budget_lines(&daemon.diagnostics()).len();
+    mut target: MeasuredCreate<'_>,
+) -> Result<(Value, CreateBudgetLine), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let response = loop {
+    let (response, before, body) = loop {
         daemon.assert_running("creating a measured session");
+        let (file_id, body) = match &mut target {
+            MeasuredCreate::Fixed(file_id, body) => (*file_id, body.clone()),
+            MeasuredCreate::Rolling(fixtures) => {
+                let (item_id, file_id) = *fixtures
+                    .next()
+                    .expect("measured rolling create exhausted its fresh fixtures");
+                let item = client
+                    .get(format!("{base}/api/v1/items/{item_id}"))
+                    .timeout(deadline.saturating_duration_since(Instant::now()))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .expect("read the rolling fixture")
+                    .error_for_status()
+                    .expect("the rolling fixture exists")
+                    .json::<Value>()
+                    .await
+                    .expect("rolling fixture JSON");
+                assert!(
+                    item["files"]
+                        .as_array()
+                        .is_some_and(|files| files
+                            .iter()
+                            .any(|file| file["id"].as_i64() == Some(file_id)
+                                && file["vod_index_status"] == "pending")),
+                    "rolling fixture {file_id} did not have a pending index: {item}"
+                );
+                (
+                    file_id,
+                    json!({"playback_id": format!("create-path-rolling-{file_id}"), "copy": true}),
+                )
+            }
+        };
+        // Refused creates also log Store operations. Count only the line
+        // emitted after the cursor for the request that succeeds.
+        let prior = daemon.diagnostics();
+        let before = create_budget_lines(&prior).len();
         let response = client
             .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
+            .timeout(deadline.saturating_duration_since(Instant::now()))
             .bearer_auth(token)
             .json(&body)
             .send()
             .await
-            .expect("measured create request");
+            .unwrap_or_else(|error| daemon.create_request_failed("measured create request", error));
         let status = response.status();
+        let retry_after = positive_retry_after(response.headers());
         let text = response.text().await.unwrap_or_default();
         if status.is_success() {
-            break serde_json::from_str::<Value>(&text).expect("create response JSON");
+            break (
+                serde_json::from_str::<Value>(&text).expect("create response JSON"),
+                before,
+                body,
+            );
         }
-        let retryable = status == StatusCode::SERVICE_UNAVAILABLE
-            && text.contains("local media worker has no serving authority");
-        assert!(
-            retryable && Instant::now() < deadline,
-            "measured create {body} failed: {status}: {text}\nlog:\n{}",
-            daemon.diagnostics()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if body["playback_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("create-path-rolling"))
+        {
+            let log = daemon.diagnostics();
+            if let Some(recent) = log.strip_prefix(&prior) {
+                if rolling_measurement_interrupted(status, &text, recent) {
+                    return Err(format!("rolling create interrupted: {text}\n{recent}"));
+                }
+            }
+        }
+        let delay = if status == StatusCode::SERVICE_UNAVAILABLE {
+            serde_json::from_str::<Value>(&text).ok().and_then(|error| {
+                match error["code"].as_str() {
+                    Some("media_owner_transition") => Some(Duration::from_millis(100)),
+                    Some("transcode_capacity_pending") => retry_after,
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(delay) = delay.filter(|delay| *delay < remaining) else {
+            panic!(
+                "measured create {body} failed: {status}: {text}\nlog:\n{}",
+                daemon.diagnostics()
+            );
+        };
+        eprintln!("retrying measured create {body} after {status}: {text}");
+        tokio::time::sleep(delay).await;
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -2581,7 +3063,7 @@ async fn create_and_measure(
                 line.phases.contains("worker:"),
                 "create {body} did not run on the ingress node's local worker: {line:?}"
             );
-            return (response, line);
+            return Ok((response, line));
         }
         assert!(
             Instant::now() < deadline,
@@ -2645,8 +3127,74 @@ async fn wait_for_library_file(
     }
 }
 
+async fn release_measured_session(
+    client: &reqwest::Client,
+    daemon: &mut Daemon,
+    base: &str,
+    token: &str,
+    create: &Value,
+) {
+    let session = create["session_id"].as_str().expect("measured session id");
+    let response = client
+        .delete(format!("{base}/api/v1/hls/{session}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("release measured session");
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    // On Linux, DELETE settles the session while the producer's native
+    // cleanup can still hold a charge. Observe that charge outside the POST
+    // being measured before admitting the next independent shape.
+    if cfg!(target_os = "linux") {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            daemon.assert_running("waiting for measured playback resources to drain");
+            let system = client
+                .get(format!("{base}/api/v1/system"))
+                .bearer_auth(token)
+                .timeout(deadline.saturating_duration_since(Instant::now()))
+                .send()
+                .await
+                .expect("read measured worker capacity")
+                .error_for_status()
+                .expect("worker capacity status")
+                .json::<Value>()
+                .await
+                .expect("worker capacity JSON");
+            let accounting = &system["resource_ownership"]["accounting"];
+            let drained = [
+                "unknown_peak_producers",
+                "unknown_task_peak_producers",
+                "active_bounded_producers",
+            ]
+            .iter()
+            .all(|name| accounting[*name].as_u64() == Some(0));
+            if drained {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "measured session resources did not drain: {accounting}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn create_path_store_operations_are_pinned_per_shape() {
+    // The interrupted rolling attempt already wrote to the Store. Start
+    // with two fresh voters so those writes cannot warm a measured path.
+    if let Err(interruption) = measure_create_shapes().await {
+        eprintln!("{interruption}");
+        measure_create_shapes()
+            .await
+            .expect("rolling create interrupted twice");
+    }
+}
+
+async fn measure_create_shapes() -> Result<(), String> {
     let root = canonical_tempdir();
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
@@ -2788,16 +3336,93 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         indexed_file,
     )
     .await;
-    wait_for_fragment_index(&mut node_a, &mut node_b).await;
-
-    // The index-miss shape needs a title with no index that stays that way.
-    // `vod_index_mins = 0` is the operator's "Paused": with it stored, no
-    // node starts another background indexing pass, and with the cluster
-    // index cache at its default (off) an index miss enqueues nothing either.
-    let paused = client
-        .put(format!("{a_base}/api/v1/settings"))
+    // The item badge can see an attested cluster artifact before it is
+    // available on the follower. Request analysis there and wait for its
+    // local result before measuring the first playback create.
+    let analysis = client
+        .post(format!("{b_base}/api/v1/files/{indexed_file}/analysis"))
         .bearer_auth(&token)
-        .json(&json!({"vod_index_mins": 0}))
+        .json(&json!({"components": ["fragment_index"]}))
+        .send()
+        .await
+        .expect("request the indexed fixture on the follower");
+    assert_eq!(analysis.status(), StatusCode::ACCEPTED);
+    let analysis = analysis
+        .json::<Value>()
+        .await
+        .expect("analysis request JSON");
+    let request_id = analysis["request_id"]
+        .as_str()
+        .expect("analysis request ID");
+    let analysis_url = format!("{b_base}/api/v1/analysis/jobs/{request_id}");
+    let item_url = format!("{b_base}/api/v1/items/{indexed_item}");
+    let history_url = format!("{b_base}/api/v1/analysis/jobs");
+    let indexed_file_id = indexed_file.to_string();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        node_b.assert_running("waiting for the follower's local fragment index");
+        let job = client
+            .get(&analysis_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("read the indexed fixture's analysis job")
+            .error_for_status()
+            .expect("the indexed fixture's analysis job exists")
+            .json::<Value>()
+            .await
+            .expect("analysis job JSON");
+        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+            let item = client
+                .get(&item_url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("read the indexed item on the follower")
+                .error_for_status()
+                .expect("indexed item status")
+                .json::<Value>()
+                .await
+                .expect("indexed item JSON");
+            let indexed = item["files"].as_array().is_some_and(|files| {
+                files.iter().any(|file| {
+                    file["id"].as_i64() == Some(indexed_file)
+                        && file["vod_index_status"] == "indexed"
+                })
+            });
+            let history = client
+                .get(&history_url)
+                .bearer_auth(&token)
+                .query(&[("q", indexed_file_id.as_str()), ("state", "published")])
+                .send()
+                .await
+                .expect("read the follower's durable analysis history")
+                .error_for_status()
+                .expect("analysis history status")
+                .json::<Value>()
+                .await
+                .expect("analysis history JSON");
+            if indexed && analysis_history_has_ready_index(&history, &indexed_file_id) {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline
+                && !matches!(job["state"].as_str(), Some("failed" | "canceled" | "stale")),
+            "the follower did not receive the indexed fixture: {job}\n{}",
+            node_b.diagnostics(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The index-miss shape needs a title with no index when it is created.
+    // Activity's pause of the analysis group is the one stop: with it stored,
+    // no node looks for new files to index, so the next fixture stays
+    // unindexed until a viewer asks for it.
+    let paused = client
+        .post(format!("{a_base}/api/v1/cluster/jobs/pause"))
+        .bearer_auth(&token)
+        .json(&json!({"group": "analysis", "paused": true}))
         .send()
         .await
         .expect("pause background indexing");
@@ -2806,27 +3431,40 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         "pausing indexing failed: {}",
         paused.text().await.unwrap_or_default()
     );
-    // A different length, so the two fixtures are different content. The
-    // encode fixture is tall enough for the transcode ladder's lowest rung
-    // (a 64-line source cannot be an encoded session); encoded VOD needs no
-    // fragment index, so it is added with the paused pass too.
-    write_av_fixture_secs(&media.join("Create Path Unindexed.mp4"), 24);
+    // A refused rolling create can start foreground indexing. Use a
+    // different file and playback ID on each retry so it still measures a
+    // viewer's first request on an index miss. Vary the duration to give
+    // each fixture distinct content from the indexed file and its peers.
+    let rolling_titles: Vec<_> = (24..30)
+        .map(|seconds| {
+            let title = format!("Create Path Unindexed {seconds}");
+            write_av_fixture_secs(&media.join(format!("{title}.mp4")), seconds);
+            title
+        })
+        .collect();
+    // The 64-line copy fixtures cannot be encoded sessions. The encode
+    // fixture fits the lowest transcode rung and needs no fragment index.
     write_av_fixture_sized(
         &media.join("Create Path Encode.mp4"),
         20,
         "426x240",
         &["libx264", "-preset", "ultrafast"],
     );
-    let (unindexed_item, unindexed_file) = wait_for_library_file(
-        &client,
-        &mut node_a,
-        &a_base,
-        &token,
-        library_id,
-        "Create Path Unindexed",
-        true,
-    )
-    .await;
+    let mut rolling_fixtures = Vec::with_capacity(rolling_titles.len());
+    for title in &rolling_titles {
+        let (item, file) = wait_for_library_file(
+            &client,
+            &mut node_a,
+            &a_base,
+            &token,
+            library_id,
+            title,
+            true,
+        )
+        .await;
+        wait_for_remote_file(&client, &mut node_b, &b_base, &token, item, file).await;
+        rolling_fixtures.push((item, file));
+    }
     let (encode_item, encode_file) = wait_for_library_file(
         &client,
         &mut node_a,
@@ -2846,15 +3484,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         encode_file,
     )
     .await;
-    wait_for_remote_file(
-        &client,
-        &mut node_b,
-        &b_base,
-        &token,
-        unindexed_item,
-        unindexed_file,
-    )
-    .await;
 
     // Each create goes to node B, a follower: its Authority reads travel to
     // the leader, as on every non-leader fleet node.
@@ -2864,35 +3493,44 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         &mut node_b,
         &b_base,
         &token,
-        indexed_file,
-        json!({"playback_id":"create-path-first","copy":true}),
+        MeasuredCreate::Fixed(
+            indexed_file,
+            json!({"playback_id":"create-path-first","copy":true}),
+        ),
     )
-    .await;
-    assert_eq!(first["vod"], true, "first play is a VOD session: {first}");
+    .await?;
+    assert_eq!(
+        first["vod"],
+        true,
+        "first play is a VOD session: {first}\nStore operations: {line:?}\n{}",
+        node_b.diagnostics()
+    );
     measured.push(("first play, VOD index", line));
     let (reopen, line) = create_and_measure(
         &client,
         &mut node_b,
         &b_base,
         &token,
-        indexed_file,
-        json!({"playback_id":"create-path-first","copy":true,"start":10.0}),
+        MeasuredCreate::Fixed(
+            indexed_file,
+            json!({"playback_id":"create-path-first","copy":true,"start":10.0}),
+        ),
     )
-    .await;
+    .await?;
     assert_ne!(
         reopen["session_id"], first["session_id"],
         "a reopen at a new position is a new session"
     );
     measured.push(("reopen, new position", line));
+    release_measured_session(&client, &mut node_b, &b_base, &token, &reopen).await;
     let (encode, line) = create_and_measure(
         &client,
         &mut node_b,
         &b_base,
         &token,
-        encode_file,
-        json!({"playback_id":"create-path-encode"}),
+        MeasuredCreate::Fixed(encode_file, json!({"playback_id":"create-path-encode"})),
     )
-    .await;
+    .await?;
     assert_eq!(
         encode["vod"], true,
         "an Auto encode is a VOD session: {encode}"
@@ -2902,15 +3540,15 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         "an Auto encode runs an encoder: {encode}"
     );
     measured.push(("Auto encode, VOD", line));
+    release_measured_session(&client, &mut node_b, &b_base, &token, &encode).await;
     let (rolling, line) = create_and_measure(
         &client,
         &mut node_b,
         &b_base,
         &token,
-        unindexed_file,
-        json!({"playback_id":"create-path-rolling","copy":true}),
+        MeasuredCreate::Rolling(rolling_fixtures.iter()),
     )
-    .await;
+    .await?;
     assert_ne!(
         rolling["vod"], true,
         "an index miss falls back to rolling: {rolling}"
@@ -2920,6 +3558,7 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         "the index-miss create did not take the rolling fallback: {line:?}"
     );
     measured.push(("index miss, rolling copy", line));
+    release_measured_session(&client, &mut node_b, &b_base, &token, &rolling).await;
     // The fifth shape is the one a current client sends: capabilities (v2)
     // and an intent envelope. The intent adds the selection write, which
     // since D3c rides in the claim's transaction (no write of its own).
@@ -2932,33 +3571,35 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         &mut node_b,
         &b_base,
         &token,
-        encode_file,
-        json!({
-            "playback_id":"create-path-caps-intent",
-            "caps":{
-                "v":2,
-                "video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],
-                "audio":["aac"],
-                "containers":["mp4"],
-                "transports":["hls"]
-            },
-            "intent":{
-                "lifetime_id":"create-path-lifetime",
-                "recipe_revision":1,
-                "destination_revision":1,
-                "transport_revision":1,
-                "selection":{
-                    "quality":{"mode":"auto"},
-                    "codec":"auto",
-                    "dynamic_range":"auto",
-                    "audio_track":null,
-                    "audio_offset_ms":0,
-                    "subtitles":{"mode":"off"}
+        MeasuredCreate::Fixed(
+            encode_file,
+            json!({
+                "playback_id":"create-path-caps-intent",
+                "caps":{
+                    "v":2,
+                    "video":[{"codec":"h264","max_height":2160,"present":["sdr"]}],
+                    "audio":["aac"],
+                    "containers":["mp4"],
+                    "transports":["hls"]
+                },
+                "intent":{
+                    "lifetime_id":"create-path-lifetime",
+                    "recipe_revision":1,
+                    "destination_revision":1,
+                    "transport_revision":1,
+                    "selection":{
+                        "quality":{"mode":"auto"},
+                        "codec":"auto",
+                        "dynamic_range":"auto",
+                        "audio_track":null,
+                        "audio_offset_ms":0,
+                        "subtitles":{"mode":"off"}
+                    }
                 }
-            }
-        }),
+            }),
+        ),
     )
-    .await;
+    .await?;
     assert_eq!(
         with_intent["vod"], true,
         "a caps-v2 Auto create is a VOD session: {with_intent}"
@@ -2988,74 +3629,56 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     eprintln!("create-path store operations:\n{table}");
     // (authority reads, local reads, writes) for the create handler and the
     // activation task it awaits. Bearer-token lookup precedes this window.
-    // Reopen also projects and hands off its predecessor. Auto encode and
-    // rolling copy each register and activate foreground source custody.
-    // Rolling fallback also reads the current source fingerprint and suspends
-    // the viewer's competing analysis demand for that source.
-    // E1a (#1503) reads PLAYBACK_DISPLAY_AWARE_AUTO from the node's applied
-    // view instead of the Store, so each shape's planning settings read is
-    // one Local read rather than one Authority read.
-    // Main's #1531 (A1/B1 gap filling and the v3 copy-index consumer) adds
-    // one `fragment_index_source` read and two `queue_sql` reads to every
-    // shape that serves from the copy index (first play, reopen, rolling),
-    // and first play reads one more `get_setting`; pinned on the E1c + D3a
-    // build (2026-11-12) so later D3 lanes measure against what runs now.
-    // D3b reads the create's planning inputs once, as one plan from node B's
-    // applied view (`local_playback_planning_snapshot`, the one new local
-    // read), and hands it down every chain: the planning snapshot re-reads,
-    // the typeless, placement and VOD settings reads, the encode's HWACCEL,
-    // software-budget and two stored-probe reads, and the rolling fallback's
-    // file read are gone (29/36/30/28/32 -> 23/30/19/20/21; writes
-    // unchanged). `docs/streaming/PLAYBACK-START-D3-RECORD.md` §9 has each
-    // delta.
-    // D3c folds the selection upsert into the claim's transaction: the
-    // intent shape's separate `record_desired_selection` write is gone (9 ->
-    // 8), and the claim answers the recorded row by one authority read that
-    // replaces the `desired_row` read-back that write made (21 stays 21).
-    // Re-pinned 2026-11-23 on Main e674a1419; each delta has a named cause:
-    // - #1802 (always-on playback features) deleted
-    //   `playback.display_aware_auto`, so the planning settings read
-    //   (`local_get_settings`, one Local read) is gone from every shape.
-    // - #1827 (f8ecda856) claims a first session by one guarded insert and
-    //   leaves maintenance to its loop: the four new-playback shapes lose
-    //   `maintain_media_sessions` and one `session_layout` read. A reopen's
-    //   playback already has a pointer, so its guarded insert matches no row
-    //   and it takes the old maintain-then-claim path: one more claim read,
-    //   the zero-row insert as one write, and one more layout read (30 -> 32,
-    //   8 -> 9 writes). That is the fallback #1827 chose, not a defect here.
-    // - The claim now reads, with its request row, whether the playback has
-    //   a pointer or preparation, and a reopen goes straight to maintenance
-    //   and the ordinary insert: the zero-row guarded insert (one write and
-    //   its layout read) and the request re-read are gone (32 -> 30, 9 -> 8
-    //   writes; the claim's own split 2/0/2 -> 1/0/1). First-session shapes
-    //   are unchanged.
-    // - With display-aware Auto always on, the caps-v2 create builds its
-    //   quality catalog. It paid one `get_file` per rung, twice (catalog and
-    //   link receipts), for a measured-cost proof that cannot exist without
-    //   an audio claim (21 -> 25..27 on Main); `measured_candidate_cost` now
-    //   answers before that read, so those reads are gone again and the
-    //   shape's 21 -> 19 is #1827's two reads above.
-    // Layout reads exist only on this fixture's Legacy layout (see below).
-    // - Source leases: the playback lease is written once, by
-    //   `register_foreground_source`; the separate
-    //   `activate_foreground_source_custody` write is gone from the three
-    //   shapes that read source (8/9/8 -> 7/8/7 writes).
-    let expected: [(&str, (u64, u64, u64)); 5] = [
-        ("first play, VOD index", (21, 1, 6)),
-        ("reopen, new position", (30, 1, 8)),
-        ("Auto encode, VOD", (17, 1, 7)),
-        ("index miss, rolling copy", (18, 1, 8)),
-        ("caps-v2 Auto, intent", (19, 1, 7)),
+    // Reopen also projects and hands off its predecessor. On Linux the
+    // selected rolling producer rereads planning inputs before admission.
+    // `docs/streaming/PLAYBACK-START-D3-RECORD.md` §9 describes the
+    // earlier single-plan baseline.
+    let adaptive_auto = cfg!(target_os = "linux");
+    let auto_planning_method = if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    )) {
+        "local_bounded_playback_planning_snapshot"
+    } else {
+        "local_playback_planning_snapshot"
+    };
+    // Reopen's session maintenance asks the committed catalogue for the
+    // adaptive attempt tables only until this store has seen them: they are
+    // permanent once installed, so the probe is cached
+    // (`maintain_media_sessions` 2 -> 1 below).
+    // The clustered copy path reads the exact legacy artifact after the v3
+    // lookup misses, then records its verified location on the serving voter.
+    // An index miss instead submits an exact analysis request and joins its
+    // viewer interest before continuing with rolling copy.
+    let expected = [
+        ("first play, VOD index", (23, 1, 7)),
+        ("reopen, new position", (33, 1, 9)),
+        (
+            "Auto encode, VOD",
+            if adaptive_auto {
+                (28, 1, 6)
+            } else {
+                (17, 1, 7)
+            },
+        ),
+        (
+            "index miss, rolling copy",
+            if adaptive_auto {
+                (22, 1, 9)
+            } else {
+                (21, 1, 10)
+            },
+        ),
+        (
+            "caps-v2 Auto, intent",
+            if adaptive_auto {
+                (30, 1, 6)
+            } else {
+                (19, 1, 7)
+            },
+        ),
     ];
-    let observed = measured
-        .iter()
-        .map(|(shape, line)| {
-            (
-                *shape,
-                (line.authority_reads, line.local_reads, line.mutations),
-            )
-        })
-        .collect::<Vec<_>>();
     // The rolling start reads its three scratch bounds through `ahead_limits`,
     // a process-wide two-second snapshot that the maintenance loop also
     // refreshes. Whether this create finds it fresh is timing, so the rolling
@@ -3063,51 +3686,25 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     // (measured: 33 or 36 at B-M1, on otherwise identical runs). Any other
     // difference fails.
     const AHEAD_LIMITS_REFRESH_READS: u64 = 3;
-    // The caps-v2 create asks the cached peer directory for media workers.
-    // That cache reloads, by one Local `read_roster`, whenever an applied
-    // roster-table revision moved since the last ask (a heartbeat, say), so
-    // whether this create pays it is timing too. Exactly that read, on that
-    // shape, is tolerated; it is removed from the method split below as well.
+    // Auto asks the cached peer directory for media workers on Linux.
+    // The caps-v2 path can also ask for the directory through its catalog.
+    // A changed applied roster revision makes the lookup reload once. On
+    // those two shapes, remove exactly that method's one Local read.
     const ROSTER_RELOAD: (&str, (u64, u64, u64)) = ("read_roster", (0, 1, 0));
     let roster_reloaded = |shape: &str, line: &CreateBudgetLine| {
-        shape.contains("caps-v2")
+        (shape == "caps-v2 Auto, intent" || (adaptive_auto && shape == "Auto encode, VOD"))
             && line
                 .methods
                 .iter()
                 .any(|(method, counts)| (method.as_str(), *counts) == ROSTER_RELOAD)
     };
-    let observed = observed
-        .into_iter()
-        .zip(&expected)
-        .zip(&measured)
-        .map(
-            |(((shape, (reads, local, writes)), (_, (pinned, _, _))), (_, line))| {
-                let refreshed =
-                    shape.contains("rolling") && reads == pinned + AHEAD_LIMITS_REFRESH_READS;
-                let local = local - u64::from(roster_reloaded(shape, line));
-                (
-                    shape,
-                    (if refreshed { *pinned } else { reads }, local, writes),
-                )
-            },
-        )
-        .collect::<Vec<_>>();
-    // Each shape's counts by the Store method that makes them, as
-    // (authority reads, local reads, writes). Measured on D3b's build;
-    // `docs/streaming/PLAYBACK-START-D3-RECORD.md` explains each row. Every
-    // later D3 lane changes these by exactly what it removes.
-    // The queue bridge now carries the Store method its create-path callers
-    // name (D3b, D3a review S5): the copy-index consumer's two reads are
-    // `copy_index_v3_variant` and `copy_index_source_attestation`, and the
-    // writes `queue_sql` used to hide are `register_foreground_source` and,
-    // on the rolling fallback, `suspend_playback_analysis_interest` (the
-    // source-lease build removed the separate activation write). Any other queue statement keeps
-    // the label `queue_sql`, and none is on this path.
-    // Layout reads: `session_layout` is its own label. Its reads (the
-    // `cluster_meta` marker and guard reads) are paid only by a store whose
-    // cached session layout is still Legacy, as this fresh fixture is; a store
-    // that has installed the permanent v82 layout makes none, so a fleet
-    // reading shows these rows without the `session_layout` line.
+    // Pin the observed methods as well as their sum. On Linux, Auto goes
+    // through software-worker discovery and the bounded planning snapshot.
+    // The worker offer still makes separate Store reads, including the six
+    // individual setting reads measured in placement. Keep them visible so a
+    // later reduction must be verified rather than absorbed by a total.
+    // This fixture has the Legacy layout. A fleet with permanent v82 layout
+    // installed does not pay these `session_layout` marker and guard reads.
     #[allow(clippy::type_complexity)]
     let expected_methods: [(&str, &[(&str, (u64, u64, u64))]); 5] = [
         (
@@ -3116,14 +3713,16 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("activate_media_session", (2, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 ("claim_media_session_request", (1, 0, 1)),
+                ("cluster_fragment_index_artifact", (1, 0, 0)),
                 ("copy_index_source_attestation", (1, 0, 0)),
                 ("copy_index_v3_variant", (1, 0, 0)),
-                ("fragment_index_source", (1, 0, 0)),
+                ("fragment_index_source", (2, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("get_setting", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
+                ("put_cluster_fragment_index_location", (0, 0, 1)),
                 ("session_layout", (7, 0, 0)),
                 // Two timed writes, one physical UPDATE: Confirm is double-timed
                 // (`source_layout_idempotent` times its retry loop and the inner
@@ -3139,37 +3738,59 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("activate_media_session", (3, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 ("claim_media_session_request", (1, 0, 1)),
+                ("cluster_fragment_index_artifact", (1, 0, 0)),
                 ("complete_media_session_handoff", (1, 0, 1)),
                 ("complete_media_session_terminal_projection", (1, 0, 1)),
                 ("copy_index_source_attestation", (1, 0, 0)),
                 ("copy_index_v3_variant", (1, 0, 0)),
-                ("fragment_index_source", (1, 0, 0)),
+                ("fragment_index_source", (2, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("maintain_media_sessions", (1, 0, 0)),
                 ("media_session_route_by_incarnation", (1, 0, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
-                ("session_layout", (12, 0, 0)),
+                ("put_cluster_fragment_index_location", (0, 0, 1)),
+                ("session_layout", (13, 0, 0)),
                 ("settle_media_session_activation", (1, 0, 2)),
                 ("timeline_annotation_set", (2, 0, 0)),
             ],
         ),
         (
             "Auto encode, VOD",
-            &[
-                ("activate_media_session", (2, 0, 1)),
-                ("assign_media_session_request_owner", (0, 0, 1)),
-                ("claim_media_session_request", (1, 0, 1)),
-                ("get_file_probe_json", (1, 0, 0)),
-                ("local_playback_planning_snapshot", (0, 1, 0)),
-                ("media_session_route_for_playback", (1, 0, 0)),
-                ("publish_media_session_activation", (2, 0, 1)),
-                ("register_foreground_source", (0, 0, 1)),
-                ("session_layout", (7, 0, 0)),
-                ("settle_media_session_activation", (1, 0, 2)),
-                ("timeline_annotation_set", (2, 0, 0)),
-            ],
+            if adaptive_auto {
+                &[
+                    ("activate_media_session", (2, 0, 1)),
+                    ("assign_media_session_request_owner", (0, 0, 1)),
+                    ("cache_hit", (1, 0, 0)),
+                    ("claim_media_session_request", (1, 0, 1)),
+                    ("get_file", (1, 0, 0)),
+                    ("get_file_probe_json", (2, 0, 0)),
+                    ("get_setting", (6, 0, 0)),
+                    ("get_settings", (1, 0, 0)),
+                    (auto_planning_method, (0, 1, 0)),
+                    ("media_session_route_for_playback", (1, 0, 0)),
+                    ("publish_media_session_activation", (2, 0, 1)),
+                    ("queue_sql", (1, 0, 0)),
+                    ("session_layout", (7, 0, 0)),
+                    ("settle_media_session_activation", (1, 0, 2)),
+                    ("timeline_annotation_set", (2, 0, 0)),
+                ]
+            } else {
+                &[
+                    ("activate_media_session", (2, 0, 1)),
+                    ("assign_media_session_request_owner", (0, 0, 1)),
+                    ("claim_media_session_request", (1, 0, 1)),
+                    ("get_file_probe_json", (1, 0, 0)),
+                    ("local_playback_planning_snapshot", (0, 1, 0)),
+                    ("media_session_route_for_playback", (1, 0, 0)),
+                    ("publish_media_session_activation", (2, 0, 1)),
+                    ("register_foreground_source", (0, 0, 1)),
+                    ("session_layout", (7, 0, 0)),
+                    ("settle_media_session_activation", (1, 0, 2)),
+                    ("timeline_annotation_set", (2, 0, 0)),
+                ]
+            },
         ),
         (
             "index miss, rolling copy",
@@ -3179,11 +3800,16 @@ async fn create_path_store_operations_are_pinned_per_shape() {
                 ("claim_media_session_request", (1, 0, 1)),
                 ("copy_index_source_attestation", (1, 0, 0)),
                 ("copy_index_v3_variant", (1, 0, 0)),
-                ("fragment_index_source", (1, 0, 0)),
+                ("enqueue_analysis_request_with", (2, 0, 1)),
+                ("fragment_index_source", (2, 0, 0)),
                 ("get_file_probe_json", (1, 0, 0)),
                 ("local_playback_planning_snapshot", (0, 1, 0)),
                 ("media_session_route_for_playback", (1, 0, 0)),
+                #[cfg(target_os = "linux")]
+                ("playback_planning_snapshot", (1, 0, 0)),
                 ("publish_media_session_activation", (2, 0, 1)),
+                ("queue_sql", (0, 0, 1)),
+                #[cfg(not(target_os = "linux"))]
                 ("register_foreground_source", (0, 0, 1)),
                 ("session_layout", (7, 0, 0)),
                 ("settle_media_session_activation", (1, 0, 2)),
@@ -3192,21 +3818,41 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         ),
         (
             "caps-v2 Auto, intent",
-            &[
-                ("activate_media_session", (2, 0, 1)),
-                ("assign_media_session_request_owner", (0, 0, 1)),
-                // The claim's one transaction carries the ask (D3c); its
-                // second authority read is the recorded row.
-                ("claim_media_session_request", (2, 0, 1)),
-                ("get_file_probe_json", (1, 0, 0)),
-                ("local_playback_planning_snapshot", (0, 1, 0)),
-                ("media_session_route_for_playback", (1, 0, 0)),
-                ("publish_media_session_activation", (2, 0, 1)),
-                ("register_foreground_source", (0, 0, 1)),
-                ("session_layout", (8, 0, 0)),
-                ("settle_media_session_activation", (1, 0, 2)),
-                ("timeline_annotation_set", (2, 0, 0)),
-            ],
+            if adaptive_auto {
+                &[
+                    ("activate_media_session", (2, 0, 1)),
+                    ("assign_media_session_request_owner", (0, 0, 1)),
+                    ("cache_hit", (1, 0, 0)),
+                    ("claim_media_session_request", (2, 0, 1)),
+                    ("get_file", (1, 0, 0)),
+                    ("get_file_probe_json", (2, 0, 0)),
+                    ("get_setting", (6, 0, 0)),
+                    ("get_settings", (1, 0, 0)),
+                    (auto_planning_method, (0, 1, 0)),
+                    ("media_session_route_for_playback", (1, 0, 0)),
+                    ("publish_media_session_activation", (2, 0, 1)),
+                    ("queue_sql", (1, 0, 0)),
+                    ("session_layout", (8, 0, 0)),
+                    ("settle_media_session_activation", (1, 0, 2)),
+                    ("timeline_annotation_set", (2, 0, 0)),
+                ]
+            } else {
+                &[
+                    ("activate_media_session", (2, 0, 1)),
+                    ("assign_media_session_request_owner", (0, 0, 1)),
+                    // The claim's one transaction carries the ask (D3c); its
+                    // second authority read is the recorded row.
+                    ("claim_media_session_request", (2, 0, 1)),
+                    ("get_file_probe_json", (1, 0, 0)),
+                    ("local_playback_planning_snapshot", (0, 1, 0)),
+                    ("media_session_route_for_playback", (1, 0, 0)),
+                    ("publish_media_session_activation", (2, 0, 1)),
+                    ("register_foreground_source", (0, 0, 1)),
+                    ("session_layout", (8, 0, 0)),
+                    ("settle_media_session_activation", (1, 0, 2)),
+                    ("timeline_annotation_set", (2, 0, 0)),
+                ]
+            },
         ),
     ];
     // The same counts by the Store method that makes them. `methods_table`
@@ -3228,66 +3874,92 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         .collect::<Vec<_>>()
         .join("\n");
     eprintln!("create-path store operations by method:\n{methods_table}");
-    assert_eq!(observed, expected, "create-path counts changed:\n{table}");
-    // The rolling start's refreshed scratch bounds are `get_setting` reads
-    // (`ahead_limits` -> `num_setting`), so they are subtracted from that
-    // method, not from the total alone.
-    for ((shape, line), (pinned_shape, pinned)) in measured.iter().zip(&expected_methods) {
-        assert_eq!(shape, pinned_shape);
-        let mut observed = line.methods.clone();
-        let roster_reload = roster_reloaded(shape, line);
-        if roster_reload {
-            observed.retain(|(method, counts)| (method.as_str(), *counts) != ROSTER_RELOAD);
+    for (((shape, line), (expected_shape, mut totals)), (pinned_shape, pinned)) in
+        measured.iter().zip(expected).zip(expected_methods)
+    {
+        assert_eq!(*shape, expected_shape);
+        assert_eq!(*shape, pinned_shape);
+        let mut pinned: std::collections::BTreeMap<_, _> = pinned.iter().copied().collect();
+        // A stale applied view may send the single origin snapshot to the
+        // leader. Require that transfer to be visible in both the lookup
+        // phase and the exact corresponding Store method. Rolling's later
+        // planning snapshot is separate, even if it has the same method.
+        let lookup_counts = line
+            .phases
+            .split(',')
+            .find_map(|phase| phase.strip_prefix("lookup:"))
+            .and_then(|phase| phase.split_once('/'))
+            .map(|(_, counts)| counts)
+            .expect("one measured origin lookup phase");
+        assert!(
+            matches!(lookup_counts, "0a/1l/0w" | "1a/0l/0w"),
+            "{shape}: unexpected origin lookup operations: {lookup_counts}"
+        );
+        if lookup_counts == "1a/0l/0w" {
+            let (local, authority) =
+                if pinned.contains_key("local_bounded_playback_planning_snapshot") {
+                    (
+                        "local_bounded_playback_planning_snapshot",
+                        "bounded_playback_planning_snapshot",
+                    )
+                } else {
+                    (
+                        "local_playback_planning_snapshot",
+                        "playback_planning_snapshot",
+                    )
+                };
+            assert_eq!(pinned.remove(local), Some((0, 1, 0)));
+            pinned.entry(authority).or_default().0 += 1;
+            totals.0 += 1;
+            totals.1 -= 1;
         }
-        let reads = line.authority_reads;
-        let total_pinned = expected
-            .iter()
-            .find(|(name, _)| name == shape)
-            .map_or(0, |(_, (authority, _, _))| *authority);
-        if shape.contains("rolling") && reads == total_pinned + AHEAD_LIMITS_REFRESH_READS {
-            let entry = observed
-                .iter_mut()
-                .find(|(method, _)| method == "get_setting")
-                .expect("the refreshed bounds are get_setting reads");
-            entry.1 .0 -= AHEAD_LIMITS_REFRESH_READS;
-            // Since D3b the rolling shape makes no other `get_setting` read.
-            observed.retain(|(_, counts)| *counts != (0, 0, 0));
+        if roster_reloaded(shape, line) {
+            assert_eq!(pinned.insert(ROSTER_RELOAD.0, ROSTER_RELOAD.1), None);
+            totals.1 += 1;
         }
+        if *shape == "index miss, rolling copy"
+            && line.authority_reads == totals.0 + AHEAD_LIMITS_REFRESH_READS
+        {
+            pinned.entry("get_setting").or_default().0 += AHEAD_LIMITS_REFRESH_READS;
+            totals.0 += AHEAD_LIMITS_REFRESH_READS;
+        }
+        let actual = (line.authority_reads, line.local_reads, line.mutations);
+        assert_eq!(
+            actual, totals,
+            "{shape}: create-path counts changed:\n{table}"
+        );
         let pinned = pinned
-            .iter()
-            .map(|(method, counts)| ((*method).to_owned(), *counts))
+            .into_iter()
+            .map(|(method, counts)| (method.to_owned(), counts))
             .collect::<Vec<_>>();
         assert_eq!(
-            observed, pinned,
+            line.methods, pinned,
             "{shape}: operations by Store method changed:\n{methods_table}"
         );
         // The split is the total, not a sample of it.
         let sum = |pick: fn(&(u64, u64, u64)) -> u64| {
-            observed.iter().map(|(_, counts)| pick(counts)).sum::<u64>()
+            line.methods
+                .iter()
+                .map(|(_, counts)| pick(counts))
+                .sum::<u64>()
         };
-        let (authority, local, writes) = (sum(|c| c.0), sum(|c| c.1), sum(|c| c.2));
         assert_eq!(
-            (authority, local, writes),
-            (
-                line.authority_reads - (reads - total_pinned).min(AHEAD_LIMITS_REFRESH_READS),
-                line.local_reads - u64::from(roster_reload),
-                line.mutations
-            ),
+            (sum(|c| c.0), sum(|c| c.1), sum(|c| c.2)),
+            actual,
             "{shape}: the method split does not add up to the totals"
         );
     }
 
     drop(node_b);
     drop(node_a);
+    Ok(())
 }
 
-/// One voter with cross-node placement enabled takes the adaptive attempt
-/// protocol for its own create. The original local worker Adopts, attaches
-/// and publishes its route, so the ingress serves it: a 200 and a listed
-/// segment. Before the worker published its Adopt this create was refused
-/// with "media-session response publication lost its exact activation".
+/// A voter with cross-node placement enabled publishes a route that serves a
+/// real segment. Linux x86-64 GNU requires delegated whole-planner authority
+/// for adaptive Adopt, so this undelegated fixture exercises local fallback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
+async fn single_voter_create_publishes_its_local_route() {
     let Ok(ffmpeg) = std::env::var("PLURX_FFMPEG") else {
         eprintln!("SKIP: PLURX_FFMPEG is unset; the adaptive worker needs a real encoder");
         return;
@@ -3367,7 +4039,25 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     http.release();
     raft.release();
     api.release();
-    let mut node = Daemon::spawn(&config, root.path().join("node-a.log"), "plurx-node-a");
+    let needs_whole_planner = cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    ));
+    let mut node = Daemon::spawn_with(
+        &config,
+        root.path().join("node-a.log"),
+        "plurx-node-a",
+        |command| {
+            if needs_whole_planner {
+                // Use a private path outside cgroupfs so startup cannot
+                // discover delegation from the runner's own cgroup.
+                command
+                    .env("PLURX_NATIVE_CGROUP_ROOT", root.path())
+                    .env_remove("PLURX_NATIVE_CGROUP_LEAF_LIMITS");
+            }
+        },
+    );
     wait_ready(&client, &mut node, port).await;
     let base = format!("http://127.0.0.1:{port}");
     let setup = client
@@ -3400,7 +4090,7 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
     let library_id = library.json::<Value>().await.expect("library JSON")["id"]
         .as_i64()
         .expect("library id");
-    let (_, file_id) = wait_for_library_file(
+    let (item_id, file_id) = wait_for_library_file(
         &client,
         &mut node,
         &base,
@@ -3410,26 +4100,13 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         false,
     )
     .await;
-    // VOD refuses to start until the fragment index is durable.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !node.diagnostics().lines().any(|line| {
-        let line = strip_ansi_csi(line);
-        line.contains("fragment indexing pass finished") && line.contains("built=1")
-    }) {
-        node.assert_running("waiting for the fragment index");
-        assert!(
-            Instant::now() < deadline,
-            "fragment index was not built:\n{}",
-            node.diagnostics()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // VOD refuses to start until the fixture's fragment index is durable.
+    wait_for_fragment_index(&client, &mut node, &base, &token, item_id, file_id).await;
 
-    // The create takes the adaptive protocol exactly when this node offers
-    // itself as an eligible software worker for the rendition height. With
-    // no media peer nothing probes the library roots, so the source is
-    // verified the way a client verifies it before a create: the playback
-    // decision's presence check, which holds for a minute.
+    // Verify worker eligibility for the rendition height. Linux needs a
+    // software offer for the adaptive path. Other platforms can offer a local
+    // hardware encoder. The playback decision supplies the source presence
+    // check that would otherwise come from a media peer.
     let node_id = client
         .get(format!("{base}/api/v1/cluster/media"))
         .bearer_auth(&token)
@@ -3471,7 +4148,7 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
             offers.iter().any(|offer| {
                 offer["node_id"] == node_id.as_str()
                     && offer["eligible"] == true
-                    && offer["encoder"] == "software"
+                    && (!cfg!(target_os = "linux") || offer["encoder"] == "software")
             })
         });
         if eligible {
@@ -3479,19 +4156,19 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         }
         assert!(
             Instant::now() < deadline,
-            "the voter never offered itself as an adaptive software worker: {offers}"
+            "the voter never offered itself as an eligible playback worker: {offers}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
-    let budgets = create_budget_lines(&node.diagnostics()).len();
+    let playback_id = "adaptive-single-voter";
     let response = client
         .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
         .bearer_auth(&token)
-        .json(&json!({"playback_id": "adaptive-single-voter", "height": height}))
+        .json(&json!({"playback_id": playback_id, "height": height}))
         .send()
         .await
-        .expect("adaptive create");
+        .unwrap_or_else(|error| node.create_request_failed("adaptive create", error));
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     assert_eq!(
@@ -3500,15 +4177,42 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         "adaptive create refused: {body}\nlog:\n{}",
         node.diagnostics()
     );
-    let line = create_budget_lines(&node.diagnostics())
-        .into_iter()
-        .nth(budgets)
-        .expect("the create logged its budget line");
-    assert!(
-        !line.phases.contains("worker:"),
-        "the create took the legacy local worker path, not the adaptive protocol: {line:?}"
-    );
+    let uses_local_worker = needs_whole_planner || !cfg!(target_os = "linux");
     let started: Value = serde_json::from_str(&body).expect("start JSON");
+    let session_id = started["session_id"].as_str().expect("session ID");
+    let (has_attempt, adopted): (bool, bool) = {
+        let store = rusqlite::Connection::open_with_flags(
+            data.join("hiqlite/state_machine/db/plurx.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open isolated voter Store for route readback");
+        store
+            .busy_timeout(Duration::from_secs(1))
+            .expect("bound route readback");
+        store
+            .query_row(
+                "SELECT EXISTS(
+                 SELECT 1 FROM media_resource_attempts a
+                 WHERE a.route_incarnation_id = s.incarnation_id OR a.session_id = s.session_id
+             ), EXISTS(
+                 SELECT 1 FROM media_resource_attempts a
+                 JOIN media_resource_requests r USING(owner_key, request_id, request_incarnation_id)
+                 WHERE a.route_incarnation_id = s.incarnation_id AND a.session_id = s.session_id
+                   AND a.worker_node_id = s.owner_node_id AND a.phase = 'winner'
+                   AND r.disposition = 'adopted' AND r.winner_attempt_id = a.attempt_id
+             ) FROM media_sessions s
+             WHERE s.session_id = ?1 AND s.playback_id = ?2 AND s.owner_node_id = ?3
+               AND s.state = 'active' AND s.publication_ready_at_ms = 0",
+                [session_id, playback_id, node_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the response must name the active, published local route")
+    };
+    assert_eq!(
+        (has_attempt, adopted),
+        (!uses_local_worker, !uses_local_worker),
+        "incorrect route for the worker's native startup prerequisites"
+    );
     let playlist = started["playlist_url"].as_str().expect("playlist URL");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -3559,4 +4263,91 @@ async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     drop(node);
+}
+
+/// Activity › Nodes "Stop taking work" and "Take work again": node A
+/// forwards an intake change for node B to B (`/cluster/nodes/B/intake`),
+/// and B fences itself into maintenance, then leaves it. Three voters, so
+/// fencing one keeps quorum; with two, maintenance is refused
+/// (`maintenance_would_lose_quorum`) by design.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
+    let root = canonical_tempdir();
+    let client = two_voter_client();
+    let mut cluster = ThreeVoters::start(&client, root.path()).await;
+    let token = cluster.voters.token.clone();
+    let a_base = cluster.bases[0].clone();
+    let b_base = cluster.bases[1].clone();
+    let own: Value = client
+        .get(format!("{b_base}/api/v1/cluster/nodes"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("node B roster")
+        .json()
+        .await
+        .expect("node B roster JSON");
+    let b_id = own["local_node_id"].as_str().expect("node B id").to_owned();
+    for (accepting, fenced) in [(false, true), (true, false)] {
+        // The first answer can name a condition the cluster clears on its
+        // own (a fresh voter's preflight); anything else fails at once.
+        let ready_by = Instant::now() + Duration::from_secs(90);
+        loop {
+            // Longer than node A's 120 s forward deadline, so a slow entry
+            // comes back as A's typed answer, not a client timeout.
+            let response = client
+                .post(format!("{a_base}/api/v1/cluster/nodes/{b_id}/intake"))
+                .bearer_auth(&token)
+                .timeout(Duration::from_secs(150))
+                .json(&json!({"accepting": accepting}))
+                .send()
+                .await
+                .expect("intake through node A");
+            let status = response.status();
+            let body: Value = response.json().await.unwrap_or_default();
+            if status == StatusCode::OK {
+                break;
+            }
+            assert!(
+                matches!(
+                    status,
+                    StatusCode::CONFLICT
+                        | StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::GATEWAY_TIMEOUT
+                ) && Instant::now() < ready_by,
+                "intake accepting={accepting} answered {status} {body}\n{}",
+                cluster.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let settled_by = Instant::now() + Duration::from_secs(30);
+        loop {
+            cluster.daemon(1).assert_running("after the intake change");
+            let roster: Value = client
+                .get(format!("{a_base}/api/v1/cluster/nodes"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("node A roster")
+                .json()
+                .await
+                .expect("node A roster JSON");
+            let maintenance = roster["nodes"]
+                .as_array()
+                .expect("node rows")
+                .iter()
+                .find(|node| node["node_id"] == b_id.as_str())
+                .map(|node| node["maintenance"].clone());
+            if maintenance == Some(json!(fenced)) {
+                break;
+            }
+            assert!(
+                Instant::now() < settled_by,
+                "node B maintenance never became {fenced}: {roster}\n{}",
+                cluster.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
 }

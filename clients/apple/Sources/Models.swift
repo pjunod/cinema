@@ -291,9 +291,15 @@ enum LibraryGrouping: String, CaseIterable, Identifiable {
 /// Native themes shared with the Android viewer. Web-only catalogue themes can
 /// be added here once their tokens and platform treatment have an Apple port.
 enum ViewerLayout: String, CaseIterable, Identifiable {
-    case standard, meridian
+    case standard, meridian, marquee
     var id: String { rawValue }
-    var label: String { self == .standard ? "Standard" : "Meridian" }
+    var label: String {
+        switch self {
+        case .standard: return "Standard"
+        case .meridian: return "Meridian"
+        case .marquee: return "Marquee"
+        }
+    }
 }
 
 enum ViewerTheme: String, CaseIterable, Identifiable {
@@ -301,6 +307,7 @@ enum ViewerTheme: String, CaseIterable, Identifiable {
     case terminal
     case noirr
     case meridian
+    case marquee
 
     var id: String { rawValue }
     var label: String {
@@ -309,6 +316,7 @@ enum ViewerTheme: String, CaseIterable, Identifiable {
         case .terminal: return "Terminal"
         case .noirr: return "noirr"
         case .meridian: return "Meridian"
+        case .marquee: return "Marquee"
         }
     }
 }
@@ -852,6 +860,9 @@ struct SourceSummary: Codable {
     var hdrFormat: String?
     var bitrate: Int?
     var durationMs: Int?
+    /// The Dolby Vision profile from the configuration record (`dv_profile`);
+    /// absent for a non-DV file and before the server's backfill reached it.
+    var dvProfile: Int? = nil
 }
 
 struct AudioTrack: Codable, Identifiable {
@@ -1049,6 +1060,8 @@ struct Decision: Codable {
     /// profile columns existed all produce it; `deliveredDynamicRange` beside
     /// it is the field that answers "is this Dolby Vision".
     var deliveredDolbyVisionProfile: Int?
+    /// Direct play only: `packaging: file`, keyed `direct_file` / the file id (§9.7).
+    var sentStream: SentStream?
 }
 
 /// What plays on this device now, what an enhancement would add and what it
@@ -1574,9 +1587,75 @@ struct HlsStart: Codable {
     /// either way the client simply does not report, which is the passive
     /// M2 behaviour rather than a failure.
     var control: ControlBootstrap?
+    /// The server's answer for the selected audio track's bytes: copied or
+    /// encoded, codec, channels and why. Absent from an older server.
+    var deliveredAudio: DeliveredAudio?
 
     func isStartupSeekReady(at positionMs: Int) -> Bool {
         positionMs > 0 && startupSeekReadyMs == positionMs
+    }
+}
+
+/// `delivered_audio` from a session create (`AudioDelivery` on the server):
+/// `{"action": {"kind": "copy"|"encode"|"none", …}, "downmix"?: …,
+/// "reason": "…"}`. Read leniently: a malformed answer is an unavailable row,
+/// never a failed session create.
+struct DeliveredAudio: Codable, Equatable {
+    var kind: String?
+    var codec: String?
+    var channels: Int?
+    var bitrateKbps: Int?
+    var reason: String?
+
+    private enum Keys: String, CodingKey { case action, reason }
+    private enum ActionKeys: String, CodingKey { case kind, codec, channels, bitrateKbps }
+
+    init(kind: String?, codec: String? = nil, channels: Int? = nil, bitrateKbps: Int? = nil, reason: String? = nil) {
+        self.kind = kind
+        self.codec = codec
+        self.channels = channels
+        self.bitrateKbps = bitrateKbps
+        self.reason = reason
+    }
+
+    init(from decoder: Decoder) throws {
+        guard let root = try? decoder.container(keyedBy: Keys.self) else { return }
+        reason = try? root.decodeIfPresent(String.self, forKey: .reason)
+        if let action = try? root.nestedContainer(keyedBy: ActionKeys.self, forKey: .action) {
+            kind = try? action.decodeIfPresent(String.self, forKey: .kind)
+            codec = try? action.decodeIfPresent(String.self, forKey: .codec)
+            channels = try? action.decodeIfPresent(Int.self, forKey: .channels)
+            bitrateKbps = try? action.decodeIfPresent(Int.self, forKey: .bitrateKbps)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var root = encoder.container(keyedBy: Keys.self)
+        try root.encodeIfPresent(reason, forKey: .reason)
+        var action = root.nestedContainer(keyedBy: ActionKeys.self, forKey: .action)
+        try action.encodeIfPresent(kind, forKey: .kind)
+        try action.encodeIfPresent(codec, forKey: .codec)
+        try action.encodeIfPresent(channels, forKey: .channels)
+        try action.encodeIfPresent(bitrateKbps, forKey: .bitrateKbps)
+    }
+
+    /// The "Delivered audio" row value: `"Copy · EAC3 · 6 ch"`,
+    /// `"Encode · AAC · 2 ch · 160 kb/s"`, `"None"`; nil when the action is
+    /// not one this client can spell.
+    var displayValue: String? {
+        func body(_ verb: String) -> String? {
+            guard let codec, !codec.isEmpty else { return nil }
+            var parts = [verb, codec.uppercased()]
+            if let channels, channels > 0 { parts.append("\(channels) ch") }
+            if verb == "Encode", let bitrateKbps, bitrateKbps > 0 { parts.append("\(bitrateKbps) kb/s") }
+            return parts.joined(separator: " · ")
+        }
+        switch kind {
+        case "copy": return body("Copy")
+        case "encode": return body("Encode")
+        case "none": return "None"
+        default: return nil
+        }
     }
 }
 
@@ -1602,6 +1681,142 @@ struct DolbyVisionRefitPlaybackReport: Codable {
 /// Live HLS telemetry used by the web client's playback-info panel and now by
 /// the Apple client too. All changing measurements remain optional because a
 /// session has not necessarily produced its first segment when first polled.
+/// `sent_stream` (docs/API.md §9.7): what the server reports sending for one
+/// playback session. Every leaf is optional and carries its basis; an absent
+/// key is unknown and is never filled from the source or the player.
+///
+/// Decoding never throws: a malformed description must not cost the viewer
+/// the status or decision that carries it. Unreadable parts decode as absent,
+/// and a description without a readable `session` is never drawn.
+struct SentStream: Codable, Equatable {
+    enum Basis: String, Codable, Equatable { case planned, sampled }
+
+    struct Value<T: Codable & Equatable>: Codable, Equatable {
+        let value: T
+        let basis: Basis
+    }
+
+    struct Session: Codable, Equatable {
+        let kind: String
+        let id: String
+    }
+
+    struct FrameRate: Codable, Equatable {
+        let numerator: Int
+        let denominator: Int
+        var framesPerSecond: Double? {
+            numerator > 0 && denominator > 0 ? Double(numerator) / Double(denominator) : nil
+        }
+    }
+
+    struct Video: Codable, Equatable {
+        var action: Value<String>?
+        var codec: Value<String>?
+        var profile: Value<String>?
+        var width: Value<Int>?
+        var height: Value<Int>?
+        var dynamicRange: Value<String>?
+        /// The Dolby Vision profile the sent bytes carry. A copy can still
+        /// change it (Profile 7 to 8.1), so it replaces the source's.
+        var dolbyVisionProfile: Value<Int>?
+        var bitrateBps: Value<Int>?
+        var frameRate: Value<FrameRate>?
+
+        init(action: Value<String>? = nil, codec: Value<String>? = nil, profile: Value<String>? = nil,
+             width: Value<Int>? = nil, height: Value<Int>? = nil, dynamicRange: Value<String>? = nil,
+             dolbyVisionProfile: Value<Int>? = nil, bitrateBps: Value<Int>? = nil, frameRate: Value<FrameRate>? = nil) {
+            self.action = action; self.codec = codec; self.profile = profile
+            self.width = width; self.height = height; self.dynamicRange = dynamicRange
+            self.dolbyVisionProfile = dolbyVisionProfile
+            self.bitrateBps = bitrateBps; self.frameRate = frameRate
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case action, codec, profile, width, height, dynamicRange, dolbyVisionProfile, bitrateBps, frameRate
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            action = try? c.decodeIfPresent(Value<String>.self, forKey: .action)
+            codec = try? c.decodeIfPresent(Value<String>.self, forKey: .codec)
+            profile = try? c.decodeIfPresent(Value<String>.self, forKey: .profile)
+            width = try? c.decodeIfPresent(Value<Int>.self, forKey: .width)
+            height = try? c.decodeIfPresent(Value<Int>.self, forKey: .height)
+            dynamicRange = try? c.decodeIfPresent(Value<String>.self, forKey: .dynamicRange)
+            dolbyVisionProfile = try? c.decodeIfPresent(Value<Int>.self, forKey: .dolbyVisionProfile)
+            bitrateBps = try? c.decodeIfPresent(Value<Int>.self, forKey: .bitrateBps)
+            frameRate = try? c.decodeIfPresent(Value<FrameRate>.self, forKey: .frameRate)
+        }
+    }
+
+    struct Audio: Codable, Equatable {
+        var action: Value<String>?
+        var sourceIndex: Value<Int>?
+        var codec: Value<String>?
+        var channels: Value<Int>?
+        var bitrateBps: Value<Int>?
+        var language: Value<String>?
+
+        init(action: Value<String>? = nil, sourceIndex: Value<Int>? = nil, codec: Value<String>? = nil,
+             channels: Value<Int>? = nil, bitrateBps: Value<Int>? = nil, language: Value<String>? = nil) {
+            self.action = action; self.sourceIndex = sourceIndex; self.codec = codec
+            self.channels = channels; self.bitrateBps = bitrateBps; self.language = language
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case action, sourceIndex, codec, channels, bitrateBps, language
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            action = try? c.decodeIfPresent(Value<String>.self, forKey: .action)
+            sourceIndex = try? c.decodeIfPresent(Value<Int>.self, forKey: .sourceIndex)
+            codec = try? c.decodeIfPresent(Value<String>.self, forKey: .codec)
+            channels = try? c.decodeIfPresent(Value<Int>.self, forKey: .channels)
+            bitrateBps = try? c.decodeIfPresent(Value<Int>.self, forKey: .bitrateBps)
+            language = try? c.decodeIfPresent(Value<String>.self, forKey: .language)
+        }
+    }
+
+    var session: Session?
+    var rendition: String?
+    var packaging: Value<String>?
+    var container: Value<String>?
+    var video: Video?
+    var audio: Audio?
+
+    init(session: Session?, rendition: String? = nil, packaging: Value<String>? = nil,
+         container: Value<String>? = nil, video: Video? = nil, audio: Audio? = nil) {
+        self.session = session; self.rendition = rendition; self.packaging = packaging
+        self.container = container; self.video = video; self.audio = audio
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case session, rendition, packaging, container, video, audio
+    }
+
+    init(from decoder: Decoder) throws {
+        guard let c = try? decoder.container(keyedBy: CodingKeys.self) else { return }
+        session = try? c.decodeIfPresent(Session.self, forKey: .session)
+        rendition = try? c.decodeIfPresent(String.self, forKey: .rendition)
+        packaging = try? c.decodeIfPresent(Value<String>.self, forKey: .packaging)
+        container = try? c.decodeIfPresent(Value<String>.self, forKey: .container)
+        video = try? c.decodeIfPresent(Video.self, forKey: .video)
+        audio = try? c.decodeIfPresent(Audio.self, forKey: .audio)
+    }
+
+    /// Any value the server sampled from its own output. The comparison is
+    /// labelled "Sent" when one exists and "Planned" otherwise.
+    var hasSampledValue: Bool {
+        let video: [Basis?] = [self.video?.action?.basis, self.video?.codec?.basis, self.video?.profile?.basis,
+                               self.video?.width?.basis, self.video?.height?.basis, self.video?.dynamicRange?.basis,
+                               self.video?.dolbyVisionProfile?.basis, self.video?.bitrateBps?.basis, self.video?.frameRate?.basis]
+        let audio: [Basis?] = [self.audio?.action?.basis, self.audio?.codec?.basis, self.audio?.channels?.basis,
+                               self.audio?.bitrateBps?.basis, self.audio?.language?.basis]
+        return ([packaging?.basis, container?.basis] + video + audio).contains(.sampled)
+    }
+}
+
 struct PlaybackSessionStatus: Codable {
     var dolbyVisionRefit: DolbyVisionRefitPlaybackReport?
     var activeEncodeMilliRealtime: Int?
@@ -1612,6 +1827,8 @@ struct PlaybackSessionStatus: Codable {
     let id: String
     var targetHeight: Int?
     var encoder: String?
+    /// Whether the delivered video was tone-mapped from HDR to SDR.
+    var toneMapped: Bool?
     /// Explicit CPU tone-map input. `default` provenance is policy, not source
     /// metadata; both stay optional for older servers and non-CPU routes.
     var toneMapPeakNits: Int?
@@ -1660,6 +1877,8 @@ struct PlaybackSessionStatus: Codable {
     var productionAheadSeconds: Int?
     var productionTargetSeconds: Int?
     var producerState: String?
+    /// VOD arm: the session holds an admitted place in the title store (docs/API.md §9.5).
+    var admitted: Bool?
     var aheadSeconds: Int?
     var aheadBytes: Int?
     var holdReason: String?
@@ -1677,6 +1896,8 @@ struct PlaybackSessionStatus: Codable {
     var suspendCount: Int?
     var lastRequest: String?
     var idleSeconds: Int?
+    /// What this session sends (§9.7). Matched to the attached session before use.
+    var sentStream: SentStream?
 }
 
 // MARK: - Request bodies

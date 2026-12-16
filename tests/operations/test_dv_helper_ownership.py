@@ -21,7 +21,7 @@ from validation.runner import load_catalog
 ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = ROOT / "Dockerfile"
 MEDIA_DOCKERFILE = ROOT / "Dockerfile.media-runtime"
-DAEMON = ROOT / "crates/plurxd/src/dv_tools.rs"
+DAEMON = ROOT / "crates/plurxd-media-core/src/dv_tools.rs"
 PACKAGING = runpy.run_path(str(ROOT / "tools/dv_processing/bundle-manifest.py"))
 loader = SourceFileLoader("media_runtime_for_dv_helpers", str(ROOT / "scripts/media-runtime"))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -63,8 +63,12 @@ class DvHelperOwnershipTests(unittest.TestCase):
         self.assertIn("COPY tools/dv_processing /build-inputs/dv_processing", helpers)
         build = [line for line in helpers if line.startswith("RUN ")]
         # The bundle build, then the active-area, libdovi unknown-level,
-        # scanner segment-endpoint and base-renderer controls.
-        self.assertEqual(len(build), 5)
+        # scanner segment-endpoint, refit pairing-exit and base-renderer
+        # controls.
+        self.assertEqual(len(build), 6)
+        pairing = next(line for line in build if "test_refit_pairing_exit.py" in line)
+        self.assertIn("LD_LIBRARY_PATH=/opt/dv-bundle/lib", pairing)
+        self.assertIn("--helper /opt/dv-bundle/bin/segment_decode_render", pairing)
         self.assertIn("COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/", helpers)
         libdovi = next(line for line in build if "test_libdovi_unknown_levels" in line)
         self.assertIn("/opt/dv-dependencies/lib/libdovi.a", libdovi)
@@ -88,10 +92,10 @@ class DvHelperOwnershipTests(unittest.TestCase):
         self.assertEqual(runtime[runtime.index(verdict) - 1], "USER plurx")
         self.assertLess(runtime.index("COPY --from=build /plurxd /usr/local/bin/plurxd"), runtime.index(verdict))
         self.assertNotIn("dv-helper-source-sha256", source)
-        main = (ROOT / "crates/plurxd/src/main.rs").read_text(encoding="utf-8")
+        main = (ROOT / "crates/plurxd/src/lib.rs").read_text(encoding="utf-8")
         self.assertIn("crate::dv_tools::installed_helper_identity().await", main)
         capture = DAEMON.read_text(encoding="utf-8")
-        capture = capture[capture.index("pub(crate) async fn installed_helper_identity()"):]
+        capture = capture[capture.index("pub async fn installed_helper_identity()"):]
         self.assertIn("ToolSet::capture()", capture[:capture.index("\n}\n")])
         # The bundle is installed nowhere else, and the pinned bases stay untouched.
         self.assertEqual(source.count("/usr/lib/plurx/dv-processing\n"), 2)

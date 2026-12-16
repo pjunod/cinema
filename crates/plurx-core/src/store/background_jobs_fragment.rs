@@ -92,7 +92,7 @@ WITH request AS (SELECT json($1) AS body), snapshot AS (
     WHEN artifact_matches = 0 OR generation_matches = 0 THEN 'artifact_conflict'
     ELSE 'published' END AS outcome FROM snapshot
 )
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_fragment_commands (id, operation, request_json, result_json)
 SELECT json_extract(body, '$.token.claim_id'), 'publish_fragment', body,
   CASE WHEN outcome IN ('published','already_published') THEN
     json_object('outcome', outcome, 'job_id', id, 'result_ref', output || '')

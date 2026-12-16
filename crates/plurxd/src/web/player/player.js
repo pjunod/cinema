@@ -25,6 +25,7 @@
  * @property {string} [method]             direct_play | remux | transcode — mutates as the session moves
  * @property {string} [decidedMethod]      the DECISION's method; never mutated (sessionHeight)
  * @property {any} [capsSnapshot]          the capability document the decision was asked with
+ * @property {{inFlight:boolean,refused:string|null}} [audioRoute] output-route reopen state: one in flight, the last refused (session|claim)
  * @property {boolean} [requiresHls]       the delivery can only be served as HLS
  * @property {{index:number,track:number,hls:any}|null} [requestedAudio] a pending in-place soundtrack switch, until hls.js confirms it
  * @property {any} [decodeRetest]          a learned decode limit this open is re-testing
@@ -97,10 +98,16 @@
  *
  * The session
  * @property {string|null} [sessionId]
+ * @property {Object|null} [deliveredAudio] the server's delivered_audio for the current session
+ * @property {{session:string,track:number}|null} [deliveredAudioFor] the session and audio track deliveredAudio was started for
  * @property {{sessionId:string}|null} [pausedRetirement] the rolling session the pause grace retired; Play reopens
  * @property {string|null} [streamId]
  * @property {any} [health]                the session's last health report
  * @property {number} [healthObservedAt]   performance.now() the health report arrived
+ * @property {() => boolean} [healthPollFailed]   whether the failed poll still belongs to this attachment
+ * @property {Map<string,boolean>} [cachedTranscodeSessions] per session: its first status sample was already complete
+ * @property {any} [decisionSentStream]     the play decision's sent_stream (direct play)
+ * @property { {value:string,session?:string|null,stream?:string|null,attachment:any} } [_lastEncodeSpeed]    the last encode speed sample, kept as the final one
  * @property {string|null} [attemptId]     `a<n>`, one per open attempt (stats and telemetry)
  * @property {string|null} [attemptReason] cold-start | resume | seek | quality | …
  * @property {number} [attemptAt]          performance.now() at the attempt
@@ -234,6 +241,7 @@
  * @property {any} [controlOwner]          the owner the reporter was started for (flushPreparedSettlement)
  * @property {any} [controlLastRequest]    the reporter's last request, for the Developer card
  * @property {any} [controlLastResponse]   the server's last answer
+ * @property {{sessionId:string|null,selection:any}|null} [deliveredSelection] the effective selection the server last said a session delivers: its control answer, or the prepared offer it committed
  * @property {number|null} [controlLastExchangeAt] Date.now() of that answer
  * @property {{at:number,message:string}|null} [controlLastError] the last refused exchange, until one succeeds
  * @property {number|null} [controlLastFailureLogAt] Date.now() the last refusal was logged (one per minute)

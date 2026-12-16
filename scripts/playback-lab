@@ -645,7 +645,7 @@ function doctor(options) {
   const filterText = `${filters.stdout || ""}\n${filters.stderr || ""}`;
   add("ffmpeg zscale", /\bzscale\b/.test(filterText), /\bzscale\b/.test(filterText) ? "available" : "missing (HDR tone-map cases will fail)");
   const server = path.resolve(options.server || defaultServerBin());
-  add("plurxd debug binary", fs.existsSync(server), fs.existsSync(server) ? server : `${server} (run cargo build -p plurxd)`);
+  add("plurxd debug binary", fs.existsSync(server), fs.existsSync(server) ? server : `${server} (run cargo build -p plurxd --features cluster)`);
   if (browser === "chrome") {
     const chrome = findChrome(options.chrome);
     add("Chrome", Boolean(chrome && fs.existsSync(chrome)), chrome || "not found");
@@ -1966,30 +1966,35 @@ async function api(baseUrl, route, { token, method = "GET", body, timeout = 30_0
   return value;
 }
 
-function completedFragmentIndexPass(logs) {
-  return (Array.isArray(logs) ? logs : []).find((entry) => {
-    const message = String(entry?.message || "");
-    if (!message.includes("fragment indexing pass finished")) return false;
-    const built = message.match(/\bbuilt=(\d+)\b/);
-    return built && Number(built[1]) > 0;
-  }) || null;
-}
-
-function fragmentIndexPassBuiltFile(entry, fileId) {
-  const message = String(entry?.message || "");
-  if (!message.includes("fragment indexing pass finished")) return false;
-  const builtFiles = message.match(/\bbuilt_files=\[([^\]]*)\]/);
-  if (!builtFiles) return false;
-  return builtFiles[1].split(",").some((value) => value.trim() === String(fileId));
+// Item detail checks the exact copy identities available to this node.
+// A queue completion log can describe a different file or rotate away.
+async function requireFragmentIndexes(targets, requireAll, readItem) {
+  const items = new Map();
+  const pending = [];
+  for (const file of targets) {
+    const key = String(file.item_id);
+    if (!items.has(key)) items.set(key, await readItem(file.item_id));
+    const current = items.get(key)?.files?.find(row => String(row.id) === String(file.id));
+    if (current?.vod_index_status === "indexed") {
+      if (!requireAll) return true;
+    } else {
+      pending.push(`${file.id}=${current?.vod_index_status ?? "missing"}`);
+    }
+  }
+  if (!targets.length) throw new Error("no eligible VOD fixtures");
+  if (pending.length) throw new Error(`waiting for indexes: ${pending.join(", ")}`);
+  return true;
 }
 
 function fragmentIndexTargets(files, filenames) {
+  const eligible = file => ["h264", "hevc"].includes(file.video_codec);
+  if (!filenames.length) return [...files.values()].filter(eligible);
   return filenames.map((filename) => {
     const file = files.get(filename);
     if (!file) throw new Error(`scan missed VOD fixture ${filename}`);
     if (!file.video_codec) throw new Error(`scan did not identify the video codec for ${filename}`);
     return file;
-  }).filter((file) => ["h264", "hevc"].includes(file.video_codec));
+  }).filter(eligible);
 }
 
 async function startServer(options, fixtureDirectory) {
@@ -2012,10 +2017,11 @@ async function startServer(options, fixtureDirectory) {
     "utf8",
   );
   const serverBin = path.resolve(options.server || defaultServerBin());
-  if (!fs.existsSync(serverBin)) {
-    if (options.server) throw new Error(`server binary does not exist: ${serverBin}`);
-    process.stdout.write("BUILD   plurxd debug binary\n");
-    await runProcess("cargo", ["build", "-p", "plurxd"], { quiet: false });
+  if (options.server) {
+    if (!fs.existsSync(serverBin)) throw new Error(`server binary does not exist: ${serverBin}`);
+  } else {
+    process.stdout.write("BUILD   cluster-enabled plurxd debug binary\n");
+    await runProcess("cargo", ["build", "-p", "plurxd", "--features", "cluster"], { quiet: false });
   }
   log = fs.createWriteStream(logFile, { flags: "a" });
   child = spawn(serverBin, ["--config", config, "run"], {
@@ -2049,7 +2055,7 @@ async function startServer(options, fixtureDirectory) {
       wall_ms: null,
       bytes_read_status: "unavailable",
       bytes_read: null,
-      reason: options.enable_vod ? "index pass has not completed" : "VOD indexing was not requested",
+      reason: options.enable_vod ? "the fragment index is not ready" : "VOD indexing was not requested",
     },
     shared_hydration: {
       status: "unavailable",
@@ -2058,16 +2064,15 @@ async function startServer(options, fixtureDirectory) {
     },
   };
   if (options.enable_vod) {
-    // VOD indexing is default-on. Pause it before publishing the fixture
-    // library so the startup scheduler cannot index the first scanned file,
-    // stamp the 15-minute cadence, and leave the suite's later file pending.
-    // An empty startup pass deliberately does not stamp, so re-enabling after
-    // the completed scan guarantees one fresh pass over the whole fixture.
-    process.stdout.write("INDEX   pause VOD until the fixture scan completes\n");
-    await api(baseUrl, "/settings", {
+    // VOD indexing is always on. Pause analysis (Activity's pause) before
+    // publishing the fixture library so the cluster queue cannot index the
+    // first scanned file and leave the suite's later file pending. The
+    // cadence cannot go below 15, so the pause is the only way to hold it.
+    process.stdout.write("INDEX   pause analysis until the fixture scan completes\n");
+    await api(baseUrl, "/cluster/jobs/pause", {
       token,
-      method: "PUT",
-      body: { vod_index_mins: 0 },
+      method: "POST",
+      body: { group: "analysis", paused: true },
     });
   }
   const library = await api(baseUrl, "/libraries", {
@@ -2095,7 +2100,7 @@ async function startServer(options, fixtureDirectory) {
     });
   }
   if (options.enable_vod) {
-    process.stdout.write("INDEX   enable VOD and wait for the node-local fragment pass\n");
+    process.stdout.write("INDEX   enable VOD and wait for indexed fixtures\n");
     const indexStartedAt = performance.now();
     const requested = options.vod_filenames || [];
     const targets = fragmentIndexTargets(files, requested);
@@ -2105,20 +2110,21 @@ async function startServer(options, fixtureDirectory) {
       method: "PUT",
       body: {
         vod_presentation: true,
-        vod_index_mins: needsIndex ? 15 : 0,
+        vod_index_mins: 15,
         vod_block_budget_secs: "8",
         vod_materialize_budget_secs: "30",
       },
     });
-    if (needsIndex) await waitFor(async () => {
-      const logs = await api(baseUrl, "/system/logs?level=debug&limit=500", { token });
-      if (targets.length) {
-        return targets.every((file) => logs.some((entry) =>
-          fragmentIndexPassBuiltFile(entry, file.id),
-        ));
-      }
-      return completedFragmentIndexPass(logs);
-    }, 180_000, "VOD fragment indexing pass", 1_000);
+    if (needsIndex) await api(baseUrl, "/cluster/jobs/pause", {
+      token,
+      method: "POST",
+      body: { group: "analysis", paused: false },
+    });
+    if (needsIndex) await waitFor(
+      () => requireFragmentIndexes(targets, requested.length > 0,
+        itemId => api(baseUrl, `/items/${itemId}`, { token })),
+      180_000, "VOD fragment index readiness", 1_000,
+    );
     preparation.cache_condition.fragment_index_at_playback = needsIndex ? "local" : "not_applicable";
     preparation.source_indexing = {
       wall_status: needsIndex ? "measured" : "not_required",
@@ -2126,7 +2132,7 @@ async function startServer(options, fixtureDirectory) {
       bytes_read_status: "unavailable",
       bytes_read: null,
       reason: needsIndex
-        ? "request-to-completed-pass wall time includes scheduler wake-up; the daemon exposes no per-pass I/O byte counter"
+        ? "wall time to observed index readiness includes scheduler wake-up and polling; the daemon exposes no per-pass I/O byte counter"
         : "the selected encoded-source fixtures are not eligible for the AVC/HEVC copy fragment index",
       full_source: needsIndex,
       target_count: targets.length,
@@ -2722,6 +2728,9 @@ function playerSnapshotExpression() {
       decode:p.decodeInfo||null, health:p.health||null,
       source:p.source||null, audio_count:(p.audio||[]).length, subtitle_count:(p.subs||[]).length,
       current_audio:p.curAudio==null?null:p.curAudio, current_subtitle:p.curSub==null?null:p.curSub,
+      requested_audio_track:typeof selectedAudioIndex==='function'?selectedAudioIndex(p):null,
+      delivered_audio_track:p.deliveredSelection&&p.deliveredSelection.sessionId===p.sessionId
+        ?p.deliveredSelection.selection?.audio_track??null:null,
       auto_policy:p.abr?{
         current_candidate:p.qualityCandidateId||null,
         requested_candidate:p.abr.requestedCandidateId||null,
@@ -3083,12 +3092,18 @@ async function performOperation(driver, testCase, start) {
   if (testCase.operation === "audio-switch") {
     if (start.audio_count < 2) throw new Error("fixture has fewer than two audio tracks");
     await driver.exec("switchAudio(1); return true;");
-    await waitFor(async () => {
+    // The switch either reopens or commits a prepared successor; neither
+    // shape is the claim. The claim is that the server now delivers the
+    // chosen soundtrack on a new session while the picture plays on.
+    const switched = await waitFor(async () => {
       const state = await driver.eval(playerSnapshotExpression());
-      return state.video.error || (state.current_audio === 1 && state.attempt_reason === "audio" &&
+      return state.video.error || (state.current_audio === 1 && state.session_id !== start.session_id &&
+        state.requested_audio_track != null && state.delivered_audio_track === state.requested_audio_track &&
         state.started && state.video.ready_state >= 2 && state.video.current_time > 0.1) ? state : null;
     }, 30_000, "alternate audio playback");
-    return { audio_index: 1 };
+    if (switched.video?.error) throw new Error(`alternate audio playback failed: ${JSON.stringify(switched.video.error)}`);
+    return { audio_index: 1, delivered_audio_track: switched.delivered_audio_track,
+      attempt_reason: switched.attempt_reason, session_id: switched.session_id };
   }
   if (testCase.operation === "audio-alternation") {
     return require("./playback-audio-alternation").runAlternation(driver, testCase, start, { waitFor });
@@ -5911,7 +5926,9 @@ async function safariSeekServerCommand(options) {
     const file = server.files.get(path.basename(sourcePath));
     if (!file) throw new Error("isolated server did not scan Safari source");
     await api(server.baseUrl, "/settings", { token: server.token, method: "PUT",
-      body: { vod_presentation: false, vod_index_mins: 0 } });
+      body: { vod_presentation: false } });
+    await api(server.baseUrl, "/cluster/jobs/pause", { token: server.token, method: "POST",
+      body: { group: "analysis", paused: true } });
     driver = new SafariDriver(options, server.baseUrl, server.runtime);
     await driver.start();
     const browserInfo = await prepareBrowser(driver, server.token);
@@ -6157,7 +6174,6 @@ module.exports = {
   cdpBrowserArgs,
   findOrCreateCdpPageTarget,
   freePorts,
-  completedFragmentIndexPass,
   compactPreparationReport,
   diagnosticPath,
   diagnosticSwitchCommit,
@@ -6170,7 +6186,7 @@ module.exports = {
   enforceCaseResult,
   expandCases,
   findChrome,
-  fragmentIndexPassBuiltFile,
+  requireFragmentIndexes,
   fixturesForBuild,
   isMediaPath,
   loadArtifact,

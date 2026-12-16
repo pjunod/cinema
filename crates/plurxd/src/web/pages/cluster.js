@@ -402,7 +402,6 @@ function clusterSettingRows(){ return [
     line:"Copy a verified track from a peer instead of extracting it again.",
     more:"Joins one cluster extraction and copies a verified track from a peer. Applies to new subtitle flights. Your saved choice controls use; the checks below only advise and never disable the switch or override your saved choice.",
     item:"subtitle_cluster_sources",reqs:[
-      ["analysis_queue","Analysis queue is enabled","The cluster analysis queue must be available for cold sources."],
       ["schema_v47","All voters support schema 47","Deploy schema 47 on every voter before enqueuing the subtitle-source component."],
       ["reachable_peer","A media peer is reachable","A holder can serve verified tracks over the authenticated private media route."],
       ["local_cache","The subtitle store is local","Keep staging and stored tracks on a local filesystem."],

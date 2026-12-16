@@ -685,7 +685,22 @@ pub fn service_launch_entry() -> i32 {
             if i.method == InstallMethod::MacosNative {
                 controller::boot_reconcile(&i)?;
             }
-            let _launch = crate::launch_lock::acquire(&i, false)?;
+            // Sweep only while no daemon can be alive: a live one holds the
+            // shared lock, and its journal lists children it is still using.
+            let journal = if i.method == InstallMethod::MacosNative {
+                match crate::launch_lock::acquire(&i, true) {
+                    Ok(exclusive) => {
+                        let journal = sweep_previous_children(&i);
+                        drop(exclusive);
+                        Some(journal)
+                    }
+                    Err(error) if error.code == ErrorCode::Busy => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            let launch = crate::launch_lock::acquire(&i, false)?;
             let path = native::daemon_path(&i)?;
             let parent = path
                 .parent()
@@ -700,8 +715,16 @@ pub fn service_launch_entry() -> i32 {
                 .env(
                     "PLURX_DESKTOP_RECEIPT_DIR",
                     i.paths.state.join("shutdown-receipts"),
+                )
+                // The daemon confines this descriptor to itself before it spawns anything.
+                .env(
+                    crate::launch_lock::INHERITED_FD_ENV,
+                    launch.inherited_fd().to_string(),
                 );
             if i.method == InstallMethod::MacosNative {
+                if let Some(journal) = &journal {
+                    command.env(crate::descendants::JOURNAL_ENV, journal);
+                }
                 for (key, tool) in [("PLURX_FFMPEG", "ffmpeg"), ("PLURX_FFPROBE", "ffprobe")] {
                     if let Some(path) = native::packaged_media_override(
                         &i.paths.runtime,
@@ -722,6 +745,48 @@ pub fn service_launch_entry() -> i32 {
             1
         }
     }
+}
+
+/// End what the previous daemon generation left running, before the next
+/// one starts. launchd ends the daemon's own process group when it exits; a
+/// child that leads its own group or session, or one whose daemon was killed
+/// before it could reap, is found only through the journal that daemon kept.
+/// Nothing here refuses the launch: a journal that cannot be read or a
+/// process that cannot be ended is reported, and the installer's proof under
+/// the exclusive lock still stands between it and any replacement.
+fn sweep_previous_children(i: &InstallationV1) -> std::path::PathBuf {
+    let journal = i.paths.state.join(crate::descendants::JOURNAL_NAME);
+    let runtime = std::fs::canonicalize(&i.paths.runtime)
+        .map(|runtime| runtime.join("versions"))
+        .ok();
+    match crate::descendants::sweep_journal(
+        &journal,
+        runtime.as_deref(),
+        crate::descendants::ReapTimings::SHUTDOWN,
+    ) {
+        Ok(outcome) => {
+            if !outcome.ended.is_empty() {
+                eprintln!(
+                    "ended processes the previous server left running: {}",
+                    crate::descendants::describe(&outcome.ended)
+                );
+            }
+            if !outcome.survivors.is_empty() {
+                eprintln!(
+                    "could not end processes the previous server left running: {}",
+                    crate::descendants::describe(&outcome.survivors)
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "previous server's child journal discarded: {}",
+                error.message
+            );
+            let _ = std::fs::remove_file(&journal);
+        }
+    }
+    journal
 }
 
 #[cfg(test)]

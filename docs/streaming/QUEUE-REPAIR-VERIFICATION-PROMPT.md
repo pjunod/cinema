@@ -67,7 +67,7 @@ replication problem, not a queue problem.
 | verdict | what it means here |
 |---|---|
 | `healthy` | Indexes were built in the last 24 h and most claimed work finished. This is the target. |
-| `idle` | Nothing waiting, nothing picked up, nothing built. After a deploy that reopened work, this is **wrong** — it means discovery is not requesting. Check `vod_index_mins` is not `0` and that `playback.vod_index_cluster_cache` is on. |
+| `idle` | Nothing waiting, nothing picked up, nothing built. After a deploy that reopened work, this is **wrong** — it means discovery is not requesting. Check that Activity → Work does not show Analysis (or all work) paused. |
 | `degraded` | Producing, but losing leases or exhausting retry budgets. Read `plurx_analysis_queue_attempt_limit_24h` against `plurx_analysis_queue_claimed_24h`. |
 | `dead` | Nothing built in 24 h. The two halves point different ways — see below. |
 

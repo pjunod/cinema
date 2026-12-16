@@ -317,7 +317,12 @@ metadata there, like the title aggregate).
   half a spacing later; the letterbox is taken from the window's brightest
   picture, not its first. A title is admitted only on at least 6 lit
   windows; one with fewer gets a stored refusal ("too little of this title
-  is lit to measure …"), so it is not measured again on every play. Each is rendered by the
+  is lit to measure …"), so it is not measured again on every play. A
+  window whose Dolby Vision metadata the renderer refuses (exit 1 with a
+  `require_content` message, or the RPU parser's refusal) ends the
+  measurement with a stored refusal naming that reason; it clears only when
+  `FEL_RECONSTRUCTION_VERSION` is bumped, which a change to what the
+  renderer refuses must do. Each is rendered by the
   deployed helper (the streaming protocol: source fd 3, evidence fd 4, NUT
   fd 5) three ways: `fel` 16-bit R'G'B' (the reference), `base-rpu` 16-bit
   R'G'B' (what the plain conversion shows), and `fel` 10-bit 4:2:0 piped

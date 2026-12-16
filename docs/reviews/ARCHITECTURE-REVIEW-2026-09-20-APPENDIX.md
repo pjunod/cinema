@@ -1802,7 +1802,7 @@ against 24 in code. See F-10.
 | `clients/apple/Sources/LiveTvView.swift` | 31 | **12** |
 | `crates/plurxd/src/http/live_tv.rs` | 20 | 8 |
 | `clients/android/.../livetv/LiveTvPlayer.kt` | 12 | 4 |
-| `crates/plurxd/src/live_tv_delivery.rs` | 4 | 3 |
+| `crates/plurxd-base/src/live_tv_delivery.rs` | 4 | 3 |
 | `crates/plurxd/src/live_tv/guide.rs` | 5 | 3 |
 | `crates/plurxd/src/live_tv/dvr.rs` | 7 | 2 |
 | `crates/plurxd/src/http/library_channels.rs` | 8 | 2 |
@@ -2206,7 +2206,7 @@ not cache-busted, main-thread demuxing, a seek path that restarts ffmpeg for a
 - Evidence: `player/decode-margin.js:517-521` — `p.timer=setInterval(()=>{ … reportProgress(p.fileId); … }, PlaybackPolicy.AUTO_DEFAULTS.sampleMs)` with `sampleMs: 5_000`
   (`playback-policy.js:15`); `player/stats.js:463-480` `reportProgress` has
   no paused check — a film paused overnight POSTs the same position ~17,000
-  times (the server coalesces, `crates/plurxd/src/progress.rs:1`, so it is
+  times (the server coalesces, `crates/plurxd-base/src/progress.rs:1`, so it is
   request cost not write cost). `router.js:61` `ACT_TIMER=setInterval(pollActivity,4000)`
   on every route; it *does* skip when hidden (`core/activity-indicator.js:24`) — good.
   No SSE/WebSocket anywhere (`grep EventSource|WebSocket` → none); all

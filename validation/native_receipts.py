@@ -52,6 +52,9 @@ LEGACY_JOB_SHA256 = 'c6b5c40ac94f5505d0afd1f9d724a9fec8ca4f5a077fff01a6e738933bd
 # The same producer before its TV evidence went from 90 to 14 days' retention
 # (plurx#1932): the job is unchanged, only how long its artifact is kept.
 RETENTION90_JOB_SHA256 = '7edf7a8e71d8096ce3f51b11afcab6184b6d91b51148d1668f055b12b2ade5bf'
+# The same producer before it waited on the structural gate instead of
+# preflight: only its `needs`, condition and that condition's comment differ.
+PREFLIGHT_GATED_JOB_SHA256 = 'f5b2b114ccc2a74deee85edc19907ce76a0fc8209eb335e07a14c8084b9a38a9'
 MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_EXPANDED = 2 * 1024 * 1024 * 1024
 MAX_MEMBERS = 50000
@@ -126,7 +129,33 @@ BUILD_SPECS = {
     # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
     # PR #2259 adds two Node tests to web-unit-check and the separate
     # activity-browser-check target; no native recipe changes.
-    'Makefile': '7de52327306cc2a2e07b569996b39200d6decf02c09cabd4197d57cdbdad255f',
+    # The Library channel stage fix adds library-channel-stage-browser-check;
+    # no native recipe changes.
+    # PR #2318 adds two Marquee Node tests to web-unit-check and the Marquee
+    # browser journey to the browser recipe; no native recipe changes.
+    # The standalone storage and Store query changes add Rust checks.
+    # The Store query-efficiency change adds the vendored writer page-cache
+    # contract to cluster-wal-check; no native recipe changes.
+    # plurx#1988 renames that helper to scripts/shared-image and rewords the
+    # docker-up comment; no native recipe changes.
+    # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
+    # native recipe changes.
+    # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
+    # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
+    # library (`-p plurxd --lib`); no native recipe changes.
+    # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
+    # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
+    # HTTP extraction changes only the package for 64 cluster-wal-check tests.
+    # Only build stamp comments changed in the Makefile.
+    # The SQLite promotion adds `--features cluster` to the daemon unit recipes,
+    # which build replicated fixtures; no native recipe changes.
+    # Playback info adds its page-model Node test to web-unit-check and the
+    # separate playback-info-browser-check target, whose fixture lives in a
+    # private mktemp directory; no native recipe changes.
+    # Playback info also runs android-test's Kotlin compiler out of process
+    # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
+    # changes.
+    'Makefile': 'f351dc4f876092aced271ed663b01ea1f19f65e48fd34be789db3de0be6bd563',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -167,7 +196,8 @@ def producer(commit, current):
     old = native_block(mirror_guard.strip(read_workflow(commit, WORKFLOW, git)))
     now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
     require(hashlib.sha256(old.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
-                                                         RETENTION90_JOB_SHA256) or old == now,
+                                                         RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256)
+            or old == now,
             'Unknown native workflow producer')
     # The adapter's own adoption records are deliberately never accepted as
     # native origin evidence; producer output must still be an original pass.
@@ -540,9 +570,18 @@ FIXTURE_TRANSITIONS = {
 CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b0cd21d096278f2dbd9'
 # The same suite, selection, and simulator; reconcile named XCTest timeout
 # records alongside ordinary events using the pinned transcript parser.
-CASE_RUNNER_SHA256 = '5777c7b1cb71ac51b2eb3db9b6f634135aa6568b180531c5f34b92c6af7005fc'
+# Reviewed required-journey addition: Playback info topics, paging and Back
+# keep native focus. Selection, parsing and simulator are unchanged; the
+# Makefile pin already separates receipts from before this runner.
+CASE_RUNNER_SHA256 = 'b679c8b7d78055ffa6fcb88bb3aeb2680f7f2e32730a0934607dc6ebf567136a'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
+# PR #2449 changes the tvOS journey target's help marker, without changing
+# its command. This exact forward transition is only for original TV cases.
+CASE_MAKEFILE_TRANSITION = (
+    '8a5eeb0253926025b1293eec3b110dc57180a1a94579800afc8969f2daed73e4',
+    'c8b7851f5f11a164e6d50dd7e34c2a9cc6ccfe349c7de23c65f88f18a4196c07',
+)
 
 
 def case_input_compatibility(commit, current):
@@ -570,6 +609,8 @@ def case_input_compatibility(commit, current):
         (legacy_runner, CASE_RUNNER_SHA256),
         (CASE_PRE_TIMEOUT_RUNNER_SHA256, CASE_RUNNER_SHA256),
     }
+    allowed['Makefile'] = {CASE_MAKEFILE_TRANSITION}
+    reviewed_makefile_change = False
     for path in old.keys() - {CASE_TRANSCRIPT}:
         if old[path] == now[path]:
             continue
@@ -579,19 +620,26 @@ def case_input_compatibility(commit, current):
             ['git', 'show', source + ':' + path], timeout=10)).hexdigest()
             for source in (commit, current))
         require(pair in allowed[path], 'Unreviewed native input transition: ' + path)
+        if path == 'Makefile':
+            reviewed_makefile_change = True
         if path in FIXTURE_TRANSITIONS:
             invalidated.update(FIXTURE_TRANSITIONS[path][pair])
     for source, tree in zip((commit, current), (old, now)):
-        require((CASE_TRANSCRIPT in tree) == case_build_specs(source),
-                'Native transcript parser and runner do not match')
+        uses_transcript = case_build_specs(
+            source, allow_previous_makefile=source == commit and reviewed_makefile_change)
+        require((CASE_TRANSCRIPT in tree) == uses_transcript, 'Native transcript parser and runner do not match')
     return invalidated
 
 
-def case_build_specs(commit):
+def case_build_specs(commit, *, allow_previous_makefile=False):
     """Verify the native producer and report whether it uses the pinned parser."""
     uses_transcript = False
     for path in FAMILY_SPECS['tv_navigation']:
         data = subprocess.check_output(['git', 'show', commit + ':' + path], timeout=10)
+        if path == 'Makefile' and allow_previous_makefile:
+            require(hashlib.sha256(data).hexdigest() == CASE_MAKEFILE_TRANSITION[0],
+                    'Unreviewed previous native Makefile')
+            continue
         if path == 'scripts/apple-tv-navigation-test':
             digest = hashlib.sha256(data).hexdigest()
             if digest == CASE_RUNNER_SHA256:

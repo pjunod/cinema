@@ -16,6 +16,7 @@ use crate::domain::MediaFile;
 pub mod audio;
 pub mod candidate;
 pub mod caps;
+pub mod carrier;
 pub mod continuous_quality;
 pub mod desired;
 pub mod dv_provenance;
@@ -25,6 +26,7 @@ pub mod hdr10plus_rows;
 pub mod hdr_devices;
 pub mod intent;
 pub mod picture;
+pub mod sent_stream;
 use crate::transcode::OutputGrade;
 pub use audio::{resolve_audio, AudioAction, AudioDelivery, AudioRoute, AudioSink, DownmixMatrix};
 pub use caps::{
@@ -231,6 +233,15 @@ pub struct DeviceProfile {
 }
 
 impl DeviceProfile {
+    /// Whether the client sent the versioned audio claim (evidence is all or
+    /// nothing, so one sink carrying it means every sink does). Only these
+    /// clients get the ranked fallback; others keep the legacy answers.
+    pub fn audio_sink_version_claimed(&self) -> bool {
+        self.audio_sink_claims
+            .values()
+            .any(|sink| sink.evidence.is_some())
+    }
+
     fn allows_container(&self, container: &Option<String>) -> bool {
         match container {
             Some(c) => self.containers.iter().any(|x| x.eq_ignore_ascii_case(c)),
@@ -270,7 +281,7 @@ impl DeviceProfile {
         if sink.sample_rates_hz.is_empty() {
             return self.allows_audio(&stream.codec) && channels <= sink.max_channels;
         }
-        if self.claimed_audio_decoders.contains(&codec) {
+        if self.claimed_audio_decoders.contains(&codec) && sink.decoder_takes(channels) {
             return true;
         }
         sink.passthrough
@@ -307,7 +318,18 @@ impl DeviceProfile {
     /// its minimum is its ceiling.
     fn codec_height_ceiling(&self, codec: &str, video_profile: Option<&str>) -> Option<i64> {
         let codec = codec.to_ascii_lowercase();
+        let rows = || {
+            self.profile_max_heights
+                .range((codec.clone(), String::new())..)
+                .take_while(|((entry_codec, _), _)| *entry_codec == codec)
+        };
         let by_profile = video_profile.and_then(|profile| {
+            if codec == "h264" {
+                return rows()
+                    .filter(|((_, claim), _)| caps::h264_profile_accepts(claim, Some(profile)))
+                    .map(|(_, height)| *height)
+                    .max();
+            }
             let normalized: String = profile
                 .chars()
                 .filter(|character| !character.is_whitespace())
@@ -320,12 +342,7 @@ impl DeviceProfile {
         if let Some(height) = by_profile {
             return Some(height);
         }
-        let narrowest = self
-            .profile_max_heights
-            .range((codec.clone(), String::new())..)
-            .take_while(|((entry_codec, _), _)| *entry_codec == codec)
-            .map(|(_, height)| *height)
-            .min();
+        let narrowest = rows().map(|(_, height)| *height).min();
         narrowest.or_else(|| self.video_max_heights.get(&codec).copied())
     }
 
@@ -923,11 +940,19 @@ pub fn resolve_audio_for_method(
     profile: &DeviceProfile,
     method: PlaybackMethod,
 ) -> AudioDelivery {
-    resolve_audio(
-        file.audio_streams
-            .iter()
-            .find(|stream| stream.default)
-            .or_else(|| file.audio_streams.first()),
+    // The same stream `evaluate` judged for `audio_ok`.
+    let selected = file
+        .audio_streams
+        .iter()
+        .find(|stream| stream.default)
+        .or_else(|| file.audio_streams.first());
+    if method == PlaybackMethod::DirectPlay {
+        return audio::direct_play_audio(selected);
+    }
+    audio::resolve_program_audio(
+        &file.audio_streams,
+        &file.audio_equivalence,
+        selected,
         profile,
         if method == PlaybackMethod::Transcode {
             AudioRoute::RollingHls

@@ -134,7 +134,76 @@ pub struct FelHeadRequest {
     pub request: crate::transcode::dv_fel_qualification::FelRecipeRequest,
     pub measure_if_missing: bool,
     pub now_ms: i64,
-    pub deadline_ms: i64,
+    pub purpose: FelHeadPurpose,
+}
+
+/// Who a [`FelHeadRequest`] reopens its title for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FelHeadPurpose {
+    /// A play target's head: a viewer's `native_fel_head` waiter, which
+    /// lapses with the viewer (at most 30 minutes after `now_ms`).
+    Viewer { deadline_ms: i64 },
+    /// The stale-verdict sweep: this node's own maintenance work, a
+    /// [`FEL_REQUALIFICATION_KIND`] waiter with no deadline. It waits its
+    /// turn for a source reader like any maintenance scan, and holds the
+    /// title only for its target. It ends when the measurement settles, when
+    /// the target can no longer measure (`retire_fel_requalification`), or
+    /// when the target leaves the cluster (upkeep).
+    ///
+    /// A target that is down but not removed keeps its reopen until it
+    /// returns. That holds only the titles whose claim it was refused in the
+    /// turn that asked, and never playback: a viewer joins and goes first,
+    /// and other nodes' sweeps wait their ordinary retry. Removal is the
+    /// authority that releases a node's work.
+    Requalification,
+}
+
+/// The consumer kind and request scope of the stale-verdict sweep's reopen.
+/// It is not a playback consumer: pause, the scanner-bind guard and the
+/// viewer gates treat it as maintenance.
+pub const FEL_REQUALIFICATION_KIND: &str = "fel_requalification";
+const FEL_REQUALIFICATION_SCOPE: &str = "dv-fel-requalification";
+
+/// Advertised by each heartbeat of a binary whose claim gate knows
+/// [`FEL_REQUALIFICATION_KIND`]. An older binary would read such a job as
+/// unrestricted and measure its own recipe in place of the target's.
+pub const FEL_REQUALIFICATION_CAPABILITY: &str = "fel_requalification_v1";
+
+/// Whether every node still in the cluster runs a binary that honours a
+/// requalification's target. A standalone server has no roster and always
+/// does.
+async fn fel_requalification_understood<T: QueueSql>(store: &T) -> Result<bool, StoreError> {
+    #[derive(Deserialize)]
+    struct Flag {
+        flag: i64,
+    }
+    let bind = serde_json::json!({ "capability": FEL_REQUALIFICATION_CAPABILITY }).to_string();
+    let read = |sql: &'static str| {
+        let bind = bind.clone();
+        async move {
+            let rows = store.queue_sql(sql.into(), bind, false, true).await?;
+            match rows.first() {
+                Some(row) => Ok::<_, StoreError>(decode::<Flag>(row)?.flag == 1),
+                None => Err(StoreError::Task("requalification roster read".into())),
+            }
+        }
+    };
+    if !read(
+        "SELECT json_object('flag',(SELECT count(*) FROM sqlite_master WHERE type='table' \
+         AND name IN ('cluster_nodes','cluster_node_capabilities'))=2 AND json_valid($1)) \
+         AS result_json",
+    )
+    .await?
+    {
+        return Ok(true);
+    }
+    read(
+        "SELECT json_object('flag',json_valid($1) AND NOT EXISTS(SELECT 1 FROM cluster_nodes n \
+         WHERE n.removed_at IS NULL AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities c \
+         WHERE c.node_id=n.node_id AND c.capability=json_extract($1,'$.capability') \
+         AND c.last_seen_at=n.last_seen_at))) AS result_json",
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,15 +260,18 @@ WITH candidates AS (
  SELECT d.revision,d.terminal,d.scanner_digest,d.scanner_generation,d.aggregate_revision,file.id,file.size,file.mtime,file.probe_json,
  (SELECT json_object('node',w.target_node_id,'recipe',w.request_digest)
   FROM background_jobs j JOIN background_job_waiters w ON w.job_id=j.id
-  WHERE w.consumer_kind='native_fel_head' AND w.deadline_ms>json_extract($1,'$.now')
+  WHERE ((w.consumer_kind='native_fel_head' AND w.deadline_ms>json_extract($1,'$.now'))
+    OR (w.consumer_kind='fel_requalification' AND w.deadline_ms IS NULL))
     AND w.state IN ('pending','awaiting_hydration')
+    AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||w.target_node_id)
     AND j.kind='dv_title_scan' AND j.payload_version=1 AND j.state IN ('queued','running')
     AND json_extract(j.payload_json,'$.file_id')=file.id
     AND json_extract(j.payload_json,'$.source_size')=file.size
     AND json_extract(j.payload_json,'$.source_mtime')=file.mtime
     AND json_extract(j.payload_json,'$.probe_revision')=d.revision
     AND json_extract(j.payload_json,'$.scanner_digest')=d.scanner_digest
-  ORDER BY w.created_at_ms,w.request_id LIMIT 1) AS fel_head,
+  -- A viewer's head goes first; the sweep's reopen waits behind it.
+  ORDER BY w.consumer_kind='fel_requalification',w.created_at_ms,w.request_id LIMIT 1) AS fel_head,
 
  (SELECT json_group_array(DISTINCT w.consumer_ref)
   FROM background_jobs j JOIN background_job_waiters w ON w.job_id=j.id
@@ -250,6 +322,19 @@ WHERE file.revision>json_extract($1,'$.after') AND file.revision<=json_extract($
  THEN json_extract(file.probe_json,'$.plurx_dv_fel_requests_v3') ELSE '{}' END))
  OR NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan' AND (j.state='cancelling' OR (j.state='running' AND j.lease_expires_ms>json_extract($1,'$.now')))
   AND json_extract(j.payload_json,'$.file_id')=file.id))
+ -- A fragment-index pass about to read this file publishes the same
+ -- aggregate from the same pages through its DvTitleRide (DV-TITLE-SCAN.md).
+ -- A maintenance scan started meanwhile reads the whole remux a second time
+ -- from shared storage. Wait only for a pass that is reading or due now: a
+ -- pass in retry backoff, one whose owner's lease lapsed, a submitted pass
+ -- (its read is over) and a queued pass a day old (its target is likely
+ -- gone) never hold the scan back. A viewer's demand never waits.
+ AND (json_array_length(file.playback_recipes)>0 OR NOT EXISTS(SELECT 1 FROM analysis_requests ar
+  WHERE ar.component='fragment_index' AND ar.cancel_requested=0
+  AND ar.file_id=file.id AND ar.source_size=file.size AND ar.source_mtime=file.mtime
+  AND ((ar.state='queued' AND ar.not_before_ms<=json_extract($1,'$.now')
+    AND ar.created_at_ms>json_extract($1,'$.now')-86400000)
+   OR (ar.state='running' AND ar.lease_expires_ms>json_extract($1,'$.now')))))
 ORDER BY file.revision LIMIT 128"#
     )
 }
@@ -347,7 +432,7 @@ pub(super) async fn bind<T: QueueSql>(
     }
     let body = serde_json::json!({"id":uuid::Uuid::new_v4().to_string(),"revision":revision,"scanner":scanner,"generation":generation,"now_ms":now_ms});
     let rows=store.queue_sql(r#"
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
+INSERT INTO background_job_dv_title_commands(id,operation,request_json,result_json)
 SELECT json_extract($1,'$.id'),'bind_dv_title',json($1),json_object(
  'file_id',file_id,'previous_revision',revision,
  'revision',CASE WHEN scanner_digest IS NOT NULL AND scanner_digest IS NOT json_extract($1,'$.scanner')
@@ -588,7 +673,7 @@ WITH input AS (SELECT json($1) AS body), verdict AS (
  FROM input LEFT JOIN dv_title_jobs_demand d ON d.file_id=json_extract(body,'$.output.file_id')
  LEFT JOIN files f ON f.id=d.file_id
 )
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
+INSERT INTO background_job_dv_title_commands(id,operation,request_json,result_json)
 SELECT json_extract(body,'$.id'),'publish_dv_title',body,
  json_object('outcome',outcome,'job_id',NULL,'revision',revision,
   'file_id',json_extract(body,'$.output.file_id'))
@@ -692,7 +777,7 @@ WITH input AS (SELECT json($1) AS body), observation AS (
    (SELECT __CURRENT_FIT_TABLE__ FROM files f WHERE f.id=json_extract(body,'$.output.file_id'))
  THEN 'artifact_conflict' ELSE 'published' END AS outcome FROM observation
 )
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
+INSERT INTO background_job_dv_title_commands(id,operation,request_json,result_json)
 SELECT json_extract(body,'$.token.claim_id'),'publish_dv_title',body,
  CASE WHEN outcome IN ('published','already_published') THEN json_object('outcome',outcome,'job_id',id,
  'file_id',json_extract(body,'$.output.file_id'),'result_ref',output||'') ELSE json_object('outcome',outcome) END
@@ -740,11 +825,9 @@ AND json_extract(probe_json,'$.plurx_dv_title_v1.schema')=json_extract($1,'$.sch
 /// A reprobe or source change rewrites the document and drops it.
 ///
 /// A title keeps eight recipe rows. When one must go, pre-v4 rows (no encoder
-/// class) go first, then rows derived from another stored measurement, then
-/// the oldest. A row carried over from a pre-v4 one (`derived_from`
-/// `legacy-v3:<key>`) replaces exactly that row; other nodes' pre-v4 rows stay
-/// for their own carry-over. Storing a v4 row drops the v1 verdict and pending
-/// pre-v4 requests.
+/// class, written only by a node not yet upgraded) go first, then rows
+/// derived from another stored measurement, then the oldest. Storing a v4 row
+/// drops the v1 verdict and pending pre-v4 requests.
 pub(super) async fn put_fel_verdict<T: QueueSql>(
     store: &T,
     file_id: i64,
@@ -787,11 +870,8 @@ UPDATE files SET probe_json=json_set(
    SELECT key,value FROM json_each(CASE WHEN json_type(files.probe_json,'$.plurx_dv_fel_variants_v3')='object'
     THEN json_extract(files.probe_json,'$.plurx_dv_fel_variants_v3') ELSE '{}' END)
    WHERE key!=json_extract($1,'$.identity')
-    AND key IS NOT (CASE WHEN json_extract($1,'$.row.verdict.derived_from') LIKE 'legacy-v3:%'
-     THEN substr(json_extract($1,'$.row.verdict.derived_from'),11) END)
    ORDER BY (json_type(value,'$.encoder') IS 'object') DESC,
-    (json_extract(value,'$.verdict.derived_from') IS NULL
-     OR json_extract(value,'$.verdict.derived_from') LIKE 'legacy-v3:%') DESC,
+    (json_extract(value,'$.verdict.derived_from') IS NULL) DESC,
     json_extract(value,'$.verdict.measured_at_ms') DESC,key LIMIT 7)), '{}'),
   '$.'||json_extract($1,'$.identity'),json(json_extract($1,'$.row'))))
 WHERE id=json_extract($1,'$.file') AND size=json_extract($1,'$.size') AND mtime=json_extract($1,'$.mtime')
@@ -846,9 +926,7 @@ pub(super) async fn request_fel_head<T: QueueSql>(
     store: &T,
     input: FelHeadRequest,
 ) -> Result<bool, StoreError> {
-    use super::background_jobs::{
-        enqueue_body, BackgroundJobStore, EnqueueJob, JobPayload, JobRequest, ENQUEUE_SQL,
-    };
+    use super::background_jobs::{enqueue_body, EnqueueJob, JobPayload, JobRequest, ENQUEUE_SQL};
     if input.file_id <= 0
         || input.node.is_empty()
         || input.node.len() > 128
@@ -856,10 +934,21 @@ pub(super) async fn request_fel_head<T: QueueSql>(
         || !digest(&input.scanner_digest)
         || !input.request.valid()
         || input.now_ms < 0
-        || !(1..=30 * 60 * 1000).contains(&input.deadline_ms.saturating_sub(input.now_ms))
+        || matches!(input.purpose, FelHeadPurpose::Viewer { deadline_ms }
+            if !(1..=30 * 60 * 1000).contains(&deadline_ms.saturating_sub(input.now_ms)))
     {
         return Err(StoreError::Task("invalid native FEL head demand".into()));
     }
+    // Until every node honours the target, the sweep waits its ordinary
+    // retry rather than hand its node's measurement to whichever node claims.
+    if input.purpose == FelHeadPurpose::Requalification
+        && !fel_requalification_understood(store).await?
+    {
+        return Ok(false);
+    }
+    // A settled title, or one held open only by the stale sweep's queued
+    // requalification, which a viewer may join. ENQUEUE_SQL decides whether
+    // this request is admitted.
     #[derive(Deserialize)]
     struct Revision {
         revision: i64,
@@ -867,9 +956,14 @@ pub(super) async fn request_fel_head<T: QueueSql>(
     let rows = store
         .queue_sql(
             r#"
-SELECT json_object('revision',revision) AS result_json FROM dv_title_jobs_demand
-WHERE file_id=json_extract($1,'$.file_id')
- AND scanner_digest=json_extract($1,'$.scanner_digest') AND terminal=1
+SELECT json_object('revision',d.revision) AS result_json FROM dv_title_jobs_demand AS d
+WHERE d.file_id=json_extract($1,'$.file_id')
+ AND d.scanner_digest=json_extract($1,'$.scanner_digest')
+ AND (d.terminal=1 OR EXISTS(SELECT 1 FROM background_jobs j
+   JOIN background_job_waiters w ON w.job_id=j.id
+  WHERE j.kind='dv_title_scan' AND j.state='queued'
+   AND json_extract(j.payload_json,'$.probe_revision')=d.revision
+   AND w.consumer_kind='fel_requalification' AND w.state='pending'))
 "#
             .into(),
             encode(&input)?,
@@ -882,6 +976,14 @@ WHERE file_id=json_extract($1,'$.file_id')
     };
     let revision = decode::<Revision>(row)?.revision;
     let episode = uuid::Uuid::new_v4().to_string();
+    let (scope, consumer_kind, deadline_ms) = match input.purpose {
+        FelHeadPurpose::Viewer { deadline_ms } => {
+            ("dv-native-fel-head", "native_fel_head", Some(deadline_ms))
+        }
+        FelHeadPurpose::Requalification => {
+            (FEL_REQUALIFICATION_SCOPE, FEL_REQUALIFICATION_KIND, None)
+        }
+    };
     let enqueue = EnqueueJob {
         id: episode.clone(),
         payload: JobPayload::DvTitleScan {
@@ -899,13 +1001,13 @@ WHERE file_id=json_extract($1,'$.file_id')
         not_before_ms: input.now_ms,
         now_ms: input.now_ms,
         request: JobRequest {
-            scope: "dv-native-fel-head".into(),
+            scope: scope.into(),
             request_id: episode.clone(),
             request_digest: input.request.identity,
-            consumer_kind: "native_fel_head".into(),
+            consumer_kind: consumer_kind.into(),
             consumer_ref: input.file_id.to_string(),
             target_node_id: Some(input.node),
-            deadline_ms: Some(input.deadline_ms),
+            deadline_ms,
             retain_identity: false,
         },
     };
@@ -918,7 +1020,9 @@ WHERE file_id=json_extract($1,'$.file_id')
     let body = encode(&body)?;
     // Enqueue may admit this exact settled title within the transaction. Only
     // the resulting job and waiter authorize reopening it. A refusal leaves
-    // the title settled and no worker can observe a job before it reopens.
+    // the title settled and no worker can observe a job before it reopens. A
+    // viewer may instead join the sweep's queued reopen (ENQUEUE_SQL); the
+    // title is already open and the update below matches nothing.
     store
         .queue_transaction(vec![
             (ENQUEUE_SQL.to_owned(), body.clone()),
@@ -931,66 +1035,209 @@ WHERE d.file_id=json_extract($1,'$.payload.file_id')
  AND EXISTS(SELECT 1 FROM background_jobs j JOIN background_job_waiters w ON w.job_id=j.id
   WHERE j.id=json_extract($1,'$.id') AND j.kind='dv_title_scan' AND j.payload_version=1
    AND j.payload_json=json_extract($1,'$.payload') AND j.state='queued'
-   AND w.request_scope='dv-native-fel-head' AND w.request_id=json_extract($1,'$.request.request_id')
-   AND w.request_digest=json_extract($1,'$.request.request_digest') AND w.consumer_kind='native_fel_head'
+   AND w.request_scope=json_extract($1,'$.request.scope') AND w.request_id=json_extract($1,'$.request.request_id')
+   AND w.request_digest=json_extract($1,'$.request.request_digest')
+   AND w.consumer_kind=json_extract($1,'$.request.consumer_kind')
    AND w.consumer_ref=json_extract($1,'$.request.consumer_ref') AND w.state='pending'
    AND w.target_node_id=json_extract($1,'$.request.target_node_id')
-   AND w.deadline_ms=json_extract($1,'$.request.deadline_ms'))
+   AND w.deadline_ms IS json_extract($1,'$.request.deadline_ms'))
 "#
                 .to_owned(),
                 body,
             ),
         ])
         .await?;
-    Ok(store.background_job(&episode).await?.is_some())
-}
-
-/// Pre-v4 verdict rows (no encoder class) on each title's current source
-/// whose v3 backend identity is exactly `legacy_identity`. Bounded, oldest
-/// title first.
-pub(super) async fn legacy_fel_verdicts<T: QueueSql>(
-    store: &T,
-    legacy_identity: &str,
-    limit: u32,
-) -> Result<
-    Vec<(
-        i64,
-        crate::transcode::dv_fel_qualification::FelRecipeVerdict,
-    )>,
-    StoreError,
-> {
-    if !digest(legacy_identity) || limit == 0 || limit > 512 {
-        return Err(StoreError::Task("invalid FEL legacy verdict query".into()));
-    }
-    #[derive(Deserialize)]
-    struct Row {
-        file_id: i64,
-        row: crate::transcode::dv_fel_qualification::FelRecipeVerdict,
-    }
+    // Our waiter, on a new job or (a viewer) on the sweep's queued one.
     let rows = store
         .queue_sql(
-            "SELECT json_object('file_id',f.id,'row',json(variant.value)) AS result_json
-FROM files f, json_each(CASE WHEN json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object'
- THEN json_extract(f.probe_json,'$.plurx_dv_fel_variants_v3') ELSE '{}' END) variant
-WHERE f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
- AND json_type(variant.value,'$.encoder') IS NULL
- AND json_extract(variant.value,'$.request.backend_identity')=json_extract($1,'$.identity')
- AND json_extract(variant.value,'$.request.source_size')=f.size
- AND json_extract(variant.value,'$.request.source_mtime')=f.mtime
-ORDER BY f.id LIMIT json_extract($1,'$.limit')"
-                .into(),
-            encode(&serde_json::json!({"identity": legacy_identity, "limit": limit}))?,
+            r#"
+SELECT 'true' AS result_json FROM background_job_waiters
+WHERE request_scope=json_extract($1,'$.scope') AND request_id=json_extract($1,'$.id')
+ AND state='pending'
+"#
+            .into(),
+            encode(&serde_json::json!({"scope": scope, "id": episode}))?,
             false,
             true,
         )
         .await?;
-    // A row this build cannot read is not one it can carry over.
-    Ok(rows
-        .iter()
-        .filter_map(|row| decode::<Row>(row).ok())
-        .map(|row| (row.file_id, row.row))
-        .collect())
+    Ok(!rows.is_empty())
 }
+
+/// End stale-verdict sweep reopens that can no longer be served: those
+/// targeted at a node that left the cluster, and with `node`, that node's own
+/// (it can no longer measure: FEL qualification off or no FEL backend). Each
+/// waiter is cancelled through the common `cancel_waiter` command, which
+/// cancels a job left with no live interest; the title then settles again,
+/// to be listed afresh by whichever node still needs it. At most `limit`
+/// waiters per call. How many were cancelled.
+pub(super) async fn retire_fel_requalification<T>(
+    store: &T,
+    node: Option<&str>,
+    now_ms: i64,
+    limit: u32,
+) -> Result<usize, StoreError>
+where
+    T: QueueSql + super::background_jobs::BackgroundJobStore,
+{
+    use super::background_jobs::CancelWaiter;
+    #[derive(Deserialize)]
+    struct Waiter {
+        request_id: String,
+    }
+    let rows = store
+        .queue_sql(
+            r#"
+SELECT json_object('request_id',w.request_id) AS result_json FROM background_job_waiters w
+WHERE w.request_scope='dv-fel-requalification' AND w.consumer_kind='fel_requalification'
+ AND w.state IN ('pending','awaiting_hydration')
+ AND ((json_type($1,'$.node')='text' AND w.target_node_id=json_extract($1,'$.node'))
+  OR EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||w.target_node_id))
+ORDER BY w.created_at_ms,w.request_id LIMIT json_extract($1,'$.limit')
+"#
+            .into(),
+            encode(&serde_json::json!({"node": node, "limit": limit}))?,
+            false,
+            true,
+        )
+        .await?;
+    let mut cancelled = 0;
+    for row in &rows {
+        let waiter = decode::<Waiter>(row)?;
+        if store
+            .cancel_waiter(CancelWaiter {
+                scope: FEL_REQUALIFICATION_SCOPE.into(),
+                request_id: waiter.request_id,
+                now_ms,
+            })
+            .await?
+            .is_some_and(|outcome| outcome.cancelled)
+        {
+            cancelled += 1;
+        }
+    }
+    Ok(cancelled)
+}
+
+/// Retire the FEL state no lookup reads, on up to `limit` titles. A title
+/// whose complete-title scan rules out a full enhancement layer (MEL, or RPUs
+/// that disagree; [`TITLE_SCAN_RULES_OUT_FEL`]) loses
+/// every FEL key: it is never reconstructed, and a request left on it held
+/// its title scan back forever. Otherwise the pre-v4 state goes: verdict rows
+/// with no encoder class, requests below the v4 recipe version, and the v1
+/// verdict.
+/// None of it is read: a v4 lookup is keyed by the reconstruction and
+/// encoder class, so a title holding only pre-v4 rows is re-measured once
+/// under v4 (the exact-identity carry-over it once waited on never matched,
+/// because the v3 key moved with every helper-bundle build). A title that
+/// held a verdict (pre-v4 or v1) keeps a (possibly empty) variants object,
+/// which is what marks it as once qualified to [`stale_fel_titles`], so its
+/// re-measurement is asked for; a title with only pending requests gains no
+/// such mark.
+/// Idempotent; returns the number of titles rewritten, so a caller drains
+/// until zero.
+pub(super) async fn retire_obsolete_fel<T: QueueSql>(
+    store: &T,
+    limit: u32,
+) -> Result<u64, StoreError> {
+    if limit == 0 || limit > 512 {
+        return Err(StoreError::Task(
+            "invalid obsolete FEL retirement bound".into(),
+        ));
+    }
+    let body = encode(&serde_json::json!({"limit": limit}))?;
+    #[derive(Deserialize)]
+    struct Count {
+        count: u64,
+    }
+    // Consult the local replica first, so a drained catalogue costs a read,
+    // not a replicated write. The write re-selects against committed state.
+    let count = format!(
+        "SELECT json_object('count',count(*)) AS result_json
+FROM (SELECT f.id {OBSOLETE_FEL_FROM} LIMIT json_extract($1,'$.limit'))"
+    );
+    let pending = match store.local_replica_sql(count.clone(), body.clone()).await? {
+        Some(rows) => rows,
+        None => store.queue_sql(count, body.clone(), false, true).await?,
+    };
+    let pending = pending
+        .first()
+        .map(|row| decode::<Count>(row).map(|count| count.count))
+        .transpose()?
+        .unwrap_or(0);
+    if pending == 0 {
+        return Ok(0);
+    }
+    let rows = store
+        .queue_sql(
+            format!(
+                r#"UPDATE files SET probe_json=CASE WHEN {rules_out}
+ THEN json_remove(probe_json,'$.plurx_dv_fel_variants_v3','$.plurx_dv_fel_requests_v3','$.plurx_dv_fel_v1')
+ ELSE json_remove(
+ CASE WHEN json_type(probe_json,'$.plurx_dv_fel_variants_v3')='object'
+   OR json_type(probe_json,'$.plurx_dv_fel_v1') IS NOT NULL
+ THEN json_set(
+  CASE WHEN json_type(probe_json,'$.plurx_dv_fel_requests_v3')='object'
+  THEN json_set(probe_json,'$.plurx_dv_fel_requests_v3',{requests})
+  ELSE probe_json END,
+  '$.plurx_dv_fel_variants_v3',
+  COALESCE((SELECT json_group_object(e.key,json(e.value)) FROM json_each(
+   CASE WHEN json_type(files.probe_json,'$.plurx_dv_fel_variants_v3')='object'
+    THEN json_extract(files.probe_json,'$.plurx_dv_fel_variants_v3') ELSE '{{}}' END) e
+   WHERE CASE WHEN e.type='object' THEN json_type(e.value,'$.encoder')='object' ELSE 0 END), '{{}}'))
+ ELSE json_set(probe_json,'$.plurx_dv_fel_requests_v3',{requests})
+ END,
+ '$.plurx_dv_fel_v1') END
+WHERE id IN (SELECT f.id {OBSOLETE_FEL_FROM} ORDER BY f.id LIMIT json_extract($1,'$.limit'))
+RETURNING 'true' AS result_json"#,
+                requests = "COALESCE((SELECT json_group_object(e.key,json(e.value)) FROM json_each(
+   json_extract(files.probe_json,'$.plurx_dv_fel_requests_v3')) e
+   WHERE CASE WHEN e.type='object' THEN json_extract(e.value,'$.recipe_version')>=4 ELSE 0 END), '{}')",
+                rules_out = TITLE_SCAN_RULES_OUT_FEL.replace("f.probe_json", "probe_json"),
+            ),
+            body,
+            true,
+            true,
+        )
+        .await?;
+    Ok(rows.len() as u64)
+}
+
+/// The complete-title scan recorded that `f` has no full enhancement layer
+/// (a consistent minimal one, or RPUs that disagree): the SQL form of
+/// [`crate::scan::dv_title::title_scan_rules_out_fel`]. An unknown kind, a
+/// malformed record or a document without one rules nothing out: always 0 or
+/// 1, never NULL, so `NOT` of it keeps such a title.
+macro_rules! title_scan_rules_out_fel {
+    () => {
+        "COALESCE(json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.state')='inconsistent' \
+OR (json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.state')='consistent' \
+AND json_extract(f.probe_json,'$.plurx_dv_title_v1.el_kind.value') = 'mel'),0)"
+    };
+}
+pub(super) const TITLE_SCAN_RULES_OUT_FEL: &str = title_scan_rules_out_fel!();
+
+/// Profile 7 enhancement-layer titles holding FEL state no lookup reads: any
+/// FEL key on a title whose scan rules out a full layer, else pre-v4 state
+/// (a v1 verdict, a verdict row with no encoder class, or a request below
+/// recipe v4). An entry that is not a JSON object is pre-v4 state too, so one
+/// malformed entry is dropped instead of failing every pass.
+const OBSOLETE_FEL_FROM: &str = concat!(
+    "FROM files f
+WHERE f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json) AND ((",
+    title_scan_rules_out_fel!(),
+    " AND (json_type(f.probe_json,'$.plurx_dv_fel_variants_v3') IS NOT NULL
+  OR json_type(f.probe_json,'$.plurx_dv_fel_requests_v3') IS NOT NULL
+  OR json_type(f.probe_json,'$.plurx_dv_fel_v1') IS NOT NULL))
+  OR ",
+    r#"json_type(f.probe_json,'$.plurx_dv_fel_v1') IS NOT NULL
+  OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object'
+   THEN json_extract(f.probe_json,'$.plurx_dv_fel_variants_v3') ELSE '{}' END) v
+   WHERE CASE WHEN v.type='object' THEN json_type(v.value,'$.encoder') IS NOT 'object' ELSE 1 END)
+  OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(f.probe_json,'$.plurx_dv_fel_requests_v3')='object'
+   THEN json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3') ELSE '{}' END) r
+   WHERE CASE WHEN r.type='object' THEN COALESCE(json_extract(r.value,'$.recipe_version'),0)<4 ELSE 1 END))"#
+);
 
 /// Settled, complete Profile 7 FEL titles under `scanner` whose stored
 /// verdict was measured under another FEL identity (reconstruction, recipe
@@ -1018,6 +1265,7 @@ FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
 WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner')
  AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
  AND json_extract(f.probe_json,'$.plurx_dv_title_v1.complete')=1
+ AND NOT {rules_out}
  AND (json_type(f.probe_json,'$.{key}')='object' OR json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object')
  AND json_extract(f.probe_json,'$.{key}.identity') IS NOT json_extract($1,'$.identity')
  AND NOT EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object'
@@ -1028,7 +1276,8 @@ WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner')
   AND job.state IN ('queued','running','cancelling')
   AND json_extract(job.payload_json,'$.file_id')=f.id)
 ORDER BY d.revision LIMIT json_extract($1,'$.limit')",
-                key = crate::transcode::dv_fel_qualification::PROBE_KEY
+                key = crate::transcode::dv_fel_qualification::PROBE_KEY,
+                rules_out = TITLE_SCAN_RULES_OUT_FEL,
             ),
             encode(&serde_json::json!({"identity": identity, "scanner": scanner, "limit": limit}))?,
             false,

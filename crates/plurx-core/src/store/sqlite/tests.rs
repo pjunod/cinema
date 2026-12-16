@@ -884,8 +884,18 @@ async fn v6_rebuild_preserves_everything() {
     // v150 repairs the legacy settings fold for previously upgraded installations.
     // v151 keeps a viewer's Prepare request on the title demand row.
     // v152 adds personal access tokens and API-key end dates.
+    // v153 searches a job's required resources per job.
+    // v154 indexes lookups that replicated applies make on every node.
+    // v155 sweeps terminal analysis history behind a replicated cursor.
+    // v156 drives F+ curve retention from the expired tables.
+    // v157 lets AI subtitles bind a provisional node-local source proof.
+    // v158 carries the whole terminal-history retention rule in the sweep.
+    // v159 indexes the Activity view's later-run lookups.
+    // v160 expands command-family dispatch.
+    // v161 seeks the cursor in newest-airing DVR recording pages.
+    // v162 records native storage identity and generation.
     assert_eq!(
-        version, 152,
+        version, 162,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2323,6 +2333,761 @@ fn published_v144_m7_history_survives_the_ai_subtitle_upgrade() {
 }
 
 #[test]
+fn development_native_v145_keeps_its_binding_through_the_published_migrations() {
+    for resumed_after_published_v145 in [false, true] {
+        let db = SqliteStore::open_migrated_through(144).expect("native v145 predecessor");
+        db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+            .expect("install development native schema");
+        let binding = (
+            "instance-a",
+            "node-a",
+            "6ed0a76c-ee57-4eaa-86fe-59b765050da0",
+        );
+        db.execute(
+            "INSERT INTO storage_identity VALUES (1, ?1, ?2, ?3)",
+            params![binding.0, binding.1, binding.2],
+        )
+        .expect("bind development native authority");
+        if resumed_after_published_v145 {
+            SqliteStore::apply_next_migration_for_test(&db).expect("replay published v145");
+        } else {
+            db.pragma_update(None, "user_version", 145)
+                .expect("stamp development native v145");
+        }
+
+        SqliteStore::migrate(&db).expect("upgrade development native schema");
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("upgraded version"),
+            SQLITE_SCHEMA_VERSION
+        );
+        let actual: (String, String, String) = db
+            .query_row(
+                "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("preserved native binding");
+        assert_eq!(
+            (actual.0.as_str(), actual.1.as_str(), actual.2.as_str()),
+            binding
+        );
+    }
+}
+
+#[test]
+fn sqlite_v152_lineages_preserve_native_binding_and_access_tokens() {
+    for has_native_identity in [false, true] {
+        let db = SqliteStore::open_migrated_through(if has_native_identity { 151 } else { 152 })
+            .expect("v152 predecessor");
+        if has_native_identity {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install pre-promotion storage identity");
+            db.execute_batch(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a');
+                 PRAGMA user_version=152;",
+            )
+            .expect("bind pre-promotion storage");
+        } else {
+            db.execute_batch(
+                "INSERT INTO users (id, username, password_hash) VALUES (1, 'owner', 'hash');
+                 INSERT INTO access_tokens_personal
+                   (token_hash, user_id, name, password_digest, created_at)
+                   VALUES (printf('%064x', 1), 1, 'automation', printf('%064x', 2), 100);",
+            )
+            .expect("store a published v152 token");
+        }
+
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v152 lineage");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            super::super::access_tokens::verify_sqlite(&db).expect("complete access token schema");
+            if has_native_identity {
+                let binding: (String, String, String) = db
+                    .query_row(
+                        "SELECT instance_id, node_id, generation FROM storage_identity",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .expect("native storage binding");
+                assert_eq!(
+                    binding,
+                    ("instance-a".into(), "node-a".into(), "generation-a".into())
+                );
+            } else {
+                let name: String = db
+                    .query_row("SELECT name FROM access_tokens_personal", [], |row| {
+                        row.get(0)
+                    })
+                    .expect("published token survives");
+                assert_eq!(name, "automation");
+                assert!(SqliteStore::native_authority_schema_exists(&db).expect("identity schema"));
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_v153_lineages_preserve_tokens_and_install_the_per_job_view() {
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION - 1
+        } else {
+            JOB_RESOURCES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v153 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.execute_batch(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a');
+                 PRAGMA user_version=153;",
+            )
+            .expect("bind private v153");
+        }
+        db.execute_batch(
+            "INSERT INTO users (id, username, password_hash) VALUES (1, 'owner', 'hash');
+             INSERT INTO access_tokens_personal
+               (token_hash, user_id, name, password_digest, created_at)
+               VALUES (printf('%064x', 1), 1, 'automation', printf('%064x', 2), 100);",
+        )
+        .expect("store an existing v153 token");
+
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v153 lineage");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            assert!(super::super::source_leases::job_resources_installed(
+                &catalogue(&db).expect("migrated catalogue")
+            )
+            .expect("exact per-job layout"));
+            let name: String = db
+                .query_row("SELECT name FROM access_tokens_personal", [], |row| {
+                    row.get(0)
+                })
+                .expect("existing access token");
+            assert_eq!(name, "automation");
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("read native identity");
+            assert_eq!(
+                binding,
+                private_native.then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_v154_lineages_keep_bindings_and_install_apply_indexes() {
+    let binding = ("instance-a", "node-a", "generation-a");
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION
+        } else {
+            APPLY_INDEXES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v154 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, ?1, ?2, ?3)",
+                params![binding.0, binding.1, binding.2],
+            )
+            .expect("bind private v154");
+            db.pragma_update(None, "user_version", APPLY_INDEXES_VERSION)
+                .expect("stamp private v154");
+        }
+        db.execute_batch(
+            "INSERT INTO users (id, username, password_hash) VALUES (1, 'owner', 'hash');
+             INSERT INTO access_tokens_personal
+               (token_hash, user_id, name, password_digest, created_at)
+               VALUES (printf('%064x', 1), 1, 'automation', printf('%064x', 2), 100);",
+        )
+        .expect("store an existing v154 token");
+
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v154 lineage");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            super::super::apply_indexes::verify_sqlite(&db).expect("exact apply-path indexes");
+            let token: String = db
+                .query_row("SELECT name FROM access_tokens_personal", [], |row| {
+                    row.get(0)
+                })
+                .expect("existing access token");
+            assert_eq!(token, "automation");
+            let actual: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("read native identity");
+            assert_eq!(
+                actual.as_ref().map(|(instance, node, generation)| {
+                    (instance.as_str(), node.as_str(), generation.as_str())
+                }),
+                private_native.then_some(binding)
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_v154_damaged_lineages_do_not_advance() {
+    for (private_native, damage, reason) in [
+        (
+            true,
+            "CREATE TABLE apply_indexes_schema (singleton INTEGER PRIMARY KEY);",
+            "apply index schema is partial",
+        ),
+        (
+            true,
+            "DROP VIEW background_job_required_resources;",
+            "source lease schema partial or incompatible",
+        ),
+        (
+            false,
+            "DROP INDEX analysis_requests_source_identity;
+             DROP INDEX cluster_fragment_index_heads_generation;
+             DROP INDEX cluster_fragment_index_jobs_file;
+             DROP TABLE apply_indexes_schema;",
+            "apply index schema missing",
+        ),
+        (
+            false,
+            "DELETE FROM apply_indexes_schema;",
+            "apply index marker missing",
+        ),
+    ] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION
+        } else {
+            APPLY_INDEXES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v154 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.pragma_update(None, "user_version", APPLY_INDEXES_VERSION)
+                .expect("stamp private v154");
+        }
+        db.execute_batch(damage).expect("damage v154 catalogue");
+        let before = catalogue(&db).expect("damaged predecessor catalogue");
+        assert!(matches!(
+            SqliteStore::migrate(&db),
+            Err(StoreError::Migration(message)) if message.contains(reason)
+        ));
+        assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("unchanged schema version"),
+            APPLY_INDEXES_VERSION
+        );
+    }
+}
+
+#[test]
+fn sqlite_v155_upgrades_published_history_and_prior_native_identity() {
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            APPLY_INDEXES_VERSION
+        } else {
+            ANALYSIS_HISTORY_SWEEP_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v155 predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install the prior native identity table");
+            db.execute_batch(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a');
+                 PRAGMA user_version=155;",
+            )
+            .expect("stamp and bind the prior native candidate");
+        } else {
+            db.execute_batch(
+                "UPDATE analysis_history_sweep SET after_request_id='kept' WHERE id=1;",
+            )
+            .expect("advance the published sweep cursor");
+        }
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v155");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                NATIVE_AUTHORITY_VERSION
+            );
+            super::super::analysis_history_sweep::verify_sqlite(&db).expect("history sweep");
+            super::super::dv_refit_jobs::verify_sqlite(&db).expect("F+ retention");
+            if private_native {
+                let binding: (String, String, String) = db
+                    .query_row(
+                        "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .expect("original native binding");
+                assert_eq!(
+                    binding,
+                    ("instance-a".into(), "node-a".into(), "generation-a".into())
+                );
+            } else {
+                let cursor: String = db
+                    .query_row(
+                        "SELECT after_request_id FROM analysis_history_sweep WHERE id=1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("original history cursor");
+                assert_eq!(cursor, "kept");
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_v157_upgrades_published_proofs_and_preserves_native_preview_identity() {
+    for native_preview in [false, true] {
+        let predecessor = if native_preview {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v157 predecessor");
+        if native_preview {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install preview native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a')",
+                [],
+            )
+            .expect("bind preview identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION,
+            )
+            .expect("stamp preview schema");
+        }
+        assert_eq!(
+            SqliteStore::is_native_preview_v157(&db).expect("classify v157"),
+            native_preview
+        );
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v157");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                NATIVE_AUTHORITY_VERSION
+            );
+            super::super::subtitle_translation_schema::verify_sqlite(&db)
+                .expect("published provisional proof catalogue");
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("identity binding");
+            assert_eq!(
+                binding,
+                native_preview.then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_v158_replays_published_sweep_and_indexes_under_native_preview_identity() {
+    for native_preview in [false, true] {
+        let predecessor = if native_preview {
+            PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v158 predecessor");
+        if native_preview {
+            // The private native v158 put the identity table at v158, before
+            // published main took v158 (sweep v2) and v159 (later-run indexes).
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install preview native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a')",
+                [],
+            )
+            .expect("bind preview identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION,
+            )
+            .expect("stamp preview schema");
+            assert_eq!(
+                super::super::analysis_history_sweep::sqlite_version(&db).expect("sweep version"),
+                Some(1)
+            );
+        }
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v158");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                NATIVE_AUTHORITY_VERSION
+            );
+            super::super::analysis_history_sweep::verify_sqlite(&db).expect("history sweep v2");
+            assert_eq!(
+                SqliteStore::later_run_index_count(&db).expect("later-run indexes"),
+                2
+            );
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("identity binding");
+            assert_eq!(
+                binding,
+                native_preview.then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+/// Published v160 (dispatch), the private native v160 (identity before
+/// dispatch) and a native v160 that already replayed dispatch all reach v162
+/// with their rows and the original identity binding intact.
+#[test]
+fn sqlite_v160_replays_published_dispatch_under_native_preview_identity() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Shape {
+        Published,
+        NativePreview,
+        NativeReplayed,
+    }
+    for shape in [
+        Shape::Published,
+        Shape::NativePreview,
+        Shape::NativeReplayed,
+    ] {
+        let predecessor = if shape == Shape::NativePreview {
+            PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v160 predecessor");
+        if shape != Shape::Published {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a')",
+                [],
+            )
+            .expect("bind native identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION,
+            )
+            .expect("stamp native v160");
+        }
+        assert_eq!(
+            SqliteStore::is_native_preview_v160(&db).expect("classify v160"),
+            shape == Shape::NativePreview
+        );
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v160");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                NATIVE_AUTHORITY_VERSION
+            );
+            super::super::background_job_dispatch::verify_sqlite(&db)
+                .expect("published command dispatch");
+            assert_eq!(
+                SqliteStore::later_run_index_count(&db).expect("later-run indexes"),
+                2
+            );
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("identity binding");
+            assert_eq!(
+                binding,
+                (shape != Shape::Published).then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+/// Published v161 (DVR airing page index), the private native v161 (identity
+/// before that index) and a native v161 that already replayed it all reach
+/// v162 with the index and the original identity binding intact.
+#[test]
+fn sqlite_v161_replays_published_dvr_index_under_native_preview_identity() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Shape {
+        Published,
+        NativePreview,
+        NativeReplayed,
+    }
+    let dvr_index = |db: &rusqlite::Connection| -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name='dvr_recordings_airing_page'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("DVR airing page index")
+    };
+    for shape in [
+        Shape::Published,
+        Shape::NativePreview,
+        Shape::NativeReplayed,
+    ] {
+        let predecessor = if shape == Shape::NativePreview {
+            PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v161 predecessor");
+        if shape != Shape::Published {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a')",
+                [],
+            )
+            .expect("bind native identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION,
+            )
+            .expect("stamp native v161");
+        }
+        assert_eq!(
+            SqliteStore::is_native_preview_v161(&db).expect("classify v161"),
+            shape == Shape::NativePreview
+        );
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v161");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                NATIVE_AUTHORITY_VERSION
+            );
+            super::super::background_job_dispatch::verify_sqlite(&db)
+                .expect("published command dispatch");
+            assert_eq!(dvr_index(&db), 1);
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("identity binding");
+            assert_eq!(
+                binding,
+                (shape != Shape::Published).then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+/// A native v160 with only part of the dispatch catalogue is neither the
+/// private preview nor a replayed database: refuse it before any step.
+#[test]
+fn sqlite_v160_refuses_partial_dispatch_under_native_identity() {
+    let db =
+        SqliteStore::open_migrated_through(PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION as usize)
+            .expect("open published v160");
+    db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+        .expect("install native identity");
+    db.execute_batch(
+        "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a');
+         DROP TABLE background_job_lifecycle_commands;",
+    )
+    .expect("forge a partial dispatch catalogue");
+    let before = catalogue(&db).expect("partial catalogue");
+    assert!(matches!(
+        SqliteStore::migrate(&db),
+        Err(StoreError::Migration(message)) if message.contains("command dispatch")
+    ));
+    assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .expect("unchanged schema version"),
+        PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION
+    );
+}
+
+#[test]
+fn sqlite_v157_refuses_missing_proof_marker_before_advancing() {
+    for native_preview in [false, true] {
+        let predecessor = if native_preview {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v157 predecessor");
+        if native_preview {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install preview native identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION,
+            )
+            .expect("stamp preview schema");
+        }
+        db.execute("DELETE FROM subtitle_translation_schema", [])
+            .expect("remove the publication marker");
+        let before = catalogue(&db).expect("original catalogue");
+        assert!(matches!(
+            SqliteStore::migrate(&db),
+            Err(StoreError::Migration(message)) if message.contains("progressive translation marker missing")
+        ));
+        assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("unchanged schema version"),
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION
+        );
+    }
+}
+
+#[test]
+fn sqlite_v155_refuses_partial_history_before_advancing() {
+    let db = SqliteStore::open_migrated_through(APPLY_INDEXES_VERSION as usize)
+        .expect("open the prior native predecessor");
+    db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+        .expect("install the prior native identity table");
+    db.execute_batch(
+        "CREATE TABLE analysis_history_sweep_schema (singleton INTEGER PRIMARY KEY);
+         PRAGMA user_version=155;",
+    )
+    .expect("add a partial published catalogue to the prior native candidate");
+    let before = catalogue(&db).expect("ambiguous predecessor catalogue");
+    assert!(matches!(
+        SqliteStore::migrate(&db),
+        Err(StoreError::Migration(message)) if message.contains("terminal history sweep schema is partial")
+    ));
+    assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .expect("unchanged schema version"),
+        ANALYSIS_HISTORY_SWEEP_VERSION
+    );
+}
+
+#[test]
+fn sqlite_v153_damage_refuses_without_advancing_the_schema() {
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION - 1
+        } else {
+            JOB_RESOURCES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v153 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.execute_batch("DROP TABLE access_tokens_schema; PRAGMA user_version=153;")
+                .expect("damage the private v153 token extension");
+        } else {
+            db.execute_batch("DROP VIEW background_job_required_resources;")
+                .expect("damage the published v153 view");
+        }
+        let before = catalogue(&db).expect("damaged predecessor catalogue");
+        assert!(SqliteStore::migrate(&db).is_err());
+        assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("unchanged schema version"),
+            153
+        );
+    }
+}
+
+#[test]
+fn sqlite_v152_partial_access_tokens_fail_without_advancing_the_schema() {
+    let db = SqliteStore::open_migrated_through(151).expect("v152 predecessor");
+    db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+        .expect("install pre-promotion storage identity");
+    db.execute_batch(
+        "CREATE TABLE access_tokens_schema (singleton INTEGER PRIMARY KEY);
+         PRAGMA user_version=152;",
+    )
+    .expect("seed partial access-token schema");
+    let prior = catalogue(&db).expect("prior schema");
+    assert!(matches!(
+        SqliteStore::migrate(&db),
+        Err(StoreError::Migration(message)) if message.contains("access token schema is partial")
+    ));
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .expect("unchanged schema version"),
+        152
+    );
+    assert_eq!(catalogue(&db).expect("unchanged schema"), prior);
+}
+
+#[test]
 fn source_lease_ai_authority_requires_the_contracted_marker() {
     for corrupt_marker in [
         "UPDATE source_lease_schema SET version=2;",
@@ -2731,5 +3496,28 @@ fn v92_offline_audio_snapshot_upgrade_preserves_legacy_package() {
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .expect("upgraded version"),
         SQLITE_SCHEMA_VERSION
+    );
+}
+
+/// With memory statistics on, every SQLite allocation in the process takes
+/// one global mutex. Under the plurxd-app lib tests that convoy cost 8,300 s
+/// of system CPU in one run and starved library-worker tests past their
+/// waits. `.cargo/config.toml` turns the statistics off for the bundled
+/// SQLite; this fails a build that misses it, e.g. cargo run from outside
+/// the checkout or with a forced `LIBSQLITE3_FLAGS` of its own.
+#[test]
+fn sqlite_is_built_without_global_memory_statistics() {
+    let conn = Connection::open_in_memory().expect("probe connection");
+    let off: bool = conn
+        .query_row(
+            "SELECT sqlite_compileoption_used('DEFAULT_MEMSTATUS=0')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("compile option probe");
+    assert!(
+        off,
+        "bundled SQLite was built with memory statistics on; build from inside \
+         the checkout so .cargo/config.toml sets LIBSQLITE3_FLAGS"
     );
 }

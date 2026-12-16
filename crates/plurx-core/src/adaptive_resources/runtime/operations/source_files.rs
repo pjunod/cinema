@@ -422,7 +422,9 @@ impl SourceCell {
     pub(in crate::adaptive_resources::runtime) fn probe_observed_identity(
         &self,
     ) -> Result<(u64, String), OperationError> {
-        let v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. } = &self.plan else {
+        let (v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. }
+        | v2::MemberPlan::FixedProbeDiscoverSourceV2 { source, .. }) = &self.plan
+        else {
             return Err(OperationError::State);
         };
         if !self.observed_committed || self.pending.is_some() || self.lease_issued {
@@ -543,7 +545,8 @@ impl SourceCell {
         let plan = match &self.plan {
             v2::MemberPlan::SourceV1 { source, .. } => SourceOpenPlan::Original(source.clone()),
             v2::MemberPlan::DirectSourceV1 { source, .. } => SourceOpenPlan::Direct(source.clone()),
-            v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. } => {
+            v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. }
+            | v2::MemberPlan::FixedProbeDiscoverSourceV2 { source, .. } => {
                 SourceOpenPlan::FixedProbe(source.clone())
             }
             _ => return Err(OperationError::State),
@@ -920,7 +923,8 @@ impl NodeResourceRuntime {
                     && source.scanner_mtime == spec.scanner_mtime
                     && spec.expected_sha256.is_none(),
             ),
-            v2::MemberPlan::FixedProbeDiscoverSourceV1 { slot, source } => (
+            v2::MemberPlan::FixedProbeDiscoverSourceV1 { slot, source }
+            | v2::MemberPlan::FixedProbeDiscoverSourceV2 { slot, source } => (
                 slot,
                 &source.filesystem_domain,
                 &source.planned_copies,
@@ -1064,6 +1068,81 @@ impl NodeResourceRuntime {
         Ok((lease, length, object_version))
     }
 
+    /// Commit one Arm for the original trial's already registered inputs.
+    /// Each source still opens and records its own original observation.
+    #[cfg(target_os = "linux")]
+    pub(in crate::adaptive_resources::runtime) async fn arm_registered_finite_inputs(
+        &self,
+        owner: &OwnedPreparation,
+        deadline: Instant,
+    ) -> Result<(), OperationError> {
+        self.validate_preparation(owner)?;
+        let mut bundle = tokio::time::timeout_at(deadline.into(), owner.state.lock())
+            .await
+            .map_err(|_| OperationError::Deadline)?;
+        if !bundle.installed {
+            return Err(OperationError::State);
+        }
+        let bundle_id = bundle.id;
+        let role = bundle.roles.first_mut().ok_or(OperationError::State)?;
+        let finite = role.finite_vod.as_ref().ok_or(OperationError::State)?;
+        if role.refunded
+            || !(2..=3).contains(&finite.source_members.len())
+            || role.sources.len() != finite.source_members.len()
+            || finite.registered_source_members.len() != finite.source_members.len()
+            || !finite.source_members.iter().all(|member| {
+                role.sources.contains_key(member)
+                    && finite.registered_source_members.contains(member)
+            })
+        {
+            return Err(OperationError::State);
+        }
+        if let Some(transition) = &role.transition {
+            match transition.effect {
+                Effect::FiniteInputArm => return self.finish_transition(bundle_id, role).await,
+                Effect::Arm(member) | Effect::Source(member)
+                    if finite.source_members.contains(&member) =>
+                {
+                    return self.finish_transition(bundle_id, role).await;
+                }
+                _ => return Err(OperationError::State),
+            }
+        }
+        if finite
+            .source_members
+            .iter()
+            .any(|member| role.armed.contains(member))
+        {
+            // A caller that already entered a source keeps the original
+            // single-member path for any inputs it has yet to acquire.
+            return Ok(());
+        }
+        if !matches!(role.phase, Phase::Prepared | Phase::AcquisitionPossible)
+            || super::entry_window_closed(role.continuous_entry_deadline.as_ref(), deadline)
+        {
+            return Err(OperationError::Deadline);
+        }
+        let members = finite.source_members.clone();
+        self.eligible(&bundle)?;
+        let role = bundle.roles.first_mut().ok_or(OperationError::State)?;
+        let started = Instant::now();
+        start_transition(
+            &self.journal,
+            role,
+            Mutation::Arm { members },
+            Effect::FiniteInputArm,
+            deadline,
+        )?;
+        self.finish_transition(bundle_id, role).await?;
+        tracing::debug!(
+            target: "plurx_core::adaptive_resources::finite_startup",
+            phase = "registered_trial_inputs_armed",
+            elapsed_ms = started.elapsed().as_millis(),
+            "original finite producer startup"
+        );
+        Ok(())
+    }
+
     /// Runs source prepare/arm/open/observe and durable observation, without
     /// exporting the retained File through a lease.
     pub(in crate::adaptive_resources::runtime) async fn acquire_prepared_source(
@@ -1155,6 +1234,9 @@ impl NodeResourceRuntime {
                     }
                     v2::MemberPlan::FixedProbeDiscoverSourceV1 { .. } => {
                         v2::Observed::FixedProbeDiscoverSourceV1 { source: observed }
+                    }
+                    v2::MemberPlan::FixedProbeDiscoverSourceV2 { .. } => {
+                        v2::Observed::FixedProbeDiscoverSourceV2 { source: observed }
                     }
                     _ => return Err(OperationError::State),
                 }),
@@ -1257,7 +1339,9 @@ pub(super) fn fixed_probe_unregistered_no_task_closed_fact(
     plan: &v2::MemberPlan,
     proof: &crate::adaptive_resources::physical_graph::fixed_probe::FixedPlanningNoTaskGraph,
 ) -> Result<v2::ClosedFact, OperationError> {
-    let v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. } = plan else {
+    let (v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. }
+    | v2::MemberPlan::FixedProbeDiscoverSourceV2 { source, .. }) = plan
+    else {
         return Err(OperationError::State);
     };
     if !proof.source_matches(source) {
@@ -1330,7 +1414,7 @@ impl SourceCell {
         &mut self,
         root_member: Uuid,
     ) -> Result<InheritedSource, OperationError> {
-        self.inherited_source_inner(root_member, false)
+        self.inherited_source_inner(root_member, false, None)
     }
 
     #[cfg(target_os = "linux")]
@@ -1338,7 +1422,9 @@ impl SourceCell {
         &mut self,
         closure: &crate::adaptive_resources::physical_graph::fixed_probe::FixedProbeNativeClosure,
     ) -> Result<FixedProbeChildObservation, OperationError> {
-        let v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. } = &self.plan else {
+        let (v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. }
+        | v2::MemberPlan::FixedProbeDiscoverSourceV2 { source, .. }) = &self.plan
+        else {
             return Err(OperationError::State);
         };
         if source.member_id.uuid() != closure.source_member()
@@ -1347,7 +1433,9 @@ impl SourceCell {
         {
             return Err(OperationError::State);
         }
-        let inherited = self.inherited_source_inner(closure.document_member(), true)?;
+        let refinement_root = closure.refinement_identity().map(|(member, _)| member);
+        let inherited =
+            self.inherited_source_inner(closure.document_member(), true, refinement_root)?;
         Ok(FixedProbeChildObservation {
             observation_id: inherited.observation_id,
             envelope: inherited.envelope,
@@ -1359,6 +1447,7 @@ impl SourceCell {
         &mut self,
         root_member: Uuid,
         allow_issued_lease: bool,
+        refinement_root: Option<Uuid>,
     ) -> Result<InheritedSource, OperationError> {
         if !self.observed_committed || (self.lease_issued && !allow_issued_lease) {
             return Err(OperationError::State);
@@ -1370,7 +1459,6 @@ impl SourceCell {
             filesystem_domain,
             planned_copies,
             recovery,
-            fixed_probe,
         ) = match &self.plan {
             v2::MemberPlan::SourceV1 { source, .. } => (
                 source.holder_id,
@@ -1379,9 +1467,9 @@ impl SourceCell {
                 &source.filesystem_domain,
                 &source.planned_copies,
                 &source.recovery,
-                false,
             ),
-            v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. } => (
+            v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. }
+            | v2::MemberPlan::FixedProbeDiscoverSourceV2 { source, .. } => (
                 source.holder_id,
                 source.member_id,
                 v2::SourceAssociation {
@@ -1399,7 +1487,6 @@ impl SourceCell {
                 &source.filesystem_domain,
                 &source.planned_copies,
                 &source.recovery,
-                true,
             ),
             _ => return Err(OperationError::State),
         };
@@ -1443,24 +1530,39 @@ impl SourceCell {
         if source_copies.next().is_some() || !planned_copies.contains(source_copy) {
             return Err(OperationError::State);
         }
-        let mut root_copies = planned_copies.iter().filter(|copy| {
-            matches!(copy.owner,
-                v2::CopyOwner::OwnedRoot { graph_id, root_member_id: planned_root }
-                    if graph_id == planned_graph_id && planned_root.uuid() == root_member)
-                && copy.parent_copy_id == Some(source_copy.copy_id)
-        });
-        let root_copy = root_copies.next().ok_or(OperationError::State)?;
-        if root_copies.next().is_some() {
+        let planned_root_copy = |root_member| {
+            let mut root_copies = planned_copies.iter().filter(|copy| {
+                matches!(copy.owner,
+                    v2::CopyOwner::OwnedRoot { graph_id, root_member_id: planned_root }
+                        if graph_id == planned_graph_id && planned_root.uuid() == root_member)
+                    && copy.parent_copy_id == Some(source_copy.copy_id)
+            });
+            let copy = root_copies.next().ok_or(OperationError::State)?;
+            if root_copies.next().is_some() {
+                return Err(OperationError::State);
+            }
+            Ok(copy)
+        };
+        if refinement_root.is_some()
+            && (!matches!(self.plan, v2::MemberPlan::FixedProbeDiscoverSourceV2 { .. })
+                || refinement_root == Some(root_member))
+        {
             return Err(OperationError::State);
         }
+        let root_copy = planned_root_copy(root_member)?;
+        let refinement_copy = refinement_root.map(planned_root_copy).transpose()?;
         let observed = if let Some((selected, staged_copy, staged_observed)) = &self.pending_root {
             if *selected != root_member || staged_copy != root_copy {
+                return Err(OperationError::State);
+            }
+            if refinement_copy.is_some_and(|copy| !staged_observed.copies.contains(copy)) {
                 return Err(OperationError::State);
             }
             staged_observed.clone()
         } else if self.root_observed_committed {
             if self.selected_root_member != Some(root_member)
                 || !source_observed.copies.contains(root_copy)
+                || refinement_copy.is_some_and(|copy| !source_observed.copies.contains(copy))
             {
                 return Err(OperationError::State);
             }
@@ -1475,6 +1577,7 @@ impl SourceCell {
             }
             let mut observed = source_observed.clone();
             observed.copies.push(root_copy.clone());
+            observed.copies.extend(refinement_copy.cloned());
             self.pending_root = Some((root_member, root_copy.clone(), observed.clone()));
             observed
         };
@@ -1488,10 +1591,14 @@ impl SourceCell {
             envelope: v2::Envelope {
                 version: 2,
                 planned: self.plan.clone(),
-                observed: Some(if fixed_probe {
-                    v2::Observed::FixedProbeDiscoverSourceV1 { source: observed }
-                } else {
-                    v2::Observed::SourceV1 { source: observed }
+                observed: Some(match &self.plan {
+                    v2::MemberPlan::FixedProbeDiscoverSourceV1 { .. } => {
+                        v2::Observed::FixedProbeDiscoverSourceV1 { source: observed }
+                    }
+                    v2::MemberPlan::FixedProbeDiscoverSourceV2 { .. } => {
+                        v2::Observed::FixedProbeDiscoverSourceV2 { source: observed }
+                    }
+                    _ => v2::Observed::SourceV1 { source: observed },
                 }),
             },
             acknowledged: self.root_observed_committed,
@@ -2242,7 +2349,9 @@ impl SourceCell {
         proof: &crate::adaptive_resources::physical_graph::fixed_probe::FixedPlanningNoTaskGraph,
         joined_original_lease: bool,
     ) -> Result<(), OperationError> {
-        let v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. } = &self.plan else {
+        let (v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. }
+        | v2::MemberPlan::FixedProbeDiscoverSourceV2 { source, .. }) = &self.plan
+        else {
             return Err(OperationError::State);
         };
         if !proof.source_matches(source)
@@ -2362,8 +2471,10 @@ impl SourceCell {
         }
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
-                if let Some(v2::Observed::FixedProbeDiscoverSourceV1 { source }) =
-                    self.envelope.take()
+                if let Some(
+                    v2::Observed::FixedProbeDiscoverSourceV1 { source }
+                    | v2::Observed::FixedProbeDiscoverSourceV2 { source },
+                ) = self.envelope.take()
                 {
                     *self.slot = Some(source);
                 }
@@ -2371,9 +2482,14 @@ impl SourceCell {
         }
         let slot = &mut self.result.as_mut().ok_or(OperationError::State)?.observed;
         let source = slot.take().ok_or(OperationError::State)?;
+        let envelope = if matches!(self.plan, v2::MemberPlan::FixedProbeDiscoverSourceV2 { .. }) {
+            v2::Observed::FixedProbeDiscoverSourceV2 { source }
+        } else {
+            v2::Observed::FixedProbeDiscoverSourceV1 { source }
+        };
         let restore = Restore {
             slot,
-            envelope: Some(v2::Observed::FixedProbeDiscoverSourceV1 { source }),
+            envelope: Some(envelope),
         };
         preflight(&restore.envelope)
     }
@@ -2432,7 +2548,9 @@ impl SourceCell {
         &mut self,
         closure: &crate::adaptive_resources::physical_graph::fixed_probe::FixedProbeNativeClosure,
     ) -> Result<(), OperationError> {
-        let v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. } = &self.plan else {
+        let (v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. }
+        | v2::MemberPlan::FixedProbeDiscoverSourceV2 { source, .. }) = &self.plan
+        else {
             return Err(OperationError::State);
         };
         if source.member_id.uuid() != closure.source_member()
@@ -2454,9 +2572,12 @@ impl SourceCell {
     pub(in crate::adaptive_resources::runtime) fn fixed_probe_closed_fact(
         &self,
         closure: &crate::adaptive_resources::physical_graph::fixed_probe::FixedProbeNativeClosure,
+        settlement_operation_id: v2::Id,
     ) -> Result<v2::ClosedFact, OperationError> {
-        let v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. } = &self.plan else {
-            return Err(OperationError::State);
+        let (source, refinement_armed) = match &self.plan {
+            v2::MemberPlan::FixedProbeDiscoverSourceV1 { source, .. } => (source, false),
+            v2::MemberPlan::FixedProbeDiscoverSourceV2 { source, .. } => (source, true),
+            _ => return Err(OperationError::State),
         };
         if source.member_id.uuid() != closure.source_member()
             || !self.parent_closed()
@@ -2466,7 +2587,7 @@ impl SourceCell {
             || !self.root_observed_committed
             || self.selected_root_member != Some(closure.document_member())
             || self.pending_root.is_some()
-            || source.planned_copies.len() != 2
+            || source.planned_copies.len() != 2 + usize::from(refinement_armed)
             || self.parent_close_operation_id == closure.document_close_operation_id()
         {
             return Err(OperationError::State);
@@ -2477,7 +2598,8 @@ impl SourceCell {
             .filter(|result| result.file.is_none())
             .and_then(|result| result.observed.as_ref())
             .ok_or(OperationError::State)?;
-        if observed.copies != source.planned_copies
+        let observed_count = 2 + usize::from(closure.refinement_identity().is_some());
+        if source.planned_copies.get(..observed_count) != Some(observed.copies.as_slice())
             || observed.holder_id != source.holder_id
             || observed.member_id != source.member_id
             || observed.source_association.media_file_id != source.media_file_id
@@ -2494,16 +2616,28 @@ impl SourceCell {
             return Err(OperationError::State);
         }
         let child_closed = closure.closed_document_source_copy(child)?;
-        Ok(v2::ClosedFact::FixedProbeDiscoverSourceV1 {
-            holder_id: source.holder_id,
-            copies: vec![
-                v2::CopyClosed::ActualOwnedClose {
-                    copy: parent.clone(),
-                    operation_id: v2::Id::new(self.parent_close_operation_id)?,
-                },
-                child_closed,
-            ],
-        })
+        let mut copies = vec![
+            v2::CopyClosed::ActualOwnedClose {
+                copy: parent.clone(),
+                operation_id: v2::Id::new(self.parent_close_operation_id)?,
+            },
+            child_closed,
+        ];
+        if refinement_armed {
+            copies.push(closure.closed_refinement_source_copy(
+                &source.planned_copies[2],
+                settlement_operation_id,
+            )?);
+            Ok(v2::ClosedFact::FixedProbeDiscoverSourceV2 {
+                holder_id: source.holder_id,
+                copies,
+            })
+        } else {
+            Ok(v2::ClosedFact::FixedProbeDiscoverSourceV1 {
+                holder_id: source.holder_id,
+                copies,
+            })
+        }
     }
 }
 
@@ -2545,6 +2679,7 @@ pub(super) fn acknowledge_root(
     let lease_allowed = matches!(
         source.plan,
         v2::MemberPlan::FixedProbeDiscoverSourceV1 { .. }
+            | v2::MemberPlan::FixedProbeDiscoverSourceV2 { .. }
     );
     if source.root_observation_id != operation
         || !source.observed_committed
@@ -2575,7 +2710,8 @@ pub(super) fn acknowledge_root(
             &plan.filesystem_domain,
             plan.member_id,
         ),
-        v2::MemberPlan::FixedProbeDiscoverSourceV1 { source: plan, .. } => (
+        v2::MemberPlan::FixedProbeDiscoverSourceV1 { source: plan, .. }
+        | v2::MemberPlan::FixedProbeDiscoverSourceV2 { source: plan, .. } => (
             &plan.planned_copies,
             &plan.recovery,
             &plan.filesystem_domain,
@@ -2604,8 +2740,23 @@ pub(super) fn acknowledge_root(
         .iter()
         .filter(|copy| !base.copies.contains(copy))
         .collect();
-    if added.len() != 1
-        || added[0] != &root_copy
+    let refinement_copy_valid = match added.as_slice() {
+        [_] => true,
+        [_, refinement]
+            if matches!(
+                source.plan,
+                v2::MemberPlan::FixedProbeDiscoverSourceV2 { .. }
+            ) =>
+        {
+            planned_copies.get(2) == Some(*refinement)
+                && refinement.parent_copy_id == Some(source_copy.copy_id)
+                && matches!(refinement.owner, v2::CopyOwner::OwnedRoot { graph_id, root_member_id }
+                    if graph_id == planned_graph_id && root_member_id.uuid() != root_member)
+        }
+        _ => false,
+    };
+    if !refinement_copy_valid
+        || added.first().copied() != Some(&root_copy)
         || !matches!(added[0].owner,
             v2::CopyOwner::OwnedRoot { graph_id, root_member_id }
                 if graph_id == planned_graph_id && root_member_id.uuid() == root_member)

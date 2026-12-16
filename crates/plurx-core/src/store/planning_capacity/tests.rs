@@ -376,3 +376,134 @@ fn only_exact_optional_name_resolution_allows_fallback_not_step_or_baseline_erro
         }
     }
 }
+
+#[test]
+fn bounded_planning_projection_refuses_raw_inputs_before_collection() {
+    let conn = database();
+    conn.execute_batch(
+        r#"ALTER TABLE files ADD COLUMN path TEXT DEFAULT '/test';
+         ALTER TABLE files ADD COLUMN size INTEGER DEFAULT 123;
+         ALTER TABLE files ADD COLUMN mtime INTEGER DEFAULT 456;
+         ALTER TABLE files ADD COLUMN container TEXT;
+         ALTER TABLE files ADD COLUMN video_codec TEXT;
+         ALTER TABLE files ADD COLUMN video_profile TEXT;
+         ALTER TABLE files ADD COLUMN hdr TEXT;
+         ALTER TABLE files ADD COLUMN audio_streams TEXT DEFAULT '[]';
+         ALTER TABLE files ADD COLUMN subtitle_streams TEXT DEFAULT '[]';
+         ALTER TABLE files ADD COLUMN hdr_format TEXT;
+         ALTER TABLE files ADD COLUMN video_codec_tag TEXT;
+         ALTER TABLE files ADD COLUMN field_order TEXT;
+         ALTER TABLE files ADD COLUMN luminance_source TEXT;
+         ALTER TABLE files ADD COLUMN downloaded_subtitles TEXT DEFAULT '[{"title":"Download"}]';
+         CREATE TABLE subtitle_translation_stored_tracks(
+           asset_id TEXT, file_id INTEGER, source_size INTEGER, source_mtime INTEGER, caption_json TEXT
+         );
+         INSERT INTO subtitle_translation_stored_tracks VALUES('asset',1,123,456,'{"title":"Stored"}');
+         INSERT INTO settings(key,value) VALUES('playback.fixture','selected');"#,
+    )
+    .expect("bounded planning source");
+    automatic(&conn);
+    let cols = concat!(
+        "id, item_id, ",
+        super::super::downloaded_subtitles::file_track_projection!()
+    );
+    let keys = selected_keys(&["playback.fixture"]).expect("keys");
+    let read = |sql: &str, file_id| {
+        conn.query_row(sql, params![file_id, keys], |row| {
+            Ok((
+                row.get::<_, i64>("planning_capacity_ok")?,
+                row.get::<_, Option<i64>>("id")?,
+                row.get::<_, Option<String>>("downloaded_subtitles")?,
+                row.get::<_, Option<String>>("planning_probe")?,
+                row.get::<_, Option<String>>("planning_settings")?,
+                row.get::<_, Option<String>>("planning_item_title")?,
+                row.get::<_, Option<String>>("planning_capacity_catalog")?,
+                row.get::<_, Option<String>>("planning_capacity_marker")?,
+            ))
+        })
+    };
+    let bounded_fallback = bounded_statement(cols, true);
+    assert!(matches!(
+        read(&bounded_statement(cols, false), 1),
+        Err(ref error) if sqlite_missing_optional(error)
+    ));
+    assert_eq!(
+        read(&bounded_fallback, 1).expect("accepted baseline"),
+        read(&statement(cols, true), 1).expect("ordinary baseline"),
+    );
+    assert!(matches!(
+        read(&bounded_fallback, 99),
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    ));
+    super::super::resource_settings_schema::install_sqlite(&conn).expect("complete installation");
+    let sql = bounded_statement(cols, false);
+    #[cfg(feature = "hiqlite-store")]
+    for sql in [&sql, &bounded_fallback] {
+        super::super::hiqlite::validate_sql(sql).expect("replicated SQL");
+    }
+    let accepted = read(&sql, 1).expect("accepted source");
+    assert_eq!(
+        accepted,
+        read(&statement(cols, false), 1).expect("ordinary source")
+    );
+    assert_eq!(accepted.0, 1);
+    assert_eq!(
+        accepted.2.as_deref(),
+        Some(r#"[{"title":"Download"},{"title":"Stored"}]"#)
+    );
+
+    let refused = (0, None, None, None, None, None, None, None);
+    // Oversize TEXT with NUL can fool length(text). Invalid captions would
+    // also abort json_each if the refused row ran the old merged projection.
+    conn.execute(
+        "UPDATE files SET downloaded_subtitles=?1",
+        [format!("\0{}", "x".repeat(DOWNLOADED_BYTES_MAX))],
+    )
+    .expect("oversize malformed downloaded captions");
+    assert_eq!(read(&sql, 1).expect("caption refusal before JSON"), refused);
+    conn.execute("UPDATE files SET downloaded_subtitles='[]'", [])
+        .expect("restore downloaded captions");
+    conn.execute(
+        "UPDATE settings SET value=?1 WHERE key='playback.fixture'",
+        ["é".repeat(SETTING_VALUE_BYTES_MAX / 2 + 1)],
+    )
+    .expect("multibyte option");
+    assert_eq!(read(&sql, 1).expect("multibyte option refusal"), refused);
+    conn.execute(
+        "UPDATE settings SET value='selected' WHERE key='playback.fixture'",
+        [],
+    )
+    .expect("restore option");
+    for key in 0..4 {
+        conn.execute(
+            "INSERT INTO settings(key,value) VALUES (?1,?2)",
+            params![
+                format!("playback.bound.{key}"),
+                "\0".repeat(SETTING_VALUE_BYTES_MAX)
+            ],
+        )
+        .expect("individually bounded option");
+    }
+    let aggregate_keys = selected_keys(&[
+        "playback.bound.0",
+        "playback.bound.1",
+        "playback.bound.2",
+        "playback.bound.3",
+    ])
+    .expect("aggregate keys");
+    let aggregate_ok: i64 = conn
+        .query_row(&sql, params![1, aggregate_keys], |row| {
+            row.get("planning_capacity_ok")
+        })
+        .expect("encoded aggregate refusal");
+    assert_eq!(aggregate_ok, 0);
+    conn.execute(
+        "UPDATE subtitle_translation_stored_tracks SET caption_json=?1",
+        [format!(
+            "{{\"title\":\"{}\"}}",
+            "x".repeat(STORED_TRACK_BYTES_MAX)
+        )],
+    )
+    .expect("oversize asset descriptor");
+    assert_eq!(read(&sql, 1).expect("stored caption refusal"), refused);
+}

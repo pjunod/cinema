@@ -172,6 +172,8 @@ remove_cache_directory() {
   if [ "$third" = target ] && [ -z "$fourth" ] && [ -z "$rest" ]; then
     [[ "$component" =~ ^[A-Za-z0-9_.-]+$ ]] \
       || die "refusing unsafe lane cache: $candidate"
+  elif [ "$component" = sccache ] && [ -z "$third" ]; then
+    :
   elif [ "$component" = cargo-home ] && [ -z "$rest" ]; then
     case "$third/$fourth" in
       registry/cache|registry/index|registry/src|git/checkouts|git/db) ;;
@@ -228,6 +230,7 @@ if ! healthy; then
 
   if ! healthy; then
     for candidate in \
+      "$cache_root/sccache" \
       "$cache_root/cargo-home/registry/cache" \
       "$cache_root/cargo-home/registry/src" \
       "$cache_root/cargo-home/git/checkouts" \

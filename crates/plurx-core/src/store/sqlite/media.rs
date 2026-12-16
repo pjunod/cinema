@@ -16,9 +16,9 @@ use crate::domain::{
 use crate::error::StoreError;
 use crate::mediafacts::{FactsRow, MediaFacts};
 use crate::store::{
-    directory_matches_movie_path, directory_matches_show_path, directory_path_bounds,
-    item_sort_order_by, normalized_directory, show_directory_identity, show_directory_path_bounds,
-    ArtworkInventoryItem, ArtworkRepairFence, IdentityRepairBlocker, IdentityRepairFile,
+    directory_family_identity, directory_family_path_bounds, directory_matches_movie_path,
+    directory_matches_show_path, item_sort_order_by, normalized_directory, ArtworkInventoryItem,
+    ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, IdentityRepairBlocker, IdentityRepairFile,
     IdentityRepairItem, IdentityRepairSnapshot, IdentityRepairWatch, MediaStore, MissingFieldOrder,
     MissingVideoCodecTag, ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome,
     SeriesHintOutcome, IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX,
@@ -143,7 +143,7 @@ pub(super) fn identity_repair_snapshot(
                 })
                 .ok()
                 .and_then(|parsed| parsed.source_directory)
-                .map(|path| show_directory_identity(&path.to_string_lossy()))
+                .map(|path| directory_family_identity(&path.to_string_lossy()))
         })
         .collect::<Vec<_>>();
     directories.sort();
@@ -151,7 +151,7 @@ pub(super) fn identity_repair_snapshot(
     let mut directory_owner_ids = Vec::new();
     let mut directory_guard_rows = Vec::new();
     for directory in &directories {
-        let (lower, upper) = show_directory_path_bounds(directory)?;
+        let (lower, upper) = directory_family_path_bounds(directory)?;
         let mut statement = conn.prepare(
             "SELECT f.path, show.id
                FROM files f INDEXED BY sqlite_autoindex_files_1
@@ -454,6 +454,76 @@ fn library_page_statements(order: &str, presence: crate::domain::ItemPresence) -
     )
 }
 
+impl SqliteStore {
+    async fn read_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+        bounded: bool,
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        use crate::store::planning_capacity as capacity;
+        if bounded && !capacity::bounded_key_sizes_fit(keys) {
+            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded);
+        }
+        let selected = capacity::CAPACITY_KEYS;
+        let mut observed = keys.to_vec();
+        observed.extend(selected);
+        observed.sort_unstable();
+        observed.dedup();
+        self.note_settings_read(&observed);
+        let keys = capacity::selected_keys(keys)?;
+        self.with_read(move |conn| {
+            let read = |fallback| {
+                conn.query_row(
+                    &if bounded {
+                        capacity::bounded_statement(FILE_COLS, fallback)
+                    } else {
+                        capacity::statement(FILE_COLS, fallback)
+                    },
+                    params![file_id, keys],
+                    |row| {
+                        if row.get::<_, i64>("planning_capacity_ok")? == 0 {
+                            return Ok(BoundedPlaybackPlanningSnapshot::CapacityExceeded);
+                        }
+                        let encoded: String = row.get("planning_settings")?;
+                        let settings = serde_json::from_str(&encoded).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                        let catalog: String = row.get("planning_capacity_catalog")?;
+                        let marker: Option<String> = row.get("planning_capacity_marker")?;
+                        let capacity = crate::store::PlanningCapacity::from_statement(
+                            &settings,
+                            &catalog,
+                            marker.as_deref(),
+                        );
+                        let snapshot = crate::store::PlaybackPlanningSnapshot {
+                            file: file_from_row(row)?,
+                            probe_json: row.get("planning_probe")?,
+                            settings,
+                            capacity,
+                            generation: row.get("planning_generation")?,
+                            item_title: row.get("planning_item_title")?,
+                        };
+                        Ok(BoundedPlaybackPlanningSnapshot::Found(Box::new(snapshot)))
+                    },
+                )
+                .optional()
+            };
+            let snapshot = match read(false) {
+                Ok(snapshot) => snapshot,
+                Err(error) if capacity::sqlite_missing_optional(&error) => read(true)?,
+                Err(error) => return Err(StoreError::from(error)),
+            };
+            Ok(snapshot.unwrap_or(BoundedPlaybackPlanningSnapshot::Missing))
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl MediaStore for SqliteStore {
     async fn identity_repair_snapshot(
@@ -607,8 +677,8 @@ impl MediaStore for SqliteStore {
         library_id: i64,
         directory: &str,
     ) -> Result<Vec<Item>, StoreError> {
-        let directory = normalized_directory(directory)?.to_owned();
-        let (lower, upper) = directory_path_bounds(&directory)?;
+        let directory = directory_family_identity(normalized_directory(directory)?);
+        let (lower, upper) = directory_family_path_bounds(&directory)?;
         self.with_conn(move |conn| {
             let item_columns = item_cols("movie");
             let mut statement = conn.prepare(&format!(
@@ -697,7 +767,7 @@ impl MediaStore for SqliteStore {
         season_number: i32,
     ) -> Result<Vec<Item>, StoreError> {
         let directory = normalized_directory(directory)?.to_owned();
-        let (lower, upper) = show_directory_path_bounds(&directory)?;
+        let (lower, upper) = directory_family_path_bounds(&directory)?;
         self.with_conn(move |conn| {
             let item_columns = item_cols("show");
             let mut statement = conn.prepare(&format!(
@@ -1011,27 +1081,7 @@ impl MediaStore for SqliteStore {
     ) -> Result<Vec<HomePreviewPage>, StoreError> {
         let limit_per_library = limit_per_library.clamp(1, 24);
         self.with_read(move |conn| {
-            let sql = format!(
-                "WITH ranked AS (
-                     SELECT id, library_id,
-                            COUNT(*) OVER (PARTITION BY library_id) AS library_total,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY library_id
-                                ORDER BY added_at DESC, id DESC
-                            ) AS preview_rank
-                       FROM items
-                      WHERE {TOP_LEVEL_ITEM_PREDICATE}
-                 ), selected AS (
-                     SELECT id, library_id, library_total, preview_rank
-                       FROM ranked
-                      WHERE preview_rank <= ?1
-                 )
-                 SELECT {}, selected.library_total
-                   FROM selected
-                   JOIN items i ON i.id = selected.id
-                  ORDER BY selected.library_id, selected.preview_rank",
-                item_cols("i")
-            );
+            let sql = crate::store::home_preview_sql(&item_cols("i"), "?1");
             super::trace_statement("home_preview_pages", &sql);
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt
@@ -1943,56 +1993,18 @@ impl MediaStore for SqliteStore {
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<crate::store::PlaybackPlanningSnapshot>, StoreError> {
-        use crate::store::planning_capacity as capacity;
-        let selected = capacity::CAPACITY_KEYS;
-        let mut observed = keys.to_vec();
-        observed.extend(selected);
-        observed.sort_unstable();
-        observed.dedup();
-        self.note_settings_read(&observed);
-        let keys = capacity::selected_keys(keys)?;
-        self.with_read(move |conn| {
-            let read = |fallback| {
-                conn.query_row(
-                    &capacity::statement(FILE_COLS, fallback),
-                    params![file_id, keys],
-                    |row| {
-                        let encoded: String = row.get("planning_settings")?;
-                        let settings = serde_json::from_str(&encoded).map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })?;
-                        let catalog: String = row.get("planning_capacity_catalog")?;
-                        let marker: Option<String> = row.get("planning_capacity_marker")?;
-                        let capacity = crate::store::PlanningCapacity::from_statement(
-                            &settings,
-                            &catalog,
-                            marker.as_deref(),
-                        );
-                        Ok(crate::store::PlaybackPlanningSnapshot {
-                            file: file_from_row(row)?,
-                            probe_json: row.get("planning_probe")?,
-                            settings,
-                            capacity,
-                            generation: row.get("planning_generation")?,
-                            item_title: row.get("planning_item_title")?,
-                        })
-                    },
-                )
-                .optional()
-            };
-            match read(false) {
-                Ok(snapshot) => Ok(snapshot),
-                Err(error) if capacity::sqlite_missing_optional(&error) => {
-                    read(true).map_err(StoreError::from)
-                }
-                Err(error) => Err(StoreError::from(error)),
-            }
-        })
-        .await
+        self.read_playback_planning_snapshot(file_id, keys, false)
+            .await?
+            .into_unbounded()
+    }
+
+    async fn bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError> {
+        self.read_playback_planning_snapshot(file_id, keys, true)
+            .await
     }
 
     async fn get_file(&self, id: i64) -> Result<Option<MediaFile>, StoreError> {
@@ -2164,6 +2176,28 @@ impl MediaStore for SqliteStore {
                   WHERE id = ?2 AND size = ?3 AND mtime = ?4 AND probe_json IS NOT NULL",
                 params![record, file_id, size, mtime],
             )? == 1)
+        })
+        .await
+    }
+
+    async fn files_missing_audio_equivalence(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {FILE_COLS} FROM files
+                  WHERE probe_json IS NOT NULL AND {needs}
+                    AND id > ?1
+                  ORDER BY id LIMIT ?2",
+                needs = crate::scan::audio_equivalence::needs_measure_sql!(
+                    "probe_json",
+                    "audio_streams"
+                ),
+            ))?;
+            let rows = stmt.query_map(params![after_id, limit.max(0)], file_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
         .await
     }
@@ -2996,14 +3030,14 @@ impl MediaStore for SqliteStore {
             )? as u64;
             pruned_items += tx.execute(
                 "DELETE FROM items WHERE library_id = ?1 AND kind = 'season' \
-                 AND id NOT IN (SELECT parent_id FROM items \
-                                WHERE kind = 'episode' AND parent_id IS NOT NULL)",
+                 AND NOT EXISTS (SELECT 1 FROM items child \
+                                WHERE child.parent_id = items.id AND child.kind = 'episode')",
                 params![library_id],
             )? as u64;
             pruned_items += tx.execute(
                 "DELETE FROM items WHERE library_id = ?1 AND kind = 'show' \
-                 AND id NOT IN (SELECT parent_id FROM items \
-                                WHERE kind = 'season' AND parent_id IS NOT NULL)",
+                 AND NOT EXISTS (SELECT 1 FROM items child \
+                                WHERE child.parent_id = items.id AND child.kind = 'season')",
                 params![library_id],
             )? as u64;
             let empty_folders: i64 = tx.query_row(
@@ -3127,14 +3161,14 @@ pub(super) fn prune_empty_items_in(tx: &Connection, library_id: i64) -> Result<u
     )? as u64;
     removed += tx.execute(
         "DELETE FROM items WHERE library_id = ?1 AND kind = 'season'
-         AND id NOT IN (SELECT parent_id FROM items
-                        WHERE kind = 'episode' AND parent_id IS NOT NULL)",
+         AND NOT EXISTS (SELECT 1 FROM items child
+                        WHERE child.parent_id = items.id AND child.kind = 'episode')",
         params![library_id],
     )? as u64;
     removed += tx.execute(
         "DELETE FROM items WHERE library_id = ?1 AND kind = 'show'
-         AND id NOT IN (SELECT parent_id FROM items
-                        WHERE kind = 'season' AND parent_id IS NOT NULL)",
+         AND NOT EXISTS (SELECT 1 FROM items child
+                        WHERE child.parent_id = items.id AND child.kind = 'season')",
         params![library_id],
     )? as u64;
     // Folders nest arbitrarily deep, so one pass only strips the

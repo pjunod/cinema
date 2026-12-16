@@ -296,7 +296,10 @@ async fn sharing_rebuilt_local_request_writes_preserve_owner_and_refuse_cross_pr
             .await
             .expect("production reacquire");
         assert!(matches!(retry, MediaSessionRequestClaim::Acquired { .. }));
-        assert!(!store
+        // A Library channel's purpose carries through its idempotent retry:
+        // the reacquired claim rebinds the recipe, and the superseded
+        // attempt's late write no longer names the claim, so it lands nowhere.
+        assert!(store
             .record_library_channel_session_recipe(
                 &local,
                 "runtime-request",
@@ -306,6 +309,16 @@ async fn sharing_rebuilt_local_request_writes_preserve_owner_and_refuse_cross_pr
             )
             .await
             .expect("recipe after retry"));
+        assert!(!store
+            .record_library_channel_session_recipe(
+                &local,
+                "runtime-request",
+                REQUEST_INCARNATION,
+                "{\"stale\":true}",
+                155
+            )
+            .await
+            .expect("superseded recipe write"));
         if rebuilt {
             assert_eq!(request_rows(&client, "SELECT owner_key || ':' || principal_kind || ':' || user_id AS value FROM media_session_requests WHERE request_id='runtime-request'").await, ["local:1:local:1"]);
             assert_eq!(request_rows(&client, "SELECT owner_key || ':' || principal_kind || ':' || user_id AS value FROM library_channel_session_recipes WHERE request_id='runtime-request'").await, ["local:1:local:1"]);

@@ -57,7 +57,6 @@ pub mod sharing_receiver_retirement;
 pub use sharing_receiver_retirement::SharingReceiverRetirementStore;
 pub mod sharing_receiver_sessions;
 pub use sharing_receiver_progress::SharingReceiverProgressStore;
-#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) mod sharing_source_layout;
 #[cfg(feature = "hiqlite-store")]
 pub(crate) mod sharing_source_schema;
@@ -106,6 +105,9 @@ pub use downloaded_subtitles::{
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
 pub mod access_tokens;
 pub use access_tokens::AccessTokenStore;
+pub(crate) mod analysis_history_sweep;
+pub(crate) mod apply_indexes;
+mod background_job_dispatch;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -276,6 +278,7 @@ mod consistent_read_census;
 pub mod background_jobs;
 pub(crate) mod encoded_output_publications;
 pub use background_jobs::{AnalysisViewerInterest, ArtifactViewerInterest, BackgroundJobStore};
+mod audio_equivalence_jobs;
 mod background_job_turns;
 #[cfg(test)]
 mod background_jobs_activity_tests;
@@ -356,7 +359,9 @@ pub fn validation_expanded_source_lease_fixture(
         conn.execute_batch(background_job_turns::AI_AUTHORITY_MIGRATION)?;
         conn.execute_batch(subtitle_translation_schema::AUTHORITY_MIGRATION)?;
         conn.execute_batch(subtitle_translation_schema::FINISH_MIGRATION)?;
+        conn.execute_batch(subtitle_translation_schema::PROVISIONAL_MIGRATION)?;
         conn.execute_batch(source_leases::EXPANDED_AI_AUTHORITY_MIGRATION)?;
+        conn.execute_batch(source_leases::JOB_RESOURCES_MIGRATION)?;
     }
     Ok((conn, source_leases::statements(source_leases::CONTRACT)))
 }
@@ -666,7 +671,6 @@ pub enum DeleteTokenByPrefixOutcome {
     ClaimLost,
 }
 
-#[cfg(feature = "hiqlite-store")]
 impl CacheAdminMutationClaim {
     pub(crate) fn new(claim_id: String) -> Self {
         Self(claim_id)
@@ -689,6 +693,7 @@ impl CacheAdminMutationClaim {
 /// Nullable with no default on purpose: a row that predates the backfill and a
 /// record that genuinely reported zero have to stay distinguishable, or the
 /// fallback to parsing the display label can never know when to stop.
+#[cfg(any(test, feature = "hiqlite-store"))]
 const FILES_DOLBY_VISION_COLUMNS: &[&str] = &[
     "ALTER TABLE files ADD COLUMN dv_profile INTEGER",
     "ALTER TABLE files ADD COLUMN dv_level INTEGER",
@@ -725,6 +730,7 @@ const FILES_FIELD_ORDER_COLUMN: &str = "ALTER TABLE files ADD COLUMN field_order
 /// Source luminance facts used by the CPU tone-map recipe. Nullable values
 /// distinguish unknown rows from a completed probe whose `luminance_source`
 /// is `none`.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const FILES_LUMINANCE_COLUMNS: &[&str] = &[
     "ALTER TABLE files ADD COLUMN max_cll INTEGER",
     "ALTER TABLE files ADD COLUMN max_fall INTEGER",
@@ -772,7 +778,6 @@ fn session_dependency_triggers() -> impl Iterator<Item = (&'static str, &'static
         )))
 }
 
-#[cfg(feature = "hiqlite-store")]
 fn session_dependency_guard() -> String {
     session_dependency_triggers().map(|(name, table, sql)| {
         let declaration = sql.trim_end_matches(';').replacen("CREATE TRIGGER IF NOT EXISTS", "CREATE TRIGGER", 1).replace('\'', "''");
@@ -848,6 +853,10 @@ pub(crate) const MEDIA_SESSION_MAX_MEDIA_MILLIS: i64 = 366 * 24 * 60 * 60 * 1_00
 pub(crate) const MEDIA_SESSION_RECOVERY_EPOCH_SCHEMA: &str = "ALTER TABLE media_sessions
         ADD COLUMN recovery_epoch TEXT NOT NULL DEFAULT '';";
 
+/// Byte identity of the saved subtitle selected for an offline package.
+pub(crate) const OFFLINE_STORED_SUBTITLE_COLUMN: &str =
+    "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity TEXT;";
+
 /// Claim fencing and crash-durable one-shot recovery for offline packages.
 ///
 /// `claim_generation` is incremented by the queue claim itself. Recovery is a
@@ -855,21 +864,23 @@ pub(crate) const MEDIA_SESSION_RECOVERY_EPOCH_SCHEMA: &str = "ALTER TABLE media_
 /// `recovery_pending`, then the current owner freezes its alternate. Re-homing
 /// either consumed state moves to `rehome_pending` and clears both node-local
 /// recipe references, but can never return the budget to `primary`.
-pub(crate) const OFFLINE_STORED_SUBTITLE_COLUMN: &str =
-    "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity TEXT;";
-
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_CLAIM_GENERATION_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0
         CHECK (claim_generation >= 0)";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_RECOVERY_STATE_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN decoder_recovery_state TEXT NOT NULL DEFAULT 'primary'
         CHECK (decoder_recovery_state IN
             ('primary', 'recovery_pending', 'rehome_pending', 'alternate'))";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_ALTERNATE_RECIPE_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN alternate_recipe_hash TEXT";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const CACHE_PUBLICATION_GENERATION_SCHEMA: &str = "ALTER TABLE transcode_cache_locations
         ADD COLUMN publication_generation INTEGER NOT NULL DEFAULT 0
         CHECK (publication_generation >= 0)";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const CACHE_PUBLICATION_GENERATION_GUARD_SCHEMA: &str =
     "CREATE TRIGGER cache_publication_generation_guard
     BEFORE UPDATE OF complete, bytes, manifest_digest, relative_dir, storage_id,
@@ -885,6 +896,7 @@ pub(crate) const CACHE_PUBLICATION_GENERATION_GUARD_SCHEMA: &str =
     BEGIN
         SELECT RAISE(ABORT, 'cache publication requires a current-generation writer');
     END";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_CLAIM_LIFECYCLE_GUARD_SCHEMA: &str =
     "CREATE TRIGGER offline_claim_lifecycle_guard
     BEFORE UPDATE OF state, claim_generation ON offline_packages
@@ -901,6 +913,7 @@ pub(crate) const OFFLINE_CLAIM_LIFECYCLE_GUARD_SCHEMA: &str =
     BEGIN
         SELECT RAISE(ABORT, 'invalid offline claim lifecycle transition');
     END";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_RECOVERY_GUARD_SCHEMA: &str = "CREATE TRIGGER offline_recovery_guard
     BEFORE UPDATE OF recipe_hash, decoder_recovery_state, alternate_recipe_hash
     ON offline_packages
@@ -1269,14 +1282,17 @@ pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_FENCE_SCHEMA: &str = concat!(
 );
 
 /// The column on its own, for the replicated migration's first statement.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_REVISION_COLUMN: &str =
     pointer_desired_revision_column!();
 
 /// The insert-path trigger on its own.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_FENCE_INSERT_TRIGGER: &str =
     pointer_desired_fence_insert_trigger!();
 
 /// The update-path trigger on its own.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_FENCE_UPDATE_TRIGGER: &str =
     pointer_desired_fence_update_trigger!();
 
@@ -1356,9 +1372,11 @@ macro_rules! media_session_drain_ownership_fence_trigger {
 }
 
 /// The drain deadline column, for the replicated migration's first statement.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_SESSION_DRAIN_DEADLINE_COLUMN: &str = media_session_drain_deadline_column!();
 
 /// The ownership fence on its own, for the replicated migration and install.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_SESSION_DRAIN_OWNERSHIP_FENCE_TRIGGER: &str =
     media_session_drain_ownership_fence_trigger!();
 
@@ -1408,12 +1426,46 @@ const MEDIA_SESSION_PUBLICATION_CLAIM_TRIGGER_SCHEMA: &str =
 mod counted_client;
 #[cfg(feature = "hiqlite-store")]
 pub use self::counted_client::{CountedClient, DbRaftMetrics};
+// Session routing and shared-cache identity are additive durable state and use
+// the existing Hiqlite transport contract. Protocol 4 stays supported so a
+// healthy v9/v10 cluster can authorize the daemon that advances its schema.
+//
+// P6 turns the single protocol number into a supported *range*. This binary
+// implements every protocol in `AUTH_PROTOCOL_MIN..=AUTH_PROTOCOL_MAX`, while
+// the cluster records the range its features actually depend on in
+// `cluster_meta.protocol_min..=protocol_max`. Installing this binary therefore
+// changes nothing by itself: the range widens on the binary side only, and
+// only an explicit activation narrows a cluster onto protocol 5.
+/// Oldest replicated protocol this binary can still participate in.
+pub const AUTH_PROTOCOL_MIN: i64 = 4;
+/// Newest replicated protocol this binary implements. Protocol 5 is the
+/// non-voting learner admission protocol; it stays inert until activated.
+pub const AUTH_PROTOCOL_MAX: i64 = 5;
+/// The single protocol scalar this binary still puts on the v1 join wire.
+///
+/// A peer that predates the range compares this field for exact equality, so
+/// it must keep naming the oldest protocol we support; otherwise every
+/// mixed-version join breaks before either side reads a range field.
+pub const AUTH_PROTOCOL_VERSION: i64 = AUTH_PROTOCOL_MIN;
+
+/// Oldest deployed replicated schema with a complete forward migration chain.
+pub const AUTH_SCHEMA_MIGRATION_SOURCE: i64 = 5;
+/// Latest schema supported by the replicated store and its activation record.
+pub const AUTH_SCHEMA_VERSION: i64 = 82;
+
+/// Ordered evidence that one durable SQLite table exactly matches Hiqlite.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SqliteImportTableDigest {
+    pub table: String,
+    pub row_count: u64,
+    pub sha256: String,
+}
+
 #[cfg(feature = "hiqlite-store")]
 pub use self::hiqlite::{
     background_store_operations_by_method, cluster_membership_operations_by_method,
     prometheus_store_operations, ClusterCompatibility, HiqliteAuthStore, AUTH_LEARNER_PROTOCOL,
-    AUTH_PROTOCOL_MAX, AUTH_PROTOCOL_MIN, AUTH_PROTOCOL_VERSION, AUTH_SCHEMA_BASELINE_VERSION,
-    AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
+    AUTH_SCHEMA_BASELINE_VERSION,
 };
 #[cfg(feature = "cluster-read-cost-validation")]
 pub use self::hiqlite::{
@@ -1422,7 +1474,7 @@ pub use self::hiqlite::{
     HiqliteOperationCounts,
 };
 #[cfg(feature = "hiqlite-store")]
-pub use self::hiqlite_import::{SqliteImportReport, SqliteImportTableDigest};
+pub use self::hiqlite_import::SqliteImportReport;
 pub use fragment_index_cluster::{
     analysis_backoff_ms, bounded_analysis_backoff_base_secs, bounded_analysis_backoff_max_secs,
     bounded_analysis_lease_secs, bounded_analysis_max_attempts, bounded_subtitle_window_seconds,
@@ -1453,6 +1505,12 @@ pub use fragment_index_cluster::{
 };
 pub use publication::{PublicationFence, PublicationStore};
 pub use sqlite::{prometheus_sqlite_health, SqliteStore, SQLITE_SCHEMA_VERSION};
+pub(crate) use sqlite::{
+    PRE_PROMOTION_NATIVE_AUTHORITY_VERSION, PRE_PROMOTION_NATIVE_WITH_APPLY_INDEXES_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION, PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_JOB_RESOURCES_VERSION, PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION,
+    PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION, PRE_PROMOTION_NATIVE_WITH_TOKENS_VERSION,
+};
 
 use async_trait::async_trait;
 
@@ -1564,9 +1622,10 @@ pub(crate) fn normalized_directory(directory: &str) -> Result<&str, StoreError> 
 }
 
 /// Curator keeps additional physical copies in generated sibling folders.
-/// Their exact reserved suffix identifies one logical series directory; it
-/// does not change file paths or make arbitrary editions equivalent.
-pub(crate) fn show_directory_identity(directory: &str) -> String {
+/// Their exact reserved suffix identifies one logical show or movie
+/// directory; it does not change file paths or make arbitrary editions
+/// equivalent.
+pub(crate) fn directory_family_identity(directory: &str) -> String {
     static COPY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^(.+) \(Manual copy [0-9a-f]{10}\)(?: \(([2-9]|[1-9][0-9]+)\))?$")
             .expect("valid manual copy suffix")
@@ -1589,8 +1648,10 @@ pub(crate) fn show_directory_identity(directory: &str) -> String {
 /// generated siblings. Callers must validate exact family membership in Rust.
 /// Repair also snapshots every owner in this range for its atomic SQL guard:
 /// a new neighboring owner can refuse a repair, never silently join it.
-pub(crate) fn show_directory_path_bounds(directory: &str) -> Result<(String, String), StoreError> {
-    let directory = show_directory_identity(normalized_directory(directory)?);
+pub(crate) fn directory_family_path_bounds(
+    directory: &str,
+) -> Result<(String, String), StoreError> {
+    let directory = directory_family_identity(normalized_directory(directory)?);
     let (_, upper) = directory_path_bounds(&directory)?;
     Ok((format!("{directory} "), upper))
 }
@@ -1602,15 +1663,18 @@ pub(crate) fn directory_matches_show_path(path: &str, directory: &str) -> bool {
         .ok()
         .and_then(|parsed| parsed.source_directory)
         .is_some_and(|candidate| {
-            show_directory_identity(&candidate.to_string_lossy())
-                == show_directory_identity(directory)
+            directory_family_identity(&candidate.to_string_lossy())
+                == directory_family_identity(directory)
         })
 }
 
 pub(crate) fn directory_matches_movie_path(path: &str, directory: &str) -> bool {
     crate::scan::parse::parse_movie(std::path::Path::new(path))
         .source_directory
-        .is_some_and(|candidate| candidate.to_string_lossy() == directory)
+        .is_some_and(|candidate| {
+            directory_family_identity(&candidate.to_string_lossy())
+                == directory_family_identity(directory)
+        })
 }
 
 #[cfg(test)]
@@ -2185,6 +2249,26 @@ pub struct PlaybackPlanningSnapshot {
     pub item_title: Option<String>,
 }
 
+/// Result of the adaptive worker's bounded planning projection.
+#[derive(Debug)]
+pub enum BoundedPlaybackPlanningSnapshot {
+    Found(Box<PlaybackPlanningSnapshot>),
+    Missing,
+    CapacityExceeded,
+}
+
+impl BoundedPlaybackPlanningSnapshot {
+    fn into_unbounded(self) -> Result<Option<PlaybackPlanningSnapshot>, StoreError> {
+        match self {
+            Self::Found(snapshot) => Ok(Some(*snapshot)),
+            Self::Missing => Ok(None),
+            Self::CapacityExceeded => Err(StoreError::Task(
+                "capacity refusal from an unbounded planning read".into(),
+            )),
+        }
+    }
+}
+
 /// All playback/transcode keys invalidate planning. Triggers cover every write
 /// path (including import SQL), deletions and same-timestamp changes. Job keys
 /// deliberately do not invalidate playback. Overflow aborts the mutation.
@@ -2467,10 +2551,6 @@ pub mod keys {
     /// `PLURX_CLUSTER_BOUNDED_REPLICA_READS` says otherwise); only an explicit
     /// "0"/"false"/"no"/"off" turns it off.
     pub const BOUNDED_REPLICA_READS: &str = "cluster.bounded_replica_reads";
-    /// Content-addressed cluster coordination for VOD indexes. Missing/zero is
-    /// off so an upgrade never starts full-library reads without the operator's
-    /// topology measurement and explicit opt-in.
-    pub const VOD_INDEX_CLUSTER_CACHE: &str = "playback.vod_index_cluster_cache";
     /// Durable analysis retry budget. The settings API constrains this to a
     /// small positive range so an operator can tune slow media without making
     /// a corrupt source retry forever.
@@ -2932,6 +3012,8 @@ pub trait UserStore: Send + Sync + 'static {
         is_admin: bool,
     ) -> Result<User, StoreError>;
     async fn get_user(&self, id: i64) -> Result<Option<User>, StoreError>;
+    /// Authority existence check without materializing the principal record.
+    async fn user_exists(&self, id: i64) -> Result<bool, StoreError>;
     async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError>;
     async fn list_users(&self) -> Result<Vec<User>, StoreError>;
     /// Deterministic bounded page for background fan-out. Interactive admin
@@ -3249,112 +3331,11 @@ pub trait LibraryChannelStore: Send + Sync + 'static {
 
 // Both backends inspect latent and active capture commitments in one snapshot.
 // Unknown states and unknown rule enablement conservatively withhold a trial.
-#[cfg(target_os = "linux")]
 const DVR_TRIAL_OBLIGATIONS_CLEAR_SQL: &str = "SELECT NOT (
     EXISTS(SELECT 1 FROM dvr_recordings WHERE state IS NULL OR state NOT IN
         ('done','partial','failed','missed','cancelled','deleted'))
     OR EXISTS(SELECT 1 FROM dvr_rules WHERE enabled IS NULL OR enabled != 0)
 ) AS count";
-
-/// Original database authority retained with a finite trial through its close.
-#[cfg(target_os = "linux")]
-pub struct DvrTrialExclusion(DvrTrialExclusionKind);
-
-#[cfg(target_os = "linux")]
-enum DvrTrialExclusionKind {
-    Sqlite,
-    #[cfg(feature = "hiqlite-store")]
-    Replicated {
-        owner: ::hiqlite::LocalSingletonWriteAuthority,
-        changes: Arc<::hiqlite::AppliedWatch>,
-    },
-}
-
-#[cfg(target_os = "linux")]
-impl std::fmt::Debug for DvrTrialExclusion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DvrTrialExclusion").finish_non_exhaustive()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl DvrTrialExclusion {
-    /// The same boot still owns the database mutation boundary.
-    pub fn is_current(&self) -> bool {
-        match &self.0 {
-            DvrTrialExclusionKind::Sqlite => true,
-            #[cfg(feature = "hiqlite-store")]
-            DvrTrialExclusionKind::Replicated { owner, changes } => {
-                owner.is_current() && !changes.moved()
-            }
-        }
-    }
-
-    /// A non-owning observer for the original trial driver.
-    #[must_use]
-    pub fn invalidation(&self) -> DvrTrialInvalidation {
-        match &self.0 {
-            DvrTrialExclusionKind::Sqlite => DvrTrialInvalidation::default(),
-            #[cfg(feature = "hiqlite-store")]
-            DvrTrialExclusionKind::Replicated { owner, changes } => {
-                DvrTrialInvalidation(Some((owner.watch(), Arc::clone(changes))))
-            }
-        }
-    }
-}
-
-/// Signals durable capture changes or loss of replicated database authority.
-/// This observer retains no authority to hold or release the membership gate.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug, Default)]
-pub struct DvrTrialInvalidation(
-    #[cfg(feature = "hiqlite-store")]
-    Option<(
-        ::hiqlite::LocalSingletonAuthorityWatch,
-        Arc<::hiqlite::AppliedWatch>,
-    )>,
-);
-
-#[cfg(target_os = "linux")]
-impl DvrTrialInvalidation {
-    #[must_use]
-    pub fn moved(&self) -> bool {
-        #[cfg(feature = "hiqlite-store")]
-        if let Some((membership, changes)) = &self.0 {
-            return !membership.is_current() || changes.moved();
-        }
-        false
-    }
-
-    pub async fn changed(&self) {
-        #[cfg(feature = "hiqlite-store")]
-        if let Some((membership, changes)) = &self.0 {
-            tokio::select! {
-                () = membership.invalidated() => {},
-                () = changes.changed() => {},
-            }
-            return;
-        }
-        std::future::pending::<()>().await;
-    }
-
-    /// The replicated watch's shared allocation and two subscribed revisions.
-    /// The observer and the Arc handle are already in the charged signal.
-    #[must_use]
-    pub fn requested_heap_bytes() -> Option<usize> {
-        #[cfg(feature = "hiqlite-store")]
-        {
-            let revisions = applied_view::DVR_TRIAL_WATCH_TABLES
-                .len()
-                .checked_mul(std::mem::size_of::<(::hiqlite::AppliedSlot, u64)>())?;
-            std::mem::size_of::<::hiqlite::AppliedWatch>()
-                .checked_add(2 * std::mem::size_of::<usize>())?
-                .checked_add(revisions)
-        }
-        #[cfg(not(feature = "hiqlite-store"))]
-        Some(0)
-    }
-}
 
 /// Recording rules, the airings they and people schedule, and reminders.
 ///
@@ -3388,6 +3369,13 @@ pub trait DvrStore: Send + Sync + 'static {
         _deadline: tokio::time::Instant,
     ) -> Result<Option<DvrTrialExclusion>, StoreError> {
         Ok(None)
+    }
+
+    /// A local applied observer for a committed multi-voter deployment.
+    /// The original attempt must also obtain the durable trial hold.
+    #[cfg(target_os = "linux")]
+    fn cluster_dvr_trial_observer(&self) -> Option<DvrTrialExclusion> {
+        None
     }
 
     async fn list_dvr_rules(&self) -> Result<Vec<crate::dvr::DvrRule>, StoreError>;
@@ -3988,6 +3976,14 @@ pub trait MediaStore: Send + Sync + 'static {
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<PlaybackPlanningSnapshot>, StoreError>;
+    /// Read the same snapshot after checking the raw row and selected options
+    /// before collection and decode. CapacityExceeded is distinct from Missing.
+    /// These limits cover the snapshot projection, including its JSON aggregates.
+    async fn bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError>;
     async fn get_file(&self, id: i64) -> Result<Option<MediaFile>, StoreError>;
     /// False means duplicate, full, or a source revision replaced during download.
     async fn add_downloaded_subtitle(
@@ -4264,6 +4260,14 @@ pub trait MediaStore: Send + Sync + 'static {
         mtime: i64,
         record: &crate::scan::dv_levels::DvLevelsRecord,
     ) -> Result<bool, StoreError>;
+    /// One page, by id, of sources with two or more soundtracks, one of them
+    /// object audio, whose probe document carries no equivalence record from
+    /// the current measurement (`scan::audio_equivalence::needs_measure_sql`).
+    async fn files_missing_audio_equivalence(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError>;
     /// One page, by id, of Dolby Vision HEVC sources (the title-scan
     /// eligibility predicate) whose probe document carries no levels record.
     async fn files_missing_dv_levels(
@@ -4348,6 +4352,33 @@ pub trait MediaStore: Send + Sync + 'static {
 pub(crate) const TOP_LEVEL_ITEM_PREDICATE: &str =
     "(kind IN ('movie','show','book','audiobook') OR \
      (kind IN ('folder','video','photo') AND parent_id IS NULL))";
+
+/// Read each library's exact total and select only its first preview page.
+/// The ordered library walk follows catalogue rows, including legacy IDs.
+fn home_preview_sql(item_columns: &str, limit_parameter: &str) -> String {
+    format!(
+        "WITH RECURSIVE library_ids(id) AS (
+             SELECT MIN(library_id) FROM items
+             UNION ALL
+             SELECT (SELECT MIN(library_id) FROM items WHERE library_id > library_ids.id)
+               FROM library_ids WHERE id IS NOT NULL
+         ), pages AS MATERIALIZED (
+             SELECT library_ids.id AS library_id,
+                    (SELECT COUNT(*) FROM items
+                      WHERE library_id = library_ids.id AND {TOP_LEVEL_ITEM_PREDICATE}) AS library_total
+               FROM library_ids WHERE id IS NOT NULL
+         )
+         SELECT {item_columns}, pages.library_total
+           FROM pages
+          CROSS JOIN items i
+          WHERE i.id IN (
+              SELECT id FROM items
+               WHERE library_id = pages.library_id AND {TOP_LEVEL_ITEM_PREDICATE}
+               ORDER BY added_at DESC, id DESC LIMIT {limit_parameter}
+          )
+          ORDER BY pages.library_id, i.added_at DESC, i.id DESC"
+    )
+}
 
 /// The `ORDER BY` for a library grid page, for every backend and every sort.
 ///
@@ -6065,7 +6096,12 @@ pub trait MediaSessionStore: Send + Sync + 'static {
     ) -> Result<Option<crate::domain::MediaSessionRequestProgress>, StoreError>;
 
     /// Bind a Library-channel start's canonical worker recipe to its claimed
-    /// durable identity before producer placement.
+    /// durable identity: once before producer placement, so the purpose is
+    /// durable before anything can attach, and again with the sealed recipe
+    /// the session activates with. Only the incarnation the claim currently
+    /// names (state `starting`, unexpired) can write, so a retry that
+    /// reacquired the request rebinds the row and a superseded attempt's late
+    /// write changes nothing. `false` means no such claim.
     async fn record_library_channel_session_recipe(
         &self,
         principal: &crate::playback_principal::PlaybackPrincipal,
@@ -6091,6 +6127,15 @@ pub trait MediaSessionStore: Send + Sync + 'static {
 
     /// Server-only, proof-bearing first Source activation. Backends without
     /// the candidate conditional writer remain unavailable.
+    ///
+    /// An exact-identity guarded write: an `Err` for which
+    /// [`StoreError::is_commit_unknown`] holds may have committed. The caller
+    /// resolves it by replaying the same incarnation, session, fingerprint,
+    /// recipe and response under authority re-derived from a current member
+    /// observation (its own new time and lease); the replay commits it or
+    /// reads back the committed exact route, and every guard is re-evaluated.
+    /// This is the second exact-state class beside the byte-for-byte
+    /// idempotent writes: identical identity, re-derived authority.
     async fn activate_source_media_session(
         &self,
         _authority: &crate::sharing_source_sessions::SourceSessionWriteAuthority,
@@ -7203,6 +7248,7 @@ struct MethodOperationCounts {
     by_method: std::collections::BTreeMap<&'static str, [u64; 3]>,
 }
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 impl MethodOperationCounts {
     fn record(&mut self, method: &'static str, class_index: usize) {
         // A request keeps its first MAX_METHODS_PER_REQUEST methods and the
@@ -7333,6 +7379,7 @@ impl HttpStoreOperationCounts {
         std::time::Duration::from_nanos(self.store_nanos.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    #[cfg(any(test, feature = "hiqlite-store"))]
     fn record(&self, class_index: usize, method: &'static str, elapsed: std::time::Duration) {
         use std::sync::atomic::Ordering;
 
@@ -7404,6 +7451,7 @@ where
 /// Count one replicated operation into the current request. Returns whether
 /// a request scope took it: an operation outside any scope is the caller's to
 /// attribute as background work.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(super) fn record_http_store_operation(
     class_index: usize,
     method: &'static str,
@@ -8244,3 +8292,175 @@ mod sharing_recovery_principal_tests;
 
 #[cfg(test)]
 mod http_operation_method_tests;
+
+// The DVR trial exclusion handles sit after the `Store` composite: their
+// private helpers are not trait methods, and the contract inventory reads
+// every indented `async fn` above that boundary as one.
+/// Original database authority retained with a finite trial through its close.
+#[cfg(target_os = "linux")]
+pub struct DvrTrialExclusion(DvrTrialExclusionKind);
+
+#[cfg(target_os = "linux")]
+enum DvrTrialExclusionKind {
+    Sqlite,
+    #[cfg(feature = "hiqlite-store")]
+    Replicated {
+        owner: ::hiqlite::LocalSingletonWriteAuthority,
+        changes: Arc<::hiqlite::AppliedWatch>,
+    },
+    #[cfg(feature = "hiqlite-store")]
+    Cluster(ClusterDvrTrialWatch),
+}
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+#[derive(Clone)]
+struct ClusterDvrTrialWatch {
+    membership: ::hiqlite::LocalDbRaftMetrics,
+    membership_log: (u64, u64, u64),
+    changes: Arc<::hiqlite::AppliedWatch>,
+}
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+impl ClusterDvrTrialWatch {
+    fn is_current(&self) -> bool {
+        self.membership.multi_voter_membership_log() == Some(self.membership_log)
+            && !self.changes.moved()
+    }
+
+    async fn invalidated(&self) {
+        let mut membership = self.membership.clone();
+        while self.is_current() {
+            tokio::select! {
+                () = self.changes.changed() => return,
+                advanced = membership.wait_for_change() => {
+                    if !advanced {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for DvrTrialExclusion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DvrTrialExclusion").finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DvrTrialExclusion {
+    /// A distributed observer needs the exact original durable hold before
+    /// native work may enter.
+    pub fn is_distributed(&self) -> bool {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            matches!(self.0, DvrTrialExclusionKind::Cluster(_))
+        }
+        #[cfg(not(feature = "hiqlite-store"))]
+        false
+    }
+
+    /// The same boot still owns the database mutation boundary.
+    pub fn is_current(&self) -> bool {
+        match &self.0 {
+            DvrTrialExclusionKind::Sqlite => true,
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Replicated { owner, changes } => {
+                owner.is_current() && !changes.moved()
+            }
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Cluster(watch) => watch.is_current(),
+        }
+    }
+
+    /// A non-owning observer for the original trial driver.
+    #[must_use]
+    pub fn invalidation(&self) -> DvrTrialInvalidation {
+        match &self.0 {
+            DvrTrialExclusionKind::Sqlite => DvrTrialInvalidation::default(),
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Replicated { owner, changes } => DvrTrialInvalidation(Some(
+                DvrTrialWatchKind::Singleton(owner.watch(), Arc::clone(changes)),
+            )),
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Cluster(watch) => {
+                DvrTrialInvalidation(Some(DvrTrialWatchKind::Cluster(watch.clone())))
+            }
+        }
+    }
+}
+
+/// Signals durable capture changes or loss of replicated database authority.
+/// This observer retains no authority to hold or release the membership gate.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+pub struct DvrTrialInvalidation(#[cfg(feature = "hiqlite-store")] Option<DvrTrialWatchKind>);
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+#[derive(Clone)]
+enum DvrTrialWatchKind {
+    Singleton(
+        ::hiqlite::LocalSingletonAuthorityWatch,
+        Arc<::hiqlite::AppliedWatch>,
+    ),
+    Cluster(ClusterDvrTrialWatch),
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for DvrTrialInvalidation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DvrTrialInvalidation")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DvrTrialInvalidation {
+    #[must_use]
+    pub fn moved(&self) -> bool {
+        #[cfg(feature = "hiqlite-store")]
+        match &self.0 {
+            Some(DvrTrialWatchKind::Singleton(membership, changes)) => {
+                return !membership.is_current() || changes.moved();
+            }
+            Some(DvrTrialWatchKind::Cluster(watch)) => return !watch.is_current(),
+            None => {}
+        }
+        false
+    }
+
+    pub async fn changed(&self) {
+        #[cfg(feature = "hiqlite-store")]
+        match &self.0 {
+            Some(DvrTrialWatchKind::Singleton(membership, changes)) => {
+                tokio::select! {
+                    () = membership.invalidated() => {},
+                    () = changes.changed() => {},
+                }
+                return;
+            }
+            Some(DvrTrialWatchKind::Cluster(watch)) => return watch.invalidated().await,
+            None => {}
+        }
+        std::future::pending::<()>().await;
+    }
+
+    /// The replicated watch's shared allocation and two subscribed revisions.
+    /// The observer and the Arc handle are already in the charged signal.
+    #[must_use]
+    pub fn requested_heap_bytes() -> Option<usize> {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            let revisions = applied_view::DVR_TRIAL_WATCH_TABLES
+                .len()
+                .checked_mul(std::mem::size_of::<(::hiqlite::AppliedSlot, u64)>())?;
+            std::mem::size_of::<::hiqlite::AppliedWatch>()
+                .checked_add(2 * std::mem::size_of::<usize>())?
+                .checked_add(revisions)
+        }
+        #[cfg(not(feature = "hiqlite-store"))]
+        Some(0)
+    }
+}

@@ -1,73 +1,772 @@
 "use strict";
-// ---- playback stats overlay (press i, or the Stats button) ----------------
+// ---- Playback info (press i, or the Info button) ---------------------------
 // ---- generated from tests/playback/playback-info-fields.json by
 // scripts/player-contract-table --embed; do not edit by hand ----
-const PLAYBACK_INFO_FIELDS=[{"id":"method","label":"Method","section":"PLAYBACK","modes":["standard","details","debug"],"format":"text","note":"The delivery verdict — the same vocabulary on every client: Direct play · Remux · Transcode · Transcode · cached; the encoder and rung follow as a clause (\"Transcode · nvenc · 1080p\")."},{"id":"playback_mode","label":"Playback mode","section":"PLAYBACK","modes":["debug"],"format":"text","available_on":["web"],"note":"Live HLS / VOD HLS / progressive — the web presentation kind. Native players have one presentation."},{"id":"position","label":"Position","section":"PLAYBACK","modes":["standard","details","debug"],"format":"position"},{"id":"reason","label":"Reason","section":"PLAYBACK","modes":["standard","details","debug"],"format":"list","placement":"notes","note":"Why the server chose this method."},{"id":"build","label":"Build","section":"PLAYBACK","modes":["debug"],"format":"text","always":true},{"id":"transport","label":"Transport","section":"PLAYBACK","modes":["debug"],"format":"text","placement":"notes"},{"id":"file_id","label":"File ID","section":"PLAYBACK","modes":["debug"],"format":"text"},{"id":"session","label":"Session","section":"PLAYBACK","modes":["debug"],"format":"text","placement":"notes"},{"id":"switched","label":"Switched","section":"PLAYBACK","modes":["debug"],"format":"list","placement":"notes","available_on":["web"],"note":"Auto-quality moves this session."},{"id":"source_video","label":"Original video","section":"SOURCE","modes":["standard","details","debug"],"format":"list","placement":"notes","note":"codec · profile · bit depth · HDR format."},{"id":"source_resolution","label":"Source frame","section":"SOURCE","modes":["standard","details","debug"],"format":"resolution"},{"id":"source_pixel_aspect","label":"Source pixel aspect","section":"SOURCE","modes":["details","debug"],"format":"text"},{"id":"source_display_aspect","label":"Source display aspect","section":"SOURCE","modes":["details","debug"],"format":"text"},{"id":"source_bitrate","label":"Source bitrate","section":"SOURCE","modes":["standard","details","debug"],"format":"bitrate"},{"id":"container","label":"Container","section":"SOURCE","modes":["standard","details","debug"],"format":"text"},{"id":"source_audio","label":"Source audio track","section":"SOURCE","modes":["standard","details","debug"],"format":"list","placement":"notes","note":"codec · channels · language, \"+N tracks\" when more exist."},{"id":"source_file","label":"File","section":"SOURCE","modes":["debug"],"format":"text","placement":"notes"},{"id":"av_offset","label":"AV offset","section":"SOURCE","modes":["debug"],"format":"millis","always":true,"note":"Applied offset; the container-declared value follows in parentheses when it differs."},{"id":"decode_resolution","label":"Player display size","section":"NOW DECODING","modes":["mini","standard","details","debug"],"format":"resolution","always":true,"note":"Presentation dimensions reported by the attached player; not encoded frame dimensions."},{"id":"stream_frame","label":"Stream frame","section":"NOW DECODING","modes":["mini","standard","details","debug"],"format":"resolution","always":true,"note":"Encoded output plan or eligible attached stream sample, with provenance shown beside the value."},{"id":"stream_pixel_aspect","label":"Stream pixel aspect","section":"NOW DECODING","modes":["details","debug"],"format":"text"},{"id":"frame_comparison","label":"Frame comparison","section":"NOW DECODING","modes":["details","debug"],"format":"text"},{"id":"aspect_comparison","label":"Aspect comparison","section":"NOW DECODING","modes":["details","debug"],"format":"text"},{"id":"stream_format","label":"Stream format","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","always":true,"note":"Codec, scan and cadence only. Stream frame is the sole active output dimension row."},{"id":"device_audio","label":"Device audio output","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","always":true,"note":"Speaker or HDMI output only when reported by the platform; never inferred from the audio track."},{"id":"dynamic_range","label":"Dynamic range","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","placement":"notes","note":"Mini shows source-to-delivered format (\"DV P7 → HDR10\"); the web ledger separates server delivery, browser HDR capability and unverified display output."},{"id":"enhancement","label":"Enhancement","section":"NOW DECODING","modes":["standard","details","debug"],"format":"list","placement":"notes","note":"Server-computed Dolby Vision enhancement: FEL / RPU / DYN pills for what is active, one neutral line per enhancement explaining it or why it is unused. Absent for non-DV sources."},{"id":"dv_metadata","label":"Dolby Vision metadata","section":"NOW DECODING","modes":["details","debug"],"format":"list","placement":"notes","sub_rows":["In the file","Applied by Cinema","Left for the display"],"available_on":["web","apple","android"],"note":"Server-computed, one sub-row each in this order: the display-metadata levels the title carries (Unavailable until recorded, never an empty list), the levels the served picture consumed, the levels the delivered RPU leaves for the display. Clients render each sub-row's text. Absent for non-DV sources; a processed delivery's rows ride its effective_processing report and clear with it."},{"id":"display_target","label":"Display target","section":"NOW DECODING","modes":["details","debug"],"format":"list","placement":"notes","sub_rows":["Reported peak","Mapped for","Title peak"],"available_on":["web","apple","android"],"note":"Server-computed for a processed HDR10 or SDR delivery only, riding its effective_processing report: the peak the client reported and from where, what the stream was mapped for (targeted, already fits, or not targeted with the server's reason in words), and the scanned title peak. What the client reported, not a measurement of the panel."},{"id":"hdr10plus_metadata","label":"HDR10+ metadata","section":"NOW DECODING","modes":["details","debug"],"format":"list","placement":"notes","sub_rows":["Delivered","For the display"],"available_on":["web","apple","android"],"note":"Server-computed for a title the scan found HDR10+ (SMPTE ST 2094-40), or a Dolby Vision title whose re-encode carries HDR10+ plurx generated from its pictures, one sub-row each in this order: whether the delivered stream carries the dynamic metadata (copied from the file, carried into a re-encode, generated per Dolby Vision shot, or not carried with the reason in words), and what the display does with it (the client's display.hdr10plus capability: it reports HDR10+, it does not, or the player cannot ask; never claimed when nothing was delivered). Absent for every other title, and for a re-encode owned by another node. Clients render each sub-row's text."},{"id":"dv_refit","label":"F+ curves","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","placement":"notes","available_on":["web","apple"],"note":"Mapping curves carried by the served conversion: fitted gain is held-out squared code error against identity. Identity explains why these bytes carry no fitted mapping; a display may ignore mapping."},{"id":"decode_audio","label":"Stream audio track","section":"NOW DECODING","modes":["standard","details","debug"],"format":"list","placement":"notes","note":"Selected stream audio track metadata; not a claim about speaker or HDMI output."},{"id":"frames","label":"Frames","section":"NOW DECODING","modes":["standard","details","debug"],"format":"fraction","available_on":["web","android"],"note":"dropped / total. AVPlayer does not expose it."},{"id":"frame_rate","label":"Frame rate","section":"NOW DECODING","modes":["debug"],"format":"text","available_on":["web"]},{"id":"player_state","label":"Player state","section":"NOW DECODING","modes":["mini","standard","details","debug"],"format":"text","note":"One vocabulary: Playing · Paused · Buffering · Ended · Failed."},{"id":"waiting_reason","label":"Waiting reason","section":"NOW DECODING","modes":["debug"],"format":"text","placement":"notes","available_on":["apple"]},{"id":"decoder","label":"Decoder","section":"NOW DECODING","modes":["debug"],"format":"text","available_on":["web","android"],"note":"Android reports decoder identity; web reports nullable MediaCapabilities predictions with provenance. Browser predictions do not identify active hardware or software decoding."},{"id":"stalls","label":"Buffering interruptions","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","note":"\"2 (1 supply · 1 decode)\" — player-side stall count this session."},{"id":"subtitles","label":"Subtitles","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","note":"Track name; the delivery clause (native · burned · overlay) is a note under the same label."},{"id":"source_read","label":"Source read","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"text","always":true,"note":"Measured source read activity only. Configured input pacing is not a measurement; unsupported clients show Unavailable."},{"id":"server_ready","label":"Ready on server","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"seconds","always":true,"note":"Contiguous complete media beginning at the latest accepted absolute playhead or seek anchor. Missing is 0.0 s; unobservable or evicted coverage is Unavailable."},{"id":"ready_state","label":"Ready state","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"text","always":true,"note":"Ready · Missing · Unavailable; kept separate so unknown is never rendered as zero."},{"id":"ready_anchor","label":"Ready anchor","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"millis"},{"id":"ready_end","label":"Ready end","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"millis"},{"id":"later_ready","label":"Later ready","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"text","placement":"notes","note":"A later contiguous ready island is diagnostic context, never runway at the current playhead."},{"id":"http_wait","label":"HTTP wait","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"text","note":"Active server-side media responses waiting for publication. This does not describe client buffering."},{"id":"client_loaded","label":"Buffered on device","section":"BUFFERING / DELIVERY","modes":["mini","standard","details","debug"],"format":"seconds","note":"Contiguous native/browser loaded media ahead of the attached current playhead. Prepared successors never contribute."},{"id":"presentation","label":"Presentation","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"text","note":"The player's observed presentation state; it does not infer a server or network cause."},{"id":"presentation_age","label":"Last advance","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"millis","note":"Age of the last observed film-clock or frame advance. Unavailable until an advance has been observed."},{"id":"delivery_rate","label":"Server response rate","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"bitrate","note":"Server-reported completed-response rate; \"· idle\" appended when delivery has gone quiet. Completion is not proof of receipt or decode."},{"id":"delivered","label":"Server responses completed","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"bytes","note":"Server-reported completed response bytes for this session. Never labelled Transferred."},{"id":"delivery_idle","label":"Delivery idle","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"millis"},{"id":"status_age","label":"Status sample age","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"millis","note":"Age since this client received the currently displayed server sample."},{"id":"observed_rate","label":"Observed download rate","section":"NETWORK","modes":["standard","details","debug"],"format":"bitrate","note":"The player's own throughput estimate."},{"id":"stream_rate","label":"Stream rate","section":"NETWORK","modes":["standard","details","debug"],"format":"bitrate","note":"The declared rate of the rendition being played."},{"id":"transferred","label":"Transferred","section":"NETWORK","modes":["debug"],"format":"bytes","available_on":["apple"],"note":"Client access-log bytes — a different number from Delivered, so a different label."},{"id":"requests","label":"Requests","section":"NETWORK","modes":["debug"],"format":"count","available_on":["apple"]},{"id":"started_in","label":"Started in","section":"NETWORK","modes":["debug"],"format":"seconds","note":"Time to first frame."},{"id":"status","label":"Server state","section":"SERVER","modes":["standard","details","debug"],"format":"text","always":true,"note":"One vocabulary: No server-side session · Active · Holding buffer · Served from cache (+ the VOD states on the web). Debug shows it too."},{"id":"encoder","label":"Encoder","section":"SERVER","modes":["standard","details","debug"],"format":"text"},{"id":"encode_speed","label":"Encode speed","section":"SERVER","modes":["standard","details","debug"],"format":"speed","note":"\"(avg)\" appended when only the cumulative figure exists. Never abbreviated to Encode."},{"id":"production_actual","label":"Production actual","section":"SERVER","modes":["standard","details","debug"],"format":"seconds","note":"Actor-owned media produced beyond accepted client demand. This is producer control, not a client or server-ready buffer."},{"id":"production_target","label":"Production target","section":"SERVER","modes":["standard","details","debug"],"format":"seconds","note":"Actor-owned pacing target. Advisory policy is never relabelled as measured buffer."},{"id":"producer_state","label":"Producer","section":"SERVER","modes":["standard","details","debug"],"format":"text"},{"id":"fetch_reserve","label":"Fetch reserve","section":"SERVER","modes":["debug"],"format":"seconds","note":"Compatibility frontier measured beyond the last fetched segment, not beyond the playhead."},{"id":"ahead_bytes","label":"Fetch reserve bytes","section":"SERVER","modes":["debug"],"format":"bytes"},{"id":"produced","label":"Produced","section":"SERVER","modes":["debug"],"format":"clock"},{"id":"pacing","label":"Pacing","section":"SERVER","modes":["debug"],"format":"speed"},{"id":"held","label":"Held","section":"SERVER","modes":["debug"],"format":"yesno"},{"id":"hold_reason","label":"Hold reason","section":"SERVER","modes":["debug"],"format":"text"},{"id":"suspend_count","label":"Suspend count","section":"SERVER","modes":["debug"],"format":"count"},{"id":"demand_window","label":"Demand window","section":"SERVER","modes":["debug"],"format":"text","available_on":["web"]},{"id":"request_idle","label":"Request idle","section":"SERVER","modes":["debug"],"format":"seconds"},{"id":"last_request","label":"Last request","section":"SERVER","modes":["debug"],"format":"text","placement":"notes"},{"id":"playlist","label":"Playlist","section":"SERVER","modes":["debug"],"format":"text"},{"id":"published_end","label":"Published end","section":"SERVER","modes":["debug"],"format":"millis"},{"id":"fetched_end","label":"Fetched end","section":"SERVER","modes":["debug"],"format":"millis"},{"id":"control","label":"Control","section":"SERVER","modes":["standard","details","debug"],"format":"text","note":"Playback-control session owner and state; timing and failure are notes under the same label in Debug."},{"id":"surface_kind","label":"Surface","section":"SURFACE","modes":["standard","details","debug"],"format":"text","note":"What is drawn over the picture right now — none · indicator · banner · blocking."},{"id":"surface_class","label":"Fault","section":"SURFACE","modes":["standard","details","debug"],"format":"text","note":"The fault class the surface is projecting: preparing · buffering · recovering · hold · degraded · refused · exhausted · stopped."},{"id":"surface_source","label":"Source","section":"SURFACE","modes":["debug"],"format":"text","note":"The raw event the fault came from, as named in tests/playback/playback-surface-contract.json."},{"id":"surface_ids","label":"Attached/intent","section":"SURFACE","modes":["debug"],"format":"text","note":"The media generation the fault is about and the viewer request it belongs to, if any."},{"id":"surface_history","label":"History","section":"SURFACE","modes":["debug"],"format":"text","placement":"notes","note":"Last 16 faults: class · source · raised → cleared (by) · player at raise (rate, position, presenting, stopped_by_owner)."},{"id":"switch_frames","label":"Frames at the switch","section":"PREPARED SWITCH","modes":["debug"],"format":"text","note":"Dropped frames counted over the two seconds either side of a prepared commit, with how much of that window the samples cover. An observation, never a verdict: the bar it is measured against lives in docs/playback-control/QUALITY-SWITCH-CONTINUITY-RESULTS.md."},{"id":"switch_audio","label":"Audio at the switch","section":"PREPARED SWITCH","modes":["debug"],"format":"text","note":"Audio discontinuity over the same window — Apple access-log stalls, Android audio-sink underruns, and on the web the reason the analyser probe is deliberately not on the audible path."},{"id":"switch_visible_in","label":"Tap to new quality","section":"PREPARED SWITCH","modes":["debug"],"format":"millis","note":"Wall time from the viewer's tap to the successor's first frame. Reported, never judged."}];
+const PLAYBACK_INFO_FIELDS=[{"id":"method","label":"Method","section":"PLAYBACK","modes":["standard","details","debug"],"format":"text","home":"overview","applies_to":["D","R","T","C","L","O"],"summary":["strip"],"note":"The delivery verdict — the same vocabulary on every client: Direct play · Remux · Transcode · Transcode · cached; the encoder and rung follow as a clause (\"Transcode · nvenc · 1080p\")."},{"id":"playback_mode","label":"Playback mode","section":"PLAYBACK","modes":["debug"],"format":"text","home":"diagnostics","group":"Session","applies_to":["D","R","T","C","L"],"available_on":["web"],"note":"Live HLS / VOD HLS / progressive — the web presentation kind. Native players have one presentation."},{"id":"position","label":"Position","section":"PLAYBACK","modes":["standard","details","debug"],"format":"position","home":"diagnostics","group":"Session","applies_to":["D","R","T","C","L","O"]},{"id":"reason","label":"Reason","section":"PLAYBACK","modes":["standard","details","debug"],"format":"list","home":"overview","applies_to":["D","R","T","C","L","O"],"placement":"notes","note":"Why the server chose this method."},{"id":"build","label":"Build","section":"PLAYBACK","modes":["debug"],"format":"text","home":"diagnostics","group":"Session","applies_to":["D","R","T","C","L","O"]},{"id":"transport","label":"Transport","section":"PLAYBACK","modes":["debug"],"format":"text","home":"diagnostics","group":"Session","applies_to":["D","R","T","C","L","O"],"placement":"notes"},{"id":"file_id","label":"File ID","section":"PLAYBACK","modes":["debug"],"format":"text","home":"diagnostics","group":"Session","applies_to":["D","R","T","C","O"]},{"id":"session","label":"Session","section":"PLAYBACK","modes":["debug"],"format":"text","home":"diagnostics","group":"Session","applies_to":["D","R","T","C","L"],"placement":"notes"},{"id":"switched","label":"Switched","section":"PLAYBACK","modes":["debug"],"format":"list","home":"diagnostics","group":"Session","applies_to":["T","C","L"],"placement":"notes","available_on":["web"],"note":"Auto-quality moves this session."},{"id":"source_video","label":"Original video","section":"SOURCE","modes":["standard","details","debug"],"format":"list","home":"picture","applies_to":["D","R","T","C","L","O"],"summary":["overview"],"placement":"notes","note":"codec · profile · bit depth · HDR format."},{"id":"source_resolution","label":"Source frame","section":"SOURCE","modes":["standard","details","debug"],"format":"resolution","home":"picture","applies_to":["D","R","T","C","L","O"],"summary":["overview"]},{"id":"source_pixel_aspect","label":"Source pixel aspect","section":"SOURCE","modes":["details","debug"],"format":"text","home":"picture","applies_to":["D","R","T","C","L","O"]},{"id":"source_display_aspect","label":"Source display aspect","section":"SOURCE","modes":["details","debug"],"format":"text","home":"picture","applies_to":["D","R","T","C","L","O"]},{"id":"source_bitrate","label":"Source bitrate","section":"SOURCE","modes":["standard","details","debug"],"format":"bitrate","home":"picture","applies_to":["D","R","T","C","L","O"]},{"id":"container","label":"Container","section":"SOURCE","modes":["standard","details","debug"],"format":"text","home":"picture","applies_to":["D","R","T","C","L","O"]},{"id":"source_audio","label":"Source audio track","section":"SOURCE","modes":["standard","details","debug"],"format":"list","home":"audio","applies_to":["D","R","T","C","L","O"],"summary":["overview"],"placement":"notes","note":"codec · channels · language, \"+N tracks\" when more exist."},{"id":"source_file","label":"File","section":"SOURCE","modes":["debug"],"format":"text","home":"diagnostics","group":"Session","applies_to":["D","R","T","C"],"placement":"notes","available_on":["android"],"note":"The library file's name, from the title's file list. Only the Android player has it: no playback response carries a file name, the web reads none, and a playback URL is not a file name. A Live TV channel has no file, and no offline player reads one for a downloaded copy."},{"id":"av_offset","label":"AV offset","section":"SOURCE","modes":["debug"],"format":"millis","home":"diagnostics","group":"Player","applies_to":["D","R","T","C","L","O"],"note":"Applied offset; the container-declared value follows in parentheses when it differs."},{"id":"decode_resolution","label":"Player display size","section":"NOW DECODING","modes":["mini","standard","details","debug"],"format":"resolution","home":"picture","applies_to":["D","R","T","C","L","O"],"summary":["overview","strip"],"note":"Presentation dimensions reported by the attached player; not encoded frame dimensions."},{"id":"stream_frame","label":"Stream frame","section":"NOW DECODING","modes":["mini","standard","details","debug"],"format":"resolution","home":"picture","applies_to":["R","T","C","L"],"summary":["overview"],"note":"Encoded output plan or eligible attached stream sample, with provenance shown beside the value. Never the source's or the player's dimensions in its place."},{"id":"stream_pixel_aspect","label":"Stream pixel aspect","section":"NOW DECODING","modes":["details","debug"],"format":"text","home":"picture","applies_to":["R","T","C","L"]},{"id":"frame_comparison","label":"Frame comparison","section":"NOW DECODING","modes":["details","debug"],"format":"text","home":"picture","applies_to":["R","T","C","L"]},{"id":"aspect_comparison","label":"Aspect comparison","section":"NOW DECODING","modes":["details","debug"],"format":"text","home":"picture","applies_to":["R","T","C","L"]},{"id":"stream_format","label":"Stream format","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","home":"picture","applies_to":["R","T","C","L"],"summary":["overview"],"note":"Codec, scan and cadence only. Stream frame is the sole active output dimension row."},{"id":"device_audio","label":"Device audio output","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","home":"audio","applies_to":["D","R","T","C","L","O"],"note":"Speaker or HDMI output only when reported by the platform; never inferred from the audio track."},{"id":"delivered_audio","label":"Delivered audio","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","home":"audio","applies_to":["D","R","T","C","L"],"summary":["overview","strip"],"placement":"notes","available_on":["web","apple","android"],"note":"The audio delivered for the selected track, best evidence first: the sent audio of the session's sent_stream; else the start response's delivered_audio while it is bound to the same session and track (Copy or Encode, codec and channels, with the server's reason as a note under the same label); else, on the web only, the codec and channels the loaded HLS rendition declares. Otherwise no row: the source track never stands in."},{"id":"dynamic_range","label":"Dynamic range","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","home":"picture","applies_to":["D","R","T","C","L","O"],"summary":["overview","strip"],"placement":"notes","note":"Mini shows source-to-delivered format (\"DV P7 → HDR10\"); the web ledger separates server delivery, browser HDR capability and unverified display output."},{"id":"enhancement","label":"Enhancement","section":"NOW DECODING","modes":["standard","details","debug"],"format":"list","home":"picture","applies_to":["D","R","T","C"],"placement":"notes","note":"Server-computed Dolby Vision enhancement: FEL / RPU / DYN pills for what is active, one neutral line per enhancement explaining it or why it is unused. Absent for non-DV sources."},{"id":"dv_metadata","label":"Dolby Vision metadata","section":"NOW DECODING","modes":["details","debug"],"format":"list","home":"picture","applies_to":["D","R","T","C"],"placement":"notes","sub_rows":["In the file","Applied by Cinema","Left for the display"],"available_on":["web","apple","android"],"note":"Server-computed, one sub-row each in this order: the display-metadata levels the title carries (Unavailable until recorded, never an empty list), the levels the served picture consumed, the levels the delivered RPU leaves for the display. Clients render each sub-row's text. Absent for non-DV sources; a processed delivery's rows ride its effective_processing report and clear with it."},{"id":"display_target","label":"Display target","section":"NOW DECODING","modes":["details","debug"],"format":"list","home":"picture","applies_to":["T","C"],"placement":"notes","sub_rows":["Reported peak","Mapped for","Title peak"],"available_on":["web","apple","android"],"note":"Server-computed for a processed HDR10 or SDR delivery only, riding its effective_processing report: the peak the client reported and from where, what the stream was mapped for (targeted, already fits, or not targeted with the server's reason in words), and the scanned title peak. What the client reported, not a measurement of the panel."},{"id":"hdr10plus_metadata","label":"HDR10+ metadata","section":"NOW DECODING","modes":["details","debug"],"format":"list","home":"picture","applies_to":["D","R","T","C"],"placement":"notes","sub_rows":["Delivered","For the display"],"available_on":["web","apple","android"],"note":"Server-computed for a title the scan found HDR10+ (SMPTE ST 2094-40), or a Dolby Vision title whose re-encode carries HDR10+ plurx generated from its pictures, one sub-row each in this order: whether the delivered stream carries the dynamic metadata (copied from the file, carried into a re-encode, generated per Dolby Vision shot, or not carried with the reason in words), and what the display does with it (the client's display.hdr10plus capability: it reports HDR10+, it does not, or the player cannot ask; never claimed when nothing was delivered). Absent for every other title, and for a re-encode owned by another node. Clients render each sub-row's text."},{"id":"dv_refit","label":"F+ curves","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","home":"picture","applies_to":["R","T","C"],"placement":"notes","available_on":["web","apple"],"note":"Mapping curves carried by the served conversion: fitted gain is held-out squared code error against identity. Identity explains why these bytes carry no fitted mapping; a display may ignore mapping."},{"id":"decode_audio","label":"Stream audio track","section":"NOW DECODING","modes":["standard","details","debug"],"format":"list","home":"audio","applies_to":["D","R","T","C","L","O"],"summary":["overview"],"placement":"notes","note":"Selected stream audio track metadata; not a claim about speaker or HDMI output."},{"id":"frames","label":"Frames","section":"NOW DECODING","modes":["standard","details","debug"],"format":"fraction","home":"health","applies_to":["D","R","T","C","L"],"available_on":["web","android"],"note":"dropped / total. AVPlayer does not expose it."},{"id":"frame_rate","label":"Frame rate","section":"NOW DECODING","modes":["debug"],"format":"text","home":"picture","applies_to":["D","R","T","C","L"],"available_on":["web"]},{"id":"player_state","label":"Player state","section":"NOW DECODING","modes":["mini","standard","details","debug"],"format":"text","home":"overview","applies_to":["D","R","T","C","L","O"],"note":"One vocabulary: Playing · Paused · Buffering · Ended · Failed."},{"id":"waiting_reason","label":"Waiting reason","section":"NOW DECODING","modes":["debug"],"format":"text","home":"diagnostics","group":"Player","applies_to":["D","R","T","C","L","O"],"placement":"notes","available_on":["apple"]},{"id":"decoder","label":"Decoder","section":"NOW DECODING","modes":["debug"],"format":"text","home":"diagnostics","group":"Player","applies_to":["D","R","T","C","L","O"],"available_on":["web","android"],"note":"Android reports decoder identity; web reports nullable MediaCapabilities predictions with provenance. Browser predictions do not identify active hardware or software decoding."},{"id":"stalls","label":"Buffering interruptions","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","home":"health","applies_to":["D","R","T","C","L"],"summary":["overview"],"note":"Player-side count of buffering interruptions this session, intentional pauses excluded; the total is the reading. The web adds, as a note, how many were supply, decode or presentation waits (\"1 supply · 1 decode\"); Apple and Android draw the total only. For Live TV only Apple counts them; the web and Android Live TV players list them under Data availability."},{"id":"subtitles","label":"Subtitles","section":"NOW DECODING","modes":["standard","details","debug"],"format":"text","home":"audio","applies_to":["D","R","T","C","L","O"],"summary":["overview"],"note":"Track name; the delivery clause (native · burned · overlay) is a note under the same label."},{"id":"source_read","label":"Source read","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"text","home":"diagnostics","group":"Data availability","applies_to":["R","T","C","L"],"note":"Reserved: no client or server measures source read activity today, so every client lists it under Data availability and draws no row. Configured input pacing is not a measurement."},{"id":"server_ready","label":"Ready on server","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"seconds","home":"health","applies_to":["R","T","C","L"],"note":"Contiguous complete media beginning at the latest accepted absolute playhead or seek anchor. Missing is 0.0 s; unobservable or evicted coverage is no reading, so no row."},{"id":"ready_state","label":"Ready state","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"text","home":"health","applies_to":["R","T","C","L"],"folds_into":"server_ready","note":"The server's Ready · Missing · Unavailable, read with Ready on server so unknown is never drawn as zero."},{"id":"ready_anchor","label":"Ready anchor","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"millis","home":"diagnostics","group":"Ready window","applies_to":["R","T","C","L"]},{"id":"ready_end","label":"Ready end","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"millis","home":"diagnostics","group":"Ready window","applies_to":["R","T","C","L"]},{"id":"later_ready","label":"Later ready","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"text","home":"diagnostics","group":"Ready window","applies_to":["R","T","C","L"],"placement":"notes","note":"A later contiguous ready island is diagnostic context, never runway at the current playhead."},{"id":"http_wait","label":"HTTP wait","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"text","home":"diagnostics","group":"Requests and delivery","applies_to":["R","T","C","L"],"note":"Active server-side media responses waiting for publication. This does not describe client buffering."},{"id":"client_loaded","label":"Buffered on device","section":"BUFFERING / DELIVERY","modes":["mini","standard","details","debug"],"format":"seconds","home":"health","applies_to":["D","R","T","C","L"],"summary":["overview","strip"],"note":"Contiguous native/browser loaded media ahead of the attached current playhead. Prepared successors never contribute."},{"id":"presentation","label":"Presentation","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"text","home":"diagnostics","group":"Player","applies_to":["D","R","T","C","L","O"],"folds_into":"player_state","note":"The player's observed presentation state; it does not infer a server or network cause."},{"id":"presentation_age","label":"Last advance","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"millis","home":"diagnostics","group":"Player","applies_to":["D","R","T","C","L","O"],"note":"Age of the last observed film-clock or frame advance. No row until an advance has been observed."},{"id":"delivery_rate","label":"Server response rate","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"bitrate","home":"diagnostics","group":"Requests and delivery","applies_to":["R","T","C","L"],"note":"Server-reported completed-response rate; \"· idle\" appended when delivery has gone quiet. Completion is not proof of receipt or decode."},{"id":"delivered","label":"Server responses completed","section":"BUFFERING / DELIVERY","modes":["standard","details","debug"],"format":"bytes","home":"diagnostics","group":"Requests and delivery","applies_to":["R","T","C","L"],"note":"Server-reported completed response bytes for this session. Never labelled Transferred."},{"id":"delivery_idle","label":"Delivery idle","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"millis","home":"diagnostics","group":"Requests and delivery","applies_to":["R","T","C","L"]},{"id":"status_age","label":"Status sample age","section":"BUFFERING / DELIVERY","modes":["debug"],"format":"millis","home":"diagnostics","group":"Requests and delivery","applies_to":["R","T","C","L"],"note":"Age since this client received the currently displayed server sample."},{"id":"observed_rate","label":"Observed download rate","section":"NETWORK","modes":["standard","details","debug"],"format":"bitrate","home":"health","applies_to":["D","R","T","C","L"],"summary":["strip"],"note":"The player's own throughput estimate."},{"id":"stream_rate","label":"Stream rate","section":"NETWORK","modes":["standard","details","debug"],"format":"bitrate","home":"health","applies_to":["D","R","T","C","L"],"note":"The declared rate of the rendition being played."},{"id":"transferred","label":"Transferred","section":"NETWORK","modes":["debug"],"format":"bytes","home":"diagnostics","group":"Player","applies_to":["D","R","T","C","L"],"available_on":["apple"],"note":"Client access-log bytes — a different number from Delivered, so a different label."},{"id":"requests","label":"Requests","section":"NETWORK","modes":["debug"],"format":"count","home":"diagnostics","group":"Player","applies_to":["D","R","T","C","L"],"available_on":["apple"]},{"id":"started_in","label":"Started in","section":"NETWORK","modes":["debug"],"format":"seconds","home":"health","applies_to":["D","R","T","C","L"],"note":"Time to first frame."},{"id":"status","label":"Server state","section":"SERVER","modes":["standard","details","debug"],"format":"text","home":"health","applies_to":["R","T","C","L"],"note":"One vocabulary: No server-side session · Active · Holding buffer · Served from cache (+ the VOD states on the web). Debug shows it too."},{"id":"encoder","label":"Encoder","section":"SERVER","modes":["standard","details","debug"],"format":"text","home":"health","applies_to":["T","C","L"]},{"id":"encode_speed","label":"Encode speed","section":"SERVER","modes":["standard","details","debug"],"format":"speed","home":"health","applies_to":["T","C","L"],"note":"\"(avg)\" appended when only the cumulative figure exists. Never abbreviated to Encode."},{"id":"production_actual","label":"Production actual","section":"SERVER","modes":["standard","details","debug"],"format":"seconds","home":"diagnostics","group":"Production","applies_to":["T","L"],"note":"Actor-owned media produced beyond accepted client demand. This is producer control, not a client or server-ready buffer."},{"id":"production_target","label":"Production target","section":"SERVER","modes":["standard","details","debug"],"format":"seconds","home":"diagnostics","group":"Production","applies_to":["T","L"],"note":"Actor-owned pacing target. Advisory policy is never relabelled as measured buffer."},{"id":"producer_state","label":"Producer","section":"SERVER","modes":["standard","details","debug"],"format":"text","home":"diagnostics","group":"Production","applies_to":["T","L"]},{"id":"fetch_reserve","label":"Fetch reserve","section":"SERVER","modes":["debug"],"format":"seconds","home":"diagnostics","group":"Ready window","applies_to":["R","T","C","L"],"note":"Compatibility frontier measured beyond the last fetched segment, not beyond the playhead."},{"id":"ahead_bytes","label":"Fetch reserve bytes","section":"SERVER","modes":["debug"],"format":"bytes","home":"diagnostics","group":"Ready window","applies_to":["R","T","C","L"]},{"id":"produced","label":"Produced","section":"SERVER","modes":["debug"],"format":"clock","home":"diagnostics","group":"Production","applies_to":["T","L"]},{"id":"pacing","label":"Pacing","section":"SERVER","modes":["debug"],"format":"speed","home":"diagnostics","group":"Production","applies_to":["T","L"]},{"id":"held","label":"Held","section":"SERVER","modes":["debug"],"format":"yesno","home":"health","applies_to":["R","T","C","L"],"folds_into":"status"},{"id":"hold_reason","label":"Hold reason","section":"SERVER","modes":["debug"],"format":"text","home":"health","applies_to":["R","T","C","L"],"folds_into":"status"},{"id":"suspend_count","label":"Suspend count","section":"SERVER","modes":["debug"],"format":"count","home":"diagnostics","group":"Production","applies_to":["T","L"]},{"id":"demand_window","label":"Demand window","section":"SERVER","modes":["debug"],"format":"text","home":"diagnostics","group":"Requests and delivery","applies_to":["R","T","C","L"],"available_on":["web"]},{"id":"request_idle","label":"Request idle","section":"SERVER","modes":["debug"],"format":"seconds","home":"diagnostics","group":"Requests and delivery","applies_to":["R","T","C","L"]},{"id":"last_request","label":"Last request","section":"SERVER","modes":["debug"],"format":"text","home":"diagnostics","group":"Requests and delivery","applies_to":["R","T","C","L"],"placement":"notes"},{"id":"playlist","label":"Playlist","section":"SERVER","modes":["debug"],"format":"text","home":"diagnostics","group":"Requests and delivery","applies_to":["R","T","C","L"]},{"id":"published_end","label":"Published end","section":"SERVER","modes":["debug"],"format":"millis","home":"diagnostics","group":"Ready window","applies_to":["R","T","C","L"]},{"id":"fetched_end","label":"Fetched end","section":"SERVER","modes":["debug"],"format":"millis","home":"diagnostics","group":"Ready window","applies_to":["R","T","C","L"]},{"id":"control","label":"Control","section":"SERVER","modes":["standard","details","debug"],"format":"text","home":"diagnostics","group":"Session","applies_to":["D","R","T","C","L"],"note":"Playback-control session owner and state; timing and failure are notes under the same label in Debug."},{"id":"surface_kind","label":"Surface","section":"SURFACE","modes":["standard","details","debug"],"format":"text","home":"diagnostics","group":"Surface","applies_to":["D","R","T","C","L","O"],"note":"What is drawn over the picture right now — none · indicator · banner · blocking."},{"id":"surface_class","label":"Fault","section":"SURFACE","modes":["standard","details","debug"],"format":"text","home":"diagnostics","group":"Surface","applies_to":["D","R","T","C","L","O"],"note":"The fault class the surface is projecting: preparing · buffering · recovering · hold · degraded · refused · exhausted · stopped."},{"id":"surface_source","label":"Source","section":"SURFACE","modes":["debug"],"format":"text","home":"diagnostics","group":"Surface","applies_to":["D","R","T","C","L","O"],"note":"The raw event the fault came from, as named in tests/playback/playback-surface-contract.json."},{"id":"surface_ids","label":"Attached/intent","section":"SURFACE","modes":["debug"],"format":"text","home":"diagnostics","group":"Surface","applies_to":["D","R","T","C","L","O"],"note":"The media generation the fault is about and the viewer request it belongs to, if any."},{"id":"surface_history","label":"History","section":"SURFACE","modes":["debug"],"format":"text","home":"diagnostics","group":"Surface","applies_to":["D","R","T","C","L","O"],"placement":"notes","note":"Last 16 faults: class · source · raised → cleared (by) · player at raise (rate, position, presenting, stopped_by_owner)."},{"id":"switch_frames","label":"Frames at the switch","section":"PREPARED SWITCH","modes":["debug"],"format":"text","home":"diagnostics","group":"Prepared switch","applies_to":["D","R","T","C","L"],"note":"Dropped frames counted over the two seconds either side of a prepared commit, with how much of that window the samples cover. An observation, never a verdict: the bar it is measured against lives in docs/playback-control/QUALITY-SWITCH-CONTINUITY-RESULTS.md."},{"id":"switch_audio","label":"Audio at the switch","section":"PREPARED SWITCH","modes":["debug"],"format":"text","home":"diagnostics","group":"Prepared switch","applies_to":["D","R","T","C","L"],"note":"Audio discontinuity over the same window — Apple access-log stalls, Android audio-sink underruns, and on the web the reason the analyser probe is deliberately not on the audible path."},{"id":"switch_visible_in","label":"Tap to new quality","section":"PREPARED SWITCH","modes":["debug"],"format":"millis","home":"diagnostics","group":"Prepared switch","applies_to":["D","R","T","C","L"],"note":"Wall time from the viewer's tap to the successor's first frame. Reported, never judged."}];
+const PLAYBACK_INFO_PAGES=[{"id":"overview","label":"Overview"},{"id":"picture","label":"Picture"},{"id":"audio","label":"Audio and subtitles"},{"id":"health","label":"Playback health"},{"id":"live","label":"Live TV"},{"id":"diagnostics","label":"Diagnostics","groups":["Session","Player","Production","Ready window","Requests and delivery","Surface","Prepared switch","Data availability"]}];
+const PLAYBACK_INFO_SESSION_KINDS={"D":"Direct play: the file is sent as stored.","R":"Direct stream (method remux): the server repackages without re-encoding.","T":"Transcode: the server is encoding now.","C":"Cached transcode: a finished encode is served.","L":"Live TV.","O":"Offline: a downloaded copy played from the device."};
+const PLAYBACK_INFO_SUMMARY_PLACES={"overview":"The topic rows of the Overview page.","strip":"The pinned one-line stats strip."};
+const PLAYBACK_INFO_PLANNED_FIELDS=[{"id":"live_edge","label":"Live edge","format":"seconds","home":"live","applies_to":["L"],"summary":["overview"],"note":"Distance behind the newest media. Broadcast delay is unknown and is not part of it."},{"id":"reception_strength","label":"Signal strength","format":"text","home":"live","applies_to":["L"],"note":"As the tuner reports it. Absent when the tuner reports none."},{"id":"reception_quality","label":"Signal quality","format":"text","home":"live","applies_to":["L"],"summary":["overview"],"note":"As the tuner reports it. Absent when the tuner reports none."},{"id":"reception_symbol_quality","label":"Symbol quality","format":"text","home":"live","applies_to":["L"],"note":"As the tuner reports it. Absent when the tuner reports none."}];
 // ---- end playback info fields ----
-const STATS_ROWS=Object.freeze(Object.fromEntries(PLAYBACK_INFO_FIELDS.map(field=>[
-  field.id,Object.freeze({
-    id:field.id,label:field.label,section:field.section,modes:field.modes,
-    placement:field.placement||"grid",always:!!field.always,
-    build:(telemetry,mode)=>field.id==="dynamic_range"&&mode==="mini"
-      ?telemetry.dynamic_range_mini:telemetry[field.id],
-    note:(telemetry)=>telemetry[`${field.id}_note`]??null
-  })
-])));
-function playbackInfoRows(mode,telemetry){
-  return PLAYBACK_INFO_FIELDS.filter(field=>
-    field.modes.includes(mode)&&(!field.available_on||field.available_on.includes("web")))
-    .map(field=>{
-      const spec=STATS_ROWS[field.id];
-      let value=spec.build(telemetry,mode);
-      if(value==null&&spec.always) value=["decode_resolution","stream_frame"].includes(field.id)?"Unavailable":
-        ["stream_format","device_audio"].includes(field.id)?"Not reported":"—";
-      if(value==null) return null;
-      return {id:spec.id,label:spec.label,section:spec.section,placement:spec.placement,
-        value:String(value),note:spec.note(telemetry),tone:telemetry[`${field.id}_tone`]||""};
-    }).filter(Boolean);
+// The contract's fields by id, the planned Live TV readings included.
+const PI_ALL_FIELDS=Object.freeze(/** @type {any[]} */([...PLAYBACK_INFO_FIELDS,...PLAYBACK_INFO_PLANNED_FIELDS]));
+const STATS_ROWS=Object.freeze(Object.fromEntries(PI_ALL_FIELDS.map(field=>[field.id,Object.freeze(field)])));
+// ---- Playback info: the page model ----------------------------------------
+// docs/clients/PLAYBACK-INFO-DESIGN.md. One model, built from the contract's
+// pages and each field's home, group, applies_to, summary and folds_into, and
+// from one session's readings. The player and the Live TV page both draw it.
+//
+// A reading is `values[id]`: a string, or {text, glyph, role} for a word that
+// carries a status glyph. Absent means no reading: the row is not drawn. Why a
+// reading that should exist does not is `unsupported[id]` or `failed[id]`, and
+// is listed once under Data availability. `ages[id]` marks a stale sample.
+// Glyphs: 24-unit strokes, drawn in currentColor so the colour role is CSS's.
+const PI_GLYPH={
+  check:'<circle cx="12" cy="12" r="8.5"/><path d="M8.3 12.3l2.6 2.6 4.8-5.4"/>',
+  swap:'<path d="M5 9h13l-3.2-3.2M19 15H6l3.2 3.2"/>',
+  warn:'<path d="M12 4.5l8.5 15h-17z"/><path d="M12 10.5v4M12 17v.4"/>',
+  play:'<path d="M8 5.5v13l11-6.5z" fill="currentColor"/>',
+  pause:'<path d="M9 6v12M15 6v12"/>',
+  clock:'<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+  fail:'<circle cx="12" cy="12" r="8.5"/><path d="M9.2 9.2l5.6 5.6M14.8 9.2l-5.6 5.6"/>',
+  stop:'<rect x="7" y="7" width="10" height="10" rx="1"/>',
+  chev:'<path d="M9 5l7 7-7 7"/>',
+  back:'<path d="M15 5l-7 7 7 7"/>',
+  close:'<path d="M6 6l12 12M18 6L6 18"/>',
+  expand:'<path d="M9 5h10v10M19 5L6 18"/>',
+  pin:'<rect x="3" y="5" width="18" height="6" rx="1"/><path d="M7 15h10M9 19h6"/>',
+  copy:'<rect x="9" y="9" width="11" height="11" rx="1.5"/><path d="M5 15V5.5A1.5 1.5 0 016.5 4H15"/>'
+};
+function piGlyph(name,role){
+  return `<svg class="pi-glyph${role?` pi-${role}`:""}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${PI_GLYPH[name]||""}</svg>`;
 }
-// Overview is deliberately separate from the diagnostic field ledger. Values
-// still come from the same attached-player snapshot, including cached VOD.
-function playbackInfoOverview(t,live=false){
-  const fact=(label,value,help="",hero=false)=>`<div class="pi-fact${hero?' pi-picture':''}"><span class="pi-label">${esc(label)}</span><strong>${esc(value||"Not reported")}</strong>${help?`<p>${esc(help)}</p>`:""}</div>`;
-  const reason=t.reason||(/cached/i.test(t.method||"")?"Playing a prepared copy. Source and player picture sizes are reported separately.":/direct/i.test(t.method||"")?"The original media is delivered without server conversion.":/remux/i.test(t.method||"")?"Media is repackaged for this player; the video is not re-encoded.":"The server did not provide a conversion reason.");
-  return `<div class="pi-state">${esc(t.player_state||"Not reported")}${live?' · Live TV':''}</div><div class="pi-hero">`+
-    fact("Source frame",t.source_resolution,t.source_resolution_note||t.source_video,true)+
-    fact("Stream frame",t.stream_frame,t.stream_frame_note||"Unavailable")+`</div>`+
-    `<div class="pi-explanation">${fact("Player display size",t.decode_resolution,t.decode_resolution_note||"Not reported by this player.")}`+
-    (t.source_display_aspect&&t.source_display_aspect!=="Unavailable"?`<p>${esc(`Source display aspect ${t.source_display_aspect}. ${t.aspect_comparison||"Not verified"}.`)}</p>`:"")+`</div>`+
-    `<div class="pi-explanation"><strong>${esc([t.method,t.frame_comparison&&t.frame_comparison!=="Unavailable"?t.frame_comparison:null].filter(Boolean).join(" · ")||"Method not reported")}</strong><p>${esc(reason)}</p></div>`+
-    `<div class="pi-tracks"><div>${fact("Stream audio track",t.decode_audio,"Track metadata; device output is not reported.")+(t.decode_audio?"":t.source_audio?fact("Original audio track",t.source_audio):"")}</div>${fact("Subtitles",t.subtitles,t.subtitles_note)}</div>`+
-    `<div class="pi-metrics">${fact("Buffered on this device",t.client_loaded,"Contiguous media loaded ahead of your position.")}${fact(live?"Behind stream live edge":"Buffering interruptions",live?t.live_edge:t.stalls,live?"Behind the latest available media; not broadcast delay.":"Player-reported interruptions for this playback; intentional pauses excluded.")}${fact("Frame drops / total",t.frames,"Dropped frames out of all frames reported by this player.")}</div>`+
-    (live?`<div class="pi-explanation"><strong>Tuner reception</strong><p>${esc(t.reception||"Not reported")}</p></div>`:"");
+// The playback-method badge (design §3.1, reference §4): the same four words,
+// glyphs and colour roles as the badge beside the title. A cached transcode is
+// Transcode; Offline does not occur on the web.
+function playbackInfoMethod(kind){
+  return kind==="D"?{word:"Direct Play",glyph:"check",role:"ok"}
+    :kind==="R"?{word:"Direct Stream",glyph:"swap",role:"info"}
+    :kind==="T"||kind==="C"?{word:"Transcode",glyph:"warn",role:"warn"}
+    :kind==="O"?{word:"Offline",glyph:"check",role:"ok"}:null;
 }
-function playbackInfoCompact(t){
-  return [
-    ["decode_resolution",t.decode_resolution],
-    ["stream_frame",t.stream_frame],
-    ["player_state",t.player_state],
-    ["client_loaded",t.client_loaded]
-  ].map(([id,value])=>`<div class="pi-fact"><span class="pi-label">${esc(STATS_ROWS[id].label)}</span><strong>${esc(value||"Unavailable")}</strong>${t[`${id}_note`]?`<p>${esc(t[`${id}_note`])}</p>`:""}</div>`).join("");
+// The header state: a glyph and a word, never colour alone (reference §2).
+// A wait over a second shows its time (§1.2).
+function playbackInfoState(state,startingSeconds){
+  switch(state){
+    case "starting": return {word:startingSeconds>=1?`Starting · ${Math.floor(startingSeconds)} s`:"Starting",glyph:"clock",role:"warn"};
+    case "buffering": return {word:"Buffering",glyph:"warn",role:"warn"};
+    case "failed": return {word:"Failed",glyph:"fail",role:"bad"};
+    case "paused": return {word:"Paused",glyph:"pause",role:""};
+    case "ended": return {word:"Ended",glyph:"stop",role:""};
+    default: return {word:"Playing",glyph:"play",role:"ok"};
+  }
 }
-function playbackInfoMarkup(mode,rows,healthWord,healthStatus){
-  if(mode==="mini") return `<div class="pi-compact" data-stats-overview></div>`;
-  if(mode==="standard") return `<div data-stats-overview></div>`;
-  const groups=[
-    ["Picture & sound",["SOURCE","NOW DECODING"]],
-    ["Buffer & delivery",["BUFFERING / DELIVERY","NETWORK"]],
-    ["Server work",["SERVER"]],
-    ["Session & history",["PLAYBACK","SURFACE","PREPARED SWITCH"]]
-  ];
-  return `<p class="pi-help">Source, stream and player observations are separate. Unavailable is not zero.</p>`+groups.map(([name,sections],index)=>{
-    const selected=rows.filter(row=>sections.includes(row.section));
-    if(!selected.length) return "";
-    return `<details class="pi-group" data-stats-group="${index}" ${index===0?'open':''}><summary>${esc(name)}</summary>`+selected.map(row=>
-      `<div class="pi-row" data-stats-id="${row.id}"><div><b>${esc(row.label)}</b><small>${esc(playbackInfoHelp(row.id))}</small><small data-stats-note="${row.id}"><span class="v"></span></small></div><span class="v"></span></div>`
-    ).join("")+`</details>`;
-  }).join("");
+// The suite's job words (reference §5) for the server's state.
+const PI_JOB=Object.freeze({
+  queued:{word:"Queued",glyph:"clock",role:""},running:{word:"Running",glyph:"play",role:"accent"},
+  paused:{word:"Paused",glyph:"pause",role:"strong"},completed:{word:"Completed",glyph:"check",role:"ok"},
+  stalled:{word:"Stalled",glyph:"warn",role:"warn"},failed:{word:"Failed",glyph:"fail",role:"bad"}
+});
+function playbackInfoJob(job,detail){
+  const word=PI_JOB[job]; if(!word) return null;
+  return {text:detail?`${word.word} · ${detail}`:word.word,glyph:word.glyph,role:word.role};
 }
-function playbackInfoHelp(id){
-  return ({stream_format:"Codec, scan and cadence; frame dimensions appear in Stream frame.",stream_frame:"Encoded output plan or attached sample; see provenance below.",device_audio:"Speaker or HDMI output only when reported; never inferred from track metadata.",decode_resolution:"Player presentation dimensions; not encoded frame dimensions.",source_resolution:"Source frame metadata or probe.",decode_audio:"Selected stream track; not the device's audio output.",client_loaded:"Contiguous media loaded ahead on this device.",server_ready:"Complete media ahead on the server; separate from the device buffer.",delivery_rate:"Server-completed responses; not confirmed client receipt.",observed_rate:"Player estimate during transfers; bursty by design.",stream_rate:"Stream bitrate; not connection speed.",delivered:"Bytes in server-completed responses, not proof of playback.",stalls:"Player interruptions for this playback, excluding intentional pauses.",status:"Server work state; separate from whether the picture is playing.",status_age:"Age of the most recent server response.",production_actual:"Encoder progress ahead of demand; not loaded video.",production_target:"Pacing policy, not a measurement.",http_wait:"Server responses waiting for publication; not player stalls.",enhancement:"Dolby Vision enhancement the server reports for this session.",dv_metadata:"Dolby Vision metadata levels in the file, applied by the server, and left for your display.",hdr10plus_metadata:"Whether the title's HDR10+ dynamic metadata is in this stream, and whether your display says it uses it.",display_target:"The display peak this stream was mapped for, as your device reported it; not a measurement of the panel."})[id]||"";
+const PI_VIDEO_CODEC={h264:"H.264",avc:"H.264",hevc:"HEVC",h265:"HEVC",av1:"AV1",vp9:"VP9",vp8:"VP8",
+  mpeg2video:"MPEG-2",mpeg4:"MPEG-4",vc1:"VC-1"};
+const PI_AUDIO_CODEC={aac:"AAC",ac3:"AC-3",eac3:"E-AC-3",truehd:"TrueHD",dts:"DTS",flac:"FLAC",opus:"Opus",
+  mp3:"MP3",mp2:"MP2",vorbis:"Vorbis",alac:"ALAC",pcm_s16le:"PCM",pcm_s24le:"PCM"};
+const PI_PROFILE={main:"Main",main10:"Main 10","main 10":"Main 10",high:"High",high10:"High 10","high 10":"High 10",
+  baseline:"Baseline","constrained baseline":"Constrained Baseline"};
+const PI_RANGE={sdr:"SDR",hdr10:"HDR10",hdr10plus:"HDR10+",hlg:"HLG",dolby_vision:"Dolby Vision"};
+const PI_CONTAINER={matroska:"Matroska",mkv:"Matroska","matroska,webm":"Matroska",webm:"WebM",mp4:"MP4",
+  "mov,mp4,m4a,3gp,3g2,mj2":"MP4",mov:"QuickTime",mpegts:"MPEG-TS",ts:"MPEG-TS",avi:"AVI",fmp4:"fMP4"};
+const PI_PACKAGING={hls:"HLS",progressive:"Progressive",file:"File"};
+function piName(table,value){
+  if(typeof value!=="string"||!value) return null;
+  return table[value.toLowerCase()]||value.toUpperCase();
+}
+function piProfile(value){
+  if(typeof value!=="string"||!value) return null;
+  return PI_PROFILE[value.toLowerCase()]||value;
+}
+// Bitrate in the contract's unit: one decimal below 10 Mb/s, kb/s below 1.
+function piBitrate(bps){
+  if(!Number.isFinite(bps)||bps<=0) return null;
+  return bps>=1e6?`${(bps/1e6).toFixed(bps>=1e7?0:1)} Mb/s`:`${Math.round(bps/1000)} kb/s`;
+}
+function piChannels(n){
+  return !Number.isSafeInteger(n)||n<=0?null:n===8?"7.1":n===7?"6.1":n===6?"5.1":n===2?"2.0":n===1?"Mono":`${n} ch`;
+}
+// "24000/1001", or {numerator, denominator}, as "23.976 fps".
+function piFrameRate(rate){
+  let n=null,d=null;
+  if(typeof rate==="string"&&/^\d+\/\d+$/.test(rate)) [n,d]=rate.split("/").map(Number);
+  else if(rate&&typeof rate==="object") [n,d]=[rate.numerator,rate.denominator];
+  if(!Number.isSafeInteger(n)||!Number.isSafeInteger(d)||n<=0||d<=0) return null;
+  return `${(n/d).toFixed(3).replace(/0+$/,"").replace(/\.$/,"")} fps`;
+}
+function piResWord(resolution){
+  const height=Number(String(resolution||"").split("×")[1]);
+  if(!(height>0)) return null;
+  return height>=4320?"8K":height>=2160?"4K":`${height}p`;
+}
+// ---- the server's stream description ----
+function piLeaf(leaf,check){
+  if(!leaf||typeof leaf!=="object"||Array.isArray(leaf)) return null;
+  if(leaf.basis!=="planned"&&leaf.basis!=="sampled") return null;
+  return check(leaf.value)?{value:leaf.value,basis:leaf.basis}:null;
+}
+// docs/API.md §9.7, bound to what this page plays: a description for another
+// session, rendition or audio track is discarded whole, so a late answer from
+// the previous title is never drawn. An absent key stays absent.
+function playbackInfoSentStream(raw,binding){
+  if(!raw||typeof raw!=="object"||Array.isArray(raw)||!binding) return null;
+  const session=raw.session;
+  if(!session||session.kind!==binding.kind||typeof session.id!=="string"||session.id!==binding.id) return null;
+  if(binding.rendition!=null&&raw.rendition!=null&&raw.rendition!==binding.rendition) return null;
+  // Each column says Sent only when its own readings were sampled.
+  const leaves={stream:[],video:[],audio:[]};
+  let section="stream";
+  const take=(leaf,check)=>{const out=piLeaf(leaf,check);if(out)leaves[section].push(out);return out?out.value:null;};
+  const text=v=>typeof v==="string"&&v.length>0&&v.length<=64;
+  const positive=v=>Number.isSafeInteger(v)&&v>0;
+  const action=v=>v==="copy"||v==="encode";
+  const packaging=take(raw.packaging,v=>v==="file"||v==="progressive"||v==="hls");
+  if(!packaging) return null;
+  const container=take(raw.container,v=>v==="fmp4"||v==="mpegts");
+  let video=null,audio=null;
+  if(packaging!=="file"&&raw.video&&typeof raw.video==="object"){
+    section="video";
+    const v=raw.video,act=take(v.action,action);
+    if(act) video={action:act,codec:take(v.codec,text),profile:take(v.profile,text),
+      width:take(v.width,positive),height:take(v.height,positive),
+      range:take(v.dynamic_range,x=>Object.prototype.hasOwnProperty.call(PI_RANGE,x)),
+      dvProfile:take(v.dolby_vision_profile,x=>Number.isSafeInteger(x)&&x>0&&x<100),
+      bitrate:take(v.bitrate_bps,positive),
+      frameRate:take(v.frame_rate,x=>!!x&&positive(x.numerator)&&positive(x.denominator))};
+  }
+  if(packaging!=="file"&&raw.audio&&typeof raw.audio==="object"){
+    section="audio";
+    const a=raw.audio,act=take(a.action,action);
+    if(act){
+      const index=take(a.source_index,x=>Number.isSafeInteger(x)&&x>=0);
+      audio={action:act,index,codec:take(a.codec,text),channels:take(a.channels,positive),
+        bitrate:take(a.bitrate_bps,positive),language:take(a.language,text)};
+      // The description names the default soundtrack (API §9.7); a player
+      // that switched to another one drops `audio` and keeps the rest.
+      if(binding.audioIndex!=null&&index!=null&&index!==binding.audioIndex){ audio=null; leaves.audio=[]; }
+    }
+  }
+  const basis=list=>list.length&&list.every(leaf=>leaf.basis==="sampled")?"sampled":"planned";
+  return {packaging,container,video,audio,basis:basis(leaves.video.length?leaves.video:leaves.stream),
+    audioBasis:basis(leaves.audio)};
+}
+// ---- Source beside Sent (design §2.2, §2.3) ----
+// A copied track draws the source's value for whatever the copy carries no
+// value for, and its own where it carries one. Direct play is one column.
+// Without a description the Sent column is absent; a player value never
+// stands in for it.
+function playbackInfoComparison(kind,source,sent,language){
+  const src=source||{},video=sent&&sent.video,audio=sent&&sent.audio;
+  const single=kind==="D"||kind==="O"||(sent&&sent.packaging==="file");
+  const pair=!single&&!!sent;
+  const header=pair?(sent.basis==="sampled"?"Sent":"Planned"):null;
+  const provenance=pair?(sent.basis==="sampled"?"Sent: reported by the server for this session"
+    :"Planned: the server's plan; no sample yet"):null;
+  const vcopy=video&&video.action==="copy";
+  const sentVideo=!pair?{}:{
+    resolution:video&&video.width&&video.height?`${video.width}×${video.height}`:vcopy?src.resolution:null,
+    // A copy can still change its signalling (Dolby Vision to its HDR10 base,
+    // Profile 7 to 8.1): its planned range and profile are drawn, not the source's.
+    range:video&&video.range?(video.range==="dolby_vision"&&video.dvProfile?`Dolby Vision ${video.dvProfile}`:PI_RANGE[video.range]):vcopy?src.range:null,
+    codec:video&&video.codec?[piName(PI_VIDEO_CODEC,video.codec),piProfile(video.profile)].filter(Boolean).join(" "):vcopy?src.codec:null,
+    bitrate:video&&video.bitrate?piBitrate(video.bitrate):vcopy?src.bitrate:null,
+    frameRate:video&&video.frameRate?piFrameRate(video.frameRate):vcopy?src.frameRate:null,
+    container:[PI_PACKAGING[sent.packaging],sent.container?PI_CONTAINER[sent.container]:null].filter(Boolean).join(" · ")||null
+  };
+  const rows=(list)=>list.map(([id,label,from,to])=>({id,label,source:from??null,sent:pair?to??null:null,
+    changed:pair&&from!=null&&to!=null&&from!==to})).filter(row=>row.source!=null||row.sent!=null);
+  const picture={
+    columns:single?["File, sent unchanged"]:pair?["Source",header]:["Source"],provenance:single?null:provenance,
+    rows:rows([["resolution","Resolution",src.resolution,sentVideo.resolution],["range","Range",src.range,sentVideo.range],
+      ["codec","Codec",src.codec,sentVideo.codec],["bitrate","Bitrate",src.bitrate,sentVideo.bitrate],
+      ["frame_rate","Frame rate",src.frameRate,sentVideo.frameRate],["container","Container",src.container,sentVideo.container]])
+  };
+  // A copy is the track sent unchanged, unless it names another codec: the
+  // server copies a companion of the same program (the AC-3 an HDMV TrueHD
+  // stream interleaves), and that is what is sent.
+  const sa=src.audio||{};
+  const acopy=!!audio&&audio.action==="copy"&&(!audio.codec||piName(PI_AUDIO_CODEC,audio.codec)===sa.codec);
+  const apair=pair&&!!audio&&!acopy;
+  const audioRows=[["codec","Codec",sa.codec,apair&&audio.codec?piName(PI_AUDIO_CODEC,audio.codec):null],
+    ["channels","Channels",sa.channels,apair?piChannels(audio.channels):null],
+    ["bitrate","Bitrate",sa.bitrate,apair?piBitrate(audio.bitrate):null],
+    ["language","Language",sa.language,apair&&audio.language?(language?language(audio.language):audio.language):null]];
+  const aheader=apair?(sent.audioBasis==="sampled"?"Sent":"Planned"):null;
+  const sound={
+    columns:single||acopy?["Track, sent unchanged"]:apair?["Source",aheader]:["Source"],
+    provenance:apair?(aheader==="Sent"?"Sent: reported by the server for this session"
+      :"Planned: the server's plan; no sample yet"):null,
+    rows:audioRows.map(([id,label,from,to])=>({id,label,source:from??null,sent:apair?to??null:null,
+      changed:apair&&from!=null&&to!=null&&from!==to})).filter(row=>row.source!=null||row.sent!=null)
+  };
+  // The Overview's "what changed" lines.
+  const cell=(table,id,side)=>(table.rows.find(row=>row.id===id)||{})[side]??null;
+  let pictureChange=null;
+  const changedPicture=picture.rows.filter(row=>row.changed&&(row.id==="resolution"||row.id==="range"));
+  if(changedPicture.length){
+    const side=key=>[piResWord(cell(picture,"resolution",key)),cell(picture,"range",key)].filter(Boolean).join(" ");
+    pictureChange={from:side("source"),to:side("sent")};
+  }else if(picture.rows.some(row=>row.changed&&row.id==="codec")){
+    pictureChange={from:cell(picture,"codec","source"),to:cell(picture,"codec","sent")};
+  }else if(single||(pair&&vcopy&&!picture.rows.some(row=>row.changed&&row.id!=="container"))){
+    pictureChange={unchanged:true};
+  }
+  let audioChange=null;
+  if(sound.rows.some(row=>row.changed&&(row.id==="codec"||row.id==="channels"))){
+    const side=key=>[cell(sound,"codec",key),cell(sound,"channels",key)].filter(Boolean).join(" ");
+    audioChange={from:side("source"),to:side("sent")};
+  }
+  const sentAudio=single||acopy?[sa.codec,sa.channels].filter(Boolean).join(" ")||null
+    :apair?[cell(sound,"codec","sent"),cell(sound,"channels","sent")].filter(Boolean).join(" ")||null:null;
+  return {picture,audio:sound,pictureChange,audioChange,sentAudio,
+    sentLanguage:apair?cell(sound,"language","sent"):sa.language||null};
+}
+// ---- the pages ----
+function playbackInfoFieldOffered(field,kind){
+  return Array.isArray(field.applies_to)&&field.applies_to.includes(kind)
+    &&(!field.available_on||field.available_on.includes("web"));
+}
+// The groups inside the web's reading pages (design §2.2 to §2.5). The
+// contract gives each field its page; the group on that page and the row's
+// label there are this table's. A field the table does not name is drawn in
+// its page's last group, so no reading is dropped.
+const PI_TOPIC_GROUPS=Object.freeze({
+  picture:[
+    {title:"Player",rows:[["decode_resolution","Display size"],["dynamic_range","Rendered as"],["frame_rate","Measured rate"]]},
+    {title:"Dolby Vision",rows:[["dv_metadata"],["enhancement","Enhancement"],["display_target"],["dv_refit","F+ curves"]]},
+    {title:"HDR10+",rows:[["hdr10plus_metadata"]]},
+    {title:"Shape",shape:true,rows:[["source_pixel_aspect","Source pixel aspect"],["source_display_aspect","Source display aspect"],
+      ["stream_pixel_aspect","Sent pixel aspect"],["aspect_comparison","Shape"]]}
+  ],
+  audio:[
+    {title:"Player",rows:[["decode_audio","Selected track"],["device_audio","Output channels"]]},
+    {title:"Subtitles",rows:[["subtitles","Track"]]}
+  ],
+  health:[
+    {title:"Player",rows:[["client_loaded","Device buffer"],["stalls","Buffering interruptions"],["frames","Dropped frames"],["started_in","Started in"]]},
+    {title:"Network",rows:[["observed_rate","Download rate"],["stream_rate","Stream bitrate"]]},
+    {title:"Server",rows:[["status","State"],["server_ready","Ready on server"],["encoder","Encoder"],["encode_speed","Encode speed"]]}
+  ],
+  live:[
+    {title:"Live edge",rows:[["live_edge","Behind the live edge"]]},
+    {title:"Reception",rows:[["reception_strength","Strength"],["reception_quality","Quality"],["reception_symbol_quality","Symbol quality"]]}
+  ]
+});
+// Drawn by the comparison, not as rows of their own.
+const PI_COMPARED=Object.freeze(["source_video","source_resolution","source_bitrate","container","stream_frame",
+  "stream_format","frame_comparison","source_audio","delivered_audio"]);
+const PI_TAB_LABELS=Object.freeze({overview:"Overview",picture:"Picture",audio:"Audio",health:"Health",live:"Live",diagnostics:"Diagnostics"});
+function piValueText(value){
+  return value!=null&&typeof value==="object"?value.text:value;
+}
+// "label: text" sub-rows (Dolby Vision metadata, Mapped for) as their own rows.
+function piSubRows(id,value,note){
+  const text=piValueText(value);
+  if(typeof text!=="string"||!text.includes("\n")) return null;
+  return text.split("\n").map((line,index)=>{
+    const at=line.indexOf(": ");
+    const label=at>0?line.slice(0,at):STATS_ROWS[id].label;
+    return {id:`${id}.${index}`,label:label==="Display target"?"Mapped for":label,value:at>0?line.slice(at+2):line,note:index===0?note:null};
+  });
+}
+function playbackInfoModel(r){
+  const kind=r.kind,values=r.values||{},notes=r.notes||{},ages=r.ages||{};
+  const unsupported=r.unsupported||{},failed=r.failed||{};
+  const fields=PI_ALL_FIELDS.filter(field=>playbackInfoFieldOffered(field,kind));
+  const offered=new Set(fields.map(field=>field.id));
+  const has=id=>offered.has(id)&&!STATS_ROWS[id].folds_into&&values[id]!=null&&piValueText(values[id])!=="";
+  const row=(id,label)=>{
+    const value=values[id],text=piValueText(value);
+    const glyph=value&&typeof value==="object"?value:null;
+    return {id,label:label||STATS_ROWS[id].label,value:text,glyph:glyph?glyph.glyph:null,role:glyph?glyph.role:"",
+      note:notes[id]||null,age:ages[id]||null};
+  };
+  const comparison=playbackInfoComparison(kind,r.source,r.sent,r.language);
+  const pages=[];
+  const placed=new Set(PI_COMPARED);
+  for(const page of PLAYBACK_INFO_PAGES){
+    if(page.id==="overview"||page.id==="diagnostics") continue;
+    const groups=[];
+    if((page.id==="picture"||page.id==="audio")){
+      const table=page.id==="picture"?comparison.picture:comparison.audio;
+      const drawn=page.id==="picture"?["source_resolution","source_video","source_bitrate","container"]
+        :["source_audio","delivered_audio"];
+      if(table.rows.length&&drawn.some(id=>offered.has(id))) groups.push({key:"comparison",title:null,comparison:table,rows:[]});
+    }
+    for(const spec of PI_TOPIC_GROUPS[page.id]||[]){
+      const rows=[];
+      for(const [id,label] of spec.rows){
+        placed.add(id);
+        if(!has(id)||STATS_ROWS[id].home!==page.id) continue;
+        rows.push(...(piSubRows(id,values[id],notes[id])||[row(id,label)]));
+      }
+      // Shape is drawn only when the pixels are not square (§2.2).
+      if(spec.shape&&!rows.some(item=>/^stream_pixel_aspect|^source_pixel_aspect/.test(item.id)&&item.value!=="1:1")) continue;
+      if(rows.length) groups.push({key:spec.title,title:spec.title,rows});
+    }
+    const stray=fields.filter(field=>field.home===page.id&&!placed.has(field.id)&&has(field.id)).map(field=>row(field.id));
+    if(stray.length){
+      const last=groups.filter(group=>!group.comparison).pop();
+      if(last) last.rows.push(...stray); else groups.push({key:"more",title:null,rows:stray});
+    }
+    if(page.id==="health"&&groups.length&&kind==="D")
+      groups.push({key:"note",title:null,rows:[],note:"The file is sent as stored. No server conversion is running, so there is no Server group."});
+    if(groups.length) pages.push({id:page.id,label:page.label,groups});
+  }
+  // Data availability: each reading this session should have and does not.
+  const availability=[];
+  const listed=new Set();
+  for(const page of Object.keys(PI_TOPIC_GROUPS)) for(const spec of PI_TOPIC_GROUPS[page]){
+    const ids=spec.rows.map(([id])=>id).filter(id=>offered.has(id));
+    const reasons=ids.map(id=>has(id)?null:unsupported[id]||null);
+    if(ids.length>1&&reasons.every(reason=>reason&&reason===reasons[0])){
+      availability.push({label:spec.title,reason:reasons[0]}); ids.forEach(id=>listed.add(id));
+    }
+  }
+  for(const field of fields){
+    if(listed.has(field.id)||field.folds_into) continue;
+    if(failed[field.id]) availability.push({label:field.label,reason:failed[field.id]});
+    else if(!has(field.id)&&unsupported[field.id]) availability.push({label:field.label,reason:unsupported[field.id]});
+  }
+  for(const notice of r.notices||[]) availability.push(notice);
+  // Diagnostics: the contract's groups, then Data availability.
+  const diagnosticGroups=[];
+  const diagnostics=PLAYBACK_INFO_PAGES.find(page=>page.id==="diagnostics");
+  for(const title of diagnostics.groups){
+    if(title==="Data availability"){
+      if(availability.length) diagnosticGroups.push({key:title,title,compact:true,
+        rows:availability.map((item,index)=>({id:`availability.${index}`,label:item.label,value:item.reason}))});
+      continue;
+    }
+    const rows=fields.filter(field=>field.home==="diagnostics"&&field.group===title&&has(field.id)).map(field=>row(field.id));
+    if(rows.length) diagnosticGroups.push({key:title,title,compact:true,rows});
+  }
+  pages.push({id:"diagnostics",label:diagnostics.label,groups:diagnosticGroups});
+  const pageIds=pages.map(page=>page.id);
+  // Overview: the topic rows (§2.1). Each opens its page; nothing links to an
+  // empty page. Player picture stays through startup and reads Not reported.
+  const topics=[];
+  const join=list=>list.filter(Boolean).join(" · ");
+  const line=(id,suffix)=>has(id)?`${piValueText(values[id])}${suffix||""}`:null;
+  const pictureLine=join([line("decode_resolution"),has("decode_resolution")?line("dynamic_range"):null]);
+  if(pictureLine||r.state==="starting"){
+    const change=comparison.pictureChange;
+    topics.push({id:"picture",title:"Player picture",page:pageIds.includes("picture")?"picture":null,
+      line:pictureLine||"Not reported",change:pictureLine?change:null});
+  }else if(pageIds.includes("picture")){
+    topics.push({id:"picture",title:"Player picture",page:"picture",line:null,change:comparison.pictureChange});
+  }
+  if(pageIds.includes("audio")){
+    const language=comparison.sentLanguage;
+    // The readings' delivered audio carries the fallbacks a description
+    // lacks (the start response, the loaded rendition); never the source.
+    const audioLine=join([language,has("delivered_audio")?piValueText(values.delivered_audio):comparison.sentAudio]);
+    topics.push({id:"audio",title:"Audio",page:"audio",line:audioLine||null,change:comparison.audioChange});
+  }
+  if(has("subtitles")) topics.push({id:"subtitles",title:"Subtitles",page:pageIds.includes("audio")?"audio":null,
+    group:"Subtitles",line:piValueText(values.subtitles)});
+  if(pageIds.includes("health")){
+    const stalls=has("stalls")?Number.parseInt(piValueText(values.stalls),10):null;
+    topics.push({id:"health",title:"Playback health",page:"health",warn:r.state==="buffering",
+      line:join([line("client_loaded"," buffered"),stalls==null||!Number.isFinite(stalls)?null:`${stalls} ${stalls===1?"interruption":"interruptions"}`])||null});
+  }
+  if(pageIds.includes("live")) topics.push({id:"live",title:"Live edge and reception",page:"live",
+    line:join([line("live_edge"," behind live edge"),line("reception_quality"," quality")])||null});
+  topics.push({id:"diagnostics",title:"Diagnostics",page:"diagnostics",line:null,plain:true});
+  // The pinned strip draws only the fields whose summary includes it.
+  const strip=[];
+  const inStrip=id=>has(id)&&(STATS_ROWS[id].summary||[]).includes("strip");
+  const method=playbackInfoMethod(r.methodKind||kind);
+  if(method&&offered.has("method")) strip.push({id:"method",strong:method.word,glyph:method.glyph,role:method.role});
+  if(inStrip("decode_resolution")) strip.push({id:"picture",text:line("decode_resolution"),range:inStrip("dynamic_range")?line("dynamic_range"):null});
+  if(inStrip("client_loaded")) strip.push({id:"buffer",label:"Buffer",strong:piValueText(values.client_loaded)});
+  if(inStrip("delivered_audio")) strip.push({id:"audio",text:piValueText(values.delivered_audio),optional:true});
+  if(inStrip("observed_rate")) strip.push({id:"rate",text:piValueText(values.observed_rate),optional:true});
+  return {kind,title:r.title||"",state:playbackInfoState(r.state,r.startingSeconds),method,reason:r.reason||null,
+    pages:[{id:"overview",label:"Overview",groups:[]}].concat(pages),topics,availability,strip,
+    tabs:["overview"].concat(pageIds)};
+}
+// Every reading as text, for Copy report: each page in order, the ones whose
+// home is another page included.
+function playbackInfoReport(model){
+  const lines=[`Playback info — ${model.title}`,`State: ${model.state.word}`];
+  if(model.method) lines.push(`Method: ${model.method.word}${model.reason?` — ${model.reason}`:""}`);
+  for(const page of model.pages){
+    if(page.id==="overview") continue;
+    lines.push("",page.label.toUpperCase());
+    for(const group of page.groups){
+      if(group.title) lines.push(`${group.title}:`);
+      if(group.comparison){
+        const c=group.comparison;
+        for(const item of c.rows) lines.push(`  ${item.label}: ${c.columns.length===2
+          ?`${item.source??"—"} → ${item.sent??"—"}${item.changed?" (changed)":""}`:item.source}`);
+        if(c.provenance) lines.push(`  ${c.provenance}`);
+      }
+      for(const item of group.rows) lines.push(`  ${item.label}: ${item.value}${item.age?` · ${item.age}`:""}${item.note?` (${item.note})`:""}`);
+      if(group.note) lines.push(`  ${group.note}`);
+    }
+  }
+  return lines.join("\n");
+}
+// ---- Playback info: drawing the model -------------------------------------
+// Flat sections and hairline rules, three type levels and two weights, the
+// 4-pt spacing scale, colours by role from the theme's variables (§3.1).
+function piSpoken(text){
+  return String(text??"").replace(/(\d)×(\d)/g,"$1 by $2").replace(/ · /g,", ");
+}
+function piRowHtml(row,compact){
+  const value=`${row.glyph?piGlyph(row.glyph,row.role):""}${esc(row.value)}${row.age?`<span class="pi-age"> · ${esc(row.age)}</span>`:""}`;
+  return `<div class="${compact?"pi-dr":"pi-kv"}" data-pi-key="row:${esc(row.id)}"><span class="pi-k">${esc(row.label)}</span>`+
+    `<span class="pi-v">${value}${row.note?`<small>${esc(row.note)}</small>`:""}</span></div>`;
+}
+function piComparisonHtml(table){
+  const two=table.columns.length===2;
+  const head=`<thead><tr><th scope="col"><span class="pi-sr">Reading</span></th>${table.columns.map(name=>`<th scope="col">${esc(name)}</th>`).join("")}</tr></thead>`;
+  const body=table.rows.map(row=>`<tr data-pi-key="cmp:${row.id}"><th scope="row">${esc(row.label)}</th><td>${esc(row.source??"")}</td>`+
+    (two?`<td class="${row.changed?"pi-chg":"pi-same"}">${row.sent==null?"":`${row.changed?'<span aria-hidden="true">→ </span>':""}${esc(row.sent)}${row.changed?'<span class="pi-sr">, changed</span>':""}`}</td>`:"")+
+    `</tr>`).join("");
+  return `<table class="pi-cmp${two?"":" pi-one"}">${head}<tbody>${body}</tbody></table>`+
+    (table.provenance?`<p class="pi-note">${esc(table.provenance)}</p>`:"");
+}
+function piGroupsHtml(groups){
+  return groups.map(group=>`<section class="pi-grp" data-pi-key="grp:${esc(group.key)}" data-pi-group="${esc(group.key)}"${group.title?` aria-label="${esc(group.title)}"`:""}>`+
+    (group.title?`<h3 class="pi-eyebrow">${esc(group.title)}</h3>`:"")+
+    (group.comparison?piComparisonHtml(group.comparison):"")+
+    group.rows.map(row=>piRowHtml(row,group.compact)).join("")+
+    (group.note?`<p class="pi-note">${esc(group.note)}</p>`:"")+`</section>`).join("");
+}
+function piTopicHtml(topic){
+  const change=topic.change&&topic.change.unchanged?"Original quality"
+    :topic.change?`${topic.change.from} → ${topic.change.to}`:null;
+  const spoken=[topic.title,topic.line?piSpoken(topic.line):null,
+    topic.change&&topic.change.unchanged?"original quality":topic.change?`changed from ${piSpoken(topic.change.from)}`:null]
+    .filter(Boolean).join(", ");
+  const inner=`<span class="pi-tt"><b>${esc(topic.title)}</b>`+
+    (topic.line?`<span class="${topic.warn?"pi-line pi-warn":"pi-line"}">${topic.warn?piGlyph("warn","warn"):""}${esc(topic.line)}</span>`:"")+
+    (change?`<span class="pi-was">${esc(change)}</span>`:"")+`</span>`;
+  const key=`topic:${topic.id}`;
+  return topic.page
+    ?`<button type="button" class="pi-trow${topic.plain?" pi-plain":""}" data-pi-key="${key}" data-pi-open="${topic.page}"${topic.group?` data-pi-group-target="${esc(topic.group)}"`:""} aria-label="${esc(spoken)}">${inner}${piGlyph("chev","chev")}</button>`
+    :`<div class="pi-trow pi-static" data-pi-key="${key}">${inner}</div>`;
+}
+function piStateHtml(model,withTitle){
+  return `<div class="pi-state${model.state.role?` pi-${model.state.role}`:""}" data-pi-key="state">${piGlyph(model.state.glyph,model.state.role)}<span>${esc(model.state.word)}</span>`+
+    (withTitle&&model.title?`<span class="pi-state-title">· ${esc(model.title)}</span>`:"")+`</div>`;
+}
+function piOverviewHtml(model,form){
+  const m=model.method;
+  return `<div class="pi-verdict-wrap" data-pi-key="verdict">${form==="dock"?"":piStateHtml(model,true)}`+
+    (m?`<h2 class="pi-verdict">${piGlyph(m.glyph,m.role)}<span>${esc(m.word)}</span></h2>`:"")+
+    (model.reason?`<p class="pi-reason">${esc(model.reason)}</p>`:"")+`</div>`+
+    `<div class="pi-topics" data-pi-key="topics">${model.topics.map(piTopicHtml).join("")}</div>`;
+}
+function piIconButton(action,glyph,label,extra){
+  return `<button type="button" class="pi-ibtn" data-pi-action="${action}" data-pi-key="act:${action}" aria-label="${esc(label)}" title="${esc(label)}"${extra||""}>${piGlyph(glyph)}</button>`;
+}
+// The panel for one page in one form: `dock` (tab row) or `side`/`bottom`
+// (a sheet: Overview rows open a topic, the chevron returns to Overview).
+function playbackInfoPanelHtml(model,page,form,options={}){
+  const current=model.pages.find(item=>item.id===page)||model.pages[0];
+  const pin=options.pin===false?"":piIconButton("pin","pin","Keep a stats strip on screen");
+  const close=piIconButton("close","close","Close playback info");
+  let head;
+  if(form==="dock"){
+    head=`<div class="pi-hd" data-pi-key="hd"><div class="pi-hd-text"><div class="pi-eyebrow">Playback info</div>`+
+      `<div class="pi-name">${esc(model.title)}</div>${piStateHtml(model,false)}</div><div class="pi-acts">${pin}${close}</div></div>`+
+      `<div class="pi-tabs" role="tablist" aria-label="Playback info pages" data-pi-key="tabs">${model.tabs.map(id=>
+        `<button type="button" role="tab" class="pi-tab" id="${options.idPrefix||"pi"}-tab-${id}" data-pi-key="tab:${id}" data-pi-tab="${id}" aria-selected="${id===current.id}" aria-controls="${options.idPrefix||"pi"}-body" tabindex="${id===current.id?0:-1}">${esc(PI_TAB_LABELS[id]||id)}</button>`).join("")}</div>`;
+  }else if(current.id==="overview"){
+    head=`<div class="pi-hd pi-hd-sheet" data-pi-key="hd"><h2 class="pi-sheet-title">Playback info</h2><div class="pi-acts">${pin}${close}</div></div>`;
+  }else{
+    head=`<div class="pi-hd pi-hd-sheet" data-pi-key="hd:${current.id}"><div class="pi-sheet-title">${piIconButton("back","back","Overview")}<h2>${esc(current.label)}</h2></div><div class="pi-acts">${close}</div></div>`;
+  }
+  let body;
+  if(current.id==="overview") body=piOverviewHtml(model,form);
+  else{
+    body=piGroupsHtml(current.groups);
+    if(current.id==="diagnostics"&&options.copy!==false)
+      body=`<div class="pi-copy-row" data-pi-key="copy"><button type="button" class="pi-tbtn" data-pi-action="copy" data-pi-key="act:copy">${piGlyph("copy")}<span>${esc(options.copyLabel||"Copy report")}</span></button></div>`+body;
+  }
+  return `${head}<div class="pi-body" id="${options.idPrefix||"pi"}-body" data-pi-key="body:${current.id}"${form==="dock"?` role="tabpanel" aria-labelledby="${options.idPrefix||"pi"}-tab-${current.id}"`:""} tabindex="-1">${body}</div>`;
+}
+function playbackInfoStripHtml(model){
+  const parts=model.strip.map(item=>`<span class="pi-strip-item${item.optional?" pi-optional":""}" data-pi-key="strip:${item.id}">`+
+    (item.glyph?piGlyph(item.glyph,item.role):"")+(item.label?`<span class="pi-strip-label">${esc(item.label)}</span> `:"")+
+    (item.strong?`<b>${esc(item.strong)}</b>`:"")+(item.text?esc(item.text):"")+
+    (item.range?`<span class="pi-strip-range">· ${esc(item.range)}</span>`:"")+`</span>`).join("");
+  return `<div class="pi-strip-items">${parts}</div>`+
+    `<button type="button" class="pi-sbtn" data-pi-action="expand" data-pi-key="act:expand" aria-label="Open playback info" title="Open playback info">${piGlyph("expand")}</button>`+
+    `<button type="button" class="pi-sbtn" data-pi-action="unpin" data-pi-key="act:unpin" aria-label="Hide stats strip" title="Hide stats strip">${piGlyph("close")}</button>`;
+}
+// Patch the live tree towards new markup, keeping every node that stays: a
+// value that changes while its row has focus updates in place and focus stays.
+function piMorphChildren(target,next){
+  const have=Array.from(target.childNodes),want=Array.from(next.childNodes);
+  want.forEach((node,index)=>{
+    const old=have[index];
+    if(!old){ target.appendChild(node); return; }
+    const same=old.nodeType===node.nodeType&&old.nodeName===node.nodeName&&
+      (old.nodeType!==1||old.getAttribute("data-pi-key")===node.getAttribute("data-pi-key"));
+    if(!same){ target.replaceChild(node,old); return; }
+    if(old.nodeType!==1){ if(old.nodeValue!==node.nodeValue) old.nodeValue=node.nodeValue; return; }
+    for(const attr of Array.from(old.attributes)) if(!node.hasAttribute(attr.name)) old.removeAttribute(attr.name);
+    for(const attr of Array.from(node.attributes)) if(old.getAttribute(attr.name)!==attr.value) old.setAttribute(attr.name,attr.value);
+    piMorphChildren(old,node);
+  });
+  for(let index=have.length-1;index>=want.length;index--) target.removeChild(have[index]);
+}
+function piFocusables(root){
+  return Array.from(root.querySelectorAll("button:not([disabled]),[tabindex='0']")).filter(node=>!node.closest("[hidden]"));
+}
+// Tab walks only the tab stops: the tab row is one stop (roving tabindex), so
+// the cycle is close, pin, the selected tab, then the page's own controls.
+function piTabbables(root){
+  return piFocusables(root).filter(node=>node.tabIndex>=0);
+}
+// Tab and Shift+Tab cycle inside an open panel and never walk out of it.
+// A sheet covers the player's controls and is modal, so Tab cycles inside it;
+// the docked panel sits beside the picture and Tab walks out of it.
+function piCycleTab(root,event){
+  if(root.getAttribute("aria-modal")!=="true") return;
+  const items=piTabbables(root);
+  if(!items.length) return;
+  const at=items.indexOf(document.activeElement),step=event.shiftKey?-1:1;
+  event.preventDefault();
+  items[at<0?(step>0?0:items.length-1):(at+step+items.length)%items.length].focus();
+}
+function playbackInfoMorph(root,html){
+  const active=document.activeElement;
+  const inside=!!active&&root.contains(active);
+  const before=inside?piFocusables(root):[];
+  const at=inside?before.indexOf(active):-1,key=inside&&active.getAttribute?active.getAttribute("data-pi-key"):null;
+  const next=document.createElement(root.tagName);
+  next.innerHTML=html;
+  piMorphChildren(root,next);
+  // A focused row that disappears hands focus to the nearest remaining one.
+  if(inside&&!active.isConnected){
+    const after=piFocusables(root);
+    const same=key?after.find(node=>node.getAttribute("data-pi-key")===key):null;
+    const target=same||after[Math.min(Math.max(at,0),after.length-1)];
+    if(target) target.focus({preventScroll:true});
+  }
+}
+// ---- Playback info: the controller ----------------------------------------
+// One per surface. The stored setting (design §3 "Stored setting") keeps the
+// four values of PLAYER-INPUT-CONTRACT.md §7: Compact pins the strip, Overview
+// opens Overview, Details the last topic visited, Diagnostics Diagnostics.
+const PI_MODES=Object.freeze(["mini","standard","details","debug"]);
+const PI_TOPICS=Object.freeze(["picture","audio","health","live"]);
+const PI_DOCK_WIDTH=456,PI_DOCK_MIN_PLAYER=900;
+function playbackInfoStoredMode(){
+  try{ const value=localStorage.getItem("plurx_stats_mode"); return PI_MODES.includes(value)?value:"standard"; }
+  catch(e){ return "standard"; }
+}
+function playbackInfoStoredTopic(){
+  try{ const value=localStorage.getItem("plurx_stats_topic"); return PI_TOPICS.includes(value)?value:null; }
+  catch(e){ return null; }
+}
+function playbackInfoOpeningPage(mode,topic,tabs){
+  if(mode==="debug") return "diagnostics";
+  if(mode==="details"&&topic&&tabs.includes(topic)) return topic;
+  return "overview";
+}
+function playbackInfoModeFor(page){
+  return page==="overview"?"standard":page==="diagnostics"?"debug":"details";
+}
+function playbackInfoRemember(mode,topic){
+  try{
+    if(mode) localStorage.setItem("plurx_stats_mode",mode);
+    if(topic) localStorage.setItem("plurx_stats_topic",topic);
+  }catch(e){}
+}
+// The dock rule is a measurement of the player, not of the viewport: at least
+// 900 px of player must remain beside the 456 px panel (design §3).
+function playbackInfoForm(containerWidth,boxWidth,boxHeight){
+  if(containerWidth-PI_DOCK_WIDTH>=PI_DOCK_MIN_PLAYER) return "dock";
+  return boxWidth>boxHeight?"side":"bottom";
+}
+function createPlaybackInfoView(options){
+  const view={open:false,pinned:false,page:"overview",form:"dock",model:null,timer:null,copied:false,
+    copyTimer:null,returnFocus:null,...options};
+  return view;
+}
+function playbackInfoRefresh(view){
+  const readings=view.readings();
+  if(!readings){
+    if(view.open||view.pinned) playbackInfoClose(view,{restore:view.open,unpin:true});
+    const strip=view.strip&&view.strip(); if(strip) strip.hidden=true;
+    return;
+  }
+  const model=playbackInfoModel(readings);
+  view.model=model;
+  if(view.open){
+    if(!model.tabs.includes(view.page)) view.page="overview";
+    const panel=view.panel();
+    if(panel){
+      playbackInfoLayout(view);
+      playbackInfoMorph(panel,playbackInfoPanelHtml(model,view.page,view.form,
+        {idPrefix:view.idPrefix,pin:view.strip!=null,
+          copyLabel:view.copied==="failed"?"Couldn't copy: the browser refused":view.copied?"Copied":"Copy report"}));
+    }
+  }
+  const strip=view.strip&&view.strip();
+  if(strip){
+    strip.hidden=!view.pinned||view.open;
+    if(view.pinned&&!view.open) playbackInfoMorph(strip,playbackInfoStripHtml(model));
+  }
+}
+function playbackInfoLayout(view){
+  const panel=view.panel(),container=view.container();
+  if(!panel) return;
+  // The sheets sit inside the same box, so its shape picks side or bottom.
+  const rect=container?container.getBoundingClientRect():null;
+  const width=rect?rect.width:window.innerWidth,height=rect?rect.height:window.innerHeight;
+  const form=view.dockable&&!view.dockable()?(window.innerWidth>window.innerHeight?"side":"bottom"):playbackInfoForm(width,width,height);
+  if(form!==view.form||!panel.classList.contains(`pi-${form}`)){
+    view.form=form;
+    panel.classList.remove("pi-dock","pi-side","pi-bottom");
+    panel.classList.add(`pi-${form}`);
+  }
+  panel.setAttribute("aria-modal",form==="dock"?"false":"true");
+  // Docking refits the picture's box and nothing else: the player element,
+  // its measured size and the stream stay as they are.
+  if(container) container.classList.toggle("pi-docked",view.open&&form==="dock");
+}
+// Geometry moved (a scroll, a resize): refit the form and rebuild only when
+// the form itself changed, since the tab row belongs to the docked form.
+function playbackInfoReposition(view){
+  if(!view.open) return;
+  const before=view.form;
+  playbackInfoLayout(view);
+  if(view.form!==before) playbackInfoRefresh(view);
+}
+function playbackInfoTick(view){
+  clearInterval(view.timer); view.timer=null;
+  if(view.open||view.pinned) view.timer=setInterval(()=>playbackInfoRefresh(view),1000);
+}
+function playbackInfoOpen(view,page){
+  const panel=view.panel(); if(!panel) return;
+  view.returnFocus=view.opener();
+  view.open=true;
+  const readings=view.readings();
+  view.model=readings?playbackInfoModel(readings):null;
+  const tabs=view.model?view.model.tabs:["overview"];
+  view.page=page&&tabs.includes(page)?page:view.persist
+    ?playbackInfoOpeningPage(playbackInfoStoredMode(),playbackInfoStoredTopic(),tabs):"overview";
+  panel.classList.add("on");
+  panel.setAttribute("aria-hidden","false");
+  view.onOpenChange&&view.onOpenChange(true);
+  playbackInfoRefresh(view);
+  playbackInfoTick(view);
+  playbackInfoFocusPage(view,true);
+}
+function playbackInfoClose(view,{restore=true,unpin=false}={}){
+  const panel=view.panel();
+  const wasOpen=view.open;
+  view.open=false;
+  if(unpin) view.pinned=false;
+  if(panel){ panel.classList.remove("on"); panel.setAttribute("aria-hidden","true"); }
+  const container=view.container(); if(container) container.classList.remove("pi-docked");
+  if(wasOpen) view.onOpenChange&&view.onOpenChange(false);
+  playbackInfoRefresh(view);
+  playbackInfoTick(view);
+  // Back, Escape and Close return focus to the Info control (design §3).
+  if(wasOpen&&restore){
+    const target=view.opener()||view.returnFocus;
+    if(target&&target.isConnected&&target.focus) target.focus({preventScroll:true});
+  }
+  view.returnFocus=null;
+}
+function playbackInfoGo(view,page,group){
+  if(!view.model||!view.model.tabs.includes(page)) return;
+  view.page=page;
+  // While the strip is pinned the stored mode stays "mini": browsing the
+  // panel remembers the topic, not a mode the pin contradicts.
+  if(view.persist) playbackInfoRemember(view.pinned?null:playbackInfoModeFor(page),PI_TOPICS.includes(page)?page:null);
+  playbackInfoRefresh(view);
+  const panel=view.panel(),body=panel&&panel.querySelector(".pi-body");
+  if(body) body.scrollTop=0;
+  if(group&&body){
+    const section=body.querySelector(`[data-pi-group="${CSS.escape(group)}"]`);
+    if(section) section.scrollIntoView({block:"start"});
+  }
+  playbackInfoFocusPage(view,false);
+}
+// Focus lands on the selected tab when docked, on the first control of the
+// page in a sheet; a topic left by its chevron hands focus back to its row.
+function playbackInfoFocusPage(view,opening,fromTopic){
+  const panel=view.panel(); if(!panel) return;
+  let target=null;
+  if(view.form==="dock") target=panel.querySelector(`[data-pi-tab="${view.page}"]`);
+  else if(fromTopic) target=panel.querySelector(`[data-pi-open="${fromTopic}"]`);
+  else target=panel.querySelector(view.page==="overview"?".pi-trow[data-pi-open]":"[data-pi-action='back']");
+  if(!target&&opening) target=panel.querySelector("[data-pi-action='close']");
+  if(target) target.focus({preventScroll:true});
+}
+function playbackInfoPin(view){
+  view.pinned=true;
+  if(view.persist) playbackInfoRemember("mini");
+  playbackInfoClose(view,{restore:true});
+  playbackInfoRefresh(view);
+  playbackInfoTick(view);
+}
+function playbackInfoUnpin(view){
+  view.pinned=false;
+  if(view.persist) playbackInfoRemember("standard");
+  playbackInfoRefresh(view);
+  playbackInfoTick(view);
+  const opener=view.opener(); if(opener&&opener.focus) opener.focus({preventScroll:true});
+}
+function playbackInfoExpand(view){
+  view.pinned=false;
+  playbackInfoOpen(view,"overview");
+  if(view.persist) playbackInfoRemember("standard");
+}
+async function playbackInfoCopy(view){
+  if(!view.model) return;
+  // The clipboard exists only on a secure origin; a refusal is said, not hidden.
+  try{
+    if(!navigator.clipboard||typeof navigator.clipboard.writeText!=="function") throw new Error("no clipboard");
+    await navigator.clipboard.writeText(playbackInfoReport(view.model)); view.copied=true;
+  }
+  catch(e){ view.copied="failed"; }
+  playbackInfoRefresh(view);
+  clearTimeout(view.copyTimer);
+  view.copyTimer=setTimeout(()=>{ view.copied=false; playbackInfoRefresh(view); },view.copied==="failed"?4000:2000);
+}
+// One delegated listener per element: tabs, topic rows and header actions.
+function playbackInfoWire(view,panel,strip){
+  panel.addEventListener("click",event=>{
+    const target=event.target instanceof Element?event.target.closest("[data-pi-tab],[data-pi-open],[data-pi-action]"):null;
+    if(!target||!panel.contains(target)) return;
+    event.stopPropagation();
+    if(target.dataset.piTab) playbackInfoGo(view,target.dataset.piTab);
+    else if(target.dataset.piOpen) playbackInfoGo(view,target.dataset.piOpen,target.dataset.piGroupTarget||null);
+    else switch(target.dataset.piAction){
+      case "close": playbackInfoClose(view); break;
+      case "pin": playbackInfoPin(view); break;
+      case "back": { const from=view.page; playbackInfoGo(view,"overview"); playbackInfoFocusPage(view,false,from); break; }
+      case "copy": void playbackInfoCopy(view); break;
+    }
+  });
+  if(strip) strip.addEventListener("click",event=>{
+    const target=event.target instanceof Element?event.target.closest("[data-pi-action]"):null;
+    if(!target) return;
+    event.stopPropagation();
+    if(target.dataset.piAction==="expand") playbackInfoExpand(view);
+    else if(target.dataset.piAction==="unpin") playbackInfoUnpin(view);
+  });
 }
 // Status already passes the owner's publication fence. Bind it again to the
 // attached client session so a prepared or retired sample cannot fill this UI.
@@ -91,8 +790,6 @@ function statsStreamFormat(p){
   const dynamicRange=["sdr","hdr10","hdr10plus","hlg","dolby_vision"].includes(f.dynamic_range)?f.dynamic_range:null;
   return {action,width,height,codec,encoder:text(f.encoder),pipeline_label:text(f.pipeline_label),
     dynamic_range:dynamicRange,provenance,
-    frame:width&&height?`${width}×${height}`:height?`Height ${height}`:"Unavailable",
-    frame_note:width||height?provenance:"No verified encoded output dimensions",
     sar:dimensions?sar:null};
 }
 function statsToneMapPeak(health){
@@ -103,186 +800,9 @@ function statsToneMapPeak(health){
   const provenance=source==="cll"?"source MaxCLL":source==="mdcv"?"source mastering metadata":source==="default"?"policy default":null;
   return provenance?`Tone-map peak ${nits.toLocaleString("en-US")} nits · ${provenance}`:null;
 }
-function patchPlaybackInfoRows(body,mode,rows,healthWord,healthStatus){
-  const schema=`${mode}:`+rows.map(row=>`${row.id}:${row.placement}`).join("|");
-  if(body.dataset.statsSchema!==schema){
-    const open=new Set([...body.querySelectorAll("details[open]")].map(node=>node.dataset.statsGroup));
-    const sameMode=(body.dataset.statsSchema||"").startsWith(`${mode}:`);
-    body.innerHTML=playbackInfoMarkup(mode,rows,healthWord,healthStatus);
-    if(sameMode) body.querySelectorAll("details").forEach(node=>node.open=open.has(node.dataset.statsGroup));
-    body.dataset.statsSchema=schema;
-  }
-  for(const row of rows){
-    const main=body.querySelector(`[data-stats-id="${row.id}"]`);
-    if(main){
-      const value=main.querySelector(":scope > .v"); if(value&&value.textContent!==row.value) value.textContent=row.value;
-      main.classList.toggle("stat-good",row.tone==="good");
-      main.classList.toggle("stat-warn",row.tone==="warn");
-      main.classList.toggle("stat-bad",row.tone==="bad");
-      main.classList.toggle("stat-muted",row.tone==="muted");
-    }
-    const noteRow=body.querySelector(`[data-stats-note="${row.id}"]`),note=noteRow&&noteRow.querySelector(".v");
-    if(note&&note.textContent!==(row.note||"")) note.textContent=row.note||"";
-    if(noteRow) noteRow.hidden=row.note==null;
-  }
-  const notes=body.querySelector(".snotes");
-  if(notes) notes.hidden=!rows.some(row=>row.placement==="notes"||row.note!=null);
-  const pill=body.querySelector("[data-stats-health]");
-  if(pill){ pill.title=healthStatus; const value=pill.querySelector(".v"); if(value) value.textContent=healthWord; }
-}
-let STATS_TIMER=null;
-let STATS_MODE="standard";
-try{
-  const saved=localStorage.getItem("plurx_stats_mode");
-  if(["mini","standard","details","debug"].includes(saved)) STATS_MODE=saved;
-}catch(e){}
-function applyStatsMode(){
-  const ov=document.getElementById("statsov"); if(!ov) return;
-  ov.dataset.mode=STATS_MODE;
-  const title=document.getElementById("statstitle"); if(title) title.textContent="Playback info";
-  ov.querySelectorAll("[data-stats-mode]").forEach(button=>{
-    const selected=button.dataset.statsMode===STATS_MODE;
-    button.classList.toggle("on",selected);
-    button.setAttribute("aria-checked",selected?"true":"false");
-  });
-}
-function setStatsMode(mode){
-  if(!["mini","standard","details","debug"].includes(mode)) return;
-  STATS_MODE=mode;
-  try{ localStorage.setItem("plurx_stats_mode",mode); }catch(e){}
-  applyStatsMode();
-  updateStats();
-  positionStats();
-}
-function toggleStats(){
-  const ov=document.getElementById("statsov"); if(!ov) return;
-  const on=!ov.classList.contains("on");
-  ov.classList.toggle("on",on);
-  // On a phone these two panels each need most of the screen, so they take
-  // turns rather than stacking (which left neither one dismissible). A mouse
-  // gets both — see toggleMenu.
-  const m=document.getElementById("pmenu");
-  if(on && coarsePointer() && m&&m.classList.contains("on")) closeMenu(false);
-  const pl=document.getElementById("player"); if(pl) pl.classList.toggle("statson",on);
-  const sb=document.getElementById("statsbtn");
-  if(sb){ sb.classList.toggle("on",on); sb.setAttribute("aria-expanded",on?"true":"false"); }
-  clearInterval(STATS_TIMER); STATS_TIMER=null;
-  if(on){
-    if(PLAYER) PLAYER._statsOpener=sb;
-    applyStatsMode(); updateStats(); positionStats(); STATS_TIMER=setInterval(updateStats,1000);
-    const selected=ov.querySelector('[data-stats-mode][aria-checked="true"]')||ov.querySelector("[data-stats-mode]");
-    if(selected) selected.focus({preventScroll:true});
-  }
-  else {
-    ov.style.top=""; ov.style.maxHeight="";
-    const opener=(PLAYER&&PLAYER._statsOpener)||sb; if(opener&&opener.focus) opener.focus({preventScroll:true});
-    if(PLAYER) PLAYER._statsOpener=null;
-  }
-  // The panel that just appeared (or left) changes where the menu belongs, and
-  // a menu open across that change is anchored to the old geometry — same
-  // reason the resize listener re-runs it.
-  if(m && m.classList.contains("on")) positionMenu(m.dataset.kind, m.classList.contains("low"));
-  playerActivity();
-}
-// The top button row wraps to two or three lines on a phone, so the panel's
-// ceiling isn't a constant — measure it, or the readout parks itself over the
-// player's own Close button. Desktop keeps the stylesheet's fixed offset.
-//
-// In the watch slot the picture is a fraction of the page, and the panel is
-// not clipped to it: it may hang below the picture, over the page, as far as
-// the viewport (minus the page's own bottom chrome) allows, then its body
-// scrolls. A picture scrolled up takes the panel with it, and the watch
-// layout re-runs this on every scroll frame. The stylesheet's own bound is
-// against the viewport height, which is the wrong reference for a picture
-// that starts halfway down it.
-// The clamp covers a picture whose top is within a hand's width of the
-// viewport's bottom; the readout then runs past it until the next scroll
-// frame re-bounds it.
-const STATS_MIN_HEIGHT=160;
-function positionStats(){
-  const ov=document.getElementById("statsov"); if(!ov||!ov.classList.contains("on")) return;
-  const player=document.getElementById("player");
-  const pr=player? player.getBoundingClientRect() : {top:0};
-  const bounds=(typeof watchPopoverBounds==="function")? watchPopoverBounds() : null;
-  const slotted=!!bounds && typeof WATCH!=="undefined" && !!WATCH && WATCH.mode!=="full";
-  const edge=16;
-  if(!matchMedia("(pointer:coarse)").matches){
-    ov.style.top="";
-    // 64 is the stylesheet's `top` for the panel inside the picture.
-    ov.style.maxHeight = slotted? Math.max(STATS_MIN_HEIGHT, Math.floor(bounds.bottom-edge-(pr.top+64)))+"px" : "";
-    return;
-  }
-  const bar=document.getElementById("pbar");
-  const y=bar? Math.round(bar.getBoundingClientRect().bottom)+8 : 0;
-  // `top` is relative to the player, the bar's rectangle to the viewport; in a
-  // full presentation those agree, in the slot they differ by the picture's
-  // own offset.
-  ov.style.top = y>0? Math.round(y-pr.top)+"px" : "";
-  // Cap the height against the transport's real top rather than pinning the
-  // panel's bottom edge there: a short readout should be a short panel, which
-  // on a tablet is the difference between a card and a wall. In the slot the
-  // floor is the viewport's, as on a mouse.
-  const tr=document.getElementById("ptimeline")||document.getElementById("ptransport");
-  const floor=slotted? bounds.bottom-edge : (tr? Math.round(tr.getBoundingClientRect().top)-10 : 0);
-  ov.style.maxHeight = (y>0&&floor>y)? Math.max(slotted?STATS_MIN_HEIGHT:0, Math.floor(floor-y))+"px" : (slotted? STATS_MIN_HEIGHT+"px" : "");
-}
-window.addEventListener("resize",positionStats,{passive:true});
-window.addEventListener("orientationchange",()=>setTimeout(positionStats,150));
 function clockFromSec(s){ s=Math.max(0,Math.round(s)); const h=Math.floor(s/3600),m=Math.floor(s%3600/60),ss=s%60;
   return (h?h+":":"")+String(m).padStart(h?2:1,"0")+":"+String(ss).padStart(2,"0"); }
 function hdrLabel(h){ return ({hdr10:"HDR10",hlg:"HLG",dolby_vision:"Dolby Vision"})[h]||(h?h.toUpperCase():""); }
-function statsRunwayTone(seconds,suspended){
-  if(suspended) return "good";
-  if(seconds==null) return "muted";
-  if(seconds<1.5) return "bad";
-  if(seconds<5) return "warn";
-  return "good";
-}
-function statsIdleTone(milliseconds,suspended){
-  if(suspended) return "good";
-  if(milliseconds==null) return "muted";
-  if(milliseconds>20000) return "bad";
-  if(milliseconds>8000) return "warn";
-  return "";
-}
-function statsRateTone(rate,ahead,suspended,final){
-  if(suspended||final) return "good";
-  if(rate==null) return "muted";
-  if(rate<.65&&(ahead||0)<2) return "bad";
-  if(rate<1&&(ahead||0)<10) return "warn";
-  return "good";
-}
-function vodServerState(health){
-  if(!health) return "VOD HLS · Waiting for demand";
-  switch(health.producer_state){
-    case "running": return "VOD HLS · Materializing";
-    case "held":
-      switch(health.producer_hold){
-        case "ahead": return "VOD HLS · Holding ahead window";
-        case "working_set": return "VOD HLS · Holding working set";
-        case "no_room": return "VOD HLS · Holding · no room";
-        default: return "VOD HLS · Holding";
-      }
-    case "complete": return "VOD HLS · Complete";
-    case "failed": return "VOD HLS · Producer failed";
-    default: return "VOD HLS · Waiting for demand";
-  }
-}
-function vodHealthWord(health){
-  if(!health) return "VOD";
-  switch(health.producer_state){
-    case "running": return "Filling";
-    case "held": return "Held";
-    case "complete": return "Complete";
-    case "failed": return "Failed";
-    default: return "VOD";
-  }
-}
-function playbackModeName(player){
-  if(player&&player.vod) return "VOD HLS";
-  if(player&&player.sessionId) return "Live HLS";
-  return "Progressive file";
-}
 function playbackModeDetail(player){
   if(player&&player.vod) return "VOD HLS · fixed, seekable timeline";
   if(player&&player.sessionId) return "Live HLS · growing recovery timeline";
@@ -314,13 +834,12 @@ function statsResourceService(service,healthAgeMs){
   return `Work ${phase} · speed ${speed}`;
 }
 function statsServerReady(health){
-  if(!health||health.server_ready_state==null) return {value:"Unavailable",state:"Unavailable"};
+  if(!health||health.server_ready_state==null) return null;
   const state=String(health.server_ready_state).toLowerCase();
-  if(state==="missing") return {value:"0.0 s",state:"Missing"};
-  if(state==="ready"&&Number.isFinite(Number(health.server_ready_seconds))){
-    return {value:`${Math.max(0,Number(health.server_ready_seconds)).toFixed(1)} s`,state:"Ready"};
-  }
-  return {value:"Unavailable",state:"Unavailable"};
+  if(state==="missing") return "0.0 s";
+  if(state==="ready"&&Number.isFinite(Number(health.server_ready_seconds)))
+    return `${Math.max(0,Number(health.server_ready_seconds)).toFixed(1)} s`;
+  return null;
 }
 function statsHttpWait(health){
   if(!health||health.http_wait_count==null) return null;
@@ -372,6 +891,12 @@ function playbackSamplingTick(v,p){
   updatePlaybackQualityChrome(v,p);
   updatePlayerMediaSession(v,p);
 }
+// What the browser reports about its audio output: only the channel count of
+// the default output device. It cannot name the device or see a receiver.
+function statsDeviceAudio(){
+  const channels=typeof browserOutputChannelsCached==="function"?Math.floor(Number(browserOutputChannelsCached())):NaN;
+  return Number.isFinite(channels)&&channels>0?String(channels):null;
+}
 function statsRefitCurves(player){
   const report=player?.sessionId&&player.health?.id===player.sessionId?player.health.dolby_vision_refit:null;
   if(!report||typeof report!=="object"||Array.isArray(report)) return null;
@@ -387,18 +912,13 @@ function playbackStatsTelemetry(){
   const audio=p.audio&&p.audio[p.curAudio];
   const stream=statsStreamFormat(p);
   const encoder=stream?.encoder||(h&&h.encoder)||p.encoder||null;
-  const rung=p.autoHeight?`${p.autoHeight}p`:null;
-  const method=stream?.action==="copy"?"Remux":stream?.action==="encode"
-    ?(p.vod&&h?.producer_state==="complete"&&h?.admitted?"Transcode · cached":["Transcode",encoder,rung].filter(Boolean).join(" · "))
-    :p.vod?"Transcode · cached":p.method==="direct_play"?"Direct play":
-    p.method==="transcode"?["Transcode",encoder,rung].filter(Boolean).join(" · "):"Remux";
   const total=pbTotalSec(),position=pbShownSec();
   const range=playerRangeBadge(s);
   const enhancement=typeof playerEnhancementRow==="function"?playerEnhancementRow(p):null;
   const dvRows=typeof playerDvRows==="function"?playerDvRows(p):{metadata:null,target:null};
   const hdr10plusRow=typeof playerHdr10PlusRow==="function"?playerHdr10PlusRow(p):null;
   const switchLedger=preparedSwitchLedger(PLAYER);
-  const sourceVideo=[s.video_codec&&String(s.video_codec).toUpperCase(),s.profile,
+  const sourceVideo=[s.video_codec&&String(s.video_codec).toUpperCase(),s.video_profile,
     s.bit_depth?`${s.bit_depth}-bit`:null,s.hdr_format||(s.hdr?hdrLabel(s.hdr):null)].filter(Boolean).join(" · ")||null;
   const sourceAudio=audio?[audio.codec&&String(audio.codec).toUpperCase(),
     audio.channels?fmtChannels(audio.channels):null,
@@ -406,11 +926,10 @@ function playbackStatsTelemetry(){
     p.audio&&p.audio.length>1?`+${p.audio.length-1} tracks`:null].filter(Boolean).join(" · "):null;
   let clientLoadedSeconds=null;
   if(v) try{ clientLoadedSeconds=bufferRunway(v); }catch(e){}
-  let frames=null,droppedCount=null,frameRate=p._fpsVal==null?null:p._fpsVal;
+  let frames=null,frameRate=p._fpsVal==null?null:p._fpsVal;
   try{
     const quality=v&&v.getVideoPlaybackQuality&&v.getVideoPlaybackQuality();
     if(quality){
-      droppedCount=quality.droppedVideoFrames;
       frames=`${statsCount(quality.droppedVideoFrames)} / ${statsCount(quality.totalVideoFrames)} frames`;
       const now=performance.now(),previous=p._statsFrames;
       if(v&&!v.paused&&!v.seeking&&previous&&now-previous.at>=950){
@@ -422,7 +941,7 @@ function playbackStatsTelemetry(){
   }catch(e){}
   const subtitle=p.curSub>=0
     ?subLabelFor((p.subs||[]).find(track=>track.index===p.curSub),p.curSub):"Off";
-  const subtitleDelivery=p.burnedSub!=null?"burned":p.curSub>=0?"native":null;
+  const subtitleDelivery=p.burnedSub!=null?"Burned into the picture by the server":p.curSub>=0?"Drawn by this browser":null;
   const stalls=p.stalls||0,stallKinds=p.stallsByKind||{};
   const stallParts=[stallKinds.supply?`${stallKinds.supply} supply`:null,
     stallKinds.decode?`${stallKinds.decode} decode`:null,
@@ -430,18 +949,31 @@ function playbackStatsTelemetry(){
   // Read off the presenter, not off a DOM class: the class is the projection,
   // and the model is what it is a projection OF.
   const surface=PLAYBACK_SURFACE.surface;
-  const playbackState=!v?"Waiting for player":PlaybackPolicy.surfaceEntersFailedRouting(surface)?"Failed":
-    v&&v.ended?"Ended":v&&v.paused?"Paused":v&&v.readyState<3?"Buffering":"Playing";
+  const surfaceHistory=playbackSurfaceHistoryText();
+  const playbackState=!v?null:PlaybackPolicy.surfaceEntersFailedRouting(surface)?"Failed":
+    v.ended?"Ended":v.paused?"Paused":v.readyState<3?"Buffering":"Playing";
   const stale=h&&!h.final&&(h.delivered_idle_ms||0)>8000;
-  const delivery=h&&h.delivered_bps!=null?`${fmtMbps(h.delivered_bps)}${stale?" · idle":""}`:"Measuring";
-  const status=p.vod?vodServerState(h):h?(h.suspended?"Holding buffer":"Active"):"No server-side session";
-  const healthWord=p.vod?vodHealthWord(h):h?(h.suspended?"Held":"Active"):"Direct";
   const speed=h&&h.recent_speed!=null?h.recent_speed:h&&h.speed!=null?h.speed:null;
+  // An ordinary transcode's status has no ffmpeg speed. It has media produced
+  // over wall time across one uninterrupted run of completed fragments (its
+  // newest 15 s at most, 2 s at least), in thousandths: 1000 is 1.00×. The
+  // server withholds a sample older than 15 s; a sample this page is still
+  // holding ages out on the same bound. A completed producer keeps its last
+  // sample, labelled final, for the rest of the session (design §2.7).
+  const activeSpeed=h&&h.active_encode_milli_realtime!=null&&
+    (h.active_encode_age_ms||0)+(p.healthObservedAt==null?0:performance.now()-p.healthObservedAt)<=15000
+    ?h.active_encode_milli_realtime/1000:null;
+  let encodeSpeed=activeSpeed!=null?`${activeSpeed.toFixed(2)}×`:
+    speed==null?null:`${speed.toFixed(2)}×${h.recent_speed==null?" (avg)":""}`;
+  if(encodeSpeed) p._lastEncodeSpeed={value:encodeSpeed,session:p.sessionId,stream:p.streamId,attachment:p.mediaAttachment};
+  const lastSpeed=p._lastEncodeSpeed;
+  if(h&&(h.final||h.producer_state==="complete"||h.producer_state==="vod")&&lastSpeed&&lastSpeed.session===p.sessionId
+    &&lastSpeed.stream===p.streamId&&lastSpeed.attachment===p.mediaAttachment) encodeSpeed=`${lastSpeed.value} · final`;
   let serverAheadNote=null;
   if(h&&h.suspended){
     const release=h.hold_reason==="time"&&h.resume_below_seconds!=null?`time release ≤${h.resume_below_seconds} s`:
-      (h.resume_below_bytes!=null?`${h.hold_reason||"buffer"} release ≤${fmtBytes(h.resume_below_bytes)}`:"held");
-    serverAheadNote=[release,h.suspend_count?`${h.suspend_count} suspends`:null].filter(Boolean).join(" · ");
+      (h.resume_below_bytes!=null?`${h.hold_reason||"buffer"} release ≤${fmtBytes(h.resume_below_bytes)}`:null);
+    serverAheadNote=[release,h.suspend_count?`${h.suspend_count} suspends`:null].filter(Boolean).join(" · ")||null;
   }
   const level=p.hls&&p.hls.levels&&p.hls.levels[p.hls.currentLevel];
   const controlStatus=p.controlReporter&&p.controlReporter.status&&p.controlReporter.status();
@@ -450,15 +982,19 @@ function playbackStatsTelemetry(){
   const lease=PlaybackPolicy.controlLeasePresentation(leaseMode);
   const control=controlStatus?(controlStatus.accepted_sequence
     ?`${lease.ownership} · accepted #${controlStatus.accepted_sequence}`:`${lease.ownership} · connecting`):null;
-  const controlNote=controlStatus&&STATS_MODE==="debug"?
+  const controlNote=controlStatus?
     `${(controlStatus.next_exchange_ms/1000).toFixed(1)} s cadence · ${Math.round(controlStatus.lease_timeout_ms/1000)} s ${lease.label} lease`+
       (p.controlLastError?` · ${p.controlLastError.message}`:""):null;
-  const ready=statsServerReady(h),httpWait=statsHttpWait(h);
+  const httpWait=statsHttpWait(h);
   const presentationAge=p.presentationAdvancedAt==null?null:
     Math.max(0,Math.round(performance.now()-p.presentationAdvancedAt));
-  const presentation=playbackState==="Playing"?"Advancing":playbackState;
+  // The stream track the player chose: the HLS rendition's own name, or the
+  // decision's selected track for a single-file stream.
+  const rendition=p.selectedAudioRendition&&p.hls&&Array.isArray(p.hls.audioTracks)
+    ?p.hls.audioTracks.find(track=>track&&track.attrs&&track.attrs["STABLE-RENDITION-ID"]===p.selectedAudioRendition):null;
+  const selectedTrack=rendition&&rendition.name?String(rendition.name):audio?audioLabelMenu(audio,p.curAudio):null;
   return {
-    method,playback_mode:playbackModeDetail(p),position:`${clockFromSec(position)} / ${total>0?clockFromSec(total):"—"}`+
+    playback_mode:playbackModeDetail(p),position:`${clockFromSec(position)} / ${total>0?clockFromSec(total):"—"}`+
       (v&&v.playbackRate&&v.playbackRate!==1?` · ${v.playbackRate}×`:""),
     reason:p.reasons&&p.reasons.length?p.reasons.join(" · "):null,
     build:buildLabel(),transport:p.hls?(p.method==="transcode"?"Segmented MPEG-TS · MediaSource":"Segmented fMP4 · MediaSource"):
@@ -467,46 +1003,42 @@ function playbackStatsTelemetry(){
     switched:p.rescuedNote||((p.abr&&p.abr.switches)||[]).map(item=>`${item.from} → ${item.to} · ${item.reason}`).join(" · ")||null,
     source_video:sourceVideo,source_resolution:s.width&&s.height?`${s.width}×${s.height}`:null,
     source_bitrate:s.bitrate?fmtMbps(s.bitrate):null,container:s.container?String(s.container).toUpperCase():null,
-    source_audio:sourceAudio,source_file:s.filename||null,
+    source_audio:sourceAudio,
     av_offset:`${p.aoffset||0} ms`,av_offset_note:p.declared&&p.declared!==(p.aoffset||0)?`container ${p.declared>0?"+":""}${p.declared} ms`:null,
-    decode_resolution:v&&v.videoWidth>0&&v.videoHeight>0?`${v.videoWidth}×${v.videoHeight}`:"Unavailable",
-    decode_resolution_note:v&&v.videoWidth>0&&v.videoHeight>0?"Browser intrinsic dimensions":"Unavailable",
-    stream_frame:stream?.frame||"Unavailable",stream_frame_note:stream?.frame_note||"No verified encoded output dimensions",
-    stream_pixel_aspect:stream?.sar||"Not measured",stream_pixel_aspect_note:stream?.sar?stream.provenance:null,
-    dynamic_range:range?range.panel:null,dynamic_range_mini:range?range.text:null,
-    dynamic_range_note:[statsToneMapPeak(h?.id===p.sessionId?h:null),stream?.dynamic_range?stream.provenance:null].filter(Boolean).join(" · ")||null,
+    decode_resolution:v&&v.videoWidth>0&&v.videoHeight>0?`${v.videoWidth}×${v.videoHeight}`:null,
+    stream_pixel_aspect:stream?.sar||null,stream_pixel_aspect_note:stream?.sar?stream.provenance:null,
+    dynamic_range:range?range.panel:null,
+    dynamic_range_note:statsToneMapPeak(h?.id===p.sessionId?h:null),
     enhancement:enhancement?enhancement.value:null,enhancement_note:enhancement?enhancement.note:null,
     dv_metadata:dvRows.metadata?.value??null,dv_metadata_note:dvRows.metadata?.note??null,
     display_target:dvRows.target?.value??null,display_target_note:dvRows.target?.note??null,
     hdr10plus_metadata:hdr10plusRow?.value??null,hdr10plus_metadata_note:hdr10plusRow?.note??null,
     dv_refit:statsRefitCurves(p),
-    stream_format:stream?.codec||level?.videoCodec||"Not reported",
-    device_audio:"Not reported",
-    decode_audio:p.selectedAudioRendition?`Rendition ${p.selectedAudioRendition}`:null,
-    frames,frames_tone:droppedCount==null?"muted":droppedCount===0?"good":droppedCount<3?"warn":"bad",
-    frame_rate:frameRate==null?null:`${frameRate.toFixed(1)} fps`,player_state:playbackState,
-    decoder:decodePredictionLabel(p),
-    stalls:`${stalls}${stallParts.length?` (${stallParts.join(" · ")})`:""}`,
+    device_audio:statsDeviceAudio(),device_audio_note:"The browser does not report the route",
+    decode_audio:selectedTrack,
+    frames,frame_rate:frameRate==null?null:`${frameRate.toFixed(2)} fps`,player_state:playbackState,
+    // No prediction is no reading (Data availability), not an Unknown row.
+    decoder:currentDecodePrediction(p)?decodePredictionLabel(p):null,
+    stalls:v?String(stalls):null,stalls_note:stallParts.length?stallParts.join(" · "):null,
     subtitles:subtitle,subtitles_note:subtitleDelivery,
-    source_read:"Unavailable",server_ready:ready.value,ready_state:ready.state,
+    server_ready:statsServerReady(h),
     ready_anchor:h&&h.server_ready_anchor_ms!=null?`${Math.round(h.server_ready_anchor_ms)} ms`:null,
     ready_end:h&&h.server_ready_end_ms!=null?`${Math.round(h.server_ready_end_ms)} ms`:null,
     later_ready:h&&h.server_next_ready_start_ms!=null&&h.server_next_ready_end_ms!=null?
       `${Math.round(h.server_next_ready_start_ms)}–${Math.round(h.server_next_ready_end_ms)} ms`:null,
     http_wait:httpWait&&httpWait.value,http_wait_note:httpWait&&httpWait.note,
-    client_loaded:clientLoadedSeconds==null?"Not reported":`${Math.max(0,clientLoadedSeconds).toFixed(1)} s`,
-    client_loaded_tone:statsRunwayTone(clientLoadedSeconds,false),
-    presentation,presentation_tone:playbackState==="Playing"?"good":
-      playbackState==="Buffering"?"warn":playbackState==="Failed"?"bad":"",
+    client_loaded:clientLoadedSeconds==null?null:`${Math.max(0,clientLoadedSeconds).toFixed(1)} s`,
+    client_loaded_note:"Media ahead of the playhead",
     presentation_age:presentationAge==null?null:`${presentationAge} ms`,
-    presentation_age_tone:presentationAge==null?"muted":presentationAge>8000?"bad":presentationAge>2000?"warn":"good",
-    delivery_rate:delivery,observed_rate:p.hls&&p.hls.bandwidthEstimate?fmtMbps(p.hls.bandwidthEstimate):null,
+    delivery_rate:h&&h.delivered_bps!=null?`${fmtMbps(h.delivered_bps)||"0 kb/s"}${stale?" · idle":""}`:null,
+    observed_rate:p.hls&&p.hls.bandwidthEstimate?fmtMbps(p.hls.bandwidthEstimate):null,observed_rate_note:"Player estimate",
     stream_rate:level&&level.bitrate?fmtMbps(level.bitrate):null,
     delivered:h&&h.delivered_bytes!=null?(fmtBytes(h.delivered_bytes)||"0 B"):null,
     delivery_idle:h&&h.delivered_idle_ms!=null?`${Math.round(h.delivered_idle_ms)} ms`:null,
     status_age:h&&p.healthObservedAt!=null?`${Math.max(0,Math.round(performance.now()-p.healthObservedAt))} ms`:null,
     started_in:p.ttffMs!=null?`${(p.ttffMs/1000).toFixed(1)} s`:null,
-    status,encoder,encoder_note:stream?.pipeline_label?`Renderer: ${stream.pipeline_label} · ${stream.provenance||"Attached recipe"}`:null,encode_speed:speed==null?null:`${speed.toFixed(2)}×${h&&h.recent_speed==null?" (avg)":""}`,
+    encoder,encoder_note:stream?.pipeline_label?`Renderer: ${stream.pipeline_label} · ${stream.provenance||"Attached recipe"}`:null,
+    encode_speed:encodeSpeed,encode_speed_note:encodeSpeed?"Recent, times real time":null,
     production_actual:h&&h.production_ahead_seconds!=null?`${Math.max(0,h.production_ahead_seconds).toFixed(1)} s`:null,
     production_target:h&&h.production_target_seconds!=null?`${Math.max(0,h.production_target_seconds).toFixed(1)} s`:null,
     producer_state:h&&Object.prototype.hasOwnProperty.call(h,"resource_service")?
@@ -517,48 +1049,241 @@ function playbackStatsTelemetry(){
     fetch_reserve_note:serverAheadNote,ahead_bytes:h&&h.ahead_bytes!=null?(fmtBytes(h.ahead_bytes)||"0 B"):null,
     produced:h&&h.out_time_ms!=null?clockFromSec(h.out_time_ms/1000):null,
     pacing:h&&h.readrate!=null?`${Number(h.readrate).toFixed(2)}×`:null,
-    held:h? (h.suspended?"Yes":"No"):null,hold_reason:h&&h.hold_reason||null,
     suspend_count:h&&h.suspend_count!=null?String(h.suspend_count):null,
     demand_window:h&&h.production_policy==="explicit_demand"?
       `${h.production_ahead_seconds==null?"waiting for publication":`${h.production_ahead_seconds} s produced ahead`}`+
         (h.production_target_seconds==null?"":` · target ${h.production_target_seconds} s`):null,
-    request_idle:h&&h.request_idle_seconds!=null?`${Number(h.request_idle_seconds).toFixed(1)} s`:
-      h&&h.request_idle_ms!=null?`${(h.request_idle_ms/1000).toFixed(1)} s`:null,
-    last_request:h&&h.last_request||null,playlist:h&&h.playlist||null,
+    request_idle:h&&h.idle_seconds!=null?`${Number(h.idle_seconds).toFixed(1)} s`:null,
+    last_request:h&&h.last_request||null,playlist:h&&h.playlist_shape||null,
     published_end:h&&h.published_end_ms!=null?`${Math.round(h.published_end_ms)} ms`:null,
     fetched_end:h&&h.fetched_end_ms!=null?`${Math.round(h.fetched_end_ms)} ms`:null,
     control,control_note:controlNote,
     // SURFACE (contract §5): what is drawn over the picture, why, about which
     // generation, and the last sixteen — so "what was that overlay" has an
     // answer from inside the product rather than from a log file on a headless
-    // box.
-    surface_kind:(surface&&surface.kind)||"none",
+    // box. The group appears only after a surface event (design §2.6).
+    surface_kind:surface&&surface.kind&&surface.kind!=="none"?surface.kind:surfaceHistory?"none":null,
     surface_class:(surface&&surface.class)||null,
     surface_source:(surface&&surface.source)||null,
     surface_ids:surface&&surface.class
       ?`${surface.attached==null?"—":surface.attached} / ${surface.intent==null?"no intent":surface.intent}`:null,
-    surface_history:playbackSurfaceHistoryText(),
+    surface_history:surfaceHistory,
     // PREPARED SWITCH (M3): what the last prepared commit in this player
     // measured. Observations, never verdicts.
     switch_frames:switchLedger.frames,
     switch_audio:switchLedger.audio,
-    switch_visible_in:switchLedger.visible,
-    surface_kind_tone:surface&&surface.kind==="blocking"?"bad":
-      surface&&surface.kind==="banner"?"warn":surface&&surface.kind==="indicator"?"warn":"muted",
-    _health_word:healthWord,_health_status:status
+    switch_visible_in:switchLedger.visible
   };
 }
-function updateStats(){
-  const ov=document.getElementById("statsov"); if(!ov||!ov.classList.contains("on")) return;
-  const body=document.getElementById("statsbody"); if(!body) return;
-  const telemetry=playbackStatsTelemetry();
-  const contractRows=playbackInfoRows(STATS_MODE,telemetry);
-  patchPlaybackInfoRows(body,STATS_MODE,contractRows,telemetry._health_word,telemetry._health_status);
-  const overview=body.querySelector("[data-stats-overview]");
-  if(overview) overview.innerHTML=STATS_MODE==="mini"
-    ?playbackInfoCompact(telemetry):playbackInfoOverview(telemetry);
-  ov.classList.toggle("onecol",!!body.querySelector(".statscols.one"));
+// ---- the player's readings ----
+// A server sample older than three polls is stale and drawn with its age.
+const PI_STALE_MS=6000;
+const PI_SERVER_FIELDS=Object.freeze(["status","server_ready","encode_speed","producer_state","production_actual",
+  "production_target","fetch_reserve","ahead_bytes","produced","pacing","suspend_count","demand_window","request_idle",
+  "last_request","playlist","published_end","fetched_end","ready_anchor","ready_end","later_ready","http_wait",
+  "delivery_rate","delivered","delivery_idle"]);
+// The session kind (design §2): the method as the server is carrying it out
+// now, which a burn-in or a forced rung can change after the decision.
+function playbackInfoPlayerKind(p,sent,stream){
+  if(!p.sessionId&&!p.streamId&&p.method==="direct_play") return "D";
+  const action=sent&&sent.video?sent.video.action:stream?stream.action:null;
+  if(action==="copy") return "R";
+  if(!action&&p.method==="remux") return "R";
+  // Decided once per session from its first sample: a transcode that
+  // finishes while it plays stays a transcode (design §2.7).
+  if(p.vod&&p.sessionId&&p.cachedTranscodeSessions?.get(p.sessionId)) return "C";
+  return "T";
 }
+// The server's job state in the suite's words, the hold folded in (§5).
+function playbackInfoServerJob(p,h){
+  if(!h) return null;
+  // The rolling producer reports completion and failure too. A finished
+  // job can keep serving the remaining movie while the player is running.
+  switch(h.producer_state){
+    case "failed": return playbackInfoJob("failed");
+    case "complete": case "vod": return playbackInfoJob("completed");
+    case "waiting": return playbackInfoJob("queued");
+  }
+  if(h.final) return playbackInfoJob("completed");
+  if(h.suspended||h.producer_state==="held"){
+    const reason=({ahead:"holding ahead of playback",working_set:"working set full",
+      no_room:"no room on the server"})[h.producer_hold];
+    return playbackInfoJob("paused",reason||(h.hold_reason==="time"?"holding a time window":h.hold_reason?`holding · ${h.hold_reason}`:null));
+  }
+  if(h.producer_state!=="running"&&h.producer_state!=="producing") return null;
+  if(!p.vod&&h.delivered_idle_ms!=null&&h.delivered_idle_ms>20000) return playbackInfoJob("stalled");
+  return playbackInfoJob("running");
+}
+function playbackInfoPlayerReason(p,kind,state,elapsed,h){
+  if(state==="starting"){
+    // After ten seconds the wait names what it is waiting for, when known.
+    if(elapsed>=10&&h){
+      if(String(h.server_ready_state||"").toLowerCase()==="missing") return "Waiting for the server's first segment.";
+      if(h.http_wait_count>0) return "Waiting for the server to answer a media request.";
+    }
+    return "Waiting for the first video frame.";
+  }
+  const reasons=(p.reasons||[]).map(reason=>String(reason).trim().replace(/\.$/,"")).filter(Boolean);
+  if(kind==="D") return "This browser plays the file as stored.";
+  if(kind==="R") return reasons.length?`Repackaged on the server: ${reasons.join("; ")}.`
+    :"Repackaged on the server for this browser; the picture is not re-encoded.";
+  if(kind==="C") return reasons.length?`Playing a conversion the server finished earlier: ${reasons.join("; ")}.`
+    :"Playing a conversion the server finished earlier.";
+  return reasons.length?`Converted on the server: ${reasons.join("; ")}.`:"Converted on the server for this browser.";
+}
+// A failed poll says nothing about whether the producer has finished.
+// Keep the previous sample and age it immediately, even within one poll.
+function playbackInfoHealthAges(p,values,notices){
+  const failed=p.healthPollFailed?.();
+  if(failed) notices.push({label:"Server status",reason:"The last request failed"});
+  const ages={},h=p.health;
+  if(!h||h.final||h.producer_state==="complete"||h.producer_state==="vod"||p.healthObservedAt==null) return ages;
+  const age=Math.max(0,performance.now()-p.healthObservedAt);
+  if(failed||age>PI_STALE_MS) for(const id of PI_SERVER_FIELDS) if(values[id]!=null) ages[id]=`${Math.round(age/1000)} s ago`;
+  return ages;
+}
+// Started is a fact about the attached picture, not about the start-time
+// metric: a seek before the first frame leaves ttffMs unset for good. A
+// decoded frame (HAVE_CURRENT_DATA) is the picture on screen, so it has
+// started even when paused at 0 with nothing played, as after an autoplay
+// refusal; Live TV uses the same rule.
+function playbackInfoPlayerStarted(p,v){
+  if(!v) return false;
+  return p.ttffMs!=null||p.presentationAdvancedAt!=null||v.readyState>=2;
+}
+// The family rendition the player is on, from its media playlist URL
+// (/hls/{session}/video/{rendition}/index.m3u8, API §9.6). A single-rendition
+// session's playlist and a browser's own HLS name none, so there is nothing
+// to compare and the session key alone binds the description.
+function playbackInfoPlayingRendition(p){
+  const level=p.hls&&p.hls.levels&&p.hls.levels[p.hls.currentLevel];
+  const raw=level&&(level.uri||level.url);
+  const url=Array.isArray(raw)?raw[0]:raw;
+  const match=typeof url==="string"?url.match(/\/hls\/[^/?#]+\/video\/([0-9a-f]{64})\/index\.m3u8/):null;
+  return match?match[1]:null;
+}
+// The audio codec an HLS playlist declares (RFC 6381), by family.
+function piRenditionCodec(codecs){
+  if(typeof codecs!=="string") return null;
+  const code=codecs.split(",").map(c=>c.trim().toLowerCase()).find(c=>/^(mp4a|ac-3|ec-3|opus|flac|alac)/.test(c));
+  return !code?null:code==="mp4a.40.34"?"MP3":code.startsWith("mp4a")?"AAC":code==="ac-3"?"AC-3":code==="ec-3"?"E-AC-3"
+    :piName(PI_AUDIO_CODEC,code);
+}
+// The audio this session delivers, best evidence first:
+// 1. the server's description of what it sends (the source track only where
+//    the source is what is sent: direct play, or a copy);
+// 2. the start response's delivery, while this session plays the track it
+//    was started for (a split session's soundtrack switch leaves it behind);
+// 3. the rendition the player loaded, as its playlist declares it.
+// Without any of them there is no reading: the source track never stands in.
+function playbackInfoDeliveredAudio(p,sentAudio){
+  if(sentAudio) return sentAudio;
+  const action=p.deliveredAudio&&p.deliveredAudio.action,bound=p.deliveredAudioFor;
+  const track=p.audio&&p.audio[p.curAudio];
+  if(action&&(action.kind==="copy"||action.kind==="encode")&&bound&&p.sessionId&&bound.session===p.sessionId
+    &&track&&bound.track===track.index){
+    const text=[piName(PI_AUDIO_CODEC,action.codec),piChannels(action.channels)].filter(Boolean).join(" ");
+    if(text) return text;
+  }
+  const hls=p.hls;
+  if(!hls) return null;
+  const tracks=Array.isArray(hls.audioTracks)?hls.audioTracks:[];
+  const rendition=tracks.length?(p.selectedAudioRendition
+    ?tracks.find(t=>t&&t.attrs&&t.attrs["STABLE-RENDITION-ID"]===p.selectedAudioRendition):tracks[hls.audioTrack]):null;
+  if(rendition){
+    const declared=rendition.attrs&&rendition.attrs.CHANNELS;
+    // "16/JOC" counts objects, not channels.
+    const channels=typeof declared==="string"&&/^\d+$/.test(declared)?piChannels(Number(declared)):null;
+    return [piRenditionCodec(rendition.audioCodec||(rendition.attrs&&rendition.attrs.CODECS)),channels].filter(Boolean).join(" ")||null;
+  }
+  const levels=Array.isArray(hls.levels)?hls.levels:[];
+  const level=levels[hls.currentLevel>=0?hls.currentLevel:hls.loadLevel];
+  return level?piRenditionCodec(level.audioCodec):null;
+}
+function playbackInfoPlayerReadings(){
+  const p=/** @type {Player} */(PLAYER);
+  if(!p) return null;
+  const v=playbackOwnsAttachedMedia(p)?/** @type {HTMLVideoElement} */(document.getElementById("video")):null;
+  const h=p.health||null,s=p.source||{};
+  const track=p.audio&&p.audio[p.curAudio];
+  const binding=p.sessionId?{kind:"hls",id:p.sessionId}:p.streamId?{kind:"progressive",id:p.streamId}
+    :p.method==="direct_play"&&p.fileId!=null?{kind:"direct_file",id:String(p.fileId)}:null;
+  if(binding&&track&&Number.isSafeInteger(track.index)) binding.audioIndex=track.index;
+  if(binding&&binding.kind==="hls"){ const rendition=playbackInfoPlayingRendition(p); if(rendition) binding.rendition=rendition; }
+  const sent=playbackInfoSentStream(binding&&binding.kind==="direct_file"?p.decisionSentStream:h&&h.sent_stream,binding);
+  const kind=playbackInfoPlayerKind(p,sent,statsStreamFormat(p));
+  const values=playbackStatsTelemetry();
+  const surface=PLAYBACK_SURFACE.surface;
+  const elapsed=Math.max(0,(performance.now()-(p.playStartedAt||performance.now()))/1000);
+  const state=PlaybackPolicy.surfaceEntersFailedRouting(surface)?"failed":!playbackInfoPlayerStarted(p,v)?"starting"
+    :v.ended?"ended":v.paused?"paused":v.readyState<3?"buffering":"playing";
+  const source={
+    resolution:s.width&&s.height?`${s.width}×${s.height}`:null,
+    range:s.hdr_format||(s.hdr?hdrLabel(s.hdr):s.video_codec?"SDR":null),
+    codec:s.video_codec?[piName(PI_VIDEO_CODEC,s.video_codec),piProfile(s.video_profile)].filter(Boolean).join(" "):null,
+    bitrate:piBitrate(Number(s.bitrate)),frameRate:piFrameRate(s.frame_rate),container:piName(PI_CONTAINER,s.container),
+    audio:track?{codec:piName(PI_AUDIO_CODEC,track.codec),channels:piChannels(track.channels),
+      bitrate:piBitrate(Number(track.bitrate)),language:track.language?langName(track.language):null}:null
+  };
+  const comparison=playbackInfoComparison(kind,source,sent,langName);
+  values.method=playbackInfoMethod(kind).word;
+  values.delivered_audio=playbackInfoDeliveredAudio(p,comparison.sentAudio);
+  values.status=playbackInfoServerJob(p,h);
+  const notes={};
+  for(const id of Object.keys(values)) if(id.endsWith("_note")){ if(values[id]) notes[id.slice(0,-5)]=values[id]; delete values[id]; }
+  const unsupported={source_read:"No measurement exists"};
+  if(values.frames==null&&!(v&&typeof v.getVideoPlaybackQuality==="function")) unsupported.frames="Not exposed by this browser";
+  if(values.device_audio==null) unsupported.device_audio="Not reported by this browser";
+  if(values.decoder==null) unsupported.decoder="This browser has made no prediction for this stream";
+  // reportTtff clears playStartedAt when it takes the time or when a seek
+  // makes it meaningless; while it is still set the time is owed (pending).
+  if(values.started_in==null&&state!=="failed"&&p.playStartedAt==null&&playbackInfoPlayerStarted(p,v)) unsupported.started_in="A seek came before the first frame, so no start time was measured";
+  if(values.observed_rate==null) unsupported.observed_rate=p.hls?"The player has no estimate yet":"This browser measures no download rate for a single-file stream";
+  if(values.stream_rate==null) unsupported.stream_rate=p.hls?"The playing rendition declares no rate":"A single-file stream declares no rate";
+  const notices=[{label:"Audio route",reason:"Not reported by the browser"}];
+  if(kind!=="D"&&h&&!sent) notices.push({label:"Sent",reason:"The server has not described this session"});
+  const ages=playbackInfoHealthAges(p,values,notices);
+  return {kind,methodKind:kind,title:p.title||"",state,startingSeconds:elapsed,
+    reason:playbackInfoPlayerReason(p,kind,state,elapsed,h),values,notes,ages,unsupported,notices,
+    source,sent,language:langName};
+}
+// ---- the player's panel and strip ----
+const PI_PLAYER=createPlaybackInfoView({
+  idPrefix:"pi",persist:true,
+  panel:()=>document.getElementById("statsov"),
+  strip:()=>document.getElementById("pistrip"),
+  container:()=>document.getElementById("player"),
+  opener:()=>document.getElementById("statsbtn"),
+  readings:()=>PLAYER&&document.getElementById("modal")?.classList.contains("open")?playbackInfoPlayerReadings():null,
+  onOpenChange:on=>{
+    const sb=document.getElementById("statsbtn");
+    if(sb){ sb.classList.toggle("on",on); sb.setAttribute("aria-expanded",on?"true":"false"); }
+    const pl=document.getElementById("player"); if(pl) pl.classList.toggle("statson",on);
+    // On a phone the menu and the panel each need most of the screen, so
+    // they take turns; a mouse keeps both (see toggleMenu).
+    const m=document.getElementById("pmenu");
+    if(on&&coarsePointer()&&m&&m.classList.contains("on")) closeMenu(false);
+    if(m&&m.classList.contains("on")) positionMenu(m.dataset.kind,m.classList.contains("low"));
+    if(on) pollSessionHealth(true).catch(()=>{});
+    playerActivity();
+  }
+});
+function toggleStats(){
+  if(PI_PLAYER.open) playbackInfoClose(PI_PLAYER); else playbackInfoOpen(PI_PLAYER);
+}
+function updateStats(){
+  if(PI_PLAYER.open||PI_PLAYER.pinned) playbackInfoRefresh(PI_PLAYER);
+}
+// Compact pins the strip again on the next playback (design §3).
+function playbackInfoPlayerAttached(){
+  if(PI_PLAYER.open||PI_PLAYER.pinned||playbackInfoStoredMode()!=="mini") return;
+  PI_PLAYER.pinned=true;
+  playbackInfoRefresh(PI_PLAYER);
+  playbackInfoTick(PI_PLAYER);
+}
+function playbackInfoStripOn(){ return PI_PLAYER.pinned; }
+document.getElementById("statsov")&&playbackInfoWire(PI_PLAYER,document.getElementById("statsov"),document.getElementById("pistrip"));
+window.addEventListener("resize",()=>{ if(PI_PLAYER.open) playbackInfoRefresh(PI_PLAYER); },{passive:true});
 // Poll the session's server-side health while the stats overlay is open, and
 // only then: this is a diagnostic readout, not telemetry the server needs, and
 // a poll that ran regardless would keep an abandoned session's numbers moving
@@ -581,11 +1306,11 @@ async function pollSessionHealth(force){
   const session=p.sessionId, stream=p.streamId, attachment=p.mediaAttachment;
   const current=()=>playbackOwnsAttachedMedia(p)&&p.sessionId===session&&p.streamId===stream
     &&p.mediaAttachment===attachment;
-  const ov=document.getElementById("statsov");
-  // Read each attached session once even with the stats panel closed so its
-  // processing pill can appear in the ordinary playback controls.
+  // Read each attached session once even with the panel closed so its
+  // processing pill can appear in the ordinary playback controls; the pinned
+  // strip reads the same samples as the panel.
   const needsSessionFacts=p.sessionId&&p.health?.id!==p.sessionId;
-  if(!force&&!needsSessionFacts&&(!ov||!ov.classList.contains("on"))&&!playbackWaitSurfaceLive()) return;
+  if(!force&&!needsSessionFacts&&!PI_PLAYER.open&&!playbackInfoStripOn()&&!playbackWaitSurfaceLive()) return;
   // Two shapes of stream, one question. An HLS session answers from the
   // transcode manager; a progressive remux answers from its own registry (see
   // progressive.rs) — that path is Chrome's whole remux experience, and until
@@ -595,7 +1320,7 @@ async function pollSessionHealth(force){
   const url = p.sessionId? `/hls/${p.sessionId}/status`
             : p.streamId? `/stream/${p.streamId}/status` : null;
   if(!url){
-    if(p.health||p.healthObservedAt!=null){ p.health=null; p.healthObservedAt=null; updateStats(); }
+    if(p.health||p.healthObservedAt!=null||p.healthPollFailed){ delete p.healthPollFailed; p.health=null; p.healthObservedAt=null; updateStats(); }
     return;
   }
   try{
@@ -609,7 +1334,13 @@ async function pollSessionHealth(force){
       p.health=fileContext.source_ref.kind==="local"? h : sharedPlaybackStatusMetrics(fileContext,h);
       if((previousRange!==statsStreamFormat(p)?.dynamic_range||previousToneMapping!==playerToneMapping(p))
         &&typeof renderPlayerInfo==="function")renderPlayerInfo();
+      delete p.healthPollFailed;
       p.healthObservedAt=performance.now();
+      // A cached transcode is one whose first sample is already complete.
+      if(p.sessionId){
+        const decided=p.cachedTranscodeSessions||(p.cachedTranscodeSessions=new Map());
+        if(!decided.has(p.sessionId)) decided.set(p.sessionId,!!(p.vod&&p.health&&p.health.producer_state==="complete"&&p.health.admitted));
+      }
       // No surface is raised or restated here: a fault is raised by the event
       // that caused it. A live media wait reads this sample through the
       // sampling tick (playbackWaitLiveDetail), which is why the poll also
@@ -617,28 +1348,21 @@ async function pollSessionHealth(force){
       updateStats();
     }
   }catch(e){
-    // A stream that has finished deregisters, and a short film's remux finishes
-    // long before the viewer does. Blanking the panel at that moment is exactly
-    // the vanishing-section problem this work exists to fix — so keep the last
-    // numbers, which are the real final ones, and say that is what they are.
     if(!current()) return;
-    // §3.3 row 18: a stats poll that could not answer is a panel, not a
-    // playback — the picture is untouched and the numbers on screen are the
-    // real final ones. Raised on the transition only, so a poll that keeps
-    // failing every two seconds does not become a ring of its own.
-    if(p.health && !p.health.final){
-      p.health.final=true;
+    // Log once per outage. Never change the playback surface or infer
+    // completion from a network error, even if the session disappeared.
+    if(!p.healthPollFailed?.()){
+      p.healthPollFailed=current;
       raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});
       updateStats();
     }
-    else if(!p.health) p.health=null;
   }
 }
 setInterval(()=>{ pollSessionHealth().catch(()=>{}); }, 2000);
 // How long a paused player may stay silent before it beats anyway, even with
 // nothing to report. Chosen from the shortest deadline any reader of this route
 // holds: Trakt removes a session whose last beat is older than `IDLE_PAUSE`
-// (150 s, `crates/plurxd/src/trakt.rs`) and its sweep runs once a minute, so a
+// (150 s, `crates/plurxd-base/src/trakt.rs`) and its sweep runs once a minute, so a
 // floor of 60 s cannot let a session fall out of that map.
 const PAUSED_BEAT_FLOOR_MS=60000;
 async function reportProgress(fileId, ended, attachedOwner){
@@ -648,7 +1372,8 @@ async function reportProgress(fileId, ended, attachedOwner){
   const fileContext=playbackFileContextForPlayer(p),shared=fileContext.source_ref.kind!=="local";
   if(shared&&!fileContext.session_id)return;
   const video=document.getElementById("video");
-  const posMs=Math.round((p.bookOffset||0)+((p.offset||0)+ (video.currentTime||0))*1000);
+  const posMs=(p.bookOffset||0)+(p.mediaAttachment?.naturalEndMs
+    ??Math.round(((p.offset||0)+(video.currentTime||0))*1000));
   // A zero beat needs a witness; a beat with a position in it does not.
   //
   // When a session never publishes a playlist the element sits at readyState 0
@@ -684,17 +1409,17 @@ async function reportProgress(fileId, ended, attachedOwner){
   // the REPEAT, not the beat, because three readers of this route care about
   // when a beat arrives and not only about the number in it:
   //
-  //   `crates/plurxd/src/delivery.rs` — a direct play has no session of its own
+  //   `crates/plurxd-base/src/delivery.rs` — a direct play has no session of its own
   //     anywhere on the server, and `DirectPlays` prunes at `IDLE_TIMEOUT`
   //     (30 s). A viewer who paused with the film already buffered issues no
   //     further range requests, so this beat is the only thing keeping them on
   //     the Activity page. Direct play is exempt and keeps every beat.
-  //   `crates/plurxd/src/trakt.rs` — `sweep_loop` REMOVES a session whose last
+  //   `crates/plurxd-base/src/trakt.rs` — `sweep_loop` REMOVES a session whose last
   //     beat is older than `IDLE_PAUSE` (150 s) and scrobbles a pause; a
   //     removed session never scrobbles its stop, so the watched flip would be
   //     lost for anyone who paused for three minutes. `PAUSED_BEAT_FLOOR_MS`
   //     keeps one beat a minute going out so that never happens.
-  //   `crates/plurxd/src/progress.rs` — the ten-second commit coalescer. It
+  //   `crates/plurxd-base/src/progress.rs` — the ten-second commit coalescer. It
   //     bounds the STORE write, not the request, and is indifferent to cadence.
   //
   // The plan (§3.6 item 3) asked for an unconditional skip on an unchanged
@@ -740,6 +1465,10 @@ function closePlayer(options={}){
     }
   }
   const closingWatch=watchDetach();
+  // The channels page stage outlives a re-tune (programme boundary, another
+  // channel, Watch from start) so the page does not jump; any other close
+  // gives the page its space back.
+  if(closingWatch?.channelStage&&!options.keepChannelStage)closingWatch.channelStage.remove();
   const closingGeneration=WATCH_GENERATION;
   const closingRoute=location.hash;
   let settleClose;
@@ -805,10 +1534,16 @@ function closePlayer(options={}){
   if(PLAYER) PLAYER.preplay=null;
   stopPlayerTimers();
   if(PLAYER&&PLAYER.controlFrameCancel) PLAYER.controlFrameCancel();
-  clearInterval(STATS_TIMER); STATS_TIMER=null; teardownHls();
+  playbackInfoClose(PI_PLAYER,{restore:false,unpin:true}); teardownHls();
   // Native pipelines have no hls.js instance, so timer/control teardown may
   // perform the first rollback and restore a handle after the early clear.
-  if(PLAYER){PLAYER.sessionId=null;PLAYER.sharedDirect=null;}
+  if(PLAYER){
+    PLAYER.sessionId=null;
+    PLAYER.sharedDirect=null;
+    // The next Play or Resume is a fresh start even though Close keeps PLAYER.
+    // Sending the old reporter's ordering floor makes it look like an in-play restart.
+    PLAYER.controlSequenceFloor=0;
+  }
   // First-frame rollback can have replaced #video since Close began. Clear
   // the restored authoritative source, rather than its disposed successor.
   video=document.getElementById("video")||video;
@@ -817,10 +1552,8 @@ function closePlayer(options={}){
   // The attempt is over, so every fault about it is about nothing. §3.6: the
   // model resets with the player.
   resetPlaybackSurface();
-  const ov=document.getElementById("statsov"); if(ov){ ov.classList.remove("on"); ov.style.top=""; }
   const pm=document.getElementById("pmenu"); if(pm) pm.classList.remove("on","low");
   if(PLAYER&&PLAYER._menuOpener&&PLAYER._menuOpener.setAttribute) PLAYER._menuOpener.setAttribute("aria-expanded","false");
-  const sb=document.getElementById("statsbtn"); if(sb){ sb.classList.remove("on"); if(sb.setAttribute) sb.setAttribute("aria-expanded","false"); }
   const sk=document.getElementById("pskip"); if(sk){ sk.innerHTML=""; sk.dataset.k=""; }
   const pl=document.getElementById("player"); if(pl) pl.classList.remove("idle","statson");
   [...video.querySelectorAll("track")].forEach(t=>t.remove());
@@ -962,8 +1695,8 @@ function applyPlayerOutcome(outcome,ctx={}){
       const menu=document.getElementById("pmenu");
       const open=menu&&menu.classList.contains("on")?menu:document.getElementById("statsov");
       if(!open||!open.classList.contains("on")) return false;
-      const items=Array.from(new Set(Array.from(
-        open.querySelectorAll('button:not([disabled]),summary,[data-stats-mode]:not([disabled])'))));
+      const items=open===menu?Array.from(new Set(Array.from(
+        open.querySelectorAll('button:not([disabled]),summary')))):piFocusables(open);
       if(!items.length) return false;
       const at=items.indexOf(document.activeElement);
       const forward=direction==="down"||direction==="right";
@@ -1013,7 +1746,8 @@ window.addEventListener("blur",()=>{ PLAYER_SEEK_GESTURE.blur(PLAYER); });
 // inside them belongs to `menu_focus` above — one answer, one place.
 ["pmenu","statsov"].forEach(id=>document.getElementById(id).addEventListener("keydown",e=>{
   if(e.key!=="Tab"||!e.currentTarget.classList.contains("on")) return;
-  const items=Array.from(e.currentTarget.querySelectorAll('button:not([disabled]),summary,[data-stats-mode]:not([disabled])'));
+  if(id==="statsov"){ piCycleTab(e.currentTarget,e); return; }
+  const items=Array.from(e.currentTarget.querySelectorAll('button:not([disabled]),summary'));
   if(!items.length) return;
   const first=items[0],last=items[items.length-1];
   if(e.shiftKey&&document.activeElement===first){ e.preventDefault(); last.focus(); }
