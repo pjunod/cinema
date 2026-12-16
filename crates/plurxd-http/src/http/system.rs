@@ -6819,8 +6819,8 @@ pub(crate) struct MetricsState {
     route_cache: Arc<crate::media_sessions::RouteCacheMetrics>,
     applied: plurx_core::store::AppliedViewMetrics,
     cluster_directory: crate::cluster::Directory,
-    /// The Plex sessions this node holds, for their node-local gauge.
-    sharing: Arc<crate::sharing::SharingManager>,
+    /// Node-local account labels for the Plex session gauge.
+    plex_session_accounts: Vec<crate::plex_source::account::TokenSource>,
 }
 
 impl FromRef<AppState> for MetricsState {
@@ -6845,7 +6845,7 @@ impl FromRef<AppState> for MetricsState {
             route_cache: state.media_sessions.route_cache_metrics(),
             applied: state.applied.metrics_handle(),
             cluster_directory: state.cluster.directory(),
-            sharing: Arc::clone(&state.sharing),
+            plex_session_accounts: state.sharing.plex_sessions.by_account(),
         }
     }
 }
@@ -7523,7 +7523,7 @@ pub(crate) async fn metrics(
     );
     let process_metrics = process_metrics
         + &super::shared_source_playback::source_start_refusals_prometheus()
-        + &crate::plex_source::metrics::prometheus(&state.sharing.plex_sessions);
+        + &crate::plex_source::metrics::prometheus(&state.plex_session_accounts);
     let analysis_runtime_metrics = state.analysis.prometheus(&state.node_id);
     let live_tv_metrics = state.live_tv.prometheus();
     let backup_metrics = state.backup.prometheus();

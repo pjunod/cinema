@@ -413,6 +413,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/setup"
         | "/api/v1/auth/login"
         | "/api/v1/auth/logout"
+        | "/api/v1/plex/account"
+        | "/api/v1/plex/account/link"
         | "/api/v1/users"
         | "/api/v1/users/{id}"
         | "/api/v1/users/{id}/grants"

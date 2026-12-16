@@ -228,7 +228,8 @@ async fn no_plex_token_reaches_a_log_line_or_a_response() {
     bodies.push(refused.to_string());
     let (_, refused, _) = browse(&h).await;
     bodies.push(refused.to_string());
-    let metrics = crate::plex_source::metrics::prometheus(&h.state().sharing.plex_sessions);
+    let accounts = h.state().sharing.plex_sessions.by_account();
+    let metrics = crate::plex_source::metrics::prometheus(&accounts);
     bodies.push(metrics);
     let logs = String::from_utf8(logs.0.lock().expect("logs").clone()).expect("utf-8");
     assert!(

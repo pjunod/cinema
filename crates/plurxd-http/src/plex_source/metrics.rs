@@ -191,7 +191,7 @@ const ACCOUNTS: [(TokenSource, &str); 3] = [
 ];
 
 /// The Plex source connector's series, for `/metrics`.
-pub(crate) fn prometheus(sessions: &super::playback::PlexSessions) -> String {
+pub(crate) fn prometheus(held_accounts: &[TokenSource]) -> String {
     let mut out = String::from(
         "# HELP plurx_plex_source_requests_total Requests the Plex source connector sent to plex.tv and Plex Media Servers on this node, by endpoint and HTTP outcome (transport: no answer; cancelled: the caller stopped waiting).\n\
          # TYPE plurx_plex_source_requests_total counter\n",
@@ -206,9 +206,8 @@ pub(crate) fn prometheus(sessions: &super::playback::PlexSessions) -> String {
         "# HELP plurx_plex_source_sessions Plex sessions this node holds, by whose token plays them. Node-local: an import's transcode budget is cluster-wide, so add every node's value.\n\
          # TYPE plurx_plex_source_sessions gauge\n",
     );
-    let held = sessions.by_account();
     for (source, label) in ACCOUNTS {
-        let count = held.iter().filter(|s| **s == source).count();
+        let count = held_accounts.iter().filter(|s| **s == source).count();
         let _ = writeln!(
             out,
             "plurx_plex_source_sessions{{account=\"{label}\"}} {count}"
@@ -294,7 +293,7 @@ mod tests {
             super::super::scrobble::Mark::Unscrobble,
             MarkOutcome::Refused,
         );
-        let text = prometheus(&Default::default());
+        let text = prometheus(&[]);
         let samples: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
         let mut names: Vec<&str> = samples
             .iter()
