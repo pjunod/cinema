@@ -38,6 +38,27 @@ impl Segmenter {
         starts: Vec<u64>,
         limits: FiniteSegmenterLimits,
     ) -> Result<Self, Fmp4Error> {
+        Self::following_finite(init, policy, start_index, starts, limits, true)
+    }
+
+    pub(crate) fn following_copy_bounded(
+        init: Init,
+        policy: CutPolicy,
+        start_index: u64,
+        starts: Vec<u64>,
+        limits: FiniteSegmenterLimits,
+    ) -> Result<Self, Fmp4Error> {
+        Self::following_finite(init, policy, start_index, starts, limits, false)
+    }
+
+    fn following_finite(
+        init: Init,
+        policy: CutPolicy,
+        start_index: u64,
+        starts: Vec<u64>,
+        limits: FiniteSegmenterLimits,
+        encoded: bool,
+    ) -> Result<Self, Fmp4Error> {
         limits.validate()?;
         if init
             .video()
@@ -51,7 +72,11 @@ impl Segmenter {
                 "finite segmenter requires ordinary AVC".into(),
             ));
         }
-        let mut segmenter = Self::following_encoded(init, policy, start_index, starts)?;
+        let mut segmenter = if encoded {
+            Self::following_encoded(init, policy, start_index, starts)?
+        } else {
+            Self::following(init, policy, start_index, starts)?
+        };
         segmenter.reserve_pending_fragments(limits.retained_fragments)?;
         segmenter.finite_limits = Some(limits);
         Ok(segmenter)

@@ -37,6 +37,7 @@ pub(super) fn change(
         return Err(codec::invalid());
     }
     v2::validate_retained_assets_v2(&proof.target_manifest, custody)?;
+    custody.validate_indexed_output_source(source)?;
     let mut envelopes = Vec::new();
     let mut statement = tx.prepare(
         "SELECT identity_json,phase FROM members WHERE obligation_id=?1 ORDER BY member_id",

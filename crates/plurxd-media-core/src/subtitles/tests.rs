@@ -408,7 +408,7 @@ fn production_window_future_keeps_copy_buffers_off_the_poll_stack() {
 /// actually consulted — the HTTP boundary only forwards the anchor.
 #[tokio::test]
 async fn a_failed_whole_track_lets_a_window_past_the_midpoint_start() {
-    let dir = tempfile::tempdir().expect("cache dir");
+    let dir = crate::test_tempdir().expect("cache dir");
     let mut file = media_file(dir.path().join("past-midpoint.mkv"));
     // An hour, so the midpoint is well clear of the window span below.
     file.duration_ms = Some(3_600_000);
@@ -1180,7 +1180,7 @@ async fn a_cue_indexed_track_is_extracted_without_demuxing_the_source() {
         eprintln!("skipping: ffmpeg/ffprobe not installed");
         return;
     }
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = crate::test_tempdir().expect("dir");
     let indexed = cue_indexed_file(dir.path(), 9_101, Default::default());
     let sparse = dir.path().join("sparse.vtt");
     extract_vtt(&sparse, &indexed, 0, TEST_WORK)
@@ -1223,7 +1223,7 @@ async fn a_cue_indexed_window_reads_only_its_span() {
         eprintln!("skipping: ffmpeg/ffprobe not installed");
         return;
     }
-    let dir = tempfile::tempdir().expect("dir");
+    let dir = crate::test_tempdir().expect("dir");
     let fixture = || Fixture {
         clusters: vec![
             (0, vec![Block::media(0), Block::text(2, 100, "before", 900)]),
@@ -1322,7 +1322,7 @@ async fn a_cold_window_recovers_cues_older_than_its_preroll() {
 
 #[tokio::test]
 async fn canceled_sparse_attempt_cannot_turn_into_full_source_demux() {
-    let directory = tempfile::tempdir().expect("subtitle fixture");
+    let directory = crate::test_tempdir().expect("subtitle fixture");
     let file = media_file(directory.path().join("must-not-open-source.mkv"));
     let output = directory.path().join("must-not-publish.vtt");
     let cancellation = tokio_util::sync::CancellationToken::new();

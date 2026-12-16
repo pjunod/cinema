@@ -435,6 +435,11 @@ COVERAGE_WORKFLOW_BASES = {
     '8f69132baecf34f77c9326655ad623a107287c612409496d439489fbc898e0bf': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Only the Android APK upload retention changes from 8f69132b. Forgejo
+    # rounds one requested day down to zero, stranding queued consumers.
+    'da4b0a9860008594c501770dd0372741927fd0590117af86723ab447882f3efe': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
 }
 
 

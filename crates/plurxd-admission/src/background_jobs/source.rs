@@ -609,21 +609,27 @@ impl crate::source_budget::SourceBudget for SourceReadBudget {
 }
 
 tokio::task_local! { static SOURCE_BUDGET: Arc<SourceReadBudget>; }
-pub async fn budgeted<T>(
-    budget: Arc<SourceReadBudget>,
-    work: impl std::future::Future<Output = T>,
-) -> T {
+
+/// The read-only and concrete budget scopes around one boxed operation.
+pub type BudgetedWork<F> = tokio::task::futures::TaskLocalFuture<
+    Arc<SourceReadBudget>,
+    tokio::task::futures::TaskLocalFuture<
+        Arc<dyn crate::source_budget::SourceBudget>,
+        std::pin::Pin<Box<F>>,
+    >,
+>;
+
+/// A plain fn, not `async fn`: each `async fn` layer here kept another full
+/// copy of `work`, and the two nested scopes tripled the analysis and
+/// fragment-index futures (plurxd c0a57a44 stack overflow).
+pub fn budgeted<F: std::future::Future>(budget: Arc<SourceReadBudget>, work: F) -> BudgetedWork<F> {
     // The read-only view and concrete handle share one spend ledger.
     let read_budget = Arc::clone(&budget);
-    // Both scopes take their future by value, and an async fn keeps a moved
-    // argument beside the wrapped copy (rust-lang/rust#62958): held inline,
-    // every caller's work was stored about three times over. Box it once.
-    SOURCE_BUDGET
-        .scope(
-            budget,
-            crate::source_budget::scope(read_budget, Box::pin(work)),
-        )
-        .await
+    // Keep large probe futures off the daemon worker stack.
+    SOURCE_BUDGET.scope(
+        budget,
+        crate::source_budget::scope(read_budget, Box::pin(work)),
+    )
 }
 pub fn source_budget() -> Option<Arc<SourceReadBudget>> {
     SOURCE_BUDGET.try_with(Arc::clone).ok()
@@ -685,6 +691,29 @@ mod tests {
 
         assert!(source_budget().is_none());
         assert!(crate::source_budget::current().is_none());
+        active.finish().await;
+    }
+
+    /// Regression for the plurxd c0a57a44 tokio-worker stack overflow: each
+    /// nested `async fn` scope kept another full copy of `work`, tripling the
+    /// analysis and fragment-index futures that run under this budget.
+    #[tokio::test]
+    async fn budgeted_holds_one_copy_of_its_work() {
+        async fn large_work() -> usize {
+            let held = std::hint::black_box([3_u8; 64 * 1024]);
+            tokio::task::yield_now().await;
+            held.iter().map(|byte| usize::from(*byte)).sum()
+        }
+        let (_, _, active) = crate::background_jobs::tests::active().await;
+        let work = std::mem::size_of_val(&large_work());
+        assert!(work >= 64 * 1024, "fixture must be large: {work}");
+        let wrapped = budgeted(active.fence().source_budget(), large_work());
+        assert!(
+            std::mem::size_of_val(&wrapped) < work + 1024,
+            "budgeted holds {} bytes for {work} bytes of work",
+            std::mem::size_of_val(&wrapped)
+        );
+        assert_eq!(wrapped.await, 3 * 64 * 1024);
         active.finish().await;
     }
 

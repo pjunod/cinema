@@ -5276,7 +5276,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/tests/chunk_03.rs" = 23
 "crates/plurxd-http/src/http/hls/tests/chunk_04.rs" = 16
 "crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 6
-"crates/plurxd-http/src/http/hls/tests/chunk_06.rs" = 10
+# Overlapping creates hold the retry sleep inside the test timeout.
+"crates/plurxd-http/src/http/hls/tests/chunk_06.rs" = 12
 # Split negotiation bounds the existing quorum capability observation
 # inside the public start deadline.
 "crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 13
@@ -5440,7 +5441,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/subtitle_text_translation/manager.rs" = 1
 "crates/plurxd-media-core/src/subtitle_text_translation/mod.rs" = 2
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 12
-"crates/plurxd-media-core/src/subtitle_translation/manager.rs" = 7
+"crates/plurxd-media-core/src/subtitle_translation/manager.rs" = 8
 "crates/plurxd-media-core/src/subtitle_translation/mod.rs" = 3
 "crates/plurxd-media-core/src/subtitle_translation/promotion.rs" = 2
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 6

@@ -223,7 +223,7 @@ fn original_owner_with_producer(
         reject_prepare,
         generation_epoch,
         continuous_entry_deadline,
-        producer,
+        Some(producer),
         loader_env,
         native_root,
     );
@@ -236,7 +236,7 @@ fn original_request_with_producer(
     reject_prepare: bool,
     generation_epoch: u64,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
-    producer: SoftwareAvcPumpPlan,
+    producer: Option<SoftwareAvcPumpPlan>,
     loader_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     native_root: Option<&Path>,
 ) -> (Arc<NodeResourceRuntime>, SoftwareVodRequest) {
@@ -288,7 +288,7 @@ fn fixture_request(
     root: &Path,
     source: PathBuf,
     (producer, loader_env, native): (
-        SoftwareAvcPumpPlan,
+        Option<SoftwareAvcPumpPlan>,
         Vec<(std::ffi::OsString, std::ffi::OsString)>,
         bool,
     ),
@@ -296,55 +296,8 @@ fn fixture_request(
     reject_prepare: bool,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
 ) -> SoftwareVodRequest {
-    let source = std::fs::canonicalize(source).expect("actual source path");
-    let metadata = std::fs::metadata(&source).expect("actual source metadata");
-    let identity = crate::source_identity::SourceIdentity::from_metadata(&metadata);
-    let probe_bytes = crate::testfixtures::run(
-        std::process::Command::new(crate::testfixtures::ffprobe())
-            .args([
-                "-v",
-                "error",
-                "-show_streams",
-                "-show_format",
-                "-of",
-                "json",
-            ])
-            .arg(&source),
-    );
-    let document: serde_json::Value =
-        serde_json::from_slice(&probe_bytes).expect("actual probe JSON");
-    let probe = crate::scan::probe::parse_probe_json(&document);
-    let file = MediaFile {
-        audio_equivalence: Vec::new(),
-        id: 1,
-        item_id: 1,
-        path: source.clone(),
-        size: i64::try_from(metadata.len()).expect("source size"),
-        mtime: identity.mtime,
-        duration_ms: probe.duration_ms,
-        container: probe.container,
-        video_codec: probe.video_codec,
-        video_codec_tag: probe.video_codec_tag,
-        field_order: probe.field_order,
-        video_profile: probe.video_profile,
-        width: probe.width,
-        height: probe.height,
-        bit_depth: probe.bit_depth,
-        hdr: probe.hdr,
-        hdr_format: probe.hdr_format,
-        max_cll: probe.max_cll,
-        max_fall: probe.max_fall,
-        mastering_max_luminance: probe.mastering_max_luminance,
-        luminance_source: probe.luminance_source,
-        dolby_vision: probe.dolby_vision,
-        bitrate: probe.bitrate,
-        audio_streams: probe.audio_streams,
-        subtitle_streams: probe.subtitle_streams,
-        downloaded_subtitles: Vec::new(),
-        scanned_at: 1,
-        audio_offset_ms: 0,
-        probed: true,
-    };
+    let (file, identity, document) = probe_fixture_media_source(&source);
+    let source = file.path.clone();
     let executable_path = executable_path(&crate::testfixtures::ffmpeg());
     let executable_metadata =
         std::fs::metadata(&executable_path).expect("actual executable metadata");
@@ -397,53 +350,53 @@ fn fixture_request(
         .expect("actual execution");
     let grid = VodFrameGrid::new(24, 1).expect("original pump grid");
     let engine_objects = if native {
-        let executable = &executable_path;
-        let report = crate::testfixtures::run(std::process::Command::new("ldd").arg(executable));
-        let report = std::str::from_utf8(&report).expect("actual loader dependency output");
-        assert!(
-            !report.contains("not found"),
-            "actual loader closure: {report}"
-        );
-        let mut paths = vec![executable.clone()];
-        for line in report.lines() {
-            let path = if let Some((_, resolved)) = line.split_once("=>") {
-                resolved.split_whitespace().next()
-            } else {
-                line.split_whitespace().next()
-            };
-            if let Some(path) = path.filter(|path| path.starts_with('/')) {
-                paths.push(std::fs::canonicalize(path).expect("actual loader object"));
-            }
-        }
-        paths.sort_unstable();
-        paths.dedup();
-        paths
-            .into_iter()
-            .map(engine_object_version)
-            .collect::<Vec<_>>()
+        native_fixture_engine_objects(&executable_path)
     } else {
         vec![engine_object_version(executable_path.clone())]
     };
-    let command = SoftwareAvcCommand::compile(
-        &file,
-        &plan,
-        &execution,
-        grid,
-        1.0,
-        false,
-        VodSourceClock::ProducerDefaultZero,
-        SoftwareAvcExecutable::new(
-            executable_path.clone(),
-            executable_identity,
-            &executable_digest,
-        )
-        .expect("actual executable plan"),
-        FiniteEngineSnapshot::from_captured(&engine_objects, None)
-            .expect("actual engine metadata fence"),
-        loader_env,
-        root.to_owned(),
+    let executable = SoftwareAvcExecutable::new(
+        executable_path.clone(),
+        executable_identity,
+        &executable_digest,
     )
-    .expect("fixed software command");
+    .expect("actual executable plan");
+    let snapshot = FiniteEngineSnapshot::from_captured(&engine_objects, None)
+        .expect("actual engine metadata fence");
+    let (command, producer) = match producer {
+        Some(producer) => (
+            SoftwareAvcCommand::compile(
+                &file,
+                &plan,
+                &execution,
+                grid,
+                1.0,
+                false,
+                VodSourceClock::ProducerDefaultZero,
+                executable,
+                snapshot,
+                loader_env,
+                root.to_owned(),
+            )
+            .expect("fixed software command"),
+            producer,
+        ),
+        None => {
+            assert!(native);
+            let input = indexed_fixture_plan(&file, identity, executable.path());
+            let (command, producer, binding) = SoftwareAvcCommand::compile_indexed_one_entry(
+                file.clone(),
+                identity,
+                executable,
+                snapshot,
+                root.to_owned(),
+                input,
+            )
+            .expect("same source and fixed indexed command");
+            assert_eq!(command.indexed_binding(), Some(binding));
+            (command, producer)
+        }
+    };
+    let indexed_binding = command.indexed_binding();
     let mut vector = ResourceVector {
         cpu_ns_per_second: 1_000_000_000,
         peak_memory_bytes: 256 * 1024 * 1024,
@@ -492,7 +445,8 @@ fn fixture_request(
         rebound: None,
         rendition_id: "original-finite".into(),
         generation_epoch,
-        recipe_source_binding: "actual-original-source".into(),
+        recipe_source_binding: indexed_binding
+            .map_or_else(|| "actual-original-source".into(), hex::encode),
         command,
         producer,
         sources: vec![FiniteSourceRequest {
@@ -503,7 +457,7 @@ fn fixture_request(
             scanner_mtime: file.mtime,
         }],
         segment_count: 1,
-        encoded_process_marker: true,
+        encoded_process_marker: indexed_binding.is_none(),
         demand: WorkloadDemand {
             resources: Metric::Known(vector),
             limit_epoch: 1,
@@ -551,7 +505,7 @@ pub(in crate::adaptive_resources::runtime) fn original_native_successor_requests
         false,
         SoftwareVodRequest::INITIAL_GENERATION_EPOCH,
         None,
-        producer,
+        Some(producer),
         native_fixture_loader_env(),
         Some(delegated),
     );
@@ -559,12 +513,232 @@ pub(in crate::adaptive_resources::runtime) fn original_native_successor_requests
         &runtime,
         root,
         root.join("source.mkv"),
-        (next_producer, native_fixture_loader_env(), true),
+        (Some(next_producer), native_fixture_loader_env(), true),
         original.generation_epoch + 1,
         false,
         None,
     );
     (runtime, original, next)
+}
+
+pub(in crate::adaptive_resources::runtime) fn original_indexed_native_request(
+    root: &Path,
+    delegated: &Path,
+) -> (Arc<NodeResourceRuntime>, SoftwareVodRequest) {
+    original_request_with_producer(
+        root,
+        false,
+        SoftwareVodRequest::INITIAL_GENERATION_EPOCH,
+        None,
+        None,
+        Vec::new(),
+        Some(delegated),
+    )
+}
+
+fn probe_fixture_media_source(
+    source: &Path,
+) -> (
+    MediaFile,
+    crate::source_identity::SourceIdentity,
+    serde_json::Value,
+) {
+    let source = std::fs::canonicalize(source).expect("actual source path");
+    let metadata = std::fs::metadata(&source).expect("actual source metadata");
+    let identity = crate::source_identity::SourceIdentity::from_metadata(&metadata);
+    let probe_bytes = crate::testfixtures::run(
+        std::process::Command::new(crate::testfixtures::ffprobe())
+            .args([
+                "-v",
+                "error",
+                "-show_streams",
+                "-show_format",
+                "-of",
+                "json",
+            ])
+            .arg(&source),
+    );
+    let document: serde_json::Value =
+        serde_json::from_slice(&probe_bytes).expect("actual probe JSON");
+    let probe = crate::scan::probe::parse_probe_json(&document);
+    let file = MediaFile {
+        audio_equivalence: Vec::new(),
+        id: 1,
+        item_id: 1,
+        path: source.clone(),
+        size: i64::try_from(metadata.len()).expect("source size"),
+        mtime: identity.mtime,
+        duration_ms: probe.duration_ms,
+        container: probe.container,
+        video_codec: probe.video_codec,
+        video_codec_tag: probe.video_codec_tag,
+        field_order: probe.field_order,
+        video_profile: probe.video_profile,
+        width: probe.width,
+        height: probe.height,
+        bit_depth: probe.bit_depth,
+        hdr: probe.hdr,
+        hdr_format: probe.hdr_format,
+        max_cll: probe.max_cll,
+        max_fall: probe.max_fall,
+        mastering_max_luminance: probe.mastering_max_luminance,
+        luminance_source: probe.luminance_source,
+        dolby_vision: probe.dolby_vision,
+        bitrate: probe.bitrate,
+        audio_streams: probe.audio_streams,
+        subtitle_streams: probe.subtitle_streams,
+        downloaded_subtitles: Vec::new(),
+        scanned_at: 1,
+        audio_offset_ms: 0,
+        probed: true,
+    };
+    (file, identity, document)
+}
+
+fn native_fixture_engine_objects(executable: &Path) -> Vec<(PathBuf, String)> {
+    let report = crate::testfixtures::run(std::process::Command::new("ldd").arg(executable));
+    let report = std::str::from_utf8(&report).expect("actual loader dependency output");
+    assert!(
+        !report.contains("not found"),
+        "actual loader closure: {report}"
+    );
+    let mut paths = vec![executable.to_owned()];
+    for line in report.lines() {
+        let path = if let Some((_, resolved)) = line.split_once("=>") {
+            resolved.split_whitespace().next()
+        } else {
+            line.split_whitespace().next()
+        };
+        if let Some(path) = path.filter(|path| path.starts_with('/')) {
+            paths.push(std::fs::canonicalize(path).expect("actual loader object"));
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    paths.into_iter().map(engine_object_version).collect()
+}
+
+pub(in crate::adaptive_resources::runtime) fn fresh_indexed_verification_profile(
+    root: &Path,
+) -> (SoftwareAvcCommand, SoftwareAvcPumpPlan, FiniteSourceRequest) {
+    let (file, identity, _) = probe_fixture_media_source(&root.join("source.mkv"));
+    let path = executable_path(&crate::testfixtures::ffmpeg());
+    let executable_identity =
+        crate::source_identity::SourceIdentity::from_metadata(&std::fs::metadata(&path).unwrap());
+    let executable_digest = hex::encode(Sha256::digest(std::fs::read(&path).unwrap()));
+    let snapshot =
+        FiniteEngineSnapshot::from_captured(&native_fixture_engine_objects(&path), None).unwrap();
+    let executable =
+        SoftwareAvcExecutable::new(path.clone(), executable_identity, &executable_digest).unwrap();
+    let input = indexed_fixture_plan(&file, identity, &path);
+    let source = FiniteSourceRequest {
+        path: file.path.clone(),
+        media_file_id: file.id.to_string(),
+        object_version: identity.render_s1(),
+        scanner_size: file.size,
+        scanner_mtime: file.mtime,
+    };
+    let (command, pump, _) = SoftwareAvcCommand::compile_indexed_one_entry(
+        file,
+        identity,
+        executable,
+        snapshot,
+        root.to_owned(),
+        input,
+    )
+    .unwrap();
+    (command, pump, source)
+}
+
+fn indexed_fixture_plan(
+    file: &MediaFile,
+    identity: crate::source_identity::SourceIdentity,
+    executable: &Path,
+) -> IndexedAvcPlanInput {
+    use crate::fmp4::{
+        self, CutPolicy, FiniteSegmenterLimits, FragmentReaderBounds, MergeMemoryLimits,
+    };
+    use crate::segplan::{self, FragmentIndex, IndexRow, TrackDurations};
+    use crate::vod_generation::{self, GenerationMemoryLimits};
+
+    let video = CopyVideoOptions::new(false, false);
+    let index_bytes = crate::testfixtures::run(
+        std::process::Command::new(executable).args(copy_index_pipe_args(file, video)),
+    );
+    let mut parser = fmp4::FragmentReader::new();
+    parser.push(&index_bytes);
+    let Some(fmp4::Unit::Init(init)) = parser.next_unit().unwrap() else {
+        panic!("actual index init");
+    };
+    let timescale = init.video().unwrap().timescale;
+    let mut rows = Vec::new();
+    while let Some(fmp4::Unit::Fragment(fragment)) = parser.next_unit().unwrap() {
+        rows.push(IndexRow::from_fragment(&fragment, &init).unwrap());
+    }
+    assert_eq!(rows.len(), 1, "short fixture has only the zero-origin row");
+    let source = segplan::SourceIdentity::new(
+        identity.size,
+        identity.mtime,
+        segplan::argv_fingerprint(&indexed_copy_video_args(file, video)),
+    );
+    let mut index = FragmentIndex::new(
+        timescale,
+        rows,
+        hex::encode(Sha256::digest(&init.bytes)),
+        source,
+    );
+    index.promotion.indexed_hdr10_metadata = true;
+    let policy = CutPolicy::new(1, 1, 1024 * 1024, 2, timescale);
+    let plan = segplan::plan_copy(
+        &index,
+        &policy,
+        &TrackDurations {
+            video_ms: file.duration_ms.unwrap_or_default(),
+            audio_ms: 0,
+            audio_bits_per_second: 0,
+        },
+    );
+    assert_eq!(plan.len(), 1);
+    let parser_bytes = vod_generation::copy_parser_input_bytes(&plan);
+    let memory = GenerationMemoryLimits {
+        reader: FragmentReaderBounds {
+            buffer_bytes: parser_bytes,
+            unit_bytes: parser_bytes,
+            max_tracks: 8,
+            max_runs: 64,
+            max_samples: 4096,
+        },
+        read_chunk_bytes: 4096,
+        retained_fragment_memory_bytes: 16 * 1024 * 1024,
+        retained_fragments: 4,
+        init_memory_bytes: 1024 * 1024,
+        segmenter: FiniteSegmenterLimits {
+            merge: MergeMemoryLimits {
+                workspace_bytes: 1024 * 1024,
+                output_bytes: 1024 * 1024,
+                max_tracks: 8,
+                max_samples: 4096,
+            },
+            prefix_memory_bytes: 1024 * 1024,
+            split_memory_bytes: 4 * 1024 * 1024,
+            published_batch_bytes: 1024 * 1024,
+            retained_fragments: 4,
+        },
+    };
+    let contract = fmp4::copy_video_init_contract_sha256(&init)
+        .unwrap()
+        .into_bytes()
+        .try_into()
+        .unwrap();
+    IndexedAvcPlanInput {
+        plan,
+        index,
+        cut_policy: policy,
+        memory,
+        video_init_contract_sha256: contract,
+        diagnostic_bytes: 4096,
+        metadata_bytes: 1024,
+    }
 }
 
 fn engine_object_version(path: PathBuf) -> (PathBuf, String) {
@@ -589,13 +763,13 @@ async fn exact_recent_service_uses_ordinary_admission_before_local_trial() {
     use crate::resource_history::CostSample;
     use crate::resource_policy::TrialRefusal;
 
-    let root = tempfile::tempdir().expect("actual software routing fixture");
+    let root = crate::test_tempdir().expect("actual software routing fixture");
     let (runtime, mut request) = original_request_with_producer(
         root.path(),
         false,
         1,
         None,
-        super::tests::pump_plan(),
+        Some(super::tests::pump_plan()),
         Vec::new(),
         None,
     );
@@ -694,7 +868,7 @@ async fn exact_recent_service_uses_ordinary_admission_before_local_trial() {
 
 #[tokio::test]
 async fn expired_original_continuous_cutoff_refuses_r_before_any_reservation() {
-    let root = tempfile::tempdir().expect("actual software cutoff fixture");
+    let root = crate::test_tempdir().expect("actual software cutoff fixture");
     let clock = Arc::new(crate::cluster::clock::ClusterClockGuard::new(false));
     let original = clock
         .capture_continuous()
@@ -720,7 +894,7 @@ async fn expired_original_continuous_cutoff_refuses_r_before_any_reservation() {
 
 #[tokio::test]
 async fn zero_typed_software_generation_refuses_before_any_reservation() {
-    let root = tempfile::tempdir().expect("actual software generation fixture");
+    let root = crate::test_tempdir().expect("actual software generation fixture");
     let (runtime, result) = original_owner_at_generation(root.path(), false, 0);
     let Err(error) = result else {
         panic!("zero typed generation must not allocate an owner");
@@ -789,7 +963,7 @@ async fn finish_same_ticket(
 #[tokio::test]
 async fn grouped_finite_input_arm_refunds_before_and_between_native_source_opens() {
     for open_first in [false, true] {
-        let root = tempfile::tempdir().expect("durable finite input fixture");
+        let root = crate::test_tempdir().expect("durable finite input fixture");
         let (runtime, mut owner) = original_owner(root.path(), false);
         owner
             .prepare(deadline())
@@ -819,7 +993,7 @@ async fn grouped_finite_input_arm_refunds_before_and_between_native_source_opens
 
 #[tokio::test]
 async fn accepted_finite_cleanup_ignores_new_admission_epoch_but_waits_for_original_app_aliases() {
-    let root = tempfile::tempdir().expect("durable finite fixture");
+    let root = crate::test_tempdir().expect("durable finite fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     assert!(runtime
         .acknowledge_finite_preparation_for_cleanup(&owner.preparation)
@@ -845,7 +1019,7 @@ async fn accepted_finite_cleanup_ignores_new_admission_epoch_but_waits_for_origi
 /// unadopted grant is gone with the process) recovers no charge at all.
 #[tokio::test]
 async fn a_successor_close_rebinds_the_charge_and_a_restart_before_its_prepare_refunds_whole() {
-    let root = tempfile::tempdir().expect("durable finite fixture");
+    let root = crate::test_tempdir().expect("durable finite fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     assert!(runtime
         .acknowledge_finite_preparation_for_cleanup(&owner.preparation)
@@ -915,7 +1089,7 @@ async fn a_successor_close_rebinds_the_charge_and_a_restart_before_its_prepare_r
 /// its predecessor never closed) leaves no family registered in the book.
 #[tokio::test]
 async fn an_abandoned_successor_demand_unregisters_its_family() {
-    let root = tempfile::tempdir().expect("durable finite fixture");
+    let root = crate::test_tempdir().expect("durable finite fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     let demand = owner.successor_demand().expect("a successor demand");
     let family = demand.family;
@@ -939,7 +1113,7 @@ async fn an_abandoned_successor_demand_unregisters_its_family() {
 /// error, never an empty answer.
 #[tokio::test]
 async fn an_unarmed_planned_output_has_no_file_yet_and_a_foreign_member_is_state() {
-    let root = tempfile::tempdir().expect("durable finite fixture");
+    let root = crate::test_tempdir().expect("durable finite fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     assert!(runtime
         .acknowledge_finite_preparation_for_cleanup(&owner.preparation)
@@ -977,7 +1151,7 @@ async fn an_unarmed_planned_output_has_no_file_yet_and_a_foreign_member_is_state
 #[tokio::test]
 async fn definitely_unaccepted_finite_prepare_keeps_charge_until_same_no_root_ticket_drops_app_aliases(
 ) {
-    let root = tempfile::tempdir().expect("durable finite fixture");
+    let root = crate::test_tempdir().expect("durable finite fixture");
     let (runtime, owner) = original_owner(root.path(), true);
     assert!(
         owner
@@ -1004,7 +1178,7 @@ async fn definitely_unaccepted_finite_prepare_keeps_charge_until_same_no_root_ti
 #[tokio::test]
 async fn cancelled_original_source_root_observation_resumes_before_parent_file_close_without_relaunch(
 ) {
-    let root = tempfile::tempdir().expect("durable actual native fixture");
+    let root = crate::test_tempdir().expect("durable actual native fixture");
     let (runtime, mut owner) = original_owner(root.path(), false);
     owner
         .prepare_inputs(deadline())
@@ -1040,7 +1214,7 @@ async fn cancelled_original_source_root_observation_resumes_before_parent_file_c
 
 #[tokio::test]
 async fn existing_rendition_child_fails_start_and_original_cancel_settles_the_whole_r() {
-    let root = tempfile::tempdir().expect("durable actual native fixture");
+    let root = crate::test_tempdir().expect("durable actual native fixture");
     let (runtime, mut owner) = original_owner(root.path(), false);
     // Another owner's directory already occupies this exact rendition name.
     // The original mkdirat must fail with EEXIST and never adopt it.
@@ -1100,7 +1274,7 @@ async fn existing_rendition_child_fails_start_and_original_cancel_settles_the_wh
 
 #[tokio::test]
 async fn fixed_finite_workspace_consumes_only_actual_completed_ticket() {
-    let root = tempfile::tempdir().expect("original fixed-workspace fixture");
+    let root = crate::test_tempdir().expect("original fixed-workspace fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     assert!(runtime
         .acknowledge_finite_preparation_for_cleanup(&owner.preparation)
@@ -1152,7 +1326,7 @@ async fn fixed_finite_workspace_consumes_only_actual_completed_ticket() {
 
 #[tokio::test]
 async fn empty_finite_ticket_selectors_without_native_success_refuse_completion() {
-    let root = tempfile::tempdir().expect("original incomplete-ticket fixture");
+    let root = crate::test_tempdir().expect("original incomplete-ticket fixture");
     let (runtime, owner) = original_owner(root.path(), false);
     assert!(runtime
         .acknowledge_finite_preparation_for_cleanup(&owner.preparation)

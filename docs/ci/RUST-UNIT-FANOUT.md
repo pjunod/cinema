@@ -450,13 +450,14 @@ The job:
 1. puts the archive (by digest), the listing and `git archive HEAD` in the
    `plurx-fanout` bucket, and the plan's tests in the DynamoDB queue as batches
    of about 100;
-2. launches spot executor VMs (`validation/fanout/executor.py` in the baked
-   image named by the committed `validation/fanout/executor-image.json`) as one
-   EC2 Fleet across five zones and about 25 instance types, price-capacity
-   optimized, one 4-vCPU slot per 700 tests up to `RUST_UNITS_FANOUT_SLOTS`
-   (default 8). It waits for room under the account's spot vCPU quota
-   (`RUST_UNITS_FANOUT_VCPU`, default 32) rather than failing, and replaces
-   reclaimed VMs while batches wait;
+2. runs `validation/fanout/executor.py` from the image in
+   `validation/fanout/executor-image.json`. EC2 Fleet uses five zones and
+   one VM size per request to avoid rounding up. Allow one 4-vCPU slot per
+   700 tests up to `RUST_UNITS_FANOUT_SLOTS` (default 8), at most twice
+   that target including replacements. Try Spot first. Only quota
+   (`RUST_UNITS_FANOUT_VCPU`, default 32) or capacity shortfalls trigger
+   immediate On-Demand fallback at roughly twice the price. Other Spot
+   errors block fallback for that attempt;
 3. prints one report frame per finished batch in the format of §5a, built
    from the executors' results after checking each against the evidence
    digest its executor computed from nextest's JUnit report. No checkpoint

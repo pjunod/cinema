@@ -593,6 +593,24 @@ class PatchSeries(unittest.TestCase):
             self.assertEqual(handle.read(), "one\n2\nthree\n")
         self.assertRegex(self.describe(), r"^v1\.2\.3-plurx-2-g[0-9a-f]+$")
 
+    def test_a_last_series_entry_without_a_newline_is_still_applied(self):
+        self.patch("0001-only.patch", diff("two", "2"))
+        with open(os.path.join(self.patches, "series"), "w", encoding="utf-8") as handle:
+            handle.write("# comment\n0001-only.patch")
+        result = self.apply()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(os.path.join(self.tree, "a.txt"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "one\n2\nthree\n")
+
+    def test_the_script_runs_on_bash_3_2_and_bsd_find(self):
+        # macOS ships bash 3.2 and BSD find, and Linux CI has neither, so the
+        # constructs they lack are refused here rather than on a Mac.
+        with open(os.path.join(ROOT, "packaging/apply-series.sh"), encoding="utf-8") as handle:
+            code = "\n".join(line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+                             for line in handle.read().splitlines())
+        for construct in ("mapfile", "readarray", "-printf", "declare -A", "${listed[@]}\""):
+            self.assertNotIn(construct, code.replace('${listed[@]+"${listed[@]}"}', ""))
+
     def test_a_patch_whose_context_does_not_match_fails(self):
         self.patch("0001-fuzzy.patch", diff("zwei", "2"))
         self.series("0001-fuzzy.patch")

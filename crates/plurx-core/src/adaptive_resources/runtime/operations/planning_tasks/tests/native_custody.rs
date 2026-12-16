@@ -4,7 +4,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_original_engine_custody_wait_resumes_the_same_registered_native_task() {
-    let root = tempfile::tempdir().expect("actual native planning scratch");
+    let root = crate::test_tempdir().expect("actual native planning scratch");
     let (runtime, mut owner, selection, native_deadline) =
         super::joined::actual_owner(root.path()).await;
     let gate = owner
@@ -136,7 +136,7 @@ async fn cancelled_original_engine_custody_wait_resumes_the_same_registered_nati
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_original_engine_task_panic_after_native_return_keeps_p_and_m_unknown_held() {
-    let root = tempfile::tempdir().expect("actual native planning scratch");
+    let root = crate::test_tempdir().expect("actual native planning scratch");
     let (runtime, mut owner, selection, native_deadline) =
         super::joined::actual_owner(root.path()).await;
     let gate = owner
