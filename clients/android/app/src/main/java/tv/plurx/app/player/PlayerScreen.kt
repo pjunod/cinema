@@ -62,6 +62,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VerticalSplit
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.HorizontalDivider
@@ -942,11 +943,22 @@ private fun PlayerContent(
         java.util.UUID.randomUUID().toString()
     }
     var findingNext by remember { mutableStateOf(false) }
+    // Where the picture and the transport sit on a foldable or a tall window
+    // (PlayerStage.kt). The same video surface in every arrangement: only its
+    // padding changes.
+    val (stageNodeModifier, stageNode) = tv.plurx.app.ui.rememberNodeFold()
+    val television = isTelevision(context)
+    val stage = stageNode?.let { node ->
+        playerStage(node.width, node.height, node.span, videoAspectRatio, television, isInPip, plan.isAudioOnly, preferences.playerCompanion)
+    } ?: PlayerStage.Overlay
+    val companionHidden = stage !is PlayerStage.Companion && stage !is PlayerStage.Tabletop && stageNode != null &&
+        companionFits(stageNode.width, stageNode.height, videoAspectRatio, television, isInPip, plan.isAudioOnly)
+    LaunchedEffect(stage.docked) { if (stage.docked) controlsVisible = true }
     // The panel, its quality chip, and the wait overlay consume session status.
     // Prepared replacement is also checked by the controller itself.
     SideEffect {
         controller.statusPollingVisible = {
-            !isInPip && (panel != null || stripPinned || controlsVisible || findingNext || progressFault != null)
+            !isInPip && (panel != null || stripPinned || controlsVisible || stage.docked || findingNext || progressFault != null)
         }
     }
 
@@ -1033,7 +1045,7 @@ private fun PlayerContent(
         // runtime does not promise to deliver before the next key arrives —
         // so asking it first let a direction scrub chrome nobody could see,
         // which is the one thing ruling 1 forbids.
-        !controlsVisible -> PlayerInputState.Hidden
+        !controlsVisible && !stage.docked -> PlayerInputState.Hidden
         timelineFocused && pendingMs != null -> PlayerInputState.Scrub
         timelineFocused -> PlayerInputState.Timeline
         else -> PlayerInputState.Transport
@@ -1052,8 +1064,9 @@ private fun PlayerContent(
         focusRequestTicket += 1
     }
 
-    fun applyOutcome(outcome: PlayerInputOutcome, input: PlayerContractInput,
+    fun applyOutcome(routed: PlayerInputOutcome, input: PlayerContractInput,
         exitOrigin: PlaybackExitOrigin = PlaybackExitOrigin.Input): Boolean {
+        val outcome = if (stage.docked) dockedOutcome(routed, input) else routed
         fun commitPreview() {
             pendingMs?.let(::seekWithMarkerUndo)
             pendingMs = null
@@ -1572,7 +1585,8 @@ private fun PlayerContent(
     val infoOpen = panel == PlayerPanel.Info && !isInPip && blockingFault == null
     // The phone sheet leaves the picture clear and the picture refits above it;
     // the television panel lies over the picture and only moves captions.
-    val pictureInsets = playbackInfoPictureInsets(infoOpen, infoSurface)
+    val stageInsets = stage.pictureInsets(stageNode?.height ?: 0.dp)
+    val pictureInsets = combinedInsets(stageInsets, playbackInfoPictureInsets(infoOpen, infoSurface))
     val captionInsets = playbackInfoCaptionInsets(infoOpen, infoSurface)
     // A progressive remux describes what it sends at /stream/{id}/status, keyed
     // to the id this player opened it with. Read while the panel or strip
@@ -1622,6 +1636,7 @@ private fun PlayerContent(
     } else null
     Box(
         Modifier.fillMaxSize()
+            .then(stageNodeModifier)
             .semantics { testTagsAsResourceId = true }
             .testTag(controller.lastTimeToFirstFrameMs?.let { "plurx-first-frame-$it" } ?: "plurx-first-frame-pending")
             .focusRequester(surfaceFocusRequester)
@@ -1722,7 +1737,7 @@ private fun PlayerContent(
                 // "Buffering…" once a started stream has run dry.
                 else -> waiting.title
             }
-            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.align(Alignment.Center).padding(stageInsets), horizontalAlignment = Alignment.CenterHorizontally) {
                 CircularProgressIndicator(color = Accent)
                 Text(
                     title,
@@ -1741,6 +1756,22 @@ private fun PlayerContent(
             }
         }
 
+        if (stage.docked && !isInPip) PlayerDockBackdrop(stage)
+        if (stage is PlayerStage.Companion && !isInPip && panel == null && blockingFault == null) {
+            PlayerCompanionPanel(
+                vm = vm,
+                itemId = itemId,
+                heading = playerHeading(plan.title, plan.subtitle),
+                context = playerContextLine(plan.releaseDate, plan.durationMs.takeIf { it > 0 }?.let(::playerRuntimeLabel)),
+                overview = plan.overview,
+                positionMs = positionMs,
+                durationMs = plan.durationMs,
+                onHide = { vm.setPlayerCompanion(false) },
+                onPlayEpisode = onPlayNext,
+                modifier = Modifier.padding(top = stage.pictureHeight, start = stage.splitEnd).fillMaxSize(),
+            )
+        }
+
         // Not while a panel is open: like the transport row, the chip would be
         // a focus target outside the panel (on a television, under it).
         if (!isInPip && controlsVisible && panel == null && blockingFault == null && activeMarker != null && pendingMs == null &&
@@ -1756,7 +1787,8 @@ private fun PlayerContent(
                 },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 28.dp, bottom = 112.dp)
+                    .padding(stageInsets)
+                    .padding(end = 28.dp, bottom = if (stage.docked) 16.dp else 112.dp)
                     .focusRequester(controlFocus.marker)
                     .onFocusChanged {
                         if (it.isFocused) lastFocusedControl = PlayerControlId.Marker
@@ -1775,8 +1807,11 @@ private fun PlayerContent(
                 onDismiss = { enhancementJob = null },
             )
         }
-        if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null)) {
+        if (playbackTransportOnScreen(isInPip, controlsVisible || stage.docked, panel, blockingFault != null)) {
             Controls(
+                modifier = stage.controlsModifier(),
+                docked = stage.docked,
+                onShowCompanion = if (companionHidden) { { vm.setPlayerCompanion(true) } } else null,
                 diagnosticGeneration = controller.diagnosticAuthorizationGeneration,
                 title = plan.title,
                 subtitle = plan.subtitle,
@@ -2067,6 +2102,12 @@ internal fun PGSBitmapOverlay(
 
 @Composable
 internal fun Controls(
+    /** Where the transport sits: the whole window, or a docked region (PlayerStage.kt). */
+    modifier: Modifier = Modifier,
+    /** In its own region below the picture: no scrim, centred rows, never hidden. */
+    docked: Boolean = false,
+    /** Shown when the companion panel would fit but the viewer hid it. */
+    onShowCompanion: (() -> Unit)? = null,
     diagnosticGeneration: Long? = null,
     title: String,
     subtitle: String? = null,
@@ -2173,6 +2214,11 @@ internal fun Controls(
                     Icon(Icons.Filled.PictureInPictureAlt, contentDescription = "Picture in picture", tint = Color.White)
                 }
             }
+            if (onShowCompanion != null) {
+                TvIconButton(onClick = onShowCompanion) {
+                    Icon(Icons.Filled.VerticalSplit, contentDescription = "Show panel", tint = Color.White)
+                }
+            }
             // Preserve the shared Tracks → Settings → Info → PiP transport order.
             // Keep the shared transport options contiguous in their contract
             // order; reporting follows them without intercepting D-pad steps.
@@ -2180,7 +2226,7 @@ internal fun Controls(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(modifier.fillMaxSize()) {
         if (marquee) {
             MarqueePlayerHeading(
                 title = title,
@@ -2212,13 +2258,15 @@ internal fun Controls(
             Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.9f)),
+                .then(
+                    if (docked) Modifier else Modifier.background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.9f)),
+                        ),
                     ),
                 )
                 .padding(horizontal = if (formFactor == FormFactor.Compact) 12.dp else 28.dp)
-                .padding(top = 72.dp, bottom = 22.dp),
+                .padding(top = if (docked) 56.dp else 72.dp, bottom = 22.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (!marquee) Text(
@@ -2284,7 +2332,7 @@ internal fun Controls(
             }
 
             BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 4.dp)) {
-                val splitTransport = formFactor == FormFactor.Compact && maxWidth < 700.dp
+                val splitTransport = docked || formFactor == FormFactor.Compact && maxWidth < 700.dp
                 if (!splitTransport) {
                     Row(
                         Modifier.fillMaxWidth(),

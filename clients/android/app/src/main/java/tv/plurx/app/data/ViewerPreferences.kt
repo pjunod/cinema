@@ -168,6 +168,12 @@ data class ViewerPreferences(
     val autoSkip: Boolean = false,
     val autoplayNext: Boolean = true,
     val playbackInfoMode: String = "standard",
+    /**
+     * The player's companion panel (episodes beside the transport under the
+     * picture) where the window has room for it. Remembered across playbacks
+     * once the viewer hides or shows it.
+     */
+    val playerCompanion: Boolean = true,
     val offlineQuality: OfflineQuality = OfflineQuality.Standard,
     val offlineNetwork: OfflineNetwork = OfflineNetwork.WifiOnly,
     /**
