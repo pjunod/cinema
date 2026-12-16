@@ -1,13 +1,13 @@
 # Audio: pass through when possible, best supported quality otherwise, on every transport
 
-**Status** In progress · Review R-A5127D4B round 2 · Updated 2026-12-15 · Effort E-7C1CCB6AAD
+**Status** In progress · Review R-A5127D4B round 2 · Updated 2026-12-16 · Effort E-7C1CCB6AAD
 
 The [original audio design](AUDIO-RESOLVED-INDEPENDENTLY.md) covers M1–M5.
 The versioned claim and shared resolver landed in #2321. Split JOC
 signalling (#2410), object-aware prepared switches (#2411) and measured
 sibling selection (#2419) also landed. The [carrier matrix](AUDIO-CARRIER-QUALIFICATION.md)
-tracks outstanding player qualification. Encoded VOD companions and
-profile-specific sink limits below are design requirements still to build.
+tracks outstanding player qualification. #2592 corrected fractional lag scoring.
+Sections 3.1 and 3.3 track the first encoded companions and per-path limits.
 
 Section 2 records the original survey at `7d0ccbebd` and `4239cc93f` (#2267).
 Device observations there come from sibling E-13ACC64C38.
@@ -138,6 +138,16 @@ Key init and segments independently by source generation, selected track,
 rendition version, recipe and index identity. A legacy cache hit may serve
 only the canonical fallback. Until a companion is available, report the
 actual fallback and its reason.
+
+The first implementation keeps the paired AAC output available. A
+split-capable transcode can select an independently indexed source copy
+of AAC-LC (44.1 or 48 kHz), AC-3 or E-AC-3 (48 kHz). The source census
+requires contiguous whole packets from the held origin. It rejects unproved
+priming, trim and edits. The audio recipe hashes each packet and size,
+the native clock, cuts and encoded video grid. The versioned layout seals
+the child and init alongside the projected video. Reopening an issued
+companion requires the same identities. A fresh request without proof
+retains the canonical fallback. Derivatives and other carriers remain open.
 
 Force video encoding with subtitle burn and compare a copied 44.1 kHz AAC
 track against split copy. Check packet hashes and first and last presentation
@@ -321,6 +331,13 @@ on, so a probe republish drops the record.
   a local MA decoder at 7.1 and 96 kHz with a stereo output, a 48 kHz-only
   offload path and a 5.1 receiver. Remove each path in turn and verify the
   reason, delivered format and route reopen. Repeat with unknown profile.
+- **First implementation (F-13).** A v2 sink can carry optional
+  `limits` with `version` 1. Each row in `paths` binds one `profile`,
+  `path`, `layout`, `sample_rate_hz` and `objects` flag. The row must fit
+  the corresponding evidence. The claim preserves distinct 5.1 side and
+  rear layouts. Android checks the single active HDMI output and Media3
+  together. DTS-HD alone cannot authorize MA. Missing device evidence
+  stays unclaimed. Other clients still need detailed route reporting.
 - **Decision and identity [F-8]:** `AudioDelivery` records essence
   provenance and whether objects survive. Byte identity includes everything
   that changes bytes. Decoder compatibility for prepared handoffs is

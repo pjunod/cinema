@@ -1542,6 +1542,303 @@ fn processed_window_luma(
 }
 
 #[tokio::test]
+async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
+    use crate::transcode::VodCopyLayout;
+    use plurx_core::fmp4::{FragmentReader, Unit};
+    use plurx_core::store::SqliteStore;
+    let base = crate::test_tempdir().expect("manager fixture");
+    let raw = base.path().join("raw.mkv");
+    let source = base.path().join("companion.mkv");
+    let output = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=24:duration=12",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=44100:duration=12",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "48",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+        ])
+        .arg(&raw)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // ADTS supplies only complete access units. The direct MKV may
+    // carry encoder delay and a partial final sample on recent FFmpeg.
+    let authored = base.path().join("captions.sup");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/mkpgs");
+    assert!(std::process::Command::new(script)
+        .args(["1280", "720"])
+        .arg(&authored)
+        .status()
+        .unwrap()
+        .success());
+    let adts = base.path().join("complete.aac");
+    assert!(std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(&raw)
+        .args(["-map", "0:a", "-c", "copy", "-f", "adts"])
+        .arg(&adts)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(&raw)
+        .arg("-i")
+        .arg(&adts)
+        .args(["-t", "8", "-i"])
+        .arg(&authored)
+        .args(["-map", "0:v", "-map", "1:a", "-map", "2:s", "-c", "copy"])
+        .arg(&source)
+        .status()
+        .unwrap()
+        .success());
+    let probe = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("real source probe");
+    let metadata = std::fs::metadata(&source).expect("source metadata");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let file_id =
+        seed_file_with_probe_at(&store, source.to_str().expect("path"), probe.clone()).await;
+    let file = store
+        .get_file(file_id)
+        .await
+        .expect("file")
+        .expect("seeded");
+    store
+        .upsert_file(
+            file.item_id,
+            source.to_str().expect("path"),
+            metadata.len() as i64,
+            metadata
+                .modified()
+                .expect("mtime")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix mtime")
+                .as_secs() as i64,
+            &probe,
+        )
+        .await
+        .expect("attested source metadata");
+    let runtime = crate::test_runtime::for_finite_serving().await;
+    let manager = TranscodeManager::new(
+        Arc::clone(&store),
+        base.path().join("manager"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    )
+    .with_copy_test_vod(crate::vodserve::VodServe::new_with_runtime(
+        base.path().join("manager").join("renditions"),
+        Arc::clone(&store),
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
+    ));
+    // The daemon's global playback budget over the renditions it serves.
+    if let Some(runtime) = &runtime {
+        manager.vod.register_playback_cache(
+            &runtime.playback_budget(store, vec![base.path().join("manager").join("renditions")]),
+        );
+    }
+    let mut req = SessionRequest {
+        split_audio: true,
+        subtitle_burn: Some(0),
+        audio_index: Some(0),
+        audio_claim: Some(plurx_core::playback::audio::canonical_producer_claim()),
+        dv_processing_destination: None,
+        retain_output: None,
+        dv_refit_digest: None,
+        continuous_media: None,
+        quality_catalog: None,
+        candidate_context: None,
+        accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
+        vod_only: false,
+        passive_vod: false,
+        finite_bitrate_limit_bps: None,
+        request_id: Some("qualification-vod".into()),
+        previous_session_id: None,
+        reopen_reason: None,
+        presentation: Presentation::Vod,
+        automatic: false,
+        start_seconds: 0.0,
+        kind: SessionKind::Transcode { height: 240 },
+        ..reopen_request(file_id, "encoded-manager", "unused", "unused")
+    };
+
+    req.audio_claim.as_mut().unwrap().sinks[0]
+        .sample_rates_hz
+        .push(44100);
+    req.audio_claim.as_mut().unwrap().sinks[0]
+        .sample_rates_hz
+        .sort_unstable();
+    req.prepare_vod_copy_layout();
+    let start = create_local_vod(&manager, &req, "test")
+        .await
+        .expect("create companion");
+    let Some(VodCopyLayout::EncodedCompanionV1 {
+        soundtrack,
+        video_rendition_id,
+        ..
+    }) = &start.vod_copy_layout
+    else {
+        panic!(
+            "expected a verified companion, got {:?} {:?}",
+            start.vod_copy_layout, start.audio_delivery
+        )
+    };
+    assert!(soundtrack.source_copy);
+    assert!(!start.audio_delivery.as_ref().unwrap().transcodes());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let master = manager
+        .vod_continuous_master_before(&start.session_id, deadline)
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .unwrap()
+        .master_text()
+        .unwrap();
+    assert!(master.contains(&format!("audio/{}/index.m3u8", soundtrack.rendition_id)));
+    assert!(master.contains(&format!("video/{video_rendition_id}/index.m3u8")));
+    let playlist = manager
+        .vod_child_playlist_before(
+            &start.session_id,
+            "audio",
+            &soundtrack.rendition_id,
+            deadline,
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap()
+        .unwrap();
+    let playlist = String::from_utf8(playlist).unwrap();
+    assert!(playlist.contains(&format!("init/{}.mp4", soundtrack.init_id)));
+    let mut reader = FragmentReader::new();
+    let mut packets = Vec::new();
+    let mut next = 0;
+    for object in std::iter::once(format!("{}.mp4", soundtrack.init_id)).chain(
+        playlist
+            .lines()
+            .filter(|l| l.ends_with(".m4s"))
+            .map(|line| line.rsplit('/').next().unwrap().to_owned()),
+    ) {
+        let request = crate::vodserve::ChildMediaRequest {
+            role: "audio".into(),
+            rendition: soundtrack.rendition_id.clone(),
+            kind: if object.ends_with(".mp4") {
+                "init"
+            } else {
+                "segment"
+            }
+            .into(),
+            object,
+        };
+        let mut ready = manager
+            .vod_child_segment_before(&start.session_id, &request, deadline)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .unwrap();
+        reader.push(
+            &ready
+                .file
+                .read_all_bounded(ready.len, deadline)
+                .await
+                .unwrap(),
+        );
+        match reader.next_unit().unwrap().unwrap() {
+            Unit::Init(init) => assert_eq!(init.tracks[0].timescale, 44100),
+            Unit::Trailer => panic!("unexpected trailer"),
+            Unit::Fragment(fragment) => {
+                let track = &fragment.tracks[0];
+                assert_eq!(track.base_decode_time, next);
+                next += track.duration();
+                for (_, packet) in fragment.samples_with_bytes(track.track_id) {
+                    packets.extend_from_slice(packet.unwrap())
+                }
+            }
+        }
+    }
+    manager.stop_session(&start.session_id, "test").await;
+    let original = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(&source)
+        .args(["-map", "0:a:0", "-c", "copy", "-f", "data", "pipe:1"])
+        .output()
+        .unwrap();
+    assert!(original.status.success() && !packets.is_empty());
+    assert!(
+        packets == original.stdout,
+        "copied packet payloads must survive the encoded video path"
+    );
+    assert!(next.abs_diff(44100 * 12) <= 2048);
+
+    // A fresh viewer on a warm cache still has to reproduce the same
+    // sealed objects. A changed init must not silently select paired AAC.
+    let mut replay = req.clone();
+    replay.request_id = Some("replay-native".into());
+    replay.vod_copy_layout = start.vod_copy_layout.clone();
+    let warm = Box::pin(create_local_vod(&manager, &replay, "warm"))
+        .await
+        .unwrap();
+    assert_eq!(warm.vod_copy_layout, start.vod_copy_layout);
+    manager.stop_session(&warm.session_id, "warm").await;
+    replay.request_id = Some("changed-native".into());
+    if let Some(VodCopyLayout::EncodedCompanionV1 { soundtrack, .. }) = &mut replay.vod_copy_layout
+    {
+        soundtrack.init_id = "0".repeat(64);
+    }
+    assert!(Box::pin(create_local_vod(&manager, &replay, "changed"))
+        .await
+        .is_err());
+
+    req.request_id = Some("canonical".into());
+    req.audio_offset_ms = 100;
+    let fallback = Box::pin(create_local_vod(&manager, &req, "fallback"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        fallback.vod_copy_layout,
+        Some(VodCopyLayout::EncodedSplitV1 { .. } | VodCopyLayout::EncodedMuxed)
+    ));
+    assert!(fallback.audio_delivery.as_ref().unwrap().transcodes());
+    assert!(manager
+        .vod_child_playlist_before(
+            &fallback.session_id,
+            "audio",
+            &soundtrack.rendition_id,
+            Instant::now() + Duration::from_secs(10)
+        )
+        .await
+        .is_none_or(|p| matches!(p.result, Ok(None))));
+    manager.stop_session(&fallback.session_id, "fallback").await;
+}
+
+#[tokio::test]
 async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
     use plurx_core::store::SqliteStore;
     let base = crate::test_tempdir().expect("manager fixture");

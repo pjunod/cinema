@@ -3376,6 +3376,9 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
+- 2026-12-16 · protocol 25 carries per-path audio limits and the encoded
+  VOD companion layout. Keep a protocol 25 owner available for issued
+  companion sessions. Drain these sessions before rolling back.
 - 2026-12-10: protocol 24 reads claim `decode_max_channels`.
 - 2026-12-09: 23 adds SessionRequest `speaker_atmos_source`.
 - 2026-12-07: 22 names a delivery's companion audio; 21 adds `route` reopens.

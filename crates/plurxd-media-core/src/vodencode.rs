@@ -357,6 +357,7 @@ fn source_audio_packet_evidence(
     time_base: &str,
     origin_micros: i64,
     packet_ticks: u32,
+    sample_rate: u32,
 ) -> Option<SourceAudioPacketEvidence> {
     #[derive(serde::Deserialize)]
     struct Packet {
@@ -381,7 +382,7 @@ fn source_audio_packet_evidence(
         return None;
     }
     let packets = serde_json::from_slice::<Document>(bytes).ok()?.packets;
-    let rate = i128::from(plurx_core::transcode::VOD_AUDIO_RATE);
+    let rate = i128::from(sample_rate);
     let width = i128::from(packet_ticks);
     let source_tick = numerator * rate;
     let clock_tolerance = if source_tick > denominator {
@@ -389,7 +390,7 @@ fn source_audio_packet_evidence(
     } else {
         0
     };
-    if clock_tolerance > 48 {
+    if clock_tolerance > sample_rate.div_ceil(1000) {
         return None;
     }
     let offset_tolerance = denominator * rate
@@ -444,14 +445,32 @@ fn source_audio_copy_requires_contiguous_full_packets_on_the_held_clock() {
     };
     let valid = evidence(vec![packet(4_800, 1_536), packet(6_336, 1_536)]);
     assert_eq!(
-        source_audio_packet_evidence(&valid, 2, "1/48000", 100_000, 1_536)
+        source_audio_packet_evidence(&valid, 2, "1/48000", 100_000, 1_536, 48000)
             .expect("exact clock")
             .packets,
         vec![([0x12; 32], 384); 2],
     );
+    let cd = evidence(vec![packet(0, 1024), packet(1024, 1024)]);
+    assert!(source_audio_packet_evidence(&cd, 2, "1/44100", 0, 1024, 44100).is_some());
+    assert!(source_audio_packet_evidence(&cd, 2, "1/44100", 0, 1024, 48000).is_none());
+    for (skip, padding) in [(1024, 0), (0, 208)] {
+        let mut edited = packet(0, 1024);
+        edited["side_data_list"] = serde_json::json!([{
+            "side_data_type":"Skip Samples", "skip_samples":skip, "discard_padding":padding
+        }]);
+        assert!(source_audio_packet_evidence(
+            &evidence(vec![edited]),
+            2,
+            "1/44100",
+            0,
+            1024,
+            44100
+        )
+        .is_none());
+    }
     let quantized = evidence(vec![packet(0, 21), packet(21, 21), packet(43, 21)]);
     assert_eq!(
-        source_audio_packet_evidence(&quantized, 2, "1/1000", 0, 1024)
+        source_audio_packet_evidence(&quantized, 2, "1/1000", 0, 1024, 48000)
             .expect("coarse container clock")
             .clock_tolerance,
         48,
@@ -461,7 +480,9 @@ fn source_audio_copy_requires_contiguous_full_packets_on_the_held_clock() {
         evidence(vec![packet(4_800, 1_536), packet(6_336, 1_024)]),
         evidence(vec![packet(4_799, 1_536)]),
     ] {
-        assert!(source_audio_packet_evidence(&invalid, 2, "1/48000", 100_000, 1_536).is_none());
+        assert!(
+            source_audio_packet_evidence(&invalid, 2, "1/48000", 100_000, 1_536, 48000).is_none()
+        );
     }
 }
 
@@ -2244,9 +2265,10 @@ impl Encoding {
             _ => return None,
         };
         let channels = u16::try_from(stream.channels?).ok()?;
-        if stream.sample_rate? != 48_000
+        let rate = u32::try_from(stream.sample_rate?).ok()?;
+        if !(rate == 48000 || codec == "aac" && rate == 44100)
             || observed.get("codec_name")?.as_str()? != codec
-            || observed.get("sample_rate")?.as_str()? != "48000"
+            || observed.get("sample_rate")?.as_str()?.parse::<u32>().ok()? != rate
             || observed.get("channels")?.as_u64()? != u64::from(channels)
         {
             return None;
@@ -2267,11 +2289,13 @@ impl Encoding {
             time_base,
             self.source_clock.origin_microseconds(),
             packet_ticks,
+            rate,
         )?;
         track
-            .select_source_copy(plurx_core::transcode::VodSourceAudio::new(
+            .select_source_copy(plurx_core::transcode::VodSourceAudio::at_rate(
                 codec,
                 channels,
+                rate,
                 evidence.clock_tolerance,
                 evidence.packets,
             )?)
@@ -2448,7 +2472,10 @@ impl Encoding {
             // end. Re-rounding the latter could add another whole video frame.
             let duration_ms = (duration_seconds * 1_000.0).round() as i64;
             let end_seconds = audio.end_ticks_on_grid(duration_ms, self.grid) as f64
-                / f64::from(plurx_core::transcode::VOD_AUDIO_RATE);
+                / f64::from(audio.source_copy().map_or(
+                    plurx_core::transcode::VOD_AUDIO_RATE,
+                    plurx_core::transcode::VodSourceAudio::sample_rate,
+                ));
             audio
                 .args_with_source_clock(&execution, end_seconds, self.source_clock)
                 .expect("frozen soundtrack execution remains valid")

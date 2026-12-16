@@ -125,6 +125,61 @@ fn shared_audio_fragment(start_sample: u32, count: u32, final_duration: Option<u
 }
 
 #[test]
+fn copied_aac_native_clock_keeps_packet_hashes_and_restart_boundaries() {
+    use sha2::{Digest, Sha256};
+    let mut init = shared_audio_init();
+    init.tracks[0].timescale = 44100;
+    let mut plan = crate::transcode::vod_shared_audio_plan(4100, 160);
+    plan.timescale = 44100;
+    let last = plan.entries.last_mut().unwrap();
+    last.duration_ticks = last.duration_ticks.div_ceil(1024) * 1024;
+    let count = (last.end_ticks() / 1024) as u32;
+    let packets = (0..count)
+        .map(|i| (Sha256::digest(i.to_be_bytes()).into(), 4))
+        .collect();
+    let source = crate::transcode::VodSourceAudio::at_rate("aac", 2, 44100, 0, packets).unwrap();
+    let start = plan.entries[1].start_ticks / 1024;
+    let mut full = PlannedAudioSegmenter::with_source_copy(
+        init.clone(),
+        plan.clone(),
+        0,
+        Some(source.clone()),
+    )
+    .unwrap();
+    let segments = full.push(shared_audio_fragment(0, count, None)).unwrap();
+    assert!(full.complete());
+    let mut restart = PlannedAudioSegmenter::with_source_copy(
+        init.clone(),
+        plan.clone(),
+        1,
+        Some(source.clone()),
+    )
+    .unwrap();
+    let resumed = restart
+        .push(shared_audio_fragment(
+            start as u32,
+            count - start as u32,
+            None,
+        ))
+        .unwrap();
+    for (a, b) in segments[1..].iter().zip(&resumed) {
+        assert_eq!(a.segment.bytes, b.segment.bytes);
+        assert_eq!(
+            b.seconds,
+            plan.entries[b.index as usize].duration_ticks as f64 / 44100.
+        );
+    }
+    assert!(restart.complete());
+    let mut bad =
+        PlannedAudioSegmenter::with_source_copy(init.clone(), plan.clone(), 0, Some(source))
+            .unwrap();
+    let mut edited = shared_audio_fragment(0, count, None);
+    edited.bytes[1] ^= 1;
+    assert!(bad.push(edited).is_err());
+    assert!(PlannedAudioSegmenter::new(init, plan, 0).is_err());
+}
+
+#[test]
 fn shared_audio_publication_preserves_every_sample_across_fragment_and_restart_boundaries() {
     let init = shared_audio_init();
     let plan = crate::transcode::vod_shared_audio_plan(4_100, 160);
