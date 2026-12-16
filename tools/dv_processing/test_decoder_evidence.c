@@ -55,6 +55,9 @@ int main(void) {
   const enum AVPixelFormat hardware[] = {AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_VAAPI, AV_PIX_FMT_NONE};
   const enum AVPixelFormat software[] = {AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_NONE};
   const enum AVPixelFormat unsupported[] = {AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE};
+  assert(dv_choose_vaapi_format(NULL, hardware) == AV_PIX_FMT_VAAPI);
+  assert(dv_choose_vaapi_format(NULL, software) == AV_PIX_FMT_YUV420P10LE);
+  assert(dv_choose_vaapi_format(NULL, unsupported) == AV_PIX_FMT_NONE);
   assert(dv_choose_vaapi_format(&bl, hardware) == AV_PIX_FMT_VAAPI);
   assert(dv_choose_vaapi_format(&el, software) == AV_PIX_FMT_YUV420P10LE);
   assert(dv_choose_vaapi_format(&el, unsupported) == AV_PIX_FMT_NONE);

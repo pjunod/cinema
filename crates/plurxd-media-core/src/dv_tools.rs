@@ -104,16 +104,19 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 }
 /// Source hash reviewed for [`FEL_RECONSTRUCTION_VERSION`], over
 /// `fel_renderer.h`, `fel_compose.h`, `nlq_clipping.h`, `dv_metadata.h`,
-/// `rgb48.h`, `yuv420p10.h`, `base_dv_renderer.h` and
+/// `rgb48.h`, `yuv420p10.h`, `base_dv_renderer.h`, `dv_trace.h` and
 /// `segment_decode_render.c`, then the `PLURX_DV_DEPENDENCY_INPUTS` line of
 /// `Dockerfile` (the parser the renderer links) and
 /// `tools/dv_quality/bt2020_pq_rgb48.filter`. A change that renders the same
 /// `pq-bilinear` bytes and refuses the same metadata is re-pinned without a
 /// bump. Re-pinned without a bump for the EL pairing exit status (4): the
 /// same bytes render and the same windows refuse, only with that status.
+/// Decoder evidence moved format selection into `dv_trace.h`. It still
+/// prefers VA-API, then planar ten-bit software, then refusal. The counters
+/// leave reconstruction and metadata acceptance unchanged.
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "dbdae736424a3aaf57afce8c82d2c3904c249e4efe37f2bcd90a2958548e72dc";
+    "2fbf3690afb16af47bbc54b5e91d00c9d9c4f89ba302cfec4bfc9bbf3d62c277";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
@@ -929,6 +932,7 @@ mod title_scanner_identity_tests {
             include_bytes!("../../../tools/dv_processing/rgb48.h"),
             include_bytes!("../../../tools/dv_processing/yuv420p10.h"),
             include_bytes!("../../../tools/dv_processing/base_dv_renderer.h"),
+            include_bytes!("../../../tools/dv_processing/dv_trace.h"),
             include_bytes!("../../../tools/dv_processing/segment_decode_render.c"),
         ] {
             sources.update(bytes);
