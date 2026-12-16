@@ -337,7 +337,9 @@ on, so a probe republish drops the record.
   the corresponding evidence. The claim preserves distinct 5.1 side and
   rear layouts. Android checks the single active HDMI output and Media3
   together. DTS-HD alone cannot authorize MA. Missing device evidence
-  stays unclaimed. Other clients still need detailed route reporting.
+  stays unclaimed. A detailed AAC claim must include 48 kHz mono and
+  stereo for the canonical fallback. Other clients still need detailed
+  route reporting.
 - **Decision and identity [F-8]:** `AudioDelivery` records essence
   provenance and whether objects survive. Byte identity includes everything
   that changes bytes. Decoder compatibility for prepared handoffs is

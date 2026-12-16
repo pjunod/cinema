@@ -1543,6 +1543,25 @@ fn processed_window_luma(
 
 #[tokio::test]
 async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
+    check_encoded_companion("aac", 44100, "mp4a.40.2").await;
+}
+
+#[tokio::test]
+async fn encoded_companion_preserves_48khz_aac() {
+    check_encoded_companion("aac", 48000, "mp4a.40.2").await;
+}
+
+#[tokio::test]
+async fn encoded_companion_preserves_48khz_ac3() {
+    check_encoded_companion("ac3", 48000, "ac-3").await;
+}
+
+#[tokio::test]
+async fn encoded_companion_preserves_48khz_eac3() {
+    check_encoded_companion("eac3", 48000, "ec-3").await;
+}
+
+async fn check_encoded_companion(codec: &str, rate: u32, entry: &str) {
     use crate::transcode::VodCopyLayout;
     use plurx_core::fmp4::{FragmentReader, Unit};
     use plurx_core::store::SqliteStore;
@@ -1561,7 +1580,7 @@ async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=660:sample_rate=44100:duration=12",
+            &format!("sine=frequency=660:sample_rate={rate}:duration=12"),
             "-c:v",
             "libx264",
             "-preset",
@@ -1571,9 +1590,9 @@ async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
             "-pix_fmt",
             "yuv420p",
             "-c:a",
-            "aac",
+            codec,
             "-ac",
-            "2",
+            if codec == "aac" { "2" } else { "6" },
         ])
         .arg(&raw)
         .output()
@@ -1583,8 +1602,6 @@ async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // ADTS supplies only complete access units. The direct MKV may
-    // carry encoder delay and a partial final sample on recent FFmpeg.
     let authored = base.path().join("captions.sup");
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/mkpgs");
     assert!(std::process::Command::new(script)
@@ -1593,12 +1610,15 @@ async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
         .status()
         .unwrap()
         .success());
-    let adts = base.path().join("complete.aac");
+    // Remux complete elementary access units. The direct MKV may
+    // carry encoder delay and a partial final sample on recent FFmpeg.
+    let elementary = base.path().join(format!("complete.{codec}"));
+    let muxer = if codec == "aac" { "adts" } else { codec };
     assert!(std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(&raw)
-        .args(["-map", "0:a", "-c", "copy", "-f", "adts"])
-        .arg(&adts)
+        .args(["-map", "0:a", "-c", "copy", "-f", muxer])
+        .arg(&elementary)
         .status()
         .unwrap()
         .success());
@@ -1606,7 +1626,7 @@ async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(&raw)
         .arg("-i")
-        .arg(&adts)
+        .arg(&elementary)
         .args(["-t", "8", "-i"])
         .arg(&authored)
         .args(["-map", "0:v", "-map", "1:a", "-map", "2:s", "-c", "copy"])
@@ -1687,12 +1707,18 @@ async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
         ..reopen_request(file_id, "encoded-manager", "unused", "unused")
     };
 
-    req.audio_claim.as_mut().unwrap().sinks[0]
-        .sample_rates_hz
-        .push(44100);
-    req.audio_claim.as_mut().unwrap().sinks[0]
-        .sample_rates_hz
-        .sort_unstable();
+    let claim = req.audio_claim.as_mut().unwrap();
+    if rate == 44100 {
+        claim.sinks[0].sample_rates_hz.insert(0, 44100);
+    }
+    if codec != "aac" {
+        claim.decoders.push(codec.into());
+        let mut sink = claim.sinks[0].clone();
+        sink.codec = codec.into();
+        sink.max_channels = 6;
+        claim.sinks.push(sink);
+    }
+    assert!(claim.valid_snapshot());
     req.prepare_vod_copy_layout();
     let start = create_local_vod(&manager, &req, "test")
         .await
@@ -1720,6 +1746,10 @@ async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
         .unwrap()
         .master_text()
         .unwrap();
+    assert!(master.contains(entry), "{master}");
+    if codec != "aac" {
+        assert!(master.contains("CHANNELS=\"6\""), "{master}");
+    }
     assert!(master.contains(&format!("audio/{}/index.m3u8", soundtrack.rendition_id)));
     assert!(master.contains(&format!("video/{video_rendition_id}/index.m3u8")));
     let playlist = manager
@@ -1771,7 +1801,7 @@ async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
                 .unwrap(),
         );
         match reader.next_unit().unwrap().unwrap() {
-            Unit::Init(init) => assert_eq!(init.tracks[0].timescale, 44100),
+            Unit::Init(init) => assert_eq!(init.tracks[0].timescale, rate),
             Unit::Trailer => panic!("unexpected trailer"),
             Unit::Fragment(fragment) => {
                 let track = &fragment.tracks[0];
@@ -1795,7 +1825,7 @@ async fn encoded_vod_copies_a_native_44100_soundtrack_on_its_own_clock() {
         packets == original.stdout,
         "copied packet payloads must survive the encoded video path"
     );
-    assert!(next.abs_diff(44100 * 12) <= 2048);
+    assert!(next.abs_diff(u64::from(rate) * 12) <= 2048);
 
     // A fresh viewer on a warm cache still has to reproduce the same
     // sealed objects. A changed init must not silently select paired AAC.
