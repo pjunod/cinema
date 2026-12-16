@@ -428,7 +428,7 @@ mod tests {
     async fn native_resource_custody_retains_the_directory_lock_until_its_owner_drops() {
         use crate::resource_custody::InstallationContext;
 
-        let root = tempfile::tempdir().expect("native store directory");
+        let root = crate::test_tempdir().expect("native store directory");
         let mut handle = open_native_store_at(root.path(), &root.path().join("credentials.key"))
             .await
             .expect("native store");
