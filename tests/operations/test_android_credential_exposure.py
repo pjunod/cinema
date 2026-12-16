@@ -114,15 +114,29 @@ class BookReaderCredentialBoundaryCase(unittest.TestCase):
     def test_pdf_page_error_is_local_and_scroll_resets_per_page(self) -> None:
         """A bad page stays in the reader and navigation begins at its top."""
         reader = ANDROID_PDF_READER.read_text(encoding="utf-8")
-        render = reader.split("val page by produceState", 1)[1].split("\n    Column(", 1)[0]
-        self.assertIn("document.renderer.openPage(pageIndex).use", render)
-        self.assertIn("source.render(rendered", render)
-        self.assertRegex(render, r"catch \(failure: Exception\) \{\s*bitmap\?\.recycle\(\)\s*throw failure")
-        self.assertIn("catch (cancelled: CancellationException)", render)
+        render = reader.split("val rendered by produceState", 1)[1].split("\n    Column(", 1)[0]
+        # Rendering is keyed by the spread, and one bad page fails only its spread.
+        self.assertTrue(render.startswith("<RenderedSpread<Bitmap>?>(null, pdf, spread)"))
+        self.assertIn("renderPdfPage(document.renderer, index)", render)
+        self.assertRegex(
+            render,
+            r"catch \(failure: Exception\) \{\s*rendered\.forEach\(Bitmap::recycle\)\s*throw failure",
+        )
+        self.assertRegex(render, r"catch \(cancelled: CancellationException\) \{\s*throw cancelled")
         self.assertIn("Result.failure(failure)", render)
-        self.assertRegex(reader, r"key\(pageIndex\) \{\s*Box\(\s*Modifier\.fillMaxSize\(\)\.verticalScroll\(rememberScrollState\(\)\)")
-        self.assertIn("page?.isFailure == true", reader)
-        self.assertIn('Text("Previous page")', reader)
+        page = reader.split("private fun renderPdfPage(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("renderer.openPage(pageIndex).use", page)
+        self.assertIn("source.render(rendered", page)
+        self.assertRegex(page, r"catch \(failure: Exception\) \{\s*bitmap\?\.recycle\(\)\s*throw failure")
+        # A different page is a different spread, so the scroll state starts over.
+        self.assertIn("val shown = spread\n", reader)
+        shown = reader.split("key(shown) {", 1)[1].split("private fun renderPdfPage(", 1)[0]
+        self.assertRegex(
+            shown,
+            r"SpreadLayout\.Single -> Box\(\s*Modifier\.fillMaxSize\(\)\.verticalScroll\(rememberScrollState\(\)\)",
+        )
+        self.assertRegex(shown, r"pages\.isFailure -> Column\([^\n]*\n\s*Text\(\"Cinema could not render this PDF page\.\"")
+        self.assertIn('Text("Previous page")', shown)
 
 
 def _excluded_file_paths(element: ET.Element) -> set[str]:

@@ -10,6 +10,7 @@ player obeys, subtitles and overlays, layouts and themes.
 
 | File | Answers | |
 |---|---|---|
+| [ANDROID-FOLDABLES.md](ANDROID-FOLDABLES.md) | How Cinema for Android uses a foldable's hinge (tabletop player and Live TV, the player's companion panel, the split series page, the two-page PDF reader) and why folding no longer restarts playback; emulator-verified, phone acceptance pending. | built |
 | [Native media-wait retirement](../apple-builds/1378-native-media-wait-retirement.md) | Apple and Android source-table parity for intent settlement and supersession, found during recovery qualification. | built |
 | [Apple TV settings labels](../apple-builds/1130-settings-labels.md) | Persistent setting names beside selected values, one focusable menu row and native Settings regression; physical Apple TV acceptance pending. | built |
 | [LINUX-PLAYER-CINEMA-UI.md](LINUX-PLAYER-CINEMA-UI.md) | Cinema controls and scoped sessions; 0.5.0 frontend package/system-renderer interfaces qualified, coordinated installation and physical acceptance pending; earlier 0.4.0 installation evidence retained. | open |
