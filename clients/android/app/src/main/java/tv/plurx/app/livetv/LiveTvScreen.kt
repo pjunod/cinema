@@ -81,6 +81,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
+import tv.plurx.app.ui.LocalWindowFold
 import tv.plurx.app.ui.rememberNodeFold
 import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.TvTextButton as TextButton
@@ -194,8 +195,15 @@ fun LiveTvScreen(
     LaunchedEffect(state.watching?.id) { liveStripPinned = false }
     // Full screen and picture-in-picture are full-bleed video: the shell hides
     // its chrome and inset, and the system bars hide, while either holds.
-    tv.plurx.app.ui.ImmersiveSurface(active = fullscreen || isInPip)
     val wideBrowser = formFactor != FormFactor.Compact
+    // Half folded on a table while watching: the picture takes everything
+    // above the hinge and the browser everything below it, in place of the
+    // top bar and of full screen, which comes back on unfolding
+    // (docs/clients/ANDROID-FOLDABLES.md §4).
+    val (screenNodeModifier, screenNode) = rememberNodeFold()
+    val tabletopPicture = if (wideBrowser && !television && !isInPip && state.playing) liveTvTabletopPicture(screenNode) else null
+    val tabletop = tabletopPicture != null
+    tv.plurx.app.ui.ImmersiveSurface(active = fullscreen || isInPip || tabletop)
     // `backFocus` is attached to the phone nav bar's Back button, which no
     // longer exists on television. Asking for it there is a silent no-op that
     // leaves the guide layouts opening with nothing focused; the television
@@ -347,7 +355,7 @@ fun LiveTvScreen(
     LaunchedEffect(isInPip) { controller.setRetained(isInPip) }
     DisposableEffect(controller) { onDispose { controller.stopUnlessRetained() } }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { controller.stopUnlessRetained() }
-    BackHandler(fullscreen) {
+    BackHandler(fullscreen && !tabletop) {
         when {
             temporaryGuide -> temporaryGuide = false
             showingCaptions -> showingCaptions = false
@@ -476,7 +484,7 @@ fun LiveTvScreen(
 
     val surface = if (television) LiveTvInputSurface.TenFoot else LiveTvInputSurface.Touch
     fun inputState(): LiveTvInputState = when {
-        !fullscreen -> LiveTvInputState.Browser
+        !fullscreen || tabletop -> LiveTvInputState.Browser
         temporaryGuide -> LiveTvInputState.TemporaryGuide
         showingInfo -> LiveTvInputState.StreamInfo
         showingCaptions || showingMore -> LiveTvInputState.Menu
@@ -552,7 +560,7 @@ fun LiveTvScreen(
     // panel open over the fullscreen picture, the phone sheet refits the
     // picture above it and the television panel moves captions out from under
     // it, as in the library player (design §3.1: captions are never covered).
-    val liveInfoOver = showingInfo && fullscreen && !isInPip
+    val liveInfoOver = showingInfo && fullscreen && !isInPip && !tabletop
     val livePictureInsets = tv.plurx.app.player.playbackInfoPictureInsets(liveInfoOver)
     val liveCaptionInsets = tv.plurx.app.player.playbackInfoCaptionInsets(liveInfoOver)
     val playerSurface: @Composable () -> Unit = {
@@ -585,11 +593,11 @@ fun LiveTvScreen(
     }
 
 
-    val screenModifier = if (fullscreen || isInPip) {
+    val screenModifier = if (fullscreen || isInPip || tabletop) {
         Modifier.fillMaxSize()
     } else {
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp)
-    }
+    }.then(screenNodeModifier)
     CompositionLocalProvider(LocalRemoteLiveTune provides { channel ->
         RemoteDeferredEffect(RemoteDeferredBinding(remoteScope, controller.remoteOwnerToken, channel.id), { remoteNavigation?.scope == remoteScope }, { check -> controller.admitRemoteChannel(channel, check) })
     }) {
@@ -600,7 +608,7 @@ fun LiveTvScreen(
             // vocabulary. A press on a hidden overlay is consumed whatever it
             // decides, so the focus engine cannot move focus behind a picture
             // that is showing no chrome.
-            .liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip) { input ->
+            .liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip && !tabletop) { input ->
                 val handled = applyOutcome(LiveTvInputPolicy.route(surface, inputState(), input))
                 if (!handled && fullscreen && overlayVisible) lastInteraction += 1
                 handled
@@ -609,7 +617,7 @@ fun LiveTvScreen(
         // The Back button, the headline, the title line and the status line
         // were four bands of chrome above the content. The phone gets a nav
         // bar; the television gets one 24 dp toolbar inside the browser.
-        if (!television && !fullscreen && !isInPip) {
+        if (!television && !fullscreen && !isInPip && !tabletop) {
             LiveTvPhoneTopBar(
                 onBack = onBack,
                 backFocus = backFocus,
@@ -635,8 +643,10 @@ fun LiveTvScreen(
                 }
             }
         }
-        if (wideBrowser && !fullscreen && !isInPip) {
+        if (wideBrowser && (!fullscreen || tabletop) && !isInPip) {
             WideLiveTvBrowser(
+                tabletopPicture = tabletopPicture,
+                onBack = onBack,
                 state = state,
                 controller = controller,
                 channels = visible,
@@ -1478,6 +1488,10 @@ private fun WideLiveTvBrowser(
     onRuleDelete: (String) -> Unit,
     onRuleMove: (String, Int) -> Unit,
     onManual: (String, Long, Long, String) -> Unit,
+    /** Half folded on a table: the picture's height above the hinge (LiveTvScreen). */
+    tabletopPicture: androidx.compose.ui.unit.Dp? = null,
+    /** Tabletop has no top bar: its Back sits in this toolbar. */
+    onBack: (() -> Unit)? = null,
 ) {
     var layoutOpen by remember { mutableStateOf(false) }
     var moreOpen by remember { mutableStateOf(false) }
@@ -1514,6 +1528,16 @@ private fun WideLiveTvBrowser(
     var searchOpen by remember { mutableStateOf(false) }
     val type = LiveTvTypography.current()
 
+    // Tabletop: the picture fills the half above the hinge, the same player
+    // drawn by one more host (LiveTvPlayerSurface); everything else is below.
+    if (tabletopPicture != null) {
+        Box(Modifier.fillMaxWidth().height(tabletopPicture).background(Color.Black)) { playerSurface() }
+        LocalWindowFold.current?.let { fold ->
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            Spacer(Modifier.height(with(density) { (fold.bottom - fold.top).toDp() } + 8.dp))
+        } ?: Spacer(Modifier.height(8.dp))
+    }
+
     // One 24 dp row. Earlier / Now / Later moved into the grid header, Return
     // to live went away because the picture is a focus target, and the search
     // field became a dialog — three bands of chrome became one.
@@ -1522,11 +1546,16 @@ private fun WideLiveTvBrowser(
     // font scale moves at all. The trailing actions are declared before the
     // status text takes the slack, so a long search term cannot push Layout
     // and More off the row.
+    // Tabletop draws edge to edge for the picture; the rest keeps a margin.
+    val tabletopMargin = if (tabletopPicture != null) 16.dp else 0.dp
     FlowRow(
-        Modifier.fillMaxWidth().padding(bottom = 12.dp),
+        Modifier.fillMaxWidth().padding(horizontal = tabletopMargin).padding(bottom = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        if (tabletopPicture != null && onBack != null) {
+            TextButton(onClick = onBack, compact = true) { Text("‹ Back", style = type.primary) }
+        }
         // Leaving and stopping are basic controls, so they lead the row
         // rather than closing out the More menu.
         TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag("live-tv-leave")) {
@@ -1674,7 +1703,8 @@ private fun WideLiveTvBrowser(
 
     if (channels.isEmpty()) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            if (state.playing) playerSurface()
+            // In tabletop the picture is already drawn above the hinge.
+            if (state.playing && tabletopPicture == null) playerSurface()
             Column(
                 Modifier.align(Alignment.Center)
                     .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)).padding(20.dp),
@@ -1693,7 +1723,13 @@ private fun WideLiveTvBrowser(
 
     val selectAiring: (LiveTvChannel) -> Unit = { channel ->
         onFocusedChannel(channel)
-        if (state.watching?.id == channel.id && state.playing) onFullscreen() else controller.watch(channel)
+        // Choosing the channel being watched goes full screen, except on a
+        // table, where full screen would put the hinge through the picture.
+        if (state.watching?.id == channel.id && state.playing) {
+            if (tabletopPicture == null) onFullscreen()
+        } else {
+            controller.watch(channel)
+        }
     }
     val paging = LiveTvGuidePaging(
         canEarlier = canGuideEarlier,
@@ -1703,16 +1739,9 @@ private fun WideLiveTvBrowser(
         onLater = onGuideLater,
     )
 
-    // Half folded on a table: the picture above the hinge and the guide below
-    // it (docs/clients/ANDROID-FOLDABLES.md). Each arrangement below is
-    // measured by the same node, so the hinge is found whichever one shows.
-    val (foldNodeModifier, foldNode) = rememberNodeFold()
-    val tabletopPicture = liveTvTabletopPicture(foldNode)
-    if (tabletopPicture != null && foldNode?.span != null) {
-        val span = foldNode.span
-        Column(Modifier.fillMaxSize().then(foldNodeModifier)) {
-            LiveTvPicture(state, playerSurface, onFullscreen, Modifier.fillMaxWidth().height(tabletopPicture))
-            Spacer(Modifier.height(span.end - span.start + 8.dp))
+    // Tabletop: under the toolbar, what is on and the guide or On now list.
+    if (tabletopPicture != null) {
+        Column(Modifier.fillMaxSize().padding(horizontal = tabletopMargin)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     listOfNotNull(
@@ -1725,7 +1754,6 @@ private fun WideLiveTvBrowser(
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(onClick = onCaptions, enabled = state.playing, compact = true) { Text("Captions", style = type.primary) }
-                TextButton(onClick = onFullscreen, enabled = state.playing, compact = true) { Text("Fullscreen", style = type.primary) }
             }
             if (browse == LiveTvBrowseView.Guide) {
                 LiveTvTelevisionGrid(
@@ -1760,7 +1788,7 @@ private fun WideLiveTvBrowser(
         }
     // Lists are tall and narrow; grids are wide.
     } else if (layout.presented == TvLiveLayout.GuideOverlay) {
-        Box(Modifier.fillMaxSize().then(foldNodeModifier).background(Color.Black)) {
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
             // The picture draws full-bleed but its focus rect stops at the top
             // of the panel. A focus target whose bounds are the whole screen
             // has no candidate below, left or right of it, so it also always
@@ -1833,7 +1861,7 @@ private fun WideLiveTvBrowser(
             }
         }
     } else if (browse == LiveTvBrowseView.Guide) {
-        Column(Modifier.fillMaxSize().then(foldNodeModifier)) {
+        Column(Modifier.fillMaxSize()) {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val previewHeight = minOf(maxWidth * 0.48f * 9f / 16f, maxHeight * 0.45f)
                 Row(
@@ -1934,7 +1962,7 @@ private fun WideLiveTvBrowser(
                 modifier = paneModifier,
             )
         }
-        BoxWithConstraints(Modifier.fillMaxSize().then(foldNodeModifier)) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
             if (maxWidth >= 840.dp || currentFormFactor() == FormFactor.Television) {
                 Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                     watchPane(Modifier.weight(0.59f).fillMaxHeight())
