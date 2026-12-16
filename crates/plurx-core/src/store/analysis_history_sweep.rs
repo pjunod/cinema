@@ -110,6 +110,22 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
     }
 }
 
+/// The installed sweep version on SQLite: `None` while only the published v47
+/// trigger stands, else the exact version whose marker and cursor agree with
+/// its shape. A shape without its marker and cursor is refused.
+pub(crate) fn sqlite_version(conn: &rusqlite::Connection) -> Result<Option<i64>, StoreError> {
+    let Some(installed) = version(&rows(conn)?)? else {
+        return Ok(None);
+    };
+    let count: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;
+    if count != installed {
+        return Err(StoreError::Migration(
+            "terminal history sweep marker or cursor missing".into(),
+        ));
+    }
+    Ok(Some(installed))
+}
+
 pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     if version(&rows(conn)?)? != Some(VERSION) {
         return Err(StoreError::Migration(

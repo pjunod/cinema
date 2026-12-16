@@ -3,7 +3,10 @@
 //! attempt authority's detach and principal rebind around them. Startup and
 //! live coordination (`sharing_source_schema`, replicated only) and the
 //! SQLite-only fixtures share these exact statements.
+use rusqlite::Transaction;
+
 use super::{sharing_catalogue_source, sharing_source_sessions};
+use crate::error::StoreError;
 
 #[cfg(test)]
 pub(crate) fn adaptive_layout_statements() -> Vec<String> {
@@ -46,6 +49,7 @@ pub(crate) fn provisioned_adaptive_layout_statements() -> Vec<String> {
     statements
 }
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn adaptive_layout_statements_for(
     outage: super::adaptive_resource_attempts::schema::OutageFence,
 ) -> Vec<String> {
@@ -76,4 +80,57 @@ pub(crate) fn layout_statements() -> Vec<String> {
     statements.extend(sharing_catalogue_source::candidate_statements());
     statements.extend(sharing_source_sessions::candidate_statements());
     statements
+}
+
+/// Install the native Source layout under the writer and directory leases.
+/// If the adaptive adjunct is already installed, preserve its audit rows and
+/// rebind its session triggers only after all physical debt has closed.
+pub(crate) fn rebuild_native_source_layout(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    use super::adaptive_resource_attempts::schema as adaptive;
+    use sharing_source_sessions::{NATIVE_AUTHORITY_SCHEMA, NATIVE_DISPATCH_GUARD_SCHEMA};
+
+    let dependencies_recognized: bool = tx.query_row(
+        &format!("SELECT ({})", super::session_dependency_guard()),
+        [],
+        |row| row.get(0),
+    )?;
+    if !dependencies_recognized {
+        return Err(StoreError::Migration(
+            "native Source session dependency triggers are unrecognized".into(),
+        ));
+    }
+
+    let absent: bool = tx.query_row(
+        &format!("SELECT ({})", adaptive::absent_guard()),
+        [],
+        |row| row.get(0),
+    )?;
+    let predecessor = if absent {
+        adaptive::session_shape_guard(adaptive::Layout::Legacy)
+    } else {
+        adaptive::migration_drained_guard()
+    };
+    let recognized: bool =
+        tx.query_row(&format!("SELECT ({predecessor})"), [], |row| row.get(0))?;
+    if !recognized {
+        return Err(StoreError::Migration(
+            "native Source predecessor is unrecognized or has open adaptive attempts".into(),
+        ));
+    }
+    if !absent {
+        for ddl in adaptive::detach_session_triggers(adaptive::Layout::Legacy) {
+            tx.execute(&ddl, [])?;
+        }
+    }
+    for ddl in layout_statements() {
+        tx.execute_batch(&ddl)?;
+    }
+    tx.execute_batch(NATIVE_DISPATCH_GUARD_SCHEMA)?;
+    tx.execute_batch(NATIVE_AUTHORITY_SCHEMA)?;
+    if !absent {
+        for ddl in adaptive::rebind_principal_statements() {
+            tx.execute(&ddl, [])?;
+        }
+    }
+    Ok(())
 }

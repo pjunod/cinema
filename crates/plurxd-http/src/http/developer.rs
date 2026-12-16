@@ -30,7 +30,7 @@
 //! questions, not a gap to be closed by relaxing a threshold.
 
 use axum::{extract::State, Json};
-use plurx_core::cluster::membership::MembershipError;
+use plurx_core::cluster::membership_types::MembershipError;
 use plurx_core::domain::{PlaybackEvent, PlaybackEventQuery};
 use serde::Serialize;
 

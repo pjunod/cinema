@@ -6,6 +6,7 @@ use super::extract::AdminUser;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::Json;
+use plurx_core::cluster::membership_types::{ClusterNodeRecord, NodeRole};
 use plurx_core::store::background_jobs::{
     job_drain_key, job_group, job_pause_key, summarize_activity, BackgroundJob, BlockedFacts,
     CancelJob, EnqueueOutcome, FrontOutcome, GroupState, JobKind, JobListQuery, JobListRow,
@@ -679,7 +680,7 @@ async fn eligible_node(
 
 /// Why `node` would never claim work of `kind`, in a plain sentence.
 fn node_takes_work(
-    node: &plurx_core::cluster::membership::ClusterNodeRecord,
+    node: &ClusterNodeRecord,
     kind: Option<plurx_core::store::background_jobs::JobKind>,
 ) -> Result<(), String> {
     let name = if node.hostname.is_empty() {
@@ -692,7 +693,7 @@ fn node_takes_work(
             "{name} is in maintenance and is not taking new work."
         ));
     }
-    if node.role == plurx_core::cluster::membership::NodeRole::Learner && !node.is_voter {
+    if node.role == NodeRole::Learner && !node.is_voter {
         if !node.bounded_read_ready {
             return Err(format!(
                 "{name} is a learner that is not serving, so it does not take background work."
@@ -741,10 +742,7 @@ async fn with_pinned_node(state: &AppState, mut outcome: Value) -> Result<Value,
 /// or a learner that is not serving) are blocked: shown with a reason, the
 /// node that holds them up and a node that could take them. A node that left
 /// is already blocked by the store (`target_removed`).
-fn mark_stranded_pins(
-    rows: &mut [Value],
-    roster: Option<&[plurx_core::cluster::membership::ClusterNodeRecord]>,
-) {
+fn mark_stranded_pins(rows: &mut [Value], roster: Option<&[ClusterNodeRecord]>) {
     let Some(nodes) = roster else {
         return;
     };
@@ -1521,7 +1519,7 @@ pub async fn replace_storage_domains(
 #[cfg(test)]
 mod placement_tests {
     use super::{mark_stranded_pins, node_takes_work};
-    use plurx_core::cluster::membership::ClusterNodeRecord;
+    use plurx_core::cluster::membership_types::ClusterNodeRecord;
     use plurx_core::store::background_jobs::JobKind;
     use serde_json::json;
 

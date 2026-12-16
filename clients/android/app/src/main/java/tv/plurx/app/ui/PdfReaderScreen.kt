@@ -11,6 +11,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -135,44 +139,67 @@ fun PdfReaderScreen(fileId: Long, expectedSize: Long, onExit: () -> Unit) {
     BackHandler(onBack = onExit)
 
     var pageIndex by remember(fileId) { mutableIntStateOf(0) }
-    val page by produceState<Result<Bitmap>?>(null, pdf, pageIndex) {
+    // Opened on a foldable, two whole pages sit either side of the hinge
+    // (docs/clients/ANDROID-FOLDABLES.md); otherwise one page, as before.
+    val (readerNodeModifier, readerNode) = rememberNodeFold()
+    val fold = readerNode?.span?.takeIf { it.axis == FoldAxis.Vertical }
+    val twoUp = fold != null
+    val spread by produceState<ReaderSpread?>(null, pdf, pageIndex, twoUp) {
         val document = pdf ?: return@produceState
         value = try {
+            withContext(Dispatchers.IO) {
+                document.renderLock.withLock {
+                    readerSpread(pageIndex, document.renderer.pageCount, twoUp) { index ->
+                        document.renderer.openPage(index).use { it.width > it.height }
+                    }
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A page the renderer cannot open is reported by the render below.
+            ReaderSpread(listOf(pageIndex), SpreadLayout.Single)
+        }
+    }
+    // Bitmaps travel with the spread they were rendered for: while the next
+    // spread renders, the old bitmaps are never drawn under its layout or label.
+    val rendered by produceState<RenderedSpread<Bitmap>?>(null, pdf, spread) {
+        val document = pdf ?: return@produceState
+        val shown = spread ?: return@produceState
+        value = RenderedSpread(shown, try {
             Result.success(withContext(Dispatchers.IO) {
                 document.renderLock.withLock {
-                    var bitmap: Bitmap? = null
+                    val rendered = mutableListOf<Bitmap>()
                     try {
-                        document.renderer.openPage(pageIndex).use { source ->
-                            val width = (source.width * 2).coerceIn(800, 2_048)
-                            val height = (source.height.toLong() * width / source.width)
-                                .coerceIn(1, 4_096).toInt()
-                            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { rendered ->
-                                bitmap = rendered
-                                source.render(rendered, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            }
-                        }
+                        shown.pages.forEach { index -> rendered += renderPdfPage(document.renderer, index) }
                     } catch (failure: Exception) {
-                        bitmap?.recycle()
+                        rendered.forEach(Bitmap::recycle)
                         throw failure
                     }
+                    rendered
                 }
             })
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             Result.failure(failure)
-        }
+        })
     }
+    val pages = renderedFor(rendered, spread)
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().then(readerNodeModifier)) {
         Row(
-            Modifier.fillMaxWidth().padding(12.dp),
+            // Clear the status bar: under it Close and Next took no taps.
+            Modifier.fillMaxWidth().windowInsetsPadding(tv.plurx.app.ui.components.safeDisplayInsets()).padding(12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Button(onClick = onExit) { Text("Close") }
-            Text(if (pdf == null) "PDF" else "Page ${pageIndex + 1} of ${pdf.renderer.pageCount}")
-            Button(onClick = { pageIndex++ }, enabled = pdf != null && pageIndex + 1 < pdf.renderer.pageCount) {
+            Text(if (pdf == null) "PDF" else readerPageLabel(spread?.pages ?: listOf(pageIndex), pdf.renderer.pageCount))
+            Button(
+                onClick = { spread?.let { pageIndex = it.pages.last() + 1 } },
+                enabled = pdf != null && spread != null && spread!!.pages.last() + 1 < pdf.renderer.pageCount,
+            ) {
                 Text("Next")
             }
         }
@@ -184,21 +211,173 @@ fun PdfReaderScreen(fileId: Long, expectedSize: Long, onExit: () -> Unit) {
                 Text(loaded?.exceptionOrNull()?.message ?: "Couldn't open this PDF", color = MaterialTheme.colorScheme.error)
             }
             else -> {
+                val first = spread?.pages?.first() ?: pageIndex
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.Start) {
-                    Button(onClick = { pageIndex-- }, enabled = pageIndex > 0) { Text("Previous") }
+                    Button(onClick = { pageIndex = first - 1 }, enabled = first > 0) { Text("Previous") }
                 }
-                key(pageIndex) {
-                    Box(
-                        Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-                        contentAlignment = Alignment.TopCenter,
-                    ) {
-                        when {
-                            page == null -> CircularProgressIndicator()
-                            page?.isFailure == true -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("Cinema could not render this PDF page.", color = MaterialTheme.colorScheme.error)
-                                if (pageIndex > 0) Button(onClick = { pageIndex-- }) { Text("Previous page") }
-                            }
-                            else -> PdfPage(page!!.getOrThrow(), pageIndex)
+                val shown = spread
+                key(shown) {
+                    when {
+                        shown == null || pages == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                        pages.isFailure -> Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("Cinema could not render this PDF page.", color = MaterialTheme.colorScheme.error)
+                            if (first > 0) Button(onClick = { pageIndex = first - 1 }) { Text("Previous page") }
+                        }
+                        shown.layout == SpreadLayout.Single -> Box(
+                            Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                            contentAlignment = Alignment.TopCenter,
+                        ) {
+                            PdfPage(pages.getOrThrow().first(), shown.pages.first())
+                        }
+                        // The hinge can go before the spread is recomputed without it.
+                        fold == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                        else -> PdfSpread(pages.getOrThrow(), shown, fold.start, fold.end)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** One page at twice its PDF size, bounded as before: 800 to 2048 px wide, at most 4096 px tall. */
+private fun renderPdfPage(renderer: PdfRenderer, pageIndex: Int): Bitmap {
+    var bitmap: Bitmap? = null
+    try {
+        renderer.openPage(pageIndex).use { source ->
+            val width = (source.width * 2).coerceIn(800, 2_048)
+            val height = (source.height.toLong() * width / source.width)
+                .coerceIn(1, 4_096).toInt()
+            return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { rendered ->
+                bitmap = rendered
+                source.render(rendered, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            }
+        }
+    } catch (failure: Exception) {
+        bitmap?.recycle()
+        throw failure
+    }
+}
+
+/** Pages rendered for one spread. */
+internal data class RenderedSpread<B>(val spread: ReaderSpread, val pages: Result<List<B>>)
+
+/** The rendered pages if they belong to [spread]; null while it is still rendering. */
+internal fun <B> renderedFor(rendered: RenderedSpread<B>?, spread: ReaderSpread?): Result<List<B>>? =
+    rendered?.takeIf { spread != null && it.spread == spread && it.pages.getOrNull()?.size.let { size -> size == null || size == spread.pages.size } }?.pages
+
+/** How a spread sits around the hinge. */
+internal enum class SpreadLayout {
+    /** No hinge: one page, full width, scrolled, as the reader always drew it. */
+    Single,
+
+    /** An even page left of the hinge, the odd page after it right. */
+    Pair,
+
+    /** One page alone right of the hinge: page 1, like a book's first leaf. */
+    Recto,
+
+    /** One page alone left of the hinge: an even page with no portrait partner. */
+    Verso,
+
+    /** A landscape-shaped page, alone across both sides. */
+    Across,
+}
+
+/** The zero-based pages shown together, in reading order, and how they sit. */
+internal data class ReaderSpread(val pages: List<Int>, val layout: SpreadLayout)
+
+/**
+ * The spread that shows page [index].
+ *
+ * Two-up, pages pair the way a printed book does: page 1 alone on the right,
+ * then 2-3, 4-5, so even page numbers are always on the left. A
+ * landscape-shaped page is shown alone across both sides, and its portrait
+ * partner alone on its own side, so the pairing after it does not shift.
+ * [landscape] is asked only about the pages of this one spread.
+ */
+internal fun readerSpread(index: Int, pageCount: Int, twoUp: Boolean, landscape: (Int) -> Boolean): ReaderSpread {
+    val page = index.coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+    if (!twoUp || pageCount <= 0) return ReaderSpread(listOf(page), SpreadLayout.Single)
+    if (landscape(page)) return ReaderSpread(listOf(page), SpreadLayout.Across)
+    if (page == 0) return ReaderSpread(listOf(0), SpreadLayout.Recto)
+    val left = if (page % 2 == 1) page else page - 1
+    val right = left + 1
+    return when {
+        right >= pageCount -> ReaderSpread(listOf(left), SpreadLayout.Verso)
+        landscape(if (page == left) right else left) ->
+            ReaderSpread(listOf(page), if (page == left) SpreadLayout.Verso else SpreadLayout.Recto)
+        else -> ReaderSpread(listOf(left, right), SpreadLayout.Pair)
+    }
+}
+
+/** "Page 1 of 214", or "Pages 62–63 of 214" for a pair. */
+internal fun readerPageLabel(pages: List<Int>, pageCount: Int): String =
+    if (pages.size > 1) "Pages ${pages.first() + 1}–${pages.last() + 1} of $pageCount"
+    else "Page ${pages.first() + 1} of $pageCount"
+
+/**
+ * Two-up: each page fits whole on its side of the hinge ([foldStart] to
+ * [foldEnd] in this reader's own coordinates), and one pinch zooms and pans
+ * the spread together, 1x to 4x, as the single page does.
+ */
+@Composable
+private fun PdfSpread(bitmaps: List<Bitmap>, spread: ReaderSpread, foldStart: androidx.compose.ui.unit.Dp, foldEnd: androidx.compose.ui.unit.Dp) {
+    var zoom by remember(spread) { mutableFloatStateOf(1f) }
+    var pan by remember(spread) { mutableStateOf(Offset.Zero) }
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+        val width = constraints.maxWidth.toFloat()
+        val height = constraints.maxHeight.toFloat()
+        Box(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(spread) {
+                    detectTransformGestures { _, panChange, zoomChange, _ ->
+                        val next = (zoom * zoomChange).coerceIn(1f, 4f)
+                        val maxX = width * (next - 1f) / 2f
+                        val maxY = height * (next - 1f) / 2f
+                        pan = Offset(
+                            (pan.x + panChange.x).coerceIn(-maxX, maxX),
+                            (pan.y + panChange.y).coerceIn(-maxY, maxY),
+                        )
+                        zoom = next
+                    }
+                }
+                .graphicsLayer {
+                    scaleX = zoom
+                    scaleY = zoom
+                    translationX = pan.x
+                    translationY = pan.y
+                },
+        ) {
+            @Composable
+            fun Page(bitmap: Bitmap, page: Int, modifier: Modifier, alignment: Alignment) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "PDF page ${page + 1}",
+                    modifier = modifier.padding(vertical = 8.dp),
+                    alignment = alignment,
+                    contentScale = ContentScale.Fit,
+                )
+            }
+            if (spread.layout == SpreadLayout.Across) {
+                Page(bitmaps.first(), spread.pages.first(), Modifier.fillMaxSize().padding(horizontal = 8.dp), Alignment.Center)
+            } else {
+                Row(Modifier.fillMaxSize()) {
+                    Box(Modifier.width(foldStart).fillMaxHeight().padding(start = 8.dp, end = 4.dp)) {
+                        if (spread.layout == SpreadLayout.Pair || spread.layout == SpreadLayout.Verso) {
+                            Page(bitmaps.first(), spread.pages.first(), Modifier.fillMaxSize(), Alignment.CenterEnd)
+                        }
+                    }
+                    Spacer(Modifier.width(foldEnd - foldStart))
+                    Box(Modifier.weight(1f).fillMaxHeight().padding(start = 4.dp, end = 8.dp)) {
+                        when (spread.layout) {
+                            SpreadLayout.Pair -> Page(bitmaps.last(), spread.pages.last(), Modifier.fillMaxSize(), Alignment.CenterStart)
+                            SpreadLayout.Recto -> Page(bitmaps.first(), spread.pages.first(), Modifier.fillMaxSize(), Alignment.CenterStart)
+                            else -> Unit
                         }
                     }
                 }

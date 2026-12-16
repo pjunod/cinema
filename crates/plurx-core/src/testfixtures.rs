@@ -19,6 +19,60 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Closed authority records from a completed legacy private activation.
+pub fn legacy_private_singleton(root: &Path) {
+    use serde_json::json;
+    let active = root.join("hiqlite");
+    let image = active.join("state_machine/db/plurx.db");
+    std::fs::create_dir_all(image.parent().expect("state machine directory"))
+        .expect("legacy data directory");
+
+    let id = "fb82a128-cd79-432e-ba37-ddc14b1abed5";
+    let raft_address = "127.0.0.1:32401";
+    let api_address = "127.0.0.1:32402";
+    let replica = rusqlite::Connection::open(image).expect("legacy test state machine");
+    replica
+        .execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE cluster_nodes (
+             node_id TEXT PRIMARY KEY, raft_id INTEGER NOT NULL, removed_at INTEGER,
+             raft_address TEXT NOT NULL, api_address TEXT NOT NULL
+         );",
+        )
+        .expect("legacy membership tables");
+    replica
+        .execute("INSERT INTO settings VALUES ('instance.id', ?1)", [id])
+        .expect("legacy cluster identity");
+    replica
+        .execute(
+            "INSERT INTO cluster_nodes VALUES (?1, 1, NULL, ?2, ?3)",
+            (id, raft_address, api_address),
+        )
+        .expect("legacy self admission");
+    drop(replica);
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let peer = json!({"raft_id": 1, "raft_address": raft_address, "api_address": api_address});
+    let membership = json!({
+        "version": 1, "cluster_id": id, "node_id": id, "raft_id": 1,
+        "local": peer, "bootstrap": [peer]
+    });
+    let activated = json!({"cluster_id": id, "source_backup_sha256": digest});
+    let marker = json!({
+        "marker_version": 1, "cluster_id": id, "source_backup_sha256": digest,
+        "source_schema_version": 144, "replicated_schema_version": 41,
+        "imported_rows": 1, "table_hashes": [{"table": "settings", "row_count": 1, "sha256": digest}]
+    });
+    for (path, record) in [
+        (root.join("membership.json"), membership),
+        (active.join("activation.json"), marker),
+        (root.join("hiqlite-activated.json"), activated),
+    ] {
+        std::fs::write(path, record.to_string()).expect("legacy authority record");
+    }
+    std::fs::write(root.join("node.id"), id).expect("legacy node identity");
+    std::fs::write(root.join("plurx.db"), b"preserve the rollback source").expect("stale SQLite");
+}
+
 pub fn ffmpeg() -> String {
     std::env::var("PLURX_FFMPEG")
         .ok()
