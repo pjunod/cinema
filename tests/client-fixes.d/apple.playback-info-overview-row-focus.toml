@@ -1,9 +1,0 @@
-# A focused Overview row that disappeared on Apple TV sent focus to the first
-# row instead of the nearest remaining one, the rule topic groups follow.
-[[fixes]]
-id = "apple.playback-info-overview-row-focus"
-commits = ["67f41608f80ec417c65f537bf45ddcf10189a233"]
-source = "clients/apple/Sources/PlaybackInfoTelevisionPanel.swift"
-source_anchor = "static func rowFocus(_ focused: String?, previous: [String], current: [String]) -> String?"
-test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
-test_anchor = "func testALostOverviewRowHandsFocusToTheNearestRow()"

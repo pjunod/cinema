@@ -29,36 +29,36 @@ pub(crate) const SHARING_PLEX_IMPORTS_SCHEMA: &str = "CREATE TABLE sharing_plex_
 /// gone (it then settles by expiry).
 pub(crate) const SHARING_PLEX_SESSIONS_SCHEMA: &str = "CREATE TABLE sharing_plex_sessions (incarnation_id TEXT PRIMARY KEY CHECK(length(incarnation_id)=36),import_id TEXT NOT NULL CHECK(length(import_id)=36),plex_session TEXT NOT NULL UNIQUE CHECK(length(plex_session)=36),playing_account TEXT NOT NULL CHECK(length(playing_account) BETWEEN 1 AND 128),playing_user_id INTEGER,connection TEXT NOT NULL CHECK(length(connection) BETWEEN 1 AND 512),rating_key TEXT NOT NULL CHECK(length(rating_key) BETWEEN 1 AND 32),part_key TEXT NOT NULL CHECK(length(part_key) BETWEEN 1 AND 512),delivery TEXT NOT NULL CHECK(delivery IN ('transcode','direct')),viewer_address TEXT CHECK(viewer_address IS NULL OR length(viewer_address) BETWEEN 1 AND 64),state TEXT NOT NULL CHECK(state IN ('starting','active','ending','ended')),end_settled TEXT CHECK(end_settled IS NULL OR end_settled IN ('stopped','absent','token_refused','expired')),created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL,CHECK((state='ended')=(end_settled IS NOT NULL))) STRICT";
 
-/// v165: the viewer's player on each Plex session row, `hash(user,
+/// v166: the viewer's player on each Plex session row, `hash(user,
 /// playback_id)` as 64 hex digits. A fresh Start from the same player
 /// supersedes that player's live session (playback §4 "Supersession").
 /// Nullable because rows written before it name no player.
 pub(crate) const SHARING_PLEX_SESSIONS_PLAYER_KEY: &str = "ALTER TABLE sharing_plex_sessions ADD COLUMN player_key TEXT CHECK(player_key IS NULL OR length(player_key)=64)";
 
-/// v166: the predecessor a make-before-break successor names (its route
+/// v167: the predecessor a make-before-break successor names (its route
 /// incarnation), which the activation budget admits as a third transcode
 /// (playback §5.1, A-17288344). `NULL` for every ordinary Start.
 pub(crate) const SHARING_PLEX_SESSIONS_PREDECESSOR: &str = "ALTER TABLE sharing_plex_sessions ADD COLUMN predecessor TEXT CHECK(predecessor IS NULL OR length(predecessor)=36)";
 
-/// The session table as v163 + v165 left it, byte for byte as SQLite
+/// The session table as v164 + v166 left it, byte for byte as SQLite
 /// records it after the `ALTER` (the column lands before the table
-/// constraint): the shape a v165 replicated store holds.
+/// constraint): the shape a v166 replicated store holds.
 #[cfg(any(feature = "hiqlite-store", test))]
-pub(crate) const SHARING_PLEX_SESSIONS_V165_TABLE: &str = "CREATE TABLE sharing_plex_sessions (incarnation_id TEXT PRIMARY KEY CHECK(length(incarnation_id)=36),import_id TEXT NOT NULL CHECK(length(import_id)=36),plex_session TEXT NOT NULL UNIQUE CHECK(length(plex_session)=36),playing_account TEXT NOT NULL CHECK(length(playing_account) BETWEEN 1 AND 128),playing_user_id INTEGER,connection TEXT NOT NULL CHECK(length(connection) BETWEEN 1 AND 512),rating_key TEXT NOT NULL CHECK(length(rating_key) BETWEEN 1 AND 32),part_key TEXT NOT NULL CHECK(length(part_key) BETWEEN 1 AND 512),delivery TEXT NOT NULL CHECK(delivery IN ('transcode','direct')),viewer_address TEXT CHECK(viewer_address IS NULL OR length(viewer_address) BETWEEN 1 AND 64),state TEXT NOT NULL CHECK(state IN ('starting','active','ending','ended')),end_settled TEXT CHECK(end_settled IS NULL OR end_settled IN ('stopped','absent','token_refused','expired')),created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL, player_key TEXT CHECK(player_key IS NULL OR length(player_key)=64),CHECK((state='ended')=(end_settled IS NOT NULL))) STRICT";
+pub(crate) const SHARING_PLEX_SESSIONS_V166_TABLE: &str = "CREATE TABLE sharing_plex_sessions (incarnation_id TEXT PRIMARY KEY CHECK(length(incarnation_id)=36),import_id TEXT NOT NULL CHECK(length(import_id)=36),plex_session TEXT NOT NULL UNIQUE CHECK(length(plex_session)=36),playing_account TEXT NOT NULL CHECK(length(playing_account) BETWEEN 1 AND 128),playing_user_id INTEGER,connection TEXT NOT NULL CHECK(length(connection) BETWEEN 1 AND 512),rating_key TEXT NOT NULL CHECK(length(rating_key) BETWEEN 1 AND 32),part_key TEXT NOT NULL CHECK(length(part_key) BETWEEN 1 AND 512),delivery TEXT NOT NULL CHECK(delivery IN ('transcode','direct')),viewer_address TEXT CHECK(viewer_address IS NULL OR length(viewer_address) BETWEEN 1 AND 64),state TEXT NOT NULL CHECK(state IN ('starting','active','ending','ended')),end_settled TEXT CHECK(end_settled IS NULL OR end_settled IN ('stopped','absent','token_refused','expired')),created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL, player_key TEXT CHECK(player_key IS NULL OR length(player_key)=64),CHECK((state='ended')=(end_settled IS NOT NULL))) STRICT";
 
-/// v167: the Plex account a session plays as, when it plays under a
+/// v168: the Plex account a session plays as, when it plays under a
 /// user's own link (T4b): the link's `account_uuid` at choice time. The
 /// CHECK is one-directional (a uuid needs a playing user); "a playing user
 /// needs a uuid" is the writers' rule (`PlexSessionRow::valid`), so rows
-/// written before v167 stay valid and fail their next renewal instead.
+/// written before v168 stay valid and fail their next renewal instead.
 pub(crate) const SHARING_PLEX_SESSIONS_ACCOUNT_UUID: &str = "ALTER TABLE sharing_plex_sessions ADD COLUMN playing_account_uuid TEXT CHECK(playing_account_uuid IS NULL OR (length(playing_account_uuid) BETWEEN 1 AND 128 AND playing_user_id IS NOT NULL))";
 
-/// The session table as v163, v165 and v166 left it, byte for byte as
-/// SQLite records it: the shape a v166 replicated store holds.
+/// The session table as v164, v166 and v167 left it, byte for byte as
+/// SQLite records it: the shape a v167 replicated store holds.
 #[cfg(any(feature = "hiqlite-store", test))]
-pub(crate) const SHARING_PLEX_SESSIONS_V166_TABLE: &str = "CREATE TABLE sharing_plex_sessions (incarnation_id TEXT PRIMARY KEY CHECK(length(incarnation_id)=36),import_id TEXT NOT NULL CHECK(length(import_id)=36),plex_session TEXT NOT NULL UNIQUE CHECK(length(plex_session)=36),playing_account TEXT NOT NULL CHECK(length(playing_account) BETWEEN 1 AND 128),playing_user_id INTEGER,connection TEXT NOT NULL CHECK(length(connection) BETWEEN 1 AND 512),rating_key TEXT NOT NULL CHECK(length(rating_key) BETWEEN 1 AND 32),part_key TEXT NOT NULL CHECK(length(part_key) BETWEEN 1 AND 512),delivery TEXT NOT NULL CHECK(delivery IN ('transcode','direct')),viewer_address TEXT CHECK(viewer_address IS NULL OR length(viewer_address) BETWEEN 1 AND 64),state TEXT NOT NULL CHECK(state IN ('starting','active','ending','ended')),end_settled TEXT CHECK(end_settled IS NULL OR end_settled IN ('stopped','absent','token_refused','expired')),created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL, player_key TEXT CHECK(player_key IS NULL OR length(player_key)=64), predecessor TEXT CHECK(predecessor IS NULL OR length(predecessor)=36),CHECK((state='ended')=(end_settled IS NOT NULL))) STRICT";
+pub(crate) const SHARING_PLEX_SESSIONS_V167_TABLE: &str = "CREATE TABLE sharing_plex_sessions (incarnation_id TEXT PRIMARY KEY CHECK(length(incarnation_id)=36),import_id TEXT NOT NULL CHECK(length(import_id)=36),plex_session TEXT NOT NULL UNIQUE CHECK(length(plex_session)=36),playing_account TEXT NOT NULL CHECK(length(playing_account) BETWEEN 1 AND 128),playing_user_id INTEGER,connection TEXT NOT NULL CHECK(length(connection) BETWEEN 1 AND 512),rating_key TEXT NOT NULL CHECK(length(rating_key) BETWEEN 1 AND 32),part_key TEXT NOT NULL CHECK(length(part_key) BETWEEN 1 AND 512),delivery TEXT NOT NULL CHECK(delivery IN ('transcode','direct')),viewer_address TEXT CHECK(viewer_address IS NULL OR length(viewer_address) BETWEEN 1 AND 64),state TEXT NOT NULL CHECK(state IN ('starting','active','ending','ended')),end_settled TEXT CHECK(end_settled IS NULL OR end_settled IN ('stopped','absent','token_refused','expired')),created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL, player_key TEXT CHECK(player_key IS NULL OR length(player_key)=64), predecessor TEXT CHECK(predecessor IS NULL OR length(predecessor)=36),CHECK((state='ended')=(end_settled IS NOT NULL))) STRICT";
 
-/// The session table as v163, v165, v166 and v167 leave it, byte for byte
+/// The session table as v164, v166, v167 and v168 leave it, byte for byte
 /// as SQLite records it. The replicated store provisions this exact text.
 #[cfg(any(feature = "hiqlite-store", test))]
 pub(crate) const SHARING_PLEX_SESSIONS_TABLE: &str = "CREATE TABLE sharing_plex_sessions (incarnation_id TEXT PRIMARY KEY CHECK(length(incarnation_id)=36),import_id TEXT NOT NULL CHECK(length(import_id)=36),plex_session TEXT NOT NULL UNIQUE CHECK(length(plex_session)=36),playing_account TEXT NOT NULL CHECK(length(playing_account) BETWEEN 1 AND 128),playing_user_id INTEGER,connection TEXT NOT NULL CHECK(length(connection) BETWEEN 1 AND 512),rating_key TEXT NOT NULL CHECK(length(rating_key) BETWEEN 1 AND 32),part_key TEXT NOT NULL CHECK(length(part_key) BETWEEN 1 AND 512),delivery TEXT NOT NULL CHECK(delivery IN ('transcode','direct')),viewer_address TEXT CHECK(viewer_address IS NULL OR length(viewer_address) BETWEEN 1 AND 64),state TEXT NOT NULL CHECK(state IN ('starting','active','ending','ended')),end_settled TEXT CHECK(end_settled IS NULL OR end_settled IN ('stopped','absent','token_refused','expired')),created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL, player_key TEXT CHECK(player_key IS NULL OR length(player_key)=64), predecessor TEXT CHECK(predecessor IS NULL OR length(predecessor)=36), playing_account_uuid TEXT CHECK(playing_account_uuid IS NULL OR (length(playing_account_uuid) BETWEEN 1 AND 128 AND playing_user_id IS NOT NULL)),CHECK((state='ended')=(end_settled IS NOT NULL))) STRICT";
@@ -83,7 +83,7 @@ pub const PLEX_ADJUNCT_TABLES: &[&str] = &[
 
 /// Exact earlier shapes a store may hold, oldest first, each with the one
 /// step that brings it to the next shape: (current, earlier, step). They are
-/// taken in order, so a v163 table steps through v165 and v166 to the
+/// taken in order, so a v164 table steps through v166 and v167 to the
 /// current one.
 #[cfg(feature = "hiqlite-store")]
 const PLEX_ADJUNCT_UPGRADES: &[(&str, &str, &str)] = &[
@@ -94,12 +94,12 @@ const PLEX_ADJUNCT_UPGRADES: &[(&str, &str, &str)] = &[
     ),
     (
         SHARING_PLEX_SESSIONS_TABLE,
-        SHARING_PLEX_SESSIONS_V165_TABLE,
+        SHARING_PLEX_SESSIONS_V166_TABLE,
         SHARING_PLEX_SESSIONS_PREDECESSOR,
     ),
     (
         SHARING_PLEX_SESSIONS_TABLE,
-        SHARING_PLEX_SESSIONS_V166_TABLE,
+        SHARING_PLEX_SESSIONS_V167_TABLE,
         SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
     ),
 ];
@@ -259,35 +259,35 @@ mod tests {
         }
     }
 
-    /// A replicated store provisioned by the v163 binary holds the earlier
+    /// A replicated store provisioned by the v164 binary holds the earlier
     /// session table exactly; the upgrade steps bring it to the current
     /// definition byte for byte, so provisioning then finds it exact.
     #[test]
-    fn the_v163_session_table_upgrades_to_the_exact_current_shape() {
+    fn the_v164_session_table_upgrades_to_the_exact_current_shape() {
         let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
         conn.execute_batch(SHARING_PLEX_SESSIONS_SCHEMA)
-            .expect("v163 table");
+            .expect("v164 table");
         assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_TABLE), 0);
         upgrade(&conn);
         assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_TABLE), 1);
     }
 
-    /// A v165 replicated store (the player key, no predecessor) takes the
-    /// v166 and v167 steps, keeps its rows, and is then exact.
+    /// A v166 replicated store (the player key, no predecessor) takes the
+    /// v167 and v168 steps, keeps its rows, and is then exact.
     #[test]
-    fn the_v165_session_table_upgrades_to_the_exact_current_shape() {
+    fn the_v166_session_table_upgrades_to_the_exact_current_shape() {
         let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
-        conn.execute_batch(SHARING_PLEX_SESSIONS_V165_TABLE)
-            .expect("v165 table");
+        conn.execute_batch(SHARING_PLEX_SESSIONS_V166_TABLE)
+            .expect("v166 table");
         conn.execute_batch("INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,connection,rating_key,part_key,delivery,state,created_at_ms,updated_at_ms,player_key) VALUES('00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-000000000001','admin:1','https://10.42.0.2:32400','1','/library/parts/1/1/file.mkv','transcode','active',1,1,'b')")
-            .expect_err("the v165 player key check holds");
+            .expect_err("the v166 player key check holds");
         let player = "b".repeat(64);
         conn.execute(
             "INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,connection,rating_key,part_key,delivery,state,created_at_ms,updated_at_ms,player_key) VALUES('00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-000000000001','admin:1','https://10.42.0.2:32400','1','/library/parts/1/1/file.mkv','transcode','active',1,1,?1)",
             [&player],
         )
-        .expect("v165 row");
-        assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_V165_TABLE), 1);
+        .expect("v166 row");
+        assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_V166_TABLE), 1);
         assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_TABLE), 0);
         upgrade(&conn);
         assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_TABLE), 1);
@@ -305,22 +305,22 @@ mod tests {
             .is_err());
     }
 
-    /// A v166 replicated store (player key and predecessor, no playing
-    /// account uuid) takes the one v167 step, keeps its rows (a legacy
+    /// A v167 replicated store (player key and predecessor, no playing
+    /// account uuid) takes the one v168 step, keeps its rows (a legacy
     /// `user:` row keeps a NULL uuid, and fails its next renewal), and is
     /// then exact. The uuid needs a playing user; it never names one alone.
     #[test]
-    fn the_v166_session_table_upgrades_to_the_exact_current_shape() {
+    fn the_v167_session_table_upgrades_to_the_exact_current_shape() {
         let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
-        conn.execute_batch(SHARING_PLEX_SESSIONS_V166_TABLE)
-            .expect("v166 table");
+        conn.execute_batch(SHARING_PLEX_SESSIONS_V167_TABLE)
+            .expect("v167 table");
         let player = "b".repeat(64);
         conn.execute(
             "INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,playing_user_id,connection,rating_key,part_key,delivery,state,created_at_ms,updated_at_ms,player_key) VALUES('00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-000000000001','user:3',3,'https://10.42.0.2:32400','1','/library/parts/1/1/file.mkv','transcode','active',1,1,?1)",
             [&player],
         )
-        .expect("v166 row");
-        assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_V166_TABLE), 1);
+        .expect("v167 row");
+        assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_V167_TABLE), 1);
         assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_TABLE), 0);
         upgrade(&conn);
         assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_TABLE), 1);

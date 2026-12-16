@@ -341,6 +341,8 @@ impl EncodedVodProjection {
                 language: stream.language.clone(),
                 default: true,
                 channels: Some(audio.channels),
+                // Encoded VOD audio is AAC: it never carries objects.
+                joc_complexity: None,
                 codec: audio.codec.to_owned(),
                 budget: None,
             }],

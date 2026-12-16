@@ -100,6 +100,8 @@ pub(crate) fn media_file(part: &PlayablePart) -> Option<MediaFile> {
         subtitle_streams: Vec::new(),
         scanned_at: 0,
         audio_offset_ms: 0,
+        // Audio equivalence requires measurements from the local scanner.
+        audio_equivalence: Vec::new(),
         probed: true,
         dolby_vision: Default::default(),
     })

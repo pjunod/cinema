@@ -151,6 +151,16 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
+# Third-party crates build without debug info in development builds too, so
+# `cargo build` and `cargo test` (whose profile already omits it) share one
+# compiled copy of every dependency instead of building each one twice -- in CI
+# jobs that mix the two that was ~370 registry crates. Workspace members keep
+# full debug info. Dependencies, including the patched forks under vendor/,
+# lose line numbers in development backtraces and debugging.
+# Paul chose this on 2026-12-14.
+[profile.dev.package."*"]
+debug = 0
+
 # Test executables are replicated in every isolated swarm worker cache. Rust
 # debug info made each plurxd test binary hundreds of megabytes even though the
 # harness never attaches a debugger to them. Keep normal development builds
@@ -168,6 +178,11 @@ opt-level = 2
 debug = 1
 debug-assertions = true
 overflow-checks = true
+
+# Keep line tables in dependencies here too (the dev profile drops their debug
+# info): a failure inside vendored hiqlite or openraft must still name its line.
+[profile.transport-recovery.package."*"]
+debug = 1
 
 [profile.release]
 lto = "thin"

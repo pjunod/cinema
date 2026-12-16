@@ -1844,18 +1844,20 @@ mod tests {
             // v160 installs command dispatch. Both historical fixtures use
             // the shared rewind to remove its exact empty catalogue first.
             "CREATE TABLE job_dispatch_schema",
-            // v161–v163: the Plex accounts and the Plex import/session
+            // v161 adds only the DVR paging index; the fixture drops it before v160.
+            "CREATE INDEX dvr_recordings_airing_page",
+            // v162–v164: the Plex accounts and the Plex import/session
             // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
-            // v164: Plex server epochs, also dropped while empty.
+            // v165: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
-            // v165: the Plex session player key, dropped with its table.
+            // v166: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
-            // v166: the Plex session predecessor, dropped with its table.
+            // v167: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
-            // v167: the Plex session's playing account, dropped with its table.
+            // v168: the Plex session's playing account, dropped with its table.
             "ADD COLUMN playing_account_uuid",
         ];
 

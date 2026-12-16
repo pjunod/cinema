@@ -70,23 +70,23 @@ pub(crate) const OFFLINE_AUDIO_RECIPE_COLUMN: &str =
     "ALTER TABLE offline_packages ADD COLUMN audio_recipe TEXT;";
 pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
 pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
-/// The Plex session player key (v165); an older source has none, which the
+/// The Plex session player key (v166); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 165;
+pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 166;
 const _: () = assert!(migration_is(
     PLEX_PLAYER_KEY_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
 ));
-/// The Plex session predecessor (v166); an older source has none, which the
+/// The Plex session predecessor (v167); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 166;
+pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 167;
 const _: () = assert!(migration_is(
     PLEX_PREDECESSOR_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
 ));
-/// The Plex session's playing account uuid (v167); an older source has
+/// The Plex session's playing account uuid (v168); an older source has
 /// none, which the Hiqlite import projects as NULL.
-pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 167;
+pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 168;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNT_UUID_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
@@ -1459,19 +1459,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::background_jobs_observation::LATER_RUN_INDEXES_SCHEMA,
     // v160: dispatch background commands to their own family tables.
     super::background_job_dispatch::SCHEMA,
-    // v161: linked Plex accounts (Plex source connector).
+    // v161: seek the cursor in newest-airing DVR recording pages.
+    crate::dvr::DVR_RECORDING_AIRING_INDEX,
+    // v162: linked Plex accounts (Plex source connector).
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
-    // v162: Plex imports beside their sharing_imports rows.
+    // v163: Plex imports beside their sharing_imports rows.
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
-    // v163: Plex playback sessions.
+    // v164: Plex playback sessions.
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
-    // v164: each Plex server's durable catalogue epoch.
+    // v165: each Plex server's durable catalogue epoch.
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
-    // v165: the viewer's player on each Plex session row.
+    // v166: the viewer's player on each Plex session row.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
-    // v166: the predecessor a make-before-break Plex successor names.
+    // v167: the predecessor a make-before-break Plex successor names.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
-    // v167: the Plex account a session plays as, under a user's own link.
+    // v168: the Plex account a session plays as, under a user's own link.
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
 ];
 
@@ -1588,6 +1590,8 @@ const FILE_COLS: &str = concat!(
      dv_profile, dv_level, dv_bl_compat_id, dv_el_present, dv_rpu_present, \
      video_codec_tag, field_order, \
      max_cll, max_fall, mastering_max_luminance, luminance_source, ",
+    crate::scan::audio_equivalence::file_graft_projection!(),
+    ", ",
     super::downloaded_subtitles::file_track_projection!()
 );
 
@@ -1632,9 +1636,11 @@ fn file_from_row(row: &Row<'_>) -> rusqlite::Result<MediaFile> {
         max_fall: row.get(28)?,
         mastering_max_luminance: row.get(29)?,
         luminance_source: row.get(30)?,
+        audio_equivalence: Vec::new(),
     }
-    .with_downloaded_subtitles(&row.get::<_, String>(31)?)
-    .map_err(|e| conversion_err(31, format!("downloaded_subtitles: {e}")))
+    .with_audio_equivalence(row.get::<_, Option<String>>(31)?.as_deref())
+    .with_downloaded_subtitles(&row.get::<_, String>(32)?)
+    .map_err(|e| conversion_err(32, format!("downloaded_subtitles: {e}")))
 }
 
 const REMOTE_SCHEMA: &str = r#"CREATE TABLE remote_schema (singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL CHECK(version=1)) STRICT;

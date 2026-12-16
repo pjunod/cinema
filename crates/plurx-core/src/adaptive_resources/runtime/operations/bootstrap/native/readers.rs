@@ -696,18 +696,10 @@ impl ReaderCell {
                     )),
                 };
             }
-            let fd = file.into_raw_fd();
-            // SAFETY: `into_raw_fd` surrendered the sole File owner. This is
-            // exactly one close call; an error never retries a recycled number.
-            let rc = unsafe { libc::close(fd) };
             JobResult::Close {
                 file: None,
                 entered: true,
-                result: if rc == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::last_os_error())
-                },
+                result: close_exact(file),
             }
         }));
         self.pending_kind = Some(JobKind::Close);
@@ -768,7 +760,7 @@ impl ReaderCell {
 
 fn open_exact(
     directory: &File,
-    name: &CString,
+    name: &std::ffi::CStr,
     expected: &v2::NativeObject,
     expected_len: u64,
 ) -> (Option<File>, io::Result<v2::NativeObject>) {
@@ -814,6 +806,82 @@ fn open_exact(
         Ok(expected.clone())
     })();
     (Some(file), result)
+}
+
+fn close_exact(file: File) -> io::Result<()> {
+    let fd = file.into_raw_fd();
+    // SAFETY: into_raw_fd surrendered the sole File owner. Attempt this
+    // close once, since a retry could close an unrelated recycled number.
+    if unsafe { libc::close(fd) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(target_os = "linux", test))]
+pub(in crate::adaptive_resources::runtime) enum RetainedFileDigestError {
+    Refused,
+    CloseUnknown,
+}
+
+/// Read one original file through the borrowed, verified quarantine
+/// directory. The caller owns the single prepaid handle and chunk.
+#[cfg(all(target_os = "linux", test))]
+pub(in crate::adaptive_resources::runtime) fn digest_exact_retained_file(
+    directory: &File,
+    name: &std::ffi::CStr,
+    expected: &FileObservedV1,
+    max_file_bytes: u64,
+    chunk: &mut [u8],
+    deadline: Instant,
+) -> Result<v2::scratch::indexed_recovery::IndexedFileDigest, RetainedFileDigestError> {
+    use sha2::{Digest, Sha256};
+    use v2::scratch::indexed_recovery::IndexedFileDigest;
+
+    let len = expected.logical_len;
+    if len == 0 || len > max_file_bytes || chunk.is_empty() || Instant::now() >= deadline {
+        return Err(RetainedFileDigestError::Refused);
+    }
+    let (file, opened) = open_exact(directory, name, &expected.native_object, len);
+    let file = file.ok_or(RetainedFileDigestError::Refused)?;
+    let result = (|| {
+        opened.map_err(|_| RetainedFileDigestError::Refused)?;
+        let mut hash = Sha256::new();
+        let mut offset = 0u64;
+        while offset < len {
+            if Instant::now() >= deadline {
+                return Err(RetainedFileDigestError::Refused);
+            }
+            let size = (len - offset).min(chunk.len() as u64) as usize;
+            let count = file
+                .read_at(&mut chunk[..size], offset)
+                .map_err(|_| RetainedFileDigestError::Refused)?;
+            if count == 0 {
+                return Err(RetainedFileDigestError::Refused);
+            }
+            hash.update(&chunk[..count]);
+            offset += count as u64;
+        }
+        if Instant::now() >= deadline
+            || file
+                .metadata()
+                .map_err(|_| RetainedFileDigestError::Refused)?
+                .len()
+                != len
+        {
+            return Err(RetainedFileDigestError::Refused);
+        }
+        Ok(IndexedFileDigest {
+            len,
+            sha256: hash.finalize().into(),
+        })
+    })();
+    close_exact(file).map_err(|_| RetainedFileDigestError::CloseUnknown)?;
+    if Instant::now() >= deadline {
+        return Err(RetainedFileDigestError::Refused);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -885,6 +953,38 @@ mod tests {
                 },
             },
         };
+        let id = || v2::Id::new(Uuid::new_v4()).unwrap();
+        let observed = FileObservedV1 {
+            file_id: id(),
+            slot_id: v2::scratch::FileSlotId(id()),
+            creation_io_id: id(),
+            native_object: expected.clone(),
+            temporary: false,
+            published: Some(OutputKey::Init),
+            logical_len: 4,
+            reported_allocated_bytes: v2::NativeValue::Known { value: 4096 },
+            charged_bytes: 4096,
+            held_copy_ids: Vec::new(),
+        };
+        let name = CString::new("init.mp4").unwrap();
+        let mut chunk = [0u8; 2];
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let digest =
+            digest_exact_retained_file(&directory, &name, &observed, 4, &mut chunk, deadline)
+                .ok()
+                .expect("multi-chunk digest from the original inode");
+        assert_eq!(
+            digest.sha256,
+            v2::scratch::indexed_recovery::IndexedFileDigest::from_bytes(b"old!").sha256
+        );
+        assert!(matches!(
+            digest_exact_retained_file(&directory, &name, &observed, 3, &mut chunk, deadline),
+            Err(RetainedFileDigestError::Refused)
+        ));
+        assert!(matches!(
+            digest_exact_retained_file(&directory, &name, &observed, 4, &mut chunk, Instant::now()),
+            Err(RetainedFileDigestError::Refused)
+        ));
         std::fs::remove_file(&path).unwrap();
         let mut replacement = File::create(&path).unwrap();
         replacement.write_all(b"new!").unwrap();
@@ -892,5 +992,9 @@ mod tests {
             open_exact(&directory, &CString::new("init.mp4").unwrap(), &expected, 4);
         assert!(opened.is_some());
         assert!(result.is_err());
+        assert!(matches!(
+            digest_exact_retained_file(&directory, &name, &observed, 4, &mut chunk, deadline),
+            Err(RetainedFileDigestError::Refused)
+        ));
     }
 }

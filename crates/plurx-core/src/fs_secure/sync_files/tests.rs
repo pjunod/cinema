@@ -21,7 +21,7 @@ fn request_for(directory: &std::path::Path, name: &str) -> SyncRequest {
 
 #[test]
 fn held_directory_survives_path_replacement_and_returns_same_descriptor() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let original = root.path().join("rendition");
     let moved = root.path().join("moved");
     fs::create_dir(&original).unwrap();
@@ -43,7 +43,7 @@ fn held_directory_survives_path_replacement_and_returns_same_descriptor() {
 
 #[test]
 fn mismatched_open_file_is_retained_and_cannot_be_replayed() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let directory = root.path();
     fs::write(directory.join("init.mp4"), b"actual").unwrap();
     fs::write(directory.join("seg00001.m4s"), b"different").unwrap();
@@ -65,7 +65,7 @@ fn mismatched_open_file_is_retained_and_cannot_be_replayed() {
 
 #[test]
 fn missing_file_fails_without_releasing_directory_or_allowing_reentry() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     fs::write(root.path().join("init.mp4"), b"exists").unwrap();
     let request = request_for(root.path(), "init.mp4");
     fs::remove_file(root.path().join("init.mp4")).unwrap();

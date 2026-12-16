@@ -507,6 +507,18 @@ async fn a_created_playback_points_at_the_ask_its_create_recorded() {
     );
 }
 
+/// How long one overlapping create may keep answering "not yet" before the
+/// test calls it a hang. Not a latency claim: on a loaded runner the ownership
+/// transition the other create holds can take tens of seconds.
+const OVERLAPPING_CREATE_TEST_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+/// The player's create-retry ladder (`CREATE_RETRY.backoff_ms` in
+/// `web/playback-policy.js`): three retries, then the owner is exhausted.
+const OVERLAPPING_CREATE_TEST_RETRY_LADDER: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+];
+
 /// Two creates for one playback, with the control protocol off.
 ///
 /// The configuration §1 singles out, and the one where nothing else can
@@ -543,22 +555,49 @@ async fn overlapping_creates_with_control_off_settle_on_one_ask() {
     let spawn_create = |quality| {
         let state = state.clone();
         let user = user.clone();
+        // A 503 carrying a start "not yet" code (here `media_owner_transition`
+        // while the other create holds the ownership transition on a loaded
+        // runner) is the client contract's `create_503_not_yet`: the player
+        // re-posts the same ask on its 1/2/4 s ladder and stops after the
+        // third retry. The test does exactly that, under a hang guard, and
+        // then asserts on what the two asks settled on. Any other answer,
+        // including a typed retry with another code, is returned at once.
         tokio::spawn(async move {
-            create(
-                crate::http::extract::AuthUser(user),
-                State(state),
-                AxPath(file_id),
-                HeaderMap::new(),
-                super::super::network::RemoteAddress(None),
-                Json(CreateSession {
-                    processed_upgrade: None,
-                    playback_id: playback.into(),
-                    intent: Some(envelope(1, quality)),
-                    copy: Some(true),
-                    ..bare_create()
-                }),
-            )
+            tokio::time::timeout(OVERLAPPING_CREATE_TEST_HANG_GUARD, async {
+                let mut ladder = OVERLAPPING_CREATE_TEST_RETRY_LADDER.iter();
+                loop {
+                    let answer = create(
+                        crate::http::extract::AuthUser(user.clone()),
+                        State(state.clone()),
+                        AxPath(file_id),
+                        HeaderMap::new(),
+                        super::super::network::RemoteAddress(None),
+                        Json(CreateSession {
+                            processed_upgrade: None,
+                            playback_id: playback.into(),
+                            intent: Some(envelope(1, quality)),
+                            copy: Some(true),
+                            ..bare_create()
+                        }),
+                    )
+                    .await;
+                    match (answer, ladder.next()) {
+                        (
+                            Err(ApiError::TypedRetry {
+                                status: StatusCode::SERVICE_UNAVAILABLE,
+                                code,
+                                ..
+                            }),
+                            Some(delay),
+                        ) if crate::playstart::START_NOT_YET_CODES.contains(&code) => {
+                            tokio::time::sleep(*delay).await
+                        }
+                        (settled, _) => break settled,
+                    }
+                }
+            })
             .await
+            .expect("a create settles: answered or refused, not retried for a minute")
         })
     };
     let first = spawn_create(DesiredQuality::Original);
@@ -2464,6 +2503,7 @@ fn split_master_renders_verified_variants_with_one_common_subtitle_group() {
             language: Some("eng".into()),
             default: true,
             channels: Some(2),
+            joc_complexity: None,
             codec: "mp4a.40.2".into(),
             budget: budget(128_000),
         }],

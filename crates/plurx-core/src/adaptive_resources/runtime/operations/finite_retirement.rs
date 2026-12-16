@@ -182,6 +182,56 @@ impl NodeResourceRuntime {
             return Err(OperationError::State);
         }
         let full = bootstrap.frozen_inventory()?;
+        let writer = process.writer();
+        let indexed_evidence = if let Some(binding) = finite.command.indexed_binding() {
+            use v2::scratch::indexed_recovery::IndexedRecoveryMetadata;
+
+            let task = planned
+                .iter()
+                .find_map(|member| match member {
+                    v2::MemberPlan::VodOutputTaskV1 { slot, task }
+                        if slot.member_id.uuid() == finite.task_member =>
+                    {
+                        Some(task)
+                    }
+                    _ => None,
+                })
+                .ok_or(OperationError::State)?;
+            let media_members = planned
+                .iter()
+                .filter(|member| {
+                    matches!(
+                        member,
+                        v2::MemberPlan::SourceV1 { source, .. }
+                            if source.source_association == task.source_association
+                    )
+                })
+                .count();
+            let indexed = IndexedRecoveryMetadata::from_frozen(
+                plan.generation_epoch,
+                &plan.outputs,
+                &task.source_association,
+                media_members,
+                full.files
+                    .iter()
+                    .map(|file| (file.published, file.logical_len)),
+            )
+            .ok_or(OperationError::State)?;
+            if !indexed.matches(&task.source_association, binding)
+                || !writer.completed_output
+                || writer.produced_through != Some(0)
+                || writer.outcome
+                    != crate::adaptive_resources::runtime::finite_vod::FiniteWriterOutcome::Ran
+            {
+                return Err(OperationError::State);
+            }
+            Some((binding, writer.indexed_output.ok_or(OperationError::State)?))
+        } else {
+            if writer.indexed_output.is_some() {
+                return Err(OperationError::State);
+            }
+            None
+        };
         if matches!(
             plan.outputs.naming,
             v2::scratch::OutputNamingV1::StaticArtifactV1 { .. }
@@ -380,7 +430,7 @@ impl NodeResourceRuntime {
                 snapshot: reference.clone(),
             },
         };
-        let retained = v2::RetainedAssetsV2 {
+        let mut retained = v2::RetainedAssetsV2 {
             version: 2,
             asset_id: plan.asset_id,
             rendition_id: plan.rendition_id.clone(),
@@ -394,7 +444,11 @@ impl NodeResourceRuntime {
             transfer: transfer.clone(),
             reader_ids: full.readers.iter().map(|reader| reader.lease_id).collect(),
             reconciliation: v2::Reconciliation::LiveOwned,
+            indexed_output: None,
         };
+        if let Some((binding, output)) = indexed_evidence {
+            retained.record_indexed_output(binding, output)?;
+        }
         v2::validate_retained_resources_v2(&target_manifest, &retained, &full, retained_resources)?;
         let members = closed_members(
             role,
@@ -822,6 +876,7 @@ pub(in crate::adaptive_resources::runtime) fn finite_retained_structural_bytes(
         .checked_add(bootstrap::io_progress_heap_bytes())?
         .checked_add(btree_requested_upper_bound::<Uuid, ()>(1)?.checked_mul(2)?)?
         .checked_add(std::mem::size_of::<v2::MemberPlan>())?
+        .checked_add(std::mem::size_of::<Option<v2::IndexedOutputEvidence>>())?
         .checked_add(std::mem::size_of::<
             super::super::response_memory::ResponseBudget,
         >())?

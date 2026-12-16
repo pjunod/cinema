@@ -891,13 +891,15 @@ async fn v6_rebuild_preserves_everything() {
     // v157 lets AI subtitles bind a provisional node-local source proof.
     // v158 carries the whole terminal-history retention rule in the sweep.
     // v159 indexes the Activity view's later-run lookups.
-    // v160 expands command-family dispatch. v161 links a Plex account per
-    // user (Plex source connector); v162 and v163 record Plex imports and
-    // Plex playback sessions; v164 keeps each Plex server's catalogue epoch;
-    // v165-v167 add the Plex session's player key, predecessor and playing
+    // v160 expands command-family dispatch.
+    // v161 seeks the cursor in newest-airing DVR recording pages.
+    // v162 links a Plex account per
+    // user (Plex source connector); v163 and v164 record Plex imports and
+    // Plex playback sessions; v165 keeps each Plex server's catalogue epoch;
+    // v166-v168 add the Plex session's player key, predecessor and playing
     // account.
     assert_eq!(
-        version, 167,
+        version, 168,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2743,5 +2745,28 @@ fn v92_offline_audio_snapshot_upgrade_preserves_legacy_package() {
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .expect("upgraded version"),
         SQLITE_SCHEMA_VERSION
+    );
+}
+
+/// With memory statistics on, every SQLite allocation in the process takes
+/// one global mutex. Under the plurxd-app lib tests that convoy cost 8,300 s
+/// of system CPU in one run and starved library-worker tests past their
+/// waits. `.cargo/config.toml` turns the statistics off for the bundled
+/// SQLite; this fails a build that misses it, e.g. cargo run from outside
+/// the checkout or with a forced `LIBSQLITE3_FLAGS` of its own.
+#[test]
+fn sqlite_is_built_without_global_memory_statistics() {
+    let conn = Connection::open_in_memory().expect("probe connection");
+    let off: bool = conn
+        .query_row(
+            "SELECT sqlite_compileoption_used('DEFAULT_MEMSTATUS=0')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("compile option probe");
+    assert!(
+        off,
+        "bundled SQLite was built with memory statistics on; build from inside \
+         the checkout so .cargo/config.toml sets LIBSQLITE3_FLAGS"
     );
 }
