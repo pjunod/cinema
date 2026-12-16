@@ -882,6 +882,7 @@ class HistoricalRetentionExecutorCase(unittest.TestCase):
         sources = (
             '2d743ba9314a1838143fe15834e51a192c603e3d',
             '0436a4c5deab82cbabec5f3a1d39d7c5354646fd',
+            'c9c4badb71f0ce5d384842d1b70b806e5f316f16',
         )
         base = 'a' * 40
         api = Mock()
