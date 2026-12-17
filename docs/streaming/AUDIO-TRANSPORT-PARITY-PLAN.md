@@ -321,6 +321,10 @@ on, so a probe republish drops the record.
     algorithm revision.
   - Candidates are paged by one SQL predicate (`needs_measure_sql`), which
     also gates enqueue demand and the publication graft.
+  - Discovery alternates with opportunities to retry queued measurements.
+    A blocked file can get another turn before discovery reaches the end
+    of the library. A retry checks the algorithm, source generation and
+    outstanding demand before using the ordinary admission and claim path.
   - The graft and the job's completion commit atomically under the claim.
   - Each pair and window is one admitted, source-fenced FFmpeg run; a pair
     the decoder refuses is recorded inconclusive. An accurate input
@@ -329,10 +333,10 @@ on, so a probe republish drops the record.
     under the same algorithm: a source with no candidate pair is recorded
     with no pairs, and a title too short for the windows as inconclusive.
   - A source that keeps failing is recorded as unreadable.
-- **Not yet.** Thresholds are from synthetic re-encodes and dubs. They are
-  confirmed on the library (The Wild Robot, Wicked, Bring Her Back) before
-  any change to `ALGORITHM`. The split rendition and encoded VOD still seal
-  the selected index.
+- **Library evidence.** With the same thresholds, standalone algorithm 2
+  measurements matched Wicked and Bring Her Back. The Wild Robot exceeded
+  the lag limit. Published records and listening checks are still pending.
+  The split rendition and encoded VOD still seal the selected index.
 
 ### 3.3 Object audio and profiles as facts
 
