@@ -943,7 +943,7 @@ function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
 // recovers the session it already made instead of spawning a second encoder —
 // which is what makes retrying a "still building" 503 safe at all. Absent, a
 // fresh identity is minted, exactly as every caller had before.
-async function openSession(fileId, opts, signal=null, requestId=null, restartSessionId=null){
+async function openSession(fileId, opts, signal=null, requestId=null, restartSessionId=null, retry=null){
   const contract=vodClientContract();
   const body=Object.assign({},opts||{},
     {playback_id:PLAYBACK_ID,request_id:requestId||newRequestId(),source_telemetry:"film-v1"},contract.session);
@@ -956,8 +956,11 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
   // transcode fallback, seeks and audio switches all send it from one place.
   // It is also the last build on the fleet holding
   // `plan_derivation.legacy_trusted` off zero.
-  const caps=(typeof PLAYER!=="undefined"&&PLAYER&&PLAYER.capsSnapshot)
-    ||currentCapsDocument();
+  // A replay of one request_id can return the first attempt's session.
+  // Keep its decoder evidence and engine even across a devicechange.
+  const frozen=retry?.admission;
+  const caps=frozen?frozen.caps:((typeof PLAYER!=="undefined"&&PLAYER&&PLAYER.capsSnapshot)
+    ||currentCapsDocument());
   // A split request is a claim about this start's engine (hls.js plays the
   // alternate audio group; Safari's native parser ignores it), so the caps
   // token rides only this create. `split_audio:false` stays on the wire as
@@ -989,6 +992,30 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
   // create of it (open, fallback, seek, audio switch) carries that choice.
   if(typeof retainOutputOn==="function"&&!retainOutputOn())
     body.overrides=Object.assign({},body.overrides||{},{retain_output:false});
+  // HEVC copy can select native HLS even on an otherwise MSE browser.
+  // Keep the flat fallback and v2 evidence on the same MP4 decoder.
+  const player=typeof PLAYER!=="undefined"?PLAYER:null;
+  const hevcCopy=!!body.copy&&["hevc","h265","hevc10"].includes(String(player?.source?.video_codec||"").toLowerCase());
+  const transport=frozen?frozen.transport:(typeof plannedHlsTransport==="function"?plannedHlsTransport(hevcCopy):null);
+  if(transport&&opts?.presentation!=="direct"){
+    body.transport=transport;
+    if(!frozen&&body.caps){
+      const codecs=browserAudioCodecs(transport);
+      body.caps={...body.caps,audio:codecs.split(","),audio_sink_version:2,
+        audio_sinks:browserAudioSinks(codecs,browserOutputChannelsCached())};
+    }
+  }
+  if(retry&&!frozen) retry.admission={transport,caps:body.caps};
+  // Do not update the installed claim until the matching response attaches.
+  // A failed or superseded create leaves the incumbent's route unchanged.
+  const rememberAudio=info=>{
+    if(player&&info&&body.caps?.audio_sinks){
+      if(!player.sessionAudioClaims) player.sessionAudioClaims=new WeakMap();
+      player.sessionAudioClaims.set(info,{audio:body.caps.audio,audio_sinks:body.caps.audio_sinks,
+        audio_sink_version:body.caps.audio_sink_version});
+    }
+    return info;
+  };
   const fileContext=playbackFileContext(fileId);
   if(fileContext.source_ref.kind!=="local"){
     // The same start clock a Local create sends; B carries it to the Source.
@@ -1002,19 +1029,15 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
       for(const field of ["block_budget_secs","transport","height","copy","native_subtitles","subtitle"]) delete body[field];
       return SHARED_DECISION.start(fileContext,body,signal,startupRemainingMs);
     }
-    const player=typeof PLAYER!=="undefined"?PLAYER:null;
     const natives=(player&&player.subs||[]).filter(sub=>sub.native===true);
     if(natives.length){body.native_subtitles=true;if(natives.some(sub=>sub.index===player.curSub))body.subtitle=player.curSub;}
-    const hevcCopy=!!body.copy&&["hevc","h265","hevc10"].includes(String(player&&player.source&&player.source.video_codec||"").toLowerCase());
-    const transport=typeof plannedHlsTransport==="function"?plannedHlsTransport(hevcCopy):null;if(transport)body.transport=transport;
     if(body.height==null&&!Object.hasOwn(opts||{},"height"))delete body.height;
-    return SHARED_DECISION.start(fileContext,body,signal,startupRemainingMs);
+    return rememberAudio(await SHARED_DECISION.start(fileContext,body,signal,startupRemainingMs));
   }
   // HLS sessions carry native WebVTT renditions whenever this server says a
   // track can become one. Publishing the group up front lets a later subtitle
   // selection and a readiness-directed re-fetch stay inside the current video
   // item rather than reopening it.
-  const player=typeof PLAYER!=="undefined"?PLAYER:null;
   if(player&&qualityForce()==='auto'&&SERVER&&SERVER.playback_display_aware_auto
     &&SERVER.display_aware_auto_protocol==='route-v1'){
     const id=body.candidate_id||player.abr&&player.abr.requestedCandidateId||player.qualityCandidateId;
@@ -1049,16 +1072,6 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
     Number(player.controlReporter&&player.controlReporter.sequence)||0,
     Number(player.controlSequenceFloor)||0);
   if(Number.isFinite(acceptedSequence)&&acceptedSequence>0) body.control_sequence=acceptedSequence;
-  // How this client will play and tear down the stream. The web player
-  // destroys its hls.js instance before it sends the release, so the server
-  // may drop this session's retired objects a segment after the DELETE
-  // instead of a whole advertised playlist later. Native HLS has no bounded
-  // retry tail, so it says so and keeps the original promise.
-  const hevcCopy=!!(opts&&opts.copy)&&["hevc","h265","hevc10"].includes(
-    String((typeof PLAYER!=="undefined"&&PLAYER&&PLAYER.source&&PLAYER.source.video_codec)||"")
-      .toLowerCase());
-  const transport=typeof plannedHlsTransport==="function"?plannedHlsTransport(hevcCopy):null;
-  if(transport) body.transport=transport;
   // A null height is the *absence* of a request, not a request for nothing:
   // sending the key would have the server clamp null to its floor.
   if(body.height==null) delete body.height;
@@ -1071,7 +1084,7 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
       ||Number(result.library_channel.tune_sequence)!==Number(following.tune_sequence))
       throw Object.assign(new Error("The channel tune response was stale."),{code:"channel_occurrence_changed"});
     PLAYER.libraryChannel=Object.assign({},following,result.library_channel);
-    return result.playback;
+    return rememberAudio(result.playback);
   }
   // A forced recovery creates a new attachment even while the failed one
   // still owns its session id. Only that exact continuous predecessor may
@@ -1079,13 +1092,13 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
   const continuous=body.transport==='hlsjs'&&(!player?.sessionId
       ||player.sessionId===restartSessionId&&player.continuousQualityBootstrap)
     ?await openContinuousQualitySession(playbackFileContext(fileId).source_ref.file_id,body,player,signal,restartSessionId):null;
-  if(continuous) return continuous;
+  if(continuous) return rememberAudio(continuous);
   const linkReceipt=typeof candidateLinkReceipt==='function'?candidateLinkReceipt(player,fileId):null;
   // Every attempt, the first and each retry of the ladder, tells the server
   // what this preparation still has, so the server answers inside it rather
   // than on a 10 s guess.
   const startupRemainingMs=typeof preparationRemainingMs==='function'?preparationRemainingMs(signal):null;
-  return api(playbackFileApiPath(fileId,"hls/sessions"),{method:"POST",body,signal,linkReceipt,startupRemainingMs});
+  return rememberAudio(await api(playbackFileApiPath(fileId,"hls/sessions"),{method:"POST",body,signal,linkReceipt,startupRemainingMs}));
 }
 // A cancellable wait. The newer intent's abort is the same signal the create
 // itself is carrying, so a retry sleeping between attempts is cancelled by the
@@ -1196,7 +1209,7 @@ async function openSessionRetryingNotYet(fileId, opts, signal, options){
       if(signal&&signal.aborted) throw superseded();
       let info;
       try{
-        info=await openSession(fileId,opts,signal,requestId,settings.continuousRestartSessionId||null);
+        info=await openSession(fileId,opts,signal,requestId,settings.continuousRestartSessionId||null,sequence);
       }catch(error){
         const failure=error&&error.streamFailure;
         if(failure?.code==='media_session_handoff_pending'&&failure.pending_session_id)
@@ -1273,6 +1286,13 @@ function attachSession(v, t, info, wantSec){
   // the server rows wait for this session's first answer.
   t.health=null; t.healthObservedAt=null; delete t.healthPollFailed;
   t.sessionId=info.session_id||null;
+  const installedAudio=t.sessionAudioClaims?.get(info);
+  if(installedAudio&&t.capsSnapshot){
+    t.capsSnapshot={...t.capsSnapshot,...installedAudio};
+    // A devicechange during a slow create may have compared the previous
+    // engine's claim. Recheck after the new session owns the attachment.
+    if(t.sessionId&&t===PLAYER) scheduleAudioRouteCheck();
+  }
   t.deliveredAudio=info.delivered_audio&&typeof info.delivered_audio==='object'?info.delivered_audio:null;
   // It describes this session and the track it was started for; a soundtrack
   // switch inside the session leaves it behind.

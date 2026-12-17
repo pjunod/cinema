@@ -157,8 +157,7 @@ class Playback:
         self.mpv = mpv
         self.caps = caps
         self.routes = routes
-        # caps_for(route) -> caps, given only when the claim depends on the
-        # route (scoped Cinema); otherwise the route is followed locally only.
+        # The launcher supplies the current renderer’s route-to-caps function.
         self.caps_for = caps_for
         self._route_seen = None
         self._route_seen_at = None
@@ -280,6 +279,11 @@ class Playback:
             return
         if self._route_caps is None:
             self._route_caps = self.caps_for(route)
+        if self.mode == "direct" and not self.changing and self.pending_quality is None:
+            # mpv already follows the output locally. A later quality
+            # change must negotiate with the settled route on its first try.
+            self.caps = self._route_caps
+            return
         key = route_reopen_action(
             installed_caps=self.caps, route_caps=self._route_caps,
             session_id=(self.session or {}).get("session_id"), mode=self.mode,

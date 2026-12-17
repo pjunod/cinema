@@ -665,6 +665,28 @@ impl DeviceCaps {
         Ok(())
     }
 
+    /// Older clients also listed receiver-only codecs in `audio`. For each
+    /// versioned sink the explicit evidence supersedes that flat list.
+    pub(super) fn audio_decoders(&self) -> std::collections::HashSet<String> {
+        let mut decoders: std::collections::HashSet<_> = self
+            .audio
+            .iter()
+            .map(|codec| codec.trim().to_ascii_lowercase())
+            .filter(|codec| !codec.is_empty())
+            .collect();
+        for sink in &self.audio_sinks {
+            if let Some(evidence) = sink.evidence {
+                let codec = sink.codec.trim().to_ascii_lowercase();
+                if evidence.decode || evidence.offload {
+                    decoders.insert(codec);
+                } else {
+                    decoders.remove(&codec);
+                }
+            }
+        }
+        decoders
+    }
+
     pub fn validate_hls_audio(&self) -> Result<(), &'static str> {
         let mut entries = BTreeSet::new();
         for entry in &self.hls_audio_sample_entries {
@@ -809,12 +831,7 @@ impl DeviceProfile {
         } else {
             caps.audio.clone()
         };
-        let claimed_audio_decoders = caps
-            .audio
-            .iter()
-            .map(|codec| codec.trim().to_ascii_lowercase())
-            .filter(|codec| !codec.is_empty())
-            .collect();
+        let claimed_audio_decoders = caps.audio_decoders();
         let max_audio_channels = caps
             .audio_sinks
             .iter()
