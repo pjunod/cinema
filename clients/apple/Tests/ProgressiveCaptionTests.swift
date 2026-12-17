@@ -429,11 +429,18 @@ final class ProgressiveCaptionTests: XCTestCase {
         XCTAssertTrue(layer.playerItem === first)
         var animation = try XCTUnwrap(layer.sublayers?.first?.animation(forKey: "caption-visibility"))
         XCTAssertEqual(animation.beginTime - AVCoreAnimationBeginTimeAtZero, 4, accuracy: 0.0001)
+        XCTAssertFalse(animation.isRemovedOnCompletion)
+        XCTAssertEqual(animation.fillMode, .removed)
+        XCTAssertEqual(animation.duration, 3, accuracy: 0.0001)
+        XCTAssertEqual(layer.sublayers?.first?.opacity, 0)
+        let previous = layer
         view.applyCaptionWindow(.init(revision: 2, baseMs: 63000, offsetMs: 250, cues: [cue]), to: second)
+        XCTAssertNil(previous.superlayer)
         layer = try XCTUnwrap(view.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.first)
         XCTAssertTrue(layer.playerItem === second)
         animation = try XCTUnwrap(layer.sublayers?.first?.animation(forKey: "caption-visibility"))
         XCTAssertEqual(animation.beginTime - AVCoreAnimationBeginTimeAtZero, 1.25, accuracy: 0.0001)
+        XCTAssertFalse(animation.isRemovedOnCompletion)
         view.applyCaptionWindow(nil, to: nil)
         XCTAssertTrue(view.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.isEmpty ?? true)
     }
