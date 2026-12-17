@@ -166,7 +166,7 @@ among them), the toolbar and the list below it. While a channel tunes, Stop
 stands in for the actions. `LiveTvClamshellLayoutTest` checks that the programme's lines
 fit above the hinge at normal and large text.
 
-## 5. The series page
+## 5. The item page
 
 `detailSplit` splits an item page with children at a vertical hinge: the
 details, actions, Info and editions left of it, the episodes (or seasons)
@@ -177,6 +177,65 @@ column. A television never splits. Every section and action of the single
 column is still drawn; companion-remote keys scroll the pane they are in
 (`detailRemoteTarget`). Seasons, or any poster children, fill the right pane
 as a grid of 132 dp posters (`detailChildColumns`).
+
+Half open with the hinge across the page (a clamshell propped up like a
+laptop, a book foldable on a table), `detailTabletop` puts the artwork and
+the words above the hinge and everything else below it. Above: the backdrop
+edge to edge, fading to the page colour at its foot, with the title (32 sp
+bold), the meta line and up to three lines of synopsis over the fade, and
+Back on its own scrim at the top. The words sit on a scrim to the page colour
+(90% where they start, 56 dp of fade above them), so muted text holds 4.5:1
+over the brightest frame in either theme. Without a backdrop the poster is
+drawn whole (fitted, never cropped or stretched) between Back and the words;
+without either, a plain ground. The synopsis gives up lines before the title
+and meta line do; when it is cut short the list below repeats it whole.
+
+Below, the flat page's own list, starting 8 dp past the hinge's far edge: its
+first item is the primary action ("Resume S1 E4", the label the page already
+computes) as a 56 dp accent button across the width, the other actions in a
+row under it, then the rest of the header (breadcrumb, quality pills, the
+Marquee selection line, ratings, tags, offload), and after it the same
+sections in the same order as flat. Episode rows there are compact: a 96 dp
+still with a thin progress bar on the one under way, the title, and its length
+with "watched" or "29 min left" (`episodeStatusLine`). The upper half holds
+still while the list scrolls. The hinge strip and 8 dp each side of it carry
+nothing.
+
+It applies to shows, seasons, episodes, films, videos, audiobooks and any
+other item page; photos and books keep the flat page (their page is the
+picture or the reader). It needs at least 240 dp above the hinge and 240 dp
+below it, measured on the page's node (`rememberNodeFold`), so a shell's
+navigation bar or rail is already accounted for and stays as it is. Never on
+a television, never with the hinge flat, and never when `detailSplit`
+applies.
+
+Flat and half folded are the same `LazyColumn`, so folding or unfolding on
+the page keeps its scroll position and every section's state (an opened Info
+section, the chosen version and tracks, a half-loaded section). The header
+item's stateful parts (the actions with their pending writes, the tags, the
+offload poll) are movable content, carried between the flat and half-folded
+header rather than started again. Nothing is fetched again. The page does not
+scroll to the episode under way on arrival: that would push the primary
+action, which plays it, off the top of the lower half; the row is marked with
+its progress instead.
+
+Companion-remote keys keep the flat order; `detailRemoteTarget(…, tabletop =
+true)` sends Back to the still upper half (`DetailPane.Top`, nothing scrolls)
+and every other key to the single column's list index. D-pad and keyboard
+Down from Back land on the primary action.
+
+`DetailTabletopLayoutTest` draws the real page (`DetailContent`) at the
+clamshell's 408 x 997 dp with the hinge at 498 dp and the Pixel Fold's
+852 x 883 dp with it at 441 dp, in Marquee, the standard layout and Meridian:
+a season with a resume episode, a film, a very long title, no artwork, a
+poster only, 1.3x and 2x text, under an 80 dp navigation bar, and flat. It
+fails when anything written overlaps another or leaves the window, sits in
+the hinge strip, when the title is not above the hinge or the primary action
+is not 56 dp across the width directly below it, or when two targets are too
+close for 48 dp each. It also folds and unfolds on the page and checks the
+scroll position and an opened Info section survive, and that Down from Back
+reaches the primary action. With `PLURX_SCREENSHOT_DIR` set it writes each
+case as a PNG, with a bright stand-in backdrop as the scrim's worst case.
 
 ## 6. The PDF reader
 
