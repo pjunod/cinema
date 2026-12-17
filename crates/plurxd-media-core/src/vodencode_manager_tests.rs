@@ -1608,6 +1608,96 @@ async fn assert_companion_seek(
     }
 }
 
+// Progressive and ordinary muxed copy use the same decision route. Also
+// exercise the muxed writer so a wrong track map cannot hide behind that.
+async fn assert_muxed_audio_packets(
+    manager: &TranscodeManager,
+    request: &SessionRequest,
+    file: &plurx_core::domain::MediaFile,
+    delivered: &plurx_core::playback::audio::AudioDelivery,
+    expected: &[u8],
+    path: &std::path::Path,
+) {
+    let mut copy = request.clone();
+    copy.request_id = Some("muxed-copy".into());
+    copy.subtitle_burn = None;
+    copy.split_audio = false;
+    copy.kind = SessionKind::Copy {
+        aac: false,
+        preserve_dolby_vision: false,
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+    };
+    copy.vod_copy_layout = Some(crate::transcode::VodCopyLayout::Muxed);
+    let claim = copy.audio_claim.as_ref().expect("receiver");
+    copy.audio_delivery = Some(plurx_core::playback::audio::resolve_program_audio(
+        &file.audio_streams,
+        &file.audio_equivalence,
+        file.audio_streams
+            .iter()
+            .find(|stream| Some(stream.index) == copy.audio_index),
+        &claim.profile(),
+        claim.muxed_copy_route(),
+        copy.audio_offset_ms,
+    ));
+    let started = Box::pin(create_local_vod(manager, &copy, "muxed"))
+        .await
+        .expect("muxed copy");
+    assert_eq!(started.vod_copy_layout, copy.vod_copy_layout);
+    let actual = started.audio_delivery.as_ref().expect("muxed delivery");
+    assert!(actual.same_bytes(delivered));
+    assert_eq!(actual.delivered_index(copy.audio_index), copy.audio_index);
+    let playlist = manager
+        .vod_playlist(&started.session_id)
+        .await
+        .expect("muxed route")
+        .result
+        .expect("muxed playlist");
+    let playlist = std::str::from_utf8(&playlist).expect("playlist text");
+    let segments = playlist
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.rsplit('/').next().expect("segment name"));
+    let mut output = Vec::new();
+    for name in std::iter::once("init.mp4").chain(segments) {
+        let mut ready = manager
+            .vod_segment(&started.session_id, name)
+            .await
+            .expect("VOD route")
+            .result
+            .expect("materialized")
+            .expect("planned muxed object");
+        output.extend_from_slice(
+            &ready
+                .file
+                .read_all_bounded(ready.len, Instant::now() + Duration::from_secs(30))
+                .await
+                .expect("muxed file"),
+        );
+    }
+    manager.stop_session(&started.session_id, "muxed").await;
+    tokio::fs::write(path, output)
+        .await
+        .expect("save muxed media");
+    let demux = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-c", "copy", "-f", "data", "pipe:1"])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("demux muxed output");
+    assert!(
+        demux.status.success(),
+        "{}",
+        String::from_utf8_lossy(&demux.stderr)
+    );
+    assert!(
+        demux.stdout == expected,
+        "muxed and companion audio packets differ"
+    );
+}
+
 async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: bool) {
     use crate::transcode::VodCopyLayout;
     use plurx_core::fmp4::{FragmentReader, Unit};
@@ -2011,6 +2101,18 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
         "copied packet payloads must survive the encoded video path"
     );
     assert!(next.abs_diff(u64::from(rate) * 12) <= 2048);
+
+    if !sibling {
+        Box::pin(assert_muxed_audio_packets(
+            &manager,
+            &req,
+            &file,
+            start.audio_delivery.as_ref().expect("published delivery"),
+            &packets,
+            &base.path().join("muxed.mp4"),
+        ))
+        .await;
+    }
 
     // A fresh viewer on a warm cache still has to reproduce the same
     // sealed objects. A changed init must not silently select paired AAC.

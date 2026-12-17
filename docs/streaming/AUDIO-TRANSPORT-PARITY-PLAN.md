@@ -436,7 +436,9 @@ is admitted with it, and the split master writes `CHANNELS="{n}/JOC"` (Apple
 HLS Authoring Specification) instead of the bed channel count; before this a
 selected Atmos E-AC-3 track failed the split generation outright. Rolling
 native split still refuses a JOC init at projection (its one rendition is an
-encode), and encoded VOD stays AAC. #2411 protects the object contract across
+encode). Encoded VOD can publish an independently verified E-AC-3
+companion alongside encoded video. The paired fallback stays AAC.
+#2411 protects the object contract across
 prepared switches. #2419 supplies measured sibling evidence where companion
 copy is supported. A failed measurement leaves the selected program in place.
 
