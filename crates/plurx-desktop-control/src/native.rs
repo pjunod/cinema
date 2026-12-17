@@ -156,8 +156,11 @@ fn bootstrap_package_with_origin(
         let result = (|| {
             j.target_version = Some(release.version.clone());
             j.rollback = update::Rollback::ManualRecovery;
-            let restore_running =
-                !no_start && (j.initial_running || start || was_restoring_running);
+            // A superseded upgrade's start intent yields to a startup policy
+            // that now forbids starting; an explicit --start still refuses.
+            let carried = was_restoring_running
+                && supervisor::ensure_start_allowed(&j.initial_startup).is_ok();
+            let restore_running = !no_start && (j.initial_running || start || carried);
             if start {
                 supervisor::ensure_start_allowed(&j.initial_startup)?;
             }
@@ -235,9 +238,15 @@ fn settle_unfinished(old: &InstallationV1) -> Result<bool> {
     settle_unfinished_in(
         old,
         home_for(old.owner_uid).map(|home| home.join("Applications")),
+        || supervisor::observe(old).map(|o| !o.stopped() && o.process.is_none()),
     )
 }
-fn settle_unfinished_in(old: &InstallationV1, apps: Result<PathBuf>) -> Result<bool> {
+/// `launching` reports a service that is neither stopped nor a bound process.
+fn settle_unfinished_in(
+    old: &InstallationV1,
+    apps: Result<PathBuf>,
+    launching: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
     use crate::transaction::Phase;
     let store = TransactionStore::locked(old)?;
     let Some(mut j) = store.active()?.filter(|j| !j.terminal()) else {
@@ -250,11 +259,21 @@ fn settle_unfinished_in(old: &InstallationV1, apps: Result<PathBuf>) -> Result<b
     if j.phase == Phase::Restoring {
         let apps = apps?;
         verify_promoted_installation_at(old, &store, &j, &apps.join("Plurx Server.app"))?;
-        let wanted_running = restore_running(&store, &j)?.unwrap_or(j.initial_running);
+        if launching()? {
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "the previous candidate is still launching; retry the install",
+            ));
+        }
+        // An older journal with no recorded start request carries no intent.
+        let wanted_running = restore_running(&store, &j)?.unwrap_or(false);
         j.transition(Phase::Committed)?;
         j.start_permit_expires = None;
-        j.detail =
-            Some("Promoted closure verified; a later install took over its daemon start".into());
+        let handover = "promoted closure verified; a later install took over its daemon start";
+        j.detail = Some(match j.detail.take() {
+            Some(failure) => format!("{failure}; {handover}"),
+            None => handover.into(),
+        });
         store.save(&j)?;
         retire_after_commit_in(old, &store, &mut j, Ok(apps));
         return Ok(wanted_running);
@@ -1884,21 +1903,37 @@ mod restoration_tests {
         j.detail = None;
         store.save(&j).expect("unrecoverable journal");
         drop(store);
-        let refused = settle_unfinished_in(&i, Ok(scratch.clone()))
+        let refused = settle_unfinished_in(&i, Ok(scratch.clone()), || Ok(false))
             .expect_err("a candidate with no restoration record needs a person");
         assert_eq!(refused.code, ErrorCode::Busy);
         let store = TransactionStore::locked(&i).expect("store");
         j.phase = Phase::Restoring;
+        j.detail = Some("health check failed".into());
         store.save(&j).expect("stuck restoration");
         drop(store);
+        let launching = settle_unfinished_in(&i, Ok(scratch.clone()), || Ok(true))
+            .expect_err("a candidate still launching is not committed under it");
+        assert_eq!(launching.code, ErrorCode::Busy);
+        assert_eq!(
+            TransactionStore::locked(&i)
+                .expect("store")
+                .load(&id)
+                .expect("journal")
+                .phase,
+            Phase::Restoring
+        );
         assert!(
-            settle_unfinished_in(&i, Ok(scratch.clone())).expect("settled"),
+            settle_unfinished_in(&i, Ok(scratch.clone()), || Ok(false)).expect("settled"),
             "the superseded upgrade's start intent carries into the new install"
         );
         let store = TransactionStore::locked(&i).expect("store");
-        assert_eq!(
-            store.load(&id).expect("settled journal").phase,
-            Phase::Committed
+        let settled = store.load(&id).expect("settled journal");
+        assert_eq!(settled.phase, Phase::Committed);
+        assert!(
+            settled
+                .detail
+                .is_some_and(|d| d.starts_with("health check failed; ")),
+            "the candidate's failure reason survives the handover"
         );
         assert!(store
             .active()
@@ -1906,7 +1941,7 @@ mod restoration_tests {
             .is_some_and(|j| j.terminal()));
         drop(store);
         assert!(
-            !settle_unfinished_in(&i, Ok(scratch.clone())).expect("nothing left"),
+            !settle_unfinished_in(&i, Ok(scratch.clone()), || Ok(false)).expect("nothing left"),
             "a settled installation has nothing to finish"
         );
         std::fs::remove_dir_all(scratch).expect("cleanup");
