@@ -325,6 +325,9 @@ on, so a probe republish drops the record.
     A blocked file can get another turn before discovery reaches the end
     of the library. A retry checks the algorithm, source generation and
     outstanding demand before using the ordinary admission and claim path.
+    Each turn inspects at most four queue entries, stopping at the first
+    current source. An obsolete key advances the cursor without claiming
+    or cancelling its job. The next eligible job keeps its place.
   - The graft and the job's completion commit atomically under the claim.
   - Each pair and window is one admitted, source-fenced FFmpeg run; a pair
     the decoder refuses is recorded inconclusive. An accurate input
