@@ -151,6 +151,13 @@ const _: () = assert!(
 );
 const _: () = assert!(
     migration_is(
+        super::binge::SQLITE_V3_SCHEMA,
+        super::binge::SQLITE_V3_MIGRATION
+    ),
+    "binge::SQLITE_V3_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
         super::background_jobs::ENCODED_OUTPUT_SQLITE_SCHEMA,
         super::background_jobs::ENCODED_OUTPUT_SCHEMA
     ),
@@ -1477,6 +1484,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v164: binge object set version 2: which plan joins were queued, so a
     // user delete leaves only plans Curator may have seen.
     super::binge::SQLITE_V2_MIGRATION,
+    // v165: binge object set version 3: the plans people started, kept until
+    // Curator names them as requester, and the user-delete detach.
+    super::binge::SQLITE_V3_MIGRATION,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

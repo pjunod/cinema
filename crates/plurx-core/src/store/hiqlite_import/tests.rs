@@ -606,7 +606,10 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     ] {
         assert!(names.contains(&imported), "{imported}");
     }
+    // A start intent records what Curator was told by this server; an
+    // imported server starts again (the starter can press Join).
     for rebuilt in [
+        "binge_start_intent",
         "binge_plan_show",
         "binge_holder_ref",
         "binge_holder_sent",

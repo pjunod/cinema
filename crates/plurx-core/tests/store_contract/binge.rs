@@ -8,8 +8,9 @@
 use super::*;
 use plurx_core::domain::{ItemKind, MetadataPatch, NewItem};
 use plurx_core::store::binge::{
-    BingeEpisode, BingeHolderRef, BingeMember, BingeMemberState, BingePlanEvent, BingePlanShow,
-    InvitationAnswer, NewBingeInvitation, INVITATION_UNPLANNED_TTL_SECS,
+    BingeEpisode, BingeHolderRef, BingeLeaveOutcome, BingeMember, BingeMemberState, BingePlanEvent,
+    BingePlanShow, BingeStartOutcome, BingeStartRequest, InvitationAnswer, NewBingeInvitation,
+    INVITATION_UNPLANNED_TTL_SECS, START_INTENT_TTL_SECS,
 };
 use plurx_core::store::{JellyfinEntityKind, JellyfinIdentityStore};
 
@@ -1897,6 +1898,605 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
             store.binge_cluster_ready().await.expect("ready"),
             "{backend}: no node lacks the binge capability"
         );
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Starting, joining, leaving, skipping and ending from cinema (PR4)
+// ---------------------------------------------------------------------------
+
+fn start_of<'a>(
+    start_id: &'a str,
+    user_id: i64,
+    show_item: i64,
+    invitations: &'a [(String, i64)],
+    at: i64,
+) -> BingeStartRequest<'a> {
+    BingeStartRequest {
+        start_id,
+        user_id,
+        show_item,
+        from: FROM,
+        invitations,
+        at,
+    }
+}
+
+/// Claim every due row and settle each with `status`, returning the bodies.
+async fn settle_all(store: &dyn Store, status: &str) -> Vec<serde_json::Value> {
+    let mut bodies = Vec::new();
+    for entry in store.due_watched(50).await.expect("claim") {
+        bodies.push(serde_json::from_str(&entry.payload).expect("body"));
+        store
+            .settle_watched(&OutboxEntry {
+                attempts: 1,
+                status: status.into(),
+                next_at: 0,
+                ..entry
+            })
+            .await
+            .expect("settle");
+    }
+    bodies
+}
+
+/// A start queues the intent, the invitations it made (not the starter, not
+/// someone missing, not a repeated id) and one `binge_start` counting
+/// exactly those; once delivered and named by Curator as the plan's
+/// requester, the starter becomes a requested member with the join marker,
+/// and the show takes no second start.
+#[tokio::test]
+async fn a_start_counts_the_invitations_it_made_and_becomes_membership_once_named() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let cy = store.create_user("cy", "hash", false).await.expect("cy").id;
+        let ada_wire = wire(store.as_ref(), ada).await;
+        wire(store.as_ref(), cy).await;
+        let (show_id, _) = show(store.as_ref(), "Started", Some(95_396)).await;
+        let invitations = vec![
+            ("i_bo".to_owned(), bo),
+            ("i_self".to_owned(), ada),
+            ("i_gone".to_owned(), 9_999),
+            ("i_bo".to_owned(), cy),
+        ];
+        assert_eq!(
+            store
+                .binge_start(&start_of("s_ada", ada, show_id, &invitations, 100))
+                .await
+                .expect("start"),
+            BingeStartOutcome::Started { invitations: 1 },
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .binge_start(&start_of("s_ada2", ada, show_id, &[], 101))
+                .await
+                .expect("again"),
+            BingeStartOutcome::AlreadyStarting,
+            "{backend}"
+        );
+        let intents = store.binge_start_intents(ada).await.expect("intents");
+        assert_eq!(intents.len(), 1, "{backend}");
+        assert!(!intents[0].settled && !intents[0].left, "{backend}");
+
+        let bodies = settle_all(store.as_ref(), "ok").await;
+        assert_eq!(bodies.len(), 1, "{backend}: {bodies:?}");
+        assert_eq!(bodies[0]["event"], "binge_start", "{backend}");
+        assert_eq!(bodies[0]["invitations"], 1, "{backend}");
+        assert_eq!(bodies[0]["from"]["season"], 1, "{backend}");
+        assert_eq!(bodies[0]["user_id"], ada_wire.as_str(), "{backend}");
+        assert!(bodies[0].get("plan_id").is_none(), "{backend}");
+        assert!(
+            store.binge_start_intents(ada).await.expect("intents")[0].settled,
+            "{backend}: delivery settles the intent"
+        );
+
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 200)
+            .await
+            .expect("mirror");
+        assert_eq!(
+            store
+                .binge_start(&start_of("s_cy", cy, show_id, &[], 201))
+                .await
+                .expect("cy"),
+            BingeStartOutcome::PlanExists,
+            "{backend}"
+        );
+        store
+            .binge_plan_set_requester(41, &ada_wire, 210)
+            .await
+            .expect("requester");
+        assert_eq!(
+            store
+                .binge_start_intents_resolve(41, &ada_wire, 210)
+                .await
+                .expect("resolve"),
+            1,
+            "{backend}"
+        );
+        assert_eq!(
+            store.binge_members(41).await.expect("members"),
+            vec![member(41, ada, FROM, 100, BingeMemberState::Requested)],
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .binge_members_awaiting_activation(41)
+                .await
+                .expect("awaiting")
+                .len(),
+            1,
+            "{backend}: Curator has the starter, so the poller may name them"
+        );
+        assert!(store
+            .binge_start_intents(ada)
+            .await
+            .expect("intents")
+            .is_empty());
+        let to_bo = store.binge_invitation_list_for(bo).await.expect("bo");
+        assert_eq!(to_bo.len(), 1, "{backend}");
+        assert_eq!(to_bo[0].plan_id, Some(41), "{backend}: bound to the plan");
+        assert!(store
+            .binge_invitation_list_for(cy)
+            .await
+            .expect("cy")
+            .is_empty());
+        assert_eq!(
+            store.binge_invitations_sent(ada).await.expect("sent").len(),
+            1,
+            "{backend}"
+        );
+        assert!(store
+            .binge_invitation_withdraw("i_bo", ada)
+            .await
+            .expect("withdraw"));
+        assert!(!store
+            .binge_invitation_withdraw("i_bo", ada)
+            .await
+            .expect("withdraw again"));
+    })
+    .await;
+}
+
+/// A start Curator refused opens no plan: the intent goes and its
+/// invitations expire, so the person may start again.
+#[tokio::test]
+async fn a_failed_start_expires_its_invitations_and_frees_the_show() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        wire(store.as_ref(), ada).await;
+        let (show_id, _) = show(store.as_ref(), "Refused", Some(95_396)).await;
+        let invitations = vec![("i_bo".to_owned(), bo)];
+        store
+            .binge_start(&start_of("s1", ada, show_id, &invitations, 100))
+            .await
+            .expect("start");
+        settle_all(store.as_ref(), "failed").await;
+        assert!(store
+            .binge_start_intents(ada)
+            .await
+            .expect("intents")
+            .is_empty());
+        assert!(
+            store
+                .binge_invitation_list_for(bo)
+                .await
+                .expect("bo")
+                .is_empty(),
+            "{backend}: the invitation expired"
+        );
+        assert_eq!(
+            store
+                .binge_start(&start_of("s2", ada, show_id, &[], 110))
+                .await
+                .expect("again"),
+            BingeStartOutcome::Started { invitations: 0 },
+            "{backend}"
+        );
+    })
+    .await;
+}
+
+/// Withdrawing a start: one no drain claimed is dropped with its
+/// invitations and nothing is sent; one Curator may have seen is kept,
+/// marked left, and once the plan is known the poller leaves it by wire id
+/// and makes no member.
+#[tokio::test]
+async fn withdrawing_a_start_follows_what_curator_may_have_seen() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let ada_wire = wire(store.as_ref(), ada).await;
+        let (show_id, _) = show(store.as_ref(), "Withdrawn", Some(95_396)).await;
+        let invitations = vec![("i_bo".to_owned(), bo)];
+        store
+            .binge_start(&start_of("s1", ada, show_id, &invitations, 100))
+            .await
+            .expect("start");
+        assert_eq!(
+            store.binge_leave(ada, show_id, 101).await.expect("leave"),
+            BingeLeaveOutcome::StartCancelled,
+            "{backend}"
+        );
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: the unsent start went"
+        );
+        assert!(store
+            .binge_start_intents(ada)
+            .await
+            .expect("intents")
+            .is_empty());
+        assert!(store
+            .binge_invitation_list_for(bo)
+            .await
+            .expect("bo")
+            .is_empty());
+
+        // Claimed by a drain: Curator may have it.
+        store
+            .binge_start(&start_of("s2", ada, show_id, &[], 110))
+            .await
+            .expect("start");
+        let due = store.due_watched(50).await.expect("claim");
+        assert_eq!(due.len(), 1, "{backend}");
+        assert_eq!(
+            store.binge_leave(ada, show_id, 111).await.expect("leave"),
+            BingeLeaveOutcome::StartLeft,
+            "{backend}"
+        );
+        for entry in due {
+            store
+                .settle_watched(&OutboxEntry {
+                    attempts: 1,
+                    status: "ok".into(),
+                    next_at: 0,
+                    ..entry
+                })
+                .await
+                .expect("delivered");
+        }
+        let intents = store.binge_start_intents(ada).await.expect("intents");
+        assert!(
+            intents[0].settled && intents[0].left,
+            "{backend}: {intents:?}"
+        );
+        assert_eq!(
+            store.binge_leave(ada, show_id, 112).await.expect("leave"),
+            BingeLeaveOutcome::NotMember,
+            "{backend}: already withdrawn"
+        );
+
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 200)
+            .await
+            .expect("mirror");
+        assert_eq!(
+            store
+                .binge_start_intents_resolve(41, &ada_wire, 200)
+                .await
+                .expect("resolve"),
+            0,
+            "{backend}: no member"
+        );
+        assert!(store.binge_members(41).await.expect("members").is_empty());
+        assert!(store
+            .binge_start_intents(ada)
+            .await
+            .expect("intents")
+            .is_empty());
+        assert_eq!(store.binge_leaving(ada).await.expect("leaving"), vec![41]);
+        let bodies = settle_all(store.as_ref(), "ok").await;
+        assert_eq!(bodies.len(), 1, "{backend}: {bodies:?}");
+        assert_eq!(bodies[0]["event"], "binge_leave", "{backend}");
+        assert_eq!(bodies[0]["plan_id"], 41, "{backend}");
+        assert_eq!(bodies[0]["user_id"], ada_wire.as_str(), "{backend}");
+        assert_eq!(bodies[0]["user"], "ada", "{backend}");
+    })
+    .await;
+}
+
+/// A deleted starter: a start Curator saw is detached from the user id
+/// (which a new user may get) and still left by wire id; one it never saw
+/// goes with the user.
+#[tokio::test]
+async fn deleting_a_starter_keeps_only_the_leave_curator_needs() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let ada_wire = wire(store.as_ref(), ada).await;
+        wire(store.as_ref(), bo).await;
+        let (seen, _) = show(store.as_ref(), "Seen", Some(95_396)).await;
+        let (unseen, _) = show(store.as_ref(), "Unseen", Some(1_399)).await;
+        store
+            .binge_start(&start_of("s_ada", ada, seen, &[], 100))
+            .await
+            .expect("ada starts");
+        settle_all(store.as_ref(), "ok").await;
+        store
+            .binge_start(&start_of("s_bo", bo, unseen, &[], 110))
+            .await
+            .expect("bo starts");
+        assert!(store.delete_user(ada).await.expect("delete ada"));
+        assert!(store.delete_user(bo).await.expect("delete bo"));
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: bo's unsent start went with bo"
+        );
+        let reused = store
+            .create_user("dee", "hash", false)
+            .await
+            .expect("dee")
+            .id;
+        wire(store.as_ref(), reused).await;
+        assert!(store
+            .binge_start_intents(reused)
+            .await
+            .expect("dee")
+            .is_empty());
+
+        store
+            .replace_plan_shows(
+                &[plan(41, Some(95_396), None), plan(42, Some(1_399), None)],
+                200,
+            )
+            .await
+            .expect("mirror");
+        assert_eq!(
+            store
+                .binge_start_intents_resolve(41, &ada_wire, 200)
+                .await
+                .expect("resolve"),
+            0,
+            "{backend}"
+        );
+        assert!(store.binge_members(41).await.expect("members").is_empty());
+        let bodies = settle_all(store.as_ref(), "ok").await;
+        assert_eq!(bodies.len(), 1, "{backend}: {bodies:?}");
+        assert_eq!(bodies[0]["event"], "binge_leave", "{backend}");
+        assert_eq!(bodies[0]["user_id"], ada_wire.as_str(), "{backend}");
+        assert!(bodies[0]["user"].is_null(), "{backend}");
+    })
+    .await;
+}
+
+/// Another person's plan opening on the show absorbs a start made before
+/// the read that saw it; a later one waits.
+#[tokio::test]
+async fn another_plan_on_the_show_absorbs_earlier_starts_only() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let cy = store.create_user("cy", "hash", false).await.expect("cy").id;
+        let ada_wire = wire(store.as_ref(), ada).await;
+        wire(store.as_ref(), bo).await;
+        wire(store.as_ref(), cy).await;
+        let (show_id, _) = show(store.as_ref(), "Raced", Some(95_396)).await;
+        for (id, user, at) in [("s_ada", ada, 100), ("s_bo", bo, 101), ("s_cy", cy, 300)] {
+            store
+                .binge_start(&start_of(id, user, show_id, &[], at))
+                .await
+                .expect("start");
+        }
+        settle_all(store.as_ref(), "ok").await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 200)
+            .await
+            .expect("mirror");
+        store
+            .binge_start_intents_resolve(41, &ada_wire, 200)
+            .await
+            .expect("resolve");
+        assert!(store.binge_start_intents(bo).await.expect("bo").is_empty());
+        assert_eq!(
+            store.binge_start_intents(cy).await.expect("cy").len(),
+            1,
+            "{backend}: started after the read"
+        );
+        assert_eq!(
+            store
+                .binge_start_intent_expire(300 + START_INTENT_TTL_SECS - 1)
+                .await
+                .expect("expire"),
+            0,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .binge_start_intent_expire(300 + START_INTENT_TTL_SECS)
+                .await
+                .expect("expire"),
+            1,
+            "{backend}"
+        );
+    })
+    .await;
+}
+
+/// Join asks the show's lowest open plan, keeps an active member active,
+/// and needs an open plan; leave sends `binge_leave` only for a plan Curator
+/// may have seen the person in and drops a join no drain claimed.
+#[tokio::test]
+async fn join_and_leave_follow_the_lowest_plan_and_what_curator_saw() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        wire(store.as_ref(), ada).await;
+        wire(store.as_ref(), bo).await;
+        let (show_id, _) = show(store.as_ref(), "Joined", Some(95_396)).await;
+        assert_eq!(
+            store
+                .binge_join(ada, show_id, FROM, 10)
+                .await
+                .expect("join"),
+            None,
+            "{backend}: no plan yet"
+        );
+        assert_eq!(store.watched_outbox_counts().await.expect("counts").0, 0);
+        store
+            .replace_plan_shows(
+                &[plan(42, Some(95_396), None), plan(41, Some(95_396), None)],
+                20,
+            )
+            .await
+            .expect("mirror");
+        assert_eq!(
+            store
+                .binge_join(ada, show_id, FROM, 30)
+                .await
+                .expect("join"),
+            Some(41),
+            "{backend}"
+        );
+        assert!(store
+            .binge_member_activate(41, ada, FROM, 31)
+            .await
+            .expect("active"));
+        let later = BingeEpisode {
+            season: 2,
+            episode: 3,
+        };
+        assert_eq!(
+            store
+                .binge_join(ada, show_id, later, 40)
+                .await
+                .expect("rejoin"),
+            Some(41)
+        );
+        let members = store.binge_members(41).await.expect("members");
+        assert_eq!(members.len(), 1, "{backend}");
+        assert_eq!(
+            (members[0].state, members[0].from),
+            (BingeMemberState::Active, later),
+            "{backend}: never downgraded, and the new start point kept"
+        );
+        let joins = settle_all(store.as_ref(), "ok").await;
+        assert_eq!(joins.len(), 2, "{backend}");
+        assert!(joins
+            .iter()
+            .all(|b| b["event"] == "binge_join" && b["plan_id"] == 41));
+
+        // bo asks and leaves before any drain claims the join.
+        assert_eq!(
+            store.binge_join(bo, show_id, FROM, 50).await.expect("bo"),
+            Some(41)
+        );
+        assert_eq!(
+            store.binge_leave(bo, show_id, 51).await.expect("bo leaves"),
+            BingeLeaveOutcome::Left { plans: 1 }
+        );
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts").0,
+            0,
+            "{backend}: nothing to tell Curator"
+        );
+        assert_eq!(
+            store
+                .binge_leave(ada, show_id, 60)
+                .await
+                .expect("ada leaves"),
+            BingeLeaveOutcome::Left { plans: 1 }
+        );
+        assert_eq!(store.binge_leaving(ada).await.expect("leaving"), vec![41]);
+        assert!(store.binge_members(41).await.expect("members").is_empty());
+        let leaves = settle_all(store.as_ref(), "ok").await;
+        assert_eq!(leaves.len(), 1, "{backend}");
+        assert_eq!(leaves[0]["event"], "binge_leave");
+        assert_eq!(
+            store.binge_leave(ada, show_id, 70).await.expect("again"),
+            BingeLeaveOutcome::NotMember
+        );
+    })
+    .await;
+}
+
+/// *Skip this episode* is sent once, by an active member only, for a regular
+/// episode; clearing it sends nothing. Ending says `admin` only when set.
+#[tokio::test]
+async fn a_skip_is_sent_once_by_an_active_member_and_end_names_an_admin() {
+    for_each_backend(|store, backend| async move {
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        wire(store.as_ref(), ada).await;
+        wire(store.as_ref(), bo).await;
+        let (show_id, episode) = show(store.as_ref(), "Skipped", Some(95_396)).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("mirror");
+        assert!(store
+            .binge_member_activate(41, ada, FROM, 20)
+            .await
+            .expect("ada"));
+        assert!(store
+            .binge_member_request(41, bo, FROM, 20)
+            .await
+            .expect("bo"));
+        assert!(store.binge_skip(ada, episode, 30).await.expect("skip"));
+        assert!(!store.binge_skip(ada, episode, 31).await.expect("again"));
+        assert!(
+            !store.binge_skip(bo, episode, 32).await.expect("bo"),
+            "{backend}: a requested member does not skip"
+        );
+        let bodies = settle_all(store.as_ref(), "ok").await;
+        assert_eq!(bodies.len(), 1, "{backend}: {bodies:?}");
+        assert_eq!(bodies[0]["event"], "skipped");
+        assert_eq!(bodies[0]["kind"], "episode");
+        assert_eq!(bodies[0]["season"], 1);
+        assert_eq!(bodies[0]["episode"], 1);
+        assert_eq!(bodies[0]["tmdb"], 95_396);
+        assert!(store.binge_skip_clear(ada, episode).await.expect("clear"));
+        assert_eq!(store.watched_outbox_counts().await.expect("counts").0, 0);
+
+        for admin in [false, true] {
+            assert!(store
+                .enqueue_plan_event(
+                    ada,
+                    show_id,
+                    &BingePlanEvent::End { plan_id: 41, admin },
+                    40,
+                )
+                .await
+                .expect("end"));
+        }
+        let ends = settle_all(store.as_ref(), "ok").await;
+        assert_eq!(ends.len(), 2, "{backend}");
+        assert!(ends[0].get("admin").is_none(), "{backend}");
+        assert_eq!(ends[1]["admin"], true, "{backend}");
     })
     .await;
 }
