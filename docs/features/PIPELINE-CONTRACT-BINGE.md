@@ -1,8 +1,8 @@
 # Pipeline contract: Binge plans (cinema side)
 
 **Status:** phase 1 (signals) built; phase 2 (plans) being built: replicated plan tables,
-store and the consent rules and `holder` in the watch triggers built; `binge_sync`,
-`binge_status` and the screens proposed ·
+store, the consent rules and `holder` in the watch triggers, and the `binge_status`
+client and plan-show poller built; `binge_sync` and the screens proposed ·
 **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
 **Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
 contract §4.8 and its ADR 0033 (binge plans)
@@ -99,9 +99,9 @@ nothing. `unwatched` comes only from a manual unmark.
     moves, and with `finished: true` at the end.
   - `holder_ref` is an HMAC of the plan id and the user, under a key cinema
     generates and keeps. It is stable per person and plan, and Curator cannot
-    reverse it. From PR3 it is stable per person, plan and setting epoch: it
+    reverse it. It is stable per person, plan and setting epoch: it
     rotates when "Send watch state to Curator" changes, so a holder cannot be
-    tied to the same person's named events (not built yet). In a small
+    tied to the same person's named events (built). In a small
     household it is still guessable, and the *Just watch* dialog says so.
 - **Plan events:**
   - **`binge_start`** carries the show's ids, the requester's `from` and the
@@ -220,6 +220,40 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   upgrade an older drain re-checks every row and fails member and holder rows
   while the setting is off, which is why plans wait until every node that can
   hold the outbox lease reports the `binge` feature.
+
+**Built (phase 2, poller).** `crates/plurxd-app/src/binge.rs`:
+
+- **Who is named.** A read sends `user_id` only for an admin, or a user
+  with an `active` member row for that show's plan (any plan, for the read
+  without ids). The poller also reads a `requested` member under their own
+  id, for that plan only, once Curator has their `binge_join` (delivered,
+  or delivered and purged): Curator already knows them there. Every other
+  read is anonymous; no read names one person for another.
+- **The client** (`BingeClient`) caches one answer per identity sent and
+  show for 30 s. Nothing on the playback path calls it.
+- **The poller** runs on the `watched:outbox` lease owner, every 5 minutes
+  and on a wake, as its own task under a 60 s timeout, so a hung Curator
+  cannot stall the drain. It reads the no-ids form (no `user_id`) and
+  replaces the mirror only from a supported answer: one with `plan_shows`
+  and not `matched: false` (per show: one with `state`). An error or an
+  older Curator changes nothing. Then, per open plan: an anonymous per-show
+  read records `requested_by`, which binds or absorbs invitations; a
+  `requested` member Curator lists as `active` is activated (only then is
+  it consent); a missing list or entry changes nothing. Week-old unbound
+  invitations expire.
+- **Holder refs.** HMAC-SHA256 under `binge.holder_key` (32 random bytes,
+  replicated, seeded with an insert that keeps an existing value, then read
+  back; only ever a bound parameter, never logged) of a domain tag, the plan
+  id, the user's wire id and the watch-sync epoch, length-prefixed. They are
+  computed for every user and open plan after each mirror refresh, when an
+  admin creates a user, and when the setting changes. `binge.watch_sync_epoch`
+  rises in the same transaction as any change to "Send watch state to
+  Curator", which also deletes every ref; refs computed under an older epoch
+  are not written. Old refs are never finished; Curator lets them lapse.
+- **Rolling upgrades.** Each heartbeat advertises `binge_v1`. The poller
+  reads nothing while any node in the roster lacks it on its current
+  heartbeat. A rollback stops it and clears nothing. The connection test's
+  `"binge"` feature waits for `binge_sync` and the same check (PR5).
 
 ## What cinema reads (`binge_status`)
 

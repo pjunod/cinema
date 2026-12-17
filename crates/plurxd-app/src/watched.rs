@@ -80,8 +80,8 @@ fn retry_wait(attempts: i64, retry_after: Option<Duration>) -> Duration {
 
 /// Why a delivery did not land.
 #[derive(Debug)]
-struct Failure {
-    message: String,
+pub(crate) struct Failure {
+    pub(crate) message: String,
     /// Trying again cannot help.
     permanent: bool,
     /// Curator's `Retry-After`, in seconds, on a 408 or 429.
@@ -181,17 +181,37 @@ pub struct WatchedNotifier {
     outcomes: [AtomicU64; 5],
     /// `acquire_lease` proposals this notifier has made for the drain lease.
     lease_acquires: AtomicU64,
+    /// The binge plan-show poller, run by whichever node holds
+    /// [`OUTBOX_LEASE`] (no lease of its own).
+    binge: crate::binge::BingePoller,
 }
 
 impl WatchedNotifier {
     pub fn new(store: Arc<dyn Store>) -> Arc<Self> {
+        Self::with_binge_poller(store, crate::binge::BingePoller::production())
+    }
+
+    pub(crate) fn with_binge_poller(
+        store: Arc<dyn Store>,
+        binge: crate::binge::BingePoller,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             wake: Notify::new(),
             settings: Notify::new(),
             outcomes: [const { AtomicU64::new(0) }; 5],
             lease_acquires: AtomicU64::new(0),
+            binge,
         })
+    }
+
+    /// Something on this node changed what the binge poller would read
+    /// (a plan was started, joined or left): poll on the owner's next pass
+    /// rather than at the 5-minute tick. A wake on a node that does not own
+    /// the drain waits for the owner's own tick.
+    pub fn binge_wake(&self) {
+        self.binge.wake();
+        self.wake.notify_one();
     }
 
     fn record_tick(&self, outcome: TickOutcome) {
@@ -253,6 +273,7 @@ impl WatchedNotifier {
         drain_authority: &DrainAuthority,
     ) -> Duration {
         if !drain_authority.authority.may_run_cluster_jobs().await {
+            self.binge.stop();
             if let Some(held) = owner.take() {
                 if let Err(error) = held.release().await {
                     tracing::debug!(target: "plurxd::integrate", %error, "releasing the watched-outbox lease");
@@ -265,6 +286,7 @@ impl WatchedNotifier {
             .is_some_and(|held| held.loss_token().is_cancelled())
         {
             *owner = None;
+            self.binge.stop();
         }
         let now = tokio::time::Instant::now();
         if owner.is_none() {
@@ -285,6 +307,11 @@ impl WatchedNotifier {
                     return drain_authority.policy.retry;
                 }
             }
+        }
+        // Started, never awaited: the poll runs as its own task under its
+        // own timeout, so a slow Curator read cannot hold up delivery.
+        if let Some(held) = owner.as_ref() {
+            self.binge.on_owner_pass(&self.store, held.loss_token());
         }
         match drain.pass(self.store.as_ref(), now.into_std(), BATCH).await {
             Ok(pass) => {
@@ -559,6 +586,12 @@ fn is_scheme(s: &str) -> bool {
 /// POST one event. `Err((message, permanent))` — permanent means retrying
 /// cannot help, so the queue should stop rather than spend its schedule.
 async fn post(url: &str, key: &str, payload: &str) -> Result<(), Failure> {
+    post_answer(url, key, payload).await.map(drop)
+}
+
+/// POST one webhook call and return Curator's answer body on a 2xx. The
+/// direct `binge_status` read uses it as well as delivery.
+pub(crate) async fn post_answer(url: &str, key: &str, payload: &str) -> Result<String, Failure> {
     let url = normalize_monarr_url(url);
     let target = format!("{url}/api/v1/webhooks/plurx");
     let client = reqwest::Client::builder()
@@ -584,7 +617,10 @@ async fn post(url: &str, key: &str, payload: &str) -> Result<(), Failure> {
         })?;
     let status = resp.status();
     if status.is_success() {
-        return Ok(());
+        return resp
+            .text()
+            .await
+            .map_err(|e| Failure::new(format!("reading Curator's answer: {e}"), false));
     }
     // 401/403 is a key that will not grow rights; 404 is a Curator too old to
     // have the route; 400/422 is a payload it will reject just as firmly the

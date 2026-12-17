@@ -2357,6 +2357,15 @@ pub mod keys {
     /// from the URL/key pair, because reading Curator's calendar and sending
     /// it your household's viewing history are very different consents.
     pub const MONARR_WATCHED_SYNC: &str = "monarr.watched_sync";
+    /// Rises by one, in the same transaction, every time
+    /// [`MONARR_WATCHED_SYNC`] changes value (absent is 0). It is part of
+    /// every binge `holder_ref`, so a holder's ref rotates with the setting
+    /// and cannot be tied to the same person's named events after it.
+    pub const BINGE_WATCH_SYNC_EPOCH: &str = "binge.watch_sync_epoch";
+    /// The binge `holder_ref` HMAC key: 32 random bytes, hex, generated once
+    /// by whichever node needs it first and replicated. Never logged, never
+    /// in SQL text, never sent.
+    pub const BINGE_HOLDER_KEY: &str = "binge.holder_key";
     /// Preferred default audio language (ISO 639 code, e.g. "eng").
     pub const AUDIO_LANG: &str = "playback.audio_lang";
     /// Preferred default subtitle language (ISO 639 code, e.g. "eng").

@@ -4567,10 +4567,9 @@ pub async fn update_settings(
         state.watched.settings_changed();
     }
     if let Some(on) = req.monarr_watched_sync {
-        state
-            .store
-            .put_setting(keys::MONARR_WATCHED_SYNC, if on { "1" } else { "0" })
-            .await?;
+        // A change also rotates every binge holder ref (the setting epoch is
+        // in each one), in the same write.
+        plurxd_app::binge::put_watch_sync(state.store.as_ref(), on).await?;
     }
     if let Some(on) = req.dv_disk_keep_original {
         state

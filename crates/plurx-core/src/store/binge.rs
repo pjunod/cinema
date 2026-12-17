@@ -75,6 +75,36 @@ pub(crate) const SQLITE_INTRODUCED_SCHEMA: i64 = 162;
 /// made (Fable D2).
 pub const INVITATION_UNPLANNED_TTL_SECS: i64 = 7 * 86_400;
 
+/// The rolling capability each heartbeat of a binary that sends plan-show
+/// rows by the phase-2 rules advertises (`cluster_node_capabilities`). An
+/// older drain re-checks the setting on every row and would fail member and
+/// holder rows, so the poller fills the plan-show mirror only while every
+/// node still in the cluster, any of which may come to hold the outbox
+/// lease, advertises it on its current heartbeat (Fable D7).
+pub const BINGE_CAPABILITY: &str = "binge_v1";
+
+/// The domain tag that opens every `holder_ref` HMAC input, so the key can
+/// never produce the same MAC for another purpose.
+const HOLDER_REF_DOMAIN: &[u8] = b"plurx/binge/holder_ref/v1";
+
+/// A person's `holder_ref` for one plan under one watch-sync setting epoch:
+/// HMAC-SHA256 under the replicated holder key of the domain tag, the plan
+/// id, the person's wire user id and the epoch, each length-prefixed or
+/// fixed-width so no two inputs encode alike. Stable per person, plan and
+/// epoch, and the same on every node, which all read the same key. `None`
+/// only for a key HMAC cannot take (it takes any length).
+pub fn holder_ref(key: &[u8], plan_id: i64, user_wire_id: &str, epoch: i64) -> Option<String> {
+    use hmac::{Hmac, Mac};
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).ok()?;
+    mac.update(&(HOLDER_REF_DOMAIN.len() as u64).to_be_bytes());
+    mac.update(HOLDER_REF_DOMAIN);
+    mac.update(&plan_id.to_be_bytes());
+    mac.update(&(user_wire_id.len() as u64).to_be_bytes());
+    mac.update(user_wire_id.as_bytes());
+    mac.update(&epoch.to_be_bytes());
+    Some(format!("h_{}", hex::encode(mac.finalize().into_bytes())))
+}
+
 macro_rules! plan_show_table {
     () => {
         "CREATE TABLE IF NOT EXISTS binge_plan_show (\
@@ -562,6 +592,16 @@ pub trait BingeStore: Send + Sync {
         from: BingeEpisode,
         at: i64,
     ) -> Result<bool, StoreError>;
+    /// The poller saw Curator show a `requested` member active: the row
+    /// becomes `active` only if it is still `requested` and Curator accepted
+    /// its join (`binge_join_queued`). Never creates a row, so a member who
+    /// left, or a reused user id, during the read is not brought back.
+    /// `true` when it changed.
+    async fn binge_member_confirm_active(
+        &self,
+        plan_id: i64,
+        user_id: i64,
+    ) -> Result<bool, StoreError>;
     /// Remove the person from the plan. `true` when they were in it.
     async fn binge_member_leave(&self, plan_id: i64, user_id: i64) -> Result<bool, StoreError>;
 
@@ -617,6 +657,34 @@ pub trait BingeStore: Send + Sync {
         plan_id: i64,
         user_id: i64,
     ) -> Result<Option<String>, StoreError>;
+    /// [`Self::replace_holder_refs`], only while the stored watch-sync
+    /// setting epoch (`binge.watch_sync_epoch`, absent is 0) is still
+    /// `epoch`: refs computed under an epoch a setting change has since
+    /// replaced are never written. `false` when the epoch has moved.
+    async fn replace_holder_refs_for_epoch(
+        &self,
+        refs: &[BingeHolderRef],
+        epoch: i64,
+    ) -> Result<bool, StoreError>;
+    /// Write "Send watch state to Curator" (`monarr.watched_sync`), and when
+    /// that changes its value (absent is off), in the same transaction bump
+    /// the watch-sync setting epoch and delete every holder ref, so no
+    /// `holder` goes under a ref from before the change (Fable Q1). The
+    /// caller recomputes the refs. `true` when the value changed.
+    async fn put_watch_sync_setting(&self, on: bool, at: i64) -> Result<bool, StoreError>;
+    /// The `requested` members of the plan whose `binge_join` for it
+    /// Curator accepted: `binge_join_queued` records a join that settled
+    /// `ok` for this membership, and outlives the outbox row's expiry, so a
+    /// rejected join, even once purged, is never read as delivered.
+    /// Only these are read by their own id, to see whether they are active.
+    async fn binge_members_awaiting_activation(
+        &self,
+        plan_id: i64,
+    ) -> Result<Vec<BingeMember>, StoreError>;
+    /// Whether every node still in the cluster advertises
+    /// [`BINGE_CAPABILITY`] on its current heartbeat. A server with no
+    /// cluster roster always does.
+    async fn binge_cluster_ready(&self) -> Result<bool, StoreError>;
 
     /// Queue a plan event for `user_id` about the show item `show_id`, at
     /// `at` (unix seconds). `false` when the user or show does not exist or
@@ -718,6 +786,26 @@ fn counter_catch_up(user_id: i64) -> Statement {
         vec![user_id.into()],
     )
 }
+
+/// The settings the binge store reads and writes (`store::keys`).
+const WATCH_SYNC_KEY: &str = super::keys::MONARR_WATCHED_SYNC;
+const WATCH_SYNC_EPOCH_KEY: &str = super::keys::BINGE_WATCH_SYNC_EPOCH;
+
+/// The stored watch-sync setting epoch (absent is 0) equals `param`.
+fn epoch_is(param: &str) -> String {
+    format!(
+        "COALESCE((SELECT CAST(value AS INTEGER) FROM settings \
+         WHERE key='{WATCH_SYNC_EPOCH_KEY}'),0)={param}"
+    )
+}
+
+/// Holder refs from the JSON array `$1`, for open plans and existing users;
+/// the caller appends any further condition, the order and the conflict rule.
+const HOLDER_REF_INSERT: &str = "INSERT INTO binge_holder_ref(plan_id,user_id,ref) \
+     SELECT json_extract(value,'$.plan_id'),json_extract(value,'$.user_id'),\
+     json_extract(value,'$.ref') FROM json_each($1) \
+     WHERE json_extract(value,'$.plan_id') IN (SELECT plan_id FROM binge_plan_show) \
+     AND json_extract(value,'$.user_id') IN (SELECT id FROM users)";
 
 /// What every plan-end statement leaves alone: the plans now open.
 const GONE: &str = "plan_id NOT IN (SELECT plan_id FROM binge_plan_show)";
@@ -1103,18 +1191,141 @@ impl<T: Backend> BingeStore for T {
         self.sharing_txn(vec![
             ("DELETE FROM binge_holder_ref".into(), vec![]),
             (
-                "INSERT INTO binge_holder_ref(plan_id,user_id,ref) \
-                 SELECT json_extract(value,'$.plan_id'),json_extract(value,'$.user_id'),\
-                 json_extract(value,'$.ref') FROM json_each($1) \
-                 WHERE json_extract(value,'$.plan_id') IN (SELECT plan_id FROM binge_plan_show) \
-                 AND json_extract(value,'$.user_id') IN (SELECT id FROM users) \
-                 ORDER BY key ON CONFLICT(plan_id,user_id) DO NOTHING"
-                    .into(),
+                format!("{HOLDER_REF_INSERT} ORDER BY key ON CONFLICT(plan_id,user_id) DO NOTHING"),
                 vec![json(refs)?.into()],
             ),
         ])
         .await?;
         Ok(())
+    }
+
+    async fn replace_holder_refs_for_epoch(
+        &self,
+        refs: &[BingeHolderRef],
+        epoch: i64,
+    ) -> Result<bool, StoreError> {
+        // Both statements check the epoch the refs were computed under, so a
+        // moved epoch writes nothing.
+        let held_at = epoch_is("$2");
+        self.sharing_txn(vec![
+            (
+                format!("DELETE FROM binge_holder_ref WHERE {held_at} AND json_valid($1)"),
+                vec![json(refs)?.into(), epoch.into()],
+            ),
+            (
+                format!(
+                    "{HOLDER_REF_INSERT} AND {held_at} \
+                     ORDER BY key ON CONFLICT(plan_id,user_id) DO NOTHING"
+                ),
+                vec![json(refs)?.into(), epoch.into()],
+            ),
+        ])
+        .await?;
+        // The epoch only rises, so it still being `epoch` now means it was
+        // when the refs were written.
+        let held = self
+            .sharing_read(
+                &format!("SELECT json_quote({}) AS payload", epoch_is("$1")),
+                vec![epoch.into()],
+            )
+            .await?;
+        Ok(held.first().map(|row| decode::<i64>(row)).transpose()? == Some(1))
+    }
+
+    async fn put_watch_sync_setting(&self, on: bool, at: i64) -> Result<bool, StoreError> {
+        let value = if on { "1" } else { "0" };
+        let changes = format!(
+            "(CASE WHEN (SELECT value FROM settings WHERE key='{WATCH_SYNC_KEY}')='1' \
+             THEN '1' ELSE '0' END)<>$1"
+        );
+        let counts = self
+            .sharing_txn(vec![
+                (
+                    format!("DELETE FROM binge_holder_ref WHERE {changes}"),
+                    vec![value.to_owned().into()],
+                ),
+                (
+                    format!(
+                        "INSERT INTO settings(key,value,updated_at) \
+                         SELECT '{WATCH_SYNC_EPOCH_KEY}','1',$2 WHERE {changes} \
+                         ON CONFLICT(key) DO UPDATE SET \
+                         value=CAST(COALESCE(CAST(settings.value AS INTEGER),0)+1 AS TEXT),\
+                         updated_at=excluded.updated_at"
+                    ),
+                    vec![value.to_owned().into(), at.into()],
+                ),
+                (
+                    format!(
+                        "INSERT INTO settings(key,value,updated_at) VALUES('{WATCH_SYNC_KEY}',$1,$2) \
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at"
+                    ),
+                    vec![value.to_owned().into(), at.into()],
+                ),
+            ])
+            .await?;
+        Ok(counts.get(1) == Some(&1))
+    }
+
+    async fn binge_member_confirm_active(
+        &self,
+        plan_id: i64,
+        user_id: i64,
+    ) -> Result<bool, StoreError> {
+        let counts = self
+            .sharing_txn(vec![(
+                "UPDATE binge_member SET state='active' WHERE plan_id=$1 AND user_id=$2 \
+                 AND state='requested' AND EXISTS(SELECT 1 FROM binge_join_queued q \
+                 WHERE q.plan_id=$1 AND q.user_id=$2)"
+                    .into(),
+                vec![plan_id.into(), user_id.into()],
+            )])
+            .await?;
+        Ok(counts.first() == Some(&1))
+    }
+
+    async fn binge_members_awaiting_activation(
+        &self,
+        plan_id: i64,
+    ) -> Result<Vec<BingeMember>, StoreError> {
+        self.sharing_read(
+            &format!(
+                "SELECT {MEMBER_JSON} AS payload FROM binge_member WHERE plan_id=$1 AND state='requested' \
+                 AND EXISTS(SELECT 1 FROM binge_join_queued q WHERE q.plan_id=binge_member.plan_id \
+                 AND q.user_id=binge_member.user_id) ORDER BY user_id"
+            ),
+            vec![plan_id.into()],
+        )
+        .await?
+        .iter()
+        .map(|row| decode(row))
+        .collect()
+    }
+
+    async fn binge_cluster_ready(&self) -> Result<bool, StoreError> {
+        let flag = |sql: &'static str| async move {
+            let rows = self
+                .sharing_read(sql, vec![BINGE_CAPABILITY.to_owned().into()])
+                .await?;
+            match rows.first() {
+                Some(row) => Ok::<_, StoreError>(decode::<i64>(row)? == 1),
+                None => Err(invalid()),
+            }
+        };
+        // A standalone server has no roster tables.
+        if !flag(
+            "SELECT json_quote((SELECT count(*) FROM sqlite_master WHERE type='table' \
+             AND name IN ('cluster_nodes','cluster_node_capabilities'))=2 AND $1<>'') AS payload",
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+        flag(
+            "SELECT json_quote(NOT EXISTS(SELECT 1 FROM cluster_nodes n WHERE n.removed_at IS NULL \
+             AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities c WHERE c.node_id=n.node_id \
+             AND c.capability=$1 AND c.last_seen_at=n.last_seen_at))) AS payload",
+        )
+        .await
     }
 
     async fn binge_holder_ref(
@@ -1165,6 +1376,29 @@ impl<T: Backend> BingeStore for T {
 
 #[cfg(test)]
 mod tests {
+    /// A holder ref is stable per key, plan, person and epoch, and differs
+    /// when any one of them does; the encoding keeps a plan id and a wire id
+    /// from running into each other.
+    #[test]
+    fn holder_refs_are_stable_per_person_plan_and_epoch_and_differ_otherwise() {
+        let key = [7u8; 32];
+        let r = |key: &[u8], plan, wire: &str, epoch| {
+            super::holder_ref(key, plan, wire, epoch).expect("any key length")
+        };
+        let base = r(&key, 41, "9c1e", 0);
+        assert_eq!(base, r(&key, 41, "9c1e", 0));
+        assert!(base.starts_with("h_") && base.len() == 2 + 64, "{base}");
+        for other in [
+            r(&key, 42, "9c1e", 0),
+            r(&key, 41, "77b2", 0),
+            r(&key, 41, "9c1e", 1),
+            r(&[8u8; 32], 41, "9c1e", 0),
+            r(&key, 4, "19c1e", 0),
+        ] {
+            assert_ne!(base, other);
+        }
+    }
+
     #[test]
     fn binge_sql_has_no_leader_only_values_and_no_bound_parameters() {
         for sql in super::OBJECTS
@@ -1190,6 +1424,12 @@ mod tests {
             "FROM items s JOIN users u ON u.id=$1 LEFT JOIN jellyfin_entity_ids j ON 0 WHERE s.id=$5",
         );
         crate::store::replicated::ReplicatedSql::new(&insert).expect("plan event insert");
+        let holder_refs = format!(
+            "{} AND {} ORDER BY key ON CONFLICT(plan_id,user_id) DO NOTHING",
+            super::HOLDER_REF_INSERT,
+            super::epoch_is("$2")
+        );
+        crate::store::replicated::ReplicatedSql::new(&holder_refs).expect("holder refs for epoch");
     }
 
     #[test]
