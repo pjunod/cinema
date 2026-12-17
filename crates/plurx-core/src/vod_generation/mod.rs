@@ -1702,7 +1702,18 @@ impl<S: Sink> GenerationRun<'_, S> {
         // end of every complete watch. Any other out-of-plan index stays the
         // hard sink failure it is.
         let planned = self.generation.plan.len() as u64;
-        match segmenter.finish() {
+        let plan = &self.generation.plan;
+        let result = if self.generation.index.is_some()
+            && plan
+                .entries
+                .last()
+                .is_some_and(|entry| entry.kind == PlanEntryKind::Video)
+        {
+            segmenter.finish_copy_video(planned, plan.target_duration)
+        } else {
+            segmenter.finish()
+        };
+        match result {
             Ok(published) => {
                 for segment in published {
                     if segment.index == planned {

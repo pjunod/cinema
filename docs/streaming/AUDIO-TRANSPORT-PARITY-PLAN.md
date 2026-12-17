@@ -174,6 +174,17 @@ indices, starts and durations. An encoded rendition needs its own proof
 of presentation origin, composition offsets, cuts and init before it
 can carry that track. Equal segment counts cannot establish alignment.
 
+**Muxed copy end of stream.** The 12 s AVC fixture exposed an audio
+difference at 48 kHz. The encoded companion kept all 564 AAC packets.
+Indexed muxed HLS kept the first 563 and dropped the last 298 bytes at
+12.011 s. Its segmenter split off a tail too short to get a playlist entry.
+
+Protocol 28 keeps up to 50 ms of extra audio in the last video entry
+when the plan names no audio tail and the policy ceiling and advertised
+target permit it. This applies only after complete indexed output.
+Separate planned tails, encoded grids and strict rolling bounds retain
+their existing cuts. A new muxed rendition key isolates earlier outputs.
+
 **Independent E-AC-3 encoding experiment.** At 48 kHz, six channels
 and 640 kb/s, FFmpeg 9.1 delayed synthetic impulses by 256 samples.
 Adding 1,280 silent samples makes the first packet preroll. Dropping it
