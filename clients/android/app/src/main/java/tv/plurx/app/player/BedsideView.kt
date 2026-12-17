@@ -111,7 +111,7 @@ internal fun rememberBedsideClock(): BedsideClock {
             now = System.currentTimeMillis()
         }
     }
-    return bedsideClock(now, android.text.format.DateFormat.is24HourFormat(context), Locale.getDefault())
+    return bedsideClock(now, android.text.format.DateFormat.is24HourFormat(context), androidx.compose.ui.platform.LocalLocale.current.platformLocale)
 }
 
 /**

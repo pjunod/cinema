@@ -1506,7 +1506,8 @@ private fun PlayerContent(
         return pictureInPictureParams(pipAspectRatio, sourceRect, autoEnter)
     }
 
-    val canEnterPip = canUsePip && !controller.pgsOverlayIsActive
+    // Listening has no picture to float: Home keeps the sound and nothing else.
+    val canEnterPip = canUsePip && !controller.pgsOverlayIsActive && PlaybackCarry.listen == null
 
     DisposableEffect(componentActivity, canEnterPip) {
         if (!canEnterPip || componentActivity == null) {

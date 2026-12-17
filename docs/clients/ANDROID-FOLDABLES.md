@@ -469,7 +469,7 @@ keeping the sound is the viewer's choice, in two ways:
 - **Listen**, the per-video path: in the overlay's options and the cover's
   buttons row on a foldable, and in the Settings panel. The picture goes off
   at once and the sound goes on, whatever the hinge or the lock button does
-  next, until Watch on this screen (or Back, or picture in picture).
+  next, until Watch on this screen (or Back).
 - **"When you close the phone"**: Stop (the default, what closing always
   did), Keep listening with headphones, Keep listening always. In Settings →
   Playback and in the player's Settings panel, only on a device with a hinge.
@@ -505,7 +505,7 @@ again after every start. A listen the viewer asked for stays until Watch.
 | Opens it again | as always | picture back, same session | still listening until Watch |
 | Lock button, phone open | pauses, as always | pauses, as always | sound continues |
 | Lock button, already closed on the cover screen | pauses, as always | pauses, as always | sound continues |
-| Home or switching apps | as always: picture in picture where the player offers it, otherwise it pauses | as always | picture in picture, which ends listening; without it, sound continues |
+| Home or switching apps | as always: picture in picture where the player offers it, otherwise it pauses | as always | sound continues; there is no picture to float |
 | Headphones unplugged | pauses (becoming-noisy, on for video too) | pauses | pauses |
 
 "Keep listening with headphones" is "Stop" when nothing counted as
