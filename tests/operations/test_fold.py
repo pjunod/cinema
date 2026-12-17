@@ -162,6 +162,23 @@ class PaperworkFoldCase(unittest.TestCase):
         self.assertFalse(refused.ok)
         self.assertIn("gained 1 [[fixes]] row", refused.detail)
 
+        # A criss-cross: the branch merged main's fold and main merged the
+        # branch's first commit. Main's rows are not the branch's by hand.
+        git("reset", "-q", "--hard", "main~1")
+        (repo / "first.txt").write_text("branch work")
+        git("add", ".")
+        # The later date makes this the base a plain `git merge-base` picks.
+        with unittest.mock.patch.dict("os.environ", {"GIT_COMMITTER_DATE": "2099-01-01T00:00:00Z"}):
+            git("commit", "-qm", "branch work")
+        first = git("rev-parse", "HEAD")
+        git("merge", "-q", "--no-edit", tip)
+        git("switch", "-q", "main")
+        git("merge", "-q", "--no-edit", first)
+        git("switch", "-q", "pr")
+        self.assertEqual(len(git("merge-base", "--all", "main", "HEAD").split()), 2)
+        crossed = self.PAPERWORK.check_folded_pages("main", ["tests/client-fixes.toml"], "fix: x")
+        self.assertTrue(crossed.ok, crossed.detail)
+
     def test_only_a_raised_workspace_version_in_the_own_diff_is_a_release_cut(self):
         base = self.head()
         cargo = '[workspace.package]\nversion = "{}"\n'

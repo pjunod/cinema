@@ -22,10 +22,17 @@ The base is the merge base of HEAD and `PLURX_VALIDATION_BASE`, else of HEAD
 and `PLURX_VALIDATION_MERGE_TARGET` or `origin/main`. The fast lane names
 main's current tip there, so it is a commit to find the fork from, never the
 baseline itself: a name main added after the branch was cut is not one the
-branch dropped. A history with several merge bases is held to each. Under CI (`CI` or
-`GITHUB_ACTIONS` set), or when a base was named, a base that cannot be
-resolved fails; a local checkout without one skips, saying so. A base
-without the census file (the pull request that adds it) has no baseline.
+branch dropped. A history with several merge bases is held to each.
+
+That alone would miss a merge that restores what main removed: a branch that
+moves a row main deleted merges cleanly with the row back. So the census of
+HEAD merged into the target's tip (`PLURX_VALIDATION_MERGE_TARGET`, else the
+named base, else `origin/main`) may not be looser than the tip's either. A
+merge that conflicts cannot land, and its resolution is judged in turn.
+
+Under CI (`CI` or `GITHUB_ACTIONS` set), or when a base was named, a base
+that cannot be resolved fails; a local checkout without one skips, saying so.
+A base without the census file (the pull request that adds it) has no baseline.
 """
 
 from __future__ import annotations
@@ -127,13 +134,31 @@ class Unresolvable(Exception):
     pass
 
 
-def resolve_bases() -> list[str] | None:
-    """The merge bases; None only on a local checkout that has none."""
+@dataclass
+class Comparison:
+    bases: list[str]
+    tip: str
+    merged: str | None  # the tree of HEAD merged into the tip; None on a conflict
+
+
+def merged_tree(tip: str) -> str | None:
+    command = ["git", "merge-tree", "--write-tree", tip, "HEAD"]
+    merged = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    if merged.returncode == 1:
+        return None
+    merged.check_returncode()
+    return merged.stdout.split("\n", 1)[0].strip()
+
+
+def resolve_comparison() -> Comparison | None:
+    """What HEAD is judged against; None only on a local checkout that has no base."""
     named = os.environ.get("PLURX_VALIDATION_BASE")
     strict = bool(named or os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
     try:
-        target = named or os.environ.get("PLURX_VALIDATION_MERGE_TARGET") or "origin/main"
-        return _git("merge-base", "--all", "HEAD", target).split()
+        target = os.environ.get("PLURX_VALIDATION_MERGE_TARGET")
+        bases = _git("merge-base", "--all", "HEAD", named or target or "origin/main").split()
+        tip = _git("rev-parse", "--verify", f"{target or named or 'origin/main'}^{{commit}}").strip()
+        return Comparison(bases, tip, merged_tree(tip))
     except (subprocess.CalledProcessError, FileNotFoundError) as error:
         if strict:
             raise Unresolvable(f"the census base cannot be resolved: {error}") from error
@@ -153,10 +178,15 @@ def base_census(base: str) -> Census | None:
 def findings() -> list[str] | None:
     """What this checkout's census loosens; None when a local checkout has no base."""
     head = parse((ROOT / CENSUS).read_text(encoding="utf-8"))
-    bases = resolve_bases()
-    if bases is None:
+    against = resolve_comparison()
+    if against is None:
         return None
-    return list(dict.fromkeys(item for base in bases for item in loosened(base_census(base), head)))
+    found = [item for base in against.bases for item in loosened(base_census(base), head)]
+    if not found and against.merged is not None:
+        merged = base_census(against.merged)
+        if merged is not None:
+            found = [f"merged with main's tip: {item}" for item in loosened(base_census(against.tip), merged)]
+    return list(dict.fromkeys(found))
 
 
 SOURCE = """
@@ -253,14 +283,14 @@ class ClusterFacadeRatchetTest(unittest.TestCase):
             for key in saved:
                 os.environ.pop(key, None)
             os.environ["PLURX_VALIDATION_MERGE_TARGET"] = "refs/does/not/exist"
-            self.assertIsNone(resolve_bases(), "a local checkout without a base skips")
+            self.assertIsNone(resolve_comparison(), "a local checkout without a base skips")
             os.environ["CI"] = "true"
             with self.assertRaises(Unresolvable):
-                resolve_bases()
+                resolve_comparison()
             del os.environ["CI"]
             os.environ["PLURX_VALIDATION_BASE"] = "0" * 40
             with self.assertRaises(Unresolvable):
-                resolve_bases()
+                resolve_comparison()
         finally:
             for key, value in saved.items():
                 if value is None:
@@ -341,6 +371,21 @@ class MergeBaseTest(unittest.TestCase):
             "EXEMPT gained cluster.rs",
             "TYPES dropped ServingProof",
         ])
+
+    def test_a_clean_merge_may_not_restore_what_main_removed(self) -> None:
+        # The branch moves a row main deleted. Against the fork nothing is
+        # gained, and Git keeps both edits, so only the merge shows it.
+        row = '    ("heartbeat", "a fleet heartbeat"),\n'
+        filler = "".join(f'    ("word{n}", "unrelated"),\n' for n in range(8))
+        listed = '    ("status", "every HTTP response has one"),\n'
+        self.git("switch", "-q", "main")
+        self.commit(SOURCE.replace(listed, row + filler + listed))
+        self.git("branch", "-f", "pr", "main")
+        tip = self.commit(SOURCE.replace(listed, filler + listed))
+        self.git("switch", "-q", "pr")
+        self.commit(SOURCE.replace(listed, filler + listed + row))
+        with mock.patch.dict(os.environ, {"PLURX_VALIDATION_BASE": tip}):
+            self.assertEqual(findings(), ["merged with main's tip: NOT_CLUSTER gained heartbeat"])
 
     def test_every_merge_base_of_a_criss_cross_history_counts(self) -> None:
         # Each side merges the other's first commit, so both commits are best

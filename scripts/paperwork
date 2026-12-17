@@ -169,14 +169,16 @@ def resolve_base(requested: str | None, merge_target: str) -> str:
     return git("merge-base", "HEAD", merge_target)
 
 
-def fork_point(base: str) -> str:
+def fork_points(base: str) -> list[str]:
     """Where this branch left `base`, which the lane passes as the target's current tip.
 
-    A rule that asks what this change did compares against this, never the
-    tip: what main gained since the fork is not the branch's doing.
+    A rule that asks what this change did compares against these, never the
+    tip: what main gained since the fork is not the branch's doing. There is
+    one, except in a criss-cross history.
     """
-    found = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=ROOT, capture_output=True, text=True)
-    return found.stdout.strip() or base
+    found = subprocess.run(["git", "merge-base", "--all", base, "HEAD"], cwd=ROOT,
+                           capture_output=True, text=True)
+    return found.stdout.split() or [base]
 
 
 def changed_paths(base: str) -> list[str]:
@@ -363,7 +365,7 @@ def _is_release_cut(base: str, paths: list[str]) -> bool:
 
     if "Cargo.toml" not in paths:
         return False
-    before = _semver(_workspace_version(_at(fork_point(base), "Cargo.toml")))
+    before = _semver(_workspace_version(_at(fork_points(base)[0], "Cargo.toml")))
     after = _semver(_workspace_version(_at(None, "Cargo.toml")))
     return before is not None and after is not None and after > before
 
@@ -451,14 +453,15 @@ def check_folded_pages(base: str, paths: list[str], title: str) -> Result:
     if by_fold:
         # Against the merge base, as `paths` is: `main` may have gained
         # fragments since the fold branched, and the merge keeps them.
-        problems.extend(fold.verify(ROOT, fork_point(base), paths))
+        problems.extend(fold.verify(ROOT, fork_points(base)[0], paths))
     if not (by_fold or cutover or _is_release_cut(base, paths)):
-        fork = fork_point(base)
+        forks = fork_points(base)
         for item in fold.FOLDS:
             if item.page in paths:
-                problem = item.guard(_at(fork, item.page), _at(None, item.page))
-                if problem:
-                    problems.append(problem)
+                # An edit by hand shows against every fork; what only one lacks, a merge brought.
+                found = [item.guard(_at(fork, item.page), _at(None, item.page)) for fork in forks]
+                if all(found):
+                    problems.append(found[0])
     return Result(name, not problems, time.monotonic() - start, "\n".join(problems), hint)
 
 
