@@ -2034,14 +2034,7 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
             ApiPath(id.clone()),
         )
     };
-    assert_eq!(
-        status(&f.other)
-            .await
-            .expect_err("private intent")
-            .into_response()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    assert!(matches!(status(&f.other).await, Err(ApiError::NotFound(_))));
     let answer = status(&f.admin).await.expect("owner status").0;
     assert_eq!(answer["state"], "failed");
     assert_eq!(answer["reason"], "job_expired");
