@@ -133,6 +133,20 @@ internal fun DetailTabletopTop(
     }
 }
 
+/**
+ * The whole synopsis, when the one above the hinge was cut short: the list's
+ * last item, after the episodes (or seasons) and the Info or Media section,
+ * so it neither repeats the words in view nor pushes the episodes from under
+ * the actions. Being last, it moves no companion-remote key's list index.
+ */
+@Composable
+internal fun DetailTabletopSynopsis(overview: String, side: Dp) {
+    Column(Modifier.fillMaxWidth().padding(start = side, end = side, top = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("About", style = MaterialTheme.typography.titleMedium)
+        Text(overview, color = OnBg, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.widthIn(max = 760.dp))
+    }
+}
+
 /** A scrim to the page colour behind the words, starting [ScrimLead] above them. */
 private fun Modifier.wordsScrim(ground: androidx.compose.ui.graphics.Color) = drawWithCache {
     val lead = ScrimLead.toPx()
@@ -150,8 +164,8 @@ private fun Modifier.wordsScrim(ground: androidx.compose.ui.graphics.Color) = dr
 /**
  * The list's first item when half folded: the primary action across the
  * width with the others under it, then what the flat header shows besides
- * the artwork and the words above the hinge, in its order. [overview] is the
- * whole synopsis when the one above the hinge was cut short.
+ * the artwork and the words above the hinge, in its order. A synopsis cut
+ * short above the hinge is given whole at the list's end ([DetailTabletopSynopsis]).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -163,7 +177,6 @@ internal fun DetailTabletopBelow(
     annotations: ItemAnnotations?,
     selection: String?,
     onSelection: () -> Unit,
-    overview: String?,
     onOpenItem: (Long) -> Unit,
     actions: @Composable () -> Unit,
     tags: @Composable () -> Unit,
@@ -185,7 +198,6 @@ internal fun DetailTabletopBelow(
                 if (!marquee && item.isPlayableVideo) Text(englishAvailability(file), color = Muted, style = MaterialTheme.typography.bodySmall)
             }
             selection?.let { MarqueeSelectionLine(it, television = false, onClick = onSelection) }
-            overview?.let { Text(it, color = OnBg, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.widthIn(max = 760.dp)) }
             annotations?.ratings?.takeIf { it.isNotEmpty() }?.let { ratings ->
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     ratings.forEach { RatingChip(it) }

@@ -188,14 +188,18 @@ Back on its own scrim at the top. The words sit on a scrim to the page colour
 over the brightest frame in either theme. Without a backdrop the poster is
 drawn whole (fitted, never cropped or stretched) between Back and the words;
 without either, a plain ground. The synopsis gives up lines before the title
-and meta line do; when it is cut short the list below repeats it whole.
+and meta line do; when it is cut short the list below ends with it whole,
+under "About", after the episodes (or seasons) and the Info or Media section,
+so the words never show twice in one view and the episodes stay right under
+the actions. Being the last item it moves no companion-remote key's index.
 
 Below, the flat page's own list, starting 8 dp past the hinge's far edge: its
 first item is the primary action ("Resume S1 E4", the label the page already
 computes) as a 56 dp accent button across the width, the other actions in a
 row under it, then the rest of the header (breadcrumb, quality pills, the
 Marquee selection line, ratings, tags, offload), and after it the same
-sections in the same order as flat. Episode rows there are compact: a 96 dp
+sections in the same order as flat. At 408 x 997 dp and normal text a
+season's first four episode rows are in the first view. Episode rows there are compact: a 96 dp
 still with a thin progress bar on the one under way, the title, and its length
 with "watched" or "29 min left" (`episodeStatusLine`). The upper half holds
 still while the list scrolls. The hinge strip and 8 dp each side of it carry
@@ -229,7 +233,9 @@ clamshell's 408 x 997 dp with the hinge at 498 dp and the Pixel Fold's
 852 x 883 dp with it at 441 dp, in Marquee, the standard layout and Meridian:
 a season with a resume episode, a film, a very long title, no artwork, a
 poster only, 1.3x and 2x text, under an 80 dp navigation bar, and flat. It
-fails when anything written overlaps another or leaves the window, sits in
+fails when the synopsis shows twice in the first view, when a season's first
+episode row is not in it, when the whole synopsis is not after the last
+episode, when anything written overlaps another or leaves the window, sits in
 the hinge strip, when the title is not above the hinge or the primary action
 is not 56 dp across the width directly below it, or when two targets are too
 close for 48 dp each. It also folds and unfolds on the page and checks the
