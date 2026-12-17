@@ -3742,7 +3742,7 @@ final class PlayerController: ObservableObject {
     private func refreshDirectAudio(_ claim: [AudioSinkClaim], item: AVPlayerItem,
                                     model: AppModel, context: PlaybackFileContext,
                                     generation: UInt64, lifecycle: Int) async {
-        let action = viewerActionEpoch, attachment = openGeneration
+        let decisionAttempt = snapshotAttempt()
         let principal = Session.shared.playbackAuthorization.generation
         let selection = PrePlaySelection(audioIndex: selectedAudio,
                                          subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff)
@@ -3750,7 +3750,7 @@ final class PlayerController: ObservableObject {
         func ownsDecision() -> Bool {
             !Task.isCancelled && isCurrentLifecycle(lifecycle) && routeReopen.isCurrent(generation)
                 && player.currentItem === item && sessionId == nil && isDirectPlayback && !isChangingStream
-                && !player.isExternalPlaybackActive && viewerActionEpoch == action && openGeneration == attachment
+                && !player.isExternalPlaybackActive && attemptStillCurrent(decisionAttempt, fence: .directAudioDecision)
                 && Session.shared.playbackAuthorization.generation == principal
                 && Caps.audioSinks(route: AudioRouteFacts.current()) == claim
         }
@@ -3797,7 +3797,7 @@ final class PlayerController: ObservableObject {
                 autoActiveCandidateId = active
                 autoRouteProtocol = policy
                 refused = !Task.isCancelled && !player.isExternalPlaybackActive &&
-                    routeReopen.isCurrent(generation) && action == viewerActionEpoch &&
+                    routeReopen.isCurrent(generation) && attemptStillCurrent(decisionAttempt, fence: .directAudioRefusal) &&
                     Session.shared.playbackAuthorization.generation == principal &&
                     Caps.audioSinks(route: AudioRouteFacts.current()) == claim
                 if !isChangingStream, let next = reopenQueue.takePending() {
@@ -4588,7 +4588,7 @@ final class PlayerController: ObservableObject {
         } else {
             localPromotion = false
         }
-        let routeGeneration = routeReopen.generation, action = viewerActionEpoch
+        let routeGeneration = routeReopen.generation, routeAttempt = snapshotAttempt()
         let priorItem = player.currentItem
         let principal = Session.shared.playbackAuthorization.generation
         var preparedURL: URL?
@@ -4764,7 +4764,7 @@ final class PlayerController: ObservableObject {
                     if hls.vod != true { try await prepareGrowingPlaylist(candidate) }
                     guard !Task.isCancelled, started, !isSuperseded(generation),
                           isCurrentLifecycle(lifecycle), routeReopen.isCurrent(routeGeneration),
-                          viewerActionEpoch == action, recipeRevision.desired == requestedRecipeRevision,
+                          attemptStillCurrent(routeAttempt, fence: .directAudioCreate), recipeRevision.desired == requestedRecipeRevision,
                           principal == Session.shared.playbackAuthorization.generation,
                           player.currentItem === priorItem, !player.isExternalPlaybackActive,
                           isDirectPlayback, sessionId == nil,
