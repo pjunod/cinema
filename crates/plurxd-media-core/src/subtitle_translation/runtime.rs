@@ -2179,14 +2179,17 @@ mod tests {
     #[test]
     fn only_a_supported_language_hint_can_survive_a_detector_timeout() {
         let timeout = || Err::<(), _>(failure("inference_timeout"));
-        assert_eq!(language_probe_result(timeout(), Some("en")).unwrap(), None);
+        assert_eq!(
+            language_probe_result(timeout(), Some("en")).expect("supported language fallback"),
+            None
+        );
         for tag in [None, Some("und"), Some("not-a-tag")] {
             assert!(matches!(language_probe_result(timeout(), tag),
                 Err(StoreError::Task(reason)) if reason == "inference_timeout"));
         }
         assert!(language_probe_result::<()>(Err(failure("inference_failed")), Some("en")).is_err());
         assert_eq!(
-            language_probe_result(Ok("de"), Some("en")).unwrap(),
+            language_probe_result(Ok("de"), Some("en")).expect("detected language"),
             Some("de")
         );
     }

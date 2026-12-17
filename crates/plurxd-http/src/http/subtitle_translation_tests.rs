@@ -1967,11 +1967,14 @@ async fn audio_progress_has_the_duration_of_the_admitted_operation() {
         &f.state,
         f.admin.id,
         TranslationQuery::Operation {
-            operation_id: receipt["operation_id"].as_str().unwrap().to_owned(),
+            operation_id: receipt["operation_id"]
+                .as_str()
+                .expect("operation ID")
+                .to_owned(),
         },
     )
     .await
-    .unwrap();
+    .expect("operation details");
     assert_eq!(rows[0]["duration_ms"], 61_000);
     assert_eq!(rows[0]["accepted_duration_ms"], 0);
 }
@@ -2021,8 +2024,8 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
             .store
             .ai_subtitle_intent(f.admin.id, now, access)
             .await
-            .unwrap()
-            .unwrap();
+            .expect("reserve or link intent")
+            .expect("retained intent");
     }
     let status = |user: &User| {
         routes::status(
@@ -2032,10 +2035,14 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
         )
     };
     assert_eq!(
-        status(&f.other).await.unwrap_err().into_response().status(),
+        status(&f.other)
+            .await
+            .expect_err("private intent")
+            .into_response()
+            .status(),
         StatusCode::NOT_FOUND
     );
-    let answer = status(&f.admin).await.unwrap().0;
+    let answer = status(&f.admin).await.expect("owner status").0;
     assert_eq!(answer["state"], "failed");
     assert_eq!(answer["reason"], "job_expired");
     assert!(answer["track_id"].is_null());
@@ -2046,7 +2053,7 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
         Query(input(json!({}))),
     )
     .await
-    .unwrap()
+    .expect("file description")
     .0;
     assert_eq!(options["operation"], answer);
     let cues = routes::cues(
@@ -2056,7 +2063,7 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
         Query(input(json!({"from_ms":0,"to_ms":30_000}))),
     )
     .await
-    .unwrap()
+    .expect("expired cue projection")
     .0;
     assert_eq!(cues["state"], "failed");
     assert_eq!(cues["cues"], json!([]));
