@@ -3365,21 +3365,18 @@ with a newly issued token. Never copy the removed directory back into service.
 ## Rolling upgrades
 
 Settings → Cluster shows builds, protocols and owner eligibility.
-Placement needs fresh matching protocol, encoder and egress capacity.
+Placement requires matching protocols and enough encoder and egress capacity.
 Builds may differ.
 
-1. Upgrade one node at a time. Check readiness, protocol and eligibility.
-2. Keep an eligible owner per active ingress cohort.
-3. Drain old ingress and sessions before upgrading its last node.
+Upgrade one node at a time. Check readiness, protocol and eligibility.
+Keep one eligible owner per ingress cohort. Drain its old ingress and
+sessions before upgrading the last node.
 
-Strict envelope changes bump `PROTOCOL_VERSION` and need a dated note here.
+Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 
-- 2026-12-16 · protocol 26 checks receiver evidence and revalidates the
-  programme when a split encoded session copies a different source track.
-  Drain these sessions before rolling back to workers that require the
-  selected track and the copied track to match.
+- 2026-12-16 · protocol 26 verifies sibling tracks and receiver limits.
 - 2026-12-16 · protocol 25 adds route limits and encoded VOD companions.
-  Drain companion sessions before rollback.
+  Drain companions before either rollback.
 - 2026-12-10: protocol 24 reads claim `decode_max_channels`.
 - 2026-12-09: 23 adds SessionRequest `speaker_atmos_source`.
 - 2026-12-07: 22 names a delivery's companion audio; 21 adds `route` reopens.
