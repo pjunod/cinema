@@ -96,7 +96,6 @@ internal fun PlayerCompanionPanel(
     onPlayEpisode: (PlaybackTarget) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val colors = VideoChrome
     val season by produceState<CompanionSeason?>(null, itemId) {
         value = catchingUnlessCancelled {
             val current = vm.itemDetail(itemId)
@@ -108,8 +107,42 @@ internal fun PlayerCompanionPanel(
     }
     val scope = rememberCoroutineScope()
     var starting by remember(itemId) { mutableStateOf<Long?>(null) }
+    CompanionPanelBody(
+        content = companionContent(season, heading, context, overview),
+        itemId = itemId,
+        positionMs = positionMs,
+        durationMs = durationMs,
+        starting = starting,
+        onHide = onHide,
+        onEpisode = { episode ->
+            starting = episode.id
+            scope.launch {
+                val target = try {
+                    catchingUnlessCancelled { vm.episodePlayback(episode) }.getOrNull()
+                } finally {
+                    starting = null
+                }
+                target?.let { onPlayEpisode(it.playback) }
+            }
+        },
+        modifier = modifier,
+    )
+}
+
+/** The panel as drawn, from values alone. */
+@Composable
+internal fun CompanionPanelBody(
+    content: CompanionContent,
+    itemId: Long,
+    positionMs: Long,
+    durationMs: Long,
+    starting: Long?,
+    onHide: () -> Unit,
+    onEpisode: (Item) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = VideoChrome
     Column(modifier.background(colors.background)) {
-        val content = companionContent(season, heading, context, overview)
         Row(
             Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -142,18 +175,7 @@ internal fun PlayerCompanionPanel(
                             line = companionEpisodeLine(episode, playing, positionMs, durationMs),
                             playing = playing,
                             starting = starting == episode.id,
-                            onClick = {
-                                if (playing || starting != null) return@CompanionEpisodeRow
-                                starting = episode.id
-                                scope.launch {
-                                    val target = try {
-                                        catchingUnlessCancelled { vm.episodePlayback(episode) }.getOrNull()
-                                    } finally {
-                                        starting = null
-                                    }
-                                    target?.let { onPlayEpisode(it.playback) }
-                                }
-                            },
+                            onClick = { if (!playing && starting == null) onEpisode(episode) },
                         )
                     }
                 }
@@ -162,9 +184,12 @@ internal fun PlayerCompanionPanel(
                 Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(content.heading, color = colors.text, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                content.context?.let { Text(it, color = colors.muted, style = MaterialTheme.typography.bodyMedium) }
-                content.overview?.let { Text(it, color = colors.text, style = MaterialTheme.typography.bodyMedium) }
+                // The transport's heading already names the title and its
+                // date, so they are repeated only when there is no overview.
+                content.overview?.let { Text(it, color = colors.text, style = MaterialTheme.typography.bodyMedium) } ?: run {
+                    Text(content.heading, color = colors.text, style = MaterialTheme.typography.titleMedium)
+                    content.context?.let { Text(it, color = colors.muted, style = MaterialTheme.typography.bodyMedium) }
+                }
             }
         }
     }

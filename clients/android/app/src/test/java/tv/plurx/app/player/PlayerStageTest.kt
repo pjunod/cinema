@@ -140,4 +140,62 @@ class PlayerStageTest {
         val companion = PlayerStage.Companion(479.dp, 426.dp, 426.dp).transportScale(852.dp, 883.dp)
         assertTrue(companion > 1.2f && companion < TransportMaxScale)
     }
+
+    // A large clamshell's inner screen, half folded and upright: about 408 x 997 dp.
+    private val upright = FoldSpanDp(FoldState.HalfOpened, FoldAxis.Horizontal, 498.dp, 498.dp)
+
+    @Test
+    fun anUprightClamshellWritesWhatIsPlayingAboveTheHinge() {
+        val stage = stage(408f, 997f, upright) as PlayerStage.Tabletop
+        assertTrue(stage.headingAboveHinge)
+        assertTrue(stage.hasCompanion)
+        assertEquals(498.dp, stage.hinge)
+        assertEquals(498.dp, stage.dockTop)
+        // The picture keeps its fitted size and the camera's margin above it.
+        assertTrue(stage.pictureBottom >= fittedPictureHeight(408.dp, 997.dp, 16f / 9f) + UprightPictureMargin)
+        assertEquals(498.dp + UprightTransportHeight, stage.companionTop)
+        // Hidden by the viewer: the dock has the whole lower half.
+        val hidden = stage(408f, 997f, upright, shown = false) as PlayerStage.Tabletop
+        assertTrue(hidden.headingAboveHinge)
+        assertFalse(hidden.hasCompanion)
+        // A picture that fills the top half keeps it: the heading goes in the dock.
+        val tall = stage(408f, 997f, upright, aspect = 9f / 16f) as PlayerStage.Tabletop
+        assertFalse(tall.headingAboveHinge)
+        assertEquals(498.dp, tall.pictureBottom)
+        // Opened flat it is a phone in portrait, unchanged.
+        assertEquals(PlayerStage.Overlay, stage(408f, 997f, upright.copy(state = FoldState.Flat)))
+    }
+
+    @Test
+    fun aCoverScreenKeepsThePictureClearOfTheTransport() {
+        val cover = stage(462f, 393f) as PlayerStage.Cover
+        assertEquals(0.dp, cover.pictureTop)
+        assertTrue(cover.pictureHeight + CoverTransportHeight <= 393.dp)
+        assertTrue(cover.pictureHeight >= fittedPictureHeight(462.dp, 393.dp, 16f / 9f) * CoverMinPictureShare)
+        assertFalse(cover.hasCompanion)
+        // Cameras in the edge take their room first; too little left is the overlay.
+        fun withCutout(top: Float, bottom: Float) = playerStage(
+            462.dp, 420.dp, null, 16f / 9f, television = false, pictureInPicture = false, audioOnly = false,
+            companionShown = true, cutoutTop = top.dp, cutoutBottom = bottom.dp,
+        )
+        val shifted = withCutout(24f, 0f) as PlayerStage.Cover
+        assertEquals(24.dp, shifted.pictureTop)
+        assertTrue(shifted.pictureTop + shifted.pictureHeight + CoverTransportHeight <= 420.dp)
+        assertEquals(PlayerStage.Overlay, withCutout(0f, 80f))
+        // A 4:3 picture fills the window, and audio has none to dock under.
+        assertEquals(PlayerStage.Overlay, stage(462f, 393f, aspect = 4f / 3f))
+        assertEquals(PlayerStage.Overlay, stage(462f, 393f, audioOnly = true))
+    }
+
+    @Test
+    fun phonesAndTelevisionsNeverGetTheShortTransport() {
+        assertTrue(shortWindow(462.dp, 393.dp, television = false))
+        listOf(412f to 915f, 360f to 640f, 915f to 412f, 667f to 375f, 852f to 883f, 1280f to 800f).forEach { (width, height) ->
+            assertFalse("$width x $height", shortWindow(width.dp, height.dp, television = false))
+            assertFalse("$width x $height", stage(width, height) is PlayerStage.Cover)
+        }
+        assertFalse(shortWindow(462.dp, 393.dp, television = true))
+        assertEquals(PlayerStage.Overlay, stage(462f, 393f, television = true))
+        assertEquals(PlayerStage.Overlay, stage(462f, 393f, pip = true))
+    }
 }
