@@ -1608,10 +1608,62 @@ async fn assert_companion_seek(
     }
 }
 
+async fn muxed_object(manager: &TranscodeManager, session: &str, name: &str) -> Vec<u8> {
+    let mut ready = manager
+        .vod_segment(session, name)
+        .await
+        .expect("VOD route")
+        .result
+        .expect("materialized")
+        .expect("planned muxed object");
+    ready
+        .file
+        .read_all_bounded(ready.len, Instant::now() + Duration::from_secs(30))
+        .await
+        .expect("muxed file")
+        .to_vec()
+}
+
+fn muxed_audio_clock(init: &[u8], segment: &[u8]) -> Vec<(u64, u32, [u8; 32])> {
+    use plurx_core::fmp4::{FragmentReader, TrackKind, Unit};
+    use sha2::{Digest, Sha256};
+    let mut reader = FragmentReader::new();
+    reader.push(init);
+    let Some(Unit::Init(header)) = reader.next_unit().expect("muxed header") else {
+        panic!("missing muxed init");
+    };
+    let audio = header
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Audio)
+        .expect("audio track");
+    assert_eq!(audio.timescale, 48_000);
+    reader.push(segment);
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("muxed fragment") else {
+        panic!("missing final muxed fragment");
+    };
+    let mut dts = fragment
+        .track(audio.id)
+        .expect("final audio")
+        .base_decode_time;
+    let mut packets = Vec::new();
+    for (sample, data) in fragment.samples_with_bytes(audio.id) {
+        packets.push((
+            dts,
+            sample.duration,
+            Sha256::digest(data.expect("audio sample")).into(),
+        ));
+        dts += u64::from(sample.duration);
+    }
+    assert!(!packets.is_empty());
+    packets
+}
+
 // Progressive and ordinary muxed copy use the same decision route. Also
 // exercise the muxed writer so a wrong track map cannot hide behind that.
 async fn assert_muxed_audio_packets(
     manager: &TranscodeManager,
+    cold: Option<TranscodeManager>,
     request: &SessionRequest,
     file: &plurx_core::domain::MediaFile,
     delivered: &plurx_core::playback::audio::AudioDelivery,
@@ -1659,24 +1711,31 @@ async fn assert_muxed_audio_packets(
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(|line| line.rsplit('/').next().expect("segment name"));
-    let mut output = Vec::new();
-    for name in std::iter::once("init.mp4").chain(segments) {
-        let mut ready = manager
-            .vod_segment(&started.session_id, name)
-            .await
-            .expect("VOD route")
-            .result
-            .expect("materialized")
-            .expect("planned muxed object");
-        output.extend_from_slice(
-            &ready
-                .file
-                .read_all_bounded(ready.len, Instant::now() + Duration::from_secs(30))
-                .await
-                .expect("muxed file"),
-        );
+    let mut output = muxed_object(manager, &started.session_id, "init.mp4").await;
+    let init_len = output.len();
+    let mut last = None;
+    for name in segments {
+        last = Some((name, output.len()));
+        output.extend(muxed_object(manager, &started.session_id, name).await);
     }
     manager.stop_session(&started.session_id, "muxed").await;
+    if let Some(cold) = cold {
+        let (name, offset) = last.expect("at least one muxed segment");
+        assert_ne!(offset, init_len, "seek must skip earlier segments");
+        let linear = muxed_audio_clock(&output[..init_len], &output[offset..]);
+        copy.request_id = Some("muxed-cold".into());
+        copy.start_seconds = 10.125;
+        let resumed = Box::pin(create_local_vod(&cold, &copy, "muxed-cold"))
+            .await
+            .expect("cold copy");
+        assert_eq!(resumed.vod_copy_layout, copy.vod_copy_layout);
+        let init = muxed_object(&cold, &resumed.session_id, "init.mp4").await;
+        let tail = muxed_object(&cold, &resumed.session_id, name).await;
+        cold.stop_session(&resumed.session_id, "muxed-cold").await;
+        let sought = muxed_audio_clock(&init, &tail);
+        assert!(linear == sought, "muxed seek changed the final audio clock or payload: {} vs {} packets, first {:?} vs {:?}, last {:?} vs {:?}",
+            linear.len(), sought.len(), linear.first(), sought.first(), linear.last(), sought.last());
+    }
     tokio::fs::write(path, output)
         .await
         .expect("save muxed media");
@@ -2130,6 +2189,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
             .expect("copy index");
         Box::pin(assert_muxed_audio_packets(
             &manager,
+            (codec == "aac" && rate == 48_000).then(|| new_manager("muxed-cold")),
             &req,
             &file,
             start.audio_delivery.as_ref().expect("published delivery"),
