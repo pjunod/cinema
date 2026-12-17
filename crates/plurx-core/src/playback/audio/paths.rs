@@ -46,7 +46,7 @@ impl SourceProfile {
             Self::Mp3 => "mp3",
         }
     }
-    fn classify(stream: &AudioStream) -> Option<(Self, bool)> {
+    pub(super) fn classify(stream: &AudioStream) -> Option<(Self, bool)> {
         let profile = stream
             .profile
             .as_deref()

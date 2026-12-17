@@ -693,6 +693,9 @@ impl SourceInput {
                 .expect("input bridge");
         (input, file)
     }
+    /// `budget` is the replicated background read budget for every durable
+    /// background owner. The shared-start qualifier alone passes an
+    /// in-memory budget bound to its node-local background turn.
     pub async fn open_background_held(
         source: SourceFence,
         mime: &'static str,

@@ -95,6 +95,9 @@ pub const MAX_CONTROL_REQUEST_BYTES: usize = 96 * 1024;
 pub use plurxd_media::planning::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES;
 pub const MAX_ACTIVATION_REQUEST_BYTES: usize = 128 * 1024;
 pub const REMOTE_START_OWNERSHIP_HEADER: &str = "x-plurx-start-ownership";
+const SOURCE_LOCATE_PATH: &str = "/internal/cluster/sharing/source/locate";
+pub const SOURCE_LOCATE_FILESYSTEM_HEADER: &str = "x-plurx-source-locate";
+pub const SOURCE_LOCATE_FILESYSTEM_V1: &str = "filesystem-v1";
 pub const REMOTE_START_OWNERSHIP_V1: &str = "created-v1";
 pub use plurxd_cluster::cluster::calls::REMOTE_START_HDR10PLUS_HEADER;
 /// Durable marker carried by a prepared successor's persisted start response.
@@ -5321,7 +5324,7 @@ impl MediaSessionCoordinator {
         if body.len() > 1024 * 1024
             || !matches!(
                 path,
-                "/internal/cluster/sharing/source/locate"
+                SOURCE_LOCATE_PATH
                     | "/internal/cluster/sharing/source/prepare"
                     | "/internal/cluster/sharing/source/control"
                     | "/internal/cluster/sharing/source/register"
@@ -5331,6 +5334,23 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
+        let auth = PeerAuthMode::ExactRequestAndMemberResponse;
+        if path == SOURCE_LOCATE_PATH {
+            return self
+                .transport
+                .request_with_static_header(
+                    owner_node_id,
+                    &base,
+                    reqwest::Method::POST,
+                    path,
+                    body,
+                    deadline,
+                    64 * 1024,
+                    auth,
+                    (SOURCE_LOCATE_FILESYSTEM_HEADER, SOURCE_LOCATE_FILESYSTEM_V1),
+                )
+                .await;
+        }
         self.transport
             .request(
                 owner_node_id,
@@ -5340,7 +5360,7 @@ impl MediaSessionCoordinator {
                 body,
                 deadline,
                 64 * 1024,
-                PeerAuthMode::ExactRequestAndMemberResponse,
+                auth,
             )
             .await
     }

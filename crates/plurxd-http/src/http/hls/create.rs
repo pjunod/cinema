@@ -9391,6 +9391,10 @@ fn session_store_error(operation: &'static str, error: plurx_core::error::StoreE
     ApiError::ServiceUnavailable(format!("{operation}: {error}"))
 }
 
+#[path = "source_start_rehearsal_plan.rs"]
+mod source_start_rehearsal_plan;
+pub(crate) use source_start_rehearsal_plan::plan_source_start_rehearsal;
+
 #[cfg(test)]
 mod processed_delivery_projection_tests;
 
@@ -9511,25 +9515,9 @@ impl PreparedSourcePlaybackResponse for PreparedSourcePlayback {
                     )
                 })
                 .flatten(),
-            hdr10plus: self
-                .relays_enhancement
-                .then(|| {
-                    session_hdr10plus_rows(
-                        Some(&self.file),
-                        &info.kind,
-                        info.grade,
-                        Some(info.hdr10plus_carried),
-                        Some(info.hdr10plus_generated),
-                        self.resolved
-                            .request
-                            .candidate_context
-                            .as_ref()
-                            .and_then(|context| context.canonical_caps.as_ref())
-                            .and_then(|caps| caps.display.as_ref())
-                            .and_then(|display| display.hdr10plus),
-                    )
-                })
-                .flatten(),
+            // Shared Start keeps its closed response shape. HDR10+ still
+            // travels in the samples and local playback reports the row.
+            hdr10plus: None,
             effective_processing: None,
             delivered_audio: info.audio_delivery.clone(),
             measured_candidate_outputs: None,
@@ -9606,14 +9594,7 @@ pub(crate) async fn prepare_source_playback<
         sharing_catalogue_details::CatalogueRevisionKey,
         store::sharing_catalogue_details::SourceDetailsRead,
     };
-    let refused = |_stage: &str| {
-        tracing::warn!(target: "plurxd::http::hls", stage = _stage, "Source preparation refused");
-        ApiError::typed(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sharing_playback_authority_unavailable",
-            "Shared playback authority is unavailable",
-        )
-    };
+    let refused = source_preparation_refused;
     if !crate::sharing::enabled(state.store.as_ref()).await?
         || target.server_id.is_nil()
         || target.catalogue_epoch.is_nil()
@@ -9689,11 +9670,84 @@ pub(crate) async fn prepare_source_playback<
         .as_str()
         .parse::<i64>()
         .map_err(|_| refused("file_id"))?;
+    let SourcePlan {
+        file,
+        resolved,
+        decision,
+        processed_upgrade_ask,
+        processed_upgrade_requested,
+        processed_upgrade_offered,
+    } = plan_source_playback(state, &principal, file_id, &caps, body).await?;
+    let SourceDetailsRead::Authorized(current) = read_witness().await? else {
+        return Err(refused("final_witness"));
+    };
+    if !current.matches_source_file(
+        target.server_id,
+        target.catalogue_epoch,
+        &target.library_id,
+        &target.item_id,
+        &target.file_id,
+    ) || key.file_revision(&current)? != target.revision
+        || !crate::sharing::enabled(state.store.as_ref()).await?
+        || super::super::shared_library::authority(state, headers).await? != (hash.clone(), grant)
+    {
+        return Err(refused("final_tuple_revision_switch_grant"));
+    }
+    let source_fingerprint = source_playback_fingerprint(
+        &resolved.intent_fingerprint,
+        resolved.native_subtitles,
+        resolved.native_subtitle,
+    );
+    Ok(PreparedSourcePlayback::new(
+        target,
+        principal,
+        file,
+        resolved,
+        source_fingerprint,
+        caps,
+        processed_upgrade_requested,
+        processed_upgrade_offered,
+        processed_upgrade_ask,
+        decision,
+    ))
+}
+
+fn source_preparation_refused(stage: &str) -> ApiError {
+    tracing::warn!(target: "plurxd::http::hls", stage, "Source preparation refused");
+    ApiError::typed(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "sharing_playback_authority_unavailable",
+        "Shared playback authority is unavailable",
+    )
+}
+
+/// What the shared planning engine resolved for one Source file and client.
+struct SourcePlan {
+    file: MediaFile,
+    resolved: ResolvedPlan,
+    decision: super::super::stream::DecisionResponse,
+    processed_upgrade_ask: crate::transcode::ProcessedUpgradeAsk,
+    processed_upgrade_requested: bool,
+    processed_upgrade_offered: bool,
+}
+
+/// The planning half of [`prepare_source_playback`]: everything it decides
+/// from the catalogue row, the client's capabilities and the request body,
+/// after the grant produced the Source tuple and before the final witness.
+/// The shared-start qualifier plans through this same function, so a step
+/// added to shared planning is a step its dry run takes.
+async fn plan_source_playback(
+    state: &AppState,
+    principal: &plurx_core::playback_principal::PlaybackPrincipal,
+    file_id: i64,
+    caps: &plurx_core::playback::DeviceCaps,
+    body: CreateSession,
+) -> Result<SourcePlan, ApiError> {
     let snapshot = state
         .store
         .playback_planning_snapshot(file_id, &crate::transcode::QUALITY_PLANNING_KEYS)
         .await?
-        .ok_or_else(|| refused("planning_snapshot"))?;
+        .ok_or_else(|| source_preparation_refused("planning_snapshot"))?;
     let file = snapshot.file.clone();
     let q = super::super::stream::Caps {
         caps_v2: Some(caps.clone()),
@@ -9706,7 +9760,7 @@ pub(crate) async fn prepare_source_playback<
     let decision = super::super::stream::decision_for_source_file(state, file.clone(), q).await?;
     let node = super::super::stream::render_caps_from_snapshot(state, &snapshot);
     let review = review_client_plan(
-        &caps,
+        caps,
         body.overrides.as_ref(),
         &file,
         &node,
@@ -9717,7 +9771,7 @@ pub(crate) async fn prepare_source_playback<
     let hdr10_requested = review.hdr10;
     let processed_upgrade = body.processed_upgrade;
     let processed_query =
-        body.selection_catalog_request(&file, &caps, body.reviewed_copy_scope(Some(&review)));
+        body.selection_catalog_request(&file, caps, body.reviewed_copy_scope(Some(&review)));
     let mut resolved = resolve_plan_for_principal(
         FilePlanInputs {
             snapshot: Some(&snapshot),
@@ -9726,7 +9780,7 @@ pub(crate) async fn prepare_source_playback<
             source: Some(&file),
             network_prior: None,
         },
-        &principal,
+        principal,
         Some(review),
         body,
     )
@@ -9737,7 +9791,7 @@ pub(crate) async fn prepare_source_playback<
     let mut processed_upgrade_ask = crate::transcode::ProcessedUpgradeAsk::accepted(
         caps.clone(),
         ordinary_rendition_height(Some(&file), &resolved.request)
-            .ok_or_else(|| refused("processed_height"))?,
+            .ok_or_else(|| source_preparation_refused("processed_height"))?,
         ordinary_delivered_grade(Some(&file), &resolved.request),
         matches!(
             resolved.request.kind,
@@ -9801,9 +9855,9 @@ pub(crate) async fn prepare_source_playback<
     // decides the copy; the census is not part of the file revision.
     let probe_json = snapshot.probe_json.as_deref();
     if probe_json.is_some_and(|probe| probe.len() > 1024 * 1024) {
-        return Err(refused("stored_probe_bound"));
+        return Err(source_preparation_refused("stored_probe_bound"));
     }
-    validate_hevc_copy_transport_from_probe(&file, &caps, &resolved.request, probe_json)?;
+    validate_hevc_copy_transport_from_probe(&file, caps, &resolved.request, probe_json)?;
     if burn_would_discard_this_session_hdr(
         state,
         Some(&file),
@@ -9817,38 +9871,14 @@ pub(crate) async fn prepare_source_playback<
             serde_json::json!({"code":"hdr_subtitle_burn_refused","error":HDR_SUBTITLE_BURN_REFUSAL}),
         ));
     }
-    let SourceDetailsRead::Authorized(current) = read_witness().await? else {
-        return Err(refused("final_witness"));
-    };
-    if !current.matches_source_file(
-        target.server_id,
-        target.catalogue_epoch,
-        &target.library_id,
-        &target.item_id,
-        &target.file_id,
-    ) || key.file_revision(&current)? != target.revision
-        || !crate::sharing::enabled(state.store.as_ref()).await?
-        || super::super::shared_library::authority(state, headers).await? != (hash.clone(), grant)
-    {
-        return Err(refused("final_tuple_revision_switch_grant"));
-    }
-    let source_fingerprint = source_playback_fingerprint(
-        &resolved.intent_fingerprint,
-        resolved.native_subtitles,
-        resolved.native_subtitle,
-    );
-    Ok(PreparedSourcePlayback::new(
-        target,
-        principal,
+    Ok(SourcePlan {
         file,
         resolved,
-        source_fingerprint,
-        caps,
-        processed_upgrade == Some(true),
-        processed_upgrade == Some(false) && destination.is_some(),
-        processed_upgrade_ask,
         decision,
-    ))
+        processed_upgrade_ask,
+        processed_upgrade_requested: processed_upgrade == Some(true),
+        processed_upgrade_offered: processed_upgrade == Some(false) && destination.is_some(),
+    })
 }
 
 fn source_media_origin_ms(
@@ -10622,6 +10652,67 @@ mod source_copy_head_tests {
         assert_eq!(
             SourceWorkerError::from(&refusal),
             SourceWorkerError::SourceDeclarationUnsupported("chroma_format")
+        );
+        // A transfer the muxer did not write as the delivery asked is the
+        // copy recipe's disagreement, not proven to be the file's.
+        let mut pq = good.clone();
+        pq.color = Some((9, 16, 9, false));
+        let refusal = validate_prepared_copy_head(&file(), &caps, (false, false), &pq)
+            .expect_err("an SDR delivery's head claims PQ");
+        assert_eq!(refusal.condition_for_test(), "transfer");
+        assert_eq!(refusal.class_for_test(), CopyHeadRefusalClass::CopyRecipe);
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::CopyRecipeDisagrees("transfer")
+        );
+    }
+    /// The order of the conditions decides the refusal class when a head
+    /// fails two: #2058's order is kept. An unknown profile is the file's
+    /// declaration even when the scan has no width, and a scan with no
+    /// profile asks for a rescan even when the width also disagrees.
+    #[test]
+    fn copy_head_refusal_order_is_pinned() {
+        use crate::transcode::source_actor::SourceWorkerError;
+        let mut unknown_profile = facts();
+        unknown_profile.profile_idc = 122;
+        let mut no_width = file();
+        no_width.width = None;
+        let refusal =
+            validate_prepared_copy_head(&no_width, &caps(), (false, false), &unknown_profile)
+                .expect_err("an unknown profile is refused");
+        assert_eq!(refusal.condition_for_test(), "codec_profile_unknown");
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::SourceDeclarationUnsupported("codec_profile_unknown")
+        );
+        let mut unprofiled = file();
+        unprofiled.video_profile = None;
+        let mut wider = facts();
+        wider.width = 1280;
+        let refusal = validate_prepared_copy_head(&unprofiled, &caps(), (false, false), &wider)
+            .expect_err("a scan with no profile cannot confirm the head");
+        assert_eq!(refusal.condition_for_test(), "profile");
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::RescanRequired
+        );
+    }
+    /// The scan names H.264 and HEVC either way, as the rest of the copy
+    /// path accepts (`copy_video_args`, `copyseg::supports`).
+    #[test]
+    fn copy_head_codec_accepts_the_scans_alias() {
+        let mut avc = file();
+        avc.video_codec = Some("avc".into());
+        assert_eq!(
+            validate_prepared_copy_head(&avc, &caps(), (false, false), &facts()),
+            Ok(())
+        );
+        let mut vp9 = file();
+        vp9.video_codec = Some("vp9".into());
+        assert_eq!(
+            validate_prepared_copy_head(&vp9, &caps(), (false, false), &facts())
+                .map_err(|r| r.condition_for_test()),
+            Err("codec")
         );
     }
     #[test]

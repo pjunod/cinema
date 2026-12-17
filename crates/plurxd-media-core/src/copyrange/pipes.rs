@@ -1,7 +1,7 @@
 //! One owned FFmpeg input, AV stdout, canonical MP4 and source packet clock.
 //! Every pipe task is bounded and joined before the registered writer ack.
-//! The generation's owner is typed: Source playback, a local user's own
-//! playback, an Analysis phase or a managed background job.
+//! A generation belongs to Source or local playback, an Analysis phase,
+//! a managed background job, or a dry run of a shared start.
 use crate::{
     background_jobs::JobFence,
     copy_analysis::LocalPlaybackOwner,
@@ -44,6 +44,11 @@ pub(crate) enum CopyGenerationOwner<'a> {
         viewer: &'a LocalPlaybackOwner,
         memory: &'a Arc<crate::admission::CopyMemoryPermit>,
     },
+    /// The shared-start qualifier's dry run of a start. It holds no Source
+    /// grant, no custody and no admission permit of its own: its caller holds
+    /// the node's background turn for the whole title, and its Input reads
+    /// under that turn's in-memory budget. Nothing it produces is kept.
+    Rehearsal,
     /// The common JobManager owns source custody. The held input must carry
     /// the byte budget of the exact job fence that owns this generation.
     BackgroundJob { fence: &'a JobFence },
@@ -86,6 +91,14 @@ impl CopyGenerationOwner<'_> {
                 // The registration below decides under the same lock.
                 if owners.is_source_assigned() {
                     return Err(LOCAL_OWNER_INVALID.into());
+                }
+                Ok(())
+            }
+            // A foreground Input carries a viewer's custody; a rehearsal
+            // never reads as one.
+            Self::Rehearsal => {
+                if input.foreground_observer().is_some() {
+                    return Err("copy_rehearsal_owner_invalid".into());
                 }
                 Ok(())
             }
@@ -290,6 +303,10 @@ pub(crate) async fn spawn_source_generation(
             Some(Box::new(Arc::clone(memory))),
             crate::process_control::ChildWork::realtime("Local observed copy"),
         ),
+        CopyGenerationOwner::Rehearsal => (
+            None,
+            crate::process_control::ChildWork::background("Start rehearsal copy"),
+        ),
     };
     let spawned = crate::producer_spawn::spawn(
         Path::new(&crate::ffmpeg::ffmpeg_bin()),
@@ -354,7 +371,9 @@ pub(crate) async fn spawn_source_generation(
                 "local observed copy generation registered"
             );
         }
-        CopyGenerationOwner::Analysis { .. } | CopyGenerationOwner::BackgroundJob { .. } => {}
+        CopyGenerationOwner::Analysis { .. }
+        | CopyGenerationOwner::BackgroundJob { .. }
+        | CopyGenerationOwner::Rehearsal => {}
     }
     let (sender, receiver) = tokio::sync::mpsc::channel(PIPE_CHANNEL);
     let tasks = vec![

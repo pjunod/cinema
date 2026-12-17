@@ -401,9 +401,15 @@ async fn settle_index_run(
 /// copy keeps the stored decision and its own HEVC trace then refuses a
 /// configuration change as `hevc_configuration_unsupported` until index work
 /// measures the revision conclusively.
+///
+/// `read` says whose read it is. A shared start passes its own foreground
+/// request ([`CensusRead::Foreground`]), so the read is registered as the
+/// start's: background readers of the same storage yield before the census's
+/// first byte, as they do for the copy's own reads.
 pub(crate) async fn ensure_source_census(
     store: &dyn Store,
     file: &MediaFile,
+    read: CensusRead<'_>,
 ) -> Result<(), StoreError> {
     let probe = store.get_file_probe_json(file.id).await?;
     if !hevc_census::needs_census(file, probe.as_deref()) || transient_at_start(file) {
@@ -428,6 +434,8 @@ pub(crate) async fn ensure_source_census(
             // A viewer on the receiver waits on the copy this decides.
             plurx_core::process::ChildWork::realtime("HEVC Source census"),
             Some(CENSUS_BUDGET),
+            read,
+            None,
         )
         .await
         {
@@ -462,8 +470,73 @@ async fn measure_for_index(file: &MediaFile) -> Result<Option<Run>, String> {
         file,
         plurx_core::process::ChildWork::background("HEVC index census"),
         None,
+        CensusRead::Background,
+        None,
     )
     .await
+}
+
+/// Whose read a Source census is.
+pub(crate) enum CensusRead<'a> {
+    /// Background work under the node's background read budget.
+    Background,
+    /// A start's own read: through its foreground request, on the object its
+    /// playback fence holds.
+    Foreground {
+        request: &'a crate::source_custody::SourceRequest,
+        fence: &'a crate::fragment_index_cluster::SourceFence,
+    },
+}
+
+/// The foreground input's attempt name, as its registration records it.
+pub(crate) const SOURCE_CENSUS_ATTEMPT: &str = "source-hevc-census";
+
+/// What a caller is shown of each sample the census read: where in the film
+/// it was taken and the keyframe copy itself.
+pub(crate) type SampleObserver<'a> = &'a mut (dyn FnMut(f64, &[u8]) + Send);
+
+struct RehearsalRead<'a> {
+    budget: Arc<dyn crate::source_budget::SourceBudget>,
+    observer: SampleObserver<'a>,
+}
+
+/// Rehearse a Source census with the viewer's total time limit. The child
+/// remains background work, and the caller owns the broker's read budget.
+#[cfg(unix)]
+pub(crate) async fn measure_for_rehearsal(
+    file: &MediaFile,
+    budget: Arc<dyn crate::source_budget::SourceBudget>,
+    cancel: tokio_util::sync::CancellationToken,
+    observer: SampleObserver<'_>,
+    collect_diagnostics: bool,
+) -> Result<Option<Census>, String> {
+    if !collect_diagnostics && transient_at_start(file) {
+        return Ok(None);
+    }
+    let lock = {
+        let mut in_flight = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        Arc::clone(in_flight.entry(file.id).or_default())
+    };
+    // Never queue rehearsal work ahead of the viewer that owns this census.
+    let answer = match lock.try_lock() {
+        Ok(_measuring) => plurx_core::process::bounded::cancellable(
+            cancel,
+            measure_held(
+                file,
+                plurx_core::process::ChildWork::background("HEVC Source rehearsal census"),
+                Some(CENSUS_BUDGET),
+                CensusRead::Background,
+                Some(RehearsalRead { budget, observer }),
+            ),
+        )
+        .await
+        .map(|run| run.filter(Run::durable).map(|run| run.census)),
+        Err(_) => Err("source_census_busy".into()),
+    };
+    forget_census_lock(file.id, &lock);
+    answer
 }
 
 /// [`measure_for_index`]'s held-source read, with the children classed for
@@ -472,29 +545,66 @@ async fn measure_held(
     file: &MediaFile,
     work: plurx_core::process::ChildWork,
     run_budget: Option<Duration>,
+    read: CensusRead<'_>,
+    mut rehearsal: Option<RehearsalRead<'_>>,
 ) -> Result<Option<Run>, String> {
     use plurx_core::process::bounded;
-    let object = crate::fragment_index_cluster::inspect_source(file).await?;
-    let source = crate::fragment_index_cluster::open_source_fence(file, Some(&object)).await?;
-    let input = match crate::background_jobs::source_budget() {
-        Some(budget) => {
-            let held = crate::fragment_index_cluster::SourceFence::clone_held(
-                &source.handle,
-                source.object_version(),
-            )?;
-            Some(
-                crate::source_input::SourceInput::open_background_held(
-                    held,
-                    crate::source_input::file_range::file_content_type(&file.path),
-                    budget,
+    if rehearsal.is_some() {
+        bounded::check_cancellation().map_err(|error| error.to_string())?;
+    }
+    let (source, input) = match read {
+        CensusRead::Background => {
+            let object = crate::fragment_index_cluster::inspect_source(file).await?;
+            let source =
+                crate::fragment_index_cluster::open_source_fence(file, Some(&object)).await?;
+            let mime = crate::source_input::file_range::file_content_type(&file.path);
+            // A rehearsal reads under its caller's budget; other background
+            // work under the node's.
+            let input = if let Some(rehearsal) = &rehearsal {
+                let held = crate::fragment_index_cluster::SourceFence::clone_held(
+                    &source.handle,
+                    source.object_version(),
+                )?;
+                Some(
+                    crate::source_input::SourceInput::open_background_held(
+                        held,
+                        mime,
+                        Arc::clone(&rehearsal.budget),
+                    )
+                    .await?,
                 )
-                .await?,
-            )
+            } else if let Some(budget) = crate::background_jobs::source_budget() {
+                let held = crate::fragment_index_cluster::SourceFence::clone_held(
+                    &source.handle,
+                    source.object_version(),
+                )?;
+                Some(
+                    crate::source_input::SourceInput::open_background_held(held, mime, budget)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            (source, input)
         }
-        None => None,
+        CensusRead::Foreground { request, fence } => {
+            // Independent descriptions of the same held object: one the
+            // children are checked against, one the registered input reads.
+            let source = fence.reopen(file).await?;
+            let input = crate::source_input::SourceInput::open_foreground_held(
+                request.clone(),
+                fence.reopen(file).await?,
+                SOURCE_CENSUS_ATTEMPT,
+            )
+            .await?;
+            (source, Some(input))
+        }
     };
     let result = async {
-        if let Some(input) = &input {
+        // Ordinary background index work keeps its read quota. The Source
+        // rehearsal uses the Source census's time and per-sample output
+        // bounds, with a broker for cooperative cancellation.
+        if let Some(input) = input.as_ref().filter(|_| rehearsal.is_none()) {
             input.seal_read_ceiling(128 * 1024 * 1024)?;
         }
         let deadline = run_budget.map(|budget| Instant::now() + budget);
@@ -516,6 +626,9 @@ async fn measure_held(
                 budget,
                 cancel.as_ref(),
                 work,
+                rehearsal
+                    .as_mut()
+                    .map(|rehearsal| &mut *rehearsal.observer as SampleObserver<'_>),
             )
             .await
             {
@@ -592,6 +705,7 @@ async fn sample_for_index(
     budget: Duration,
     cancel: Option<&tokio_util::sync::CancellationToken>,
     work: plurx_core::process::ChildWork,
+    observer: Option<SampleObserver<'_>>,
 ) -> Result<InBandParameterSets, SampleFailure> {
     if input_url.is_none() {
         file.rewind()
@@ -646,6 +760,9 @@ async fn sample_for_index(
         )));
     }
     let output = output.output.map_err(SampleFailure::Revision)?;
+    if let Some(observer) = observer {
+        observer(at_seconds, &output.stdout);
+    }
     hevc_census::observe(&output.stdout).map_err(SampleFailure::Revision)
 }
 
@@ -1438,7 +1555,7 @@ mod tests {
         std::fs::rename(&fixture, &path).expect("readable bytes");
         let probe = probe_json_for_copy(&store, &file).await.expect("probe");
         assert_eq!(verdict(probe), Some(Verdict::Inconclusive));
-        ensure_source_census(&store, &file)
+        ensure_source_census(&store, &file, CensusRead::Background)
             .await
             .expect("Source census");
         let probe = store.get_file_probe_json(file.id).await.expect("probe");
@@ -1495,7 +1612,7 @@ mod tests {
         note_transient_at_start(&file, "a sample overran its bound");
         let probe = probe_json_for_copy(&store, &file).await.expect("probe");
         assert!(hevc_census::stored(&file, probe.as_deref()).is_none());
-        ensure_source_census(&store, &file)
+        ensure_source_census(&store, &file, CensusRead::Background)
             .await
             .expect("Source census");
         let probe = store.get_file_probe_json(file.id).await.expect("probe");

@@ -561,13 +561,15 @@ mod engine {
                     canonical_dts,
                     av_dts,
                     timescale,
+                    av_start,
                 } => {
                     census.verify_seek_landing(first_packet, 0)?;
-                    files.set_origin(census.media_origin_ms(
+                    files.set_origin(census.range_origin_ms(
                         canonical_dts,
                         0,
                         av_dts,
                         timescale,
+                        av_start,
                     )?)?;
                 }
                 CopyMuxEvent::Segment(output) => {
