@@ -3310,12 +3310,19 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/shared_receiver_successor_tests.rs" = 1
 "crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 5
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 5
+# One statfs per owner locate, off the runtime because a hung network
+# mount can block it; awaited by the connection-monitored locate future.
+"crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 9
 "crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 41
+"crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 1
+"crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 2
+"crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
 # Startup owns the superseded direct-source reconciliation loop.
 # Cluster feature visibility (#2198): one shutdown-cancelled 15 s loop refreshes
 # the admission capacity sample off request paths; it holds no lease.
 "crates/plurxd-http/src/http/shared_source_superseded.rs" = 1
+"crates/plurxd-http/src/http/shared_start_qualifier.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd-http/src/http/stream.rs" = 6
@@ -5320,12 +5327,16 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 19
 "crates/plurxd-http/src/http/shared_receiver_retirement.rs" = 7
 "crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 11
-"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 17
+# The optional refusal-stage probe protects the original Start dispatch reserve.
+"crates/plurxd-http/src/http/shared_source_forwarding.rs" = 19
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
-"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 23
+"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 26
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 8
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 7
 "crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 66
+"crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 1
+"crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
+"crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 2
 # The existing reconciler sleeps one second before retrying a failed native startup scan.
 "crates/plurxd-http/src/http/shared_source_superseded.rs" = 2
 "crates/plurxd-http/src/http/sharing.rs" = 1
@@ -5368,6 +5379,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/copyrange/meter.rs" = 4
 "crates/plurxd-media-core/src/copyrange/observed.rs" = 5
 "crates/plurxd-media-core/src/copyrange/production.rs" = 4
+# The same absolute start deadline bounds pipe reads and child exit after EOF.
+"crates/plurxd-media-core/src/copyrange/start_window.rs" = 1
 "crates/plurxd-media-core/src/copyseg.rs" = 9
 # Main 7dfcde82b merge: main's media-pool fence test bounds its wait with one sleep and one timeout.
 # The native CRA preview deadline bounds the media slot wait before the source open.
@@ -5489,7 +5502,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/source_preparation/fixed_tests.rs" = 15
 "crates/plurxd-media-core/src/transcode/source_resource.rs" = 1
 "crates/plurxd-media-core/src/transcode/source_status.rs" = 1
-"crates/plurxd-media-core/src/transcode/source_subtitles.rs" = 3
+"crates/plurxd-media-core/src/transcode/source_subtitles.rs" = 2
 "crates/plurxd-media-core/src/transcode/test_support.rs" = 9
 "crates/plurxd-media-core/src/transcode/tests/attempt_settlement.rs" = 9
 "crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 14
@@ -5574,6 +5587,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 7
 "crates/plurxd-telemetry/src/telemetry/writer_pressure.rs" = 3
 "crates/plurxd/src/lib.rs" = 2
+"crates/plurxd/src/shared_start_cli.rs" = 1
 "crates/plurxd/src/startup_tests.rs" = 1
 "crates/plurxd/src/windows_service.rs" = 3
 # 503 since settle_producer_flow_signal_before joined
@@ -7875,6 +7889,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-http/src/telemetry/tests.rs" = 1
 "crates/plurxd-media-core/src/chapter_markers.rs" = 1
 "crates/plurxd-media-core/src/copy_analysis/gap_fill_tests.rs" = 2
+"crates/plurxd-media-core/src/copyrange/start_window_tests.rs" = 2
 "crates/plurxd-media-core/src/copyseg.rs" = 3
 "crates/plurxd-media-core/src/dv_disk.rs" = 6
 "crates/plurxd-media-core/src/dv_disk/tests.rs" = 1
@@ -8132,10 +8147,13 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 25
 "crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 17
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 16
-"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 13
+"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 14
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 9
 "crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 88
+"crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 2
+"crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
+"crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
 "crates/plurxd-http/src/http/sharing.rs" = 1
 "crates/plurxd-http/src/http/sharing_ingress_close.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 8
@@ -8266,6 +8284,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-telemetry/src/diagnostics_delivery.rs" = 1
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 1
 "crates/plurxd/src/lib.rs" = 5
+"crates/plurxd/src/shared_start_cli.rs" = 1
 "crates/plurxd/src/startup_tests.rs" = 2
 # DV levels pass: the bounded stream copy and its source-lifetime mediation,
 # both awaited inside read_levels.
