@@ -1836,10 +1836,7 @@ async fn the_watch_sync_epoch_rotates_holder_refs_and_activation_waits_for_the_j
             "{backend}"
         );
         assert!(
-            !store
-                .binge_member_confirm_active(41, cy)
-                .await
-                .expect("cy"),
+            !store.binge_member_confirm_active(41, cy).await.expect("cy"),
             "{backend}: no accepted join, no activation"
         );
         assert!(store
