@@ -258,6 +258,15 @@ async fn reads_sections_lists_items_and_details() {
         ["1", "2"]
     );
 
+    let aac = batch[1].media[0].parts[0]
+        .streams
+        .iter()
+        .find(|s| s.stream_type == 2 && s.codec.as_deref() == Some("aac"))
+        .expect("captured AAC stream");
+    assert_eq!(aac.profile.as_deref(), Some("lc"));
+    assert_eq!(aac.audio_channel_layout.as_deref(), Some("stereo"));
+    assert_eq!(aac.sampling_rate, Some(48000));
+
     let seasons = client
         .children(&token(), "3", 0, 50)
         .await

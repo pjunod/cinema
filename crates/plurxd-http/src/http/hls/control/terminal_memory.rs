@@ -222,6 +222,7 @@ fn device_caps(v: &plurx_core::playback::DeviceCaps) -> Option<usize> {
         for sink in sinks {
             n = add(n, sink.codec.capacity())?;
             n = add(n, vec_bytes(&sink.sample_rates_hz)?)?;
+            n = add(n, sink.limits_heap_bytes()?)?;
         }
     }
     for values in [&v.containers, &v.transports, &v.subtitle_overlays] {

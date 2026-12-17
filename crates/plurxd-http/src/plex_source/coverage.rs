@@ -87,9 +87,9 @@ pub(crate) fn media_file(part: &PlayablePart) -> Option<MediaFile> {
             index,
             codec: scanner_audio_codec(&codec),
             channels: part.default_audio_channels,
-            sample_rate: None,
-            channel_layout: None,
-            profile: None,
+            sample_rate: part.default_audio_sample_rate,
+            channel_layout: part.default_audio_layout.clone(),
+            profile: part.default_audio_profile.clone(),
             language: None,
             title: None,
             default: true,
@@ -185,6 +185,9 @@ mod tests {
             sdr: true,
             default_audio: Some((1, "aac".into())),
             default_audio_channels: Some(2),
+            default_audio_layout: None,
+            default_audio_profile: None,
+            default_audio_sample_rate: None,
             bitrate_kbps: Some(5443),
             view_count: 0,
         }
@@ -248,6 +251,40 @@ mod tests {
             covers(&caps(2160), &unknown).is_some(),
             "no ceiling to judge"
         );
+    }
+
+    #[test]
+    fn detailed_audio_routes_match_the_pms_default_track_facts() {
+        let mut detailed = caps(2160);
+        detailed.audio_sink_version = Some(2);
+        detailed.audio_sinks = serde_json::from_value(serde_json::json!([{
+            "codec": "aac",
+            "max_channels": 2,
+            "sample_rates_hz": [48000],
+            "evidence": {"decode": true},
+            "limits": {"version": 1, "paths": [
+                {"path": "decode", "profile": "aac_lc", "layout": "mono", "sample_rate_hz": 48000, "objects": false},
+                {"path": "decode", "profile": "aac_lc", "layout": "stereo", "sample_rate_hz": 48000, "objects": false}
+            ]}
+        }])).expect("detailed AAC sink");
+
+        let mut audio = part();
+        audio.default_audio_profile = Some("lc".into());
+        audio.default_audio_layout = Some("stereo".into());
+        audio.default_audio_sample_rate = Some(48000);
+        assert!(covers(&detailed, &audio).is_some());
+
+        for omit in [
+            |p: &mut PlayablePart| p.default_audio_profile = None,
+            |p: &mut PlayablePart| p.default_audio_layout = None,
+            |p: &mut PlayablePart| p.default_audio_sample_rate = None,
+        ] {
+            let mut unknown = audio.clone();
+            omit(&mut unknown);
+            assert!(covers(&detailed, &unknown).is_none());
+        }
+        audio.default_audio_sample_rate = Some(44100);
+        assert!(covers(&detailed, &audio).is_none());
     }
 
     #[test]

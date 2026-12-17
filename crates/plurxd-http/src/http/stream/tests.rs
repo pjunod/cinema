@@ -392,6 +392,7 @@ fn ambiguous_audio_sink_claims_are_refused_before_they_can_steer_playback() {
     let caps = playback::DeviceCaps {
         audio_sinks: vec![
             playback::AudioSink {
+                limits: None,
                 evidence: None,
                 codec: "eac3".into(),
                 max_channels: 6,
@@ -399,6 +400,7 @@ fn ambiguous_audio_sink_claims_are_refused_before_they_can_steer_playback() {
                 sample_rates_hz: vec![48_000],
             },
             playback::AudioSink {
+                limits: None,
                 evidence: None,
                 codec: "EAC3".into(),
                 max_channels: 2,

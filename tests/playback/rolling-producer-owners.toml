@@ -2983,6 +2983,7 @@ pattern = "spawn_cancellation_independent"
 [module_symbols.occurrences]
 "crates/plurxd-media-core/src/vod/preparation_storage.rs" = 1
 "crates/plurxd-media-core/src/vod/serve/create.rs" = 1
+"crates/plurxd-media-core/src/vod/serve/encoded_split.rs" = 1
 "crates/plurxd-media-core/src/vod/serve/serve.rs" = 1
 "crates/plurxd-media-core/src/vod/session.rs" = 1
 "crates/plurxd-media-core/src/vod/shared.rs" = 1
@@ -3524,7 +3525,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/vodencode.rs" = 3
 "crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 3
 # Main 7dfcde82b merge: main's copy-memory pool and its fixtures (4 -> 18).
-"crates/plurxd-media-core/src/vodencode_tests.rs" = 4
+"crates/plurxd-media-core/src/vodencode_tests.rs" = 5
 "crates/plurxd-media-core/src/vodserve.rs" = 1
 # +1: end_children's spawn_blocking, which closes the spawn fence and reaps the
 # daemon's descendants at stop; awaited before the shutdown receipt is written.
@@ -5550,7 +5551,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/rolling_retained.rs" = 1
 "crates/plurxd-media-core/src/vod/serve/create.rs" = 8
 "crates/plurxd-media-core/src/vod/serve/delivery.rs" = 3
-"crates/plurxd-media-core/src/vod/serve/encoded_split.rs" = 2
+"crates/plurxd-media-core/src/vod/serve/encoded_split.rs" = 3
 "crates/plurxd-media-core/src/vod/serve/end.rs" = 4
 "crates/plurxd-media-core/src/vod/serve/quality.rs" = 3
 # The cold hardware owner polls for background yield within its placement deadline.
@@ -7987,7 +7988,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/vod/tests/finite_software_restart.rs" = 4
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/source_lifetime.rs" = 4
-"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 13
+"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 18
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 25
 # Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
 "crates/plurxd-media-core/src/vodgen.rs" = 10
@@ -8285,7 +8286,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/source_store.rs" = 1
-"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 11
+"crates/plurxd-media-core/src/vodencode_manager_tests.rs" = 16
 "crates/plurxd-media-core/src/vodencode_tests.rs" = 32
 "crates/plurxd-media-core/src/vodgen.rs" = 3
 "crates/plurxd-media/src/decoder_health.rs" = 1

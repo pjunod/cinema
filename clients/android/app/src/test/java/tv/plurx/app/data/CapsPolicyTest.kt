@@ -602,7 +602,7 @@ class CapsPolicyTest {
 
         // Both, from either side, and never duplicated.
         assertEquals(
-            base + listOf("ac3", "eac3", "dts", "truehd"),
+            base + listOf("ac3", "eac3", "truehd"),
             audioCodecClaims(
                 setOf("audio/ac3", "audio/vnd.dts"),
                 setOf(

@@ -388,7 +388,88 @@ impl EncodedVodProjection {
         })
     }
 
+    /// Replace only the projected AAC child. The video, publisher, and
+    /// window ownership are unchanged. No producer key aliases a companion.
+    fn bind_companion(
+        &mut self,
+        child: &super::vod_serve_split::SplitChild,
+    ) -> Result<(), VodError> {
+        let VodCopyLayout::EncodedSplitV1 {
+            producer_id,
+            video_rendition_id,
+            video_init_id,
+            soundtrack,
+        } = &self.layout
+        else {
+            return Err(invalid("companion requires a verified paired producer"));
+        };
+        let r = &child.rendition;
+        let encoding = r
+            .recipe
+            .encoding
+            .as_ref()
+            .filter(|e| e.is_source_copy())
+            .ok_or_else(|| invalid("companion has no source packet proof"))?;
+        if r.recipe.audio_index != Some(soundtrack.source_index) {
+            return Err(invalid("companion is for a different soundtrack"));
+        }
+        let audio = encoding
+            .verified_soundtrack(&child.init, &r.key)
+            .map_err(|e| invalid(e.to_string()))?;
+        audio
+            .media_playlist(&r.plan)
+            .map_err(|e| invalid(e.to_string()))?;
+        let facts = audio.facts();
+        let peak_bps = encoding
+            .continuous_peak_bps(&r.plan)
+            .and_then(|n| self.peak_bps.checked_add(n))
+            .ok_or_else(|| invalid("companion delivery budget unavailable"))?;
+        let layout = VodCopyLayout::EncodedCompanionV1 {
+            producer_id: producer_id.clone(),
+            video_rendition_id: video_rendition_id.clone(),
+            video_init_id: video_init_id.clone(),
+            soundtrack: VodSoundtrackIdentity {
+                source_index: soundtrack.source_index,
+                rendition_id: r.key.clone(),
+                init_id: audio.init_id().to_owned(),
+                source_copy: true,
+                prepared_truehd: None,
+            },
+        };
+        if !layout.valid() {
+            return Err(invalid("invalid companion identity"));
+        }
+        let mut master = self.master.clone();
+        let track = &mut master.audio[0];
+        track.rendition_id = r.key.clone();
+        track.channels = Some(facts.channels);
+        track.joc_complexity = facts.joc_complexity;
+        track.codec = facts.codec.to_owned();
+        master.bandwidth = SplitBandwidth::Combined(SplitBudget {
+            peak_bps,
+            average_bps: None,
+        });
+        master.master_text().map_err(|e| invalid(e.to_string()))?;
+        self.layout = layout;
+        self.master = master;
+        Ok(())
+    }
+
+    fn independent_audio(&self, role: &str, rendition: &str) -> bool {
+        role == "audio"
+            && matches!(&self.layout,VodCopyLayout::EncodedCompanionV1{soundtrack,..} if soundtrack.rendition_id==rendition)
+    }
+
     fn child(&self, role: &str, rendition: &str) -> Option<(&str, &Init)> {
+        if let VodCopyLayout::EncodedCompanionV1 {
+            video_rendition_id,
+            video_init_id,
+            ..
+        } = &self.layout
+        {
+            return (role == "video" && video_rendition_id == rendition)
+                .then_some((video_init_id.as_str(), self.projector.video_init()));
+        }
         let VodCopyLayout::EncodedSplitV1 {
             video_rendition_id,
             video_init_id,
@@ -623,6 +704,39 @@ impl VodServe {
         };
         let projected =
             tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), prove).await;
+        // Do not spend the canonical projection's deadline on a missing
+        // companion. On replay the exact comparison below forbids downgrade.
+        let mut projected = projected;
+        if let Ok(Ok(projection)) = &mut projected {
+            let candidate = {
+                let sessions = self.shared.sessions.lock().await;
+                sessions
+                    .get(&start.session_id)
+                    .filter(|s| Arc::ptr_eq(&s.incarnation, &owner.incarnation))
+                    .and_then(|s| {
+                        s.children.iter().find(|c| {
+                            c.rendition
+                                .recipe
+                                .encoding
+                                .as_ref()
+                                .is_some_and(|e| e.is_source_copy())
+                        })
+                    })
+                    .map(|c| Arc::clone(&c.rendition))
+            };
+            if let Some(child) = candidate {
+                let verify = self.verified_split_child(&start.session_id, &owner, &child, deadline);
+                if let Ok(Ok(Some(verified))) =
+                    tokio::time::timeout_at(deadline.into(), Box::pin(verify)).await
+                {
+                    if !self.source_changed(&child) {
+                        if let Err(error) = projection.bind_companion(&verified) {
+                            tracing::info!(target:"plurxd::vodserve",?error,"encoded companion not published");
+                        }
+                    }
+                }
+            }
+        }
         let (layout, projection) = match projected {
             Ok(Ok(projection)) if requested.pending() || *requested == projection.layout => {
                 (projection.layout.clone(), Some(Arc::new(projection)))
@@ -677,6 +791,14 @@ impl VodServe {
                     && session.owns_response_media(&owner)
             })
             .ok_or("encoded producer ownership changed before split publication")?;
+        // A refused projection must not leave an unpublished child
+        // reachable through the ordinary media lookup. Remove authority
+        // atomically with publication, retire the reader outside the lock.
+        let discarded = if matches!(layout, VodCopyLayout::EncodedCompanionV1 { .. }) {
+            Vec::new()
+        } else {
+            std::mem::take(&mut session.children)
+        };
         session.vod_copy_layout = Some(layout.clone());
         session.encoded_projection = projection;
         if let Some(attachment_owner) = fences
@@ -686,6 +808,16 @@ impl VodServe {
         {
             *attachment_owner.lock().expect("first preparation owner") =
                 Some(session.response_owner());
+        }
+        drop(sessions);
+        if !discarded.is_empty() {
+            let shared = Arc::clone(&self.shared);
+            let _ = spawn_cancellation_independent(async move {
+                for child in discarded {
+                    child.detach(&shared.pool).await;
+                }
+            })
+            .await;
         }
         start.split = layout.split();
         start.vod_copy_layout = Some(layout);
@@ -750,6 +882,9 @@ impl VodServe {
                 owner,
             });
         };
+        if projection.independent_audio(role, rendition_id) {
+            return None;
+        }
         let result = if self.source_changed(&found.rendition) {
             Err(invalid("encoded split source changed"))
         } else {
@@ -781,6 +916,9 @@ impl VodServe {
                 owner,
             });
         };
+        if projection.independent_audio(&request.role, &request.rendition) {
+            return None;
+        }
         let result = async {
             let Some((init_id, init)) = projection.child(&request.role, &request.rendition) else {
                 return Ok(None);

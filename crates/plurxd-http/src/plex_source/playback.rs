@@ -2671,6 +2671,9 @@ mod tests {
             sdr: true,
             default_audio: Some((1, "eac3".into())),
             default_audio_channels: Some(6),
+            default_audio_layout: None,
+            default_audio_profile: None,
+            default_audio_sample_rate: None,
             bitrate_kbps: Some(40_000),
             view_count: 0,
         }

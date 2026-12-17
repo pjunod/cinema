@@ -255,7 +255,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     let mut levels_after = 0;
     // The audio equivalence pass shares that lane, after the levels pass.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut equivalence_after = 0;
+    let mut equivalence_cursor = equivalence_work::Cursor::default();
     #[cfg(target_os = "linux")]
     let mut live_title_after = 0;
     loop {
@@ -560,7 +560,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 }
             }
             if title.is_none() && refit.is_none() && levels.is_none() {
-                match equivalence_work::start(&state, &mut equivalence_after, &boot).await {
+                match equivalence_work::start(&state, &mut equivalence_cursor, &boot).await {
                     Ok(work) => levels = work,
                     Err(error) => tracing::warn!(%error, "audio equivalence demand unavailable"),
                 }

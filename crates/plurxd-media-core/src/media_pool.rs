@@ -62,7 +62,8 @@ pub const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// CandidateCatalogContext. Protocol 9 added resolved audio facts. Exact-version
 /// placement excludes older workers, so rolling upgrades retain an eligible
 /// owner in each cohort and drain old ingress/sessions before the last old node.
-pub const PROTOCOL_VERSION: i64 = 24;
+/// Protocol 25 binds profile-specific audio paths and encoded VOD companion identities.
+pub const PROTOCOL_VERSION: i64 = 25;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
 /// A predicted split copy: one shared video-only rendition, with every

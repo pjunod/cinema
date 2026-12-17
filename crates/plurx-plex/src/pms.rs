@@ -174,6 +174,10 @@ pub struct Stream {
     #[serde(default)]
     pub channels: Option<i64>,
     #[serde(default)]
+    pub audio_channel_layout: Option<String>,
+    #[serde(default)]
+    pub sampling_rate: Option<i64>,
+    #[serde(default)]
     pub bit_depth: Option<i64>,
     #[serde(default)]
     pub width: Option<i64>,

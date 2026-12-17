@@ -8560,6 +8560,7 @@ async fn legacy_manual_to_auto_preparation_binds_a_real_non_upgrading_candidate(
     // initial playback claim supplies audio authority during a quality replan.
     let mut initial_caps = caps.clone();
     initial_caps.audio_sinks = vec![plurx_core::playback::AudioSink {
+        limits: None,
         evidence: None,
         codec: "aac".into(),
         max_channels: 2,

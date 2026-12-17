@@ -400,10 +400,12 @@ pub(crate) struct PlayablePart {
     pub(crate) video_profile: Option<String>,
     pub(crate) sdr: bool,
     pub(crate) default_audio: Option<(i64, String)>,
-    /// The default audio track's channels and the Media's bitrate in kb/s,
-    /// as Plex lists them: what direct-play coverage judges the audio route
-    /// and a client's bitrate ceiling by (T6 slice C, `coverage`).
+    /// Facts reported by Plex for the selected default audio track.
     pub(crate) default_audio_channels: Option<i64>,
+    pub(crate) default_audio_layout: Option<String>,
+    pub(crate) default_audio_profile: Option<String>,
+    pub(crate) default_audio_sample_rate: Option<i64>,
+    /// Media bitrate in kb/s, as reported by Plex.
     pub(crate) bitrate_kbps: Option<i64>,
     /// How often the reading account (the import's) finished the item,
     /// absent = 0: an Importer playback's baseline (T6 consult A).
@@ -1197,6 +1199,11 @@ impl<'a> PlexReader<'a> {
             sdr: plays_as_sdr(video),
             default_audio,
             default_audio_channels: default_track.and_then(|s| s.channels).filter(|c| *c > 0),
+            default_audio_layout: default_track.and_then(|s| s.audio_channel_layout.clone()),
+            default_audio_profile: default_track.and_then(|s| s.profile.clone()),
+            default_audio_sample_rate: default_track
+                .and_then(|s| s.sampling_rate)
+                .filter(|r| *r > 0),
             bitrate_kbps: media.bitrate.filter(|b| *b > 0),
             view_count: super::scrobble::view_count(m),
         })
