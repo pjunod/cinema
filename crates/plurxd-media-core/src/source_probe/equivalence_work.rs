@@ -17,9 +17,10 @@ use plurx_core::scan::audio_equivalence::{
     self as equivalence, AudioEquivalenceRecord, PairVerdict, TrackIdentity, WindowMeasure,
 };
 use plurx_core::store::background_jobs::{
-    BackgroundJob, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload, JobRequest,
-    JobSettlement, JobState, REQUEST_RETENTION_MS,
+    BackgroundJob, CandidateCursor, CandidateQuery, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind,
+    JobPayload, JobRequest, JobSettlement, JobState, REQUEST_RETENTION_MS,
 };
+use plurx_core::store::Store;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
@@ -45,11 +46,97 @@ fn retry_delay(failed_attempts: i64) -> Duration {
         .min(RETRY_MAX)
 }
 
-/// Starts at most one measurement when the levels pass found nothing to
-/// run. `after` walks the sources still lacking a current record.
+/// Keep walking the catalogue even if the first queued source repeatedly
+/// fails admission. Conversely, a denied claim must not wait for the whole
+/// catalogue to wrap before it gets another chance.
+#[derive(Clone, Default)]
+pub(super) struct Cursor {
+    after_file: i64,
+    after_job: Option<CandidateCursor>,
+    retry_first: bool,
+}
+
+impl Cursor {
+    async fn select(
+        &mut self,
+        store: &dyn Store,
+        node_id: &str,
+    ) -> Result<Option<(MediaFile, Option<BackgroundJob>)>, StoreError> {
+        if self.retry_first {
+            self.retry_first = false;
+            match self.retry(store, node_id).await {
+                Ok(Some((file, job))) => return Ok(Some((file, Some(job)))),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "audio equivalence retry unavailable");
+                }
+            }
+        }
+        self.retry_first = true;
+        let page = store
+            .files_missing_audio_equivalence(self.after_file, PAGE)
+            .await?;
+        let file = page.into_iter().next();
+        self.after_file = file.as_ref().map_or(0, |file| file.id);
+        Ok(file.map(|file| (file, None)))
+    }
+
+    async fn retry(
+        &mut self,
+        store: &dyn Store,
+        node_id: &str,
+    ) -> Result<Option<(MediaFile, BackgroundJob)>, StoreError> {
+        let now_ms = super::now_ms();
+        // A wall-clock rollback invalidates the queue's ordering snapshot.
+        let after = self
+            .after_job
+            .take()
+            .filter(|cursor| cursor.selected_at_ms <= now_ms);
+        let page = store
+            .job_candidates(CandidateQuery {
+                node_id: node_id.to_owned(),
+                kinds: vec![JobKind::AudioEquivalenceScan],
+                after,
+                now_ms,
+                limit: 1,
+                admissible_only: true,
+            })
+            .await?;
+        // Rotate past even a stale generation, unsupported payload or
+        // inaccessible source. The last page resets us to the front.
+        self.after_job = page.next;
+        let Some(job) = page.jobs.into_iter().next() else {
+            return Ok(None);
+        };
+        let Ok(JobPayload::AudioEquivalenceScan {
+            file_id,
+            source_size,
+            source_mtime,
+        }) = job.supported_payload()
+        else {
+            return Ok(None);
+        };
+        if job.dedupe_key != equivalence::job_key(file_id, source_size, source_mtime) {
+            return Ok(None);
+        }
+        // supported_payload validated file_id > 0.
+        // A reprobe, publication or deletion can leave the durable job
+        // behind. The next missing file may be a different title entirely.
+        let page = store
+            .files_missing_audio_equivalence(file_id - 1, PAGE)
+            .await?;
+        Ok(page
+            .into_iter()
+            .next()
+            .filter(|file| (file.id, file.size, file.mtime) == (file_id, source_size, source_mtime))
+            .map(|file| (file, job)))
+    }
+}
+
+/// Starts at most one measurement when the levels pass found nothing to run.
 pub(super) async fn start(
     state: &ProbeDeps,
-    after: &mut i64,
+    cursor: &mut Cursor,
     boot: &str,
 ) -> Result<Option<LevelsTask>, StoreError> {
     if !state
@@ -60,12 +147,10 @@ pub(super) async fn start(
     {
         return Ok(None);
     }
-    let page = state
-        .store
-        .files_missing_audio_equivalence(*after, PAGE)
-        .await?;
-    let Some(file) = page.into_iter().next() else {
-        *after = 0;
+    // Physical contention keeps both positions for the next pass.
+    let mut next = cursor.clone();
+    let Some((file, retry)) = next.select(state.store.as_ref(), &state.node_id).await? else {
+        *cursor = next;
         return Ok(None);
     };
     let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
@@ -76,14 +161,18 @@ pub(super) async fn start(
     let Some(admission) = state.transcode.admit_dv_title(false).await else {
         return Ok(None);
     };
-    *after = file.id;
+    *cursor = next;
     let Ok(source) = open_source_playback_fence(&file, None).await else {
         return Ok(None);
     };
     let Some(ffmpeg) = crate::ffmpeg::encoder_executable_path() else {
         return Ok(None);
     };
-    let Some(job) = candidate(state.store.as_ref(), &file).await? else {
+    let job = match retry {
+        Some(job) => Some(job),
+        None => candidate(state.store.as_ref(), &file).await?,
+    };
+    let Some(job) = job else {
         return Ok(None);
     };
     let now = super::now_ms();
@@ -152,38 +241,14 @@ pub(super) async fn start(
 }
 
 async fn candidate(
-    store: &dyn plurx_core::store::Store,
+    store: &dyn Store,
     file: &MediaFile,
 ) -> Result<Option<BackgroundJob>, StoreError> {
     let key = equivalence::job_key(file.id, file.size, file.mtime);
     if let Some(existing) = store.active_audio_equivalence_job(&key).await? {
         return Ok(Some(existing));
     }
-    let now = super::now_ms();
-    let outcome = store
-        .enqueue_job(EnqueueJob {
-            id: uuid::Uuid::new_v4().to_string(),
-            payload: JobPayload::AudioEquivalenceScan {
-                file_id: file.id,
-                source_size: file.size,
-                source_mtime: file.mtime,
-            },
-            dedupe_key: key.clone(),
-            priority: 0,
-            not_before_ms: now,
-            now_ms: now,
-            request: JobRequest {
-                scope: "audio-equivalence".into(),
-                request_id: uuid::Uuid::new_v4().to_string(),
-                request_digest: hex::encode(Sha256::digest(key.as_bytes())),
-                consumer_kind: "audio_equivalence_scan".into(),
-                consumer_ref: file.id.to_string(),
-                target_node_id: None,
-                deadline_ms: Some(now.saturating_add(REQUEST_RETENTION_MS)),
-                retain_identity: false,
-            },
-        })
-        .await?;
+    let outcome = store.enqueue_job(request(file, key)).await?;
     match outcome {
         EnqueueOutcome::Accepted { job_id, .. }
         | EnqueueOutcome::Existing {
@@ -192,6 +257,32 @@ async fn candidate(
             ..
         } => store.background_job(&job_id).await,
         _ => Ok(None),
+    }
+}
+
+fn request(file: &MediaFile, key: String) -> EnqueueJob {
+    let now = super::now_ms();
+    EnqueueJob {
+        id: uuid::Uuid::new_v4().to_string(),
+        payload: JobPayload::AudioEquivalenceScan {
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+        },
+        dedupe_key: key.clone(),
+        priority: 0,
+        not_before_ms: now,
+        now_ms: now,
+        request: JobRequest {
+            scope: "audio-equivalence".into(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            request_digest: hex::encode(Sha256::digest(key.as_bytes())),
+            consumer_kind: "audio_equivalence_scan".into(),
+            consumer_ref: file.id.to_string(),
+            target_node_id: None,
+            deadline_ms: Some(now.saturating_add(REQUEST_RETENTION_MS)),
+            retain_identity: false,
+        },
     }
 }
 
@@ -527,6 +618,179 @@ fn deinterleave(bytes: &[u8], channels: usize) -> Vec<Vec<f32>> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    use plurx_core::domain::{
+        AudioStream, ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult,
+    };
+    use plurx_core::store::SqliteStore;
+
+    async fn catalogue() -> (Arc<dyn Store>, Vec<MediaFile>) {
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let library = store
+            .create_library(&NewLibrary {
+                name: "films".into(),
+                kind: LibraryKind::Movies,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "film".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let probe = ProbeResult {
+            audio_streams: vec![
+                AudioStream {
+                    codec: "truehd".into(),
+                    profile: Some("Dolby TrueHD + Dolby Atmos".into()),
+                    ..Default::default()
+                },
+                AudioStream {
+                    index: 1,
+                    codec: "ac3".into(),
+                    ..Default::default()
+                },
+            ],
+            raw_json: Some(r#"{"streams":[]}"#.into()),
+            ..Default::default()
+        };
+        for n in 0..4 {
+            store
+                .upsert_file(item, &format!("/film-{n}.mkv"), 100, 1, &probe)
+                .await
+                .expect("file");
+        }
+        let files = store
+            .files_missing_audio_equivalence(0, 4)
+            .await
+            .expect("files");
+        assert_eq!(files.len(), 4);
+        (store, files)
+    }
+
+    #[tokio::test]
+    async fn denied_equivalence_jobs_rotate_without_starving_discovery() -> Result<(), StoreError> {
+        let (store, files) = catalogue().await;
+        let store = store.as_ref();
+        let mut cursor = Cursor::default();
+        let (first, retry) = cursor.select(store, "node").await?.expect("candidate");
+        assert!(retry.is_none());
+        // As after a refused claim, the file cursor has advanced, but the
+        // original job stays queued with no attempt.
+        let queued = candidate(store, &first).await?.expect("candidate");
+        let (file, retry) = cursor.select(store, "node").await?.expect("candidate");
+        assert_eq!(file.id, first.id);
+        let retry = retry.expect("retry");
+        assert_eq!((&retry.id, retry.revision), (&queued.id, queued.revision));
+
+        let (second, retry) = cursor.select(store, "node").await?.expect("candidate");
+        assert!(retry.is_none());
+        assert_eq!(second.id, files[1].id);
+        let other = candidate(store, &second).await?.expect("candidate");
+        // Leave both unclaimed. Equal creation timestamps can order them
+        // either way, but neither may monopolize the retry turns.
+        let mut ids = Vec::new();
+        for fresh in &files[2..] {
+            let (_, retry) = cursor.select(store, "node").await?.expect("candidate");
+            ids.push(retry.expect("retry").id);
+            let (file, retry) = cursor.select(store, "node").await?.expect("candidate");
+            assert!(retry.is_none());
+            assert_eq!(file.id, fresh.id);
+        }
+        assert!(ids.contains(&queued.id) && ids.contains(&other.id));
+        let (_, retry) = cursor.select(store, "node").await?.expect("candidate");
+        assert_eq!(retry.expect("retry").id, ids[0], "wrap after the last page");
+        cursor.after_job.as_mut().expect("more").selected_at_ms = i64::MAX;
+        let (_, retry) = cursor.retry(store, "node").await?.expect("restart");
+        assert_eq!(retry.id, ids[0], "restart on clock rollback");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn equivalence_retries_require_due_current_missing_sources() -> Result<(), StoreError> {
+        let (store, files) = catalogue().await;
+        let store = store.as_ref();
+        let first = &files[0];
+        let old_key = format!("audio-equivalence-v1:{}:100:1:algorithm1", first.id);
+        let old = request(first, old_key.clone());
+        let old_id = old.id.clone();
+        assert!(matches!(
+            store.enqueue_job(old).await?,
+            EnqueueOutcome::Accepted { .. }
+        ));
+        let mut cursor = Cursor::default();
+        assert!(cursor.retry(store, "node").await?.is_none());
+        assert_eq!(
+            store
+                .active_audio_equivalence_job(&old_key)
+                .await?
+                .expect("candidate")
+                .id,
+            old_id
+        );
+
+        let mut delayed = request(
+            first,
+            equivalence::job_key(first.id, first.size, first.mtime),
+        );
+        delayed.not_before_ms += 60_000;
+        assert!(matches!(
+            store.enqueue_job(delayed).await?,
+            EnqueueOutcome::Accepted { .. }
+        ));
+        // Enqueue while the source is current, then replace it in place.
+        // The new generation still needs a scan, but cannot use this job.
+        let stale = &files[1];
+        candidate(store, stale).await?.expect("current source job");
+        store
+            .upsert_file(
+                stale.item_id,
+                stale.path.to_str().expect("path"),
+                stale.size,
+                stale.mtime + 1,
+                &ProbeResult {
+                    audio_streams: stale.audio_streams.clone(),
+                    raw_json: Some(r#"{"streams":[]}"#.into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let removed = &files[2];
+        candidate(store, removed).await?.expect("candidate");
+        // The next missing id is still eligible. It must never inherit
+        // the previous source's job when that source no longer qualifies.
+        store
+            .upsert_file(
+                removed.item_id,
+                removed.path.to_str().expect("path"),
+                removed.size,
+                removed.mtime,
+                &ProbeResult {
+                    raw_json: Some(r#"{"streams":[]}"#.into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let live = candidate(store, &files[3]).await?.expect("candidate");
+        let mut retries = Vec::new();
+        for _ in 0..4 {
+            if let Some((file, job)) = cursor.retry(store, "node").await? {
+                retries.push((file.id, job.id));
+            }
+        }
+        assert!(cursor.after_job.is_none());
+        assert_eq!(retries, [(files[3].id, live.id)]);
+        Ok(())
+    }
 
     fn ffmpeg() -> Option<String> {
         let ffmpeg = crate::ffmpeg::ffmpeg_bin();
