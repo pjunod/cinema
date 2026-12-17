@@ -10,7 +10,7 @@ where docs/clients/LINUX-PLAYER-PLAN.md section 3.2 says otherwise:
 * ``display`` carries no ``max_nits``: on the preserved route the player maps
   locally at the compositor's target, so the server never display-targets
   this client, and a guessed peak would be an over-claim.
-* Audio decoders describe mpv. Scoped Cinema also snapshots the active
+* Audio decoders describe mpv. Every renderer snapshots the active
   PipeWire output route when it requests a playback session, and replaces
   the session when a new route changes this document (playback.py
   ``route_reopen_action``).
@@ -37,7 +37,8 @@ MUXED_AUDIO_ENTRIES = {"truehd": "mlpa", "dts": "mp4a.A9"}
 # mpv ad_spdif sends these 48 kHz sources over 192 kHz IEC carriers.
 # PipeWire advertises the carrier rate, while the server needs the source rate.
 IEC_RATE_FOR_48K = {"eac3": 192000, "truehd": 192000, "dts-hd": 192000}
-MUXED_AUDIO_CARRIERS = (("truehd", "truehd"), ("dts", "dts"), ("dts-hd-ma", "dts-hd"))
+# PipeWire's generic DTS-HD carrier does not establish the MA profile.
+MUXED_AUDIO_CARRIERS = ("truehd", "dts")
 # caps.rs `DeviceCaps::AUDIO_SINK_EVIDENCE_VERSION`.
 AUDIO_SINK_VERSION = 2
 CONTAINERS = ["mkv", "mp4", "webm", "mov", "m4v", "ts", "m4a", "m4b", "mp3", "aac",
@@ -60,21 +61,19 @@ def control_capabilities(native_dovi=False):
 def device_caps(build, native_dovi=False, split_truehd=False, route=None):
     # Report only encoded formats advertised at the session's start.
     carrier_rates = route.encoded_rates if route else ()
-    required_rates = IEC_RATE_FOR_48K if split_truehd else {}
     encoded_48k = {codec for codec, rate in carrier_rates
-                   if rate == required_rates.get(codec, 48000)}
-    pcm_channels = 8
+                   if rate == IEC_RATE_FOR_48K.get(codec, 48000)}
+    pcm_channels = min(16, route.pcm_channels or 2) if route else 2
     transports = ["progressive", "hls", "hls-split-av-v1"]
     muxed_audio = {}
     if split_truehd:
-        pcm_channels = min(16, route.pcm_channels or 2) if route else 2
         muxed_audio = {
             "hls_audio_sample_entries": list(MUXED_AUDIO_ENTRIES.values()),
             "hls_audio_sinks": [
                 {"codec": source, "max_channels": min(8, route.pcm_channels),
                  "passthrough": True, "sample_rates_hz": [48000]}
-                for source, carrier in MUXED_AUDIO_CARRIERS
-                if route and route.pcm_channels and carrier in encoded_48k
+                for source in MUXED_AUDIO_CARRIERS
+                if route and route.pcm_channels and source in encoded_48k
             ],
         }
     return {
