@@ -1960,6 +1960,110 @@ async fn ai_download_match_replays_the_exact_receipt_and_stable_track() {
 }
 
 #[tokio::test]
+async fn audio_progress_has_the_duration_of_the_admitted_operation() {
+    let f = fixture().await;
+    let (_, receipt) = seed_operation(&f, "de").await;
+    let rows = read_rows(
+        &f.state,
+        f.admin.id,
+        TranslationQuery::Operation {
+            operation_id: receipt["operation_id"]
+                .as_str()
+                .expect("operation ID")
+                .to_owned(),
+        },
+    )
+    .await
+    .expect("operation details");
+    assert_eq!(rows[0]["duration_ms"], 61_000);
+    assert_eq!(rows[0]["accepted_duration_ms"], 0);
+}
+
+#[tokio::test]
+async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
+    use crate::http::ai_subtitles::routes;
+    use plurx_core::store::{
+        ai_subtitles::{Intent, IntentAccess, IntentRoute},
+        subtitle_translation::SourceRevision,
+    };
+    let f = fixture().await;
+    let uuid = || uuid::Uuid::new_v4().to_string();
+    let now = crate::clock::clock_ms();
+    let id = uuid();
+    let request_id = uuid();
+    let reserve = IntentAccess::Reserve {
+        request_id: request_id.clone(),
+        intent: Intent {
+            id: id.clone(),
+            digest: f.sha256.clone(),
+            source: SourceRevision {
+                file_id: f.file.id,
+                source_size: f.file.size,
+                source_mtime: f.file.mtime,
+            },
+            route: IntentRoute::Text,
+            track_index: 0,
+            language: Some("de".into()),
+            speech_profile_id: None,
+            playback_id: None,
+            position_ms: 0,
+            issued_at_ms: now,
+            producer_id: None,
+            stored_track_id: None,
+            text_input_sha256: Some(f.sha256.clone()),
+        },
+    };
+    // The receipt outlives the queue's terminal-job retention window.
+    let link = IntentAccess::Link {
+        request_id,
+        id: id.clone(),
+        producer_id: uuid(),
+    };
+    for access in [reserve, link] {
+        f.state
+            .store
+            .ai_subtitle_intent(f.admin.id, now, access)
+            .await
+            .expect("reserve or link intent")
+            .expect("retained intent");
+    }
+    let status = |user: &User| {
+        routes::status(
+            AuthUser(user.clone()),
+            State(f.state.clone()),
+            ApiPath(id.clone()),
+        )
+    };
+    assert!(matches!(status(&f.other).await, Err(ApiError::NotFound(_))));
+    let answer = status(&f.admin).await.expect("owner status").0;
+    assert_eq!(answer["state"], "failed");
+    assert_eq!(answer["reason"], "job_expired");
+    assert!(answer["track_id"].is_null());
+    let options = routes::describe(
+        AuthUser(f.admin.clone()),
+        State(f.state.clone()),
+        ApiPath(f.file.id),
+        Query(input(json!({}))),
+    )
+    .await
+    .expect("file description")
+    .0;
+    assert_eq!(options["operation"], answer);
+    let cues = routes::cues(
+        AuthUser(f.admin.clone()),
+        State(f.state.clone()),
+        ApiPath(id),
+        Query(input(json!({"from_ms":0,"to_ms":30_000}))),
+    )
+    .await
+    .expect("expired cue projection")
+    .0;
+    assert_eq!(cues["state"], "failed");
+    assert_eq!(cues["cues"], json!([]));
+    assert_eq!(cues["ready_to_ms"], 0);
+}
+
+#[tokio::test]
 async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quota_joins() {
     use crate::{http::ai_subtitles::routes, subtitle_text_translation::TEST_WORKER_OBSERVATIONS};
     use plurx_core::{domain::DownloadedSubtitle, store::ai_subtitles::IntentAccess};

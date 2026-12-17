@@ -475,12 +475,21 @@ async fn enqueue(
     Ok(json!({"version":1,"job_id":id,"state":job.state}))
 }
 pub async fn job(state: &TextWorker<'_>, id: &str) -> Result<Value, ApiError> {
-    let job = state
-        .local
-        .store
-        .background_job(id)
+    job_with_payload(state, id)
         .await?
-        .ok_or(ApiError::NotFound("text translation job"))?;
+        .map(|(row, _)| row)
+        .ok_or(ApiError::NotFound("text translation job"))
+}
+
+/// Distinguish a retired queue row from an invalid producer. Keep the payload
+/// with its projection so a cue read never needs a second queue lookup.
+pub async fn job_with_payload(
+    state: &TextWorker<'_>,
+    id: &str,
+) -> Result<Option<(Value, JobPayload)>, ApiError> {
+    let Some(job) = state.local.store.background_job(id).await? else {
+        return Ok(None);
+    };
     // Same local authenticated catalogue scope as ordinary /files/{id}/subs reads.
     // No remote source references or library credentials enter this route.
     let payload = job.supported_payload()?;
@@ -492,7 +501,8 @@ pub async fn job(state: &TextWorker<'_>, id: &str) -> Result<Value, ApiError> {
     ) {
         return Err(ApiError::NotFound("text translation job"));
     }
-    projection(state, &job, &payload).await
+    let row = projection(state, &job, &payload).await?;
+    Ok(Some((row, payload)))
 }
 async fn projection(
     state: &TextWorker<'_>,
