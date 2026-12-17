@@ -855,12 +855,16 @@ pub fn resolve_program_audio(
     route: AudioRoute,
     audio_offset_ms: i64,
 ) -> AudioDelivery {
+    let delivery = resolve_audio(source, profile, route, audio_offset_ms);
+    let Some(source) = source else {
+        return delivery;
+    };
     if matches!(route, AudioRoute::SplitAudio | AudioRoute::EncodedVod) {
-        return resolve_audio(source, profile, route, audio_offset_ms);
+        return delivery;
     }
     rank_program_audio(
-        streams,
-        equivalence,
+        delivery,
+        same_program_companions(streams, equivalence, source),
         source,
         profile,
         route,
@@ -877,10 +881,19 @@ pub fn encoded_copy_index(
     offset_ms: i64,
 ) -> Option<i64> {
     let stream = file.audio_streams.iter().find(|s| s.index == selected)?;
+    // A decoder may accept more clocks than the indexed writer. An
+    // unwritable first choice must not hide a proven, writable sibling.
+    let companions = same_program_companions(&file.audio_streams, &file.audio_equivalence, stream)
+        .filter(|candidate| encoded_copy_format(candidate));
+    let selected_route = if encoded_copy_format(stream) {
+        AudioRoute::SplitAudio
+    } else {
+        AudioRoute::EncodedVod
+    };
     let delivery = rank_program_audio(
-        &file.audio_streams,
-        &file.audio_equivalence,
-        Some(stream),
+        resolve_audio(Some(stream), profile, selected_route, offset_ms),
+        companions,
+        stream,
         profile,
         AudioRoute::SplitAudio,
         offset_ms,
@@ -889,28 +902,28 @@ pub fn encoded_copy_index(
         .then_some(delivery.source_index.unwrap_or(selected))
 }
 
-fn rank_program_audio(
-    streams: &[AudioStream],
-    equivalence: &[AudioEquivalence],
-    source: Option<&AudioStream>,
+fn encoded_copy_format(stream: &AudioStream) -> bool {
+    let Some(channels) = stream.channels.and_then(|n| u16::try_from(n).ok()) else {
+        return false;
+    };
+    let Some(rate) = stream.sample_rate.and_then(|n| u32::try_from(n).ok()) else {
+        return false;
+    };
+    crate::transcode::VodSourceAudio::supports_format(&stream.codec, channels, rate)
+}
+
+fn rank_program_audio<'a>(
+    delivery: AudioDelivery,
+    companions: impl Iterator<Item = &'a AudioStream>,
+    source: &AudioStream,
     profile: &DeviceProfile,
     route: AudioRoute,
     audio_offset_ms: i64,
 ) -> AudioDelivery {
-    let delivery = resolve_audio(source, profile, route, audio_offset_ms);
-    let Some(source) = source else {
-        return delivery;
-    };
     if !profile.audio_sink_version_claimed() || !delivery.transcodes() || audio_offset_ms != 0 {
         return delivery;
     }
-    rank_companions(
-        same_program_companions(streams, equivalence, source),
-        source,
-        profile,
-        route,
-        delivery,
-    )
+    rank_companions(companions, source, profile, route, delivery)
 }
 
 fn rank_companions<'a>(
@@ -2008,6 +2021,29 @@ mod tests {
         assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(2));
         file.audio_streams.swap(1, 2);
         assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(2));
+    }
+
+    #[test]
+    fn encoded_ranking_skips_unwritable_clocks_before_selecting_a_companion() {
+        let (mut file, tv) = atmos_program();
+        file.audio_streams[2].sample_rate = Some(44100);
+        assert!(matches!(
+            resolve_audio(Some(&file.audio_streams[2]), &tv, AudioRoute::SplitAudio, 0).action,
+            AudioAction::Copy { .. }
+        ));
+        assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(1));
+        file.audio_streams[1].sample_rate = Some(32000);
+        assert_eq!(encoded_copy_index(&file, 0, &tv, 0), None);
+        file.audio_streams[2].sample_rate = Some(48000);
+        file.audio_equivalence.push(AudioEquivalence {
+            a: 1,
+            b: 2,
+            lag_us: 0,
+        });
+        assert_eq!(encoded_copy_index(&file, 1, &tv, 0), Some(2));
+        assert_eq!(encoded_copy_index(&file, 1, &tv, 1), None);
+        file.audio_equivalence.clear();
+        assert_eq!(encoded_copy_index(&file, 1, &tv, 0), None);
     }
 
     #[test]
