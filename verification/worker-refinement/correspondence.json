@@ -58,7 +58,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -112,7 +112,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -151,7 +151,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -767,7 +767,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -785,7 +785,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -803,7 +803,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -821,7 +821,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -839,7 +839,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -857,7 +857,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -875,7 +875,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -1052,7 +1052,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       "held_across_await": [],
       "completed_by": "worker task",
