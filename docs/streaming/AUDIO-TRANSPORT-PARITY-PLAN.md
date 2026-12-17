@@ -187,6 +187,16 @@ target permit it. This applies only after complete indexed output.
 Separate planned tails, encoded grids and strict rolling bounds retain
 their existing cuts. A new muxed rendition key isolates earlier outputs.
 
+**Prepared switches.** Compare the proposed source clock and profile
+as well as codec, channels and object signalling with the incumbent.
+An unknown AAC profile cannot establish an LC transition. The paired
+encoder stays in the recipe. Reserve the proposed copy in the unpublished
+response and allow the paired answer only when it also matches. The worker
+checks the actual delivery under the attachment owner fence. The store
+seals the chosen response and layout together, dropping the alternative.
+When neither answer fits, reopen. These checks do not cover every
+codec-specific initialization field.
+
 **Independent E-AC-3 encoding experiment.** At 48 kHz, six channels
 and 640 kb/s, FFmpeg 9.1 delayed synthetic impulses by 256 samples.
 Adding 1,280 silent samples makes the first packet preroll. Dropping it
