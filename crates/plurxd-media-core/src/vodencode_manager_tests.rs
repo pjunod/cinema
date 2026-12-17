@@ -5133,7 +5133,7 @@ struct PreparedEncodedSuccessor {
 }
 
 #[cfg(target_os = "linux")]
-async fn prepared_encoded_successor() -> PreparedEncodedSuccessor {
+async fn prepared_encoded_successor(capture_audio: bool) -> PreparedEncodedSuccessor {
     use plurx_core::store::{MediaSessionStore, SqliteStore, UserStore};
     let base = crate::test_tempdir().expect("prepared successor fixture");
     let source = plurx_core::testfixtures::source("h264");
@@ -5168,7 +5168,10 @@ async fn prepared_encoded_successor() -> PreparedEncodedSuccessor {
         .await
         .expect("attested source metadata");
     store
-        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "64")
+        .put_setting(
+            plurx_core::store::keys::SW_POOL_THREADS,
+            if capture_audio { "2" } else { "64" },
+        )
         .await
         .expect("software budget");
     let runtime = crate::test_runtime::for_finite_serving().await;
@@ -5236,7 +5239,7 @@ async fn prepared_encoded_successor() -> PreparedEncodedSuccessor {
         .expect("predecessor confirmed");
     let session_id = uuid::Uuid::new_v4().to_string();
     let incarnation = uuid::Uuid::new_v4().to_string();
-    let request = SessionRequest {
+    let mut request = SessionRequest {
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
@@ -5257,18 +5260,53 @@ async fn prepared_encoded_successor() -> PreparedEncodedSuccessor {
         kind: SessionKind::Transcode { height: 240 },
         ..reopen_request(file_id, "prepared-fallback", "unused", "unused")
     };
+    let response_json = if capture_audio {
+        use plurx_core::playback::audio::{
+            canonical_producer_claim, resolve_audio, AudioDelivery, AudioRoute,
+        };
+        request.audio_index = Some(0);
+        request.split_audio = true;
+        request.prepare_vod_copy_layout();
+        let claim = canonical_producer_claim();
+        request.audio_delivery = Some(resolve_audio(
+            file.audio_streams.first(),
+            &claim.profile(),
+            AudioRoute::EncodedVod,
+            0,
+        ));
+        request.audio_claim = Some(claim);
+        let copy = request.prepared_audio_delivery(&file).expect("48 kHz AAC");
+        assert!(!copy.transcodes());
+        assert!(AudioDelivery::splice_compatible(
+            Some(&copy),
+            Some(0),
+            request.audio_delivery.as_ref(),
+            Some(0),
+            &file.audio_streams
+        ));
+        serde_json::json!({
+            "session_id":session_id,
+            "playlist_url":format!("/api/v1/hls/{session_id}/index.m3u8"),
+            "prepared_output_capture_pending":true,
+            "delivered_audio":copy,
+            "prepared_paired_audio":request.audio_delivery
+        })
+        .to_string()
+    } else {
+        "{}".to_owned()
+    };
     let fixture = crate::media_sessions::takeover_eligible_route(&session_id, &incarnation);
     let mut recipe: crate::media_sessions::RemoteStartRequest =
         serde_json::from_str(&fixture.recipe_json).expect("typed recipe");
     recipe.principal = principal.clone();
     recipe.source_size = source_size;
     recipe.source_mtime = source_mtime;
-    recipe.retained_output_receiver = None;
+    recipe.retained_output_receiver = capture_audio.then_some(1);
     recipe.retained_output = None;
     recipe.request = request.clone();
     let recipe_json = serde_json::to_string(&recipe).expect("recipe");
-    // An ordinary staged successor: no output capture is pending or
-    // complete, so the first prime is the Speculative prepared recovery.
+    // Ordinary speculative recovery and first-capture recovery share the
+    // same ownership, source and reservation fences.
     let preparation = plurx_core::domain::MediaSessionPreparation {
         quality_cancellation_key: None,
         incarnation_id: incarnation.clone(),
@@ -5281,7 +5319,7 @@ async fn prepared_encoded_successor() -> PreparedEncodedSuccessor {
         request_fingerprint: "b".repeat(64),
         owner_node_id: "node".into(),
         recipe_json: recipe_json.clone(),
-        response_json: "{}".into(),
+        response_json,
         media_origin_ms: 0,
         now_ms: now,
         expected_desired_revision: None,
@@ -5323,6 +5361,39 @@ async fn prime_prepared_successor(f: &PreparedEncodedSuccessor) -> bool {
         .await
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn prepared_encoded_audio_retries_the_sealed_paired_choice_on_a_small_pool() {
+    let f = prepared_encoded_successor(true).await;
+    let original: crate::media_sessions::RemoteStartRequest =
+        serde_json::from_str(&f.recipe_json).expect("original reservation");
+    let mut sealed = None;
+    for _ in 0..2 {
+        assert!(prime_prepared_successor(&f).await, "prime or retry");
+        let route = f
+            .manager
+            .store
+            .media_session_route_by_incarnation(&original.incarnation_id)
+            .await
+            .expect("route lookup")
+            .expect("sealed route");
+        let response: serde_json::Value =
+            serde_json::from_str(&route.response_json).expect("sealed response");
+        assert_eq!(response["prepared_output_capture_complete"], true);
+        assert!(response.get("prepared_paired_audio").is_none());
+        assert_eq!(
+            response["delivered_audio"],
+            serde_json::json!(f.request.audio_delivery)
+        );
+        assert_eq!(response["delivered_audio"]["action"]["kind"], "encode");
+        let pair = (route.recipe_json, route.response_json);
+        if let Some(previous) = sealed.replace(pair.clone()) {
+            assert_eq!(previous, pair);
+        }
+    }
+    f.manager.stop_session(&f.session_id, "test complete").await;
+}
+
 /// A finite encoded rendition admits at attachment, and Speculative
 /// admission uses only spare capacity. So a prepared encoded successor is not
 /// created while background work holds the pool; the viewer's commit falls
@@ -5338,7 +5409,7 @@ async fn a_prepared_encoded_successor_under_background_falls_back_to_a_live_crea
     };
     // Control: the same staged successor primes when nothing contends, so a
     // refusal below is the capacity outcome, not a fixture gap.
-    let control = prepared_encoded_successor().await;
+    let control = prepared_encoded_successor(false).await;
     assert!(
         prime_prepared_successor(&control).await,
         "an uncontended prepared encoded successor primes"
@@ -5352,7 +5423,7 @@ async fn a_prepared_encoded_successor_under_background_falls_back_to_a_live_crea
     assert_eq!(priority, Priority::Speculative);
     drop(control);
 
-    let f = prepared_encoded_successor().await;
+    let f = prepared_encoded_successor(false).await;
     let background = f
         .manager
         .admissions
