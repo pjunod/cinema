@@ -1758,6 +1758,64 @@ async fn assert_muxed_audio_packets(
     );
 }
 
+async fn assert_split_copy_reports_eac3(manager: &TranscodeManager, request: &SessionRequest) {
+    let mut split = request.clone();
+    split.playback_id = "indexed-split-eac3".into();
+    split.request_id = Some("indexed-split-eac3".into());
+    split.subtitle_burn = None;
+    split.kind = SessionKind::Copy {
+        aac: false,
+        preserve_dolby_vision: false,
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+    };
+    split.prepare_vod_copy_layout();
+
+    let started = create_local_vod(manager, &split, "indexed split")
+        .await
+        .expect("indexed split starts");
+    let Some(crate::transcode::VodCopyLayout::SplitV1 { soundtracks, .. }) =
+        started.vod_copy_layout.as_ref()
+    else {
+        panic!("expected indexed split, got {:?}", started.vod_copy_layout);
+    };
+    let selected = split.audio_index.expect("requested soundtrack");
+    assert!(soundtracks
+        .iter()
+        .any(|track| track.source_index == selected && track.source_copy));
+    assert!(soundtracks
+        .iter()
+        .any(|track| track.source_index != selected && !track.source_copy));
+
+    let master = manager
+        .vod_continuous_master_before(
+            &started.session_id,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .expect("attached HLS master")
+        .result
+        .expect("verified HLS master")
+        .expect("split HLS presentation");
+    let default = master
+        .audio
+        .iter()
+        .find(|track| track.default)
+        .expect("default audio");
+    assert_eq!(default.source_index, selected);
+    assert_eq!(default.codec, "ec-3");
+    assert_eq!(
+        started.audio_delivery.expect("delivered audio").action,
+        plurx_core::playback::audio::AudioAction::Copy {
+            codec: "eac3".into(),
+            channels: 6,
+        }
+    );
+    manager
+        .stop_session(&started.session_id, "indexed split")
+        .await;
+}
+
 async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: bool) {
     use crate::transcode::VodCopyLayout;
     use plurx_core::fmp4::{FragmentReader, Unit};
@@ -2216,6 +2274,9 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
             &base.path().join("muxed.mp4"),
         ))
         .await;
+        if codec == "eac3" {
+            Box::pin(assert_split_copy_reports_eac3(&manager, &req)).await;
+        }
     }
 
     // A fresh viewer on a warm cache still has to reproduce the same
