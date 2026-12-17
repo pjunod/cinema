@@ -239,8 +239,8 @@ their normal build flags.
 The coverage job retains its line report and receipt as Forgejo artifacts.
 After merge, [coverage.yml](../.forgejo/workflows/coverage.yml) checks the
 qualification run, the artifact's originating job and the landed Git tree.
-Only a complete matching report updates Forgejo's dated badge. Both READMEs
-use the mirrored GitHub SVG. A merge without matching evidence keeps the
+Only a complete matching report updates Forgejo's dated badge. The
+[build status page](ci/BUILD-STATUS.md) uses the mirrored GitHub SVG. A merge without matching evidence keeps the
 previous measurement date. Manually dispatch `coverage.yml` on current
 `main` to retry publication without running Rust tests.
 [CI_TEST_OVERHAUL_PLAN.md](ci/CI_TEST_OVERHAUL_PLAN.md)
