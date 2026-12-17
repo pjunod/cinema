@@ -1612,6 +1612,10 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
     use crate::transcode::VodCopyLayout;
     use plurx_core::fmp4::{FragmentReader, Unit};
     use plurx_core::store::SqliteStore;
+    // Exercise a non-default selected stream independently of substitution.
+    // Both E-AC-3 fixtures put FLAC first, but only one asks for FLAC.
+    let two_tracks = codec == "eac3";
+    let selected = Some(i64::from(two_tracks && !sibling));
     let base = crate::test_tempdir().expect("manager fixture");
     let raw = base.path().join("raw.mkv");
     let source = base.path().join("companion.mkv");
@@ -1677,9 +1681,13 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
         .args(["-t", "8", "-i"])
         .arg(&authored)
         .args(["-map", "0:v"])
-        .args(if sibling { vec!["-map", "1:a"] } else { vec![] })
+        .args(if two_tracks {
+            vec!["-map", "1:a"]
+        } else {
+            vec![]
+        })
         .args(["-map", "1:a", "-map", "2:s", "-c", "copy"])
-        .args(if sibling {
+        .args(if two_tracks {
             vec![
                 "-c:a:0",
                 "flac",
@@ -1791,7 +1799,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
     let mut req = SessionRequest {
         split_audio: true,
         subtitle_burn: Some(0),
-        audio_index: Some(0),
+        audio_index: selected,
         audio_claim: Some(plurx_core::playback::audio::canonical_producer_claim()),
         dv_processing_destination: None,
         retain_output: None,
@@ -1850,7 +1858,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
         )
     };
     assert!(soundtrack.source_copy);
-    assert_eq!(soundtrack.source_index, i64::from(sibling));
+    assert_eq!(soundtrack.source_index, i64::from(two_tracks));
     assert_eq!(
         start
             .audio_delivery
@@ -1864,6 +1872,53 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
         .as_ref()
         .expect("published delivery")
         .transcodes());
+    if !sibling {
+        use plurx_core::playback::audio::{direct_play_audio, resolve_program_audio, AudioRoute};
+        let source = file
+            .audio_streams
+            .iter()
+            .find(|track| Some(track.index) == selected)
+            .expect("selected track");
+        let direct = direct_play_audio(Some(source));
+        let published = start.audio_delivery.as_ref().expect("encoded delivery");
+        let claim = req.audio_claim.as_ref().expect("current receiver");
+        let identity = direct
+            .presentation_identity_in(&file.audio_streams, selected)
+            .expect("direct identity");
+        assert!(published.same_bytes(&direct));
+        assert_eq!(published.delivered_index(selected), selected);
+        assert_eq!(
+            published.presentation_identity_in(&file.audio_streams, selected),
+            Some(identity)
+        );
+        // Ordinary muxed audio uses the progressive remux packager. Use
+        // the production claim projection even when both resolve alike.
+        for (name, route) in [
+            ("progressive", AudioRoute::Progressive),
+            ("muxed HLS", claim.muxed_copy_route()),
+            ("split HLS", AudioRoute::SplitAudio),
+            ("rolling HLS", AudioRoute::RollingHls),
+        ] {
+            let delivery = resolve_program_audio(
+                &file.audio_streams,
+                &file.audio_equivalence,
+                Some(source),
+                &claim.profile(),
+                route,
+                0,
+            );
+            assert!(
+                published.same_bytes(&delivery),
+                "{name}: {delivery:?} vs {published:?}"
+            );
+            assert_eq!(delivery.delivered_index(selected), selected, "{name}");
+            assert_eq!(
+                delivery.presentation_identity_in(&file.audio_streams, selected),
+                Some(identity),
+                "{name}"
+            );
+        }
+    }
     let deadline = Instant::now() + Duration::from_secs(30);
     let master = manager
         .vod_continuous_master_before(&start.session_id, deadline)
@@ -1941,7 +1996,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
         .arg(&source)
         .args([
             "-map",
-            if sibling { "0:a:1" } else { "0:a:0" },
+            if two_tracks { "0:a:1" } else { "0:a:0" },
             "-c",
             "copy",
             "-f",
@@ -1966,6 +2021,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
         .await
         .expect("warm recovery");
     assert_eq!(warm.vod_copy_layout, start.vod_copy_layout);
+    assert_eq!(warm.audio_delivery, start.audio_delivery);
     assert_companion_seek(&manager, &warm.session_id, &reference).await;
     manager.stop_session(&warm.session_id, "warm").await;
 
@@ -1979,6 +2035,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
         .await
         .expect("recreate from sealed recipe on a fresh producer");
     assert_eq!(resumed.vod_copy_layout, start.vod_copy_layout);
+    assert_eq!(resumed.audio_delivery, start.audio_delivery);
     assert_companion_seek(&cold, &resumed.session_id, &reference).await;
     cold.stop_session(&resumed.session_id, "cold").await;
     replay.request_id = Some("changed-native".into());
