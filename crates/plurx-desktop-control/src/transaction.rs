@@ -170,6 +170,20 @@ pub fn ensure_resolved(i: &InstallationV1, active: Option<&JournalV1>) -> Result
     }
     Ok(())
 }
+/// Whether `plurx-recovery --transaction` can finish this journal without a
+/// person inspecting packages or closures first. The CLI prints the command
+/// only for these, and a native bootstrap settles them itself.
+pub fn native_recoverable(i: &InstallationV1, j: &JournalV1) -> bool {
+    match j.phase {
+        Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop => true,
+        Phase::Restoring => {
+            j.operation == Operation::Upgrade
+                && i.last_transaction_id.as_deref() == Some(&j.transaction_id)
+        }
+        Phase::Installing => j.rollback == Rollback::BinaryCompatible,
+        _ => false,
+    }
+}
 fn recovery_message(i: &InstallationV1, j: &JournalV1, mut message: String) -> String {
     if matches!(i.method, InstallMethod::LinuxDeb | InstallMethod::LinuxRpm)
         && matches!(
