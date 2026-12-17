@@ -2169,6 +2169,7 @@ fn audio_intent_fingerprint_keys_the_claim_not_a_refreshed_server_answer() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 6,
@@ -2267,6 +2268,7 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 6,
@@ -2492,6 +2494,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 6,
@@ -2647,6 +2650,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
         sinks: vec![
             claim.sinks[0].clone(),
             AudioSink {
+                limits: None,
                 evidence: None,
                 codec: "eac3".into(),
                 max_channels: 6,

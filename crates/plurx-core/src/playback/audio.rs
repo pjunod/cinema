@@ -13,6 +13,9 @@ use crate::domain::AudioStream;
 use super::carrier::{carriage, Carriage, Packager};
 use super::DeviceProfile;
 
+pub mod paths;
+use paths::{AudioLimits, PathKind, SourceFormat};
+
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 
 /// Only the client's audio authority needed to re-resolve a selected track.
@@ -49,6 +52,7 @@ impl AudioClaim {
             bytes = bytes.checked_add(decoder.capacity())?;
         }
         for sink in &self.sinks {
+            bytes = bytes.checked_add(sink.limits_heap_bytes()?)?;
             bytes = bytes.checked_add(sink.codec.capacity())?.checked_add(
                 sink.sample_rates_hz
                     .capacity()
@@ -82,6 +86,9 @@ impl AudioClaim {
         for sink in &mut sinks {
             sink.codec = sink.codec.trim().to_ascii_lowercase();
             sink.sample_rates_hz.sort_unstable();
+            if let Some(l) = &mut sink.limits {
+                l.paths.sort_unstable();
+            }
         }
         sinks.sort_by(|a, b| a.codec.cmp(&b.codec));
         Ok(Some(Self {
@@ -91,6 +98,9 @@ impl AudioClaim {
                 caps.audio
                     .iter()
                     .any(|codec| codec.trim().eq_ignore_ascii_case("truehd"))
+                    || caps.audio_sinks.iter().any(|sink| {
+                        sink.limits.is_some() && sink.codec.trim().eq_ignore_ascii_case("truehd")
+                    })
             }),
             muxed_copy: None,
         }))
@@ -140,6 +150,9 @@ impl AudioClaim {
             && self.hls_truehd_sample_entry.as_deref() == Some(entry)
             && source.channels.is_some_and(|channels| {
                 self.sinks.iter().any(|sink| {
+                    if sink.limits.is_some() {
+                        return sink.codec == "truehd" && sink.source_path(source).is_some();
+                    }
                     let fits = |ceiling: u8| (1..=i64::from(ceiling)).contains(&channels);
                     let decoded = sink
                         .evidence
@@ -186,8 +199,25 @@ impl AudioClaim {
     }
 
     pub fn valid_snapshot(&self) -> bool {
-        self.muxed_copy.is_none_or(|claim| claim.index >= 0)
-            && self.decoders.len() <= 6
+        self.muxed_copy.is_none_or(|claim| {
+            let detailed = self
+                .sinks
+                .iter()
+                .find(|s| s.codec == claim.codec.codec() && s.limits.is_some());
+            claim.index >= 0
+                && match (claim.format, detailed) {
+                    (None, None) => true,
+                    (Some(f), Some(sink)) => {
+                        f.profile.codec() == claim.codec.codec()
+                            && Some(i64::from(f.layout.channels())) == claim.channels
+                            && claim
+                                .sample_rate
+                                .and_then(|r| u32::try_from(r).ok())
+                                .is_some_and(|rate| sink.format_path(f, rate).is_some())
+                    }
+                    _ => false,
+                }
+        }) && self.decoders.len() <= 6
             && self.decoders.iter().all(|codec| {
                 matches!(
                     codec.as_str(),
@@ -224,6 +254,8 @@ impl MuxedFmp4Audio {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct MuxedFmp4CopyClaim {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format: Option<SourceFormat>,
     codec: MuxedFmp4Audio,
     index: i64,
     channels: Option<i64>,
@@ -232,7 +264,9 @@ pub struct MuxedFmp4CopyClaim {
 
 impl MuxedFmp4CopyClaim {
     fn matches(self, source: &AudioStream) -> bool {
-        self.codec.codec() == source.codec
+        self.format
+            .is_none_or(|f| Some(f) == SourceFormat::from_stream(source))
+            && self.codec.codec() == source.codec
             && self.index == source.index
             && self.channels == source.channels
             && self.sample_rate == source.sample_rate
@@ -255,6 +289,20 @@ impl MuxedFmp4CopyClaim {
         match carriage(Packager::MuxedRemux, codec.codec()) {
             Carriage::WithSampleEntryClaim(entry) if has_entry(entry) => {}
             _ => return None,
+        }
+        if let Some(sink) = caps
+            .audio_sinks
+            .iter()
+            .find(|s| s.codec.trim().eq_ignore_ascii_case(codec.codec()) && s.limits.is_some())
+        {
+            sink.source_path(source)?;
+            return Some(Self {
+                format: Some(SourceFormat::from_stream(source)?),
+                codec,
+                index: source.index,
+                channels: source.channels,
+                sample_rate: source.sample_rate,
+            });
         }
         let decodes = caps
             .audio
@@ -282,6 +330,7 @@ impl MuxedFmp4CopyClaim {
         // passthrough needs a known source profile.
         let receiver_admits = codec == MuxedFmp4Audio::Truehd && passthrough(codec.codec());
         (decodes || receiver_admits).then_some(Self {
+            format: None,
             codec,
             index: source.index,
             channels: source.channels,
@@ -293,6 +342,8 @@ impl MuxedFmp4CopyClaim {
 /// One codec/layout claim for the client's current output route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct AudioSink {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<AudioLimits>,
     pub codec: String,
     /// Channels the current output route reproduces, and the most a receiver
     /// on it takes when `codec` is passed through. It is not what the
@@ -417,6 +468,7 @@ pub fn canonical_producer_claim() -> AudioClaim {
         decoders: vec!["aac".to_owned()],
         muxed_copy: None,
         sinks: vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".to_owned(),
             max_channels: 2,
@@ -976,9 +1028,15 @@ pub fn resolve_audio(
     let decodes = profile.claimed_audio_decoders.contains(&codec);
     // A sink that lists no rates is only a channel ceiling (the flat
     // `achannels` form): it carries no route evidence and authorizes no copy.
+    let detailed = explicit_sink.filter(|s| s.limits.is_some());
+    let path = detailed.and_then(|s| s.source_path(source));
     let sink_admits = explicit_sink.is_some_and(|sink| {
+        if detailed.is_some() {
+            return path.is_some();
+        }
         (!sink.sample_rates_hz.is_empty() && decodes && sink.decoder_takes(source_channels))
             || (sink.passthrough
+                && sink.generic_receiver_accepts(source)
                 && source_channels <= sink.max_channels
                 && source.sample_rate.is_some_and(|rate| {
                     u32::try_from(rate)
@@ -987,8 +1045,7 @@ pub fn resolve_audio(
                 }))
     });
     let legacy_codec = legacy_claim || explicit_sink.is_none();
-    let qualified_muxed_copy =
-        matches!(route, AudioRoute::MuxedFmp4Copy(claim) if claim.matches(source));
+    let qualified_muxed_copy = matches!(route, AudioRoute::MuxedFmp4Copy(claim) if claim.matches(source) && (if detailed.is_some() { path.is_some() && claim.format.is_some() } else { claim.format.is_none() }));
     let normal_copy = route_admits_copy(route, &codec)
         && (sink_admits
             || (legacy_codec
@@ -1006,13 +1063,27 @@ pub fn resolve_audio(
                 channels: source_channels,
             },
             downmix: None,
-            reason: "selected audio is compatible with the current sink and route".to_owned(),
+            reason: match path {
+                Some(PathKind::Passthrough) => {
+                    "receiver passthrough accepts the selected profile, layout and rate"
+                }
+                Some(PathKind::Offload) => {
+                    "hardware offload accepts the selected profile, layout and rate"
+                }
+                Some(PathKind::Decode) => {
+                    "local decode accepts the selected profile, layout and rate"
+                }
+                None => "selected audio is compatible with the current sink and route",
+            }
+            .to_owned(),
         };
     }
     // The client could take the source as it is, but this delivery cannot
     // carry it: say which constraint excluded the copy.
     let reproducible = sink_admits || (legacy_codec && codec_allowed);
-    let excluded_by = if !reproducible || qualified_muxed_copy {
+    let excluded_by = if detailed.is_some() && path.is_none() {
+        Some("no single audio path accepts the source profile, layout, rate and objects".to_owned())
+    } else if !reproducible || qualified_muxed_copy {
         None
     } else if audio_offset_ms != 0 {
         Some("the sync offset is applied by encoding".to_owned())
@@ -1074,7 +1145,7 @@ fn encoded_fallback(
         // that folds 5.1 to a smaller output takes these only when nothing
         // on the route plays them as surround.
         for by_route in [true, false] {
-            if output_admitted(profile, "eac3", 6, by_route) {
+            if output_admitted(profile, "eac3", 6, source_channels.min(6), by_route) {
                 return encoded(
                     "eac3",
                     source_channels.min(6),
@@ -1087,7 +1158,7 @@ fn encoded_fallback(
                     "current sink admits E-AC-3",
                 );
             }
-            if output_admitted(profile, "ac3", 6, by_route) {
+            if output_admitted(profile, "ac3", 6, source_channels.min(6), by_route) {
                 return encoded(
                     "ac3",
                     source_channels.min(6),
@@ -1099,7 +1170,16 @@ fn encoded_fallback(
         }
     }
 
-    let sink_channels = if output_admitted(profile, "aac", 1, false) {
+    let sink_channels = if let Some(sink) = profile
+        .audio_sink_claims
+        .get("aac")
+        .filter(|s| s.limits.is_some())
+    {
+        (1..=source_channels.min(6))
+            .rev()
+            .find(|n| sink.admits_encoded(*n, AUDIO_SAMPLE_RATE))
+            .unwrap_or(2)
+    } else if output_admitted(profile, "aac", 1, 1, false) {
         profile
             .audio_sink_claims
             .get("aac")
@@ -1174,12 +1254,16 @@ fn lossless_at_layout(
         .filter(|rate| LOSSLESS_SAMPLE_RATES.contains(rate))?;
     LOSSLESS_CODECS.iter().find_map(|codec| {
         let sink = profile.audio_sink_claims.get(*codec)?;
-        (sink
-            .decode_channels()
-            .is_some_and(|ceiling| ceiling >= source_channels)
+        let input = if sink.limits.is_some() {
+            sink.lossless_path(source, rate)
+        } else {
+            sink.decode_channels()
+                .is_some_and(|ceiling| ceiling >= source_channels)
+                && sink.sample_rates_hz.contains(&rate)
+        };
+        (input
             && (sink.max_channels >= source_channels
                 || !receiver_outreaches(profile.audio_sink_claims.values(), sink.max_channels))
-            && sink.sample_rates_hz.contains(&rate)
             && carriage(route.packager(), codec) == Carriage::Carried
             && qualified(route.packager(), codec))
         .then(|| AudioDelivery {
@@ -1207,9 +1291,14 @@ fn output_admitted(
     profile: &DeviceProfile,
     codec: &str,
     minimum_channels: u8,
+    encoded_channels: u8,
     by_route: bool,
 ) -> bool {
     profile.audio_sink_claims.get(codec).is_some_and(|sink| {
+        if sink.limits.is_some() {
+            return (!by_route || sink.max_channels >= minimum_channels)
+                && sink.admits_encoded(encoded_channels, AUDIO_SAMPLE_RATE);
+        }
         let ceiling = if by_route {
             sink.max_channels
         } else {
@@ -1250,6 +1339,7 @@ mod tests {
             audio: vec!["EAC3".into(), "aac".into(), "AAC".into()],
             audio_sinks: vec![
                 AudioSink {
+                    limits: None,
                     evidence: None,
                     codec: "EAC3".into(),
                     max_channels: 6,
@@ -1257,6 +1347,7 @@ mod tests {
                     sample_rates_hz: vec![48_000, 44_100],
                 },
                 AudioSink {
+                    limits: None,
                     evidence: None,
                     codec: "aac".into(),
                     max_channels: 2,
@@ -1291,6 +1382,7 @@ mod tests {
             v: DeviceCaps::VERSION,
             audio: vec!["aac".into(), "truehd".into()],
             audio_sinks: vec![AudioSink {
+                limits: None,
                 evidence: None,
                 codec: "truehd".into(),
                 max_channels: 8,
@@ -1378,6 +1470,7 @@ mod tests {
                 (
                     (*codec).to_owned(),
                     AudioSink {
+                        limits: None,
                         evidence: None,
                         codec: (*codec).to_owned(),
                         max_channels: *channels,
@@ -2083,6 +2176,7 @@ mod tests {
     #[test]
     fn split_truehd_needs_the_sample_entry_and_a_receiver_or_decoder_that_takes_its_channels() {
         let sink = |max_channels, passthrough| AudioSink {
+            limits: None,
             evidence: None,
             codec: "truehd".into(),
             max_channels,
@@ -2115,6 +2209,7 @@ mod tests {
         // A client that decodes TrueHD itself takes the rendition whatever
         // its output reproduces: the decode ceiling, not the route, is judged.
         let decoder = |max_channels, decode_max_channels| AudioSink {
+            limits: None,
             evidence: Some(AudioSinkEvidence {
                 decode: true,
                 decode_max_channels,
@@ -2322,6 +2417,7 @@ mod tests {
     #[test]
     fn a_versioned_claim_survives_its_own_snapshot_check() {
         let sink = |codec: &str, evidence: Option<AudioSinkEvidence>| AudioSink {
+            limits: None,
             codec: codec.into(),
             max_channels: 8,
             passthrough: evidence.is_some_and(|e| e.passthrough),
@@ -2397,6 +2493,7 @@ mod tests {
     fn versioned_sink_evidence_is_all_or_nothing_and_leaves_legacy_bytes_alone() {
         let sink =
             |codec: &str, passthrough: bool, evidence: Option<AudioSinkEvidence>| AudioSink {
+                limits: None,
                 codec: codec.into(),
                 max_channels: 8,
                 passthrough,
@@ -2524,6 +2621,7 @@ mod tests {
         let mut caps = DeviceCaps {
             audio_sinks: vec![
                 AudioSink {
+                    limits: None,
                     evidence: None,
                     codec: "eac3".into(),
                     max_channels: 6,
@@ -2531,6 +2629,7 @@ mod tests {
                     sample_rates_hz: vec![48_000],
                 },
                 AudioSink {
+                    limits: None,
                     evidence: None,
                     codec: "EAC3".into(),
                     max_channels: 2,
@@ -2572,6 +2671,7 @@ mod tests {
     fn v2_sink_claims_feed_the_one_profile_translation() {
         let caps = DeviceCaps {
             audio_sinks: vec![AudioSink {
+                limits: None,
                 evidence: None,
                 codec: "EAC3".into(),
                 max_channels: 6,
@@ -2591,6 +2691,7 @@ mod tests {
         for passthrough in [false, true] {
             let caps = DeviceCaps {
                 audio_sinks: vec![AudioSink {
+                    limits: None,
                     evidence: None,
                     codec: "eac3".into(),
                     max_channels: 6,
@@ -2651,6 +2752,7 @@ mod tests {
         // A decoder that states a ceiling under the source's channels does
         // not take the muxed copy; one that covers them does.
         let decoder = |decode_max_channels| AudioSink {
+            limits: None,
             evidence: Some(AudioSinkEvidence {
                 decode: true,
                 decode_max_channels: Some(decode_max_channels),
@@ -2672,6 +2774,7 @@ mod tests {
         caps.audio.clear();
         assert!(claim(&caps, &truehd, 0).is_none());
         caps.hls_audio_sinks = vec![AudioSink {
+            limits: None,
             evidence: None,
             codec: "truehd".into(),
             max_channels: 8,
@@ -2684,6 +2787,7 @@ mod tests {
         assert!(claim(&caps, &unsupported_rate, 0).is_none());
         for codec in ["dts", "dts-hd-ma"] {
             caps.hls_audio_sinks.push(AudioSink {
+                limits: None,
                 evidence: None,
                 codec: codec.into(),
                 max_channels: 8,

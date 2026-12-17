@@ -62,6 +62,19 @@ data class AudioSinkClaim(
     val passthrough: Boolean = false,
     val sample_rates_hz: List<Int> = emptyList(),
     val evidence: AudioSinkEvidence? = null,
+    val limits: AudioLimits? = null,
+)
+
+@Serializable
+data class AudioLimits(val version: Int, val paths: List<AudioPath>)
+
+@Serializable
+data class AudioPath(
+    val path: String,
+    val profile: String,
+    val layout: String,
+    val sample_rate_hz: Int,
+    val objects: Boolean,
 )
 
 /**
@@ -86,7 +99,21 @@ data class AudioSinkEvidence(
  * versioned claim. Video, display and everything else stay as decided.
  */
 internal fun DeviceCaps.withAudioClaim(claim: List<AudioSinkClaim>): DeviceCaps =
-    copy(audio_sinks = claim, audio_sink_version = AUDIO_SINK_EVIDENCE_VERSION.takeIf { claim.isNotEmpty() })
+    copy(
+        audio = audio - "dts",
+        audio_sinks = claim.canonicalPaths(),
+        audio_sink_version = AUDIO_SINK_EVIDENCE_VERSION.takeIf { claim.isNotEmpty() },
+    )
+
+internal fun List<AudioSinkClaim>.canonicalPaths() = map { sink ->
+    val limits = sink.limits ?: return@map sink
+    sink.copy(
+        sample_rates_hz = sink.sample_rates_hz.distinct().sorted(),
+        limits = limits.copy(paths = limits.paths.distinct().sortedWith(
+            compareBy(AudioPath::profile, AudioPath::path, AudioPath::layout, AudioPath::sample_rate_hz, AudioPath::objects),
+        )),
+    )
+}
 
 @Serializable
 data class ClientInfo(
@@ -472,12 +499,8 @@ internal fun audioCodecClaims(
     }
     claim("ac3", "audio/ac3" in decoders, AudioSinkEncoding.AC3)
     claim("eac3", "audio/eac3" in decoders, AudioSinkEncoding.E_AC3, AudioSinkEncoding.E_AC3_JOC)
-    claim(
-        "dts",
-        "audio/vnd.dts" in decoders || "audio/vnd.dts.hd" in decoders,
-        AudioSinkEncoding.DTS,
-        AudioSinkEncoding.DTS_HD,
-    )
+    // A generic DTS MIME or HDMI encoding does not prove every DTS profile.
+    // Report only verified tuples on the active route through audio_sinks.
     claim("truehd", "audio/true-hd" in decoders, AudioSinkEncoding.DOLBY_TRUEHD)
     return claimed.toList()
 }
@@ -491,12 +514,13 @@ internal fun audioCodecClaims(
  * resamples whatever it decodes. AC-3/E-AC-3 that the *sink* accepts as a
  * bitstream are claimed as passthrough at the format's own channel count —
  * the receiver decodes them. Only codecs the server's negotiation
- * understands are claimed; DTS and TrueHD stay in the codec list alone.
+ * understands are claimed. TrueHD stays in the legacy codec list.
  */
 internal fun audioSinkClaims(
     decoders: Set<String>,
     sinkEncodings: Set<Int>,
     pcmChannels: Int,
+    dtsPaths: List<AudioPath> = emptyList(),
 ): List<AudioSinkClaim> {
     val channels = pcmChannels.coerceIn(LiveSinkFacts.MIN_AAC_CHANNELS, 8)
     val decodedRates = listOf(44_100, 48_000, 88_200, 96_000)
@@ -538,7 +562,17 @@ internal fun audioSinkClaims(
     // no plain E-AC-3 passthrough claim. When it advertises both, the JOC
     // encoding is the evidence that it renders the objects.
     dolby("eac3", "audio/eac3", 8, AudioSinkEncoding.E_AC3, objectsEncoding = AudioSinkEncoding.E_AC3_JOC)
-    return claims
+    if (dtsPaths.isNotEmpty()) {
+        claims += AudioSinkClaim(
+            codec = "dts",
+            max_channels = dtsPaths.maxOf { if (it.layout == "7.1") 8 else 6 },
+            passthrough = true,
+            sample_rates_hz = dtsPaths.map { it.sample_rate_hz }.distinct().sorted(),
+            evidence = AudioSinkEvidence(decode = false, offload = false, passthrough = true, objects = false),
+            limits = AudioLimits(1, dtsPaths),
+        )
+    }
+    return claims.canonicalPaths()
 }
 
 /**

@@ -1790,6 +1790,7 @@ fn a_stereo_fold_and_the_offset_share_one_audio_filter_chain() {
     stereo.audio_sink_claims = [(
         "aac".to_owned(),
         crate::playback::audio::AudioSink {
+            limits: None,
             evidence: None,
             codec: "aac".into(),
             max_channels: 2,

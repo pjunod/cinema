@@ -396,7 +396,10 @@ impl VodServe {
             }
             let selected = if matches!(
                 session.vod_copy_layout,
-                Some(crate::transcode::VodCopyLayout::SplitV1 { .. })
+                Some(
+                    crate::transcode::VodCopyLayout::SplitV1 { .. }
+                        | crate::transcode::VodCopyLayout::EncodedCompanionV1 { .. }
+                )
             ) {
                 session
                     .children
@@ -426,7 +429,28 @@ impl VodServe {
         let audio_recipe = selected_soundtrack
             .as_ref()
             .map_or(&rendition.recipe, |child| &child.recipe);
-        let audio_delivery = audio_recipe.audio_delivery.clone();
+        let audio_delivery = if matches!(
+            vod_copy_layout,
+            Some(crate::transcode::VodCopyLayout::EncodedCompanionV1 { .. })
+        ) {
+            let index = audio_recipe.audio_index?;
+            let stream = audio_recipe
+                .file
+                .audio_streams
+                .iter()
+                .find(|s| s.index == index)?;
+            Some(plurx_core::playback::audio::AudioDelivery {
+                source_index: None,
+                action: plurx_core::playback::audio::AudioAction::Copy {
+                    codec: stream.codec.clone(),
+                    channels: u8::try_from(stream.channels?).ok()?,
+                },
+                downmix: None,
+                reason: "verified source packets on the encoded video timeline".into(),
+            })
+        } else {
+            audio_recipe.audio_delivery.clone()
+        };
         #[cfg(unix)]
         let audio_delivery = audio_recipe
             .prepared_truehd()
