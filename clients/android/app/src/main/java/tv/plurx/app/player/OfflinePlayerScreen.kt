@@ -2,6 +2,7 @@
 
 package tv.plurx.app.player
 
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -9,7 +10,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
@@ -29,6 +32,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -61,8 +65,12 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
     // download has no companion panel.
     val chromeRequest = remember { mutableStateOf(true) }
     val (stageNodeModifier, stageNode) = tv.plurx.app.ui.rememberNodeFold()
+    val stageCutout = WindowInsets.displayCutout.asPaddingValues()
     val stage = stageNode?.let { node ->
-        playerStage(node.width, node.height, node.span, 16f / 9f, isTelevision(context), pictureInPicture = false, audioOnly = false, companionShown = false)
+        playerStage(
+            node.width, node.height, node.span, 16f / 9f, isTelevision(context), pictureInPicture = false, audioOnly = false, companionShown = false,
+            cutoutTop = stageCutout.calculateTopPadding(), cutoutBottom = stageCutout.calculateBottomPadding(),
+        )
     } ?: PlayerStage.Overlay
     val dockedNow = rememberUpdatedState(stage.docked)
     val dockedChrome = remember { DockedChrome(chromeRequest, dockedNow) }
@@ -371,9 +379,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit) {
         if (stage.docked) PlayerDockBackdrop(stage)
         if (controlsVisible && !infoOpen && failure == null) {
             Controls(
-                modifier = stage.controlsModifier(),
-                docked = stage.docked,
-                transportScale = stageNode?.let { stage.transportScale(it.width, it.height) } ?: 1f,
+                stage = stage,
+                window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
                 title = record?.title ?: "Downloaded video",
                 subtitle = record?.context,
                 positionMs = positionMs,

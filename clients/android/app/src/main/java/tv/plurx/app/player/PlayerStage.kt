@@ -5,7 +5,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
@@ -34,8 +37,26 @@ internal sealed interface PlayerStage {
     /**
      * Half folded with the hinge across the screen: the picture keeps the
      * top half, the transport stays visible on the bottom half.
+     *
+     * An upright clamshell's top half is much taller than the fitted picture.
+     * There the picture ends at [pictureBottom], what is playing is written
+     * between it and [hinge], and the season fills the dock from
+     * [companionTop] down. On a wide screen the picture needs the whole top
+     * half: [pictureBottom] is the hinge and everything else is in the dock.
      */
-    data class Tabletop(val pictureBottom: Dp, val dockTop: Dp) : PlayerStage
+    data class Tabletop(
+        val pictureBottom: Dp,
+        val dockTop: Dp,
+        val hinge: Dp = pictureBottom,
+        val companionTop: Dp? = null,
+    ) : PlayerStage
+
+    /**
+     * A small, nearly square window, such as a clamshell's cover screen: the
+     * picture at the top at (almost) its full size and a short transport in
+     * the strip it leaves.
+     */
+    data class Cover(val pictureTop: Dp, val pictureHeight: Dp) : PlayerStage
 
     /**
      * Opened flat with room under the fitted picture: the picture at the top,
@@ -49,8 +70,42 @@ internal sealed interface PlayerStage {
 /** The transport is drawn in its own region and never hides. */
 internal val PlayerStage.docked: Boolean get() = this != PlayerStage.Overlay
 
-/** The tallest transport the docked layouts draw: heading, timeline, buttons, options. */
-internal val DockMinHeight = 200.dp
+/** What is playing is written above the hinge, under the picture. */
+internal val PlayerStage.headingAboveHinge: Boolean
+    get() = this is PlayerStage.Tabletop && hinge > pictureBottom
+
+/** The season (or the overview) is on screen beside or under the transport. */
+internal val PlayerStage.hasCompanion: Boolean
+    get() = this is PlayerStage.Companion || this is PlayerStage.Tabletop && companionTop != null
+
+/** The least dock: heading, timeline, buttons and options at the overlay's size. */
+internal val DockMinHeight = 248.dp
+
+/** The transport's own height when the season shares an upright clamshell's dock. */
+internal val UprightTransportHeight = 248.dp
+
+/** The least season list worth showing under the transport: a header and two episodes. */
+internal val UprightCompanionMinHeight = 200.dp
+
+/** The heading band above the hinge: title, pills and the context line, then a short synopsis. */
+internal val UprightHeadingMin = 136.dp
+internal val UprightHeadingMax = 176.dp
+
+/** Kept free above the picture's band, clear of a camera in the top edge. */
+internal val UprightPictureMargin = 48.dp
+
+/** A cover screen's transport: the title with the options, the timeline, the buttons. */
+internal val CoverTransportHeight = 160.dp
+
+/** How much of its fitted size the picture may give up to that transport. */
+internal const val CoverMinPictureShare = 0.85f
+
+/** At or under this height a compact window draws the short transport, docked or not. */
+internal val ShortWindowMaxHeight = 480.dp
+
+/** A compact window too short for the ordinary transport: a cover screen, half a split screen. */
+internal fun shortWindow(width: Dp, height: Dp, television: Boolean): Boolean =
+    !television && width < CompanionMinWidth && height <= ShortWindowMaxHeight
 
 /** Picture height below which a half-folded screen keeps today's layout. */
 internal val TabletopMinPicture = 160.dp
@@ -103,13 +158,16 @@ internal fun playerStage(
     pictureInPicture: Boolean,
     audioOnly: Boolean,
     companionShown: Boolean,
+    cutoutTop: Dp = 0.dp,
+    cutoutBottom: Dp = 0.dp,
 ): PlayerStage {
     if (television || pictureInPicture) return PlayerStage.Overlay
     if (fold != null && fold.state == FoldState.HalfOpened && fold.axis == FoldAxis.Horizontal &&
         fold.start >= TabletopMinPicture && height - fold.end >= DockMinHeight
     ) {
-        return PlayerStage.Tabletop(pictureBottom = fold.start, dockTop = fold.end)
+        return tabletopStage(width, height, fold, videoAspect, audioOnly, companionShown)
     }
+    coverStage(width, height, fold, videoAspect, audioOnly, cutoutTop, cutoutBottom)?.let { return it }
     if (!companionShown || !companionFits(width, height, videoAspect, television, pictureInPicture, audioOnly)) {
         return PlayerStage.Overlay
     }
@@ -124,18 +182,71 @@ internal fun playerStage(
     )
 }
 
+/**
+ * Half folded on a table. The room the fitted picture leaves above the hinge
+ * decides where the heading goes; the room under the transport, whether the
+ * season joins the dock.
+ */
+private fun tabletopStage(
+    width: Dp,
+    height: Dp,
+    fold: FoldSpanDp,
+    videoAspect: Float,
+    audioOnly: Boolean,
+    companionShown: Boolean,
+): PlayerStage.Tabletop {
+    val wide = PlayerStage.Tabletop(pictureBottom = fold.start, dockTop = fold.end)
+    if (audioOnly || videoAspect <= 0f) return wide
+    val band = minOf(fold.start - fittedPictureHeight(width, fold.start, videoAspect) - UprightPictureMargin, UprightHeadingMax)
+    if (band < UprightHeadingMin) return wide
+    val companionTop = fold.end + UprightTransportHeight
+    return PlayerStage.Tabletop(
+        pictureBottom = fold.start - band,
+        dockTop = fold.end,
+        hinge = fold.start,
+        companionTop = companionTop.takeIf { companionShown && height - it >= UprightCompanionMinHeight },
+    )
+}
+
+/** [PlayerStage.Cover] when the strip holds the transport without shrinking the picture much. */
+private fun coverStage(
+    width: Dp,
+    height: Dp,
+    fold: FoldSpanDp?,
+    videoAspect: Float,
+    audioOnly: Boolean,
+    cutoutTop: Dp,
+    cutoutBottom: Dp,
+): PlayerStage.Cover? {
+    if (fold != null || audioOnly || videoAspect <= 0f || !shortWindow(width, height, television = false)) return null
+    val fitted = fittedPictureHeight(width, height, videoAspect)
+    val picture = minOf(fitted, height - cutoutTop - cutoutBottom - CoverTransportHeight)
+    if (picture < fitted * CoverMinPictureShare) return null
+    return PlayerStage.Cover(pictureTop = cutoutTop, pictureHeight = picture)
+}
+
 /** The room the picture gives up to the docked transport (and the panel). */
 internal fun PlayerStage.pictureInsets(height: Dp): PaddingValues = when (this) {
     PlayerStage.Overlay -> PaddingValues()
+    is PlayerStage.Cover -> PaddingValues(top = pictureTop, bottom = height - pictureTop - pictureHeight)
     is PlayerStage.Tabletop -> PaddingValues(bottom = height - pictureBottom)
     is PlayerStage.Companion -> PaddingValues(bottom = height - pictureHeight)
 }
 
 /** The region the transport fills: the whole window, or its dock. */
-internal fun PlayerStage.controlsModifier(): Modifier = when (this) {
-    PlayerStage.Overlay -> Modifier
-    is PlayerStage.Tabletop -> Modifier.padding(top = dockTop)
-    is PlayerStage.Companion -> Modifier.padding(top = pictureHeight).width(splitStart)
+internal fun PlayerStage.dockModifier(): Modifier = when (this) {
+    PlayerStage.Overlay -> Modifier.fillMaxSize()
+    is PlayerStage.Tabletop -> Modifier.padding(top = dockTop).fillMaxWidth()
+        .then(companionTop?.let { Modifier.height(it - dockTop) } ?: Modifier.fillMaxHeight())
+    is PlayerStage.Companion -> Modifier.padding(top = pictureHeight).width(splitStart).fillMaxHeight()
+    is PlayerStage.Cover -> Modifier.padding(top = pictureTop + pictureHeight).fillMaxSize()
+}
+
+/** The region the season (or the overview) fills; only for a stage that [hasCompanion]. */
+internal fun PlayerStage.companionModifier(): Modifier = when (this) {
+    is PlayerStage.Companion -> Modifier.padding(top = pictureHeight, start = splitEnd).fillMaxSize()
+    is PlayerStage.Tabletop -> Modifier.padding(top = companionTop ?: dockTop).fillMaxSize()
+    else -> Modifier
 }
 
 /** The plain ground under a docked transport, from the picture's edge down. */
@@ -145,6 +256,7 @@ internal fun PlayerDockBackdrop(stage: PlayerStage) {
         PlayerStage.Overlay -> return
         is PlayerStage.Tabletop -> stage.pictureBottom
         is PlayerStage.Companion -> stage.pictureHeight
+        is PlayerStage.Cover -> stage.pictureTop + stage.pictureHeight
     }
     Box(Modifier.padding(top = top).fillMaxSize().background(tv.plurx.app.ui.theme.VideoChrome.background))
 }
@@ -198,17 +310,18 @@ internal const val TransportMaxScale = 96f / 56f
 /**
  * How much larger than the overlay's the docked transport is drawn: as large
  * as the dock allows, up to [TransportMaxScale]. The dock must hold the five
- * buttons across (less 28 dp margins and four gaps) and grows from today's
- * size at 200 dp tall to the largest at 400 dp. The overlay stays at 1.
+ * buttons across (less its margins and four gaps) and grows from the
+ * overlay's size at [DockMinHeight] to the largest at 400 dp. The overlay and
+ * a cover screen stay at 1.
  */
 internal fun PlayerStage.transportScale(width: Dp, height: Dp): Float {
     val (dockWidth, dockHeight) = when (this) {
-        PlayerStage.Overlay -> return 1f
-        is PlayerStage.Tabletop -> width to height - dockTop
+        PlayerStage.Overlay, is PlayerStage.Cover -> return 1f
+        is PlayerStage.Tabletop -> width to (companionTop ?: height) - dockTop
         is PlayerStage.Companion -> splitStart to height - pictureHeight
     }
     val across = (dockWidth - 56.dp - 32.dp) / (48.dp * 4 + 56.dp)
-    val tall = 1f + (TransportMaxScale - 1f) * ((dockHeight - 200.dp) / 200.dp).coerceIn(0f, 1f)
+    val tall = 1f + (TransportMaxScale - 1f) * ((dockHeight - DockMinHeight) / (400.dp - DockMinHeight)).coerceIn(0f, 1f)
     return minOf(across, tall).coerceIn(1f, TransportMaxScale)
 }
 

@@ -32,6 +32,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,11 +54,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -110,6 +114,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -179,6 +184,7 @@ import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Surface
+import tv.plurx.app.ui.theme.VideoChrome
 
 // Each accepted load owns a new controller, even when a refreshed session's
 // decision fields match and only its newly generated HLS master has changed.
@@ -951,11 +957,15 @@ private fun PlayerContent(
     // padding changes.
     val (stageNodeModifier, stageNode) = tv.plurx.app.ui.rememberNodeFold()
     val television = isTelevision(context)
-    val stage = stageNode?.let { node ->
-        playerStage(node.width, node.height, node.span, videoAspectRatio, television, isInPip, plan.isAudioOnly, preferences.playerCompanion)
+    val stageCutout = WindowInsets.displayCutout.asPaddingValues()
+    fun stageFor(companionShown: Boolean): PlayerStage = stageNode?.let { node ->
+        playerStage(
+            node.width, node.height, node.span, videoAspectRatio, television, isInPip, plan.isAudioOnly, companionShown,
+            cutoutTop = stageCutout.calculateTopPadding(), cutoutBottom = stageCutout.calculateBottomPadding(),
+        )
     } ?: PlayerStage.Overlay
-    val companionHidden = stage !is PlayerStage.Companion && stage !is PlayerStage.Tabletop && stageNode != null &&
-        companionFits(stageNode.width, stageNode.height, videoAspectRatio, television, isInPip, plan.isAudioOnly)
+    val stage = stageFor(preferences.playerCompanion)
+    val companionHidden = !stage.hasCompanion && stageFor(companionShown = true).hasCompanion
     // The transport is on screen while docked or while the viewer's chrome is
     // up. Read through a State, so a timer or callback started in another
     // stage sees the stage as it is now (docs/clients/ANDROID-FOLDABLES.md §3).
@@ -966,9 +976,11 @@ private fun PlayerContent(
     // below hides it again.
     LaunchedEffect(stage.docked) { if (!stage.docked) controlsVisible = true }
     // On a table the dock offers the next episode, found by the same lookup
-    // autoplay uses; nothing is offered for a film or a last episode.
-    val tabletopNext by produceState<PlaybackTarget?>(null, itemId, stage is PlayerStage.Tabletop) {
-        value = if (stage is PlayerStage.Tabletop && plan.nextAudiobookPartId == null) {
+    // autoplay uses; nothing is offered for a film or a last episode, nor
+    // where the season itself is in the dock.
+    val offersNext = stage is PlayerStage.Tabletop && !stage.hasCompanion
+    val tabletopNext by produceState<PlaybackTarget?>(null, itemId, offersNext) {
+        value = if (offersNext && plan.nextAudiobookPartId == null) {
             catchingUnlessCancelled { vm.nextEpisode(itemId) }.getOrNull()
         } else null
     }
@@ -1775,7 +1787,7 @@ private fun PlayerContent(
         }
 
         if (stage.docked && !isInPip) PlayerDockBackdrop(stage)
-        if (stage is PlayerStage.Companion && !isInPip && panel == null && blockingFault == null) {
+        if (stage.hasCompanion && !isInPip && panel == null && blockingFault == null) {
             PlayerCompanionPanel(
                 vm = vm,
                 itemId = itemId,
@@ -1786,7 +1798,7 @@ private fun PlayerContent(
                 durationMs = plan.durationMs,
                 onHide = { vm.setPlayerCompanion(false) },
                 onPlayEpisode = onPlayNext,
-                modifier = Modifier.padding(top = stage.pictureHeight, start = stage.splitEnd).fillMaxSize(),
+                modifier = stage.companionModifier(),
             )
         }
 
@@ -1827,9 +1839,8 @@ private fun PlayerContent(
         }
         if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null)) {
             Controls(
-                modifier = stage.controlsModifier(),
-                docked = stage.docked,
-                transportScale = stageNode?.let { stage.transportScale(it.width, it.height) } ?: 1f,
+                stage = stage,
+                window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
                 onNextEpisode = tabletopNext?.let { next -> { playNext(next) } },
                 onShowCompanion = if (companionHidden) { { vm.setPlayerCompanion(true) } } else null,
                 diagnosticGeneration = controller.diagnosticAuthorizationGeneration,
@@ -2122,14 +2133,12 @@ internal fun PGSBitmapOverlay(
 
 @Composable
 internal fun Controls(
-    /** Where the transport sits: the whole window, or a docked region (PlayerStage.kt). */
-    modifier: Modifier = Modifier,
-    /** In its own region below the picture: no scrim, centred rows, never hidden. */
-    docked: Boolean = false,
+    /** Where the transport sits: over the picture, or docked in regions of its own (PlayerStage.kt, PlayerDock.kt). */
+    stage: PlayerStage = PlayerStage.Overlay,
+    /** The player's own size, which the docked regions divide. */
+    window: DpSize = DpSize.Zero,
     /** Shown when the companion panel would fit but the viewer hid it. */
     onShowCompanion: (() -> Unit)? = null,
-    /** Docked: how much larger the transport is drawn (PlayerStage.transportScale). */
-    transportScale: Float = 1f,
     /** Tabletop, for an episode with a next one. */
     onNextEpisode: (() -> Unit)? = null,
     diagnosticGeneration: Long? = null,
@@ -2202,103 +2211,144 @@ internal fun Controls(
         .focusProperties { up = upFromTransport }
         .onFocusChanged { if (it.isFocused) onControlFocused(control) }
 
+    // The shared Tracks → Settings → Info → PiP transport order, once for
+    // every arrangement.
+    val options = buildList {
+        onTracks?.let { tracks ->
+            add(PlayerOption(
+                Icons.Filled.ClosedCaption, "Audio and subtitles", "Subtitles",
+                transportModifier(PlayerControlId.Tracks).remoteAction("player:Tracks", "Audio and subtitles") { tracks(); RemoteOutcome.Applied },
+                tracks,
+            ))
+        }
+        onSettings?.let { add(PlayerOption(Icons.Filled.Tune, "Playback settings", "Settings", transportModifier(PlayerControlId.Settings), it)) }
+        add(PlayerOption(Icons.Filled.Info, "Playback info", "Info", transportModifier(PlayerControlId.Info), onInfo))
+        onPip?.let { add(PlayerOption(Icons.Filled.PictureInPictureAlt, "Picture in picture", "Mini", transportModifier(PlayerControlId.PictureInPicture), it)) }
+    }
+    val dockExtras = buildList {
+        onNextEpisode?.let { add(PlayerOption(Icons.Filled.SkipNext, "Next episode", "Next", onClick = it)) }
+        onShowCompanion?.let { add(PlayerOption(Icons.Filled.VerticalSplit, "Show panel", "Panel", onClick = it)) }
+    }
+
     @Composable
     fun TransportOptions() {
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (onTracks != null) {
-                TvIconButton(
-                    onClick = onTracks,
-                    modifier = transportModifier(PlayerControlId.Tracks).remoteAction("player:Tracks", "Audio and subtitles") { onTracks(); RemoteOutcome.Applied },
-                ) {
-                    Icon(Icons.Filled.ClosedCaption, contentDescription = "Audio and subtitles", tint = Color.White)
+            (options + dockExtras).forEach { option ->
+                TvIconButton(onClick = option.onClick, modifier = option.modifier) {
+                    Icon(option.icon, contentDescription = option.description, tint = Color.White)
                 }
             }
-            if (onSettings != null) {
-                TvIconButton(
-                    onClick = onSettings,
-                    modifier = transportModifier(PlayerControlId.Settings),
-                ) {
-                    Icon(Icons.Filled.Tune, contentDescription = "Playback settings", tint = Color.White)
-                }
-            }
-            TvIconButton(
-                onClick = onInfo,
-                modifier = transportModifier(PlayerControlId.Info),
-            ) {
-                Icon(Icons.Filled.Info, contentDescription = "Playback info", tint = Color.White)
-            }
-            if (onPip != null) {
-                TvIconButton(
-                    onClick = onPip,
-                    modifier = transportModifier(PlayerControlId.PictureInPicture),
-                ) {
-                    Icon(Icons.Filled.PictureInPictureAlt, contentDescription = "Picture in picture", tint = Color.White)
-                }
-            }
-            if (onNextEpisode != null) {
-                TvIconButton(onClick = onNextEpisode) {
-                    Icon(Icons.Filled.SkipNext, contentDescription = "Next episode", tint = Color.White)
-                }
-            }
-            if (onShowCompanion != null) {
-                TvIconButton(onClick = onShowCompanion) {
-                    Icon(Icons.Filled.VerticalSplit, contentDescription = "Show panel", tint = Color.White)
-                }
-            }
-            // Preserve the shared Tracks → Settings → Info → PiP transport order.
-            // Keep the shared transport options contiguous in their contract
-            // order; reporting follows them without intercepting D-pad steps.
+            // Reporting follows the shared options without intercepting D-pad steps.
             tv.plurx.app.diagnostics.DiagnosticReportButton(category="playback",positiveTitle=title,generation=diagnosticGeneration)
         }
     }
 
-    Box(modifier.fillMaxSize()) {
-        if (marquee) {
-            MarqueePlayerHeading(
-                title = title,
-                subtitle = subtitle,
-                mediaFacts = mediaFacts,
-                method = playbackMethod,
-                reasons = playbackReasons,
-                television = formFactor == FormFactor.Television,
-                compact = formFactor == FormFactor.Compact,
-                onClose = onClose,
+    @Composable
+    fun Timeline(touchHeight: Dp, modifier: Modifier = Modifier) {
+        if (durationMs > 0L) {
+            TimelineRow(
+                positionMs = positionMs,
+                durationMs = durationMs,
+                pendingMs = pendingMs,
+                focusRequester = resolvedFocus.timeline,
+                upRequester = if (markerAvailable) resolvedFocus.marker else FocusRequester.Cancel,
+                downRequester = resolvedFocus.requester(
+                    lastFocusedControl.takeIf { it.isTransport } ?: PlayerControlId.PlayPause,
+                ),
+                onFocusChanged = { focused ->
+                    onTimelineFocused(focused)
+                    if (focused) onControlFocused(PlayerControlId.Timeline)
+                },
+                onTouchPreview = onScrub,
+                onTouchCommit = onScrubEnd,
+                touchHeight = touchHeight,
+                modifier = modifier.remoteAction("player:Timeline", "Playback timeline") { RemoteOutcome.Unsupported },
             )
-        } else {
-            Row(
-                Modifier.align(Alignment.TopStart).fillMaxWidth().padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TvIconButton(
-                    onClick = onClose,
-                    modifier = Modifier.focusProperties {
-                        canFocus = formFactor != FormFactor.Television
-                    },
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close", tint = Color.White)
-                }
-            }
         }
+    }
 
+    @Composable
+    fun Buttons(scale: Float = 1f, filled: Boolean = false) {
+        TransportButtons(
+            scale = scale,
+            filled = filled,
+            isPlaying = isPlaying,
+            timelineAbove = durationMs > 0L,
+            focus = resolvedFocus,
+            onFocused = onControlFocused,
+            onPlayPause = onPlayPause,
+            onSeekBack30 = onSeekBack30,
+            onSeekBack = onSeekBack,
+            onSeekForward = onSeekForward,
+            onSeekForward30 = onSeekForward30,
+        )
+    }
+
+    val context = playerContextLine(releaseDate, runtimeLabel)
+    if (stage.docked) {
+        val report = PlayerOption(
+            Icons.Filled.Flag, "Report a problem", "Report", Modifier.testTag("diagnostics-open"),
+        ) { tv.plurx.app.diagnostics.openDiagnosticReport("playback", title, diagnosticGeneration) }
+        DockedTransport(
+            stage = stage,
+            window = window,
+            onClose = onClose,
+            // A cover screen has room for the options beside the title only.
+            options = if (stage is PlayerStage.Cover) options else options + dockExtras + report,
+            title = playerHeading(title, subtitle),
+            heading = { modifier, wide ->
+                DockHeading(
+                    title = playerHeading(title, subtitle),
+                    context = context,
+                    // The panel beside or under the dock already tells the story.
+                    overview = overview.takeUnless { stage.hasCompanion },
+                    wide = wide,
+                    onClose = onClose,
+                    modifier = modifier,
+                    hasFacts = mediaFacts.isNotEmpty() || enhancementStatus != null || marquee && playbackMethod != null,
+                ) {
+                    mediaFacts.forEach { if (marquee) tv.plurx.app.ui.QualityPill(it, VideoChrome.text) else MediaFactChip(it) }
+                    if (marquee) playbackMethod?.let { tv.plurx.app.ui.PlaybackMethodBadge(it, playbackReasons, VideoChrome) }
+                    enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
+                }
+            },
+            timeline = { Timeline(it) },
+            buttons = { Buttons(it, filled = true) },
+        )
+        return
+    }
+    if (shortWindow(window.width, window.height, formFactor == FormFactor.Television) && window != DpSize.Zero) {
+        // Too short for the ordinary transport and no strip to dock in: the
+        // short one over the picture, on solid ground.
+        Box(Modifier.fillMaxSize()) {
+            ShortTransport(
+                title = playerHeading(title, subtitle),
+                onClose = onClose,
+                options = options,
+                timeline = { Timeline(it) },
+                buttons = { Buttons(it, filled = true) },
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(VideoChrome.background),
+            )
+        }
+        return
+    }
+
+    @Composable
+    fun OverlayTransport(modifier: Modifier) {
         Column(
-            Modifier
-                .align(Alignment.BottomCenter)
+            modifier
                 .fillMaxWidth()
-                // A large docked transport spreads over its dock.
-                .then(if (transportScale > 1f) Modifier.fillMaxHeight() else Modifier)
-                .then(
-                    if (docked) Modifier else Modifier.background(
-                        Brush.verticalGradient(
-                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.9f)),
-                        ),
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.9f)),
                     ),
                 )
                 .padding(horizontal = if (formFactor == FormFactor.Compact) 12.dp else 28.dp)
-                .padding(top = if (docked) 56.dp else 72.dp, bottom = 22.dp),
-            verticalArrangement = if (transportScale > 1f) Arrangement.SpaceEvenly else Arrangement.spacedBy(6.dp),
+                .padding(top = if (marquee && formFactor != FormFactor.Television) 24.dp else 72.dp, bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (!marquee) Text(
                 playerHeading(title, subtitle),
@@ -2322,9 +2372,9 @@ internal fun Controls(
                 }
             }
 
-            playerContextLine(releaseDate, runtimeLabel)?.let { context ->
+            context?.let {
                 Text(
-                    context,
+                    it,
                     color = Color.White.copy(alpha = 0.74f),
                     style = MaterialTheme.typography.bodyMedium,
                     maxLines = 1,
@@ -2332,80 +2382,73 @@ internal fun Controls(
             }
 
             overview?.trim()?.takeIf { it.isNotEmpty() }?.let { summary ->
-                Text(
+                // Gives up its lines before the controls give up any height.
+                FittedText(
                     summary,
                     color = Color.White.copy(alpha = 0.88f),
                     style = MaterialTheme.typography.bodyMedium,
                     maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 980.dp),
+                    modifier = Modifier.weight(1f, fill = false).widthIn(max = 980.dp),
                 )
             }
 
-            if (durationMs > 0L) {
-                TimelineRow(
-                    positionMs = positionMs,
-                    durationMs = durationMs,
-                    pendingMs = pendingMs,
-                    focusRequester = resolvedFocus.timeline,
-                    upRequester = if (markerAvailable) resolvedFocus.marker else FocusRequester.Cancel,
-                    downRequester = resolvedFocus.requester(
-                        lastFocusedControl.takeIf { it.isTransport } ?: PlayerControlId.PlayPause,
-                    ),
-                    onFocusChanged = { focused ->
-                        onTimelineFocused(focused)
-                        if (focused) onControlFocused(PlayerControlId.Timeline)
-                    },
-                    onTouchPreview = onScrub,
-                    onTouchCommit = onScrubEnd,
-                    modifier = Modifier.padding(top = 4.dp).remoteAction("player:Timeline", "Playback timeline") { RemoteOutcome.Unsupported },
-                )
-            }
+            Timeline(24.dp, Modifier.padding(top = 4.dp))
 
             BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 4.dp)) {
-                val splitTransport = docked || formFactor == FormFactor.Compact && maxWidth < 700.dp
-                if (!splitTransport) {
+                if (formFactor != FormFactor.Compact || maxWidth >= 700.dp) {
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TransportButtons(
-                            isPlaying = isPlaying,
-                            timelineAbove = durationMs > 0L,
-                            focus = resolvedFocus,
-                            onFocused = onControlFocused,
-                            onPlayPause = onPlayPause,
-                            onSeekBack30 = onSeekBack30,
-                            onSeekBack = onSeekBack,
-                            onSeekForward = onSeekForward,
-                            onSeekForward30 = onSeekForward30,
-                        )
+                        Buttons()
                         Spacer(Modifier.weight(1f))
                         TransportOptions()
                     }
                 } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp * transportScale)) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                            TransportButtons(
-                                scale = transportScale,
-                                isPlaying = isPlaying,
-                                timelineAbove = durationMs > 0L,
-                                focus = resolvedFocus,
-                                onFocused = onControlFocused,
-                                onPlayPause = onPlayPause,
-                                onSeekBack30 = onSeekBack30,
-                                onSeekBack = onSeekBack,
-                                onSeekForward = onSeekForward,
-                                onSeekForward30 = onSeekForward30,
-                            )
-                        }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                            TransportOptions()
-                        }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) { Buttons() }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) { TransportOptions() }
                     }
                 }
             }
+        }
+    }
+
+    if (marquee) {
+        // One column, so the transport starts where the heading ends whatever
+        // height its pills take.
+        Column(Modifier.fillMaxSize()) {
+            MarqueePlayerHeading(
+                title = title,
+                subtitle = subtitle,
+                mediaFacts = mediaFacts,
+                method = playbackMethod,
+                reasons = playbackReasons,
+                television = formFactor == FormFactor.Television,
+                compact = formFactor == FormFactor.Compact,
+                onClose = onClose,
+            )
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
+                OverlayTransport(Modifier)
+            }
+        }
+    } else {
+        Box(Modifier.fillMaxSize()) {
+            Row(
+                Modifier.align(Alignment.TopStart).fillMaxWidth().padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TvIconButton(
+                    onClick = onClose,
+                    modifier = Modifier.focusProperties {
+                        canFocus = formFactor != FormFactor.Television
+                    },
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close", tint = Color.White)
+                }
+            }
+            OverlayTransport(Modifier.align(Alignment.BottomCenter))
         }
     }
 }
@@ -2443,6 +2486,8 @@ private fun SeekArrows(count: Int, backward: Boolean, label: String, extent: Dp 
 private fun TransportButtons(
     /** 1 everywhere but a roomy dock; see PlayerStage.transportScale. */
     scale: Float = 1f,
+    /** In a dock the play button is the screen's one primary action and carries the accent. */
+    filled: Boolean = false,
     isPlaying: Boolean,
     timelineAbove: Boolean,
     focus: PlayerControlFocus,
@@ -2495,13 +2540,14 @@ private fun TransportButtons(
         }
         TvIconButton(
             onClick = onPlayPause,
-            modifier = modifier(PlayerControlId.PlayPause, 56.dp * scale),
+            modifier = modifier(PlayerControlId.PlayPause, 56.dp * scale)
+                .then(if (filled) Modifier.background(MaterialTheme.colorScheme.primary, CircleShape) else Modifier),
         ) {
             Icon(
                 if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 contentDescription = if (isPlaying) "Pause" else "Play",
-                tint = Color.White,
-                modifier = Modifier.size(42.dp * scale),
+                tint = if (filled) MaterialTheme.colorScheme.onPrimary else Color.White,
+                modifier = Modifier.size((if (filled) 32.dp else 42.dp) * scale),
             )
         }
         TvIconButton(onClick = onSeekForward, modifier = modifier(PlayerControlId.SkipForward, skip)) {

@@ -10,6 +10,7 @@ import org.junit.Test
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.livetv.liveTvHoldsPicture
+import tv.plurx.app.livetv.LiveTvUprightMinGuide
 import tv.plurx.app.livetv.liveTvTabletopPicture
 
 class WindowFoldTest {
@@ -120,6 +121,10 @@ class WindowFoldTest {
         assertNull(liveTvTabletopPicture(NodeFold(850.dp, 450.dp, table)))
         assertNull(liveTvTabletopPicture(NodeFold(850.dp, 760.dp, null)))
         assertNull(liveTvTabletopPicture(null))
+        // An upright clamshell keeps the phone browser, which needs more below the hinge.
+        val upright = FoldSpanDp(FoldState.HalfOpened, FoldAxis.Horizontal, 498.dp, 498.dp)
+        assertEquals(498.dp, liveTvTabletopPicture(NodeFold(408.dp, 997.dp, upright), LiveTvUprightMinGuide))
+        assertNull(liveTvTabletopPicture(NodeFold(408.dp, 780.dp, upright), LiveTvUprightMinGuide))
     }
 
     @Test
