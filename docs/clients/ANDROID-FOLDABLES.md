@@ -96,11 +96,63 @@ the input contract's inline chrome already describes: idle and a tap on the
 picture do nothing, and Back leaves at once instead of hiding first
 (`dockedOutcome`).
 
+Half folded on a table it does go dark (`player/DockDimming.kt`). Dimming is
+a look, not hiding: the controls stay composed, the contract's outcomes are
+unchanged, and Back still leaves at once. After 5 s without a touch or key
+while the film plays, everything outside the picture fades to black in
+600 ms (back up in 150 ms; at once with animations off), leaving the title,
+the time left, a thin progress line and the pause button's outline (or the
+pad's) very dim, with "Touch anywhere to bring the controls back". The
+picture's own brightness never changes. The first touch anywhere, the
+picture included, and the first key (its repeats and release too) only
+bring the controls back; Back and the volume keys keep their meaning.
+`dockDimArmed` decides it: not while paused, buffering, failed, with a
+panel, menu, sheet or pinned stats strip open, while a seek is pending,
+while Skip intro or credits is offered (a skip taken in the dark would cost
+two touches, and the offer lasts a minute or two), or with touch
+exploration on, where the first touch is TalkBack's. The season list in the
+dock goes dark too; it stays composed under the dark layer, so its scroll
+position survives.
+
+On a table the viewer can trade the buttons for a touchpad
+(`player/PlayerTouchpad.kt`, the viewer preference `playerTouchpad`, off by
+default). The switch is an option like the others, "Touchpad" one way and
+"Buttons" the other. In the options row where every option keeps 56 dp with
+it (a book foldable's row holds eight); on a clamshell, whose row already
+holds up to seven in 376 dp, it sits at the end of the title's line, where
+the heading band above the hinge has the height (`touchpadSwitchInRow`).
+In touchpad mode the heading and a thin timeline (elapsed, a line, the
+total; nothing to grab) stay above the hinge on an upright clamshell and at
+the top of the dock on a wide screen; below them one rounded pad fills the
+dock, and Subtitles, Next episode where offered and Buttons sit under it.
+The season list gives its room to the pad (`withTouchpad`).
+
+On the pad a gesture locks to the axis it first moves along past the touch
+slop. Across the middle it scrubs relative to where the film is, five
+minutes per pad width (under a second per dp on a clamshell's pad: a line of
+dialogue can be found again; long jumps are the timeline's), through the
+same pending seek the timeline uses, seeking once on lift; a cancelled
+gesture or a second finger seeks nowhere. A tap plays or pauses. Up or down
+the 72 dp left strip sets this window's brightness (never the system
+setting; the window's own value is put back when the player leaves or the
+table ends), the right strip the media volume. The pad is excluded from the
+system Back swipe. To TalkBack the pad is one node whose click plays or
+pauses, with Back and Forward 10 seconds as actions, and the strips are
+adjustable sliders; with touch exploration on the pad takes no gestures.
+
+While a seek is pending on a table, from the pad, the timeline or a key, a
+card over the picture shows the target time and how far it is (+3:10).
+When the file's chapters (from the item's file record) hold the target, the
+card adds the chapter's title and its still from
+`/files/{id}/chapters/{index}/thumb`; without one (no chapters, a 404, still
+loading) it is the same card with the words alone. The server keeps no
+per-frame previews.
+
 Visibility is state, not a moment: what is on screen is the viewer's chrome
 request or the docked stage (`DockedChrome`), read through a `State`, so a
 timer or callback started before a fold sees the stage as it is now. The idle
 timer does not run while docked (`idleHideArmed`); undocking shows the overlay
-chrome and the timer hides it again.
+chrome and the timer hides it again. The dark dock above has its own wait.
 
 The docked transport grows with its dock (`transportScale`): from today's
 size at 248 dp of dock to the approved 96 dp play and 68 dp skips at 400 dp,

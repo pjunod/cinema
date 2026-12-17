@@ -602,6 +602,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setPlaybackInfoMode(mode: String) = updatePreferences { copy(playbackInfoMode = mode) }
     fun setPlayerCompanion(shown: Boolean) = updatePreferences { copy(playerCompanion = shown) }
+    fun setPlayerTouchpad(on: Boolean) = updatePreferences { copy(playerTouchpad = on) }
 
     /**
      * Settings → Playback → "Prepared replacement".

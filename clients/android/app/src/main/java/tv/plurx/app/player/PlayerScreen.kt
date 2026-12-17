@@ -963,7 +963,13 @@ private fun PlayerContent(
             cutoutTop = stageEdges.calculateTopPadding(), cutoutBottom = stageEdges.calculateBottomPadding(),
         )
     } ?: PlayerStage.Overlay
-    val stage = stageFor(preferences.playerCompanion)
+    val stage = stageFor(preferences.playerCompanion).withTouchpad(preferences.playerTouchpad)
+    val touchpad = rememberDockTouchpad(
+        stage, preferences.playerTouchpad, vm::setPlayerTouchpad,
+        onScrubCancel = { pendingMs = null; lastInteraction += 1 },
+        chapters = plan.source?.chapters.orEmpty(), fileId = plan.fileId,
+    )
+    val dimmer = remember { DockDimmer() }
     // A stage change disposes the timeline a finger may be dragging, and the
     // drag then never ends. Nothing was chosen, so the preview is dropped.
     LaunchedEffect(stage::class) { pendingMs = null }
@@ -1674,6 +1680,7 @@ private fun PlayerContent(
             .testTag(controller.lastTimeToFirstFrameMs?.let { "plurx-first-frame-$it" } ?: "plurx-first-frame-pending")
             .focusRequester(surfaceFocusRequester)
             .focusable()
+            .dockDimInput(dimmer)
             .playerInputAdapter(surface = playerSurface, state = ::inputState) { outcome, input, repeats ->
                 repeatCount = repeats
                 applyOutcome(outcome, input)
@@ -1853,6 +1860,7 @@ private fun PlayerContent(
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
                 onNextEpisode = tabletopNext?.let { next -> { playNext(next) } },
                 onShowCompanion = if (companionHidden) { { vm.setPlayerCompanion(true) } } else null,
+                touchpad = touchpad,
                 diagnosticGeneration = controller.diagnosticAuthorizationGeneration,
                 title = plan.title,
                 subtitle = plan.subtitle,
@@ -1949,6 +1957,20 @@ private fun PlayerContent(
                 } else null,
             )
         }
+
+        DockDimLayer(
+            dimmer,
+            armed = dockDimArmed(
+                tabletop = stage is PlayerStage.Tabletop, playing = isPlaying,
+                waiting = findingNext || progressFault != null, failed = blockingFault != null,
+                panelOpen = panel != null || remoteTrackMenu != null || enhancementJob != null || stripPinned,
+                scrubbing = pendingMs != null,
+                skipOffered = activeMarker != null && !(preferences.autoSkip && activeMarker.isAutoSkipEligible),
+                touchExploration = touchExplorationOn(),
+            ),
+            interaction = lastInteraction, stage = stage, title = playerHeading(plan.title, plan.subtitle),
+            positionMs = positionMs, durationMs = plan.durationMs, touchpad = touchpad.on,
+        )
 
         when (if (isInPip || blockingFault != null) null else panel) {
             PlayerPanel.Tracks -> TrackMenu(
@@ -2151,6 +2173,8 @@ internal fun Controls(
     onShowCompanion: (() -> Unit)? = null,
     /** Tabletop, for an episode with a next one. */
     onNextEpisode: (() -> Unit)? = null,
+    /** Tabletop: the switch to the touchpad and the pad's state (PlayerTouchpad.kt). */
+    touchpad: DockTouchpad? = null,
     diagnosticGeneration: Long? = null,
     title: String,
     subtitle: String? = null,
@@ -2213,7 +2237,9 @@ internal fun Controls(
     // The timeline row is composed only when a duration is known, so pointing
     // `up` at its requester on an unknown-duration stream aimed focus at a
     // node that was never attached.
-    val upFromTransport = if (durationMs > 0L) resolvedFocus.timeline else FocusRequester.Cancel
+    val pad = touchpad?.takeIf { stage is PlayerStage.Tabletop }
+    // The pad's thin timeline takes no focus.
+    val upFromTransport = if (durationMs > 0L && pad?.on != true) resolvedFocus.timeline else FocusRequester.Cancel
 
     @Composable
     fun transportModifier(control: PlayerControlId): Modifier = Modifier
@@ -2225,20 +2251,22 @@ internal fun Controls(
     // every arrangement.
     // Keep the shared transport options contiguous in their contract
     // order; reporting follows them without intercepting D-pad steps.
+    val tracksOption = onTracks?.let { tracks ->
+        PlayerOption(
+            Icons.Filled.ClosedCaption, "Audio and subtitles", "Subtitles",
+            transportModifier(PlayerControlId.Tracks).remoteAction("player:Tracks", "Audio and subtitles") { tracks(); RemoteOutcome.Applied },
+            tracks,
+        )
+    }
+    val nextOption = onNextEpisode?.let { PlayerOption(Icons.Filled.SkipNext, "Next episode", "Next", onClick = it) }
     val options = buildList {
-        onTracks?.let { tracks ->
-            add(PlayerOption(
-                Icons.Filled.ClosedCaption, "Audio and subtitles", "Subtitles",
-                transportModifier(PlayerControlId.Tracks).remoteAction("player:Tracks", "Audio and subtitles") { tracks(); RemoteOutcome.Applied },
-                tracks,
-            ))
-        }
+        tracksOption?.let(::add)
         onSettings?.let { add(PlayerOption(Icons.Filled.Tune, "Playback settings", "Settings", transportModifier(PlayerControlId.Settings), it)) }
         add(PlayerOption(Icons.Filled.Info, "Playback info", "Info", transportModifier(PlayerControlId.Info), onInfo))
         onPip?.let { add(PlayerOption(Icons.Filled.PictureInPictureAlt, "Picture in picture", "Mini", transportModifier(PlayerControlId.PictureInPicture), it)) }
     }
     val dockExtras = buildList {
-        onNextEpisode?.let { add(PlayerOption(Icons.Filled.SkipNext, "Next episode", "Next", onClick = it)) }
+        nextOption?.let(::add)
         onShowCompanion?.let { add(PlayerOption(Icons.Filled.VerticalSplit, "Show panel", "Panel", onClick = it)) }
     }
 
@@ -2306,12 +2334,18 @@ internal fun Controls(
         val report = PlayerOption(
             Icons.Filled.Flag, "Report a problem", "Report", Modifier.testTag("diagnostics-open"),
         ) { tv.plurx.app.diagnostics.openDiagnosticReport("playback", title, diagnosticGeneration) }
+        val switchInRow = pad != null && !pad.on && touchpadSwitchInRow(window.width - 48.dp, options.size + dockExtras.size + 1)
         DockedTransport(
             stage = stage,
             window = window,
             onClose = onClose,
             // A cover screen has room for the options beside the title only.
-            options = if (stage is PlayerStage.Cover) options else options + dockExtras + report,
+            options = when {
+                stage is PlayerStage.Cover -> options
+                pad?.on == true -> listOfNotNull(tracksOption, nextOption, touchpadSwitch(pad))
+                switchInRow -> options + dockExtras + report + touchpadSwitch(pad!!)
+                else -> options + dockExtras + report
+            },
             title = playerHeading(title, subtitle),
             heading = { modifier, wide ->
                 DockHeading(
@@ -2323,6 +2357,7 @@ internal fun Controls(
                     onClose = onClose,
                     modifier = modifier,
                     hasFacts = mediaFacts.isNotEmpty() || enhancementStatus != null || marquee && playbackMethod != null,
+                    action = pad?.takeIf { !it.on && !switchInRow }?.let(::touchpadSwitch),
                 ) {
                     mediaFacts.forEach { if (marquee) tv.plurx.app.ui.QualityPill(it, VideoChrome.text) else MediaFactChip(it) }
                     if (marquee) playbackMethod?.let { tv.plurx.app.ui.PlaybackMethodBadge(it, playbackReasons, VideoChrome) }
@@ -2332,6 +2367,19 @@ internal fun Controls(
             timeline = { Timeline(it) },
             buttons = { Buttons(it, filled = true) },
             notice = notice,
+            pad = pad?.takeIf { it.on }?.let { touch ->
+                { modifier ->
+                    TouchPad(
+                        positionMs, durationMs, pendingMs, isPlaying, onScrub, onScrubEnd, touch.onScrubCancel,
+                        onPlayPause, onSeekBack, onSeekForward, touch.brightness,
+                        transportModifier(PlayerControlId.PlayPause), modifier,
+                    )
+                }
+            },
+            thinTimeline = { ThinTimeline(positionMs, durationMs, pendingMs, it) },
+            preview = pendingMs?.takeIf { stage is PlayerStage.Tabletop }?.let { target ->
+                { modifier -> ScrubPreviewCard(target, positionMs, pad?.chapterAt?.invoke(target), modifier) }
+            },
         )
         return
     }
