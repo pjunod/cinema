@@ -29,6 +29,7 @@ function harness({hdr,videoHdr=false,withListener=true,pqProbed=true}){
   vm.runInContext([constDeclaration("player/decode-tiers.js","HEVC_TIERS"),
     declaration("detail/dynamic-range.js","displayIsHdr"),
     declaration("player/decode-tiers.js","hevcTierSummary"),
+    declaration("player/decode-tiers.js","browserAudioCodecs"),
     declaration("player/decode-tiers.js","buildPlayCaps"),
     declaration("player/decode-tiers.js","capsQuery"),
     declaration("player/decode-tiers.js","rebuildPlayCapsForDisplay"),

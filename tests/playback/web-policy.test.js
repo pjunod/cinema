@@ -893,6 +893,7 @@ test("the document this browser actually builds is one the server can read", () 
     "window",
     "displayIsHdr",
     [
+      shippedSource("browserAudioCodecs"),
       shippedSource("buildPlayCaps"),
       shippedSource("capsDocument"),
       shippedSource("capsDocumentIsUsable"),
@@ -5549,6 +5550,7 @@ function hevcHarness({
       shippedSource("hevcTiersSync"),
       shippedSource("progressiveHevcSampleEntries"),
       shippedSource("hevcTiersMediaCapabilities"),
+      shippedSource("browserAudioCodecs"),
       shippedSource("buildPlayCaps"),
       shippedSource("capsQuery"),
       "return {HEVC_TIERS, hevcTierSummary, hevcTiersSync," +
@@ -6022,6 +6024,22 @@ test("every surface paints the badge from the same four answers", () => {
 
   player.deliveredRange = "hdr10";
   assert.equal(playerRangeBadge(p7).text, "DV P7 → HDR10");
+});
+
+test("a slow native copy rechecks route evidence after attachment", () => {
+  const info={session_id:"native",playlist_url:"/native.m3u8",start_seconds:0};
+  const direct={audio:["aac"]}, native={audio:["aac","ac3"]};
+  const player={copyHls:true,capsSnapshot:direct,mediaAttachment:{},sessionAudioClaims:new WeakMap([[info,native]])};
+  const checked=[];
+  const attach=new PlaybackContextFunction("PLAYER","scheduleAudioRouteCheck",[
+    "function renderPlayerInfo(){} function attachHls(){} function stopPlaybackControl(){} function startPlaybackControl(){}",
+    ...["markPlaybackControlSeekExecuted","samplePlaybackPresentationClock","effectiveHdrProcessing",
+      "clearEffectiveProcessing","playbackEnhancementFromWire","attachSession"].map(shippedSource),
+    "return attachSession;",
+  ].join("\n"))(player,()=>checked.push([player.sessionId,player.capsSnapshot.audio]));
+  attach({},player,info,0);
+  assert.deepEqual(checked,[["native",["aac","ac3"]]]);
+  assert.deepEqual(direct.audio,["aac"]);
 });
 
 test("a session that lands on a different range repaints the badge", () => {
@@ -7536,7 +7554,7 @@ test("the browser claims its output's channels for the codecs it decodes, never 
     2,
   );
   const sinks = surround.browserAudioSinks("aac,mp3,opus,flac,eac3", 6);
-  assert.deepEqual(sinks.map((sink) => sink.codec), ["aac", "mp3", "flac", "eac3"]);
+  assert.deepEqual(sinks.map((sink) => sink.codec), ["aac", "mp3", "opus", "flac", "eac3"]);
   for (const sink of sinks) {
     assert.equal(sink.max_channels, 6);
     assert.equal(sink.passthrough, false);
@@ -7565,6 +7583,97 @@ test("the browser claims its output's channels for the codecs it decodes, never 
   assert.equal("audio_sink_version" in legacy, false, "no claim, no version");
   const unknown = helpers({}).browserAudioSinks("aac,ac3", helpers({}).browserOutputChannels());
   assert.deepEqual(unknown.map((sink) => sink.max_channels), [2, 2], "unknown output stays stereo");
+});
+
+test("direct and progressive claims exclude MSE-only audio and retain native files", () => {
+  const build = new Function("window", "document", [
+    "function displayIsHdr(){return false;}",
+    shippedSource("browserAudioCodecs"),
+    shippedSource("browserAudioSinks"),
+    shippedSource("buildPlayCaps"),
+    shippedSource("capsQuery"),
+    "return {buildPlayCaps, browserAudioCodecs, browserAudioSinks, capsQuery};",
+  ].join("\n"));
+  const doc = { createElement: () => ({ canPlayType: type =>
+    ['audio/flac', 'audio/webm; codecs="opus"', 'audio/mp4; codecs="ac-3"'].includes(type) ? "probably" :
+      type === 'audio/mp4; codecs="ec-3"' ? "maybe" : "" }) };
+  const mse = { isTypeSupported: type => type === 'audio/mp4; codecs="ec-3"' };
+  const h = build({ ManagedMediaSource: mse }, doc);
+  const caps = h.buildPlayCaps({});
+  assert.equal(caps.acodec, "aac,mp3,opus,flac,ac3");
+  assert.equal(new URLSearchParams(h.capsQuery(caps)).get("acodec"), caps.acodec);
+  assert.equal(h.browserAudioCodecs("native"), "aac,mp3,ac3");
+  assert.equal(h.browserAudioCodecs("hlsjs"), "aac,mp3,eac3");
+  const sinks = h.browserAudioSinks(caps.acodec, 6);
+  assert.deepEqual(sinks.map(s => s.codec), caps.acodec.split(","));
+  assert.ok(sinks.every(s => !s.limits), "MIME support proves no layout or rate tuple");
+  assert.equal(build({}, doc).browserAudioCodecs("hlsjs"), "aac,mp3");
+});
+
+asyncTest("local and shared create retries keep the original transport and audio claim", async () => {
+  for (const kind of ["local", "shared"]) {
+    const player = { sessionId: "old", capsSnapshot: USABLE_CAPS_DOCUMENT };
+    const run = new Function("PLAYER", "kind", [
+      'const PLAYBACK_ID="play", SERVER={}, bodies=[];',
+      'const window={MediaSource:{isTypeSupported:t=>t.includes("ec-3")}}, document={createElement:()=>({canPlayType:()=>""})};',
+      'function playbackFileContext(){return {source_ref:{kind}};} function playbackFileApiPath(){return "/";}',
+      'function plannedHlsTransport(){return bodies.length?"native":"hlsjs";}',
+      'function browserOutputChannelsCached(){return bodies.length?2:6;} function qualityForce(){return "auto";}',
+      'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
+      'const PlaybackPolicy={classifyStreamFailure:()=>null,createRetryStep:()=>({action:"retry",delayMs:0}),streamFailureOverlay:()=>null};',
+      'function raisePlaybackSurface(){} function clientLog(){} function playbackContext(){} function playbackRetryDelay(){}',
+      'function post(body){bodies.push(body);if(bodies.length===1)throw {streamFailure:{status:503,code:"pending"}};return {bodies};}',
+      'function api(url, {body}){return post(body);} const SHARED_DECISION={start:(ctx,body)=>post(body)};',
+      ...["browserAudioCodecs","browserAudioSinks","capsDocumentIsUsable","openSession","openSessionRetryingNotYet"].map(shippedSource),
+      'return openSessionRetryingNotYet;',
+    ].join("\n"))(player, kind);
+    const response = await run(7, { copy: true, split_audio: true }, null, { preparation: {}, context: "open" });
+    const [first, replay] = response.bodies;
+    assert.equal(first.transport, "hlsjs");
+    assert.deepEqual(first.caps.audio, ["aac", "mp3", "eac3"]);
+    assert.deepEqual(replay, first);
+    assert.deepEqual(player.sessionAudioClaims.get(response).audio_sinks, first.caps.audio_sinks);
+  }
+});
+
+asyncTest("HEVC copy creates use native audio evidence and leave the incumbent unchanged", async () => {
+  const player = { sessionId: "old", source: { video_codec: "hevc" }, capsSnapshot: USABLE_CAPS_DOCUMENT };
+  const open = new PlaybackContextFunction("PLAYER", [
+    'const PLAYBACK_ID="play", SERVER={}, window={MediaSource:{isTypeSupported:t=>t.includes("ec-3")}};',
+    'const document={createElement:()=>({canPlayType:t=>t.includes("ac-3")?"probably":""})};',
+    'function plannedHlsTransport(hevc){return hevc?"native":"hlsjs";}',
+    'function browserOutputChannelsCached(){return 2;} function qualityForce(){return "auto";}',
+    'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
+    'async function api(url, {body}){return {body};}',
+    ...["browserAudioCodecs","browserAudioSinks","capsDocumentIsUsable","openSession"].map(shippedSource),
+    'return openSession;',
+  ].join("\n"))(player);
+  for (const [copy, codec] of [[true, "ac3"], [false, "eac3"]]) {
+    const response = await open(7, { copy });
+    const { caps } = response.body;
+    assert.deepEqual(caps.audio, ["aac", "mp3", codec]);
+    assert.deepEqual(caps.audio_sinks.map(s => s.codec), caps.audio);
+    assert.deepEqual(player.sessionAudioClaims.get(response).audio, caps.audio);
+    assert.equal(player.capsSnapshot, USABLE_CAPS_DOCUMENT);
+  }
+});
+
+test("audio route keys preserve path tuples and decoder ceilings", () => {
+  const first = { path: "decode", profile: "eac3", layout: "stereo", sample_rate_hz: 44100, objects: false };
+  const second = { ...first, layout: "5.1(side)", sample_rate_hz: 48000 };
+  const claim = (paths, version = 1, max = 6) => [{ codec: "eac3", max_channels: 6,
+    evidence: { decode: true, decode_max_channels: max }, limits: { version, paths } }];
+  const installedSinks = claim([first, second]);
+  assert.equal(policy.audioRouteChanged(installedSinks, claim([second, first, first])), false);
+  for (const currentSinks of [
+    claim([first, second], 2), claim([first, second], 1, 8),
+    claim([{ ...first, sample_rate_hz: 48000 }, { ...second, sample_rate_hz: 44100 }]),
+    ...[{ path: "offload" }, { profile: "ac3" }, { objects: true }, { layout: "5.1" }]
+      .map(change => claim([{ ...first, ...change }, second])),
+  ]) {
+    assert.equal(policy.audioRouteReopenAction({ method: "transcode", sessionId: "s",
+      installedSinks, currentSinks }).action, "reopen");
+  }
 });
 
 test("an audio route change reopens only a server session whose canonical claim changed", () => {
@@ -7655,6 +7764,7 @@ asyncTest("a quiet devicechange reopens the running session once with the new cl
     "function setTimeout(fn){timers.push(fn);return timers.length;} function clearTimeout(id){timers[id-1]=null;}",
     "const PLAY_OPEN_GATE={current:()=>true};",
     "function browserOutputChannelsCached(){return state.channels;}",
+    "function plannedHlsTransport(){return 'hlsjs';}function browserAudioCodecs(){return state.codecs||PLAY_CAPS.acodec;}",
     shippedSource("browserAudioSinks"),
     "function restartPendingPlaybackOpen(p,reason){state.restarts.push(reason);return true;}",
     "async function requestPlaybackMediaChange(p,change){state.changes.push({change,caps:p.capsSnapshot});",
@@ -7701,11 +7811,22 @@ asyncTest("a quiet devicechange reopens the running session once with the new cl
   assert.equal(await h.checkAudioRoute(p), false);
   assert.equal(state.changes.length, 2, "the same refused attempt is not repeated");
 
+  state.refuse = false;
+  state.channels = 6;
+  state.codecs = "aac";
+  assert.equal(await h.checkAudioRoute(p), true, "decoder loss with unchanged output width");
+  assert.deepEqual(p.capsSnapshot.audio, ["aac"], "the flat claim forgets the stale decoder too");
+  assert.deepEqual(p.capsSnapshot.audio_sinks.map(s => s.codec), ["aac"]);
+
+  state.codecs = "aac,opus";
+  assert.equal(await h.checkAudioRoute(p), true, "an Opus-only change also renegotiates");
+  assert.deepEqual(p.capsSnapshot.audio, ["aac", "opus"]);
+
   // Direct play has no session to renegotiate.
   const direct = { sessionId: null, method: "direct_play", capsSnapshot: installed };
   h.setPlayer(direct);
   assert.equal(await h.checkAudioRoute(direct), false);
-  assert.equal(state.changes.length, 2);
+  assert.equal(state.changes.length, 4);
 });
 
 test("fenced retirement followed by native error 3 reopens once without codec blame", () => {
