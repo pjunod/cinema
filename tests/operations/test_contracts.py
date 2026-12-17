@@ -2228,6 +2228,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("group: plurx-browser-heavy", web_layout)
         self.assertNotIn("group: plurx-browser-heavy", vod_web)
         self.assertIn("--case suspend-resume", vod_web)
+        self.assertIn("cargo build --locked -p plurxd --features cluster", vod_web)
+        self.assertIn('--server "${CARGO_TARGET_DIR:-target}/debug/plurxd"', vod_web)
         self.assertIn("docs/streaming/VOD-STEADY-ACCEPTANCE-HANDOFF.md", vod_web)
         self.assertIn(
             "if: needs.scope.outputs.release_build == 'true' || "
@@ -3062,7 +3064,9 @@ assert.equal(context.ACT_TIMER, null);
             "make fast-rust-gate",
         )
         gate = makefile.split("\nfast-rust-gate:", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets -- -D warnings", gate)
+        self.assertIn("$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings", gate)
+        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster -- -D warnings", gate)
+        self.assertIn("standalone-graph-check", gate)
         self.assertIn("$(MAKE) hiqlite-vendor-clippy", gate)
         self.assertNotIn("check --workspace", gate)
         # Full-suite execution belongs to manual CI. Exact step/command lists
@@ -3460,10 +3464,10 @@ assert.equal(context.ACT_TIMER, null);
             self.assertEqual(len(matching), 1, test_name)
             command = matching[0]
             if test_name in serving_fence_tests:
-                self.assertIn("cargo test --locked -p plurxd-cluster --lib", command)
+                self.assertIn("cargo test --locked -p plurxd-cluster --features cluster --lib", command)
                 self.assertIn(f"serving_fence::tests::{test_name}", command)
             else:
-                self.assertIn("cargo test --locked -p plurxd-http --lib", command)
+                self.assertIn("cargo test --locked -p plurxd-http --features cluster --lib", command)
             self.assertIn("-- --exact", command)
 
         core_snapshot_tests = (
@@ -3781,6 +3785,15 @@ assert.equal(context.ACT_TIMER, null);
                 "Run format, Clippy, unit, and SQLite contracts"], "run"),
             "make ci-rust-gate",
         )
+        steps = workflow_step_blocks(job)
+        fixtures = steps["Prepare durable storage for Rust fixtures"]
+        full_suite = steps["Run format, Clippy, unit, and SQLite contracts"]
+        cleanup = steps["Remove temporary Rust fixture storage"]
+        self.assertEqual(workflow_step_scalar(fixtures, "if"), workflow_step_scalar(full_suite, "if"))
+        self.assertIn('mktemp -d -- "$GITHUB_WORKSPACE/.plurx-rust.', fixtures)
+        self.assertIn("require_custody_filesystem(sys.argv[1])", fixtures)
+        self.assertIn("TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}", full_suite)
+        self.assertIn("always() && steps.rust-fixture-storage.outputs.path != ''", cleanup)
         self.assertNotIn("codegen-units", job)
         self.assertNotIn("CARGO_PROFILE_", job)
         self.assertNotIn("continue-on-error", job)
@@ -6658,6 +6671,9 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("--publish 127.0.0.1:0:32400", drill)
         self.assertIn("--user 0:0", drill)
         self.assertIn("plurxd cluster backup", drill)
+        self.assertIn("plurx-native-backup-*)", drill)
+        self.assertIn('test "$backup_backend" = sqlite', drill)
+        self.assertIn('test "$backup_instance" = "$instance_source"', drill)
         self.assertIn("--token-file /tmp/restore-smoke.token", drill)
         self.assertIn("umask 077", drill)
         self.assertNotIn("--token ", drill)
@@ -6727,8 +6743,8 @@ assert.equal(context.ACT_TIMER, null);
                     if "--token-file" not in args or delivered != TOKENS["admin"]:
                         sys.exit(2)
                     print('{{"status": "ok", "path": '
-                          '"/var/lib/plurx/backups/plurx-backup-20260926T000000Z-stub",'
-                          ' "manifest": {{"cluster_id": "stub"}}}}')
+                          '"/var/lib/plurx/backups/plurx-native-backup-20260926T000000Z-stub",'
+                          ' "manifest": {{"storage_backend": "sqlite", "instance_id": "stub-instance"}}}}')
                 elif verb == "run" and "--data-dir" in args:
                     marker = state / "restored"
                     if marker.exists():

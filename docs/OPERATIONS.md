@@ -3364,31 +3364,30 @@ with a newly issued token. Never copy the removed directory back into service.
 
 ## Rolling upgrades
 
-Settings → Cluster reports each node's build, media protocol and owner
-eligibility. Placement requires a fresh, exact-protocol advertisement, an
-available encoder and egress. Build skew alone permits placement.
+Settings → Cluster shows builds, protocols and owner eligibility.
+Placement requires matching protocols and enough encoder and egress capacity.
+Builds may differ.
 
-1. Upgrade one node at a time. Confirm readiness, the reported protocol and
-   owner eligibility.
-2. Keep an eligible owner in each active ingress cohort.
-3. Drain old ingress and its sessions before upgrading the last old node.
+Upgrade one node at a time. Check readiness, protocol and eligibility.
+Keep one eligible owner per ingress cohort. Drain its old ingress and
+sessions before upgrading the last node.
 
-Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
-here. Newest first:
+Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 
+- 2026-12-16 · protocol 26 verifies sibling tracks and receiver limits.
+- 2026-12-16 · protocol 25 adds route limits and encoded VOD companions.
+  Drain companions before either rollback.
 - 2026-12-10: protocol 24 reads claim `decode_max_channels`.
 - 2026-12-09: 23 adds SessionRequest `speaker_atmos_source`.
 - 2026-12-07: 22 names a delivery's companion audio; 21 adds `route` reopens.
 - 2026-12-06: 20 — bounded planning: `bounded_planning` offers,
   signed `whole_planner_quote`, Prepare purpose `whole_planner_create`.
-- 2026-12-03: 19 keeps the HDR10+ peak decision on remote starts
-  and recovery; a conflict retries with a new request ID.
-- 2026-12-01: 18 carries muxed fMP4 audio claim and delivery
-  for qualified TrueHD.
-- 2026-11-30: 17 lets the split VOD soundtrack identity bind a
-  prepared TrueHD proof.
-- 2026-11-28: 16 — rolling HLS layout, child IDs and takeover
-  sequence epochs. Drain by cohort.
+- 2026-12-03: 19 retains HDR10+ peak on remote start and recovery.
+  Retry conflicts with a new request ID.
+- 2026-12-01: 18 carries muxed fMP4 TrueHD claim and delivery.
+- 2026-11-30: 17 binds prepared TrueHD proof to split VOD track IDs.
+- 2026-11-28: 16 adds rolling HLS layout, child IDs and takeover epochs.
+  Drain by cohort.
 - 2026-11-28: protocol 15 — sealed encoded VOD layout and projected child IDs.
   [Contract](streaming/SPLIT-HLS-RENDITION-CONTRACT.md).
 - 2026-11-27: protocol 14 — sealed VOD copy layout and soundtrack URLs.

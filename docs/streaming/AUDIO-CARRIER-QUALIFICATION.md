@@ -40,9 +40,38 @@ MSE, mpv/libavformat (version).
 | split audio rendition | eac3 with JOC | audio-only | Atmos to the Hisense U7 and Sonos Arc (AC-7) | not run |
 | split audio rendition | flac | audio-only | lossless split (AC-2) | not run |
 | split audio rendition | dts | audio-only | DTS-HD MA copy on split (AC-2) | not run |
-| encoded VOD companion | any non-AAC | audio-only | brief 3.1, encoded VOD | needs the companion rendition |
-| muxed remux | encoded ALAC (lossless rank) | muxed HLS and progressive | TrueHD/DTS-HD MA at full layout for Apple, which decodes ALAC to 8 ch (`LOSSLESS_ENCODE_CELLS`) | not run |
-| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | not run |
+| encoded VOD companion | AAC-LC at 44.1 and 48 kHz, AC-3 and E-AC-3 at 48 kHz | audio-only | brief 3.1, encoded VOD | existing split writer, player receipts pending |
+| encoded VOD companion | other codecs | audio-only | brief 3.1, encoded VOD | needs a qualified writer |
+| muxed remux | encoded ALAC (lossless rank) | muxed HLS and progressive | TrueHD/DTS-HD MA at a verified speaker layout | standard 7.1 refused, see below |
+| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | seek and speaker map failures below |
+
+The encoded companion reuses the split audio writer alongside projected
+video. The manager fixture compares every copied payload with FFmpeg
+demux output, checks the native clock, burns PGS into video and exercises
+recovery. A player receipt also needs seek, sync, picture mode and output
+observations on the receiving device.
+
+### Lossless writer checks (2026-12-17)
+
+With FFmpeg 9.1, encode 12 seconds of independent seeded integer PCM per
+channel at 48 kHz, using the server arguments with a 25 fps AVC picture
+and two-second GOPs. Compare the decoded PCM and ffprobe speaker map with
+the input. With mpv 0.42.0, dump signed 32-bit PCM on cold starts at 0,
+4 and 10 seconds. Use matching output channels and no audio filters.
+
+- Standard 7.1 with `-c:a alac -ac 8` produced 7.1(wide) and changed PCM.
+  Specifying standard 7.1 or side 5.1 explicitly failed the encode.
+  Explicit back 5.1 preserved map and samples in fragmented MP4.
+- FLAC fragmented MP4 signalled back 5.1 as side and wide 7.1 as standard
+  even when the input map was explicitly requested. Standard 7.1 and side
+  5.1 preserved the map and PCM at all three starts with 24-bit encoding.
+- In the count-only muxed fMP4 HLS control, even the tracks with correct
+  maps and exact normal starts missed 512 and 3,328 samples on the two
+  seeks. This control used FFmpeg's HLS muxer.
+
+Keep the qualification list empty. A future entry covers a specific
+writer, codec, speaker map and rate. It still needs player and device
+receipts for every route that would receive it.
 
 ## 3. Receipt template
 
@@ -57,3 +86,41 @@ One block per (cell, player build, rendition kind):
 - Decoded or passed-through output as the device reports it (receiver input
   format, Atmos or DTS:X indication where applicable).
 - Result: pass, or the failure and the cell left refused.
+
+## DTS core extraction lab (2026-12-17)
+
+Rank 4a remains unqualified. Five short DTS-HD clips included stereo, 5.1,
+7.1, DTS:X and IMAX DTS:X. Each carried 564 core packets of 512 samples at
+48 kHz. All three eight-channel sources carried six-channel cores. With
+FFmpeg stream copy and `-bsf:a dca_core`, the extracted bytes matched the
+source prefixes but the MP4 sample entry still declared eight channels.
+Reading decoded stream properties alone missed the mismatch. Both muxes
+produced identical mpv PCM from start and a two-second seek on each clip.
+This says nothing about receiver output.
+
+For a short raw DTS-HD excerpt, build the `plurx-core` example
+`dts-core-proof`. Use a fresh scratch directory and run
+
+```sh
+dts-core-proof --extract source.dts > core.dts &&
+ffmpeg -f lavfi -i color=black:s=320x180:r=25:d=6 -i core.dts \
+  -map 0:v -map 1:a -c:v libx264 -g 50 -bf 0 -c:a copy -use_editlist 0 \
+  -movflags +delay_moov+default_base_moof+frag_keyframe mux.mp4 &&
+dts-core-proof source.dts mux.mp4
+```
+
+The verifier requires one extension after each big-endian core, stable
+stereo or 5.1, a matching `mp4a.A9` entry, continuous timestamps from zero,
+exact core bytes and a terminal `mfra` box. The index contents are unchecked. It rejects plain DTS and edit lists.
+Raw extraction alone discards container timing. Check the same zero-origin
+excerpt with `dts-core-proof --source source.dts packets.json INDEX TIME_BASE`.
+Use the original stream index and time base and ffprobe's JSON packet list
+with SHA-256 data hashes, flags, side data, PTS, DTS, duration and size.
+The check shares the encoded VOD clock tolerance and requires exactly one
+matching HD frame per packet.
+
+On the first 564 packets of each original Matroska track the DTS differed
+from the ideal 512-sample grid by up to 64 samples for the four surround
+tracks and 96 for stereo. The container tick allowed only 48. A playback
+action still needs source identity, full-length timing and device receipts.
+Never infer a core from a DTS-HD label or signal DTS:X on the core.

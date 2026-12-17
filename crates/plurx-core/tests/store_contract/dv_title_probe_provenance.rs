@@ -734,6 +734,23 @@ async fn equivalence_job_contract(store: &Arc<dyn Store>, backend: &str) {
         .await
         .expect("lookup")
         .expect("active");
+    // The worker retries through the admissible listing on replicas.
+    // Listing must preserve the original claim revision and ownership.
+    let page = store
+        .job_candidates(plurx_core::store::background_jobs::CandidateQuery {
+            node_id: "equivalence-a".into(),
+            kinds: vec![JobKind::AudioEquivalenceScan],
+            now_ms: 1000,
+            after: None,
+            limit: 1,
+            admissible_only: true,
+        })
+        .await
+        .expect("admissible equivalence jobs");
+    assert_eq!(page.jobs.len(), 1, "{backend}");
+    assert_eq!(page.jobs[0].id, id, "{backend}");
+    assert_eq!(page.jobs[0].revision, candidate.revision, "{backend}");
+    assert!(page.jobs[0].token.is_none(), "{backend}");
     let claim = |node: &str| ClaimJob {
         job_id: id.clone(),
         expected_revision: candidate.revision,

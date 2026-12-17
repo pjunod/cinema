@@ -518,7 +518,7 @@ async fn title_admission_accounts_one_thread_and_reaps_before_ordinary_admission
     .await
     .expect("child started");
     assert!(
-        manager.admit_fragment().await.is_none(),
+        manager.admit_fragment(1).await.is_none(),
         "title still owns physical lane"
     );
     cancel.cancel();
@@ -538,7 +538,7 @@ async fn title_admission_accounts_one_thread_and_reaps_before_ordinary_admission
         .expect("check reaped child");
     assert!(!status.success());
     assert!(
-        manager.admit_fragment().await.is_some(),
+        manager.admit_fragment(1).await.is_some(),
         "ordinary admission after reap and release"
     );
 }
@@ -1649,7 +1649,9 @@ async fn playback_qualification_reclaims_a_disposable_heavy_turn_without_encoder
     ));
     let admission = Arc::new(
         manager
-            .admit_fragment()
+            // An ordinary index pass declares no bound, so it holds the
+            // whole software budget while it runs.
+            .admit_fragment(crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS)
             .await
             .expect("ordinary local-index admission"),
     );
@@ -1820,7 +1822,7 @@ async fn qualification_pressure_does_not_preempt_speech_and_cleans_up_on_cancel(
     drop(held_qualification);
 
     let maintenance = manager
-        .admit_fragment()
+        .admit_fragment(1)
         .await
         .expect("maintenance can resume after pressure and holder clear");
     drop(maintenance);
@@ -1850,7 +1852,7 @@ pub async fn admitted_title_phase_keeps_its_stage_while_the_probe_loop_refreshes
         EncoderCaps::default(),
         Pipeline::Cpu,
     );
-    let admission = Arc::new(manager.admit_fragment().await.expect("admission"));
+    let admission = Arc::new(manager.admit_fragment(1).await.expect("admission"));
     let (probe_jobs, snapshot) = fixture(store, dir.path());
     let token = plurx_core::store::background_jobs::JobToken {
         job_id,

@@ -219,41 +219,44 @@ async function hevcTiersMediaCapabilities(){
   }
   return answered?{passed, pqPassed}:null;
 }
-// Channels this browser's audio output reaches. The destination of an
-// AudioContext is the only public answer; the context is closed again at once
-// so a page that never plays sound keeps no audio device open. Unknown is
-// stereo, never a guessed surround claim.
+// maxChannelCount is the default destination's capacity. A missing
+// reading stays unknown in Playback Info. Only negotiation defaults to stereo.
 function browserOutputChannels(){
+  let context;
   try{
-    // Safari before 14.1 named it webkitAudioContext; TypeScript knows only the standard name.
     const Ctx=window.AudioContext||/** @type {any} */ (window).webkitAudioContext;
-    if(!Ctx) return 2;
-    const context=new Ctx();
-    const channels=Number(context.destination&&context.destination.maxChannelCount);
-    try{ const closing=context.close(); if(closing&&closing.catch) closing.catch(()=>{}); }catch(e){}
-    return Number.isFinite(channels)&&channels>0?channels:2;
-  }catch(e){ return 2; }
+    if(!Ctx) return null;
+    context=new Ctx();
+    const channels=Number(context.destination?.maxChannelCount);
+    return Number.isInteger(channels)&&channels>0?channels:null;
+  }catch(e){ return null; }
+  finally{
+    try{ context?.close()?.catch(()=>{}); }catch(e){}
+  }
 }
 // Read when a caps document is first built for a request (after the viewer
 // has interacted, so no autoplay warning at page load) and again after an
 // output device change, never on every document.
-let BROWSER_OUTPUT_CHANNELS=null;
+/** @type {number|null|undefined} */
+let BROWSER_OUTPUT_CHANNELS;
 function browserOutputChannelsCached(){
-  if(BROWSER_OUTPUT_CHANNELS===null) BROWSER_OUTPUT_CHANNELS=browserOutputChannels();
+  if(BROWSER_OUTPUT_CHANNELS===undefined) BROWSER_OUTPUT_CHANNELS=browserOutputChannels();
   return BROWSER_OUTPUT_CHANNELS;
 }
 try{
   if(navigator.mediaDevices&&navigator.mediaDevices.addEventListener){
     navigator.mediaDevices.addEventListener("devicechange",()=>{
-      BROWSER_OUTPUT_CHANNELS=null;
+      BROWSER_OUTPUT_CHANNELS=undefined;
+      PLAY_CAPS.acodec=browserAudioCodecs("direct");
+      CAPS_Q=capsQuery(PLAY_CAPS);
       scheduleAudioRouteCheck();
     });
   }
 }catch(e){}
 // The route claim the server negotiates audio from (AUDIO-RESOLVED-
 // INDEPENDENTLY.md §3.1). A browser decodes every codec it lists itself and
-// never passes a bitstream through, so each decoded codec reaches exactly the
-// output's channel count, and the browser resamples anything it decodes. Only
+// never passes a bitstream through. Bound the output by the codec itself.
+// A MIME answer alone cannot establish a higher decoder input ceiling. Only
 // codecs the server's negotiation understands are claimed. The evidence is the
 // versioned claim (`audio_sink_version` 2, AUDIO-TRANSPORT-PARITY-PLAN.md
 // §3.3): decode only, no offload, no passthrough, and no object audio, because
@@ -261,9 +264,32 @@ try{
 function browserAudioSinks(acodec, outputChannels){
   const raw=Math.floor(Number(outputChannels));
   const channels=Number.isFinite(raw)?Math.min(8,Math.max(2,raw)):2;
-  return String(acodec||"").split(",").filter(codec=>["aac","mp3","flac","ac3","eac3"].includes(codec))
-    .map(codec=>({codec, max_channels:channels, passthrough:false, sample_rates_hz:[44100,48000],
+  return String(acodec||"").split(",").filter(codec=>["aac","mp3","opus","flac","ac3","eac3"].includes(codec))
+    .map(codec=>({codec, max_channels:Math.min(channels,codec==="mp3"?2:codec==="ac3"?6:8),
+      passthrough:false, sample_rates_hz:[44100,48000],
       evidence:{decode:true, offload:false, passthrough:false, objects:false}}));
+}
+// The decision and progressive query describe <video src>. Only an HLS
+// create can rely on the selected HLS engine. Raw FLAC and WebM/Ogg Opus
+// belong to direct playback only. A MIME answer never proves a limits row.
+function browserAudioCodecs(transport){
+  const codecs=["aac","mp3"];
+  const direct=transport==="direct";
+  const native=direct||transport==="native";
+  try{
+    const video=native?document.createElement("video"):null;
+    const source=native?null:window.MediaSource||window.ManagedMediaSource||window.WebKitMediaSource;
+    const supports=mime=>{
+      try{ return native?video.canPlayType(mime)==="probably":!!source?.isTypeSupported(mime); }
+      catch(e){ return false; }
+    };
+    if(supports('audio/mp4; codecs="opus"')||
+      (direct&&(supports('audio/webm; codecs="opus"')||supports('audio/ogg; codecs="opus"')))) codecs.push("opus");
+    if(supports('audio/mp4; codecs="flac"')||(direct&&supports('audio/flac'))) codecs.push("flac");
+    if(supports('audio/mp4; codecs="ac-3"')) codecs.push("ac3");
+    if(supports('audio/mp4; codecs="ec-3"')) codecs.push("eac3");
+  }catch(e){}
+  return codecs.join(",");
 }
 function buildPlayCaps(hevc){
   let v=null; try{ v=document.createElement("video"); }catch(e){}
@@ -280,11 +306,7 @@ function buildPlayCaps(hevc){
   if(can('video/mp4; codecs="av01.0.05M.08"')||mse('video/mp4; codecs="av01.0.05M.08"')) vc.push("av1");
   if(can('video/webm; codecs="vp9"')||mse('video/webm; codecs="vp9"')) vc.push("vp9");
   if(can('video/webm; codecs="vp8"')) vc.push("vp8");
-  const ac=["aac","mp3"];
-  if(can('audio/mp4; codecs="opus"')||mse('audio/webm; codecs="opus"')) ac.push("opus");
-  if(can('audio/flac')||mse('audio/mp4; codecs="flac"')) ac.push("flac");
-  if(can('audio/mp4; codecs="ac-3"')) ac.push("ac3");    // Safari: "maybe"; most others ""
-  if(can('audio/mp4; codecs="ec-3"')) ac.push("eac3");
+  const acodec=browserAudioCodecs("direct");
   // A newly admitted playback uses the current display answer. An admitted
   // session keeps the capability snapshot it negotiated at startup.
   const hdrDisplay=displayIsHdr();
@@ -310,7 +332,7 @@ function buildPlayCaps(hevc){
   if(can('audio/flac')) containers.push("flac");
   if(can('audio/ogg')) containers.push("ogg","opus");
   if(can('audio/wav')) containers.push("wav");
-  return {vcodec:vc.join(","), acodec:ac.join(","), container:containers.join(","), hdr:hdr?1:0,
+  return {vcodec:vc.join(","), acodec, container:containers.join(","), hdr:hdr?1:0,
     dv:dvProfiles.length?1:0, dvprofile:dvProfiles.join(","), hdrDisplay,
     // Only ever the HEVC ceiling, and null when there is no HEVC decoder at
     // all: the server's max_height is codec-agnostic, so a number here caps
@@ -918,6 +940,8 @@ async function play(fileId, title, resumeMs, knownDurMs, meta, reservedOpenAttem
 }
 /** @type {{attempt:any,fileId:Player["fileId"],predecessor:Player|null,wantsPlayback:boolean,afterSubtitleBurnRemoval?:(player:Player)=>void}|null} */
 play.pendingIntent=null;
+/** @type {{predecessor:Player|null,fileId:Player["fileId"],title:string,resumeMs:number,knownDurMs:number,meta:Player["meta"],wantsPlayback:boolean,freshControl:boolean}|null} */
+play.failedPreparation=null;
 function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAttempt,retryIntent){
   WATCH_CLOSE_PROMISE=null;
   cancelNextEpisodePreparation(PLAYER);
@@ -985,7 +1009,7 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
       }else{
         // The sharing host refused the file itself for a copy: a retry meets
         // the same refusal. Offer the conversion instead; the viewer chooses.
-        const copyRefused=error&&(error.code==="copy_range_input_limit"||error.code==="copy_target_exceeded"||error.code==="copy_observation_skew"||error.code==="hevc_configuration_unsupported"||error.code==="source_declaration_unsupported");
+        const copyRefused=error&&(error.code==="copy_range_input_limit"||error.code==="copy_target_exceeded"||error.code==="copy_observation_skew"||error.code==="hevc_configuration_unsupported"||error.code==="source_declaration_unsupported"||error.code==="copy_recipe_disagrees");
         const convertible=copyRefused&&PLAYER&&PLAYER.method!=="transcode";
         if(convertible)PLAYER.surfaceTranscodeReason="stall-manual";
         stopPlayerForExhaustion();
@@ -1017,7 +1041,9 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
   const fullIntent={attempt:openAttempt,fileId,predecessor,
     wantsPlayback:retryIntent?retryIntent.wantsPlayback:(inputPlayer?inputPlayer.wantsPlayback:true)};
   play.pendingIntent=fullIntent;
-  return {openAttempt,libraryChannel,openIsCurrent,predecessor,preparation,failPreparation,fullIntent};
+  const followLocalClock=!!(reservedOpenAttempt&&predecessor?.audioRoute?.inFlight&&
+    !predecessor.sessionId&&samePlaybackFile(predecessor,fileId,meta));
+  return {openAttempt,libraryChannel,openIsCurrent,predecessor,preparation,failPreparation,fullIntent,followLocalClock};
 }
 function capturePlayInputs(fileId,meta,retryIntent){
   // Consume both one-shot inputs before the first await. An overlapping play
@@ -1393,7 +1419,12 @@ function choosePlayRoute(attempt,decided,prepared,initialAudio){
 function attachPlayRoute(attempt,decided,prepared,openedPlayer,openIsAttached,initialAudio,initialRoute){
   const {decision}=decided;
   const {fileId,video,openAttempt,preparation,failPreparation}=attempt;
-  const {startSec,retireOutgoing}=prepared;
+  const {retireOutgoing}=prepared;
+  // The outgoing element continues to advance during decision and create.
+  // Only an automatic route change follows it. A viewer seek wins outright.
+  const routePosition=attempt.requestedAttemptReason==="audio-route"&&attempt.followLocalClock&&attempt.predecessor
+    ?()=>positionForPlaybackIntent(video,attempt.predecessor):null;
+  const startSec=routePosition?routePosition():prepared.startSec;
   const nativeHls=prepared.nativeHls;
   if(initialRoute==='transcode_hls') return (async()=>{
     // Transcode: start an HLS session (server re-encodes + tone-maps).
@@ -1415,8 +1446,9 @@ function attachPlayRoute(attempt,decided,prepared,openedPlayer,openIsAttached,in
       releaseSession(info&&info.session_id);
       return false;
     }
+    const destination=routePosition?routePosition():startSec;
     retireOutgoing();
-    const from=attachSession(video, openedPlayer, info, startSec);
+    const from=attachSession(video, openedPlayer, info, destination);
     raisePlaybackSurface("client_preparing",{context:"start",title:"Preparing the stream…",
       detail:(PLAYER.encoder?("encoder: "+PLAYER.encoder+" — "):"")+
         (PLAYER.vod?"already transcoded — playing from the cache":"buffering the first segments")});
@@ -1460,7 +1492,7 @@ function attachPlayRoute(attempt,decided,prepared,openedPlayer,openIsAttached,in
     raisePlaybackSurface("client_preparing",{context:"start",title:"Preparing the stream…",
       detail:why? `${why} — sending it as HLS so the player can buffer ahead`
                 : "remuxing to HLS — keeping the original video"});
-    try{ if(!await startCopyHls(video,startSec,openIsAttached,openAttempt,preparation,retireOutgoing)) return false; }
+    try{ if(!await startCopyHls(video,startSec,openIsAttached,openAttempt,preparation,retireOutgoing,undefined,null,routePosition)) return false; }
     catch(e){
       if(openIsAttached())failPreparation(e,attempt);
       return false;
@@ -1588,19 +1620,63 @@ function scheduleAudioRouteCheck(){
 async function checkAudioRoute(p){
   if(!p||PLAYER!==p||p.mediaAttachment?.naturalEndMs!=null) return false;
   const state=p.audioRoute||(p.audioRoute={inFlight:false,refused:null});
-  const current=browserAudioSinks(PLAY_CAPS.acodec, browserOutputChannelsCached());
+  // A device change can withdraw a decoder even at the same PCM width.
+  const hevcCopy=p.copyHls&&["hevc","h265","hevc10"].includes(String(p.source?.video_codec||"").toLowerCase());
+  const local=!p.sessionId&&!p.copyHls&&(p.method==="direct_play"||p.method==="remux");
+  // Use the same native evidence the devicechange listener installed in
+  // currentCapsDocument. An MSE-only claim would reopen every native file.
+  const acodec=local?PLAY_CAPS.acodec:browserAudioCodecs(plannedHlsTransport(hevcCopy));
+  const current=browserAudioSinks(acodec, browserOutputChannelsCached());
   const incumbent=p.capsSnapshot||null, sessionId=p.sessionId||null;
   const pendingOpen=!!(p.pendingOpenAttempt&&PLAY_OPEN_GATE.current(p.pendingOpenAttempt));
-  const decision=PlaybackPolicy.audioRouteReopenAction({pendingOpen,sessionId,method:p.method,
+  const localAttachment=local&&p.started&&!p.sharedDirect&&!p.pendingMediaChange&&
+    !p.retiringOpenAttempt&&!p.controlSeek&&!p._seekDragging&&p._seekPending==null&&p._seekPreview==null&&!p.mediaAttachment?.nativePositionPending
+    ?p.mediaAttachment?.id:null;
+  const decision=PlaybackPolicy.audioRouteReopenAction({pendingOpen,localAttachment,sessionId,method:p.method,
     copyHls:!!p.copyHls,installedSinks:incumbent&&incumbent.audio_sinks,currentSinks:current,
     inFlight:state.inFlight,refused:state.refused});
+  if(decision.action==="redecide"){
+    const video=/** @type {HTMLVideoElement|null} */(document.getElementById("video"));
+    if(!video||!playbackOwnsAttachedMedia(p)||p.fileContext?.source_ref?.kind!=="local") return false;
+    const original=p.mediaAttachment, retained=p.retainedCaptionAttachment;
+    const source=video.currentSrc, elementSource=video.getAttribute("src");
+    const resume=Math.round(positionForPlaybackIntent(video,p)*1000);
+    const ticket=PLAY_OPEN_GATE.begin("open");
+    state.inFlight=true;
+    PENDING_ATTEMPT_REASON="audio-route";
+    try{
+      // The ordinary same-file open carries current tracks, captions, offset,
+      // display evidence and pause intent. It owns the late-response fence.
+      await play(p.fileId,p.title||"",resume,p.knownDur||0,p.meta,ticket);
+      return !!(PLAY_OPEN_GATE.current(ticket)&&PLAYER&&PLAYER!==p&&
+        PLAYER.openToken===ticket.token&&!PLAYER.pendingOpenAttempt&&PLAYER.mediaAttachment);
+    }catch(e){return false;}
+    finally{
+      state.inFlight=false;
+      if(PLAYER===p&&PLAY_OPEN_GATE.current(ticket)){
+        state.refused=decision.key;
+        // A failed full open fences its predecessor until an explicit retry.
+        // Hand it back only while that exact element still owns the old bytes.
+        if(play.failedPreparation?.predecessor===p&&p.retiringOpenAttempt===ticket&&
+          p.pendingOpenAttempt===ticket&&!p.mediaAttachment&&p.retainedCaptionAttachment===original&&
+          !p.pendingMediaChange&&document.getElementById("video")===video&&
+          video.currentSrc===source&&video.getAttribute("src")===elementSource){
+          p.mediaAttachment=original;
+          p.retainedCaptionAttachment=retained;
+          p.retiringOpenAttempt=null;
+          p.pendingOpenAttempt=null;
+          scheduleAudioRouteCheck();
+        }
+      }
+    }
+  }
   if(decision.action==="restart_open") return restartPendingPlaybackOpen(p,"audio-route");
   if(decision.action!=="reopen") return false;
   state.inFlight=true;
   // Every create sends the player's caps snapshot, so the successor's claim is
   // the snapshot with only its audio claim replaced; video and display stay as
   // the session was admitted with.
-  const claimed=incumbent?{...incumbent,audio_sinks:current,audio_sink_version:2}:null;
+  const claimed=incumbent?{...incumbent,audio:acodec.split(","),audio_sinks:current,audio_sink_version:2}:null;
   if(claimed) p.capsSnapshot=claimed;
   let attached=false;
   try{
@@ -1770,7 +1846,7 @@ async function executePlaybackMediaChange(p,change){
 // `live` (optional) is re-checked after the await: a seek or audio switch that
 // has since been superseded must not attach, or two hls.js instances end up
 // pulling two server sessions at once. Returns false when it bailed.
-async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeAttach, splitAudio, reopenOptions=null){
+async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeAttach, splitAudio, reopenOptions=null, routePosition=null){
   const aidx=selectedAudioIndex(PLAYER);
   const src=PLAYER.source||{}, track=PLAYER.audio&&PLAYER.audio[PLAYER.curAudio];
   const codec=track&&track.codec;
@@ -1783,7 +1859,7 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
   // an AAC-default/AC-3-alternate file feed AC-3 into Chrome MSE and fail at
   // bufferAddCodecError. The copy session can convert just that track to AAC.
   const aac=PlaybackPolicy.copyAudioNeedsTranscode({
-    codec, clientAudioCodecs:String(PLAY_CAPS.acodec||"").split(",").filter(Boolean),
+    codec, clientAudioCodecs:browserAudioCodecs(native?"native":"hlsjs").split(","),
     msePairSupported:mseCanTake(src.video_codec,codec,src.bit_depth), nativeHls:native
   });
   let info;
@@ -1837,7 +1913,7 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
     // deploy. This exact browser already proved it can take the progressive
     // remux; use that route instead of turning a background-cache miss into an
     // unplayable title. Safari/native HLS is excluded by the policy above.
-    const from=startSec||0;
+    const from=routePosition?routePosition():(startSec||0);
     if(beforeAttach)beforeAttach();
     const context=playbackFileContextForPlayer(PLAYER);
     PLAYER.method='remux'; PLAYER.copyHls=false; PLAYER.offset=from;
@@ -1866,11 +1942,12 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
     releaseSession(info&&info.session_id);
     return false;
   }
+  const destination=routePosition?routePosition():startSec;
   PLAYER.method='remux'; PLAYER.copyHls=true;
   if(beforeAttach)beforeAttach();
   // The successor owns its own first presentation and supply-stall clock.
   PLAYER.started=false;
-  armStall(attachSession(v, PLAYER, info, startSec));
+  armStall(attachSession(v, PLAYER, info, destination));
   return true;
 }
 // One generation counter for "restart the server-side stream". Seek and audio

@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, fmt::Write as _, sync::Mutex};
 use uuid::Uuid;
 
 pub(crate) use crate::sharing::start_decode::{
-    SHARING_START_DOLBY_VISION_UNSUPPORTED, SOURCE_START_REFUSAL_CODES,
+    SHARING_START_DOLBY_VISION_UNSUPPORTED, SOURCE_START_REFUSAL_CODES, SOURCE_START_STAGES,
 };
 
 pub(crate) mod receiver_presentation;
@@ -21,8 +21,9 @@ use forwarding::{AuthenticationHeaders, SourceHeaders};
 #[path = "shared_source_ingress.rs"]
 mod ingress;
 use ingress::{
-    apply_forward_custody, execute_forward_unassigned_cleanup, prepare_forward_start,
-    resolve_forward_route, source_forward_locality, validate_retained_forward,
+    apply_forward_custody, execute_forward_unassigned_cleanup, preferred_owner,
+    prepare_forward_start, resolve_forward_route, source_forward_locality,
+    validate_retained_forward, LocatedSource, OwnerCandidate, SourceFilesystem,
 };
 
 #[path = "shared_source_direct.rs"]
@@ -238,19 +239,7 @@ impl SourceStartEntry {
                 ),
             };
             if let Err(error) = &result {
-                let stage = match &*entry.task.stage.lock().expect("Source start stage") {
-                    SourceStartTaskStage::Registered => "registered",
-                    SourceStartTaskStage::ReadingIntent { .. } => "reading_intent",
-                    SourceStartTaskStage::IntentReady { .. } => "intent_ready",
-                    SourceStartTaskStage::Claiming { .. } => "claiming",
-                    SourceStartTaskStage::Unclaimed { .. } => "claim_refused",
-                    SourceStartTaskStage::Acquired(_) => "preparing",
-                    SourceStartTaskStage::Assigning(_) => "assigning",
-                    SourceStartTaskStage::Assigned(_) => "ingress_admission",
-                    SourceStartTaskStage::Activating(_) => "activation_authority",
-                    SourceStartTaskStage::InvokingFactory(_) => "factory_invocation",
-                    SourceStartTaskStage::FactoryRefused(_) => "factory_refused",
-                };
+                let stage = entry.task.stage.lock().expect("Source start stage").name();
                 tracing::warn!(target: "plurx::sharing", stage, error_class = ?error, "Source initial Start failed");
             }
             if let Ok(owned) = &result {
@@ -338,6 +327,8 @@ enum SourceStartFailure {
     HevcConfigurationUnsupported,
     /// The copy-head condition that found a declaration the copy cannot carry.
     SourceDeclarationUnsupported(&'static str),
+    /// The copy-head condition where the head disagrees with the copy recipe.
+    CopyRecipeDisagrees(&'static str),
     Capacity,
     Conflict,
     Unresolved,
@@ -546,6 +537,24 @@ fn terminal_status_facts(entry: &SourceStartEntry, incarnation_id: Uuid, settled
     facts
 }
 
+impl SourceStartTaskStage {
+    /// This stage's name, one of [`SOURCE_START_STAGES`].
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Registered => "registered",
+            Self::ReadingIntent { .. } => "reading_intent",
+            Self::IntentReady { .. } => "intent_ready",
+            Self::Claiming { .. } => "claiming",
+            Self::Unclaimed { .. } => "claim_refused",
+            Self::Acquired(_) => "preparing",
+            Self::Assigning(_) => "assigning",
+            Self::Assigned(_) => "ingress_admission",
+            Self::Activating(_) => "activation_authority",
+            Self::InvokingFactory(_) => "factory_invocation",
+            Self::FactoryRefused(_) => "factory_refused",
+        }
+    }
+}
 impl SourceStartEntry {
     fn actual_settled(&self) -> bool {
         let result = self.result.lock().expect("Source HTTP outcome");
@@ -1445,6 +1454,7 @@ impl From<crate::transcode::source_actor::SourceWorkerError> for SourceStartFail
             E::SourceDeclarationUnsupported(condition) => {
                 Self::SourceDeclarationUnsupported(condition)
             }
+            E::CopyRecipeDisagrees(condition) => Self::CopyRecipeDisagrees(condition),
             E::Capacity => Self::Capacity,
             E::Conflict => Self::Conflict,
             E::Deadline => Self::Deadline,
@@ -1454,6 +1464,32 @@ impl From<crate::transcode::source_actor::SourceWorkerError> for SourceStartFail
     }
 }
 impl SourceStartFailure {
+    /// [`Self::response`], naming the failing `stage` for a receiver that
+    /// affirmed it reads one (AC-7). Only a typed refusal and only a stage of
+    /// [`SOURCE_START_STAGES`] gains the field; every other answer is as is.
+    fn response_at(self, stage: Option<&'static str>) -> ApiError {
+        let response = self.response();
+        let Some(stage) = stage.filter(|stage| SOURCE_START_STAGES.contains(stage)) else {
+            return response;
+        };
+        match response {
+            ApiError::Typed {
+                status,
+                code,
+                message,
+            } => {
+                let mut detail = serde_json::Map::new();
+                detail.insert("stage".to_owned(), serde_json::Value::from(stage));
+                ApiError::TypedDetail {
+                    status,
+                    code,
+                    message,
+                    detail,
+                }
+            }
+            other => other,
+        }
+    }
     fn response(self) -> ApiError {
         let (status, code) = match self {
             Self::Conflict => (StatusCode::CONFLICT, "sharing_start_conflict"),
@@ -1482,6 +1518,18 @@ impl SourceStartFailure {
                     StatusCode::UNPROCESSABLE_ENTITY,
                     code,
                     format!("The copy cannot carry this file's {condition} declaration"),
+                );
+            }
+            // Named like a declaration refusal, but the disagreement is with
+            // this delivery's own copy recipe, not proven to be the file's.
+            Self::CopyRecipeDisagrees(condition) => {
+                let code = "copy_recipe_disagrees";
+                #[cfg(test)]
+                eprintln!("actual Source Start refusal={code}");
+                return ApiError::typed(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    code,
+                    format!("The copy did not carry the {condition} its delivery planned"),
                 );
             }
             Self::RetargetUnassigned => (StatusCode::CONFLICT, "sharing_start_relocate_unassigned"),
@@ -2256,7 +2304,12 @@ async fn start(
         entry.start_owned_task(state, headers.clone(), input, deadline);
     }
     let assignment = clock
-        .answer(ingress::assigned(&state, &entry, deadline))
+        .answer(ingress::assigned(
+            &state,
+            &entry,
+            deadline,
+            headers.receiver_start_refusal_stage(),
+        ))
         .await
         .map_err(refusal("assignment"))?
         .map_err(refusal("assignment"))?;
@@ -2266,11 +2319,19 @@ async fn start(
     ingress::register_local(&state, &connection.0, &entry, &assignment, deadline)
         .await
         .map_err(refusal("ingress"))?;
+    // A receiver that affirmed it is told the stage its refusal failed at,
+    // whether it reached this node directly or through an ingress that
+    // carried the affirmation on the forward wire.
+    let stage_affirmed = headers.receiver_start_refusal_stage();
     let owned = clock
         .answer(entry.wait(deadline))
         .await
         .map_err(refusal("prepare"))?
-        .map_err(SourceStartFailure::response)
+        .map_err(|failure| {
+            let stage =
+                stage_affirmed.then(|| entry.task.stage.lock().expect("Source start stage").name());
+            failure.response_at(stage)
+        })
         .map_err(refusal("prepare"))?;
     if owned.actor.is_direct() {
         return direct::published_reply(&state, &headers, &entry, &owned, &target, grant, deadline)
@@ -2286,7 +2347,8 @@ async fn start(
         .await.map_err(refusal("wait_ready"))?
         .map_err(|e| {
             tracing::warn!(target: "plurx::sharing", stage = "source_start.wait_ready", error_class = ?e, "Source start refused");
-            SourceStartFailure::from(e).response()
+            let stage = stage_affirmed.then(|| owned.actor.startup_failure_stage()).flatten();
+            SourceStartFailure::from(e).response_at(stage)
         }).map_err(refusal("wait_ready"))?;
     let (response, guard) = owned
         .actor
@@ -2297,7 +2359,8 @@ async fn start(
             if refusal.is_transient() {
                 live_refusal_retry()
             } else {
-                SourceStartFailure::from(refusal.error).response()
+                let stage = stage_affirmed.then(|| owned.actor.startup_failure_stage()).flatten();
+                SourceStartFailure::from(refusal.error).response_at(stage)
             }
         }).map_err(refusal("open_response"))?;
     let (_, current_grant) = current_reference(&state, &headers, &target)
@@ -3193,7 +3256,7 @@ impl RealSourceStartFixture {
             .await
             .expect("publish the real fixture roster");
         assert!(membership
-            .observe_source_admission_members()
+            .observe_source_authority()
             .await
             .expect("read the fresh fixture roster")
             .is_some());
@@ -3659,7 +3722,7 @@ async fn build_real_source_start_fixture_with_custody(
     let direct_runtime = if custody {
         eprintln!("real Source HTTP fixture: before original custody startup");
         Some(
-            crate::resource_runtime::open_before_cleanup(&mut selected, &config)
+            crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
                 .await
                 .expect("production direct custody startup")
                 .expect("Linux direct custody runtime"),

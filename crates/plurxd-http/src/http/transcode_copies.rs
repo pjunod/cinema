@@ -554,7 +554,8 @@ async fn pass(
         *cursor = page.next;
         return Ok(false);
     }
-    let Some(admission) = state.transcode.admit_fragment().await else {
+    // A hydrate transfers and hashes bytes; it spawns no coder.
+    let Some(admission) = state.transcode.admit_fragment(1).await else {
         return Ok(false);
     };
 

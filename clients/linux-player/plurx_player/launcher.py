@@ -243,7 +243,7 @@ def _redeem_and_play(args, deps, handoff, http, gate):
 
         def caps_for(route):
             return device_caps(VERSION, native_dovi=native_dovi, split_truehd=split_truehd,
-                               route=route if split_truehd else None)
+                               route=route)
 
         routes = deps.audio_routes()
         routes.start()  # Reads the output once, then follows it.
@@ -254,11 +254,11 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         from .cinema import Preferences
         preferences = Preferences(deps.config_dir or default_config_dir())
         while True:
-            # Only scoped Cinema's claim depends on the route, so only it
-            # renegotiates when the route changes.
+            # All renderers follow PipeWire. Only the qualified renderer
+            # advertises the extra HLS sample entries.
             playback = Playback(http, mpv, redeemed, caps_for(routes.current), deps.clock, deps.sleep,
                                 deps.timing, log, preferences,
-                                routes=routes, caps_for=caps_for if split_truehd else None)
+                                routes=routes, caps_for=caps_for)
             code = playback.run()
             if playback.next_handoff is None or mpv.closed:
                 break

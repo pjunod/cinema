@@ -180,6 +180,7 @@ fn shared_audio_plan_aligned_to_video(
         end_ticks,
         bitrate_kbps,
         VOD_AAC_FRAME_SAMPLES,
+        VOD_AUDIO_RATE,
     )
 }
 
@@ -188,6 +189,7 @@ fn shared_audio_plan_aligned_to_video_with_width(
     end_ticks: u64,
     bitrate_kbps: u32,
     packet_ticks: u64,
+    sample_rate: u32,
 ) -> Option<SegmentPlan> {
     let first = video.entries.first()?;
     if first.start_ticks != 0 || video.timescale == 0 || video.len() > 100_000 {
@@ -196,14 +198,14 @@ fn shared_audio_plan_aligned_to_video_with_width(
     let frame_denominator = u128::from(video.timescale) * u128::from(packet_ticks);
     let mut plan = SegmentPlan {
         version: SEGPLAN_VERSION,
-        timescale: VOD_AUDIO_RATE,
+        timescale: sample_rate,
         entries: Vec::with_capacity(video.len()),
         target_duration: 0,
     };
     let mut start = 0_u64;
     for boundary in video.entries.iter().skip(1).map(|entry| entry.start_ticks) {
         // Round each absolute time once. A tie goes to the later packet.
-        let numerator = u128::from(boundary) * u128::from(VOD_AUDIO_RATE);
+        let numerator = u128::from(boundary) * u128::from(sample_rate);
         let frame = (numerator + frame_denominator / 2) / frame_denominator;
         let end = u64::try_from(frame * u128::from(packet_ticks)).ok()?;
         if end >= end_ticks {
@@ -232,7 +234,7 @@ fn push_shared_audio_interval(
     let ticks = end
         .checked_sub(start)
         .filter(|ticks| (1..=VOD_AAC_MAX_SEGMENT_TICKS).contains(ticks))?;
-    let seconds = u32::try_from(ticks.div_ceil(u64::from(VOD_AUDIO_RATE))).ok()?;
+    let seconds = u32::try_from(ticks.div_ceil(u64::from(plan.timescale))).ok()?;
     plan.target_duration = plan.target_duration.max(seconds);
     plan.entries.push(PlanEntry {
         index: u32::try_from(plan.entries.len()).ok()?,
@@ -1378,6 +1380,7 @@ enum SourceAudioCodec {
 /// sample clock so a seeked producer cannot substitute different packets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VodSourceAudio {
+    rate: u32,
     codec: SourceAudioCodec,
     channels: u16,
     clock_tolerance: u32,
@@ -1391,14 +1394,41 @@ impl VodSourceAudio {
         clock_tolerance: u32,
         packets: Vec<([u8; 32], u32)>,
     ) -> Option<Self> {
+        Self::at_rate(codec, channels, VOD_AUDIO_RATE, clock_tolerance, packets)
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// Reject impossible candidates before ranking. Packet timing, profile
+    /// and the held source still need independent verification.
+    pub fn supports_format(codec: &str, channels: u16, rate: u32) -> bool {
+        (1..=8).contains(&channels)
+            && match codec {
+                "aac" => matches!(rate, VOD_AUDIO_RATE | 44100),
+                "ac3" | "eac3" => rate == VOD_AUDIO_RATE,
+                _ => false,
+            }
+    }
+
+    pub fn at_rate(
+        codec: &str,
+        channels: u16,
+        rate: u32,
+        clock_tolerance: u32,
+        packets: Vec<([u8; 32], u32)>,
+    ) -> Option<Self> {
+        if !Self::supports_format(codec, channels, rate) {
+            return None;
+        }
         let codec = match codec {
             "aac" => SourceAudioCodec::Aac,
             "ac3" => SourceAudioCodec::Ac3,
             "eac3" => SourceAudioCodec::Eac3,
             _ => return None,
         };
-        if !(1..=8).contains(&channels)
-            || clock_tolerance > VOD_AUDIO_RATE / 1000
+        if clock_tolerance > rate.div_ceil(1000)
             || packets.is_empty()
             || packets.iter().any(|(_, size)| !(1..=16_384).contains(size))
         {
@@ -1407,6 +1437,7 @@ impl VodSourceAudio {
         Some(Self {
             codec,
             channels,
+            rate,
             clock_tolerance,
             packets: packets.into(),
         })
@@ -1568,6 +1599,28 @@ impl VodSharedAudioRecipe {
 
     /// Freeze a copy presentation's AAC cuts without changing the shared
     /// video's identity or the continuous-quality soundtrack's fixed grid.
+    pub fn align_to_encoded_video(
+        &mut self,
+        video: &SegmentPlan,
+        duration_ms: i64,
+        grid: VodFrameGrid,
+    ) -> Option<()> {
+        use sha2::{Digest, Sha256};
+        self.source_copy.as_ref()?;
+        self.align_to_copy_video(video, duration_ms, grid)?;
+        let alignment = self.alignment.as_mut()?;
+        let mut hash = Sha256::new();
+        hash.update(b"vod-encoded-companion-v1\0");
+        hash.update(alignment.digest.as_bytes());
+        hash.update(video.timescale.to_le_bytes());
+        for entry in &video.entries {
+            hash.update(entry.start_ticks.to_le_bytes());
+            hash.update(entry.duration_ticks.to_le_bytes());
+        }
+        alignment.digest = hex::encode(hash.finalize());
+        Some(())
+    }
+
     pub fn align_to_copy_video(
         &mut self,
         video: &SegmentPlan,
@@ -1581,9 +1634,8 @@ impl VodSharedAudioRecipe {
             let end = source.end_ticks()?;
             let video_end = video.entries.last()?.end_ticks();
             let clock = u128::from(video.timescale);
-            if (u128::from(end) * clock)
-                .abs_diff(u128::from(video_end) * u128::from(VOD_AUDIO_RATE))
-                > clock * 2_400
+            if (u128::from(end) * clock).abs_diff(u128::from(video_end) * u128::from(source.rate))
+                > clock * u128::from(source.rate / 20)
             {
                 return None;
             }
@@ -1604,6 +1656,7 @@ impl VodSharedAudioRecipe {
                 end,
                 self.audio_bitrate_kbps,
                 source.packet_ticks(),
+                source.rate,
             )?;
             for entry in &mut aligned.entries {
                 entry.est_bytes = source.interval_bytes(entry.start_ticks, entry.end_ticks())?;
@@ -1655,7 +1708,7 @@ impl VodSharedAudioRecipe {
             // them as `CHANNELS="{complexity}/JOC"` from this proved fact.
             let (codec, channels, joc_complexity) = match source.codec {
                 SourceAudioCodec::Aac => {
-                    let facts = crate::fmp4::aac_lc_sample_entry_facts(init)?;
+                    let facts = crate::fmp4::source_aac_lc_sample_entry_facts(init, source.rate)?;
                     (facts.codec, facts.channels, None)
                 }
                 SourceAudioCodec::Ac3 | SourceAudioCodec::Eac3 => {
@@ -1670,7 +1723,7 @@ impl VodSharedAudioRecipe {
             };
             if codec != expected_codec
                 || channels != source.channels
-                || init.tracks[0].timescale != VOD_AUDIO_RATE
+                || init.tracks[0].timescale != source.rate
                 || init.tracks[0].has_edit_list
             {
                 return Err(crate::fmp4::Fmp4Error::Unsupported(
@@ -1681,7 +1734,7 @@ impl VodSharedAudioRecipe {
                 codec,
                 channels,
                 joc_complexity,
-                sample_rate: VOD_AUDIO_RATE,
+                sample_rate: source.rate,
                 samples_per_frame: source.packet_ticks() as u16,
             });
         }
@@ -1755,7 +1808,7 @@ impl VodSharedAudioRecipe {
             // restoring the muxer's zero-based decode clock.
             let preroll = (execution.start_seconds - 2.0).max(0.0);
             let threshold = execution.start_seconds
-                - source.packet_ticks() as f64 / (2.0 * f64::from(VOD_AUDIO_RATE));
+                - source.packet_ticks() as f64 / (2.0 * f64::from(source.rate));
             let mut args = vec![
                 "-copyts".into(),
                 "-itsoffset".into(),
@@ -2514,6 +2567,60 @@ mod tests {
             Some(crate::fmp4::Unit::Init(init)) => init,
             other => panic!("expected an init, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn encoded_companion_uses_the_source_clock_and_a_distinct_index_identity() {
+        let mut video = SegmentPlan {
+            version: SEGPLAN_VERSION,
+            timescale: 90000,
+            entries: Vec::new(),
+            target_duration: 6,
+        };
+        for i in 0..2 {
+            video.entries.push(PlanEntry {
+                index: i,
+                kind: PlanEntryKind::Video,
+                start_ticks: u64::from(i) * 540000,
+                duration_ticks: 540000,
+                est_bytes: 0,
+                cut: PlanCut::Clean,
+                fragments: 1,
+            });
+        }
+        let grid = VodFrameGrid::new(24, 1).expect("24 fps grid");
+        let mut recipe = VodSharedAudioRecipe {
+            audio_index: 1,
+            audio_offset_ms: 0,
+            audio_channels: 2,
+            audio_bitrate_kbps: 160,
+            alignment: None,
+            source_copy: VodSourceAudio::at_rate("aac", 2, 44100, 0, vec![([33; 32], 300); 517]),
+            digest: "d".repeat(64),
+        };
+        let mut other = recipe.clone();
+        other
+            .align_to_copy_video(&video, 12000, grid)
+            .expect("copy alignment");
+        recipe
+            .align_to_encoded_video(&video, 12000, grid)
+            .expect("encoded alignment");
+        let plan = recipe.plan(12000);
+        assert_eq!(plan.timescale, 44100);
+        assert_eq!(plan.entries[1].start_ticks, 258 * 1024);
+        assert_eq!(plan.entries[1].end_ticks(), 517 * 1024);
+        assert_eq!(plan, other.plan(12000));
+        assert_ne!(recipe.digest(), other.digest());
+        assert!(VodSourceAudio::at_rate("eac3", 6, 44100, 0, vec![([0; 32], 100)]).is_none());
+        let mut changed = recipe.clone();
+        video.entries[0].duration_ticks -= 1;
+        video.entries[1].start_ticks -= 1;
+        video.entries[1].duration_ticks += 1;
+        changed
+            .align_to_encoded_video(&video, 12000, grid)
+            .expect("changed alignment");
+        assert_eq!(changed.plan(12000), plan);
+        assert_ne!(changed.digest(), recipe.digest());
     }
 
     #[test]

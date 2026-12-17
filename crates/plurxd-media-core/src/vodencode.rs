@@ -8,6 +8,7 @@ pub mod dv_runtime;
 #[path = "dv_report_lifetime.rs"]
 pub(crate) mod dv_report_lifetime;
 
+use plurx_core::transcode::audio_packets::source_audio_packet_evidence;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -346,89 +347,6 @@ pub(crate) struct HandoffClaim {
     admitted: Arc<std::sync::atomic::AtomicBool>,
 }
 
-struct SourceAudioPacketEvidence {
-    packets: Vec<([u8; 32], u32)>,
-    clock_tolerance: u32,
-}
-
-fn source_audio_packet_evidence(
-    bytes: &[u8],
-    stream_index: u32,
-    time_base: &str,
-    origin_micros: i64,
-    packet_ticks: u32,
-) -> Option<SourceAudioPacketEvidence> {
-    #[derive(serde::Deserialize)]
-    struct Packet {
-        stream_index: u32,
-        pts: i64,
-        dts: i64,
-        duration: u32,
-        data_hash: String,
-        size: String,
-        flags: String,
-        #[serde(default)]
-        side_data_list: Vec<serde::de::IgnoredAny>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Document {
-        packets: Vec<Packet>,
-    }
-    let (numerator, denominator) = time_base.split_once('/')?;
-    let numerator = i128::from(numerator.parse::<u32>().ok()?);
-    let denominator = i128::from(denominator.parse::<u32>().ok()?);
-    if numerator == 0 || denominator == 0 {
-        return None;
-    }
-    let packets = serde_json::from_slice::<Document>(bytes).ok()?.packets;
-    let rate = i128::from(plurx_core::transcode::VOD_AUDIO_RATE);
-    let width = i128::from(packet_ticks);
-    let source_tick = numerator * rate;
-    let clock_tolerance = if source_tick > denominator {
-        u32::try_from((source_tick + denominator - 1) / denominator).ok()?
-    } else {
-        0
-    };
-    if clock_tolerance > 48 {
-        return None;
-    }
-    let offset_tolerance = denominator * rate
-        + if clock_tolerance > 0 {
-            source_tick * 1_000_000
-        } else {
-            0
-        };
-    let duration_tolerance = if clock_tolerance > 0 { source_tick } else { 0 };
-    let origin = i128::from(origin_micros) * denominator;
-    let mut hashes = Vec::with_capacity(packets.len());
-    for (index, packet) in packets.into_iter().enumerate() {
-        let elapsed = (i128::from(packet.dts) * numerator * 1_000_000 - origin) * rate;
-        let expected = i128::try_from(index).ok()? * width * denominator * 1_000_000;
-        // The held format clock is reported at microsecond precision. Refuse
-        // any drift larger than its own rounding, and refuse edit side data.
-        if packet.stream_index != stream_index
-            || packet.pts != packet.dts
-            || !packet.flags.starts_with('K')
-            || !packet.flags.as_bytes()[1..]
-                .iter()
-                .all(|flag| *flag == b'_')
-            || !packet.side_data_list.is_empty()
-            || (elapsed - expected).abs() > offset_tolerance
-            || (i128::from(packet.duration) * source_tick - width * denominator).abs()
-                > duration_tolerance
-        {
-            return None;
-        }
-        let mut sha = [0; 32];
-        hex::decode_to_slice(packet.data_hash.strip_prefix("SHA256:")?, &mut sha).ok()?;
-        hashes.push((sha, packet.size.parse().ok()?));
-    }
-    (!hashes.is_empty()).then_some(SourceAudioPacketEvidence {
-        packets: hashes,
-        clock_tolerance,
-    })
-}
-
 #[cfg(test)]
 #[test]
 fn source_audio_copy_requires_contiguous_full_packets_on_the_held_clock() {
@@ -444,14 +362,32 @@ fn source_audio_copy_requires_contiguous_full_packets_on_the_held_clock() {
     };
     let valid = evidence(vec![packet(4_800, 1_536), packet(6_336, 1_536)]);
     assert_eq!(
-        source_audio_packet_evidence(&valid, 2, "1/48000", 100_000, 1_536)
+        source_audio_packet_evidence(&valid, 2, "1/48000", 100_000, 1_536, 48000)
             .expect("exact clock")
             .packets,
         vec![([0x12; 32], 384); 2],
     );
+    let cd = evidence(vec![packet(0, 1024), packet(1024, 1024)]);
+    assert!(source_audio_packet_evidence(&cd, 2, "1/44100", 0, 1024, 44100).is_some());
+    assert!(source_audio_packet_evidence(&cd, 2, "1/44100", 0, 1024, 48000).is_none());
+    for (skip, padding) in [(1024, 0), (0, 208)] {
+        let mut edited = packet(0, 1024);
+        edited["side_data_list"] = serde_json::json!([{
+            "side_data_type":"Skip Samples", "skip_samples":skip, "discard_padding":padding
+        }]);
+        assert!(source_audio_packet_evidence(
+            &evidence(vec![edited]),
+            2,
+            "1/44100",
+            0,
+            1024,
+            44100
+        )
+        .is_none());
+    }
     let quantized = evidence(vec![packet(0, 21), packet(21, 21), packet(43, 21)]);
     assert_eq!(
-        source_audio_packet_evidence(&quantized, 2, "1/1000", 0, 1024)
+        source_audio_packet_evidence(&quantized, 2, "1/1000", 0, 1024, 48000)
             .expect("coarse container clock")
             .clock_tolerance,
         48,
@@ -461,7 +397,9 @@ fn source_audio_copy_requires_contiguous_full_packets_on_the_held_clock() {
         evidence(vec![packet(4_800, 1_536), packet(6_336, 1_024)]),
         evidence(vec![packet(4_799, 1_536)]),
     ] {
-        assert!(source_audio_packet_evidence(&invalid, 2, "1/48000", 100_000, 1_536).is_none());
+        assert!(
+            source_audio_packet_evidence(&invalid, 2, "1/48000", 100_000, 1_536, 48000).is_none()
+        );
     }
 }
 
@@ -1542,7 +1480,9 @@ impl EncodePermit {
 /// The node's pool policy for a Source copy: hardware cap and software
 /// budget, defaulted exactly as encoder admission defaults them. A read that
 /// fails or outlives its bound closes admission.
-async fn source_copy_policy(store: &dyn plurx_core::store::Store) -> Option<(usize, usize)> {
+pub(crate) async fn source_copy_policy(
+    store: &dyn plurx_core::store::Store,
+) -> Option<(usize, usize)> {
     let Ok(Ok((hardware, software))) = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         plurx_core::resource_settings::admission_pair(store),
@@ -2244,9 +2184,10 @@ impl Encoding {
             _ => return None,
         };
         let channels = u16::try_from(stream.channels?).ok()?;
-        if stream.sample_rate? != 48_000
+        let rate = u32::try_from(stream.sample_rate?).ok()?;
+        if !plurx_core::transcode::VodSourceAudio::supports_format(codec, channels, rate)
             || observed.get("codec_name")?.as_str()? != codec
-            || observed.get("sample_rate")?.as_str()? != "48000"
+            || observed.get("sample_rate")?.as_str()?.parse::<u32>().ok()? != rate
             || observed.get("channels")?.as_u64()? != u64::from(channels)
         {
             return None;
@@ -2267,11 +2208,13 @@ impl Encoding {
             time_base,
             self.source_clock.origin_microseconds(),
             packet_ticks,
+            rate,
         )?;
         track
-            .select_source_copy(plurx_core::transcode::VodSourceAudio::new(
+            .select_source_copy(plurx_core::transcode::VodSourceAudio::at_rate(
                 codec,
                 channels,
+                rate,
                 evidence.clock_tolerance,
                 evidence.packets,
             )?)
@@ -2448,7 +2391,10 @@ impl Encoding {
             // end. Re-rounding the latter could add another whole video frame.
             let duration_ms = (duration_seconds * 1_000.0).round() as i64;
             let end_seconds = audio.end_ticks_on_grid(duration_ms, self.grid) as f64
-                / f64::from(plurx_core::transcode::VOD_AUDIO_RATE);
+                / f64::from(audio.source_copy().map_or(
+                    plurx_core::transcode::VOD_AUDIO_RATE,
+                    plurx_core::transcode::VodSourceAudio::sample_rate,
+                ));
             audio
                 .args_with_source_clock(&execution, end_seconds, self.source_clock)
                 .expect("frozen soundtrack execution remains valid")

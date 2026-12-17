@@ -92,11 +92,13 @@ pub(crate) const REFIT_MODE_SOURCES: &str =
 /// `require_content` check or the RPU parser accepts more.
 /// [`FEL_RECONSTRUCTION_SOURCES`] makes any change to its sources fail a test
 /// until someone decides which.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v2";
 
 /// The reviewed FEL reconstruction's identity, whichever bundle carries it:
 /// what a reader with no captured tool set (the Picture row) keys a stored
 /// verdict lookup with.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn fel_reconstruction_identity() -> String {
     hash(
         format!("plurx-dv-fel-reconstruction-identity-v1\0{FEL_RECONSTRUCTION_VERSION}").as_bytes(),
@@ -579,6 +581,7 @@ impl ToolSet {
     /// reviewed version of the reconstruction it measures, not the bundle's
     /// whole digest (which every M7, refit or scanner change moves). HEVC
     /// decoding is bit-exact, so the decoder build is not part of it.
+    #[cfg(any(target_os = "linux", test))]
     pub fn fel_reconstruction_identity(&self) -> String {
         fel_reconstruction_identity()
     }

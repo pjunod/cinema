@@ -91,6 +91,16 @@ class MediaOriginTest {
     }
 
     @Test
+    fun localRouteMapsThePlayheadAtAttachmentForRollingAndCachedMedia() {
+        for (position in listOf(12000L, 17000L)) {
+            val rolling = sessionPlaybackTimeline(10000L, false, position)
+            assertEquals(position, rolling.baseMs + rolling.attachPositionMs)
+            val cached = sessionPlaybackTimeline(0L, true, position)
+            assertEquals(position, cached.attachPositionMs)
+        }
+    }
+
+    @Test
     fun hlsSessionOriginDrivesTheControllerTimeline() {
         val copied = HlsStart(
             session_id = "copy",

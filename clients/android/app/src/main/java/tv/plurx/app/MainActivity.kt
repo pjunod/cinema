@@ -116,9 +116,12 @@ class MainActivity : ComponentActivity() {
         setContent {
             val vm: AppViewModel = viewModel()
             val preferences by vm.preferences.collectAsStateWithLifecycle()
-            PlurxTheme(preferences.theme, preferences.appearance) {
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                    AppRoot(vm, reminderChannel, { reminderChannel.value = null }, invitationId, { invitationId.value = null })
+            // The one reader of the fold; screens read LocalWindowFold.
+            ProvideWindowFold(this) {
+                PlurxTheme(preferences.theme, preferences.appearance) {
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        AppRoot(vm, reminderChannel, { reminderChannel.value = null }, invitationId, { invitationId.value = null })
+                    }
                 }
             }
         }

@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.active-audio-output"
+commits = ["90d57699185cf771f54d33c5e468f1655365f62f", "202d5cc4d84bb255220ce37ab170fdb7f9913468", "d5467221fd3d264b441ff7ad096af87cffbbdcda"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "activeRouteSummary = tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context))"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeliveredAudioTest.kt"
+test_anchor = "fun deviceAudioNamesOnlyAnUnambiguousActiveRouteAndLabelsCapacity()"
