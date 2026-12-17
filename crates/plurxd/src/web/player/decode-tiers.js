@@ -255,8 +255,8 @@ try{
 }catch(e){}
 // The route claim the server negotiates audio from (AUDIO-RESOLVED-
 // INDEPENDENTLY.md §3.1). A browser decodes every codec it lists itself and
-// never passes a bitstream through, so each decoded codec reaches exactly the
-// output's channel count, and the browser resamples anything it decodes. Only
+// never passes a bitstream through. Bound the output by the codec itself.
+// A MIME answer alone cannot establish a higher decoder input ceiling. Only
 // codecs the server's negotiation understands are claimed. The evidence is the
 // versioned claim (`audio_sink_version` 2, AUDIO-TRANSPORT-PARITY-PLAN.md
 // §3.3): decode only, no offload, no passthrough, and no object audio, because
@@ -265,7 +265,8 @@ function browserAudioSinks(acodec, outputChannels){
   const raw=Math.floor(Number(outputChannels));
   const channels=Number.isFinite(raw)?Math.min(8,Math.max(2,raw)):2;
   return String(acodec||"").split(",").filter(codec=>["aac","mp3","opus","flac","ac3","eac3"].includes(codec))
-    .map(codec=>({codec, max_channels:channels, passthrough:false, sample_rates_hz:[44100,48000],
+    .map(codec=>({codec, max_channels:Math.min(channels,codec==="mp3"?2:codec==="ac3"?6:8),
+      passthrough:false, sample_rates_hz:[44100,48000],
       evidence:{decode:true, offload:false, passthrough:false, objects:false}}));
 }
 // The decision and progressive query describe <video src>. Only an HLS

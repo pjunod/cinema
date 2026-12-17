@@ -12,6 +12,7 @@
 //! graphs that keeps frames on the GPU. Which a node uses is decided by probe,
 //! not by version (PERF-PLAN §5).
 
+pub mod audio_packets;
 mod avc_qualification;
 mod decode;
 pub mod decoder_inventory;

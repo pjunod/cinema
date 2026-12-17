@@ -7548,7 +7548,7 @@ test("the browser claims its output's channels for the codecs it decodes, never 
   const sinks = surround.browserAudioSinks("aac,mp3,opus,flac,eac3", 6);
   assert.deepEqual(sinks.map((sink) => sink.codec), ["aac", "mp3", "opus", "flac", "eac3"]);
   for (const sink of sinks) {
-    assert.equal(sink.max_channels, 6);
+    assert.equal(sink.max_channels, sink.codec === "mp3" ? 2 : 6);
     assert.equal(sink.passthrough, false);
     assert.deepEqual(sink.sample_rates_hz, [44100, 48000]);
     assert.deepEqual(
@@ -7558,6 +7558,9 @@ test("the browser claims its output's channels for the codecs it decodes, never 
     );
     assert.equal(sink.passthrough, sink.evidence.passthrough, "legacy passthrough agrees with evidence");
   }
+  const wide = surround.browserAudioSinks("mp3,ac3,eac3", 8);
+  assert.deepEqual(wide.map(s => s.max_channels), [2, 6, 8]);
+  assert.ok(wide.every(s => !s.limits && !s.evidence.decode_max_channels));
   assert.equal(surround.browserAudioSinks("aac", 1)[0].max_channels, 2);
   assert.equal(surround.browserAudioSinks("aac", 32)[0].max_channels, 8);
   assert.equal(surround.browserAudioSinks("aac", NaN)[0].max_channels, 2);

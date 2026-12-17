@@ -64,3 +64,41 @@ One block per (cell, player build, rendition kind):
 - Decoded or passed-through output as the device reports it (receiver input
   format, Atmos or DTS:X indication where applicable).
 - Result: pass, or the failure and the cell left refused.
+
+## DTS core extraction lab (2026-12-17)
+
+Rank 4a remains unqualified. Five short DTS-HD clips included stereo, 5.1,
+7.1, DTS:X and IMAX DTS:X. Each carried 564 core packets of 512 samples at
+48 kHz. All three eight-channel sources carried six-channel cores. With
+FFmpeg stream copy and `-bsf:a dca_core`, the extracted bytes matched the
+source prefixes but the MP4 sample entry still declared eight channels.
+Reading decoded stream properties alone missed the mismatch. Both muxes
+produced identical mpv PCM from start and a two-second seek on each clip.
+This says nothing about receiver output.
+
+For a short raw DTS-HD excerpt, build the `plurx-core` example
+`dts-core-proof`. Use a fresh scratch directory and run
+
+```sh
+dts-core-proof --extract source.dts > core.dts &&
+ffmpeg -f lavfi -i color=black:s=320x180:r=25:d=6 -i core.dts \
+  -map 0:v -map 1:a -c:v libx264 -g 50 -bf 0 -c:a copy -use_editlist 0 \
+  -movflags +delay_moov+default_base_moof+frag_keyframe mux.mp4 &&
+dts-core-proof source.dts mux.mp4
+```
+
+The verifier requires one extension after each big-endian core, stable
+stereo or 5.1, a matching `mp4a.A9` entry, continuous timestamps from zero,
+exact core bytes and a terminal `mfra` box. The index contents are unchecked. It rejects plain DTS and edit lists.
+Raw extraction alone discards container timing. Check the same zero-origin
+excerpt with `dts-core-proof --source source.dts packets.json INDEX TIME_BASE`.
+Use the original stream index and time base and ffprobe's JSON packet list
+with SHA-256 data hashes, flags, side data, PTS, DTS, duration and size.
+The check shares the encoded VOD clock tolerance and requires exactly one
+matching HD frame per packet.
+
+On the first 564 packets of each original Matroska track the DTS differed
+from the ideal 512-sample grid by up to 64 samples for the four surround
+tracks and 96 for stereo. The container tick allowed only 48. A playback
+action still needs source identity, full-length timing and device receipts.
+Never infer a core from a DTS-HD label or signal DTS:X on the core.
