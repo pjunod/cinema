@@ -158,6 +158,53 @@ impl From<&mut hiqlite::Row<'_>> for CountRow {
     }
 }
 
+#[cfg(feature = "hiqlite-store")]
+enum AdjunctLayout {
+    Absent,
+    Exact,
+    NeedsReconciliation,
+}
+
+#[cfg(feature = "hiqlite-store")]
+fn adjunct_layout_sql() -> String {
+    let names = PLEX_ADJUNCT_TABLES
+        .iter()
+        .map(|statement| quote(table_name(statement)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The guard proves that each named table exists with the expected shape.
+    // Counting every object with those names also detects ambiguous names.
+    format!(
+        "SELECT CASE WHEN count(*)=0 THEN 0 WHEN count(*)={count} AND ({guard}) \
+         THEN 1 ELSE 2 END AS count FROM sqlite_master WHERE name IN ({names})",
+        count = PLEX_ADJUNCT_TABLES.len(),
+        guard = plex_adjunct_guard(),
+    )
+}
+
+#[cfg(feature = "hiqlite-store")]
+async fn adjunct_layout(
+    client: &super::CountedClient,
+) -> Result<AdjunctLayout, crate::error::StoreError> {
+    use crate::error::StoreError;
+    let rows = client
+        .query_consistent_map::<CountRow, _>(
+            "provision_plex_adjunct",
+            adjunct_layout_sql(),
+            hiqlite::params!(),
+        )
+        .await
+        .map_err(|error| StoreError::Database(error.to_string()))?;
+    match rows.as_slice() {
+        [CountRow(0)] => Ok(AdjunctLayout::Absent),
+        [CountRow(1)] => Ok(AdjunctLayout::Exact),
+        [CountRow(2)] => Ok(AdjunctLayout::NeedsReconciliation),
+        _ => Err(StoreError::Migration(
+            "invalid Plex adjunct layout result".into(),
+        )),
+    }
+}
+
 /// Create any missing Plex adjunct table and verify every one is exact.
 ///
 /// Run only at Store construction. Competing initialisers may both create:
@@ -168,6 +215,32 @@ pub(crate) async fn provision_plex_adjunct(
     client: &super::CountedClient,
 ) -> Result<(), crate::error::StoreError> {
     use crate::error::StoreError;
+    let mut layout = adjunct_layout(client).await?;
+    if matches!(layout, AdjunctLayout::Absent) {
+        let created = client
+            .txn(
+                "provision_plex_adjunct",
+                PLEX_ADJUNCT_TABLES
+                    .iter()
+                    .map(|statement| (*statement, hiqlite::params!())),
+            )
+            .await;
+        // A competing constructor may have installed the same tables.
+        layout = adjunct_layout(client).await?;
+        if matches!(layout, AdjunctLayout::Absent) {
+            for result in created.map_err(|error| StoreError::Database(error.to_string()))? {
+                result.map_err(|error| StoreError::Database(error.to_string()))?;
+            }
+            return Err(StoreError::Migration(
+                "Plex adjunct tables absent after provisioning".into(),
+            ));
+        }
+    }
+    if matches!(layout, AdjunctLayout::Exact) {
+        return Ok(());
+    }
+
+    // Partial installations and earlier shapes still reconcile table by table.
     for statement in PLEX_ADJUNCT_TABLES {
         let name = table_name(statement);
         let present = client
@@ -245,6 +318,37 @@ mod tests {
     fn exact(conn: &rusqlite::Connection, statement: &str) -> i64 {
         conn.query_row(&exact_table_shape(statement), [], |row| row.get(0))
             .expect("shape")
+    }
+
+    #[test]
+    fn adjunct_layout_rejects_ambiguous_names_and_accepts_only_exact_tables() {
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        let state = || {
+            conn.query_row(&adjunct_layout_sql(), [], |row| row.get::<_, i64>(0))
+                .expect("layout")
+        };
+
+        assert_eq!(state(), 0);
+        conn.execute_batch(PLEX_ACCOUNTS_SCHEMA).expect("one table");
+        assert_eq!(state(), 2);
+        for statement in &PLEX_ADJUNCT_TABLES[1..] {
+            conn.execute_batch(statement).expect("Plex table");
+        }
+        assert_eq!(state(), 1);
+
+        conn.execute_batch(
+            "CREATE TABLE unrelated (id INTEGER); \
+             CREATE TRIGGER plex_accounts AFTER INSERT ON unrelated BEGIN SELECT 1; END;",
+        )
+        .expect("trigger with a managed name");
+        assert_eq!(exact(&conn, PLEX_ACCOUNTS_SCHEMA), 1);
+        assert_eq!(state(), 2);
+        conn.execute_batch(
+            "DROP TRIGGER plex_accounts; \
+             CREATE TRIGGER extra AFTER INSERT ON plex_accounts BEGIN SELECT 1; END;",
+        )
+        .expect("trigger attached to a managed table");
+        assert_eq!(state(), 2);
     }
 
     /// Walk the upgrade steps as provisioning does: each earlier shape held
