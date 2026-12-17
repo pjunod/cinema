@@ -33,8 +33,8 @@ impl crate::fragment_admission::FragmentWorker for TranscodeManager {
 
 #[async_trait::async_trait]
 impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
-    async fn admit_fragment(&self) -> Option<FragmentAdmission> {
-        TranscodeManager::admit_fragment(self).await
+    async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_fragment(self, threads).await
     }
 
     async fn admit_speech(&self) -> Option<FragmentAdmission> {
@@ -106,8 +106,8 @@ impl crate::background_jobs::BackgroundAdmission for TranscodeManager {
         self.admit_encoded_preparation()
     }
 
-    async fn admit_fragment(&self) -> Option<FragmentAdmission> {
-        self.admit_fragment().await
+    async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission> {
+        self.admit_fragment(threads).await
     }
 
     async fn admit_interactive_library(&self) -> Option<FragmentAdmission> {
@@ -1716,9 +1716,14 @@ impl TranscodeManager {
                 .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub async fn admit_fragment(&self) -> Option<FragmentAdmission> {
-        self.admit_source_work(self.software_budget().await.max(1))
-            .await
+    /// Admit one idle-node maintenance job for the CPU threads its own work
+    /// is bounded to: the explicit `-threads` of the children it spawns, or
+    /// its in-process pool. The idle-node start, the one heavy lane and the
+    /// live-start refusal (`PermitState::preempting_background_active`)
+    /// still keep it alone with playback; the honest count leaves room for
+    /// bounded companion work beside it.
+    pub async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission> {
+        self.admit_source_work(threads.max(1)).await
     }
 
     /// The queued leaf probe runs one reporter or one single-threaded
@@ -2177,9 +2182,10 @@ impl TranscodeManager {
                     .load(std::sync::atomic::Ordering::Acquire);
         }
         let (hardware, threads) = admission.claimed();
+        let (hardware_used, software_used) = self.admissions.in_use_beside_companions();
         !self.admissions.live_is_waiting()
-            && self.admissions.in_use() <= hardware
-            && self.admissions.software_in_use() <= threads
+            && hardware_used <= hardware
+            && software_used <= threads
             && !self
                 .offline_waiting
                 .load(std::sync::atomic::Ordering::Acquire)

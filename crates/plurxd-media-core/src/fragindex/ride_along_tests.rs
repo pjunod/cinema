@@ -303,7 +303,7 @@ pub(crate) async fn paced_index_until_reclaimed(
     pass.args.insert(input, "-re".to_owned());
     let admission = Arc::new(
         manager
-            .admit_fragment()
+            .admit_fragment(1)
             .await
             .expect("original index admission"),
     );
@@ -374,7 +374,7 @@ async fn standalone_index_yields_to_foreground_and_removes_partial_stage() {
     pass.args.insert(input, "-re".to_owned());
     let admission = Arc::new(
         transcode
-            .admit_fragment()
+            .admit_fragment(1)
             .await
             .expect("the pass's heavy-lane admission"),
     );
@@ -450,7 +450,7 @@ async fn unpolled_title_companion_retains_the_original_admission_until_input_dro
         plurx_core::transcode::EncoderCaps::default(),
         plurx_core::transcode::Pipeline::Cpu,
     );
-    let admission = Arc::new(manager.admit_fragment().await.expect("original admission"));
+    let admission = Arc::new(manager.admit_fragment(1).await.expect("original admission"));
     let original = Arc::downgrade(&admission);
     let keeper: Arc<dyn OriginalWorkKeeper> = admission.clone();
     let mut task = bounded::with_original_work_keeper(keeper, async {
@@ -508,7 +508,7 @@ exec sleep 30
         plurx_core::transcode::EncoderCaps::default(),
         plurx_core::transcode::Pipeline::Cpu,
     );
-    let admission = Arc::new(manager.admit_fragment().await.expect("original admission"));
+    let admission = Arc::new(manager.admit_fragment(1).await.expect("original admission"));
     let original = Arc::downgrade(&admission);
     let keeper: Arc<dyn OriginalWorkKeeper> = admission.clone();
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -532,7 +532,7 @@ exec sleep 30
     .expect("actual scanner entered");
     assert!(original.upgrade().is_some());
     assert!(
-        manager.admit_fragment().await.is_none(),
+        manager.admit_fragment(1).await.is_none(),
         "original work still owns the lane"
     );
     cancel.cancel();

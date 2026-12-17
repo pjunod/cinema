@@ -30,6 +30,10 @@ use std::{
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
+/// CPU threads a managed transcription uses: the PCM decode
+/// (`-threads`) and whisper.cpp (`--threads`) run one after the other, each
+/// with this many. Its background admission claims exactly this.
+pub(crate) const TRANSCRIPTION_THREADS: usize = 2;
 #[cfg(test)]
 const PREFIX: &str = "subtitles.transcription.";
 const MAX_DURATION_MS: i64 = 4 * 60 * 60 * 1000;
@@ -928,9 +932,9 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
     })?;
     let wav = scratch.path().join("audio.wav");
     let decode_threads = if input.purpose == Purpose::SelfTest {
-        "1"
+        "1".to_owned()
     } else {
-        "2"
+        TRANSCRIPTION_THREADS.to_string()
     };
     let source_budget = if input.purpose == Purpose::Generation {
         crate::background_jobs::source_budget()
@@ -979,7 +983,7 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
             "file,pipe"
         },
         "-threads",
-        decode_threads,
+        decode_threads.as_str(),
         "-i",
     ]);
     if let Some(source_input) = source_input.as_ref() {
@@ -1007,7 +1011,7 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
             "-af",
             PCM_CLOCK_FILTER,
             "-threads",
-            decode_threads,
+            decode_threads.as_str(),
             "-ac",
             "1",
             "-ar",
@@ -1095,9 +1099,10 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
             .map_or(*command, |invocation| invocation.program.as_path()),
     );
     let whisper_language = normalized_language(language);
+    let whisper_threads = TRANSCRIPTION_THREADS.to_string();
     whisper.args([
         "--threads",
-        "2",
+        whisper_threads.as_str(),
         "--processors",
         "1",
         "--no-gpu",
@@ -2890,7 +2895,7 @@ for last do :; done
                 EncoderCaps::default(),
                 VideoPipeline::Cpu,
             );
-            let admission = Arc::new(manager.admit_fragment().await.expect("idle capacity"));
+            let admission = Arc::new(manager.admit_fragment(1).await.expect("idle capacity"));
             let config = Settings {
                 enabled: true,
                 model_path: root.path().join("model.bin").to_string_lossy().into_owned(),
@@ -3288,7 +3293,7 @@ for last do :; done
             result = tokio::time::timeout(Duration::from_secs(10), started) => result.expect("recognizer starts"),
         };
         assert!(
-            state.transcode.admit_fragment().await.is_none(),
+            state.transcode.admit_fragment(1).await.is_none(),
             "admission remains owned while child runs"
         );
         manager_cancel.cancel();
@@ -3311,13 +3316,13 @@ for last do :; done
             "private attempt retires after child reaping"
         );
         assert!(
-            state.transcode.admit_fragment().await.is_none(),
+            state.transcode.admit_fragment(1).await.is_none(),
             "caller retains physical admission through child cleanup"
         );
         drop(operation);
         drop(admission);
         assert!(
-            state.transcode.admit_fragment().await.is_some(),
+            state.transcode.admit_fragment(1).await.is_some(),
             "physical admission reusable after cleanup"
         );
         let _ = fence

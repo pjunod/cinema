@@ -2580,6 +2580,20 @@ impl JobFence {
     }
 }
 
+/// CPU threads each idle-node maintenance class is bounded to. The
+/// admission claims exactly this, so the software pool shows what the
+/// children really use. See `TranscodeManager::admit_fragment`.
+///
+/// A copy-output preparation remuxes with stream copy; its only coded
+/// work, audio, runs with `-threads 1` (plurx-core `transcode::vod`).
+const COPY_PREPARATION_THREADS: usize = 1;
+/// A fragment index pass copies video packets (`-c:v copy -an -sn`), and
+/// an artifact hydrate only transfers and hashes bytes.
+const FRAGMENT_JOB_THREADS: usize = 1;
+/// A library scan probes one file at a time with single-threaded ffprobe
+/// children (plurx-core `scan::probe_with_outcome`).
+const LIBRARY_SCAN_THREADS: usize = 1;
+
 /// Physical capacity stays with the worker. Durable jobs hold the original
 /// permit across claim resolution and return its fence to that same worker.
 #[allow(
@@ -2606,7 +2620,10 @@ pub trait BackgroundAdmission: Sync {
     fn admit_encoded_preparation(
         &self,
     ) -> Option<crate::fragment_admission::EncodedPreparationAdmission>;
-    async fn admit_fragment(&self) -> Option<crate::fragment_admission::FragmentAdmission>;
+    async fn admit_fragment(
+        &self,
+        threads: usize,
+    ) -> Option<crate::fragment_admission::FragmentAdmission>;
     async fn admit_interactive_library(
         &self,
     ) -> Option<crate::fragment_admission::FragmentAdmission>;
@@ -2812,7 +2829,8 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                 {
                     continue;
                 }
-                let Some(admission) = transcode.admit_fragment().await else {
+                let Some(admission) = transcode.admit_fragment(COPY_PREPARATION_THREADS).await
+                else {
                     return Ok(None);
                 };
                 let now_ms = unix_ms()?;
@@ -3053,7 +3071,7 @@ pub async fn claim_fragment(
             if excluded.contains(&key) {
                 continue;
             }
-            let Some(admission) = transcode.admit_fragment().await else {
+            let Some(admission) = transcode.admit_fragment(FRAGMENT_JOB_THREADS).await else {
                 return Ok(None);
             };
             let now_ms = unix_ms()?;
@@ -3643,7 +3661,7 @@ pub async fn claim_library(
                 .ok()
                 .flatten()
             } else {
-                transcode.admit_fragment().await
+                transcode.admit_fragment(LIBRARY_SCAN_THREADS).await
             };
             let Some(admission) = admission else {
                 return Ok(None);

@@ -6,6 +6,33 @@ Dated qualification entries moved out of
 [ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 to keep that ledger within the doc size budget. Append new dated entries here.
 
+## 2026-12-16 Bounded maintenance admission (incomplete adapter)
+
+Idle-node maintenance work (`TranscodeManager::admit_fragment`) used to claim
+the whole software budget. Each caller now claims the threads its own work is
+bounded to:
+
+- library scan, index pass, copy preparation, hydrate, integrity scrub and
+  artwork derivative: 1;
+- semantic embedding and managed transcription: 2;
+- the non-Linux media-probe batch: 2.
+
+Two children had no bound and got one. The artwork resize now runs with
+`-threads 1 -filter_threads 1`, and library-scan probes are single-threaded.
+A maintenance job's yield check now ignores companion work, which fits beside
+it and never preempts. The idle-node start, the one heavy lane and the
+live-start refusal are unchanged, so viewers see no difference.
+
+This is still the plan's conservatively serialized, incomplete adapter.
+Letting live work fit beside bounded maintenance needs per-class CPU and RSS
+measurements first (plan, background section). Two gaps remain:
+
+- **Early release on abort.** Children spawned through `spawn_job_owned` (the
+  artwork resize, copy preparation and the index pass) hold their admission
+  through cooperative cancellation but release it before reap if their task is
+  aborted.
+- **CPU-only parking.** `FragmentAdmission::park` lends only CPU, not memory.
+
 ## 2026-12-09 Source socket cap
 
 Each Source input now accepts at most 32 sockets, with a listen backlog of

@@ -626,7 +626,7 @@ pub async fn the_levels_read_is_admitted_and_releases_its_admission<A>(
         "the read holds the title scan's one software thread"
     );
     assert!(
-        state.transcode.admit_fragment().await.is_none(),
+        state.transcode.admit_fragment(1).await.is_none(),
         "the read owns the lane while it runs"
     );
     assert!(store
@@ -650,7 +650,7 @@ pub async fn the_levels_read_is_admitted_and_releases_its_admission<A>(
 
     assert_eq!(state.transcode.admissions().software_in_use(), 0);
     assert!(
-        state.transcode.admit_fragment().await.is_some(),
+        state.transcode.admit_fragment(1).await.is_some(),
         "ordinary admission after the read is reaped and released"
     );
 }

@@ -158,6 +158,8 @@ struct PermitState {
     hardware_companion: usize,
     /// The companion share of `software_background_permits`.
     software_companion_permits: usize,
+    /// The companion share of `software_background_used`.
+    software_companion_used: usize,
     /// The current disposable read's yield request. Its original permit still
     /// owns the capacity; waiting starts hold only a weak reference here.
     disposable_background: Weak<DisposableBackground>,
@@ -253,6 +255,7 @@ impl PermitState {
                 self.software_background_used += weight;
                 if priority == Priority::Companion {
                     self.software_companion_permits += 1;
+                    self.software_companion_used += weight;
                 }
             }
         }
@@ -424,8 +427,11 @@ impl Drop for SwPermit {
                     permits.software_background_used.saturating_sub(self.weight);
                 if self.owner == PermitOwner::Companion {
                     debug_assert!(permits.software_companion_permits > 0);
+                    debug_assert!(permits.software_companion_used >= self.weight);
                     permits.software_companion_permits =
                         permits.software_companion_permits.saturating_sub(1);
+                    permits.software_companion_used =
+                        permits.software_companion_used.saturating_sub(self.weight);
                 }
             }
         }
@@ -921,6 +927,26 @@ impl Admissions {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .software_used()
+    }
+
+    /// Hardware slots and software threads held by everything except
+    /// companion work. A companion is admitted only beside what it fits
+    /// with, and it never preempts, so a bounded background job measures
+    /// its competition without it: a thumbnail beside a scan does not cancel
+    /// the scan.
+    pub fn in_use_beside_companions(&self) -> (usize, usize) {
+        let permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            permits
+                .hardware_used()
+                .saturating_sub(permits.hardware_companion),
+            permits
+                .software_used()
+                .saturating_sub(permits.software_companion_used),
+        )
     }
 
     /// A handle a detached task can carry — see [`SwPool`].
@@ -2227,6 +2253,29 @@ impl CopyMemoryPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_capacity_is_excluded_from_competing_use_until_released() {
+        let admissions = Admissions::new();
+        let estimate = |cpu_threads| TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads,
+            decoder_threads: None,
+        };
+        let maintenance = admissions
+            .try_admit_bundle(1, 4, &estimate(1), Priority::Background)
+            .expect("bounded maintenance");
+        let companion = admissions
+            .try_admit_bundle(1, 4, &estimate(2), Priority::Companion)
+            .expect("companion fits beside it");
+        assert_eq!(admissions.software_in_use(), 3);
+        assert_eq!(admissions.in_use_beside_companions(), (0, 1));
+        drop(companion);
+        assert_eq!(admissions.in_use_beside_companions(), (0, 1));
+        drop(maintenance);
+        assert_eq!(admissions.in_use_beside_companions(), (0, 0));
+        assert_eq!(admissions.software_in_use(), 0);
+    }
 
     #[test]
     fn upgrade_pause_interrupts_background_work_and_reopens_on_drop() {

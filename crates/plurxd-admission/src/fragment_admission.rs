@@ -27,7 +27,7 @@ pub trait FragmentWorker: Sync {
 /// Translation, transcription and model installation use the same live capacity pool.
 #[async_trait::async_trait]
 pub trait SubtitleCapacity: FragmentWorker {
-    async fn admit_fragment(&self) -> Option<FragmentAdmission>;
+    async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission>;
     async fn admit_speech(&self) -> Option<FragmentAdmission>;
     async fn admit_speech_queued(
         &self,

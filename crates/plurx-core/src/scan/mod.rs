@@ -274,8 +274,11 @@ static PROBE_FAILED: AtomicU64 = AtomicU64::new(0);
 static PROBE_TRANSIENT: AtomicU64 = AtomicU64::new(0);
 static PROBE_PARSE: AtomicU64 = AtomicU64::new(0);
 
+/// The library scan probes one file at a time under a one-thread background
+/// admission, so both the stream probe and the first-frame decode are bounded
+/// to one thread; FFmpeg's default would use every core.
 async fn probe_with_outcome(path: &Path) -> Result<ProbeResult, ProbeError> {
-    let result = probe::probe(path).await;
+    let result = probe::probe_single_threaded(path).await;
     let counter = match &result {
         Ok(_) => &PROBE_OK,
         Err(ProbeError::Spawn(_) | ProbeError::Failed { .. }) => &PROBE_FAILED,
