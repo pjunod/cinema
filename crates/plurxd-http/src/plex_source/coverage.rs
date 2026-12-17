@@ -56,9 +56,12 @@ fn scanner_container(plex: &str) -> String {
 
 /// The part as the `MediaFile` a Local scan would describe; `None` when
 /// Plex lists too little to judge it (no container, video codec, frame,
-/// size or default audio).
+/// size, default audio, or a usable channel count for that track).
 pub(crate) fn media_file(part: &PlayablePart) -> Option<MediaFile> {
     let (index, codec) = part.default_audio.clone()?;
+    let channels = part
+        .default_audio_channels
+        .filter(|count| (1..=i64::from(u8::MAX)).contains(count))?;
     let positive = |value: Option<i64>| value.filter(|v| (1..=MAX_DIMENSION).contains(v));
     Some(MediaFile {
         downloaded_subtitles: Vec::new(),
@@ -86,7 +89,7 @@ pub(crate) fn media_file(part: &PlayablePart) -> Option<MediaFile> {
         audio_streams: vec![AudioStream {
             index,
             codec: scanner_audio_codec(&codec),
-            channels: part.default_audio_channels,
+            channels: Some(channels),
             sample_rate: part.default_audio_sample_rate,
             channel_layout: part.default_audio_layout.clone(),
             profile: part.default_audio_profile.clone(),
@@ -251,6 +254,30 @@ mod tests {
             covers(&caps(2160), &unknown).is_some(),
             "no ceiling to judge"
         );
+    }
+
+    #[test]
+    fn direct_coverage_requires_known_audio_channels_under_the_decoder_ceiling() {
+        let mut capped = caps(2160);
+        capped.audio_sink_version = Some(DeviceCaps::AUDIO_SINK_EVIDENCE_VERSION);
+        capped.audio_sinks = serde_json::from_value(serde_json::json!([{
+            "codec": "aac",
+            "max_channels": 2,
+            "sample_rates_hz": [48000],
+            "evidence": {"decode": true, "decode_max_channels": 2}
+        }]))
+        .expect("two-channel AAC decoder");
+        capped
+            .validate_audio_sinks()
+            .expect("valid decoder evidence");
+
+        let mut audio = part();
+        audio.default_audio_sample_rate = Some(48000);
+        assert!(covers(&capped, &audio).is_some());
+        for channels in [None, Some(0), Some(256), Some(6)] {
+            audio.default_audio_channels = channels;
+            assert_eq!(covers(&capped, &audio), None, "{channels:?}");
+        }
     }
 
     #[test]

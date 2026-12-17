@@ -412,6 +412,16 @@ pub(crate) struct PlayablePart {
     pub(crate) view_count: i64,
 }
 
+fn default_audio_stream(streams: &[plurx_plex::pms::Stream]) -> Option<&plurx_plex::pms::Stream> {
+    let mut embedded = streams
+        .iter()
+        .filter(|stream| stream.stream_type == 2 && stream.key.is_none());
+    embedded
+        .clone()
+        .find(|stream| stream.default == Some(true))
+        .or_else(|| embedded.next())
+}
+
 /// Whether a part's video is known SDR, so a client's SDR-only caps cover
 /// it for direct play: a video stream with no HDR or Dolby Vision transfer,
 /// and, when Plex names no transfer, neither BT.2020 primaries nor more
@@ -1158,16 +1168,10 @@ impl<'a> PlexReader<'a> {
                 .collect()
         };
         let video = part.streams.iter().find(|s| s.stream_type == 1);
-        // Without a default flag, Plex plays the part's first audio track,
-        // as the pre-session decision assumes.
-        let audio_tracks = || {
-            part.streams
-                .iter()
-                .filter(|s| s.stream_type == 2 && s.key.is_none() && s.index.is_some())
-        };
-        let default_track = audio_tracks()
-            .find(|s| s.default == Some(true))
-            .or_else(|| audio_tracks().next());
+        // PMS chooses the embedded default track, or its first embedded audio
+        // track when no default is marked. Check for an index after selecting it
+        // so a different track cannot supply evidence for this decision.
+        let default_track = default_audio_stream(&part.streams);
         let default_audio =
             default_track.and_then(|s| Some((s.index?, s.codec.as_deref()?.to_ascii_lowercase())));
         Ok(PlayablePart {
@@ -1363,6 +1367,37 @@ mod tests {
 
     use super::super::test_support::{serve, MOVIES_UUID};
     use crate::sharing::{CatalogueRead, CatalogueReply};
+
+    #[test]
+    fn an_unindexed_audio_default_is_not_replaced_by_an_indexed_track() {
+        use plurx_plex::pms::Stream;
+
+        let mut streams = [
+            Stream {
+                id: 10,
+                index: Some(1),
+                stream_type: 2,
+                ..Default::default()
+            },
+            Stream {
+                id: 11,
+                stream_type: 2,
+                default: Some(true),
+                ..Default::default()
+            },
+        ];
+        let selected = default_audio_stream(&streams).expect("marked default");
+        assert_eq!((selected.id, selected.index), (11, None));
+
+        streams.swap(0, 1);
+        streams[0].default = None;
+        let selected = default_audio_stream(&streams).expect("first audio track");
+        assert_eq!((selected.id, selected.index), (11, None));
+
+        streams[0].key = Some("/sidecar".into());
+        let selected = default_audio_stream(&streams).expect("first embedded track");
+        assert_eq!((selected.id, selected.index), (10, Some(1)));
+    }
 
     #[test]
     fn only_a_known_sdr_video_plays_as_sdr() {
