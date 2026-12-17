@@ -10,6 +10,7 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use plurx_core::cluster::membership_types::InternalPeerAuth;
 
 use super::hls::processed_upgrade::{self, RemoteUpgradeStart};
 use super::peer_transport::exact_auth_from_headers;
@@ -188,7 +189,7 @@ async fn authorize_exact_context(
     headers: &HeaderMap,
     path: &'static str,
     body: &[u8],
-) -> Result<plurx_core::cluster::membership::InternalPeerAuth, StatusCode> {
+) -> Result<InternalPeerAuth, StatusCode> {
     let auth = exact_auth_from_headers(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     authenticate_exact_request(state, &auth, path, body).await?;
     Ok(auth)
@@ -196,7 +197,7 @@ async fn authorize_exact_context(
 
 async fn authenticate_exact_request(
     state: &AppState,
-    auth: &plurx_core::cluster::membership::InternalPeerAuth,
+    auth: &InternalPeerAuth,
     path: &'static str,
     body: &[u8],
 ) -> Result<(), StatusCode> {
@@ -741,10 +742,7 @@ pub(crate) async fn adaptive_attempt_adopt(
 }
 
 #[cfg(target_os = "linux")]
-fn signed_adopt_authority_refusal(
-    state: &AppState,
-    auth: &plurx_core::cluster::membership::InternalPeerAuth,
-) -> Response {
+fn signed_adopt_authority_refusal(state: &AppState, auth: &InternalPeerAuth) -> Response {
     use crate::http::peer_transport::{signed_response_payload, RESPONSE_SIGNATURE_HEADER};
 
     let payload = signed_response_payload(

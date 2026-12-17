@@ -1,14 +1,18 @@
 # Audio: pass through when possible, best supported quality otherwise, on every transport
 
-**Status** Proposal, revised after review R-A5127D4B round 1 · **Date** 2026-12-05 · **Effort** E-7C1CCB6AAD
-(umbrella; slice E-13ACC64C38 owns draft PR #2267) · **Author** Claude (Fable)
+**Status** In progress · Review R-A5127D4B round 2 · Updated 2026-12-17 · Effort E-7C1CCB6AAD
 
-This is a plan, not an implementation. It extends
-[AUDIO-RESOLVED-INDEPENDENTLY.md](AUDIO-RESOLVED-INDEPENDENTLY.md), which
-stays the design of record for what already landed (M1–M5). Nothing here has
-been built or tested. The survey behind section 2 was read from main at
-`7d0ccbebd` and from `4239cc93f` (#2267); device behaviour is quoted from the
-E-13ACC64C38 evidence, not re-measured.
+The [original audio design](AUDIO-RESOLVED-INDEPENDENTLY.md) covers M1–M5.
+The versioned claim and shared resolver landed in #2321. Split JOC
+signalling (#2410), object-aware prepared switches (#2411) and measured
+sibling selection (#2419) also landed. The [carrier matrix](AUDIO-CARRIER-QUALIFICATION.md)
+tracks outstanding player qualification. #2592 corrected fractional lag scoring.
+The first encoded companions and per-path limits landed in #2594 (3.1 and 3.3).
+The scanner retries queued measurements between discoveries (#2598).
+Cold seeks, writer limits, muxed tails and route recovery landed in #2607.
+
+Section 2 records the original survey at `7d0ccbebd` and `4239cc93f` (#2267).
+Device observations there come from sibling E-13ACC64C38.
 
 ## 1. Required behaviour (owner, 2026-12-05)
 
@@ -110,10 +114,9 @@ cell is carried, carried only with a named sample-entry claim (`mlpa`,
 `mp4a.A9`), or refused. The four codec lists that lived at call sites
 (`route_admits_copy`, the muxed TrueHD/DTS claim, the split copy predicate
 and the split TrueHD predicate) now read it, with exactly their previous
-answers. `carrier::refusal_reason` names the excluding packager; it is not
-yet written into `AudioDelivery.reason`, because prepared intents compare
-whole deliveries and a changed reason would orphan in-flight ones. It joins
-the diagnostics in 3b. The sample-entry writers are not yet unified.
+answers. `carrier::refusal_reason` names the excluding packager.
+The resolver includes it in `AudioDelivery.reason` when the current sink
+could reproduce the source but this route cannot carry it. The sample-entry writers are not yet unified.
 
 **Carrier qualification [F-2].** A carrier-table cell is advertised only
 after it is qualified on a versioned player build, separately for muxed and
@@ -123,14 +126,115 @@ qualification; the receipt is decoded or passed-through output with correct
 grouping, master signalling, seeks and picture mode, checked on actual
 packets. Unqualified cells stay refused and fall back.
 
-**Encoded VOD [F-3].** The encoded window keeps its canonical producer,
-`EncodedSplitV1` sealing and the muxed AAC lattice as its fallback. A
-non-AAC soundtrack is added as a **versioned companion rendition**: its own
-verified packet (or derivative) index mapped onto the same video
-presentation clock, with independently keyed init and segments. It never
-reuses the film-global 1024-sample cuts, preroll or producer keys, so a cold
-seek cannot hit a stale AAC entry. Tests: overlapping windows, first and
-last samples, producer restart, remote replay and reuse of a legacy cache.
+**Encoded VOD [F-3, F-12].** Keep the canonical producer, `EncodedSplitV1`
+sealing and muxed AAC fallback. Use that producer only when it emits the
+selected audio essence with the required packet timing. Every other selection
+needs a versioned companion rendition, including untouched AAC. For example,
+a 44.1 kHz AAC-LC copy cannot inherit the canonical 48 kHz encoder's
+1024-sample cuts or preroll.
+
+Map the companion's verified packet or derivative index onto the video
+presentation clock. Preserve its own priming, packet boundaries and end trim.
+Key init and segments independently by source generation, selected track,
+rendition version, recipe and index identity. A legacy cache hit may serve
+only the canonical fallback. Until a companion is available, report the
+actual fallback and its reason.
+
+The first implementation keeps the paired AAC output available. A
+split-capable transcode can select an independently indexed source copy
+of AAC-LC (44.1 or 48 kHz), AC-3 or E-AC-3 (48 kHz). The source census
+requires contiguous whole packets from the held origin. It rejects unproved
+priming, trim and edits. The audio recipe hashes each packet and size,
+the native clock, cuts and encoded video grid. The versioned layout seals
+the child and init alongside the projected video. Reopening an issued
+companion requires the same identities. A fresh request without proof
+retains the canonical fallback. Derivatives and other carriers remain open.
+
+Protocol 26 lets a versioned client take a proven same-program copy on
+this independent child when the selected track would require a lossy
+encode. Check the indexed writer's codec, channel and sample rate limits
+before ranking these copies. A decoder that takes E-AC-3 at 44.1 kHz can
+still use a proven 48 kHz sibling if the writer cannot copy the first
+track. A changed winner invalidates the sealed selection on replay. The paired fallback keeps the selection. The master names the
+actual track, and the delivery records its index. A fresh request without
+proof falls back. Recovery refuses a sealed substitution when current
+evidence no longer selects that track.
+
+Protocol 27 ranks a proven JOC track ahead of a plain companion or
+lossless bed for TrueHD Atmos when the renderer claims objects and the
+carrier admits the exact copy. A source copy still wins. The worker
+protocol keeps the ranking consistent across placement and recovery.
+
+**Cold recovery.** The video producer hashes every byte of its subtitle
+input. FFmpeg used to assign fresh Matroska identifiers after eviction.
+Make source extraction, stored PGS derivation and styled text capture
+deterministic. Use the v3 burn cache while keeping the existing digest
+check. Distinct inputs or engines can still require a fresh decision.
+
+The prepared TrueHD copy path binds its proof to the indexed video
+artifact and the full plan. New timelines also bind the timescale, entry
+indices, starts and durations. An encoded rendition needs its own proof
+of presentation origin, composition offsets, cuts and init before it
+can carry that track. Equal segment counts cannot establish alignment.
+
+**Muxed copy end of stream.** The 12 s AVC fixture exposed an audio
+difference at 48 kHz. The encoded companion kept all 564 AAC packets.
+Indexed muxed HLS kept the first 563 and dropped the last 298 bytes at
+12.011 s. Its segmenter split off a tail too short to get a playlist entry.
+
+Protocol 28 keeps up to 50 ms of extra audio in the last video entry
+when the plan names no audio tail and the policy ceiling and advertised
+target permit it. This applies only after complete indexed output.
+Separate planned tails, encoded grids and strict rolling bounds retain
+their existing cuts. A new muxed rendition key isolates earlier outputs.
+
+**Prepared switches.** Compare the proposed source clock and profile
+as well as codec, channels and object signalling with the incumbent.
+An unknown AAC profile cannot establish an LC transition. The paired
+encoder stays in the recipe. Reserve the proposed copy in the unpublished
+response and allow the paired answer only when it also matches. The worker
+checks the actual delivery under the attachment owner fence. The store
+seals the chosen response and layout together, dropping the alternative.
+When neither answer fits, reopen. These checks do not cover every
+codec-specific initialization field.
+
+**Independent E-AC-3 encoding experiment.** At 48 kHz, six channels
+and 640 kb/s, FFmpeg 9.1 delayed synthetic impulses by 256 samples.
+Adding 1,280 silent samples makes the first packet preroll. Dropping it
+lost an impulse at sample zero. Decoding it and discarding its 1,536
+output samples preserved the impulse. A cold seek 32 samples before an
+impulse reduced its amplitude from 22,022 to 11 in signed 16-bit PCM.
+One preceding packet restored it. Four lengths required 0, 223, 1 and
+1,280 samples of end trim. A derivative needs its own timing identity,
+preroll and end trim proven on each player. Keep the paired fallback
+until those checks pass.
+
+With mpv 0.42.0 and libavformat 63.16.100, a synthetic audio-only HLS
+playlist started 1,536 samples late. Its boundary seek reproduced the
+impulse loss. A master with 25 fps AVC preserved that impulse. At 6.048 s
+it started audio at the 6.040 s video frame. On-frame seeks lined up.
+The master still emitted the extra 223, 1 and 1,280 samples at the end,
+even with exact playlist and edit durations and a shorter final sample
+in the fragment run. These are decoded PCM measurements. Physical receiver
+tests remain open.
+
+**Edited AAC experiment (2026-12-17).** Synthetic 44.1 and 48 kHz
+files primed by 1,024 samples (FFmpeg) or 2,112 (AudioToolbox) kept every
+packet hash across default fMP4 HLS stream copy. The first PTS became
+zero and the first impulse arrived late by the entire priming count.
+Preserving timestamps and the edit restored all four normal starts on
+mpv. A two-second seek on the 48 kHz AudioToolbox master was still
+1,921 samples late. Disabling clock rebasing fixed that seek but lost an
+impulse 31 samples after the seek on 44.1 kHz FFmpeg audio. Explicit
+preroll restored it with one sample of residual offset. In the E-AC-3
+experiment an explicit player end adjusted by the edit still cut off the
+last one or two samples. Keep the paired fallback for unproven edits.
+
+Force video encoding with subtitle burn and compare a copied 44.1 kHz AAC
+track against split copy. Check packet hashes and first and last presentation
+times across overlapping windows, cold and warm seeks, producer restart and
+remote replay. Repeat with 48 kHz source AAC whose priming differs from the
+encoder's. Seed a legacy cache and verify both the copy and canonical fallback.
 
 **Sync offset [F-4].** A non-zero `audio_offset_ms` stays an encode on the
 existing filter path (`transcode/mod.rs`: silence for positive, trim and
@@ -163,6 +267,11 @@ renderer*. Ranking, first admitted wins:
    allows), for a client that decodes it at that channel count, with the
    encoder qualified for that target layout. The channel count is the
    client's decode ceiling (below), not its output's.
+   The 24-bit FLAC and ALAC writers require a measured source map,
+   known channel count and source precision bounded by the codec.
+   The snapshot carries the map through to FFmpeg. The qualification
+   list remains empty after the speaker map and cold seek checks in
+   the [carrier matrix](AUDIO-CARRIER-QUALIFICATION.md).
 4. A core extracted without re-encoding where the bitstream really embeds
    one: `dca_core` for DTS-HD MA/DTS:X carrying a compatible DTS core.
    TrueHD has no embedded AC-3 core (`truehd_core` only strips Atmos
@@ -212,10 +321,12 @@ for a versioned claim. Dispositions (`commentary`, `descriptions`) only
 exclude. The intent keeps the selected index; byte identity includes the
 source. Not yet: rank 2 and rank 5 candidates wait for a recorded
 equivalence fact (measured content correlation with a confirmed lag), since
-language, role and duration do not prove the same program; `dca_core`
-(rank 4a) waits for a packet-parsed core-presence fact and lands as its own
-action variant; the split rendition and encoded VOD seal the selected index,
-so they take no companion yet. Rank 6 is today's ladder: FFmpeg's
+language, role and duration do not prove the same program. Rank 4a has an
+[offline DTS core verifier](AUDIO-CARRIER-QUALIFICATION.md#dts-core-extraction-lab-2026-12-17).
+The five original excerpts exceeded the clock tolerance. The full-file
+fact and playback action remain open. The original split rendition seals
+the selected index. The independent
+encoded child can now carry a proven sibling (§3.1). Rank 6 is today's ladder: FFmpeg's
 AC-3/E-AC-3 encoders stop at 5.1.
 
 **Built (slice 6b part 1, the equivalence fact as an input; decisions
@@ -262,6 +373,13 @@ on, so a probe republish drops the record.
     algorithm revision.
   - Candidates are paged by one SQL predicate (`needs_measure_sql`), which
     also gates enqueue demand and the publication graft.
+  - Discovery alternates with opportunities to retry queued measurements.
+    A blocked file can get another turn before discovery reaches the end
+    of the library. A retry checks the algorithm, source generation and
+    outstanding demand before using the ordinary admission and claim path.
+    Each turn inspects at most four queue entries, stopping at the first
+    current source. An obsolete key advances the cursor without claiming
+    or cancelling its job. The next eligible job keeps its place.
   - The graft and the job's completion commit atomically under the claim.
   - Each pair and window is one admitted, source-fenced FFmpeg run; a pair
     the decoder refuses is recorded inconclusive. An accurate input
@@ -270,10 +388,10 @@ on, so a probe republish drops the record.
     under the same algorithm: a source with no candidate pair is recorded
     with no pairs, and a title too short for the windows as inconclusive.
   - A source that keeps failing is recorded as unreadable.
-- **Not yet.** Thresholds are from synthetic re-encodes and dubs. They are
-  confirmed on the library (The Wild Robot, Wicked, Bring Her Back) before
-  any change to `ALGORITHM`. The split rendition and encoded VOD still seal
-  the selected index.
+- **Library evidence.** With the same thresholds, standalone algorithm 2
+  measurements matched Wicked and Bring Her Back. The Wild Robot exceeded
+  the lag limit. Published records and listening checks are still pending.
+  The split rendition and encoded VOD still seal the selected index.
 
 ### 3.3 Object audio and profiles as facts
 
@@ -292,6 +410,35 @@ on, so a probe republish drops the record.
   answer. Without the version, documents keep their current fields, meaning
   and serialized bytes. The muxed-HLS `hls_audio_sinks` claim keeps its own
   shape until the claim fields collapse.
+- **Profile and path limits [F-13], required before merging the claim fields.**
+  Version the detailed claim separately from v2. For each codec and profile,
+  report independent tuples of path (local decode, hardware offload or
+  receiver passthrough), accepted layouts, sample rates and object support.
+  Match the complete source against one tuple on the current route. Never
+  combine a decoder's layout with a receiver's rate. A sample entry proves
+  carriage only. Unknown profiles and missing evidence grant no new copy
+  capability. Keep existing v2 and unversioned readers compatible, with no
+  inference of HD passthrough from generic DTS. Include the canonical tuples
+  in the route comparison and replace them on route change.
+  Test DTS core and DTS-HD MA at identical 5.1 and 48 kHz. Only a receiver
+  claiming MA may take the full MA bitstream. A core-only receiver needs
+  verified core extraction or the next ranked fallback. Independently test
+  a local MA decoder at 7.1 and 96 kHz with a stereo output, a 48 kHz-only
+  offload path and a 5.1 receiver. Remove each path in turn and verify the
+  reason, delivered format and route reopen. Repeat with unknown profile.
+- **First implementation (F-13).** A v2 sink can carry optional
+  `limits` with `version` 1. Each row in `paths` binds one `profile`,
+  `path`, `layout`, `sample_rate_hz` and `objects` flag. The row must fit
+  the corresponding evidence. The claim preserves distinct 5.1 side and
+  rear layouts. Android checks the single active HDMI output and Media3
+  together. DTS-HD alone cannot authorize MA. Missing device evidence
+  stays unclaimed. A detailed AAC claim must include 48 kHz mono and
+  stereo for the canonical fallback. Apple and mpv distinguish the
+  six-channel AC-3 and stereo MP3 decoder ceilings from route capacity.
+  The browser caps these formats on the route. MIME support alone does
+  not establish a decoder tuple. Detailed claims remain incomplete. A versioned sink’s decode and offload evidence takes
+  precedence over legacy codec names. Android refreshes those names with
+  each route and keeps receiver-only Dolby support in sink evidence.
 - **Decision and identity [F-8]:** `AudioDelivery` records essence
   provenance and whether objects survive. Byte identity includes everything
   that changes bytes. Decoder compatibility for prepared handoffs is
@@ -336,7 +483,10 @@ extension and `dec3` complexity; HLS `CHANNELS` matching it; sustained
 audible playback and a seek; the device's own indication (U7 input/render
 mode; Sonos app Now Playing "Dolby Atmos", with the Apple TV audio settings
 recorded); and a plain E-AC-3 control under the same settings. Delivered-JOC
-evidence and device-rendering evidence are recorded separately. If an
+evidence and device-rendering evidence are recorded separately.
+When both encoder chains are available, compare the same source excerpt
+with matched layout, bitrate and playback settings. Retain each chain’s
+packet, signalling, seek and rendering results per setup. If an
 encoder or renderer receipt cannot be obtained, the effort records the
 concrete blocker (AC-7).
 
@@ -347,20 +497,58 @@ is admitted with it, and the split master writes `CHANNELS="{n}/JOC"` (Apple
 HLS Authoring Specification) instead of the bed channel count; before this a
 selected Atmos E-AC-3 track failed the split generation outright. Rolling
 native split still refuses a JOC init at projection (its one rendition is an
-encode), and encoded VOD stays AAC. Not yet: `AudioDelivery` does not record
-that objects survive (3.3, F-8), so `presentation_identity` cannot refuse a
-prepared successor that drops JOC at a splice; and rank 2 still waits for the
-equivalence fact.
+encode). Encoded VOD can publish an independently verified E-AC-3
+companion alongside encoded video. The paired fallback stays AAC.
+#2411 protects the object contract across
+prepared switches. #2419 supplies measured sibling evidence where companion
+copy is supported. A failed measurement leaves the selected program in place.
 
 ### 3.5 Clients and route changes [F-10]
 
 Each client reports the three kinds of evidence for its current route in the
 versioned claim. Android adds TrueHD/DTS/JOC claims and qualifies Media3 fMP4
 TrueHD; Linux sends its route claim on any mpv; Apple replaces the HDMI
-heuristic with the best evidence AVFoundation offers; web reports MSE decode
-only.
+heuristic with the best evidence AVFoundation offers; web reports decode
+evidence for the selected native or MSE path.
 
-Route changes replace the running generation, not patch it:
+On Android 13 and later, playback info follows the active media output
+even when paused or switching between two connected devices. The channel
+count next to the route is its capacity. An unchanged claim keeps the
+current session. Older devices cannot establish the selected route from
+inventory. A separate AudioTrack reading follows the installed Media3
+player through promotion and rollback. It reports encoding, sample rate,
+offload and PCM channel count. A compressed channel mask describes the
+carrier. The receiver can still process the signal further.
+
+Client progress through protocol 27
+
+- Stock and scoped mpv use the current PipeWire route. A changed claim
+  replaces a server session after the route settles. A direct file keeps
+  playing and refreshes its next decision. Generic DTS-HD grants no MA
+  passthrough claim. A route reversal during replacement discards the
+  pending session and restores the incumbent if necessary.
+- Web probes native playback for direct decisions and the chosen MP4
+  engine for HLS. A retry retains its claim until the request settles.
+  Attachment rechecks the route in case the output changed during create.
+  Playback Info labels the default destination's reported maximum as
+  capacity. A failed probe leaves it unknown. Only negotiation defaults
+  to stereo. The next device change clears either cached answer.
+- Apple keeps route capacity in negotiation and shows the active session
+  channels and rate in both playback panels. A spatial-enabled route
+  alone cannot establish Atmos output. A direct item compares its installed
+  claim with the settled route. A new decision can keep that item or prepare
+  an unbound HLS session. The client releases a stale response and restores
+  the incumbent decision before replaying any queued seek. Simulator tests
+  cover both outcomes. Receiver output still needs physical verification.
+- Android keeps receiver-only Dolby formats out of decoder names. Direct
+  and progressive attachments own a local revision. On a changed claim
+  they request a fresh decision with the current selection. An unchanged
+  direct file stays attached. A replacement plays muted until the selected
+  track and timeline are ready. A first HLS create has no predecessor ID.
+  The player discards stale decisions and releases refused candidates.
+  Device overlap, audio focus and output still need physical verification.
+
+Route changes replace the running generation:
 
 - The client canonicalises and deduplicates its evidence and coalesces
   churn (HDMI and Bluetooth notifications arrive in bursts) before
@@ -398,8 +586,12 @@ HLS session is replaced through the ordinary media-change path with
 `previous_session_id` and `reopen_reason = "route"`, keeping position and
 tracks, one at a time, re-compared after each settles, and a refused
 (session, claim) is not retried. An open still waiting for its session asks
-its decision again. Direct play and progressive remux are not renegotiated
-(the same limitation as Apple); Live TV never enters the VOD player.
+its decision again. Local direct play and progressive remux use
+a same-file decision with native decode evidence and no previous session ID.
+The old element supplies the current position until attachment. An unresolved
+seek defers the change. A refusal restores ownership only for the same
+element, source and open generation. Shared direct and Live TV are outside
+this replacement path. Browser output still needs a physical route test.
 
 ### 3.6 Relation to #2267 [F-11]
 

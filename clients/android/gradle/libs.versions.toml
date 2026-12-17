@@ -23,11 +23,13 @@ espresso = "3.7.0"
 profileInstaller = "1.4.1"
 benchmark = "1.5.0"
 uiAutomator = "2.4.0"
+window = "1.5.0"
 
 [libraries]
 zxing-core = { module = "com.google.zxing:core", version = "3.5.4" }
 firebase-messaging = { module = "com.google.firebase:firebase-messaging", version.ref = "firebaseMessaging" }
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
+androidx-window = { module = "androidx.window:window", version.ref = "window" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
 androidx-compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }
 androidx-ui = { module = "androidx.compose.ui:ui" }

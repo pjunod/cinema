@@ -6,6 +6,49 @@ Dated qualification entries moved out of
 [ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md](ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md)
 to keep that ledger within the doc size budget. Append new dated entries here.
 
+## 2026-12-16 Bounded maintenance admission (incomplete adapter)
+
+Idle-node maintenance work (`TranscodeManager::admit_fragment`) used to claim
+the whole software budget. Each caller now declares the threads its work is
+bounded to:
+
+- library scan, artwork derivative, integrity scrub, and hydrates outside the
+  fragment queue: 1;
+- semantic embedding, managed transcription and the non-Linux probe batch: 2.
+
+Work with no thread bound, or with an unmeasured cost, keeps the whole budget
+(`UNBOUNDED_MAINTENANCE_THREADS`). That covers copy preparation, whose
+audio path is unbounded, and the fragment index pass with ride-along and
+HEVC trace parsing, whose argv is part of every cluster cache key.
+
+Several children also got explicit bounds:
+
+- the artwork resize runs with `-threads 1 -filter_threads 1`;
+- library-scan probes are single-threaded;
+- transcription generation decodes with `-filter_threads 1`.
+
+The smaller claim must not change what the whole-budget claim used to prevent:
+
+- A maintenance permit holds the background share of the pool exclusively,
+  so no other background work takes software threads beside it.
+- Placement reports the whole budget as busy while a live start would have to
+  wait out background work (`Admissions::software_in_use_for_live`). This also
+  corrects nodes running legacy background producers.
+- The idle-node start, the heavy lane and the live-start refusal are
+  unchanged.
+
+A maintenance job's yield check now ignores companion work. Today no
+companion runs beside maintenance, because both use the heavy lane. The
+request-driven helpers (next slice) will be the first.
+
+This is still the plan's conservatively serialized, incomplete adapter.
+Letting live work fit beside bounded maintenance needs per-class CPU and RSS
+measurements first. Two gaps remain:
+
+- **Early release on abort.** Children spawned through `spawn_job_owned`
+  release their admission before reap if their task is aborted.
+- **CPU-only parking.** `FragmentAdmission::park` lends only CPU, not memory.
+
 ## 2026-12-09 Source socket cap
 
 Each Source input now accepts at most 32 sockets, with a listen backlog of

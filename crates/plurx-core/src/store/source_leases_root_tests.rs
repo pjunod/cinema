@@ -1142,9 +1142,11 @@ async fn correlated_job_resource_checks_search_one_job() {
 /// subtitle model job without a target (a NULL key nothing can satisfy).
 #[test]
 fn per_job_resources_match_their_predecessor() {
-    // A literal, not `MIGRATIONS.len() - 1`: v153 installs the per-job view,
-    // so the predecessor is v152 whatever is appended later.
-    let conn = SqliteStore::open_migrated_through(152).expect("store before per-job resources");
+    // The predecessor stays at v152 as later migrations are appended.
+    let conn = SqliteStore::open_migrated_through(
+        super::super::sqlite::JOB_RESOURCES_VERSION as usize - 1,
+    )
+    .expect("store before per-job resources");
     conn.execute_batch(
         "INSERT INTO libraries(id,name,kind,paths) VALUES(1,'rooted','movies','[\"/media/a\",\"/media/b/\"]'),(2,'bare','movies','[]');
          INSERT INTO background_storage_domains(library_id,root_path,domain_id) VALUES(1,'/media/a','nas');

@@ -24,6 +24,9 @@ from affected_core_replay import listed_names, prepare_selection
 
 RUST = '1.97.1'
 LLVM_COV = '0.9.1'
+# The coverage baseline exercises the clustered daemon even when the product
+# defaults to standalone. Both baseline builds must use the same features.
+BASELINE_FEATURE = 'plurxd/cluster'
 FEATURES = ('plurx-core/cluster-read-cost-validation,'
             'plurx-core/cluster-validation,plurxd/cluster-integration-tests')
 EXCLUDED = 'plurx-cluster-check'
@@ -535,7 +538,7 @@ class Campaign:
 
     @staticmethod
     def narrow_targets(metadata):
-        """The qualification selection as the default features can build it.
+        """The qualification selection as the coverage baseline can build it.
 
         A test target whose required-features the default features do not
         enable cannot be named in a default build (Cargo refuses it), and it
@@ -546,16 +549,24 @@ class Campaign:
         feature audit pairs the two explicitly (affected_core_replay)."""
         packages = {package['name']: package for package in metadata['packages']}
         selected = ('plurx-core', 'plurxd')
-        def enabled(package):
-            on, pending = set(), list(package['features'].get('default', []))
-            while pending:
-                feature = pending.pop()
-                if feature in package['features'] and feature not in on:
-                    on.add(feature)
-                    pending += package['features'][feature]
-            return on
+        enabled = {name: set() for name in selected}
+        pending = [tuple(BASELINE_FEATURE.split('/', 1))]
+        pending.extend((name, 'default') for name in selected)
+        while pending:
+            name, feature = pending.pop()
+            if name not in enabled or feature in enabled[name]:
+                continue
+            features = packages[name]['features']
+            if feature not in features:
+                continue
+            enabled[name].add(feature)
+            for dependency in features[feature]:
+                package, separator, dependency_feature = dependency.partition('/')
+                pending.append((package, dependency_feature) if separator else (name, dependency))
+
         def buildable(package, target):
-            return all(feature in enabled(package) for feature in target.get('required-features') or [])
+            return all(feature in enabled[package['name']]
+                       for feature in target.get('required-features') or [])
         targets, omitted, arguments = [], [], iter(Campaign.qualification_targets())
         roots = {name: False for name in selected}
         for argument in arguments:
@@ -595,13 +606,14 @@ class Campaign:
         """The default features over the qualification selection, for the
         feature audit only: its objects are never coverage inputs."""
         directory.mkdir(parents=True, exist_ok=True)
+        flags = ['--features', BASELINE_FEATURE]
         self.run('narrowed-default-metadata', ['cargo', 'metadata', '--offline', '--locked', '--no-deps',
-                 '--format-version', '1'], stdout=directory / 'metadata.json')
+                 '--format-version', '1', *flags], stdout=directory / 'metadata.json')
         targets, omitted, substitutes = self.narrow_targets(json.loads((directory / 'metadata.json').read_text()))
         (directory / 'targets.json').write_text(json.dumps(
             {'built': targets, 'omitted_for_required_features': omitted, 'substitutes': substitutes},
             indent=2, sort_keys=True) + '\n')
-        self.run('narrowed-default-build', ['cargo', 'test', '--offline', '--locked',
+        self.run('narrowed-default-build', ['cargo', 'test', '--offline', *flags, '--locked',
                  *targets, '--no-run', '--message-format=json'],
                  stdout=directory / 'artifacts.jsonl')
         return directory
@@ -609,7 +621,7 @@ class Campaign:
     def build(self, directory, augmented=False):
         directory.mkdir(parents=True, exist_ok=True)
         tag = 'augmented' if augmented else 'default'
-        flags = ['--features', FEATURES] if augmented else []
+        flags = ['--features', FEATURES if augmented else BASELINE_FEATURE]
         cargo_targets = ['--workspace', '--tests', '--exclude', EXCLUDED]
         selection = []
         if augmented and self.qualification:
@@ -794,7 +806,8 @@ class Campaign:
             self.preflight(default_metadata, default_receipt)
         self.sharing(default_metadata, default_receipt)
         status = self.run('default-tests', ['cargo', 'test', '--offline', '--workspace', '--tests',
-                          '--locked', '--exclude', EXCLUDED, '--no-fail-fast'], bound=21600, check=False)
+                          '--locked', '--exclude', EXCLUDED, '--features', BASELINE_FEATURE,
+                          '--no-fail-fast'], bound=21600, check=False)
         (self.output / 'test-exit-status.txt').write_text(str(status) + '\n')
         if status:
             raise RuntimeError('full default workspace suite failed')

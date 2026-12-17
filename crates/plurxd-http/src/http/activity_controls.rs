@@ -15,6 +15,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
+use plurx_core::cluster::membership_types::InternalPeerAuth;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -610,7 +611,7 @@ async fn authorize(
     headers: &HeaderMap,
     path: &str,
     body: &[u8],
-) -> Result<plurx_core::cluster::membership::InternalPeerAuth, StatusCode> {
+) -> Result<InternalPeerAuth, StatusCode> {
     if body.len() > MAX_CONTROL_BODY {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -630,7 +631,7 @@ async fn authorize(
 
 fn respond(
     state: &AppState,
-    auth: &plurx_core::cluster::membership::InternalPeerAuth,
+    auth: &InternalPeerAuth,
     path: &str,
     answer: &ControlAnswer,
 ) -> Result<Response, StatusCode> {

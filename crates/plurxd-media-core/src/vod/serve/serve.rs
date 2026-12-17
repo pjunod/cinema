@@ -396,7 +396,10 @@ impl VodServe {
             }
             let selected = if matches!(
                 session.vod_copy_layout,
-                Some(crate::transcode::VodCopyLayout::SplitV1 { .. })
+                Some(
+                    crate::transcode::VodCopyLayout::SplitV1 { .. }
+                        | crate::transcode::VodCopyLayout::EncodedCompanionV1 { .. }
+                )
             ) {
                 session
                     .children
@@ -426,7 +429,24 @@ impl VodServe {
         let audio_recipe = selected_soundtrack
             .as_ref()
             .map_or(&rendition.recipe, |child| &child.recipe);
-        let audio_delivery = audio_recipe.audio_delivery.clone();
+        let audio_delivery = if matches!(
+            vod_copy_layout,
+            Some(crate::transcode::VodCopyLayout::EncodedCompanionV1 { .. })
+        ) {
+            let index = audio_recipe.audio_index?;
+            let stream = audio_recipe
+                .file
+                .audio_streams
+                .iter()
+                .find(|s| s.index == index)?;
+            let selected = rendition
+                .recipe
+                .audio_index
+                .or_else(|| rendition.recipe.file.audio_streams.first().map(|s| s.index))?;
+            Some(plurx_core::playback::audio::AudioDelivery::encoded_companion(stream, selected)?)
+        } else {
+            audio_recipe.audio_delivery.clone()
+        };
         #[cfg(unix)]
         let audio_delivery = audio_recipe
             .prepared_truehd()
@@ -451,7 +471,7 @@ impl VodServe {
             .or(audio_delivery);
         Some(VodHlsFacts {
             vod_copy_layout,
-            file: rendition.recipe.file.clone(),
+            file: self.response_owner_file(&owner),
             audio_index: audio_recipe.audio_index,
             aac: audio_recipe.aac
                 && !audio_recipe

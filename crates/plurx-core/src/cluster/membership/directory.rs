@@ -330,15 +330,7 @@ impl MembershipManager {
     }
 }
 
-/// Reads answered by a [`RosterDirectory`], by outcome: `hit` from the cached
-/// snapshot, `reload` a read that replaced it, `uncached` a read that could
-/// not be cached (no stamp, or the roster moved during the read).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DirectoryReadCounts {
-    pub hit: u64,
-    pub reload: u64,
-    pub uncached: u64,
-}
+pub use crate::cluster::membership_types::PeerDirectoryReadCounts as DirectoryReadCounts;
 
 #[derive(Default)]
 struct DirectoryReads {

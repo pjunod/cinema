@@ -463,11 +463,31 @@ pub struct TrueHdCutBounds {
 /// Fully scanned audio intervals on the frozen video presentation timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedTrueHdTimeline {
+    // Existing copy artifacts are also bound to the exact plan by the
+    // enclosing demand key. Keep those readable across upgrades.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    video_clock: Option<[u8; 32]>,
     audio_start_ticks: i64,
     audio_leads_video: bool,
     intervals: Vec<TrueHdInterval>,
     format_info: [u8; 4],
     sizes_sha256: [u8; 32],
+}
+
+// Segment count alone cannot establish that two video grids share
+// presentation boundaries. Admission estimates do not affect the clock.
+fn video_clock_digest(plan: &SegmentPlan) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"truehd-video-clock-v1");
+    hash.update(plan.version.to_le_bytes());
+    hash.update(plan.timescale.to_le_bytes());
+    for entry in &plan.entries {
+        hash.update(entry.index.to_le_bytes());
+        hash.update([u8::from(entry.kind == PlanEntryKind::Video)]);
+        hash.update(entry.start_ticks.to_le_bytes());
+        hash.update(entry.duration_ticks.to_le_bytes());
+    }
+    hash.finalize().into()
 }
 
 impl PreparedTrueHdTimeline {
@@ -489,6 +509,7 @@ impl PreparedTrueHdTimeline {
             bounds.max_interval_bytes,
         )?;
         Ok(Self {
+            video_clock: Some(video_clock_digest(video_plan)),
             audio_start_ticks: timing.audio_start_ticks,
             audio_leads_video: timing.audio_leads_video,
             intervals: scanned.intervals,
@@ -545,6 +566,14 @@ impl PreparedTrueHdTimeline {
         let start = u64::try_from(self.audio_start_ticks).map_err(|_| clock_error())?;
         if self.intervals.len() != video.entries.len() || self.intervals.is_empty() {
             return Err(clock_error());
+        }
+        if self
+            .video_clock
+            .is_some_and(|clock| clock != video_clock_digest(video))
+        {
+            return Err(invalid(
+                "TrueHD was prepared for different video boundaries",
+            ));
         }
         let mut entries = Vec::with_capacity(self.intervals.len());
         let mut max_duration = 0;
@@ -862,6 +891,62 @@ mod tests {
                 .pts,
             6
         );
+    }
+
+    #[test]
+    fn prepared_truehd_rejects_shifted_video_cuts_with_the_same_segment_count() {
+        let spool = [0, 40, 80]
+            .map(|tick| major_access_unit(tick, [0, 0, 0, 1]))
+            .concat();
+        let index = FragmentIndex::new(
+            48_000,
+            [0, 40]
+                .into_iter()
+                .map(|dts| IndexRow {
+                    dts,
+                    first_cto: Some(0),
+                    duration: if dts == 0 { 40 } else { 80 },
+                    bytes: 400,
+                    video_bytes: 300,
+                    class: CutClass::CleanIdr,
+                })
+                .collect(),
+            "init",
+            SourceIdentity::new(800, 0, "copy"),
+        );
+        let mut plan = SegmentPlan {
+            version: index.version,
+            timescale: index.timescale,
+            entries: index
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| PlanEntry {
+                    index: i as u32,
+                    kind: PlanEntryKind::Video,
+                    start_ticks: row.dts,
+                    duration_ticks: row.duration,
+                    est_bytes: 400,
+                    cut: PlanCut::Clean,
+                    fragments: 1,
+                })
+                .collect(),
+            target_duration: 1,
+        };
+        let timeline = PreparedTrueHdTimeline::from_held_spool(
+            spool.as_slice(),
+            "#tb 0: 1/48000\n#media_type 0: audio\n#codec_id 0: truehd\n#sample_rate 0: 48000\n0, 0, 0, 40, 32, 0xf0c6f673\n",
+            &index, &plan, TrackHeadPts { pts: 0, time_base_num: 1, time_base_den: 48000 },
+            TrueHdCutBounds { max_delay_ticks: 0, max_interval_ticks: 120, max_interval_bytes: 128 },
+        ).expect("prepare two intervals");
+        let bytes = serde_json::to_vec(&timeline).expect("seal timeline");
+        let recovered: PreparedTrueHdTimeline = serde_json::from_slice(&bytes).expect("recover");
+        plan.entries[0].est_bytes += 1;
+        assert!(recovered.plan_on_unshifted_video(&plan).is_ok());
+        plan.entries[0].duration_ticks = 80;
+        plan.entries[1].start_ticks = 80;
+        plan.entries[1].duration_ticks = 40;
+        assert!(recovered.plan_on_unshifted_video(&plan).is_err());
     }
 
     #[test]

@@ -1,6 +1,49 @@
 use super::*;
 
 #[tokio::test]
+async fn principal_rebuild_refuses_a_substituted_interest_trigger_before_detaching_it() {
+    let store = SqliteStore::open_in_memory().expect("legacy native fixture");
+    store
+        .with_conn(|connection| {
+            let tx = connection.unchecked_transaction()?;
+            let valid: bool = tx.query_row(
+                &format!("SELECT ({})", crate::store::session_dependency_guard()),
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(
+                valid,
+                "the original dependency definitions must be accepted"
+            );
+            tx.execute_batch(
+                "DROP TRIGGER playback_analysis_restore_effects;
+                 CREATE TRIGGER playback_analysis_restore_effects
+                 AFTER INSERT ON background_job_commands BEGIN SELECT 1; END;",
+            )?;
+            let error = crate::store::sharing_source_layout::rebuild_native_source_layout(&tx)
+                .expect_err("refuse the substituted dependency");
+            assert!(
+                matches!(
+                    error,
+                    StoreError::Migration(ref reason)
+                        if reason == "native Source session dependency triggers are unrecognized"
+                ),
+                "{error}"
+            );
+            let declaration: String = tx.query_row(
+                "SELECT sql FROM sqlite_master WHERE name='playback_analysis_restore_effects'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(declaration.ends_with("BEGIN SELECT 1; END"));
+            tx.rollback()?;
+            Ok(())
+        })
+        .await
+        .expect("native Source rebuild fixture");
+}
+
+#[tokio::test]
 async fn sharing_route_legacy_schema_refuses_a_shared_playback_pointer() {
     let store = SqliteStore::open_in_memory().expect("legacy store");
     let principal = crate::playback_principal::PlaybackPrincipal::sharing(
@@ -26,9 +69,18 @@ async fn sharing_route_reads_rebuilt_sqlite_rows_without_a_local_user() {
                 conn.execute_batch(include_str!(
                     "../../../../tests/fixtures/session-principal-local.sql"
                 ))?;
+                let read_interest = || {
+                    conn.query_row(
+                        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='playback_analysis_restore_effects'",
+                        [],
+                        |row| row.get::<_, String>(0),
+                    )
+                };
+                let original_interest = read_interest()?;
                 conn.execute_batch("BEGIN IMMEDIATE")?;
                 conn.execute_batch(&crate::store::media_session_principal_rebuild_schema())?;
                 conn.execute_batch("COMMIT")?;
+                assert_eq!(read_interest()?, original_interest);
                 conn.execute_batch(include_str!(
                     "../../../../tests/fixtures/session-principal-sharing.sql"
                 ))?;

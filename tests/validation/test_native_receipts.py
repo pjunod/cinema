@@ -477,6 +477,33 @@ class NativeCaseReceiptTests(unittest.TestCase):
                     self.assertRaises(ReceiptError):
                 native.case_input_compatibility('old', 'new')
 
+    def test_navigation_cases_accept_only_the_reviewed_make_help_transition(self):
+        before = b'reviewed previous Makefile'
+        after = b'reviewed current Makefile'
+        pair = tuple(hashlib.sha256(data).hexdigest() for data in (before, after))
+        trees = [f'100644 blob {oid}\tMakefile\0' for oid in ('a' * 40, 'b' * 40)]
+
+        def show(command, timeout):
+            revision, path = command[-1].split(':', 1)
+            self.assertEqual(path, 'Makefile')
+            return versions[revision]
+
+        with patch.object(native, 'regular_inputs'), \
+                patch.object(native, 'FAMILY_SPECS', {'tv_navigation': ['Makefile']}), \
+                patch.object(native, 'CASE_MAKEFILE_TRANSITION', pair), \
+                patch.dict(native.BUILD_SPECS, {'Makefile': pair[1]}), \
+                patch.object(native.subprocess, 'check_output', side_effect=show):
+            versions = {'old': before, 'new': after}
+            with patch.object(native, 'git', side_effect=trees):
+                self.assertEqual(native.case_input_compatibility('old', 'new'), set())
+            with patch.object(native, 'git', side_effect=list(reversed(trees))), self.assertRaises(ReceiptError):
+                native.case_input_compatibility('new', 'old')
+            with patch.object(native, 'git', return_value=trees[0]), self.assertRaises(ReceiptError):
+                native.case_input_compatibility('old', 'old')
+            versions['new'] += b'\nunreviewed recipe'
+            with patch.object(native, 'git', side_effect=trees), self.assertRaises(ReceiptError):
+                native.case_input_compatibility('old', 'new')
+
     def test_fixture_transitions_invalidate_only_their_affected_journeys(self):
         shared = 'clients/apple/UITests/TVSharedPlaybackNavigationTests.swift'
         historical = 'clients/apple/UITests/TVNavigationTestCase.swift'

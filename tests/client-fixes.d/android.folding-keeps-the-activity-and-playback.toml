@@ -1,0 +1,11 @@
+# 8058cff9: density was missing from MainActivity's configChanges, so folding
+# or unfolding a foldable (screens of different density) relaunched the
+# activity, disposed the player screen and released the player: playback
+# restarted on every fold. The test reads the activity's declared changes.
+[[fixes]]
+id = "android.folding-keeps-the-activity-and-playback"
+commits = ["8058cff9"]
+source = "clients/android/app/src/main/AndroidManifest.xml"
+source_anchor = "screenLayout|density|colorMode|keyboardHidden|uiMode"
+test = "clients/android/app/src/test/java/tv/plurx/app/FoldKeepsActivityTest.kt"
+test_anchor = "fun foldingDoesNotRelaunchTheActivity()"

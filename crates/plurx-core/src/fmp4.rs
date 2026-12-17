@@ -310,9 +310,20 @@ pub(crate) fn truehd_audio_channels(init: &Init) -> Result<u16, Fmp4Error> {
 }
 
 pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp4Error> {
+    source_aac_lc_sample_entry_facts(init, 48000)
+}
+
+pub(crate) fn source_aac_lc_sample_entry_facts(
+    init: &Init,
+    rate: u32,
+) -> Result<AacSampleEntryFacts, Fmp4Error> {
     let (kind, sample_rate, config) = audio_sample_entry(init)?;
-    if kind != *b"mp4a" || sample_rate != 48_000 << 16 || init.tracks[0].timescale != 48_000 {
-        return malformed("shared AAC requires a 48 kHz mp4a track");
+    if kind != *b"mp4a"
+        || !matches!(rate, 44100 | 48000)
+        || sample_rate != rate << 16
+        || init.tracks[0].timescale != rate
+    {
+        return malformed("AAC sample entry and media clock must match the recipe");
     }
     let bytes = &init.bytes;
     let esds = only_audio_box(bytes, config, b"esds")?;
@@ -339,7 +350,7 @@ pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp
     if tag != 5 || !specific.is_empty() {
         return malformed("shared AAC has ambiguous AudioSpecificConfig");
     }
-    parse_shared_aac_config(asc)
+    parse_aac_config_at_rate(asc, rate)
 }
 
 /// Codec and channel count proved by a Dolby audio-only init. The channel
@@ -481,7 +492,11 @@ fn read_audio_descriptor<'a>(input: &mut &'a [u8]) -> Result<(u8, &'a [u8]), Fmp
     malformed("MPEG-4 audio descriptor length exceeds four bytes")
 }
 
+#[cfg(test)]
 fn parse_shared_aac_config(config: &[u8]) -> Result<AacSampleEntryFacts, Fmp4Error> {
+    parse_aac_config_at_rate(config, 48000)
+}
+fn parse_aac_config_at_rate(config: &[u8], rate: u32) -> Result<AacSampleEntryFacts, Fmp4Error> {
     if config.len() < 2 {
         return malformed("truncated AAC AudioSpecificConfig");
     }
@@ -490,12 +505,12 @@ fn parse_shared_aac_config(config: &[u8]) -> Result<AacSampleEntryFacts, Fmp4Err
     // Accept no extension, or the encoder's explicit absent-SBR extension.
     // HE-AAC, PCE, short frames and unknown extensions need another family.
     if bits >> 11 != 2
-        || (bits >> 7) & 15 != 3
+        || (bits >> 7) & 15 != if rate == 44100 { 4 } else { 3 }
         || bits & 7 != 0
         || !(1..=7).contains(&channel_config)
         || (!config[2..].is_empty() && config[2..] != [0x56, 0xe5, 0x00])
     {
-        return malformed("shared AAC requires AAC-LC, 48 kHz and 1024-sample frames");
+        return malformed("AAC requires LC at the declared rate and 1024-sample frames");
     }
     Ok(AacSampleEntryFacts {
         codec: "mp4a.40.2",
@@ -504,7 +519,7 @@ fn parse_shared_aac_config(config: &[u8]) -> Result<AacSampleEntryFacts, Fmp4Err
         } else {
             channel_config
         },
-        sample_rate: 48_000,
+        sample_rate: rate,
         samples_per_frame: 1_024,
     })
 }
@@ -6930,13 +6945,17 @@ impl PlannedAudioSegmenter {
         );
         let refuse = || {
             Fmp4Error::Unsupported(
-                "soundtrack requires one 48 kHz track and a contiguous sample-clock plan".into(),
+                "soundtrack requires one matching audio track and a contiguous sample-clock plan"
+                    .into(),
             )
         };
         if init.tracks.len() != 1
             || init.tracks[0].kind != TrackKind::Audio
-            || init.tracks[0].timescale != 48_000
-            || plan.timescale != 48_000
+            || init.tracks[0].timescale != plan.timescale
+            || plan.timescale
+                != source_copy
+                    .as_ref()
+                    .map_or(48000, crate::transcode::VodSourceAudio::sample_rate)
             || plan.version != crate::segplan::SEGPLAN_VERSION
             || plan.entries.is_empty()
             || plan.entries.len() > 100_000
@@ -7138,7 +7157,7 @@ impl PlannedAudioSegmenter {
                     } else {
                         CutReason::Clean
                     },
-                    seconds: entry.duration_ticks as f64 / 48_000.0,
+                    seconds: entry.duration_ticks as f64 / f64::from(self.plan.timescale),
                 });
                 self.entry += 1;
                 self.pending.clear();
@@ -7801,6 +7820,51 @@ impl Segmenter {
             .map(|track| track.base_decode_time)
     }
 
+    /// Only the final indexed video entry may absorb a short overhang
+    /// that the immutable playlist has no separate audio entry for. Keep
+    /// the ordinary split for long tails, incomplete grids and strict limits.
+    pub(crate) fn finish_copy_video(
+        &mut self,
+        planned: u64,
+        target_seconds: u32,
+    ) -> Result<Vec<Published>, Fmp4Error> {
+        if self.next_index.checked_add(1) != Some(planned)
+            || self.boundaries.is_none()
+            || self.policy.strict_max_ticks.is_some()
+            || self.pending_ticks == 0
+            || self.encoded_audio_boundaries
+        {
+            return self.finish();
+        }
+        let scale = u128::from(self.video_timescale);
+        let video = u128::from(self.pending_ticks);
+        let fits = self.init.tracks.iter().all(|track| {
+            if track.kind == TrackKind::Video {
+                return true;
+            }
+            let rate = u128::from(track.timescale);
+            let ticks: u128 = self.pending.iter()
+                .filter_map(|fragment| fragment.track(track.id))
+                .map(|data| u128::from(data.duration()))
+                .sum();
+            let overhang = (ticks * scale).saturating_sub(video * rate);
+            track.kind == TrackKind::Audio && rate != 0
+                && overhang * 1000 <= crate::segplan::COPY_AUDIO_TAIL_TOLERANCE_MS as u128 * rate * scale
+                && ticks * scale <= u128::from(self.policy.max_ticks) * rate
+                // The nearest whole second must fit EXT-X-TARGETDURATION.
+                && ticks * 2 < (2 * u128::from(target_seconds) + 1) * rate
+        });
+        if !fits {
+            return self.finish();
+        }
+        // No video boundary remains. Let both splitters use the same
+        // duration ceiling, including the finite memory preflight.
+        let boundaries = self.boundaries.take();
+        let result = self.finish();
+        self.boundaries = boundaries;
+        result
+    }
+
     /// End of stream: whatever is still pending becomes the final segment(s).
     ///
     /// A muxed fragment can contain the last video frame followed by a much
@@ -8219,6 +8283,7 @@ pub fn segment_name(index: u64) -> String {
     format!("seg{index:05}.m4s")
 }
 
+pub mod dts_core;
 pub mod track_projection;
 pub mod video_splice;
 mod video_splice_format;

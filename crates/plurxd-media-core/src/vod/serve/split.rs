@@ -161,7 +161,7 @@ impl VodServe {
     }
 
     /// Open one child's init through the session's own reader and parse it.
-    async fn verified_split_child(
+    pub(super) async fn verified_split_child(
         &self,
         session_id: &str,
         owner: &ResponseOwner,

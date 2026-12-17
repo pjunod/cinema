@@ -11,7 +11,7 @@
         "anchor": "pub async fn claim_library(",
         "scope": "item",
         "item": "fn claim_library",
-        "item_sha256": "58a40705308721eabac438faa8b1d39a709473fe0699c4e001f35b86308dab48"
+        "item_sha256": "81eaa247773ce250152d7153cd7ca862df6576ad4d66c581a0e9bdb0793209f7"
       },
       {
         "table": "02 claim ambiguity deadline",
@@ -344,10 +344,10 @@
       {
         "table": "41 fragment admission try-only",
         "source": "crates/plurxd-media-core/src/transcode/manager/construct.rs",
-        "anchor": "pub async fn admit_fragment(&self) -> Option<FragmentAdmission> {",
+        "anchor": "pub async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission> {",
         "scope": "item",
         "item": "impl TranscodeManager > fn admit_fragment",
-        "item_sha256": "ef43f549903d2454201c2449284cf212a13c7a1bf6ef0179c0c0babab0f75425"
+        "item_sha256": "7101f1d3188bcda9fc9dca86ea6214ac64e9fd5f3419b978f62178c7e08ac3f0"
       },
       {
         "table": "42 daemon schedule loop no token",
@@ -680,10 +680,10 @@
       {
         "table": "same-file dependency of release, start_with_policy: job_lease.rs fn new",
         "source": "crates/plurxd-base/src/job_lease.rs",
-        "anchor": "pub fn new(role: plurx_core::cluster::membership::ClusterRole) -> Self {",
+        "anchor": "pub fn new(role: plurx_core::cluster::membership_types::ClusterRole) -> Self {",
         "scope": "item",
         "item": "impl AdmittedRoleJobAuthority > fn new",
-        "item_sha256": "e7ed09b221614d507a6f4fd41693dd171059d468ff3f37c6c6d9fabfb4a91f86"
+        "item_sha256": "cf17a7f783a6127c96a2eafa659189339d7c026c18213ea544a2fb15343a7052"
       },
       {
         "table": "same-file dependency of ActiveJobLease, release, start_with_policy: job_lease.rs fn revoke",

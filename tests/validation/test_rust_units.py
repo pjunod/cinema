@@ -1618,6 +1618,13 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertIn("--profile ci", listing)
         self.assertIn("--run-ignored all", listing)
 
+    def test_archive_uses_the_larger_stack_only_for_compilation(self):
+        archive = self.workflow.split("      - name: Build the due crates' tests into one nextest archive\n", 1)[1]
+        archive = archive.split("      - name:", 1)[0]
+        self.assertIn('  RUST_MIN_STACK: "8388608"', self.workflow)
+        self.assertIn("RUST_MIN_STACK=16777216 cargo nextest archive", archive)
+        self.assertEqual(self.workflow.count("RUST_MIN_STACK=16777216"), 1)
+
     def test_unit_selection_is_independent_of_the_compile_surface_scope(self):
         lane = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
         unit_job = lane.split("\n  rust_units:\n", 1)[1].split("\n  web_compile:", 1)[0]
@@ -1662,6 +1669,19 @@ class StrictGateTests(unittest.TestCase):
         self.assertNotEqual(missing_build.returncode, 0)
         missing_plan = workflow_gate(SHARDS="", SHARD="skipped", VERDICT="skipped", COMPLETE="", FAILURES="")
         self.assertNotEqual(missing_plan.returncode, 0)
+
+    def test_an_empty_shard_plan_can_be_reported_as_skipped(self):
+        workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
+        shard = workflow.split("\n  shard:\n", 1)[1].split("\n  verdict:\n", 1)[0]
+        self.assertIn("needs.rust_units_archive.outputs.shards != '[]'", shard.split("runs-on:", 1)[0])
+        self.assertIn(
+            "fromJSON(needs.rust_units_archive.outputs.shards != '[]' "
+            "&& needs.rust_units_archive.outputs.shards || '[0]')",
+            shard,
+        )
+        result = workflow_gate(SHARDS="[]", SHARD="skipped", VERDICT="skipped", COMPLETE="", FAILURES="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Every due test already passed", result.stdout)
 
     def test_baseline_failure_never_substitutes_for_a_positive_pass(self):
         for baseline in ("success", "failure", "skipped", ""):

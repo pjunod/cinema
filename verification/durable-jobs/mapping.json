@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1267",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "5d8d4a0b2b15bf58854ed531e01050cc992ac4ccfb35dd74697b8a9f45802577"
+        "item_sha256": "d31e3b81c6a1d58ed993387a0692493dbc599e1ab8d803e3ef8e2e7883e470ea"
       },
       {
         "anchor": "async fn insert_item_fenced(",
@@ -1251,7 +1251,7 @@
         "anchor": "async fn with_conn<T, F>(&self, f: F) -> Result<T, StoreError>",
         "scope": "item",
         "item": "impl SqliteStore > fn with_conn",
-        "item_sha256": "0fd553f59e60af4ea1daa37b56b4e28f9e92d96a40b14034521e4eb02feb7dd3"
+        "item_sha256": "87aefe517084ebbf1bd080e88091bec93e3f2c6c702f3aaeccf81021175bd4d3"
       },
       {
         "table": "same-file dependency of formal_publication_binding_survives_independent_renewals_and_rejects_exact_stale_tokens, formal_publication_queue_expiry: formal_publication.rs const JOB_LEASE_MS",
@@ -1875,7 +1875,7 @@
         "table": "Family dispatch: strict open verifies the expected replicated catalog",
         "scope": "item",
         "item": "#[cfg(feature = \"hiqlite-store\")] fn installed_hiqlite",
-        "item_sha256": "a419195796ff33c061b1effd58c00b547faf550fb6a6a1a373b79c01b083c78e"
+        "item_sha256": "8cf331eb884642f1fa2fee0b61d1a90d3cef973d1e4a7caa8cceef12e50a25ad"
       },
       {
         "anchor": "macro_rules! latest_job_for_dedupe {",

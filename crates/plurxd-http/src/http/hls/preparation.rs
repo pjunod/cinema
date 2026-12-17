@@ -1449,21 +1449,19 @@ pub(super) fn preserve_prepared_audio(
             candidate.audio_offset_ms,
         ));
     }
-    // Compare what the incumbent's playlist told the client's audio decoder,
-    // not the encoder's bytes. A full-encode VOD successor can never copy
-    // audio, so a byte comparison refused every Original→rung switch from a
-    // copy session even when both deliver stereo AAC. The splice is a
-    // discontinuity; only a codec, channel-count or object-audio change is
-    // unsafe there (an Atmos copy and a plain encode share codec and bed).
-    if candidate.audio_delivery.as_ref().and_then(|audio| {
-        audio.presentation_identity_in(&source.audio_streams, candidate.audio_index)
-    }) != predecessor.audio_delivery.as_ref().and_then(|audio| {
-        audio.presentation_identity_in(&source.audio_streams, predecessor.audio_index)
-    }) {
+    // An encoded parent can project a separately indexed source copy.
+    // Compare the reserved presentation and keep the paired producer intact.
+    if !plurx_core::playback::audio::AudioDelivery::splice_compatible(
+        predecessor.audio_delivery.as_ref(),
+        predecessor.audio_index,
+        candidate.prepared_audio_delivery(source).as_ref(),
+        candidate.audio_index,
+        &source.audio_streams,
+    ) {
         return Err(ApiError::typed(
             StatusCode::UNPROCESSABLE_ENTITY,
             "prepared_output_unsupported",
-            "the audio codec, channel count or object audio changed; reopen instead of switching a prepared successor",
+            "the audio decoder configuration changed; reopen instead of switching a prepared successor",
         ));
     }
     if let (crate::transcode::SessionKind::Copy { aac, .. }, Some(audio)) =
@@ -2908,6 +2906,7 @@ pub(super) enum PreparationStageRefusal {
     RelocationSuperseded,
     NoLocalWorkerGate,
     SourceUnavailable,
+    AudioConfigurationChanged,
     RefitUnavailable,
     PrincipalUnsupported,
     RollingRemoteOwner,
@@ -3268,6 +3267,21 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             .as_ref()
             .is_some_and(crate::transcode::VodCopyLayout::pending)
     {
+        if matches!(
+            staged_request.vod_copy_layout,
+            Some(crate::transcode::VodCopyLayout::PendingEncodedV1)
+        ) && !plurx_core::playback::audio::AudioDelivery::splice_compatible(
+            predecessor.request.audio_delivery.as_ref(),
+            predecessor.request.audio_index,
+            staged_request.audio_delivery.as_ref(),
+            staged_request.audio_index,
+            &source.audio_streams,
+        ) {
+            return PreparationStageOutcome::refused(
+                session_id,
+                PreparationStageRefusal::AudioConfigurationChanged,
+            );
+        }
         staged_request.split_audio = false;
         staged_request.vod_copy_layout = None;
     }
@@ -3447,7 +3461,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         enhancement,
         effective_processing: None,
         measured_candidate_outputs: None,
-        delivered_audio: staged_request.audio_delivery.clone(),
+        delivered_audio: staged_request.prepared_audio_delivery(source),
         quality_catalog_status: candidate.quality_catalog.as_ref().map(
             |catalog| serde_json::json!({"complete": catalog.complete, "causes": catalog.causes}),
         ),
@@ -3558,6 +3572,28 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         );
     }
     if captures_output {
+        // The independent copy can fail packet verification or admission.
+        // Reserve the exact paired answer as an alternative only when its
+        // decoder configuration also matches the incumbent.
+        if matches!(
+            staged_request.vod_copy_layout,
+            Some(crate::transcode::VodCopyLayout::PendingEncodedV1)
+        ) && staged_request
+            .audio_delivery
+            .as_ref()
+            .is_some_and(|audio| audio.transcodes())
+            && response_value["delivered_audio"]["action"]["kind"] == "copy"
+            && plurx_core::playback::audio::AudioDelivery::splice_compatible(
+                predecessor.request.audio_delivery.as_ref(),
+                predecessor.request.audio_index,
+                staged_request.audio_delivery.as_ref(),
+                staged_request.audio_index,
+                &source.audio_streams,
+            )
+        {
+            response_value["prepared_paired_audio"] =
+                serde_json::json!(staged_request.audio_delivery);
+        }
         response_value
             .as_object_mut()
             .expect("StartResponse object")

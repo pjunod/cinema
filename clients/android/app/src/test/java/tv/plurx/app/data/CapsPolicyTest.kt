@@ -581,38 +581,31 @@ class CapsPolicyTest {
     }
 
     @Test
-    fun audioIsClaimedFromADecoderOrFromTheSink() {
+    fun legacyAudioTracksDecodersAcrossReceiverLoss() {
         val base = listOf("aac", "mp3", "opus", "flac")
-
-        // Neither: bare stereo output.
-        assertEquals(base, audioCodecClaims(emptySet(), emptySet()))
-
-        // Decoder only — a phone that decodes E-AC3 in software.
-        assertEquals(
-            base + listOf("eac3"),
-            audioCodecClaims(setOf("audio/eac3"), emptySet()),
+        val encodings = setOf(
+            AudioSinkEncoding.AC3, AudioSinkEncoding.E_AC3,
+            AudioSinkEncoding.DOLBY_TRUEHD, AudioSinkEncoding.DTS_HD,
         )
+        val receiver = audioSinkClaims(emptySet(), encodings, 6)
+        assertEquals(base, audioCodecClaims(receiver))
+        assertEquals(listOf("ac3", "eac3", "truehd"), receiver.filter { it.passthrough }.map { it.codec })
+        assertEquals(listOf(48_000), receiver.single { it.codec == "truehd" }.sample_rates_hz)
 
-        // Sink only — a Shield with no TrueHD decoder feeding an AVR that
-        // decodes it. This is the case that used to lose lossless Atmos.
-        assertEquals(
-            base + listOf("truehd"),
-            audioCodecClaims(emptySet(), setOf(AudioSinkEncoding.DOLBY_TRUEHD)),
+        val stale = capsDocument(
+            video = videoCodecCaps(listOf(VideoDecoderLimit("h264", 1080))),
+            audio = base + listOf("ac3", "eac3", "truehd", "dts"),
+            hdrTypes = emptySet(),
+            decoderDolbyVisionProfiles = emptyList(),
+            client = ClientInfo("android", "52", "test device"),
+            audioSinks = receiver,
         )
-
-        // Both, from either side, and never duplicated.
-        assertEquals(
-            base + listOf("ac3", "eac3", "dts", "truehd"),
-            audioCodecClaims(
-                setOf("audio/ac3", "audio/vnd.dts"),
-                setOf(
-                    AudioSinkEncoding.AC3,
-                    AudioSinkEncoding.E_AC3_JOC,
-                    AudioSinkEncoding.DTS_HD,
-                    AudioSinkEncoding.DOLBY_TRUEHD,
-                ),
-            ),
-        )
+        assertEquals(base, stale.withAudioClaim(emptyList()).audio)
+        assertEquals(base, stale.withAudioClaim(receiver).audio)
+        val phone = audioSinkClaims(setOf("audio/eac3"), emptySet(), 2)
+        assertEquals(base + "eac3", stale.withAudioClaim(phone).audio)
+        val both = audioSinkClaims(setOf("audio/ac3", "audio/true-hd", "audio/vnd.dts"), encodings, 6)
+        assertEquals(base + listOf("ac3", "truehd"), stale.withAudioClaim(both).audio)
     }
 
     @Test fun hdmiPcmChannelsTakeTheWidestSinkAndFallBackToStereo() {

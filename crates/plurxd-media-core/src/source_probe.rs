@@ -255,7 +255,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     let mut levels_after = 0;
     // The audio equivalence pass shares that lane, after the levels pass.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut equivalence_after = 0;
+    let mut equivalence_cursor = equivalence_work::Cursor::default();
     #[cfg(target_os = "linux")]
     let mut live_title_after = 0;
     loop {
@@ -560,7 +560,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 }
             }
             if title.is_none() && refit.is_none() && levels.is_none() {
-                match equivalence_work::start(&state, &mut equivalence_after, &boot).await {
+                match equivalence_work::start(&state, &mut equivalence_cursor, &boot).await {
                     Ok(work) => levels = work,
                     Err(error) => tracing::warn!(%error, "audio equivalence demand unavailable"),
                 }
@@ -646,8 +646,9 @@ async fn pass(
     }
     #[cfg(target_os = "linux")]
     let admission = state.transcode.admit_leaf_media_probe().await;
+    // Two single-threaded probes at a time (`probe_parallelism`).
     #[cfg(not(target_os = "linux"))]
-    let admission = state.transcode.admit_fragment().await;
+    let admission = state.transcode.admit_fragment(2).await;
     let Some(admission) = admission.map(Arc::new) else {
         return Ok(false); // Keep the incoming cursor on physical contention.
     };
@@ -1629,7 +1630,7 @@ mod tests {
             )
             .with_serving_authority(serving.authority()),
         );
-        let admission = Arc::new(manager.admit_fragment().await.expect("original admission"));
+        let admission = Arc::new(manager.admit_fragment(1).await.expect("original admission"));
         let weak = Arc::downgrade(&admission);
         let marker = dir.path().join("original-probe.pid");
         let original = {
@@ -1717,7 +1718,7 @@ mod tests {
         // and admitting and releasing it never clears the uncertainty.
         assert!(!status.new_admissions_blocked);
         let replacement = manager
-            .admit_fragment()
+            .admit_fragment(1)
             .await
             .expect("open intake admits through its own resource checks");
         drop(replacement);
@@ -1819,7 +1820,8 @@ mod tests {
             EncoderCaps::default(),
             Pipeline::Cpu,
         ));
-        let admission = Arc::new(manager.admit_fragment().await.expect("batch"));
+        // The non-Linux probe batch claims two single-threaded probes.
+        let admission = Arc::new(manager.admit_fragment(2).await.expect("batch"));
         assert_eq!(admission.probe_parallelism(), 2);
         let mut tasks = Vec::new();
         let mut cancellations = Vec::new();
@@ -1871,7 +1873,7 @@ mod tests {
         .await
         .expect("both children overlap");
         assert!(
-            manager.admit_fragment().await.is_none(),
+            manager.admit_fragment(1).await.is_none(),
             "no third heavy worker"
         );
         cancellations[0].cancel(); // Same signal propagated by a lost durable lease.
@@ -1885,7 +1887,7 @@ mod tests {
             manager.background_worker_in_use(),
             "sibling still owns physical capacity"
         );
-        assert!(manager.admit_fragment().await.is_none());
+        assert!(manager.admit_fragment(1).await.is_none());
         let playback = manager.test_mark_live_waiting();
         assert!(
             tokio::time::timeout(Duration::from_secs(5), tasks.remove(0))
@@ -1907,10 +1909,10 @@ mod tests {
             assert!(!status.success(), "child was physically reaped");
         }
         assert!(
-            manager.admit_fragment().await.is_none(),
+            manager.admit_fragment(1).await.is_none(),
             "playback still has priority"
         );
         drop(playback);
-        assert!(manager.admit_fragment().await.is_some());
+        assert!(manager.admit_fragment(1).await.is_some());
     }
 }

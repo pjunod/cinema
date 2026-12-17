@@ -590,7 +590,11 @@ final class PlayerSurfaceView: UIView {
             visibility.fromValue = 1; visibility.toValue = 1
             visibility.beginTime = AVCoreAnimationBeginTimeAtZero + Double(interval.lowerBound) / 1000
             visibility.duration = Double(interval.count) / 1000
-            visibility.fillMode = .removed; visibility.isRemovedOnCompletion = true
+            // AVSynchronizedLayer can revisit an interval on a seek. Keep the
+            // animation for this window's lifetime and let model opacity hide
+            // the text outside the cue. Replacing the window retires its layer.
+            visibility.fillMode = .removed
+            visibility.isRemovedOnCompletion = false
             text.add(visibility, forKey: "caption-visibility")
             synchronized.addSublayer(text); captionNodes.append(text)
         }

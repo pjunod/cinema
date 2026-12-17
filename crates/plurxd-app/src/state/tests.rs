@@ -2331,7 +2331,7 @@ async fn busy_workers_allow_one_foreground_self_claim_and_one_subtitle_producer(
         .expect("bounded CPU pool");
     jobs.share_subtitle_admissions(transcode.admissions());
     let background = transcode
-        .admit_fragment()
+        .admit_fragment(1)
         .await
         .expect("real background CPU permit");
     assert!(transcode.fragment_worker_idle(&background));
