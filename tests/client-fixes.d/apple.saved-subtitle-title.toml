@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.saved-subtitle-title"
+commits = ["c0a16979e6180162dd7b3ed48d6883a2a731ea1a"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "options[$0].renditionName == name && languageCode(options[$0].languageTag) == tag"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testStoredHandoffRefusesDifferentEnglishRendition()"
