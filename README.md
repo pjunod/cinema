@@ -1,277 +1,155 @@
-# noirr cinema
+<h1 align="center">
+  <img src="docs/img/readme/hero.webp" width="100%" alt="noirr cinema. Your library. Every screen. The Theater layout in a browser beside the native iPhone app.">
+</h1>
 
-[![Main CI](https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-ci/ci.svg)](docs/DEVELOPMENT_PIPELINE.md)
-[![Main lint](https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges-lint/lint.svg)](docs/VALIDATION.md)
-[![unit coverage](https://raw.githubusercontent.com/pjunod/cinema/refs/heads/badges/coverage.svg)](docs/VALIDATION.md)
+<p align="center">
+  <strong>Noirr Cinema is the self-hosted home for everything you watch, read, and record.</strong><br>
+  Movies, TV, anime, live television, books, audiobooks, home videos, and photos.<br>
+  Your hardware. Local accounts. No cloud login.
+</p>
 
-The CI and lint badges show the results of the latest completed checks on `main`.
+<p align="center">
+  <a href="#quickstart"><strong>Get started</strong></a> &nbsp;·&nbsp;
+  <a href="docs/features/SCREENSHOT-TOUR.md">Take the tour</a> &nbsp;·&nbsp;
+  <a href="docs/FEATURES.md">All features</a> &nbsp;·&nbsp;
+  <a href="docs/README.md">Documentation</a> &nbsp;·&nbsp;
+  <a href="https://github.com/pjunod/cinema/releases/latest">Download</a>
+</p>
 
-A self-hosted media server for movies, TV, anime, ebooks, audiobooks, home
-videos, and photos. Cinema combines a Rust server, a browser player and admin
-UI, and native Apple and Android clients. Your library stays on your hardware;
-local accounts work without a cloud login. The repository and server binary
-are still named `plurx` and `plurxd`.
+<br>
 
-[Features](#features) · [Screenshots](#what-it-looks-like) ·
-[Quickstart](#quickstart) · [Documentation](#start-here) ·
-[Development](#development)
+## Start on the TV. Finish on your phone.
 
-> **Pre-1.0.** Keep backups of your media and server data. Ordinary scanning and
-> playback use read-only media mounts. DVR recording and optional Dolby Vision
-> on-disk conversion require explicitly configured writable storage; read the
-> [operations guide](docs/OPERATIONS.md) before enabling them. Hardware playback
-> and recovery support depend on the device and deployment.
+Native Apple and Android apps and a full browser player share one library and
+one place in the story. Progress follows each person, Continue watching stays
+current, and the next episode is ready when this one ends.
 
-![noirr cinema home with synthetic demo films and a demo series](docs/img/home.png)
+<img src="docs/img/readme/screens.webp" width="100%" alt="Cinema's native Home on iPhone, iPad, and Android with the same demo library">
 
-## Features
+## Every file, played the best way your screen allows.
 
-Cinema covers the library, the player, and the work of running your own server.
-The [full feature inventory](docs/FEATURES.md) documents behavior, limits, and
-planned work in detail.
+Cinema sends the original whenever the device can play it. When it can't, the
+server remuxes or transcodes, using NVENC, Quick Sync, VA-API, or VideoToolbox
+where available. HDR and Dolby Vision handling follows the source, the device,
+and the delivery path.
 
-### Build one library from many sources
+Open **Playback info** while you watch to see whether you are getting the
+original or a conversion, and at what resolution.
 
-- **Movies, TV, and anime.** Multiple folders per library, incremental scans,
-  episode and anime absolute-number recognition, and multiple versions of a
-  title. Inspect resolution, codecs, HDR, audio, subtitles, and chapters before
-  pressing Play.
-- **Metadata and artwork.** TMDB for movies and TV, AniList for anime, cached
-  artwork, per-item refresh, and scheduled retries for missing images. A TMDB
-  key is optional; local browsing and playback do not require one.
-- **Books and audiobooks.** Built-in EPUB reading, reading progress,
-  multipart audiobook playback, chapters, and resume. Native phone and tablet
-  apps support offline EPUB copies; offline audiobooks remain planned.
-- **Home videos and photos.** Browse your own folder tree, capture dates,
-  local thumbnails, editable metadata, and a full-screen photo viewer.
-- **Keep up with new media.** Scheduled scans, targeted import notifications,
-  scoped integration keys, and a coming-soon calendar from a paired monarr.
+<img src="docs/img/readme/playback.webp" width="100%" alt="The player's Playback info panel reporting direct play, the playing resolution, and the original file">
 
-### Watch the way your device can play
+## Live TV, with a DVR built in.
 
-- **Direct play, remux, or transcode.** Cinema selects a delivery path for the
-  client. Hardware encoding supports NVENC, Quick Sync, VA-API, and
-  VideoToolbox where available, with software fallback.
-- **HDR-aware delivery.** Source and delivered formats stay visible. Tone
-  mapping and Dolby Vision handling follow the selected source, device, and
-  delivery path; the [playback guide](docs/PLAYBACK.md) explains the limits.
-- **Choose tracks before playback.** Audio and subtitle lists show language,
-  codec, defaults, and forced/SDH flags. Track choices accompany the playback
-  decision, including an explanation when subtitles require burn-in.
-- **A player with useful controls.** Resume, chapter navigation, skip intro and
-  credits, optional auto-skip, keyboard controls, fullscreen, and a stats
-  overlay that explains what is actually being delivered.
-- **Continue across screens.** Per-user progress, Continue watching, and
-  next-episode continuation across browser, Apple, and Android clients.
-  [Client coverage](docs/CLIENTS.md) records platform differences.
+Connect an HDHomeRun tuner for a full guide, now and next, and picture in
+picture where the client supports it. Record one airing or a whole series, then
+play it from the same library. No antenna? **Library channels** turn the titles
+you already own into continuous channels.
 
-### Add television and channels
+<img src="docs/img/readme/television.webp" width="100%" alt="Live TV in the browser with a programme recording, beside the iPhone channel list">
 
-- **Live TV.** One configured HDHomeRun tuner, now/next information, list and
-  grid guides, XMLTV support, fullscreen, and picture-in-picture where the
-  client supports it. DRM-protected channels are identified and refused.
-- **DVR.** Record guide airings or manual time windows, create series rules and
-  reminders, follow recording activity, and play finalized recordings from
-  the library. Live viewing and recording have separate enable switches.
-- **Library channels.** Turn existing library titles into continuous schedules
-  with personal or shared channels, now/next browsing, favorites, and
-  Watch from start. Optional local Ollama matching selects titles by subject
-  and explains its metadata-based decisions.
+## Make the room your own.
 
-### Make it yours and keep it running
+Three web layouts, Classic, Catalog, and Theater, in light, dark, or system
+appearance. Themes run from noirr to a proper green-on-black Terminal.
 
-- **Layouts and themes.** Classic, Catalog, and Theater web layouts; light,
-  dark, and system appearance; named themes including noirr and Terminal.
-- **Local accounts.** Admin and standard users, device login tokens, and
-  scoped API keys. OIDC, parental controls, and per-user library permissions
-  remain planned.
-- **Compatibility and history.** A bounded Plex-compatible API for supported
-  clients, plus optional Trakt history and scrobbling. See the
-  [feature inventory](docs/FEATURES.md) for the supported directions and limits.
-- **Optional HTTPS.** Enable an additional node-local listener in Settings →
-  Developer, using a persistent self-signed identity or supplied certificate
-  files. Restart to apply; HTTP remains available. Client trust and physical
-  playback qualification remain explicit in the [HTTPS ledger](docs/server/HTTPS-BUILD.md).
-- **Operations you can inspect.** Live activity, scan results, logs, readiness
-  checks, Prometheus metrics, and playback diagnostics. Replicated storage,
-  cluster membership, transport recovery, and media-pool tooling have
-  dedicated [architecture and qualification records](docs/README.md).
-- **One server application.** Run on Linux, macOS, or Windows x64, with
-  Docker/Compose and native deployment recipes. No external database service
-  is required.
+<img src="docs/img/readme/looks.webp" width="100%" alt="The Catalog and Theater layouts and the Terminal theme">
 
-## What it looks like
+## And the rest of the house
 
-These captures use generated artwork, sample media, and fictional demo entries.
-No personal library titles, posters, or filenames appear. TV guide and recording
-status examples use synthetic fixtures. The [screenshot tour](docs/features/SCREENSHOT-TOUR.md)
-shows the full set of native, Live TV, DVR, and library layouts.
-
-### Native apps on phones and tablets
-
-The same library has native iPhone, iPad, and Android views. Browse, resume,
-open the guide, and find recordings from the client’s own navigation.
-
-| iPhone | Android |
+| Feature | What you get |
 |---|---|
-| ![Native iPhone Home using the demo library](docs/img/ios-home.png) | ![Native Android Home using the demo library](docs/img/android-home.png) |
+| **Anime** | Absolute episode numbers recognized, with AniList metadata |
+| **Books and audiobooks** | Built-in EPUB reader, multipart audiobooks, chapters, and resume |
+| **Home videos and photos** | Your own folders, capture dates, and a full-screen viewer |
+| **Skip intro and credits** | One press, or automatic if you prefer |
+| **Audio and subtitles** | Pick tracks before you press Play, with forced and SDH flags shown |
+| **Trakt and Plex-compatible apps** | Optional history sync and a bounded Plex-compatible API |
+| **Operations** | Live activity, logs, readiness checks, and Prometheus metrics |
+| **One server application** | Linux, macOS, or Windows x64, with no external database |
 
-Tablet layouts, native TV guides, and recording views are in the
-[screenshot tour](docs/features/SCREENSHOT-TOUR.md).
-
-### Live television and DVR
-
-Browse airings in a list or grid, preview a channel, and see which programmes
-are recording. The preview below plays generated sample video.
-
-![Live TV grid with demo channels, programmes, and recording badges](docs/img/live-tv-grid.png)
-
-<details>
-<summary>Recording activity and saved programmes</summary>
-
-**Activity** shows active recordings and their capture details together.
-
-![Synthetic recording activity with the selected capture’s details](docs/img/recording-activity.png)
-
-**Saved** collects completed recordings for playback.
-
-![Saved recordings using fictional demo programmes](docs/img/recordings-saved.png)
-
-</details>
-
-### Inspect a title before you play
-
-The item page brings together artwork, playback actions, and file and track
-facts.
-
-![Demo film detail with playback actions and media specifications](docs/img/item-detail.png)
-
-### See what the player is doing
-
-The stats overlay explains the source and delivery path while the player keeps
-its controls over the picture.
-
-![Demo playback with the stats overlay open](docs/img/player-stats.png)
-
-<details>
-<summary>More screenshots: Skip Intro, Settings, and Terminal</summary>
-
-**Skip Intro** appears during a marked intro region. Auto-skip is optional.
-
-![Synthetic demo playback showing Skip Intro](docs/img/player-skip-intro.png)
-
-**Settings** groups server, library, playback, and maintenance controls by task.
-
-![noirr cinema server settings](docs/img/settings.png)
-
-**Terminal** gives the same library a monospace theme with green accents.
-
-![The synthetic demo library in the Terminal theme](docs/img/theme-terminal.png)
-
-</details>
+The [feature inventory](docs/FEATURES.md) records exact behavior, limits, and
+what is still planned. [Client coverage](docs/CLIENTS.md) lists the differences
+between platforms.
 
 ## Quickstart
 
-Docker/Compose is the recommended homelab setup. Start from a checkout of this
-repository; install Docker with Compose first.
+You need Docker with Compose and a checkout of this repository.
 
 ```bash
-# Run from the repository root: writes deploy/.env and the override file from
-# their examples, creates /srv/plurx, builds the server, starts it with the
-# source commit stamped into the image, and waits for it to answer.
-make install-docker
-
-# Then put your media mounts and optional GPU access in the override file and
-# redeploy — that is the command from now on.
-$EDITOR deploy/docker-compose.override.yml
-make docker-up
+make install-docker                           # build, start, and wait for the server
+$EDITOR deploy/docker-compose.override.yml    # add your media folders and optional GPU
+make docker-up                                # apply the changes
 ```
 
-1. Open `http://<server>:32400` and create the first administrator account.
-2. Go to **Settings → Libraries → Add & scan**. Choose a library kind and the
-   path visible **inside the container**.
-3. Optionally add your TMDB key in **Settings → Metadata** for movie and TV
-   metadata and posters.
-4. Open a title and press **Play**. Open **Stats** or press `i` to inspect the
-   delivery path.
+1. Open `http://<server>:32400` and create the administrator account.
+2. Go to **Settings → Libraries → Add & scan** and enter the media path as it
+   appears **inside the container**.
+3. Pick something and press **Play**.
 
-A library that scans zero files usually has an incorrect container path or
-unreadable mount. The [scan-status guide](docs/OPERATIONS.md#reading-library-scan-status)
-explains the counts and errors. Keep the server data directory persistent:
-it holds accounts, keys, library metadata, and watch state.
+For movie and TV posters, add an optional TMDB key in **Settings → Metadata**.
+If a scan finds no files, check the container path and permissions with the
+[scan-status guide](docs/OPERATIONS.md#reading-library-scan-status).
 
-## Install
+> [!IMPORTANT]
+> Cinema is pre-1.0 and under active development. Back up your media and server
+> data. Scanning and playback use read-only media mounts; DVR recording and
+> on-disk Dolby Vision conversion need writable storage that you configure. Read
+> the [operations guide](docs/OPERATIONS.md) before enabling them.
 
-All server variants serve the web app and API on port `32400` by default.
+### Other ways to install
 
-On a Pi, `make pi-setup` defaults to Docker for the server and a managed browser
-in your desktop session. Select `PI_SETUP_FLAGS='--server-runtime native'` for
-the native/systemd alternate, or `PI_SETUP_FLAGS='--role server'` for a headless
-server. The [Pi installation contract](docs/clients/RASPBERRY-PI-INSTALLATION.md)
-records setup, upgrades, ownership and hardware acceptance.
+| Where | Start with |
+|---|---|
+| **Mac** with Apple Silicon, macOS 13+ | [Download the DMG](https://github.com/pjunod/cinema/releases/latest) and open **Install Cinema** ([guide](deploy/MACOS.md)) |
+| **Raspberry Pi 5**, server and HDMI player | `make pi-setup` ([guide](docs/clients/RASPBERRY-PI-INSTALLATION.md)) |
+| **Native service** on Linux, macOS, or Windows | `make install` |
+| **Prebuilt binaries** with the desktop tray | `make install-binary` |
+| **From source** | `cargo run -p plurxd`, with `ffmpeg` and `ffprobe` installed |
 
-| Deployment | Start here | Requirements |
-|---|---|---|
-| Raspberry Pi 5 (server and HDMI Cinema) | `make pi-setup` | 64-bit Pi OS Trixie Desktop; provisions Docker/media tools and browser; native/systemd selectable |
-| Docker / Compose | `make install-docker`, then `make docker-up` | Docker with Compose; configured media and data mounts |
-| macOS (launchd, VideoToolbox) | [Download the DMG](https://github.com/pjunod/cinema/releases/latest) and open **Install Cinema** | Apple Silicon and macOS 13+. See the [macOS guide](deploy/MACOS.md) for source builds. |
-| Native service (systemd, launchd, or the Windows service) | `make install` | Repository-pinned Rust toolchain, or a prebuilt `plurxd` via `INSTALL_FLAGS=--binary` |
-| Core binaries and GUI tray | `make install-binary` | GUI hosts receive the companion with a fresh server stopped and automatic startup off; headless hosts receive the standalone core |
-| Build from source | `cargo run -p plurxd` | Repository-pinned Rust toolchain; `ffmpeg` and `ffprobe` |
+The [deployment guide](deploy/README.md) covers Compose, Windows, systemd,
+launchd, Unraid, storage, GPU access, and ports.
 
-Hardware transcoding also needs the appropriate GPU driver and device access.
-Configuration layers defaults, `plurx.toml`, and `PLURX_*` environment variables;
-accounts, libraries, provider keys, and runtime preferences are managed in
-Settings.
-
-The [deployment guide](deploy/README.md) covers Compose, native services,
-Windows, systemd, launchd, Unraid, storage, GPU access, and ports. The
-[client guide](docs/CLIENTS.md) covers native apps and Plex-compatible clients.
-
-## Start here
+## Find your way
 
 | I want to… | Read |
 |---|---|
-| See the full feature set and its limits | [Features](docs/FEATURES.md) |
-| Run and troubleshoot the server | [Operations](docs/OPERATIONS.md) |
-| Find commands quickly | [Cheat sheet](docs/CHEATSHEET.md) |
-| Diagnose Linux Player live startup | [MPV startup admission](docs/streaming/MPV-LIVE-STARTUP.md) |
-| Understand playback decisions | [Playback](docs/PLAYBACK.md) |
-| Follow adaptive resource implementation and local custody limits | [Resource ledger](docs/performance/ADAPTIVE-PLAYBACK-RESOURCE-STATUS.md) · [Custody operations](docs/performance/ADAPTIVE-RESOURCE-CUSTODY.md) |
-| Understand the architecture | [Architecture](docs/ARCHITECTURE.md) |
-| Connect an application | [API](docs/API.md) · [Integrations](docs/INTEGRATION.md) |
-| Understand authentication and exposure | [Security](docs/SECURITY.md) |
-| Contribute and validate a change | [Development pipeline](docs/DEVELOPMENT_PIPELINE.md) · [Validation](docs/VALIDATION.md) |
-| Find designed projects and unfinished work | [Project backlog](docs/features/PROJECT-BACKLOG.md) |
-| Find plans, delivery status, or test evidence | [Documentation index](docs/README.md) |
-| Follow releases and changes | [Releasing](docs/RELEASING.md) · [Changelog](CHANGELOG.md) |
-
-The [documentation index](docs/README.md) is the complete map of maintained
-references and subject-specific plans. Each entry states its question and
-status.
+| Run and troubleshoot the server | [Operations](docs/OPERATIONS.md) · [Cheat sheet](docs/CHEATSHEET.md) |
+| Understand how playback is decided | [Playback](docs/PLAYBACK.md) |
+| Set up a phone, tablet, or TV | [Clients](docs/CLIENTS.md) |
+| Connect another application | [API](docs/API.md) · [Integrations](docs/INTEGRATION.md) |
+| Expose it safely | [Security](docs/SECURITY.md) |
+| See how it is built | [Architecture](docs/ARCHITECTURE.md) |
+| See what is next | [Roadmap](docs/ROADMAP.md) · [Backlog](docs/features/PROJECT-BACKLOG.md) · [Changelog](CHANGELOG.md) |
 
 ## Development
+
+The server is written in Rust, with native Swift and Kotlin clients. The
+repository and server binary are still named `plurx` and `plurxd`.
+
+```bash
+make run                # build and serve on http://localhost:32400
+make hooks              # install the commit and push hooks
+make validate-staged    # run the checks your staged change affects
+make                    # list every target
+```
+
+Read the [development pipeline](docs/DEVELOPMENT_PIPELINE.md) before opening a
+pull request. [Build status](docs/ci/BUILD-STATUS.md) shows the health of `main`.
+
+<details>
+<summary><strong>Toolchain and repository layout</strong></summary>
+
+<br>
 
 Use `rustup` so [rust-toolchain.toml](rust-toolchain.toml) selects the exact
 compiler, Clippy, and rustfmt versions. Validation tooling needs Python 3.11+;
 media tests also need `ffmpeg` and `ffprobe` on `PATH`.
-
-```bash
-make run                # build and serve on http://localhost:32400
-make hooks              # install the commit (lint) and push (paperwork) hooks
-make paperwork          # bookkeeping rules CI enforces, in seconds, with fixes
-make check              # history, operations, catalog, benchmark, and Rust baseline
-make validate-staged    # validate the functionality points affected by staged files
-make                    # list all available targets
-```
 
 The web app is [embedded in the binary](crates/plurxd/src/web/index.html), so
 UI edits require a rebuild and restart. Follow the
 [development pipeline](docs/DEVELOPMENT_PIPELINE.md) for branch, review, and
 qualification rules. If your checkout has no compiler, use the
 [source-only compile loop](docs/ci/AGENT-COMPILE-LOOP.md) before pushing.
-
-## Layout
 
 | Path | Purpose |
 |---|---|
@@ -283,43 +161,22 @@ qualification rules. If your checkout has no compiler, use the
 | [deploy](deploy) | Container and native deployment recipes |
 | [docs](docs/README.md) | Reference documentation, plans, and qualification records |
 
-## Status
+</details>
 
-Cinema is pre-1.0 and under active development. The feature overview describes
-implemented behavior; device support, rollout evidence, and remaining work are
-tracked in the [feature inventory](docs/FEATURES.md),
-[client guide](docs/CLIENTS.md), and [delivery records](docs/README.md).
-The [roadmap](docs/ROADMAP.md) preserves the project phases and design history.
+## What Cinema won't do
 
-## Non-goals
-
-- **No cloud account requirement or streaming-service aggregation.** Cinema
-  serves your library and configured tuner; metadata and integrations are
-  optional network services.
-- **No automatic organization of your media.** Ordinary library maintenance
-  does not rename or move source files. Writable conversion and DVR storage
-  are explicit operator choices.
-- **No general music library.** Audiobooks belong in Books; personal video and
-  photos belong in Home libraries.
-- **No DRM bypass.** Protected television channels cannot be played or recorded.
+- **Require a cloud account.** Metadata and integrations are optional network services.
+- **Rearrange your files.** Library maintenance does not rename or move source media.
+- **Bypass DRM.** Protected television channels cannot be played or recorded.
+- **Be a music library.** Audiobooks belong in Books; personal video and photos belong in Home libraries.
 
 ## License
 
-plurx is licensed under the Apache License 2.0 — see [LICENSE](LICENSE).
+[Apache License 2.0](LICENSE). Contributions are accepted under the same terms.
+The license does not cover trademarks: the plurx and cinemarr names and marks
+are not licensed with the code. Bundled components and their terms are listed in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-Apache-2.0 grants commercial use, modification, and redistribution, and
-carries an express patent grant from every contributor, with a retaliation
-clause that terminates it for anyone who sues over patents. It withholds
-trademark rights: the plurx and cinemarr names and marks are not licensed
-with the code.
-
-Contributions are accepted under Apache-2.0 §5 — submitting a change licenses
-it under the same terms, with no separate agreement to sign.
-
-Bundled fonts and libraries, the four vendored crates, and the one
-redistribution obligation that comes with the container image are documented
-in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Nothing plurx ships is
-copyleft: ffmpeg is invoked as a subprocess and never linked, and the one
-copyleft dependency anywhere in the tree (JUnit, EPL-1.0) is test-scoped and
-reaches no artifact. `make license-check` enforces the allow-list in
-[deny.toml](deny.toml).
+<sub>Screens on this page are real captures of a synthetic demo library, framed for
+this page. Titles, artwork, channels, and recordings are fictional; the TV guide
+and recording status come from test fixtures, not a live tuner.</sub>
